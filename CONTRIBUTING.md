@@ -14,6 +14,16 @@ AI-assisted contributions are accepted. Disclose the assistance with an
 change: they have read and understood every line, can answer review questions about it,
 and answer for its licensing. Unreviewed generated output is closed.
 
+## Commits and pull requests
+
+Write commits and titles as you like; no format is required. One logical change per
+commit makes a pull request easier to review.
+
+`main` keeps a linear history, with [gitmoji](https://gitmoji.dev/) titles in the
+sentence case imperative (`✨ Add a rate limiter`). A pull request whose commits already
+read that way is rebased onto `main` as written; any other is squashed into one commit,
+titled that way at merge.
+
 ## Checks
 
 `just check` runs what CI runs: formatting, Clippy, rustdoc, the tests and `cargo deny`,
