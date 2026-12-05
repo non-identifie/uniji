@@ -1,0 +1,7 @@
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        actions/*: ref-pin
+        Swatinem/rust-cache: ref-pin
+        taiki-e/install-action: ref-pin

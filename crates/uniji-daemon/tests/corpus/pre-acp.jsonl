@@ -1,0 +1,18 @@
+{"kind":"header","sessionId":"default:1:preacp","title":"pre-acp","titleN":1,"adapter":"stub","generation":1,"createdAt":1758870000000,"acpSessionId":"acp-1","cwd":"/repo"}
+{"kind":"entry","id":1,"turn":0,"recorded_at":1758870001000,"updated_at":0,"body":{"kind":"message","role":"user","text":"Read the lib"}}
+{"kind":"entry","id":2,"turn":0,"recorded_at":1758870002000,"updated_at":0,"body":{"kind":"message","role":"agent","text":"Hello"}}
+{"kind":"append","entryId":2,"text":" there","at":1758870003000}
+{"kind":"entry","id":3,"turn":0,"recorded_at":1758870004000,"updated_at":0,"body":{"kind":"thought","text":"thinking"}}
+{"kind":"entry","id":4,"turn":0,"recorded_at":1758870005000,"updated_at":0,"body":{"kind":"tool_call","tool_call_id":"call_1","title":"Read src/lib.rs","tool_kind":"read","status":"pending","output":[],"locations":["/repo/src/lib.rs"]}}
+{"kind":"update","entryId":4,"body":{"kind":"tool_call","tool_call_id":"call_1","title":"Read src/lib.rs","tool_kind":"read","status":"completed","output":["fn main() {}"],"locations":["/repo/src/lib.rs"]},"at":1758870006000}
+{"kind":"entry","id":5,"turn":0,"recorded_at":1758870007000,"updated_at":0,"body":{"kind":"plan","steps":[{"content":"Read the fold","priority":"high","status":"completed"},{"content":"Widen the body","priority":"medium","status":"in_progress"}]}}
+{"kind":"entry","id":6,"turn":0,"recorded_at":1758870008000,"updated_at":0,"body":{"kind":"diff","path":"/repo/src/lib.rs","created":false,"hunks":[{"old_start":1,"old_lines":1,"new_start":1,"new_lines":2,"lines":[{"op":"remove","text":"fn main() {}"},{"op":"add","text":"fn main() {"},{"op":"add","text":"}","no_newline":true}]}]}}
+{"kind":"entry","id":7,"turn":0,"recorded_at":1758870009000,"updated_at":0,"body":{"kind":"resource_link","role":"agent","mimeType":"image/png","name":"a.png","size":48213,"uri":"uniji://media/L3QvYS5wbmc"}}
+{"kind":"entry","id":8,"turn":0,"recorded_at":1758870010000,"updated_at":0,"body":{"kind":"permission","permission_id":"perm-1","tool_call_id":"call_2","title":"Write src/main.rs","tool_kind":"edit","content":["ok?"],"diffs":[],"locations":["/repo/src/main.rs"],"options":[{"id":"allow","label":"Allow","kind":"allow_once"},{"id":"reject","label":"Reject","kind":"reject_once"}],"requested_at":1758870010000}}
+{"kind":"update","entryId":8,"body":{"kind":"permission","permission_id":"perm-1","tool_call_id":"call_2","title":"Write src/main.rs","tool_kind":"edit","content":["ok?"],"diffs":[],"locations":["/repo/src/main.rs"],"options":[{"id":"allow","label":"Allow","kind":"allow_once"},{"id":"reject","label":"Reject","kind":"reject_once"}],"outcome":{"selected":"allow"},"requested_at":1758870010000,"decided_at":1758870011000},"at":1758870011000}
+{"kind":"entry","id":9,"turn":0,"recorded_at":1758870012000,"updated_at":0,"body":{"kind":"elicitation","elicitationId":"elicitation-3","message":"Pick one","requestedSchema":{"type":"object","properties":{}},"requestedAt":1758870012000}}
+{"kind":"update","entryId":9,"body":{"kind":"elicitation","elicitationId":"elicitation-3","message":"Pick one","requestedSchema":{"type":"object","properties":{}},"response":{"action":"decline"},"requestedAt":1758870012000},"at":1758870013000}
+{"kind":"entry","id":10,"turn":0,"recorded_at":1758870014000,"updated_at":0,"body":{"kind":"turn_end","stop_reason":"EndTurn"}}
+{"kind":"entry","id":11,"turn":1,"recorded_at":1758870015000,"updated_at":0,"body":{"kind":"message","role":"user","text":"again"}}
+{"kind":"entry","id":12,"turn":1,"recorded_at":1758870016000,"updated_at":0,"body":{"kind":"hologram"}}
+{"kind":"entry","id":13,"turn":1,"recorded_at":1758870017000,"updated_at":0,"body":{"kind":"turn_end","stop_reason":"Cancelled"}}

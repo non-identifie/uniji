@@ -1,0 +1,130 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/monogram-dark.svg">
+    <img src="assets/monogram-light.svg" alt="" width="96">
+  </picture>
+</p>
+
+<h1 align="center">Uniji</h1>
+
+<p align="center">
+  An agent server: a daemon that keeps ACP agent sessions and serves them to a TUI, a CLI
+  and other clients.
+</p>
+
+<p align="center">
+  <a href="https://github.com/non-identifie/uniji/actions/workflows/ci.yml"><img src="https://github.com/non-identifie/uniji/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="#licence"><img src="https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-blue" alt="Licence: MIT OR Apache-2.0"></a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/demo-dark.gif">
+    <img src="assets/demo-light.gif" alt="The terminal client: a prompt, a streamed reply and a permission request answered" width="720">
+  </picture>
+</p>
+
+The Uniji daemon is a server for agent sessions. It keeps every session it runs and
+serves them to any number of clients at once over the Uniji protocol, an extension of the
+[Agent Client Protocol](https://agentclientprotocol.com) (ACP). Towards the agents it
+starts, the daemon is an ACP client, so it runs any agent that speaks ACP, whether the
+agent writes code or does something else entirely. The terminal client (TUI) and the command
+line are two clients of the daemon, and closing either one leaves the sessions running.
+
+This repository holds the daemon, both clients and the protocol's specification.
+
+## What it does
+
+- `uniji agent add` adds any agent from the
+  [ACP registry](https://agentclientprotocol.com/get-started/registry). Signing in stays
+  the agent's own step, and Uniji never sees the credentials.
+- A turn survives a daemon restart or upgrade. Each agent runs under a host process that
+  outlives the daemon, and the next daemon takes its sessions back.
+- The terminal client, bare `uniji`, lists every session, streams replies as they arrive
+  and holds each permission request until you answer it.
+- `uniji run` sends one prompt and prints the reply, so it pipes. The `uniji session`
+  verbs split that into steps for longer scripts: start a session, optionally in a new
+  git worktree, send a prompt, wait until the turn ends or needs a person, read the
+  reply. With `--json`, a command prints one object per run.
+- The daemon listens on a Unix socket, and on `127.0.0.1:8450` when supervised (or
+  wherever `--listen` or `listener.address` puts it). A client on another machine
+  reaches the socket over `ssh` through `uniji connect`, or pairs with `uniji pair` and
+  dials the listener at a `ws://` or `wss://` address, over whichever route you put in
+  front of it.
+- One terminal client follows several servers at once, each declared with
+  `uniji server add`.
+- The protocol is specified in [docs/protocol/](docs/protocol/), with a JSON Schema
+  generated from the wire types, so other clients can be written against it.
+
+## Install
+
+Releases are built for Macs with Apple silicon and for Linux on x86_64 and aarch64:
+
+```sh
+brew install non-identifie/tap/uniji
+```
+
+Without Homebrew, the installer fetches the same release tarballs:
+
+```sh
+curl -fsSL https://uniji.sh | sh
+```
+
+## Quickstart
+
+List the registry, add an agent you have an account for, start the daemon under a
+supervisor and open the terminal client. `claude-acp` is Claude Code's id in the
+registry, and it uses the sign-in of the `claude` command, so sign in there first.
+
+```sh
+uniji agent list
+uniji agent add claude-acp
+brew services start uniji   # or `uniji-service install` after the installer
+uniji
+```
+
+Press Ctrl-N, confirm the agent and directory with Return, then type a prompt and press
+Return. From a script, send one
+prompt and print the reply:
+
+```sh
+uniji run "Summarise this directory's README"
+```
+
+[Install and run the daemon](docs/install.md) covers both install paths, keeping the
+daemon running on Linux, upgrading and removing it; [Your first session](docs/quickstart.md)
+walks through the first prompt.
+
+## Why not Uniji
+
+- It ships no agent and no model. You bring an ACP agent and whatever account that agent
+  needs.
+- It is not a hosted service. The daemon runs on a machine you operate, and any route to
+  it from another machine is one you set up.
+- There is no Windows build and no build for Intel Macs.
+- It is in beta. The wire format and the session files change between releases without
+  migration, so clients and the daemon have to be upgraded together, and the
+  `uniji session` verbs are still marked experimental.
+
+## Documentation
+
+- [Install and run the daemon](docs/install.md): Homebrew or the installer, on a Mac or Linux.
+- [Your first session](docs/quickstart.md): from a running daemon to a first prompt.
+- [The protocol](docs/protocol/): the normative specification.
+- `uniji docs` prints every command, and `uniji config docs` every configuration key.
+- [Release notes](https://github.com/non-identifie/homebrew-tap/releases), one entry per
+  release.
+
+## Contributing
+
+Pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) has the checks to run, and
+[SECURITY.md](SECURITY.md) says how to report a vulnerability.
+
+## Licence
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.

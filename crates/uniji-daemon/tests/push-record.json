@@ -1,0 +1,11 @@
+{
+  "uaPrivate": "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio",
+  "auth": "FxcXFxcXFxcXFxcXFxcXFw",
+  "p256dh": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4",
+  "ciphertext": "ZK0jWk8oDpn9as7NzBwTRAAAEABBBIQ9iqqaQqr7gUuwciyKkqXkCHHUKYEQGmIEL9U_OsyegUj_XWRxmzyfwwi9nnT-TRfcvw32sO3gWJ3v8YtUlQMh_xLy6y3glRIUpgJYhrDvtpjBW1oKBZ59QM38ZiJO_lSMuXCrOUqX0du-u8rAErQG3wZkP2FramMyCwm4QZRGoo0_C_H0yUVzOKx4M8Quui-JzH8isd8Eevtx1Q",
+  "plaintext": {
+    "sessionId": "stub:1:acp-1",
+    "title": "Session 1",
+    "body": "Write src/main.rs"
+  }
+}

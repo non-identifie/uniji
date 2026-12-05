@@ -1,0 +1,21 @@
+{
+  "jsonrpc": "2.0",
+  "method": "_sh.uniji/elicitation/resolved",
+  "params": {
+    "sessionId": "s1",
+    "elicitationId": "elicitation-1",
+    "response": {
+      "action": "accept",
+      "content": {
+        "count": 3,
+        "mode": "fast",
+        "mode_other": "and quickly",
+        "n": 2.5,
+        "ok": true,
+        "targets": [
+          "ios"
+        ]
+      }
+    }
+  }
+}

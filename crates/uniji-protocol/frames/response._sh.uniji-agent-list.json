@@ -1,0 +1,33 @@
+{
+  "jsonrpc": "2.0",
+  "id": 14,
+  "result": {
+    "agents": [
+      {
+        "name": "agent-a",
+        "command": "agent-a-acp"
+      },
+      {
+        "name": "agent-b",
+        "command": "relay:agent-b",
+        "available": false,
+        "remedy": "Install agent-b on the relay host"
+      },
+      {
+        "name": "agent-a",
+        "command": "relay:agent-a",
+        "label": "Agent A"
+      },
+      {
+        "name": "bots:yuzu",
+        "command": "bots",
+        "label": "Yuzu",
+        "icons": [
+          {
+            "src": "uniji://media/bot-avatar/yuzu"
+          }
+        ]
+      }
+    ]
+  }
+}

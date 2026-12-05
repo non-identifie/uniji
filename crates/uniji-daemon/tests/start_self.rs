@@ -1,0 +1,285 @@
+//! `_sh.uniji/self/start`: a session starting another, on any adapter, as its parent.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+
+use uniji_daemon::adapter::AdapterRunner;
+use uniji_daemon::ipc::{handle_daemon_request, handle_request};
+use uniji_daemon::lifecycle::Lifecycle;
+use uniji_daemon::proxy::TraceLog;
+use uniji_daemon::state::SharedState;
+use uniji_daemon::testing::{boot_restored, harness, harness_at, said, stub_runner};
+use uniji_daemon::wire::{DaemonRequest, StartSelfRequest};
+use uniji_protocol::{
+    entry::EntryBody,
+    request::ClientRequest,
+    session::{
+        ListSessionsRequest, ListSessionsResponse, NewSessionRequest, NewSessionResponse,
+        OpenSessionRequest, OpenSessionResponse, SessionId, SessionInfo,
+    },
+};
+
+fn adapters() -> Vec<(String, AdapterRunner)> {
+    let runner = |prefix| stub_runner(prefix, None, TraceLog::new(), Arc::new(AtomicUsize::new(0)));
+    vec![
+        ("claude".to_string(), runner("c")),
+        ("codex".to_string(), runner("x")),
+    ]
+}
+
+async fn caller(state: &Arc<SharedState>, cwd: &std::path::Path) -> (SessionId, String) {
+    let created = handle_request(
+        ClientRequest::NewSession(
+            NewSessionRequest {
+                cwd: Some(cwd.to_path_buf()),
+                ..NewSessionRequest::default()
+            }
+            .with_adapter("claude".to_string()),
+        ),
+        state,
+    )
+    .await
+    .expect("starts");
+    let session_id = serde_json::from_value::<NewSessionResponse>(created)
+        .expect("decodes")
+        .session_id
+        .to_string();
+    let tokens = state.extensions.session_tokens();
+    let token = tokens.mint().expect("mints");
+    tokens.bind(&token, session_id.clone());
+    (session_id, token)
+}
+
+async fn start(state: &Arc<SharedState>, request: StartSelfRequest) -> SessionId {
+    let started = handle_daemon_request(DaemonRequest::StartSelf(request), state)
+        .await
+        .expect("starts");
+    serde_json::from_value::<NewSessionResponse>(started)
+        .expect("decodes")
+        .session_id
+        .to_string()
+}
+
+async fn listed(state: &Arc<SharedState>) -> Vec<SessionInfo> {
+    let listed = handle_request(
+        ClientRequest::ListSessions(ListSessionsRequest::default()),
+        state,
+    )
+    .await
+    .expect("lists");
+    serde_json::from_value::<ListSessionsResponse>(listed)
+        .expect("decodes")
+        .sessions
+}
+
+async fn row(state: &Arc<SharedState>, session_id: &str) -> SessionInfo {
+    listed(state)
+        .await
+        .into_iter()
+        .find(|row| row.id == session_id)
+        .expect("listed")
+}
+
+#[tokio::test]
+async fn a_session_starts_another_agent_scripted_titled_and_prompted_as_its_parent() {
+    let (state, _events) = harness(adapters());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (parent, token) = caller(&state, dir.path()).await;
+
+    let child = start(
+        &state,
+        StartSelfRequest {
+            token,
+            adapter: Some("codex".to_string()),
+            title: Some("Review the parser".to_string()),
+            prompt: Some("review it".to_string()),
+            ..StartSelfRequest::default()
+        },
+    )
+    .await;
+
+    let started = row(&state, &child).await;
+    assert_eq!(started.uniji.adapter, "codex");
+    assert_eq!(
+        uniji_daemon::wire::parent_of(&started).as_deref(),
+        Some(parent.as_str())
+    );
+    assert!(uniji_daemon::wire::is_scripted(&started));
+    assert_eq!(started.title, "Review the parser");
+    assert_eq!(
+        started.cwd.as_deref(),
+        Some(dir.path()),
+        "the caller's directory"
+    );
+    let opened = handle_request(
+        ClientRequest::OpenSession(OpenSessionRequest {
+            session_id: child.clone(),
+            limit: None,
+        }),
+        &state,
+    )
+    .await
+    .expect("opens");
+    let transcript = serde_json::from_value::<OpenSessionResponse>(opened)
+        .expect("decodes")
+        .transcript;
+    assert!(
+        transcript
+            .iter()
+            .filter_map(said)
+            .any(|(_, text)| text == "review it"),
+        "{transcript:?}"
+    );
+    let sender = transcript.iter().find_map(|entry| match &entry.body {
+        EntryBody::SessionMessage(message) => message.sender_session_id.value().cloned(),
+        _ => None,
+    });
+    assert_eq!(
+        sender.map(|sender| sender.to_string()),
+        Some(parent.clone()),
+        "the first prompt names the parent as its sender"
+    );
+    assert_eq!(
+        row(&state, &child).await.uniji.last_prompt_at,
+        None,
+        "no person wrote it"
+    );
+    assert_eq!(
+        uniji_daemon::wire::parent_of(&row(&state, &parent).await),
+        None
+    );
+}
+
+#[tokio::test]
+async fn an_unattended_start_reads_unattended_on_its_row() {
+    let (state, _events) = harness(adapters());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (parent, token) = caller(&state, dir.path()).await;
+
+    let child = start(
+        &state,
+        StartSelfRequest {
+            token,
+            unattended: Some(true),
+            ..StartSelfRequest::default()
+        },
+    )
+    .await;
+
+    assert!(row(&state, &child).await.uniji.unattended);
+    assert!(!row(&state, &parent).await.uniji.unattended);
+}
+
+#[tokio::test]
+async fn a_refused_title_starts_nothing() {
+    let (state, _events) = harness(adapters());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_, token) = caller(&state, dir.path()).await;
+    let before = listed(&state).await.len();
+
+    let refused = handle_daemon_request(
+        DaemonRequest::StartSelf(StartSelfRequest {
+            token,
+            adapter: Some("codex".to_string()),
+            title: Some("  ".to_string()),
+            ..StartSelfRequest::default()
+        }),
+        &state,
+    )
+    .await;
+
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(listed(&state).await.len(), before, "nothing started");
+}
+
+#[tokio::test]
+async fn a_started_session_keeps_its_parent_across_a_restart() {
+    let sessions = tempfile::tempdir().expect("tempdir");
+    let cwd = tempfile::tempdir().expect("tempdir");
+    let (state, _events) = harness_at(sessions.path().to_path_buf(), adapters());
+    let (parent, token) = caller(&state, cwd.path()).await;
+    let child = start(
+        &state,
+        StartSelfRequest {
+            token,
+            adapter: Some("codex".to_string()),
+            ..StartSelfRequest::default()
+        },
+    )
+    .await;
+    drop(state);
+
+    let (state, _unsettled) = boot_restored(sessions.path(), adapters()).await;
+
+    let restored = row(&state, &child).await;
+    assert_eq!(
+        uniji_daemon::wire::parent_of(&restored).as_deref(),
+        Some(parent.as_str())
+    );
+    assert!(uniji_daemon::wire::is_scripted(&restored));
+}
+
+#[tokio::test]
+async fn a_titled_start_is_published_with_its_title_and_keeps_it_as_a_persons() {
+    let sessions = tempfile::tempdir().expect("tempdir");
+    let cwd = tempfile::tempdir().expect("tempdir");
+    let (state, mut events) = harness_at(sessions.path().to_path_buf(), adapters());
+    let (_, token) = caller(&state, cwd.path()).await;
+    while events.try_recv().is_ok() {}
+    let mut hooks = state.lifecycle_tx.subscribe();
+
+    let child = start(
+        &state,
+        StartSelfRequest {
+            token,
+            adapter: Some("codex".to_string()),
+            title: Some("Review the parser".to_string()),
+            ..StartSelfRequest::default()
+        },
+    )
+    .await;
+
+    let changed =
+        std::iter::from_fn(|| events.try_recv().ok()).find_map(|sequenced| match sequenced.event {
+            uniji_protocol::event::Event::SessionChanged(event) if event.session.id == child => {
+                Some(event.session.title)
+            }
+            _ => None,
+        });
+    let hooked = std::iter::from_fn(|| hooks.try_recv().ok()).find_map(|hook| match hook {
+        Lifecycle::SessionCreated { session } if session.id == child => Some(session.title),
+        _ => None,
+    });
+    assert_eq!(changed.as_deref(), Some("Review the parser"));
+    assert_eq!(hooked.as_deref(), Some("Review the parser"));
+    drop(state);
+
+    let (state, _unsettled) = boot_restored(sessions.path(), adapters()).await;
+    let generated = uniji_protocol::session::generated_title(
+        uniji_protocol::session::SetSessionTitleRequest::new(child.clone(), "Generated"),
+    );
+    handle_request(ClientRequest::SetTitle(generated), &state)
+        .await
+        .expect("answered");
+    assert_eq!(row(&state, &child).await.title, "Review the parser");
+}
+
+#[tokio::test]
+async fn a_title_that_is_not_text_starts_nothing() {
+    let (state, _events) = harness(adapters());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut request = NewSessionRequest {
+        cwd: Some(dir.path().to_path_buf()),
+        ..NewSessionRequest::default()
+    }
+    .with_adapter("claude".to_string());
+    request.meta = serde_json::from_value(
+        serde_json::json!({"sh.uniji/daemon": {"scripted": true, "title": 42}}),
+    )
+    .expect("decodes");
+
+    let refused = handle_request(ClientRequest::NewSession(request), &state).await;
+
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(listed(&state).await.is_empty(), "nothing started");
+}

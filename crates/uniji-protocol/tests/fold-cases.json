@@ -1,0 +1,210 @@
+[
+  {
+    "name": "two terminal chunks join their bytes when the first ends in padding",
+    "held": { "sessionUpdate": "terminal_update", "terminalId": "t-1" },
+    "updates": [
+      { "op": "append", "update": { "sessionUpdate": "terminal_output_chunk", "terminalId": "t-1", "data": "aGk=" } },
+      { "op": "append", "update": { "sessionUpdate": "terminal_output_chunk", "terminalId": "t-1", "data": "IHRoZXJl" } }
+    ],
+    "folded": { "sessionUpdate": "terminal_update", "terminalId": "t-1", "output": { "data": "aGkgdGhlcmU=" } }
+  },
+  {
+    "name": "a chunk of the held item is appended",
+    "held": { "sessionUpdate": "agent_message", "messageId": "m-1", "content": [{ "type": "text", "text": "a" }] },
+    "updates": [
+      { "op": "append", "update": { "sessionUpdate": "agent_message_chunk", "messageId": "m-1", "content": { "type": "text", "text": "b" } } }
+    ],
+    "folded": {
+      "sessionUpdate": "agent_message",
+      "messageId": "m-1",
+      "content": [{ "type": "text", "text": "a" }, { "type": "text", "text": "b" }]
+    }
+  },
+  {
+    "name": "a chunk of another kind is refused",
+    "held": { "sessionUpdate": "agent_message", "messageId": "m-1", "content": [{ "type": "text", "text": "a" }] },
+    "updates": [
+      { "op": "append", "update": { "sessionUpdate": "agent_thought_chunk", "messageId": "m-1", "content": { "type": "text", "text": "b" } } }
+    ],
+    "folded": null
+  },
+  {
+    "name": "a chunk of another item is refused",
+    "held": { "sessionUpdate": "agent_message", "messageId": "m-1", "content": [{ "type": "text", "text": "a" }] },
+    "updates": [
+      { "op": "append", "update": { "sessionUpdate": "agent_message_chunk", "messageId": "m-2", "content": { "type": "text", "text": "b" } } }
+    ],
+    "folded": null
+  },
+  {
+    "name": "a chunk naming no item is refused",
+    "held": { "sessionUpdate": "agent_message", "messageId": "m-1", "content": [{ "type": "text", "text": "a" }] },
+    "updates": [
+      { "op": "append", "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "b" } } }
+    ],
+    "folded": null
+  },
+  {
+    "name": "a terminal's chunk for another terminal is refused",
+    "held": { "sessionUpdate": "terminal_update", "terminalId": "t-1", "output": { "data": "aGk=" } },
+    "updates": [
+      { "op": "append", "update": { "sessionUpdate": "terminal_output_chunk", "terminalId": "t-2", "data": "aGk=" } }
+    ],
+    "folded": null
+  },
+  {
+    "name": "a tool call's chunk for another call is refused",
+    "held": { "sessionUpdate": "tool_call_update", "toolCallId": "c-1", "title": "Run" },
+    "updates": [
+      {
+        "op": "append",
+        "update": {
+          "sessionUpdate": "tool_call_content_chunk",
+          "toolCallId": "c-2",
+          "content": { "type": "content", "content": { "type": "text", "text": "b" } }
+        }
+      }
+    ],
+    "folded": null
+  },
+  {
+    "name": "a chunk of a tag no kind grows by is refused",
+    "held": { "sessionUpdate": "agent_message", "messageId": "m-1", "content": [{ "type": "text", "text": "a" }] },
+    "updates": [
+      { "op": "append", "update": { "sessionUpdate": "hologram_chunk", "messageId": "m-1", "content": { "type": "text", "text": "b" } } }
+    ],
+    "folded": null
+  },
+  {
+    "name": "a patch of the held item is applied, and its _meta keeps the keys it leaves out",
+    "held": {
+      "sessionUpdate": "agent_message",
+      "messageId": "m-1",
+      "content": [{ "type": "text", "text": "a" }],
+      "_meta": { "sh.uniji/message": { "links": [{ "start": 0, "end": 1, "uri": "uniji://file/a" }] } }
+    },
+    "updates": [
+      { "op": "patch", "update": { "sessionUpdate": "agent_message", "messageId": "m-1", "_meta": { "vendor": { "x": 1 } } } }
+    ],
+    "folded": {
+      "sessionUpdate": "agent_message",
+      "messageId": "m-1",
+      "content": [{ "type": "text", "text": "a" }],
+      "_meta": {
+        "sh.uniji/message": { "links": [{ "start": 0, "end": 1, "uri": "uniji://file/a" }] },
+        "vendor": { "x": 1 }
+      }
+    }
+  },
+  {
+    "name": "a patch's null _meta key removes that key alone",
+    "held": {
+      "sessionUpdate": "agent_message",
+      "messageId": "m-1",
+      "content": [{ "type": "text", "text": "a" }],
+      "_meta": { "sh.uniji/message": { "links": [{ "start": 0, "end": 1, "uri": "uniji://file/a" }] }, "vendor": { "x": 1 } }
+    },
+    "updates": [
+      { "op": "patch", "update": { "sessionUpdate": "agent_message", "messageId": "m-1", "_meta": { "sh.uniji/message": null } } }
+    ],
+    "folded": {
+      "sessionUpdate": "agent_message",
+      "messageId": "m-1",
+      "content": [{ "type": "text", "text": "a" }],
+      "_meta": { "vendor": { "x": 1 } }
+    }
+  },
+  {
+    "name": "a patch of another kind is refused",
+    "held": { "sessionUpdate": "agent_message", "messageId": "m-1", "content": [] },
+    "updates": [
+      { "op": "patch", "update": { "sessionUpdate": "agent_thought", "messageId": "m-1", "content": [{ "type": "text", "text": "b" }] } }
+    ],
+    "folded": null
+  },
+  {
+    "name": "a patch of another item is refused",
+    "held": { "sessionUpdate": "tool_call_update", "toolCallId": "c-1", "title": "Run" },
+    "updates": [{ "op": "patch", "update": { "sessionUpdate": "tool_call_update", "toolCallId": "c-2", "title": "Read" } }],
+    "folded": null
+  },
+  {
+    "name": "a patch naming no item is refused",
+    "held": { "sessionUpdate": "tool_call_update", "toolCallId": "c-1", "title": "Run" },
+    "updates": [{ "op": "patch", "update": { "sessionUpdate": "tool_call_update", "title": "Read" } }],
+    "folded": null
+  },
+  {
+    "name": "a patch of the held plan replaces its plan",
+    "held": { "sessionUpdate": "plan_update", "plan": { "type": "items", "planId": "p-1", "entries": [] } },
+    "updates": [
+      {
+        "op": "patch",
+        "update": {
+          "sessionUpdate": "plan_update",
+          "plan": {
+            "type": "items",
+            "planId": "p-1",
+            "entries": [{ "content": "One", "priority": "high", "status": "pending" }]
+          }
+        }
+      }
+    ],
+    "folded": {
+      "sessionUpdate": "plan_update",
+      "plan": {
+        "type": "items",
+        "planId": "p-1",
+        "entries": [{ "content": "One", "priority": "high", "status": "pending" }]
+      }
+    }
+  },
+  {
+    "name": "a patch of another plan is refused",
+    "held": { "sessionUpdate": "plan_update", "plan": { "type": "items", "planId": "p-1", "entries": [] } },
+    "updates": [
+      { "op": "patch", "update": { "sessionUpdate": "plan_update", "plan": { "type": "items", "planId": "p-2", "entries": [] } } }
+    ],
+    "folded": null
+  },
+  {
+    "name": "a patch naming no plan is refused",
+    "held": { "sessionUpdate": "plan_update", "plan": { "type": "items", "planId": "p-1", "entries": [] } },
+    "updates": [{ "op": "patch", "update": { "sessionUpdate": "plan_update", "_meta": { "vendor": 1 } } }],
+    "folded": null
+  },
+  {
+    "name": "a permission's patch for another request is refused",
+    "held": { "sessionUpdate": "_sh.uniji/permission", "permissionId": "perm-1", "title": "Write", "options": [], "requestedAt": 1 },
+    "updates": [{ "op": "patch", "update": { "sessionUpdate": "_sh.uniji/permission", "permissionId": "perm-2", "decidedAt": 2 } }],
+    "folded": null
+  },
+  {
+    "name": "a patch to a kind that is never patched is refused",
+    "held": { "sessionUpdate": "_sh.uniji/error", "message": "m" },
+    "updates": [{ "op": "patch", "update": { "sessionUpdate": "_sh.uniji/error", "message": "n" } }],
+    "folded": null
+  },
+  {
+    "name": "a session message grows by its chunk, and a later upsert names its sender",
+    "held": { "sessionUpdate": "session_message", "messageId": "m-1", "content": [{ "type": "text", "text": "a" }] },
+    "updates": [
+      { "op": "append", "update": { "sessionUpdate": "session_message_chunk", "messageId": "m-1", "content": { "type": "text", "text": "b" } } },
+      { "op": "patch", "update": { "sessionUpdate": "session_message", "messageId": "m-1", "senderSessionId": "lead" } }
+    ],
+    "folded": {
+      "sessionUpdate": "session_message",
+      "messageId": "m-1",
+      "senderSessionId": "lead",
+      "content": [{ "type": "text", "text": "a" }, { "type": "text", "text": "b" }]
+    }
+  },
+  {
+    "name": "a user message chunk does not grow a session message",
+    "held": { "sessionUpdate": "session_message", "messageId": "m-1", "senderSessionId": "lead", "content": [] },
+    "updates": [
+      { "op": "append", "update": { "sessionUpdate": "user_message_chunk", "messageId": "m-1", "content": { "type": "text", "text": "b" } } }
+    ],
+    "folded": null
+  }
+]

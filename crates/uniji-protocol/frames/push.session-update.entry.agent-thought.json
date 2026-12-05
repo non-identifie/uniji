@@ -1,0 +1,35 @@
+{
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "s1",
+    "update": {
+      "sessionUpdate": "agent_thought",
+      "messageId": "agent_thought-1",
+      "content": [
+        {
+          "type": "text",
+          "text": "hello"
+        }
+      ],
+      "_meta": {
+        "sh.uniji/message": {
+          "progressUpdate": true
+        }
+      }
+    },
+    "_meta": {
+      "sh.uniji/seq": {
+        "seq": 3,
+        "topic": "session:s1"
+      },
+      "sh.uniji/entry": {
+        "id": 3,
+        "op": "add",
+        "turn": 0,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0
+      }
+    }
+  }
+}

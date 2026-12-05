@@ -1,0 +1,331 @@
+use agent_client_protocol::v1::schema::Meta;
+use serde_json::Value;
+use uniji_protocol::elicitation::{
+    ElicitationPropertySchema, ElicitationSchema, MultiSelectItems, free_text_for,
+    mark_free_text_for,
+};
+use uniji_server::air::AirName;
+
+/// A form property the daemon cannot show; carries the offending property key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unrepresentable(pub String);
+
+fn codex_meta(meta: Option<&Meta>) -> Option<&Meta> {
+    meta?.get("codex")?.as_object()
+}
+
+fn companion_target(meta: Option<&Meta>) -> Option<&str> {
+    if let Some(custom) = meta
+        .and_then(|m| m.get(AirName::CustomAnswer.as_str()))
+        .and_then(Value::as_object)
+    {
+        return custom.get("questionId").and_then(Value::as_str);
+    }
+    let codex = codex_meta(meta)?;
+    if codex.get("role").and_then(Value::as_str) == Some("user_note") {
+        return codex.get("questionId").and_then(Value::as_str);
+    }
+    None
+}
+
+fn is_choice(property: &ElicitationPropertySchema) -> bool {
+    match property {
+        ElicitationPropertySchema::String(string) => {
+            string.one_of.is_some() || string.enum_values.is_some()
+        }
+        ElicitationPropertySchema::Array(_) => true,
+        _ => false,
+    }
+}
+
+/// claude-agent-acp 0.95+ writes `_askUserQuestionCustomAnswer` only for
+/// `JetBrains` AIR, so to the daemon its companion is just `<question>_custom`.
+fn unmarked_claude_companion(schema: &ElicitationSchema, key: &str) -> Option<String> {
+    let ElicitationPropertySchema::String(string) = schema.properties.get(key)? else {
+        return None;
+    };
+    if is_choice(&schema.properties[key]) || companion_target(string.meta.as_ref()).is_some() {
+        return None;
+    }
+    let target = key.strip_suffix("_custom")?;
+    is_choice(schema.properties.get(target)?).then(|| target.to_owned())
+}
+
+fn swap_if_codex(
+    meta: Option<&Meta>,
+    title: &mut Option<String>,
+    description: &mut Option<String>,
+) {
+    if codex_meta(meta).is_some() {
+        std::mem::swap(title, description);
+    }
+}
+
+/// The agent's form as the daemon raises it: every adapter's companion marker also
+/// written as the free-text marker a client reads, and a property carrying `_meta.codex`
+/// given back its header as `title` and its question as `description`.
+///
+/// Refuses a property of a type ACP does not define, a multi-select whose
+/// items it cannot read, and a companion naming a property the form lacks.
+pub(crate) fn normalize(
+    mut schema: ElicitationSchema,
+) -> Result<ElicitationSchema, Unrepresentable> {
+    let unmarked: Vec<(String, String)> = schema
+        .properties
+        .keys()
+        .filter_map(|key| Some((key.clone(), unmarked_claude_companion(&schema, key)?)))
+        .collect();
+    for (key, property) in &mut schema.properties {
+        match property {
+            ElicitationPropertySchema::String(string) => {
+                let target = companion_target(string.meta.as_ref())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        unmarked
+                            .iter()
+                            .find(|(companion, _)| companion == key)
+                            .map(|(_, target)| target.clone())
+                    });
+                if let Some(target) = target {
+                    mark_free_text_for(string, &target);
+                } else {
+                    swap_if_codex(
+                        string.meta.as_ref(),
+                        &mut string.title,
+                        &mut string.description,
+                    );
+                }
+            }
+            ElicitationPropertySchema::Number(number) => swap_if_codex(
+                number.meta.as_ref(),
+                &mut number.title,
+                &mut number.description,
+            ),
+            ElicitationPropertySchema::Integer(integer) => swap_if_codex(
+                integer.meta.as_ref(),
+                &mut integer.title,
+                &mut integer.description,
+            ),
+            ElicitationPropertySchema::Boolean(boolean) => swap_if_codex(
+                boolean.meta.as_ref(),
+                &mut boolean.title,
+                &mut boolean.description,
+            ),
+            ElicitationPropertySchema::Array(multi) => {
+                if !matches!(
+                    multi.items,
+                    MultiSelectItems::Titled(_) | MultiSelectItems::String(_)
+                ) {
+                    return Err(Unrepresentable(key.clone()));
+                }
+                swap_if_codex(
+                    multi.meta.as_ref(),
+                    &mut multi.title,
+                    &mut multi.description,
+                );
+            }
+            _ => return Err(Unrepresentable(key.clone())),
+        }
+    }
+    for (key, property) in &schema.properties {
+        if let Some(target) = free_text_for(property)
+            && (target == key || !schema.properties.contains_key(target))
+        {
+            return Err(Unrepresentable(key.clone()));
+        }
+    }
+    Ok(schema)
+}
+
+pub(crate) fn deadline_from_meta(meta: Option<&Meta>, now_ms: u64) -> Option<u64> {
+    let ms = codex_meta(meta)?.get("autoResolutionMs")?.as_u64()?;
+    Some(now_ms.saturating_add(ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use uniji_protocol::elicitation::StringPropertySchema;
+
+    fn form(properties: Value, required: Option<Vec<&str>>) -> ElicitationSchema {
+        let mut v = json!({"type": "object"});
+        v["properties"] = properties;
+        if let Some(r) = required {
+            v["required"] = json!(r);
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn string<'a>(schema: &'a ElicitationSchema, key: &str) -> &'a StringPropertySchema {
+        match &schema.properties[key] {
+            ElicitationPropertySchema::String(string) => string,
+            other => panic!("{key} is not a string: {other:?}"),
+        }
+    }
+
+    fn claude_set() -> ElicitationSchema {
+        form(
+            json!({
+                "question_0": {
+                    "type": "string", "title": "Store", "description": "Which store?",
+                    "oneOf": [
+                        {"const": "Postgres", "title": "Postgres", "description": "Relational"},
+                        {"const": "SQLite", "title": "SQLite"}
+                    ]
+                },
+                "question_0_custom": {
+                    "type": "string", "title": "Other",
+                    "description": "Type your own answer… (optional).",
+                    "_meta": {"_askUserQuestionCustomAnswer":
+                        {"questionId": "question_0", "isCustomAnswer": true}}
+                },
+                "question_1": {
+                    "type": "array", "title": "Cache", "description": "Which cache?",
+                    "items": {"anyOf": [
+                        {"const": "Redis, not Memcached", "title": "Redis, not Memcached"},
+                        {"const": "None", "title": "None"}
+                    ]}
+                }
+            }),
+            None,
+        )
+    }
+
+    fn codex_set() -> ElicitationSchema {
+        form(
+            json!({
+                "store": {
+                    "type": "string", "title": "Which store?", "description": "Store",
+                    "_meta": {"codex": {"isOther": true, "isSecret": false}},
+                    "oneOf": [
+                        {"const": "Postgres", "title": "Postgres"},
+                        {"const": "Other", "title": "Other"}
+                    ]
+                },
+                "store_note": {
+                    "type": "string", "title": "Additional answer or note",
+                    "_meta": {"codex": {"questionId": "store", "role": "user_note",
+                                        "isSecret": false}}
+                },
+                "retries": {
+                    "type": "integer", "title": "How many retries?", "description": "Retries",
+                    "_meta": {"codex": {"isOther": false}}
+                }
+            }),
+            Some(vec!["store"]),
+        )
+    }
+
+    #[test]
+    fn a_claude_companion_is_marked_and_keeps_its_own_marker() {
+        let normalized = normalize(claude_set()).unwrap();
+        let custom = &normalized.properties["question_0_custom"];
+        assert_eq!(free_text_for(custom), Some("question_0"));
+        assert!(
+            string(&normalized, "question_0_custom")
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta.contains_key("_askUserQuestionCustomAnswer"))
+        );
+        assert_eq!(free_text_for(&normalized.properties["question_0"]), None);
+        assert_eq!(
+            string(&normalized, "question_0").title.as_deref(),
+            Some("Store"),
+            "a property without `_meta.codex` keeps its title"
+        );
+    }
+
+    #[test]
+    fn a_claude_companion_sent_without_its_marker_is_still_a_companion() {
+        let s = form(
+            json!({
+                "question_0": {"type": "string", "title": "Weekend trip",
+                    "oneOf": [{"const": "Yes", "title": "Yes"}]},
+                "question_0_custom": {"type": "string", "title": "Other"},
+                "question_1": {"type": "array", "title": "Packing list",
+                    "items": {"anyOf": [{"const": "No", "title": "No"}]}},
+                "question_1_custom": {"type": "string", "title": "Other"},
+                "free_custom": {"type": "string"},
+                "free": {"type": "string"}
+            }),
+            None,
+        );
+        let normalized = normalize(s).unwrap();
+        let target = |key: &str| free_text_for(&normalized.properties[key]);
+        assert_eq!(target("question_0_custom"), Some("question_0"));
+        assert_eq!(target("question_1_custom"), Some("question_1"));
+        assert_eq!(target("free_custom"), None, "only a choice has a companion");
+    }
+
+    #[test]
+    fn a_codex_property_gets_its_header_back_as_the_title() {
+        let normalized = normalize(codex_set()).unwrap();
+        let store = string(&normalized, "store");
+        assert_eq!(store.title.as_deref(), Some("Store"));
+        assert_eq!(store.description.as_deref(), Some("Which store?"));
+        let ElicitationPropertySchema::Integer(retries) = &normalized.properties["retries"] else {
+            panic!("an integer stays an integer");
+        };
+        assert_eq!(retries.title.as_deref(), Some("Retries"));
+        let note = string(&normalized, "store_note");
+        assert_eq!(
+            free_text_for(&normalized.properties["store_note"]),
+            Some("store")
+        );
+        assert_eq!(
+            note.title.as_deref(),
+            Some("Additional answer or note"),
+            "a companion is a label, not a question, and is not swapped"
+        );
+        assert_eq!(normalized.required, Some(vec!["store".to_string()]));
+    }
+
+    #[test]
+    fn every_type_acp_defines_is_representable() {
+        let s = form(
+            json!({
+                "n": {"type": "number", "title": "How many"},
+                "count": {"type": "integer"},
+                "ok": {"type": "boolean"},
+                "tags": {"type": "array", "items": {"type": "string", "enum": ["a", "b"]}}
+            }),
+            None,
+        );
+        assert_eq!(normalize(s.clone()), Ok(s));
+    }
+
+    #[test]
+    fn a_type_acp_does_not_define_is_unrepresentable() {
+        let s = form(json!({"where": {"type": "object"}}), None);
+        assert_eq!(normalize(s), Err(Unrepresentable("where".into())));
+    }
+
+    #[test]
+    fn a_companion_naming_a_missing_property_is_unrepresentable() {
+        let s = form(
+            json!({"x_note": {"type": "string",
+                "_meta": {"codex": {"questionId": "x", "role": "user_note"}}}}),
+            None,
+        );
+        assert_eq!(normalize(s), Err(Unrepresentable("x_note".into())));
+    }
+
+    #[test]
+    fn an_agents_own_uniji_marker_naming_nothing_is_unrepresentable() {
+        let s = form(
+            json!({"note": {"type": "string", "_meta": {"sh.uniji/property": {"freeTextFor": "gone"}}}}),
+            None,
+        );
+        assert_eq!(normalize(s), Err(Unrepresentable("note".into())));
+    }
+
+    #[test]
+    fn codex_deadline_is_now_plus_auto_resolution() {
+        let meta = json!({"codex": {"autoResolutionMs": 60000}});
+        let none = json!({"codex": {"autoResolutionMs": null}});
+        assert_eq!(deadline_from_meta(meta.as_object(), 1000), Some(61000));
+        assert_eq!(deadline_from_meta(none.as_object(), 1000), None);
+        assert_eq!(deadline_from_meta(None, 1000), None);
+    }
+}

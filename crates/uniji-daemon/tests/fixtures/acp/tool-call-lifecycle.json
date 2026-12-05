@@ -1,0 +1,72 @@
+[
+  {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+      "type": "text",
+      "text": "Reading "
+    },
+    "messageId": "m1"
+  },
+  {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "call_1",
+    "title": "Read src/lib.rs",
+    "kind": "read",
+    "status": "pending",
+    "locations": [
+      {
+        "path": "/tmp/project/src/lib.rs"
+      }
+    ]
+  },
+  {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "call_1",
+    "status": "in_progress"
+  },
+  {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "call_1",
+    "status": "completed",
+    "content": [
+      {
+        "type": "content",
+        "content": {
+          "type": "text",
+          "text": "fn main() {}"
+        }
+      },
+      {
+        "type": "diff",
+        "path": "/tmp/project/src/lib.rs",
+        "oldText": "fn main() {\n    old();\n}\n",
+        "newText": "fn main() {\n    new();\n}\n"
+      }
+    ]
+  },
+  {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+      "type": "text",
+      "text": "the file now."
+    },
+    "messageId": "m1"
+  },
+  {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "call_2",
+    "title": "Run the tests",
+    "kind": "teleport",
+    "status": "vibing"
+  },
+  {
+    "sessionUpdate": "plan",
+    "entries": [
+      {
+        "content": "step one",
+        "priority": "high",
+        "status": "pending"
+      }
+    ]
+  }
+]

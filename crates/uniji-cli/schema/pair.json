@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Pairing",
+  "type": "object",
+  "properties": {
+    "link": {
+      "type": "string"
+    },
+    "validForSecs": {
+      "description": "The link's code is good once, for this long after it was printed.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "link",
+    "validForSecs"
+  ]
+}

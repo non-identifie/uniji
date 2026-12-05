@@ -1,0 +1,20 @@
+{"kind":"header","sessionId":"default:1:352ebad0-fd66-41ff-bdd8-1ffff1d33f6b","title":"Session 1","titleN":1,"adapter":"default","generation":1,"createdAt":1786735072,"acpSessionId":"352ebad0-fd66-41ff-bdd8-1ffff1d33f6b","cwd":"/tmp/project"}
+{"kind": "entry", "role": "user", "text": "say hi"}
+{"kind": "entry", "role": "agent", "text": "Sure — "}
+{"kind": "append", "text": "across several chunks "}
+{"kind": "entry", "role": "user", "text": "thanks"}
+{"kind": "entry", "role": "agent", "text": "Right, "}
+{"kind": "append", "text": "until the message is whole "}
+{"kind": "append", "text": "and then it ends. "}
+{"kind": "entry", "role": "user", "text": "go on"}
+{"kind": "entry", "role": "user", "text": "anything else"}
+{"kind": "entry", "role": "agent", "text": "Here goes: "}
+{"kind": "append", "text": "exactly as a stream would arrive "}
+{"kind": "append", "text": "one append at a time "}
+{"kind": "append", "text": "until the message is whole "}
+{"kind": "append", "text": "and then it ends. "}
+{"kind": "append", "text": "the rest of the sentence "}
+{"kind": "append", "text": "continues here "}
+{"kind": "entry", "role": "user", "text": "why?"}
+{"kind": "entry", "role": "agent", "text": "Well, "}
+{"kind": "append", "text": "one append at a time "}

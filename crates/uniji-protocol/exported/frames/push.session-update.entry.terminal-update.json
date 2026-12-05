@@ -1,0 +1,33 @@
+{
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "s1",
+    "update": {
+      "sessionUpdate": "terminal_update",
+      "terminalId": "term-1",
+      "command": "cargo test",
+      "cwd": "/work/app",
+      "output": {
+        "data": "b2sK"
+      },
+      "exitStatus": {
+        "exitCode": 0,
+        "signal": "SIGTERM"
+      }
+    },
+    "_meta": {
+      "sh.uniji/seq": {
+        "seq": 7,
+        "topic": "session:s1"
+      },
+      "sh.uniji/entry": {
+        "id": 7,
+        "op": "add",
+        "turn": 0,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0
+      }
+    }
+  }
+}

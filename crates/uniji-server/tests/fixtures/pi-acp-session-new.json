@@ -1,0 +1,195 @@
+[
+  {
+    "id": "thinkingLevel",
+    "name": "Thinking level",
+    "type": "select",
+    "category": "thought_level",
+    "currentValue": "medium",
+    "options": [
+      {
+        "value": "off",
+        "name": "off"
+      },
+      {
+        "value": "minimal",
+        "name": "minimal"
+      },
+      {
+        "value": "low",
+        "name": "low"
+      },
+      {
+        "value": "medium",
+        "name": "medium"
+      },
+      {
+        "value": "high",
+        "name": "high"
+      },
+      {
+        "value": "xhigh",
+        "name": "xhigh"
+      }
+    ],
+    "_meta": {
+      "@automatalabs/agentprism": {
+        "recognizedValues": [
+          "off",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    }
+  },
+  {
+    "id": "model",
+    "name": "Model",
+    "type": "select",
+    "category": "model",
+    "currentValue": "openai-codex/gpt-5.5",
+    "options": [
+      {
+        "value": "openai-codex/gpt-5.3-codex-spark",
+        "name": "GPT-5.3 Codex Spark"
+      },
+      {
+        "value": "openai-codex/gpt-5.4",
+        "name": "GPT-5.4"
+      },
+      {
+        "value": "openai-codex/gpt-5.4-mini",
+        "name": "GPT-5.4 mini"
+      },
+      {
+        "value": "openai-codex/gpt-5.5",
+        "name": "GPT-5.5"
+      },
+      {
+        "value": "openai-codex/gpt-5.6-luna",
+        "name": "GPT-5.6 Luna"
+      },
+      {
+        "value": "openai-codex/gpt-5.6-sol",
+        "name": "GPT-5.6 Sol"
+      },
+      {
+        "value": "openai-codex/gpt-5.6-terra",
+        "name": "GPT-5.6 Terra"
+      },
+      {
+        "value": "openai-codex/gpt-6-astra",
+        "name": "GPT-6 Astra"
+      },
+      {
+        "value": "openai-codex/gpt-6-luna",
+        "name": "GPT-6 Luna"
+      },
+      {
+        "value": "openai-codex/gpt-6-sol",
+        "name": "GPT-6 Sol"
+      },
+      {
+        "value": "openai-codex/gpt-6.1-sol",
+        "name": "GPT-6.1 Sol"
+      },
+      {
+        "value": "openai-codex/gpt-6.1-terra",
+        "name": "GPT-6.1 Terra"
+      },
+      {
+        "value": "llama-local/qwen3.6-35b-a3b",
+        "name": "qwen3.6-35b-a3b"
+      },
+      {
+        "value": "llama-local/qwen3.8-27b",
+        "name": "qwen3.8-27b"
+      },
+      {
+        "value": "claude-agent-sdk/claude-fable-5",
+        "name": "Claude Fable 5"
+      },
+      {
+        "value": "claude-agent-sdk/claude-fable-5-1",
+        "name": "Claude Fable 5.1"
+      },
+      {
+        "value": "claude-agent-sdk/claude-haiku-4-5",
+        "name": "Claude Haiku 4.5 (latest)"
+      },
+      {
+        "value": "claude-agent-sdk/claude-haiku-4-5-20251001",
+        "name": "Claude Haiku 4.5"
+      },
+      {
+        "value": "claude-agent-sdk/claude-opus-4-5",
+        "name": "Claude Opus 4.5 (latest)"
+      },
+      {
+        "value": "claude-agent-sdk/claude-opus-4-5-20251101",
+        "name": "Claude Opus 4.5"
+      },
+      {
+        "value": "claude-agent-sdk/claude-opus-4-6",
+        "name": "Claude Opus 4.6"
+      },
+      {
+        "value": "claude-agent-sdk/claude-opus-4-7",
+        "name": "Claude Opus 4.7"
+      },
+      {
+        "value": "claude-agent-sdk/claude-opus-4-8",
+        "name": "Claude Opus 4.8"
+      },
+      {
+        "value": "claude-agent-sdk/claude-opus-5",
+        "name": "Claude Opus 5"
+      },
+      {
+        "value": "claude-agent-sdk/claude-sonnet-4-5",
+        "name": "Claude Sonnet 4.5 (latest)"
+      },
+      {
+        "value": "claude-agent-sdk/claude-sonnet-4-5-20250929",
+        "name": "Claude Sonnet 4.5"
+      },
+      {
+        "value": "claude-agent-sdk/claude-sonnet-4-6",
+        "name": "Claude Sonnet 4.6"
+      },
+      {
+        "value": "claude-agent-sdk/claude-sonnet-5",
+        "name": "Claude Sonnet 5"
+      }
+    ],
+    "_meta": {
+      "@automatalabs/agentprism.modelDiscovery": {
+        "source": "enabledModels",
+        "preferred": [
+          "openai-codex/gpt-5.6-terra",
+          "openai-codex/gpt-6.1-terra",
+          "openai-codex/gpt-6-astra",
+          "openai-codex/gpt-6-luna",
+          "openai-codex/gpt-6-sol",
+          "openai-codex/gpt-6.1-sol",
+          "claude-agent-sdk/claude-fable-5-1",
+          "claude-agent-sdk/claude-haiku-4-5",
+          "claude-agent-sdk/claude-haiku-4-5-20251001",
+          "claude-agent-sdk/claude-opus-4-8",
+          "claude-agent-sdk/claude-opus-5",
+          "claude-agent-sdk/claude-sonnet-5"
+        ],
+        "unmatched": [
+          "claude-agent-sdk/claude-fable-5-2",
+          "claude-agent-sdk/claude-opus-5-5",
+          "claude-agent-sdk/claude-sonnet-5-5",
+          "llama.cpp/qwen3.8-27b",
+          "llama.cpp/qwen3.6-35b-a3b"
+        ]
+      }
+    }
+  }
+]

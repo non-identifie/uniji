@@ -1,0 +1,34 @@
+{
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "s1",
+    "update": {
+      "sessionUpdate": "plan_update",
+      "plan": {
+        "type": "items",
+        "planId": "plan-1",
+        "entries": [
+          {
+            "content": "write the test",
+            "priority": "high",
+            "status": "in_progress"
+          }
+        ]
+      }
+    },
+    "_meta": {
+      "sh.uniji/seq": {
+        "seq": 6,
+        "topic": "session:s1"
+      },
+      "sh.uniji/entry": {
+        "id": 6,
+        "op": "add",
+        "turn": 0,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0
+      }
+    }
+  }
+}

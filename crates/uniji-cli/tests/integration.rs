@@ -1,0 +1,21 @@
+//! Every integration test of this crate as one binary, so a change links one.
+
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+mod adapter;
+mod adapter_upgrade;
+mod backend;
+mod client_version;
+mod common;
+
+mod config;
+mod connect;
+mod generate;
+mod list;
+mod pair;
+mod print;
+mod reference;
+mod session;
+mod session_verbs;
+mod start;
+mod tui;

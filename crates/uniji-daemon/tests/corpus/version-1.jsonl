@@ -1,0 +1,42 @@
+{"kind":"header","version":1,"sessionId":"stub:1:bytes","title":"Session 1","titleN":1,"adapter":"stub","generation":1,"createdAt":5,"acpSessionId":"bytes","cwd":"/w","worktree":{"path":"/w","branch":"feat/a","mainCheckout":"/r"},"repo":"r","notify":false,"scripted":true}
+{"kind":"entry","id":1,"turn":0,"recordedAt":1,"updatedAt":0,"body":{"sessionUpdate":"user_message","messageId":"m-1","content":[{"type":"text","text":"Look"},{"type":"resource_link","name":"a.png","uri":"uniji://media/YQ","_meta":{"sh.uniji/media":{"width":4,"height":3}}},{"type":"resource","resource":{"text":"a","uri":"file:///a.md","_meta":{"sh.uniji/resource":{"links":[{"start":0,"end":1,"uri":"uniji://file/a.md"}]}}}}],"_meta":{"vendor":1,"sh.uniji/message":{"sender":{"sessionId":"stub:1:a","title":"Fix login","review":{"id":"rv_1","title":"Icons"}},"delivery":{"name":"Morning digest"}}}}}
+{"kind":"entry","id":2,"turn":0,"recordedAt":1,"updatedAt":0,"body":{"sessionUpdate":"agent_message","messageId":"m-2","content":[{"type":"text","text":"See a.rs"}],"_meta":{"sh.uniji/message":{"links":[{"start":4,"end":8,"uri":"uniji://file/a.rs","line":3,"heading":"H"}]}}}}
+{"kind":"entry","id":3,"turn":0,"recordedAt":1,"updatedAt":0,"body":{"sessionUpdate":"agent_thought","messageId":"m-3","content":[{"type":"text","text":"Hmm"}],"_meta":{"sh.uniji/message":{"progressUpdate":true}}}}
+{"kind":"entry","id":4,"turn":0,"recordedAt":1,"updatedAt":0,"body":{"sessionUpdate":"tool_call_update","toolCallId":"c-1","title":"Edit a.rs","kind":"edit","status":"in_progress","content":[{"type":"diff","changes":[{"operation":"modify","path":"/a.rs","_meta":{"sh.uniji/diffChange":{"unplaced":true}}}]}],"locations":[{"path":"/a.rs","line":2,"_meta":{"sh.uniji/location":{"uri":"uniji://file/a.rs"}}}],"rawInput":{"b":1.5,"a":{"_meta":{"uniji/tool_call":{"query":"kept"}}}},"_meta":{"sh.uniji/toolCall":{"source":{"type":"mcp","server":"notes","tool":"search","plugin":"kit"},"role":{"type":"question","declined":true,"questions":[{"question":"Which?","header":"H","multiSelect":true,"answer":"A","options":[{"label":"A","description":"First"}]}]},"steps":[{"name":"run","kind":"execute","title":"ls","source":{"type":"builtin"}}],"query":"q","url":"https://example.com","lastLine":9,"later":true},"sh.uniji/review":{"id":"rv_1","title":"Icons","itemCount":2,"kinds":["image"],"replaces":"rv_0","state":"open","postedAt":12}}}}
+{"kind":"entry","id":5,"turn":0,"recordedAt":1,"updatedAt":0,"body":{"sessionUpdate":"plan_update","plan":{"type":"items","planId":"p-1","entries":[{"content":"One","priority":"high","status":"pending"}]}}}
+{"kind":"entry","id":6,"turn":0,"recordedAt":1,"updatedAt":0,"body":{"sessionUpdate":"terminal_update","terminalId":"t-1","command":"ls"}}
+{"kind":"entry","id":7,"turn":0,"recordedAt":1,"updatedAt":0,"body":{"sessionUpdate":"compaction_update","compactionId":"k-1","status":"in_progress"}}
+{"kind":"entry","id":8,"turn":0,"recordedAt":1,"updatedAt":0,"body":{"sessionUpdate":"_sh.uniji/permission","permissionId":"perm-1","title":"Run ls","description":"Lists","subject":{"type":"tool_call","toolCall":{"toolCallId":"c-1","title":"ls","_meta":{"sh.uniji/toolCall":{"source":{"type":"builtin"}}}}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}],"_meta":{"vendor":{"trace":1}},"requestedAt":5}}
+{"kind":"entry","id":9,"turn":0,"recordedAt":1,"updatedAt":0,"body":{"sessionUpdate":"_sh.uniji/elicitation","elicitationId":"e-1","toolCallId":"c-1","mode":"form","message":"Which?","requestedSchema":{"type":"object","properties":{"q":{"type":"string","title":"Q"},"q_custom":{"type":"string","_meta":{"sh.uniji/property":{"freeTextFor":"q"}}}},"required":["q"]},"_meta":{"vendor":1},"requestedAt":6}}
+{"kind":"entry","id":10,"turn":0,"recordedAt":1,"updatedAt":0,"body":{"sessionUpdate":"_sh.uniji/error","message":"Not signed in","code":"session_failure","failure":{"category":"access","reason":"expired","details":"d","actions":["login"]}}}
+{"kind":"entry","id":11,"turn":0,"recordedAt":1,"updatedAt":0,"body":{"sessionUpdate":"_sh.uniji/unknown","update":{"sessionUpdate":"hologram","x":1,"_meta":{"uniji/message":{"links":[]}}}}}
+{"kind":"entry","id":12,"turn":0,"recordedAt":1,"updatedAt":0,"body":{"sessionUpdate":"tool_call_update","toolCallId":"c-2","title":"Report","_meta":{"sh.uniji/toolCall":{"source":{"type":"agent","agentType":"explorer"},"role":{"type":"task_report","origin":"c-1"}}}}}
+{"kind":"entry","id":13,"turn":0,"recordedAt":1,"updatedAt":0,"body":{"sessionUpdate":"tool_call_update","toolCallId":"c-3","title":"Load tools","_meta":{"sh.uniji/toolCall":{"source":{"type":"skill","name":"notes:find"},"role":{"type":"tool_search","matches":1,"loaded":[{"name":"find","source":{"type":"builtin"}}]}}}}}
+{"kind":"entry","id":14,"turn":0,"recordedAt":1,"updatedAt":0,"body":{"sessionUpdate":"_sh.uniji/turn_end","stopReason":"end_turn"}}
+{"kind":"append","entryId":2,"content":{"type":"resource_link","uri":"uniji://media/Yg","name":"b.png","_meta":{"sh.uniji/media":{"width":1}}},"at":1}
+{"kind":"update","entryId":2,"patch":{"content":[{"type":"text","text":"See a.rs"}],"_meta":{"sh.uniji/message":{"links":[{"start":0,"end":1,"uri":"uniji://file/b.rs"}]}},"sessionUpdate":"agent_message","messageId":"m-2"},"at":1}
+{"kind":"update","entryId":4,"patch":{"status":"completed","_meta":{"sh.uniji/toolCall":{"lastLine":10}},"locations":null,"sessionUpdate":"tool_call_update","toolCallId":"c-1"},"at":1}
+{"kind":"update","entryId":8,"patch":{"outcome":{"outcome":"selected","optionId":"allow"},"decidedAt":8,"description":null,"sessionUpdate":"_sh.uniji/permission","permissionId":"perm-1"},"at":1}
+{"kind":"update","entryId":9,"patch":{"response":{"action":"accept","content":{"q":"a"}},"decidedAt":9,"sessionUpdate":"_sh.uniji/elicitation","elicitationId":"e-1"},"at":1}
+{"kind":"entry","id":40,"turn":2,"recordedAt":3,"updatedAt":4,"body":{"sessionUpdate":"_sh.uniji/turn_end","stopReason":"cancelled"}}
+{"kind":"configured","options":[{"configId":"model","name":"Model","category":"model","type":"select","currentValue":"a","options":[{"value":"a","name":"A","_meta":{"sh.uniji/choice":{"default":true,"recommended":true,"ladder":"F"}}}]},{"configId":"fast","name":"Fast","type":"boolean","currentValue":true},{"configId":"dial","name":"Dial","type":"dial","degrees":1.5}],"modeIsLegacy":false}
+{"kind":"rebound","acpSessionId":"acp-2","contextLost":"gone"}
+{"kind":"rewound","acpSessionId":"acp-3","from":40}
+{"kind":"renamed","title":"Mine"}
+{"kind":"titled","title":"Its own"}
+{"kind":"generated","title":"Generated"}
+{"kind":"archived","archivedAt":7}
+{"kind":"unarchived"}
+{"kind":"marked","mark":"pinned"}
+{"kind":"marked","mark":"default"}
+{"kind":"marked","mark":"parked"}
+{"kind":"marked","mark":"later"}
+{"kind":"needs_user","reason":"Sign in"}
+{"kind":"needs_user","reason":null}
+{"kind":"unread","since":11}
+{"kind":"worktree_released"}
+{"kind":"worktree_branch","branch":"feat/a"}
+{"kind":"worktree_kept","reason":"dirty"}
+{"kind":"worktree_source","owner":"stub:1:a","worktree":{"path":"/w","branch":"feat/a","mainCheckout":"/r"},"lastSeenBranch":"feat/b"}
+{"kind":"background","tasks":[{"id":"t","state":"paused","toolCallId":"c-1","canStop":true,"outputFile":"/o","stopAsked":true},{"id":"u","state":"running","canStop":false}]}
+{"kind":"archive_armed","armed":true}

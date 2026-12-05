@@ -1,0 +1,11 @@
+{
+  "jsonrpc": "2.0",
+  "method": "_sh.uniji/permission/resolved",
+  "params": {
+    "sessionId": "s1",
+    "permissionId": "p1",
+    "outcome": {
+      "outcome": "cancelled"
+    }
+  }
+}

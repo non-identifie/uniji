@@ -1,0 +1,647 @@
+{
+  "acp_counterparts": {
+    "ForkSessionRequest": "ForkSessionRequest",
+    "ListSessionsResponse": "ListSessionsResponse",
+    "NewSessionRequest": "NewSessionRequest",
+    "ResumeSessionRequest": "ResumeSessionRequest",
+    "SessionInfo": "SessionInfo",
+    "SessionOptionsRequest": "SessionOptionsRequest",
+    "SessionUpdateNotification": "UpdateSessionNotification"
+  },
+  "acp_methods": [
+    "elicitation/create",
+    "initialize",
+    "session/archive",
+    "session/cancel",
+    "session/close",
+    "session/delete",
+    "session/fork",
+    "session/list",
+    "session/new",
+    "session/options",
+    "session/prompt",
+    "session/request_permission",
+    "session/resume",
+    "session/set_config_option",
+    "session/set_title",
+    "session/unarchive",
+    "session/update",
+    "terminal/cancel",
+    "tool_call/cancel"
+  ],
+  "meta_keys": [
+    {
+      "at": "capabilities._meta",
+      "name": "sh.uniji/accounts",
+      "on": [
+        "acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "$ref": "#/$defs/AccountsCapability"
+      }
+    },
+    {
+      "at": "capabilities._meta",
+      "name": "sh.uniji/agentList",
+      "on": [
+        "acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "maxProperties": 0,
+        "type": "object"
+      }
+    },
+    {
+      "at": "capabilities._meta",
+      "name": "sh.uniji/agents",
+      "on": [
+        "acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "items": {
+          "$ref": "#/$defs/AdvertisedAgent"
+        },
+        "type": "array"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/choice",
+      "on": [
+        "acp.json#/$defs/SessionConfigSelectOption"
+      ],
+      "value": {
+        "$ref": "#/$defs/ChoiceMeta"
+      }
+    },
+    {
+      "at": "capabilities._meta",
+      "name": "sh.uniji/defaultCwd",
+      "on": [
+        "acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "type": "string"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/diffChange",
+      "on": [
+        "acp.json#/$defs/DiffChange"
+      ],
+      "value": {
+        "$ref": "#/$defs/DiffChangeMeta"
+      }
+    },
+    {
+      "at": "capabilities._meta",
+      "name": "sh.uniji/directories",
+      "on": [
+        "acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "maxProperties": 0,
+        "type": "object"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/elicitation",
+      "on": [
+        "acp.json#/$defs/CreateElicitationRequest"
+      ],
+      "value": {
+        "$ref": "#/$defs/ElicitationRequestMeta"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/entry",
+      "on": [
+        "#/$defs/SessionUpdateNotification"
+      ],
+      "value": {
+        "$ref": "#/$defs/EntryMeta"
+      }
+    },
+    {
+      "at": "capabilities._meta",
+      "name": "sh.uniji/fetch",
+      "on": [
+        "acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "$ref": "#/$defs/FetchCapability"
+      }
+    },
+    {
+      "at": "capabilities.session._meta",
+      "name": "sh.uniji/firstPrompt",
+      "on": [
+        "acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "maxProperties": 0,
+        "type": "object"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/form",
+      "on": [
+        "acp.json#/$defs/ElicitationSchema"
+      ],
+      "value": {
+        "$ref": "#/$defs/FormMeta"
+      }
+    },
+    {
+      "at": "capabilities._meta",
+      "name": "sh.uniji/home",
+      "on": [
+        "acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "type": "string"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/initialize",
+      "on": [
+        "acp.json#/$defs/InitializeRequest"
+      ],
+      "value": {
+        "$ref": "#/$defs/InitializeRequestMeta"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/initialize",
+      "on": [
+        "acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "$ref": "#/$defs/InitializeResponseMeta"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/location",
+      "on": [
+        "acp.json#/$defs/ToolCallLocation"
+      ],
+      "value": {
+        "$ref": "#/$defs/LocationMeta"
+      }
+    },
+    {
+      "at": "capabilities.session._meta",
+      "name": "sh.uniji/mark",
+      "on": [
+        "acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "$ref": "#/$defs/MarkCapability"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/media",
+      "on": [
+        "acp.json#/$defs/ResourceLink"
+      ],
+      "value": {
+        "$ref": "#/$defs/MediaMeta"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/message",
+      "on": [
+        "acp.json#/$defs/AgentMessage",
+        "acp.json#/$defs/AgentThought",
+        "acp.json#/$defs/UserMessage",
+        "acp.json#/$defs/PromptRequest"
+      ],
+      "value": {
+        "$ref": "#/$defs/MessageMeta"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/option",
+      "on": [
+        "acp.json#/$defs/SessionConfigOption"
+      ],
+      "value": {
+        "$ref": "#/$defs/OptionMeta"
+      }
+    },
+    {
+      "at": "capabilities.session._meta",
+      "name": "sh.uniji/page",
+      "on": [
+        "acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "maxProperties": 0,
+        "type": "object"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/permission",
+      "on": [
+        "acp.json#/$defs/RequestPermissionRequest"
+      ],
+      "value": {
+        "$ref": "#/$defs/PermissionRequestMeta"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/prompt",
+      "on": [
+        "acp.json#/$defs/PromptRequest"
+      ],
+      "value": {
+        "$ref": "#/$defs/PromptMeta"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/property",
+      "on": [
+        "acp.json#/$defs/StringPropertySchema"
+      ],
+      "value": {
+        "$ref": "#/$defs/PropertyMeta"
+      }
+    },
+    {
+      "at": "capabilities._meta",
+      "name": "sh.uniji/push",
+      "on": [
+        "acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "$ref": "#/$defs/PushCapability"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/resource",
+      "on": [
+        "acp.json#/$defs/BlobResourceContents"
+      ],
+      "value": {
+        "$ref": "#/$defs/ResourceMeta"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/seq",
+      "on": [
+        "#/$defs/SessionUpdateNotification",
+        "#/$defs/SessionChangedNotification",
+        "#/$defs/SessionDeletedNotification"
+      ],
+      "value": {
+        "$ref": "#/$defs/SeqMeta"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/session",
+      "on": [
+        "#/$defs/SessionInfo"
+      ],
+      "value": {
+        "$ref": "#/$defs/SessionInfoMeta"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/sessionFork",
+      "on": [
+        "#/$defs/ForkSessionRequest"
+      ],
+      "value": {
+        "$ref": "#/$defs/SessionForkMeta"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/sessionFork",
+      "on": [
+        "acp.json#/$defs/ForkSessionResponse"
+      ],
+      "value": {
+        "$ref": "#/$defs/SessionForkResponseMeta"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/sessionList",
+      "on": [
+        "acp.json#/$defs/ListSessionsRequest"
+      ],
+      "value": {
+        "$ref": "#/$defs/SessionListMeta"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/sessionList",
+      "on": [
+        "#/$defs/ListSessionsResponse"
+      ],
+      "value": {
+        "$ref": "#/$defs/SessionListResponseMeta"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/sessionNew",
+      "on": [
+        "#/$defs/NewSessionRequest"
+      ],
+      "value": {
+        "$ref": "#/$defs/SessionNewMeta"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/sessionOptions",
+      "on": [
+        "#/$defs/SessionOptionsRequest"
+      ],
+      "value": {
+        "$ref": "#/$defs/SessionOptionsMeta"
+      }
+    },
+    {
+      "at": "capabilities.session._meta",
+      "name": "sh.uniji/sessionOptions",
+      "on": [
+        "acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "maxProperties": 0,
+        "type": "object"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/sessionSetTitle",
+      "on": [
+        "acp.json#/$defs/SetSessionTitleRequest"
+      ],
+      "value": {
+        "$ref": "#/$defs/SessionSetTitleMeta"
+      }
+    },
+    {
+      "at": "capabilities.session._meta",
+      "name": "sh.uniji/startKey",
+      "on": [
+        "acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "maxProperties": 0,
+        "type": "object"
+      }
+    },
+    {
+      "at": "capabilities._meta",
+      "name": "sh.uniji/subscriptions",
+      "on": [
+        "acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "$ref": "#/$defs/SubscriptionsCapability"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/toolCall",
+      "on": [
+        "acp.json#/$defs/ToolCallUpdate"
+      ],
+      "value": {
+        "$ref": "#/$defs/ToolCallMeta"
+      }
+    },
+    {
+      "at": "capabilities._meta",
+      "name": "sh.uniji/upload",
+      "on": [
+        "acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "$ref": "#/$defs/UploadCapability"
+      }
+    },
+    {
+      "at": "capabilities._meta",
+      "name": "sh.uniji/upstream",
+      "on": [
+        "acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "$ref": "#/$defs/UpstreamCapability"
+      }
+    },
+    {
+      "at": "update._meta",
+      "name": "sh.uniji/usage",
+      "on": [
+        "#/$defs/SessionUpdateNotification"
+      ],
+      "value": {
+        "$ref": "#/$defs/UsageMeta"
+      }
+    },
+    {
+      "at": "capabilities.session._meta",
+      "name": "sh.uniji/worktree",
+      "on": [
+        "acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "maxProperties": 0,
+        "type": "object"
+      }
+    }
+  ],
+  "methods": {
+    "_sh.uniji/account/list": {
+      "params": null,
+      "result": "#/$defs/AccountListResponse"
+    },
+    "_sh.uniji/agent/list": {
+      "params": null,
+      "result": "#/$defs/AgentList"
+    },
+    "_sh.uniji/directory/list": {
+      "params": "#/$defs/ListDirectoryRequest",
+      "result": "#/$defs/DirectoryListing"
+    },
+    "_sh.uniji/elicitation/respond": {
+      "params": "#/$defs/RespondElicitationRequest",
+      "result": "#/$defs/RespondElicitationResponse"
+    },
+    "_sh.uniji/file/fetch": {
+      "params": "#/$defs/FetchFileRequest",
+      "result": "acp.json#/$defs/BlobResourceContents"
+    },
+    "_sh.uniji/file/upload": {
+      "params": "#/$defs/UploadFileRequest",
+      "result": "acp.json#/$defs/ContentBlock"
+    },
+    "_sh.uniji/permission/respond": {
+      "params": "#/$defs/RespondPermissionRequest",
+      "result": "#/$defs/RespondPermissionResponse"
+    },
+    "_sh.uniji/push/register": {
+      "params": "#/$defs/PushRegisterRequest",
+      "result": "#/$defs/PushRegisterResponse"
+    },
+    "_sh.uniji/session/mark_read": {
+      "params": "#/$defs/MarkReadRequest",
+      "result": "#/$defs/MarkReadResponse"
+    },
+    "_sh.uniji/session/open": {
+      "params": "#/$defs/OpenSessionRequest",
+      "result": "#/$defs/OpenSessionResponse"
+    },
+    "_sh.uniji/session/page": {
+      "params": "#/$defs/PageRequest",
+      "result": "#/$defs/PageResponse"
+    },
+    "_sh.uniji/session/rewind": {
+      "params": "#/$defs/RewindRequest",
+      "result": "#/$defs/RewindResponse"
+    },
+    "_sh.uniji/session/set_mark": {
+      "params": "#/$defs/SetMarkRequest",
+      "result": "#/$defs/SetMarkResponse"
+    },
+    "_sh.uniji/subscribe": {
+      "params": "#/$defs/SubscribeRequest",
+      "result": "#/$defs/SubscribeResponse"
+    },
+    "elicitation/create": {
+      "params": "acp.json#/$defs/CreateElicitationRequest",
+      "result": "acp.json#/$defs/CreateElicitationResponse"
+    },
+    "initialize": {
+      "params": "acp.json#/$defs/InitializeRequest",
+      "result": "acp.json#/$defs/InitializeResponse"
+    },
+    "session/archive": {
+      "params": "acp.json#/$defs/ArchiveSessionRequest",
+      "result": "acp.json#/$defs/ArchiveSessionResponse"
+    },
+    "session/close": {
+      "params": "acp.json#/$defs/CloseSessionRequest",
+      "result": "acp.json#/$defs/CloseSessionResponse"
+    },
+    "session/delete": {
+      "params": "acp.json#/$defs/DeleteSessionRequest",
+      "result": "acp.json#/$defs/DeleteSessionResponse"
+    },
+    "session/fork": {
+      "params": "#/$defs/ForkSessionRequest",
+      "result": "acp.json#/$defs/ForkSessionResponse"
+    },
+    "session/list": {
+      "params": "acp.json#/$defs/ListSessionsRequest",
+      "result": "#/$defs/ListSessionsResponse"
+    },
+    "session/new": {
+      "params": "#/$defs/NewSessionRequest",
+      "result": "acp.json#/$defs/NewSessionResponse"
+    },
+    "session/options": {
+      "params": "#/$defs/SessionOptionsRequest",
+      "result": "acp.json#/$defs/SessionOptionsResponse"
+    },
+    "session/prompt": {
+      "params": "acp.json#/$defs/PromptRequest",
+      "result": "acp.json#/$defs/PromptResponse"
+    },
+    "session/request_permission": {
+      "params": "acp.json#/$defs/RequestPermissionRequest",
+      "result": "acp.json#/$defs/RequestPermissionResponse"
+    },
+    "session/resume": {
+      "params": "#/$defs/ResumeSessionRequest",
+      "result": "acp.json#/$defs/ResumeSessionResponse"
+    },
+    "session/set_config_option": {
+      "params": "acp.json#/$defs/SetSessionConfigOptionRequest",
+      "result": "acp.json#/$defs/SetSessionConfigOptionResponse"
+    },
+    "session/set_title": {
+      "params": "acp.json#/$defs/SetSessionTitleRequest",
+      "result": "acp.json#/$defs/SetSessionTitleResponse"
+    },
+    "session/unarchive": {
+      "params": "acp.json#/$defs/UnarchiveSessionRequest",
+      "result": "acp.json#/$defs/UnarchiveSessionResponse"
+    },
+    "terminal/cancel": {
+      "params": "acp.json#/$defs/CancelTerminalRequest",
+      "result": "acp.json#/$defs/CancelTerminalResponse"
+    },
+    "tool_call/cancel": {
+      "params": "acp.json#/$defs/CancelToolCallRequest",
+      "result": "acp.json#/$defs/CancelToolCallResponse"
+    }
+  },
+  "notifications": {
+    "_sh.uniji/account/changed": {
+      "params": "#/$defs/AccountChangedNotification"
+    },
+    "_sh.uniji/account/removed": {
+      "params": "#/$defs/AccountRemovedNotification"
+    },
+    "_sh.uniji/client/presence": {
+      "params": "#/$defs/ClientPresenceNotification"
+    },
+    "_sh.uniji/elicitation/requested": {
+      "params": "#/$defs/ElicitationRequestedNotification"
+    },
+    "_sh.uniji/elicitation/resolved": {
+      "params": "#/$defs/ElicitationResolvedNotification"
+    },
+    "_sh.uniji/permission/requested": {
+      "params": "#/$defs/PermissionRequestedNotification"
+    },
+    "_sh.uniji/permission/resolved": {
+      "params": "#/$defs/PermissionResolvedNotification"
+    },
+    "_sh.uniji/server/stopping": {
+      "params": "#/$defs/ServerStoppingNotification"
+    },
+    "_sh.uniji/session/changed": {
+      "params": "#/$defs/SessionChangedNotification"
+    },
+    "_sh.uniji/session/deleted": {
+      "params": "#/$defs/SessionDeletedNotification"
+    },
+    "_sh.uniji/session/transcript_replaced": {
+      "params": "#/$defs/TranscriptReplacedNotification"
+    },
+    "session/cancel": {
+      "params": "acp.json#/$defs/CancelSessionNotification"
+    },
+    "session/update": {
+      "params": "#/$defs/SessionUpdateNotification"
+    }
+  },
+  "protocol_version": "0.1.0"
+}

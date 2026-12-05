@@ -1,0 +1,86 @@
+//! Every integration test of this crate as one binary, so a change links one.
+
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+mod acp_coverage;
+mod agent_error;
+mod air_names;
+mod archive_tool;
+mod async_tasks;
+mod auth_status;
+mod background_subagents;
+mod cancel;
+mod cancel_forms;
+mod client_setup;
+mod close;
+mod commands_preview;
+#[cfg(feature = "testing")]
+mod corpus;
+#[cfg(feature = "testing")]
+mod cursor_models;
+mod directory_listing;
+mod effect_order;
+#[cfg(feature = "testing")]
+mod elicitations;
+#[cfg(feature = "testing")]
+mod fetch;
+#[cfg(feature = "testing")]
+mod file_links;
+#[cfg(feature = "testing")]
+mod fixture_fork;
+#[cfg(feature = "testing")]
+mod fixture_rewind;
+#[cfg(feature = "testing")]
+mod fork;
+#[cfg(feature = "testing")]
+mod format_version;
+mod legacy_replay;
+mod lifecycle;
+mod mark;
+mod message_hops;
+mod named_sender;
+mod needs_user_tool;
+mod no_adapter;
+mod no_registry_at_start;
+mod page;
+#[cfg(feature = "testing")]
+mod permissions;
+mod pre_acp_replay;
+#[cfg(feature = "testing")]
+mod prompt_content;
+mod prompt_insertion;
+mod prompt_key;
+mod prompt_suggestions;
+#[cfg(feature = "testing")]
+mod push;
+mod queued_prompt;
+mod reattach;
+mod request_starves_events;
+mod restart;
+mod rewind;
+mod rewind_files;
+mod self_list_close;
+mod self_send;
+mod session_activity;
+#[cfg(feature = "testing")]
+mod session_config;
+mod session_cwd;
+mod session_failure;
+mod session_mentions;
+mod session_meta;
+#[cfg(feature = "testing")]
+mod session_options;
+#[cfg(feature = "testing")]
+mod session_repo;
+mod session_restore;
+mod session_title;
+mod socket_handshake;
+mod stalled_client;
+mod start_self;
+#[cfg(feature = "testing")]
+mod steer;
+mod system_prompt;
+mod terminal_cancel;
+mod unprompted_turn;
+#[cfg(unix)]
+mod worktree_removal;

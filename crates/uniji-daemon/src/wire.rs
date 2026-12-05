@@ -1,0 +1,668 @@
+//! What the daemon serves beyond the protocol: the methods its own session tools call, the
+//! `trusted` profile they connect as, and `_sh.uniji/shutdown`.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uniji_protocol::envelope::{RpcError, error_code};
+use uniji_protocol::initialize::{Implementation, InitializeRequest, InitializeRequestExt as _};
+use uniji_protocol::meta;
+use uniji_protocol::method as protocol;
+use uniji_protocol::session::{NewSessionRequest, SessionId, SessionInfo};
+
+/// The method names only the daemon serves.
+pub mod method {
+    /// Stop the daemon once the answer is written.
+    pub const SHUTDOWN: &str = "_sh.uniji/shutdown";
+    /// Archive the session a token is bound to once its turn ends. The token is the authority.
+    pub const SELF_ARCHIVE: &str = "_sh.uniji/self/archive";
+    /// Say a person is what the session bound to a token waits on.
+    pub const SELF_NEEDS_USER: &str = "_sh.uniji/self/needs_user";
+    /// Set a person's title on the session a token is bound to, replacing any.
+    pub const SELF_SET_TITLE: &str = "_sh.uniji/self/set_title";
+    /// Fork the session a token is bound to.
+    pub const SELF_FORK: &str = "_sh.uniji/self/fork";
+    /// Start a session from the session a token is bound to, recording the caller as its
+    /// parent.
+    pub const SELF_START: &str = "_sh.uniji/self/start";
+    /// List the sessions the daemon holds, under the authority of a token.
+    pub const SELF_LIST: &str = "_sh.uniji/self/list";
+    /// Close a session, under the authority of a token.
+    pub const SELF_CLOSE: &str = "_sh.uniji/self/close";
+    /// Send a message to another session, under the authority of a token.
+    pub const SELF_SEND: &str = "_sh.uniji/self/send";
+}
+
+/// The capabilities, under `capabilities._meta`, that announce [`method`].
+pub mod key {
+    /// The daemon serves [`super::method::SHUTDOWN`].
+    pub const SHUTDOWN: &str = "sh.uniji/shutdown";
+    /// The daemon serves the eight `_sh.uniji/self/*` methods.
+    pub const SESSION_TOOLS: &str = "sh.uniji/sessionTools";
+}
+
+/// The member of `initialize`'s `sh.uniji/initialize` naming the [`Profile`].
+pub const PROFILE_MEMBER: &str = "profile";
+
+/// What a connection says it is: which methods it is served, which notifications reach it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Profile {
+    /// A program a person uses, or any ACP client.
+    Client,
+    /// The connection the daemon's own tools and plugins use.
+    Trusted,
+}
+
+impl Profile {
+    /// The profile `initialize` declares. Read as a member on its own, so an absent or
+    /// undecodable one is a client and leaves the protocol's members to read as they are.
+    #[must_use]
+    pub fn declared(initialize: &InitializeRequest) -> Self {
+        meta::member(
+            initialize.meta.as_ref(),
+            meta::key::INITIALIZE,
+            PROFILE_MEMBER,
+        )
+        .and_then(|value| Self::deserialize(value).ok())
+        .unwrap_or(Self::Client)
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Client => "client",
+            Self::Trusted => "trusted",
+        }
+    }
+}
+
+/// A Uniji peer's `initialize`, declaring `profile`.
+#[must_use]
+pub fn initialize_as(info: Implementation, profile: Profile) -> InitializeRequest {
+    let mut request = InitializeRequest::uniji_client(info);
+    if let Some(members) = request
+        .meta
+        .as_mut()
+        .and_then(|held| held.get_mut(meta::key::INITIALIZE))
+        .and_then(Value::as_object_mut)
+    {
+        members.insert(PROFILE_MEMBER.to_string(), Value::from(profile.name()));
+    }
+    request
+}
+
+const TRUSTED_GRANTED: [&str; 26] = [
+    protocol::INITIALIZE,
+    protocol::LIST_SESSIONS,
+    protocol::NEW_SESSION,
+    protocol::SESSION_OPTIONS,
+    protocol::OPEN_SESSION,
+    protocol::PAGE,
+    protocol::PROMPT,
+    protocol::FILE_UPLOAD,
+    protocol::FILE_FETCH,
+    protocol::PERMISSION_RESPOND,
+    protocol::ELICITATION_RESPOND,
+    protocol::SET_TITLE,
+    protocol::FORK,
+    protocol::RESUME,
+    method::SELF_ARCHIVE,
+    method::SELF_NEEDS_USER,
+    method::SELF_SET_TITLE,
+    method::SELF_FORK,
+    method::SELF_START,
+    method::SELF_LIST,
+    method::SELF_CLOSE,
+    method::SELF_SEND,
+    protocol::SET_CONFIG_OPTION,
+    protocol::SUBSCRIBE,
+    protocol::LIST_DIRECTORY,
+    protocol::LIST_AGENTS,
+];
+
+const OWN: [&str; 9] = [
+    method::SHUTDOWN,
+    method::SELF_ARCHIVE,
+    method::SELF_NEEDS_USER,
+    method::SELF_SET_TITLE,
+    method::SELF_FORK,
+    method::SELF_START,
+    method::SELF_LIST,
+    method::SELF_CLOSE,
+    method::SELF_SEND,
+];
+
+/// Whether `method` is one only the daemon serves.
+#[must_use]
+pub fn owns(method: &str) -> bool {
+    OWN.contains(&method)
+}
+
+/// Whether `profile` is granted `method`. A method nobody defines is granted to a client,
+/// whose dispatch answers that it is unknown.
+#[must_use]
+pub fn granted(profile: Profile, method: &str) -> bool {
+    match profile {
+        Profile::Client => true,
+        Profile::Trusted => TRUSTED_GRANTED.contains(&method),
+    }
+}
+
+/// What a method [`granted`] withholds is refused with: a method nobody defines is unknown
+/// to every profile.
+#[must_use]
+pub fn withheld(method: &str) -> RpcError {
+    if protocol::ALL.contains(&method) || OWN.contains(&method) {
+        refused_to(Profile::Trusted, method)
+    } else {
+        RpcError::method_not_found(method)
+    }
+}
+
+/// `-31009`: a method that exists, and that `profile` is not granted.
+#[must_use]
+pub fn refused_to(profile: Profile, method: &str) -> RpcError {
+    RpcError::new(
+        error_code::METHOD_NOT_GRANTED,
+        format!(
+            "{method} is not granted to the `{}` profile",
+            profile.name()
+        ),
+    )
+}
+
+/// The `_meta` key of the daemon's own members on `session/new` and on its rows, beside the
+/// protocol's.
+pub const SESSION_KEY: &str = "sh.uniji/daemon";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct DaemonSession {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    scripted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+}
+
+/// Asks for a session a program starts rather than a person in a client.
+#[must_use]
+pub fn scripted(mut request: NewSessionRequest) -> NewSessionRequest {
+    meta::put(
+        &mut request.meta,
+        SESSION_KEY,
+        &DaemonSession {
+            scripted: true,
+            ..DaemonSession::default()
+        },
+    );
+    request
+}
+
+/// Names the session at creation, as a person names it, so its first
+/// `session_changed` already carries the title. `None` leaves the request as it is.
+#[must_use]
+pub fn titled(mut request: NewSessionRequest, title: Option<String>) -> NewSessionRequest {
+    if let Some(title) = title {
+        meta::update::<DaemonSession>(&mut request.meta, SESSION_KEY, |held| {
+            held.title = Some(title);
+        });
+    }
+    request
+}
+
+/// Absent or `null` is none.
+///
+/// # Errors
+///
+/// When the title is there but is not a string.
+pub fn asked_title(request: &NewSessionRequest) -> serde_json::Result<Option<String>> {
+    meta::member(request.meta.as_ref(), SESSION_KEY, "title")
+        .map_or(Ok(None), |title| serde_json::from_value(title.clone()))
+}
+
+/// Absent or undecodable is false.
+#[must_use]
+pub fn asks_scripted(request: &NewSessionRequest) -> bool {
+    meta::get::<DaemonSession>(request.meta.as_ref(), SESSION_KEY).is_some_and(|held| held.scripted)
+}
+
+fn mark(row: &mut SessionInfo, change: impl FnOnce(&mut DaemonSession)) {
+    let mut held = row
+        .extension::<DaemonSession>(SESSION_KEY)
+        .unwrap_or_default();
+    change(&mut held);
+    row.set_extension(SESSION_KEY, &held);
+}
+
+/// Says on `row` that a program started its session.
+pub fn mark_scripted(row: &mut SessionInfo) {
+    mark(row, |held| held.scripted = true);
+}
+
+/// Says on `row` which session's agent started its session.
+pub fn mark_parent(row: &mut SessionInfo, parent: SessionId) {
+    mark(row, |held| held.parent = Some(parent));
+}
+
+/// The session whose agent started `row`'s, when one did.
+#[must_use]
+pub fn parent_of(row: &SessionInfo) -> Option<SessionId> {
+    row.extension::<DaemonSession>(SESSION_KEY)
+        .and_then(|held| held.parent)
+}
+
+/// Absent or undecodable is false.
+#[must_use]
+pub fn is_scripted(row: &SessionInfo) -> bool {
+    row.extension::<DaemonSession>(SESSION_KEY)
+        .is_some_and(|held| held.scripted)
+}
+
+/// `_sh.uniji/self/archive`'s params: an agent asks for its session to be archived
+/// once its running turn ends normally.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveSelfRequest {
+    /// The token bound to the calling session.
+    pub token: String,
+    /// Another session to archive at once. Absent, or naming the calling session, archives the
+    /// caller as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+}
+
+/// What became of an agent's request to archive its session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+// `Other` already keeps every outcome this version does not know.
+#[allow(clippy::exhaustive_enums)]
+pub enum ArchiveSelfOutcome {
+    /// A turn is running or queued: the session archives once its turn ends normally.
+    Armed,
+    /// No turn was running: the session is archived.
+    Archived,
+    /// An outcome this build does not know, kept as received. Read as neither.
+    #[serde(untagged)]
+    Other(String),
+}
+
+/// The answer to `_sh.uniji/self/archive`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveSelfResponse {
+    /// What became of the request.
+    pub outcome: ArchiveSelfOutcome,
+}
+
+/// `_sh.uniji/self/needs_user`'s params: an agent says nothing moves until a person acts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NeedsUserRequest {
+    /// The token bound to the calling session.
+    pub token: String,
+    /// What a person has to do, one line of 1 to 200 characters.
+    pub reason: String,
+}
+
+/// The answer to `_sh.uniji/self/needs_user`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeedsUserResponse {}
+
+/// `_sh.uniji/self/set_title`'s params: the session a token is bound to names itself, as a
+/// person's `session/set_title` would. Answered with the title stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSelfTitleRequest {
+    /// The token bound to the calling session.
+    pub token: String,
+    /// The title, checked as `session/set_title` checks one.
+    pub title: String,
+}
+
+/// `_sh.uniji/self/fork`'s params: the session a token is bound to is forked. Answered as
+/// `session/fork` is, with the fork's id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkSelfRequest {
+    /// The token bound to the calling session.
+    pub token: String,
+    /// The fork's title, checked as `session/set_title` checks one, before anything is
+    /// forked. Kept as a title a person gave.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// `_sh.uniji/self/start`'s params: the session a token is bound to starts another, recorded as
+/// its parent. Answered as `session/new` is, with the new session's id.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartSelfRequest {
+    /// The token bound to the calling session.
+    pub token: String,
+    /// The agent, by the name `sh.uniji/agents` declares; absent is the daemon's default.
+    #[serde(default, rename = "agent", skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
+    /// Where the session runs, or the repository a worktree is cut from; absent is the
+    /// calling session's directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Runs the session in a new worktree of the repository holding `cwd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<bool>,
+    /// The new session's title, checked as `session/set_title` checks one, before anything is
+    /// started. Kept as a title a person gave.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Sent as the new session's first prompt, without waiting for its turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// Starting values, as `session/new`'s; one the session does not hold refuses the start
+    /// and leaves no session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_options: Vec<uniji_protocol::session_options::InitialSessionConfigOption>,
+    /// Starts the session unattended, as `session/new`'s `unattended` does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unattended: Option<bool>,
+}
+
+/// `_sh.uniji/self/list`'s params: every session the daemon holds, for a token still bound.
+/// Answered as `session/list` is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListSelfRequest {
+    /// The token bound to the calling session.
+    pub token: String,
+    /// Includes archived sessions; absent or false leaves them out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
+}
+
+/// `_sh.uniji/self/close`'s params: a session closed, as `session/close` closes it, for a token
+/// still bound. Answered as `session/close` is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloseSelfRequest {
+    /// The token bound to the calling session.
+    pub token: String,
+    /// The session to close, any the daemon holds.
+    pub session_id: SessionId,
+}
+
+/// `_sh.uniji/self/send`'s params: a message to another session, as its next prompt naming the
+/// caller as its sender, for a token still bound.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendSelfRequest {
+    /// The token bound to the calling session.
+    pub token: String,
+    /// The session to send to: any unarchived one the daemon holds, except the caller.
+    pub session_id: SessionId,
+    /// What the recipient's agent reads, after a line naming the caller.
+    pub message: String,
+}
+
+/// `_sh.uniji/self/send`'s result, answered once the message is accepted, before its turn runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendSelfResponse {
+    /// A turn was running on the recipient, so the message waits behind it.
+    pub queued: bool,
+}
+
+/// `_sh.uniji/shutdown`'s result, written before the daemon stops.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShutdownResponse {}
+
+/// A method only the daemon serves, decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DaemonRequest {
+    /// The calling session archives once its turn ends.
+    ArchiveSelf(ArchiveSelfRequest),
+    /// The calling session waits on a person.
+    NeedsUser(NeedsUserRequest),
+    /// The calling session titles itself.
+    SetSelfTitle(SetSelfTitleRequest),
+    /// The calling session forks.
+    ForkSelf(ForkSelfRequest),
+    /// The calling session starts another, as its parent.
+    StartSelf(StartSelfRequest),
+    /// The calling session lists every session.
+    ListSelf(ListSelfRequest),
+    /// The calling session closes a session.
+    CloseSelf(CloseSelfRequest),
+    /// The calling session messages another.
+    SendSelf(SendSelfRequest),
+    /// The daemon stops.
+    Shutdown,
+}
+
+impl DaemonRequest {
+    /// # Errors
+    ///
+    /// `METHOD_NOT_FOUND` for a method the daemon does not own, and `INVALID_PARAMS` for
+    /// params that do not decode.
+    pub fn decode(method_name: &str, params: Value) -> Result<Self, RpcError> {
+        fn params_of<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, RpcError> {
+            serde_json::from_value(params)
+                .map_err(|error| RpcError::invalid_params(error.to_string()))
+        }
+        match method_name {
+            method::SELF_ARCHIVE => params_of(params).map(Self::ArchiveSelf),
+            method::SELF_NEEDS_USER => params_of(params).map(Self::NeedsUser),
+            method::SELF_SET_TITLE => params_of(params).map(Self::SetSelfTitle),
+            method::SELF_FORK => params_of(params).map(Self::ForkSelf),
+            method::SELF_START => params_of(params).map(Self::StartSelf),
+            method::SELF_LIST => params_of(params).map(Self::ListSelf),
+            method::SELF_CLOSE => params_of(params).map(Self::CloseSelf),
+            method::SELF_SEND => params_of(params).map(Self::SendSelf),
+            method::SHUTDOWN => Ok(Self::Shutdown),
+            unknown => Err(RpcError::method_not_found(unknown)),
+        }
+    }
+
+    /// The method name this request is sent as.
+    #[must_use]
+    pub fn method(&self) -> &'static str {
+        match self {
+            Self::ArchiveSelf(_) => method::SELF_ARCHIVE,
+            Self::NeedsUser(_) => method::SELF_NEEDS_USER,
+            Self::SetSelfTitle(_) => method::SELF_SET_TITLE,
+            Self::ForkSelf(_) => method::SELF_FORK,
+            Self::StartSelf(_) => method::SELF_START,
+            Self::ListSelf(_) => method::SELF_LIST,
+            Self::CloseSelf(_) => method::SELF_CLOSE,
+            Self::SendSelf(_) => method::SELF_SEND,
+            Self::Shutdown => method::SHUTDOWN,
+        }
+    }
+
+    /// The params this request is sent with.
+    #[must_use]
+    pub fn params(&self) -> Value {
+        let encoded = match self {
+            Self::ArchiveSelf(params) => serde_json::to_value(params),
+            Self::NeedsUser(params) => serde_json::to_value(params),
+            Self::SetSelfTitle(params) => serde_json::to_value(params),
+            Self::ForkSelf(params) => serde_json::to_value(params),
+            Self::StartSelf(params) => serde_json::to_value(params),
+            Self::ListSelf(params) => serde_json::to_value(params),
+            Self::CloseSelf(params) => serde_json::to_value(params),
+            Self::SendSelf(params) => serde_json::to_value(params),
+            Self::Shutdown => Ok(Value::Null),
+        };
+        encoded.unwrap_or(Value::Null)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn scripted_sits_under_the_daemons_key() {
+        let asked = scripted(NewSessionRequest::default());
+        assert_eq!(
+            serde_json::to_value(&asked).expect("serializes")["_meta"],
+            json!({"sh.uniji/daemon": {"scripted": true}})
+        );
+        assert!(asks_scripted(&asked));
+        assert!(!asks_scripted(&NewSessionRequest::default()));
+
+        let mut row: SessionInfo = serde_json::from_value(json!({
+            "sessionId": "s", "title": "t", "cwd": null,
+            "_meta": {"sh.uniji/session": {
+                "agent": "a", "createdAt": 1, "state": "idle",
+                "lastError": null, "headline": null, "capabilities": {},
+                "promptCapabilities": {}, "archivedAt": null, "usage": null,
+                "account": null, "settings": null, "checkout": null,
+                "lastPromptAt": null, "turnStartedAt": null, "agentSessionId": null,
+            }},
+        }))
+        .expect("a row");
+        assert!(!is_scripted(&row));
+        mark_scripted(&mut row);
+        let written = serde_json::to_value(&row).expect("serializes");
+        assert_eq!(
+            written["_meta"]["sh.uniji/daemon"],
+            json!({"scripted": true})
+        );
+        assert!(
+            written["_meta"]["sh.uniji/session"]
+                .get("scripted")
+                .is_none()
+        );
+        assert!(is_scripted(
+            &serde_json::from_value(written).expect("reads back")
+        ));
+    }
+
+    #[test]
+    fn a_parent_sits_beside_scripted_under_the_daemons_key() {
+        let mut row: SessionInfo = serde_json::from_value(json!({
+            "sessionId": "s", "title": "t", "cwd": null,
+            "_meta": {"sh.uniji/session": {
+                "agent": "a", "createdAt": 1, "state": "idle",
+                "lastError": null, "headline": null, "capabilities": {},
+                "promptCapabilities": {}, "archivedAt": null, "usage": null,
+                "account": null, "settings": null, "checkout": null,
+                "lastPromptAt": null, "turnStartedAt": null, "agentSessionId": null,
+            }},
+        }))
+        .expect("a row");
+        assert_eq!(parent_of(&row), None);
+
+        mark_scripted(&mut row);
+        mark_parent(&mut row, "p".to_string());
+
+        let written = serde_json::to_value(&row).expect("serializes");
+        assert_eq!(
+            written["_meta"]["sh.uniji/daemon"],
+            json!({"scripted": true, "parent": "p"})
+        );
+        assert!(written["_meta"]["sh.uniji/session"].get("parent").is_none());
+        let read: SessionInfo = serde_json::from_value(written).expect("reads back");
+        assert_eq!(parent_of(&read).as_deref(), Some("p"));
+        assert!(is_scripted(&read));
+    }
+
+    #[test]
+    fn an_archive_outcome_is_a_string_and_an_unknown_one_is_kept() {
+        for (wire, outcome) in [
+            ("armed", ArchiveSelfOutcome::Armed),
+            ("archived", ArchiveSelfOutcome::Archived),
+            ("held", ArchiveSelfOutcome::Other("held".to_string())),
+        ] {
+            let answer = ArchiveSelfResponse { outcome };
+            let encoded = serde_json::to_value(&answer).expect("encodes");
+            assert_eq!(encoded, json!({"outcome": wire}));
+            let decoded: ArchiveSelfResponse = serde_json::from_value(encoded).expect("decodes");
+            assert_eq!(decoded, answer);
+        }
+    }
+
+    #[test]
+    fn a_profile_is_read_beside_the_protocols_members() {
+        let trusted = initialize_as(Implementation::new("t", "0"), Profile::Trusted);
+        assert_eq!(Profile::declared(&trusted), Profile::Trusted);
+        assert!(trusted.declares_uniji());
+
+        let plain = InitializeRequest::uniji_client(Implementation::new("t", "0"));
+        assert_eq!(Profile::declared(&plain), Profile::Client);
+
+        let odd: InitializeRequest = serde_json::from_value(json!({
+            "protocolVersion": 2,
+            "info": {"name": "t", "version": "0"},
+            "_meta": {"sh.uniji/initialize": {"profile": "operator", "version": "0.1.0"}},
+        }))
+        .expect("decodes");
+        assert_eq!(Profile::declared(&odd), Profile::Client);
+        assert!(odd.declares_uniji());
+    }
+
+    #[test]
+    fn the_trusted_profile_is_refused_twelve_client_methods_and_no_other() {
+        let mut expected = vec![
+            protocol::ARCHIVE,
+            protocol::CLOSE,
+            protocol::DELETE,
+            protocol::LIST_ACCOUNTS,
+            protocol::MARK_READ,
+            protocol::PUSH_REGISTER,
+            protocol::REWIND,
+            protocol::SET_MARK,
+            protocol::TERMINAL_CANCEL,
+            protocol::TOOL_CALL_CANCEL,
+            protocol::UNARCHIVE,
+            method::SHUTDOWN,
+        ];
+        let mut refused: Vec<&str> = protocol::ALL
+            .iter()
+            .chain(OWN.iter())
+            .copied()
+            .filter(|name| !granted(Profile::Trusted, name))
+            .collect();
+        expected.sort_unstable();
+        refused.sort_unstable();
+        assert_eq!(refused, expected);
+        for name in refused {
+            assert!(granted(Profile::Client, name), "{name}");
+            assert_eq!(
+                withheld(name).code,
+                error_code::METHOD_NOT_GRANTED,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_method_nobody_defines_is_unknown_to_the_trusted_profile() {
+        assert!(!granted(Profile::Trusted, "_sh.uniji/made/up"));
+        assert_eq!(
+            withheld("_sh.uniji/made/up").code,
+            error_code::METHOD_NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn a_daemon_request_round_trips_through_its_method_and_params() {
+        for request in [
+            DaemonRequest::ForkSelf(ForkSelfRequest {
+                token: "tok".to_string(),
+                title: Some("t".to_string()),
+            }),
+            DaemonRequest::SendSelf(SendSelfRequest {
+                token: "tok".to_string(),
+                session_id: "s:1".to_string(),
+                message: "hi".to_string(),
+            }),
+        ] {
+            let decoded =
+                DaemonRequest::decode(request.method(), request.params()).expect("decodes");
+            assert_eq!(decoded, request);
+        }
+        assert!(!owns(protocol::FORK));
+        assert!(DaemonRequest::decode(protocol::FORK, Value::Null).is_err());
+    }
+}

@@ -1,0 +1,44 @@
+{
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "s1",
+    "update": {
+      "sessionUpdate": "_sh.uniji/permission",
+      "permissionId": "p1",
+      "title": "Write file",
+      "description": "a",
+      "options": [
+        {
+          "optionId": "allow",
+          "name": "Allow",
+          "kind": "allow_once"
+        }
+      ],
+      "_meta": {
+        "vendor": {
+          "trace": "t-1"
+        }
+      },
+      "outcome": {
+        "outcome": "selected",
+        "optionId": "allow"
+      },
+      "requestedAt": 1700000000000,
+      "decidedAt": 1700000002000
+    },
+    "_meta": {
+      "sh.uniji/seq": {
+        "seq": 8,
+        "topic": "session:s1"
+      },
+      "sh.uniji/entry": {
+        "id": 8,
+        "op": "add",
+        "turn": 0,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0
+      }
+    }
+  }
+}

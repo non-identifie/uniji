@@ -1,0 +1,32 @@
+# The thinking level a model's vendor recommends, for a model whose backend
+# names none.
+#
+# Compiled into the binary. Each entry cites the page it was read from and the
+# date it was read; a vendor revises this advice with each model, so re-read the
+# page rather than trusting an old date. Uniji's sessions are agentic coding, so
+# where a page splits its advice by workload, that workload's level is the one
+# kept here.
+
+[[model]]
+id = "claude-fable-5-2"
+level = "high"
+source = "https://platform.claude.com/docs/en/build-with-claude/effort#recommended-effort-levels-for-claude-fable-5-2"
+read = "2026-11-11"
+
+[[model]]
+id = "claude-fable-5-1"
+level = "high"
+source = "https://platform.claude.com/docs/en/build-with-claude/effort#recommended-effort-levels-for-claude-fable-5-1"
+read = "2026-10-24"
+
+[[model]]
+id = "claude-opus-5-5"
+level = "medium"
+source = "https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-opus-5-5#calibrate-effort"
+read = "2026-10-24"
+
+[[model]]
+id = "claude-sonnet-5-5"
+level = "medium"
+source = "https://platform.claude.com/docs/en/build-with-claude/effort#recommended-effort-levels-for-claude-sonnet-5-5"
+read = "2026-10-24"

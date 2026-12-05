@@ -1,0 +1,389 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ConfigCheck",
+  "description": "The configuration's own tables and keys sit beside `file`, `present`, `unknownKeys` and `unservedServers`.",
+  "type": "object",
+  "properties": {
+    "file": {
+      "type": "string"
+    },
+    "present": {
+      "description": "Without the file, Uniji's defaults apply.",
+      "type": "boolean"
+    },
+    "sessions": {
+      "description": "What a session gets when it names nothing.",
+      "$ref": "#/$defs/Sessions",
+      "default": {
+        "agent": null,
+        "server": null
+      }
+    },
+    "agents": {
+      "description": "The agents Uniji runs, keyed by id, one `[agents.<id>]` table each;\n`uniji agent add` writes them.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/UserAgent"
+      },
+      "default": {}
+    },
+    "files": {
+      "description": "What the daemon lets a client browse and fetch.",
+      "$ref": "#/$defs/Files",
+      "default": {
+        "roots": []
+      }
+    },
+    "worktrees": {
+      "description": "The daemon's session worktrees.",
+      "$ref": "#/$defs/Worktrees",
+      "default": {
+        "exclude-from-backups": false,
+        "idle-process-grace-minutes": 60
+      }
+    },
+    "listener": {
+      "description": "Serving the Uniji protocol over WebSocket.",
+      "$ref": "#/$defs/Listener",
+      "default": {
+        "address": null
+      }
+    },
+    "redaction": {
+      "description": "What the daemon blanks out of an agent's own text.",
+      "$ref": "#/$defs/Redaction",
+      "default": {
+        "agent-stderr": true
+      }
+    },
+    "servers": {
+      "description": "The servers this machine's clients connect to, keyed by id; `uniji\nserver add` writes them.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/UserServer"
+      },
+      "default": {}
+    },
+    "terminal": {
+      "description": "How the terminal client draws.",
+      "$ref": "#/$defs/Terminal",
+      "default": {
+        "glyphs": "auto",
+        "notifications": "all",
+        "session-list": "drawer"
+      }
+    },
+    "tools": {
+      "description": "The built-in MCP servers, one `[tools.<server>]` table each. Every\nserver is on unless its table turns it off.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/UserTool"
+      },
+      "default": {},
+      "x-entry": "server"
+    },
+    "unknownKeys": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "unservedServers": {
+      "description": "The `servers` ids whose kind this build does not connect to.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "required": [
+    "file",
+    "present",
+    "unknownKeys",
+    "unservedServers"
+  ],
+  "$defs": {
+    "Sessions": {
+      "description": "`[sessions]`: what a session gets when it names nothing.",
+      "type": "object",
+      "properties": {
+        "agent": {
+          "description": "The agent a session gets when it names none. May be left out when\none agent is declared; required with several, since the order of the\n`[agents]` tables decides nothing.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "x-read-by": "daemon, client"
+        },
+        "server": {
+          "description": "The server a client connects to when `--server` names none. Absent,\na client uses this instance's local daemon.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "x-read-by": "client"
+        }
+      }
+    },
+    "UserAgent": {
+      "description": "One agent as the file declares it, under `[agents.<id>]`: what `uniji\nagent add` writes.",
+      "type": "object",
+      "properties": {
+        "command": {
+          "description": "The full command line that starts the agent, split as a POSIX shell splits words.",
+          "type": "string",
+          "x-read-by": "daemon, client"
+        },
+        "name": {
+          "description": "The name shown wherever a person picks between agents. Falls back to\nthe id.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-read-by": "daemon, client"
+        },
+        "description": {
+          "description": "What the agent is. Falls back to the id.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-read-by": "daemon, client"
+        },
+        "session-meta": {
+          "description": "A table sent unread as `_meta` on every `session/new` to this agent;\nthe agent's own docs say what it reads (claude-agent-acp:\n`claudeCode.options`).",
+          "x-read-by": "daemon"
+        },
+        "force-prompt-suggestions": {
+          "description": "Sets `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=true` in the agent's\nenvironment, so claude-agent-acp suggests a next prompt even while the\naccount nears its rate limit. Other agents ignore the variable.",
+          "type": "boolean",
+          "default": true,
+          "x-read-by": "daemon",
+          "x-experimental": true
+        }
+      },
+      "required": [
+        "command"
+      ]
+    },
+    "Files": {
+      "description": "`[files]`: what the daemon lets a client browse and fetch.",
+      "type": "object",
+      "properties": {
+        "roots": {
+          "description": "The absolute paths a client may browse, and no others. Left out, the\ndaemon's working directory is the one root.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "x-default-text": "the daemon's working directory",
+          "x-read-by": "daemon"
+        }
+      }
+    },
+    "Worktrees": {
+      "description": "`[worktrees]`: the daemon's session worktrees.",
+      "type": "object",
+      "properties": {
+        "exclude-from-backups": {
+          "description": "Whether Time Machine skips the daemon's worktree root. Off by default, because\na live worktree's uncommitted changes are often their only copy.",
+          "type": "boolean",
+          "default": false,
+          "x-read-by": "daemon"
+        },
+        "idle-process-grace-minutes": {
+          "description": "How long after a session is archived a process that only has its working\ndirectory in the session's worktree still keeps it, in minutes. Past it, the\ntree is removed under the process, which runs on.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 60,
+          "x-read-by": "daemon"
+        }
+      }
+    },
+    "Listener": {
+      "description": "`[listener]`: serving the Uniji protocol over WebSocket.",
+      "type": "object",
+      "properties": {
+        "address": {
+          "description": "Where the daemon serves the Uniji protocol over WebSocket, as `PORT` or\n`HOST:PORT`; a bare port binds loopback only. Absent, there is no\nlistener. `--listen` wins over it.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "x-read-by": "daemon"
+        }
+      }
+    },
+    "Redaction": {
+      "description": "`[redaction]`: what the daemon blanks out of an agent's own text.",
+      "type": "object",
+      "properties": {
+        "agent-stderr": {
+          "description": "Whether the daemon blanks tokens a vendor prefix marks as credentials (`sk-`,\n`ghp_`, `github_pat_`, `xoxb-`, `AKIA`, `AIza`, JWTs) out of agent stderr before\nany client or log sees it. Nothing else is touched; `false` passes stderr through.",
+          "type": "boolean",
+          "default": true,
+          "x-read-by": "daemon"
+        }
+      }
+    },
+    "UserServer": {
+      "description": "The servers this machine's clients connect to, not what its own daemon\nruns: that is `[agents]`.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "What answers at the address.",
+          "$ref": "#/$defs/ServerKind",
+          "x-read-by": "client"
+        },
+        "address": {
+          "description": "Where it answers: `ws://` or `wss://` for `uniji`, anything `ssh` takes\nas a destination for `ssh` (a `Host` alias, `user@host` or\n`ssh://user@host:2222`), and the server's host for any other kind.",
+          "type": "string",
+          "x-read-by": "client"
+        },
+        "name": {
+          "description": "The name a client lists it under. Falls back to the id.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-read-by": "client"
+        },
+        "username": {
+          "description": "The login, for a server that signs in with a password.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-read-by": "client"
+        },
+        "command": {
+          "description": "The `uniji` binary on the host, for `ssh`: a non-interactive login's\n`PATH` often leaves out `~/.local/bin`. Defaults to `uniji`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-read-by": "client"
+        },
+        "instance": {
+          "description": "The instance to reach on the host, for `ssh`. Absent reaches its\ndefault instance.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-read-by": "client"
+        },
+        "off": {
+          "description": "Kept in the file but not connected to.",
+          "type": "boolean",
+          "default": false,
+          "x-read-by": "client"
+        }
+      },
+      "required": [
+        "kind",
+        "address"
+      ]
+    },
+    "ServerKind": {
+      "description": "What answers at a server's address; a build lists the kinds it connects to.",
+      "type": "string",
+      "pattern": "^[a-z0-9-]+$"
+    },
+    "Terminal": {
+      "description": "`[terminal]`: how the terminal client draws.",
+      "type": "object",
+      "properties": {
+        "glyphs": {
+          "description": "The marks a row leads with: `plain`, `extended`, or `auto`, which takes\n`extended` only on a terminal that ships the symbols and says which it is.",
+          "$ref": "#/$defs/Glyphs",
+          "default": "auto",
+          "x-read-by": "client"
+        },
+        "notifications": {
+          "description": "What a session that starts to need its reader raises while the terminal\nlacks focus: `off`, `bell`, or `all`, the bell and the terminal's\nnotification (OSC 9).",
+          "$ref": "#/$defs/Notifications",
+          "default": "all",
+          "x-read-by": "client"
+        },
+        "session-list": {
+          "description": "Whether the session list sits beside a session: `drawer`, open only\nwhile it is asked for, or `pinned`, beside the transcript wherever the\nwindow holds both. *Pin session list* writes it.",
+          "$ref": "#/$defs/SessionList",
+          "default": "drawer",
+          "x-read-by": "client"
+        }
+      }
+    },
+    "Glyphs": {
+      "description": "Which set of marks leads a row in the terminal client.",
+      "oneOf": [
+        {
+          "description": "Characters every monospace font carries.",
+          "type": "string",
+          "const": "plain"
+        },
+        {
+          "description": "Nerd Font symbols, which the terminal's font must carry.",
+          "type": "string",
+          "const": "extended"
+        },
+        {
+          "description": "`extended` on a terminal known to ship the symbols itself, `plain` everywhere else.",
+          "type": "string",
+          "const": "auto"
+        }
+      ]
+    },
+    "Notifications": {
+      "description": "What the terminal client raises when a session starts to need its reader\nwhile the terminal lacks focus.",
+      "oneOf": [
+        {
+          "description": "Nothing.",
+          "type": "string",
+          "const": "off"
+        },
+        {
+          "description": "The bell.",
+          "type": "string",
+          "const": "bell"
+        },
+        {
+          "description": "The bell and the terminal's notification.",
+          "type": "string",
+          "const": "all"
+        }
+      ]
+    },
+    "SessionList": {
+      "description": "Whether the terminal client's session list sits beside a session.",
+      "oneOf": [
+        {
+          "description": "Open only while it is asked for.",
+          "type": "string",
+          "const": "drawer"
+        },
+        {
+          "description": "Beside the transcript wherever the window holds both.",
+          "type": "string",
+          "const": "pinned"
+        }
+      ]
+    },
+    "UserTool": {
+      "description": "One of the MCP servers the daemon hands a session, under `[tools.<server>]`,\nkeyed by the server's name.",
+      "type": "object",
+      "properties": {
+        "off": {
+          "description": "Turns the server off: no session is handed it, and the daemon does not\nadvertise what it serves.",
+          "type": "boolean",
+          "default": false,
+          "x-read-by": "daemon"
+        }
+      }
+    }
+  }
+}

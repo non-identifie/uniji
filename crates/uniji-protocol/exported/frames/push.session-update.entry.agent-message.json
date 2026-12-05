@@ -1,0 +1,65 @@
+{
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "s1",
+    "update": {
+      "sessionUpdate": "agent_message",
+      "messageId": "agent_message-1",
+      "content": [
+        {
+          "type": "text",
+          "text": "`src/lib.rs:12`, `README.md`, [setup](docs/Setup.md#install), 0a1b2c3d, [notes](notes://open?note=Setup)"
+        }
+      ],
+      "_meta": {
+        "sh.uniji/message": {
+          "links": [
+            {
+              "start": 1,
+              "end": 14,
+              "uri": "uniji://file/work/app/src/lib.rs",
+              "line": 12
+            },
+            {
+              "start": 18,
+              "end": 27,
+              "uri": "uniji://file/work/app/README.md"
+            },
+            {
+              "start": 31,
+              "end": 36,
+              "uri": "uniji://file/work/app/docs/Setup.md",
+              "heading": "install"
+            },
+            {
+              "start": 80,
+              "end": 103,
+              "uri": "uniji://file/work/app/docs/Setup.md"
+            }
+          ],
+          "sessionLinks": [
+            {
+              "start": 62,
+              "end": 70,
+              "sessionId": "agent:1:0a1b2c3d-0000-4000-8000-000000000000"
+            }
+          ]
+        }
+      }
+    },
+    "_meta": {
+      "sh.uniji/seq": {
+        "seq": 2,
+        "topic": "session:s1"
+      },
+      "sh.uniji/entry": {
+        "id": 2,
+        "op": "add",
+        "turn": 0,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0
+      }
+    }
+  }
+}

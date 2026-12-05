@@ -1,0 +1,4034 @@
+{
+  "$defs": {
+    "Account": {
+      "description": "One account's whole state. A later one with the same\n`accountId` replaces it whole.",
+      "properties": {
+        "accountId": {
+          "description": "Opaque, and stable for as long as the login stays the same.",
+          "type": "string"
+        },
+        "agents": {
+          "description": "The agents whose sessions draw on this account, each spelled as a\nsession row's `agent`. Empty when the server cannot say.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "login": {
+          "description": "Who the account is, as the provider names it, whole or masked. Can be a\nperson's email address, so a server may leave it out.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "observedAt": {
+          "description": "Unix epoch milliseconds of the server's last read from its source.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "plan": {
+          "description": "The plan's display name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "description": "The id of the provider whose plan this is.",
+          "type": "string"
+        },
+        "providerName": {
+          "description": "The provider's display name.",
+          "type": "string"
+        },
+        "report": {
+          "$ref": "#/$defs/AccountReport",
+          "description": "What the last read found."
+        }
+      },
+      "required": [
+        "accountId",
+        "provider",
+        "providerName",
+        "agents",
+        "observedAt",
+        "report"
+      ],
+      "type": "object"
+    },
+    "AccountChangedNotification": {
+      "description": "`_sh.uniji/account/changed`: an account, as it now stands.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SequencedMeta"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Uniji's members, absent on a notification that carries none."
+        },
+        "account": {
+          "$ref": "#/$defs/Account",
+          "description": "The account's whole current state."
+        }
+      },
+      "required": [
+        "account"
+      ],
+      "type": "object"
+    },
+    "AccountListResponse": {
+      "description": "`_sh.uniji/account/list`: every account the server knows.",
+      "properties": {
+        "accounts": {
+          "description": "The accounts, whole; empty when the server knows none.",
+          "items": {
+            "$ref": "#/$defs/Account"
+          },
+          "type": "array"
+        },
+        "seq": {
+          "description": "The place on the `accounts` topic the list reflects.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "accounts",
+        "seq"
+      ],
+      "type": "object"
+    },
+    "AccountRemovedNotification": {
+      "description": "A login that is gone, unlike an `unavailable` report.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SequencedMeta"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Uniji's members, absent on a notification that carries none."
+        },
+        "accountId": {
+          "description": "The account that is gone.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "accountId"
+      ],
+      "type": "object"
+    },
+    "AccountReport": {
+      "description": "What a read of an account found, keyed on `status`.",
+      "oneOf": [
+        {
+          "description": "The account was read.",
+          "properties": {
+            "balances": {
+              "description": "The quantities; may be empty.",
+              "items": {
+                "$ref": "#/$defs/UsageBalance"
+              },
+              "type": "array"
+            },
+            "status": {
+              "const": "available",
+              "type": "string"
+            },
+            "windows": {
+              "description": "The shares of an allowance that reset; may be empty.",
+              "items": {
+                "$ref": "#/$defs/UsageWindow"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "status",
+            "windows",
+            "balances"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A login that still exists but cannot be read.",
+          "properties": {
+            "reason": {
+              "$ref": "#/$defs/UnavailableReason",
+              "description": "Why it cannot be read."
+            },
+            "status": {
+              "const": "unavailable",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The read itself failed.",
+          "properties": {
+            "message": {
+              "description": "What failed, for a developer.",
+              "type": "string"
+            },
+            "status": {
+              "const": "error",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "message"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "AccountsCapability": {
+      "description": "Account reporting, under [`key::ACCOUNTS`].",
+      "properties": {
+        "role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AccountsRole"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Absent on a server reporting the logins its own sessions run under."
+        }
+      },
+      "type": "object"
+    },
+    "AccountsRole": {
+      "anyOf": [
+        {
+          "const": "usage",
+          "description": "Serves accounts and no sessions; an account from a server that runs sessions wins over its\nfor the same provider.",
+          "type": "string"
+        },
+        {
+          "description": "A role this build does not know.",
+          "type": "string"
+        }
+      ],
+      "description": "Whose accounts a server reports, under `sh.uniji/accounts`'s `role`."
+    },
+    "AdvertisedAgent": {
+      "description": "One agent a server runs, as advertised under [`key::AGENTS`]; the first available is the default.",
+      "properties": {
+        "available": {
+          "description": "Absent reads `true`.",
+          "type": "boolean"
+        },
+        "command": {
+          "description": "The command line that starts it.",
+          "type": "string"
+        },
+        "icons": {
+          "description": "The agent's own pictures, ACP's `Icon`s, each `src` a `uniji://media/` uri a client fetches.",
+          "items": {
+            "$ref": "acp.json#/$defs/Icon"
+          },
+          "type": "array"
+        },
+        "label": {
+          "description": "What a reader is shown; `name` stays what a session is asked for by.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "What a session is asked for by.",
+          "type": "string"
+        },
+        "remedy": {
+          "description": "What the person can do to make an unavailable agent run.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "command"
+      ],
+      "type": "object"
+    },
+    "AgentList": {
+      "description": "What `_sh.uniji/agent/list` answers: the list `sh.uniji/agents` holds, read again, under the same\nrules.",
+      "properties": {
+        "agents": {
+          "description": "The agents the server runs.",
+          "items": {
+            "$ref": "#/$defs/AdvertisedAgent"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "agents"
+      ],
+      "type": "object"
+    },
+    "AskedOption": {
+      "description": "One choice a question offers.",
+      "properties": {
+        "description": {
+          "description": "What choosing it means.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "description": "What a person picks it by.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "label"
+      ],
+      "type": "object"
+    },
+    "AskedQuestion": {
+      "description": "One question put to a person.",
+      "properties": {
+        "answer": {
+          "description": "What the person answered, as one string.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "header": {
+          "description": "A short label for it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "multiSelect": {
+          "description": "Whether several options may be chosen; absent reads as `false`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "options": {
+          "default": [],
+          "description": "The choices offered; empty when the question takes free text.",
+          "items": {
+            "$ref": "#/$defs/AskedOption"
+          },
+          "type": "array"
+        },
+        "question": {
+          "description": "As it was put.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "question"
+      ],
+      "type": "object"
+    },
+    "BalanceUnit": {
+      "anyOf": [
+        {
+          "const": "usd",
+          "description": "US dollars.",
+          "type": "string"
+        },
+        {
+          "const": "credits",
+          "description": "The provider's credits.",
+          "type": "string"
+        },
+        {
+          "const": "requests",
+          "description": "Requests.",
+          "type": "string"
+        },
+        {
+          "const": "tokens",
+          "description": "Tokens.",
+          "type": "string"
+        },
+        {
+          "description": "A unit this build does not know.",
+          "type": "string"
+        }
+      ],
+      "description": "What a balance's amounts count."
+    },
+    "BodyPatch": {
+      "additionalProperties": true,
+      "description": "A patch to an entry's body. A null member clears it; an absent one keeps it.",
+      "properties": {
+        "sessionUpdate": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionUpdate"
+      ],
+      "type": "object"
+    },
+    "CancelCapability": {
+      "description": "`session/cancel` is served.",
+      "type": "object"
+    },
+    "Checkout": {
+      "description": "The git checkout a session's `cwd` is in.",
+      "properties": {
+        "base": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Tracking"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How the branch stands against its base branch."
+        },
+        "branch": {
+          "description": "The checked-out branch, absent on a detached head or when the server did not read it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dirty": {
+          "description": "Whether the working tree has uncommitted changes.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "isGit": {
+          "description": "Whether `cwd` is in a git repository.",
+          "type": "boolean"
+        },
+        "kept": {
+          "description": "Why an archived session's `managed` worktree is still on disk.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mainCheckout": {
+          "description": "Only ever beside `worktree`, and absent when the server cannot say.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repo": {
+          "description": "The repository's name, the directory name of its main worktree; absent when the server\ncannot tell.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "upstream": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Tracking"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`None` when the branch tracks nothing."
+        },
+        "worktree": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorktreeKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Which kind of worktree `cwd` is."
+        }
+      },
+      "required": [
+        "isGit"
+      ],
+      "type": "object"
+    },
+    "ChoiceMeta": {
+      "description": "What Uniji marks on a select's choice, under `sh.uniji/choice`.",
+      "properties": {
+        "default": {
+          "description": "The value its agent starts at when none is chosen.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "effort": {
+          "description": "Default effort beside a model row. `docs/protocol/session-config-options.md`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ladder": {
+          "description": "The model family a ladder stop stands for. `docs/protocol/session-config-options.md`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recommended": {
+          "description": "In a `thought_level` select, the level advised for the session's model; in a `model` select,\nthe model the agent advises.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ClientPresenceNotification": {
+      "description": "`_sh.uniji/client/presence`: a client saying whether it is on screen, which\nlets a server hold back a push while a person is looking.",
+      "properties": {
+        "sinceActivity": {
+          "description": "Milliseconds since a person last did something in the client, when it is sent.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "visible": {
+          "description": "Whether the client is on screen.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "visible",
+        "sinceActivity"
+      ],
+      "type": "object"
+    },
+    "Delivery": {
+      "description": "A scheduled job's output arriving as a prompt.",
+      "properties": {
+        "name": {
+          "description": "The job's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "DiffChangeMeta": {
+      "description": "What Uniji marks on a diff's change, under `sh.uniji/diffChange`.",
+      "properties": {
+        "unplaced": {
+          "description": "The hunks are numbered from 1, not placed in the file.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "DirectoryEntry": {
+      "description": "One row in a listing. The protocol specification's *Directories* page, § Entries, states the\nrules.",
+      "properties": {
+        "browsable": {
+          "description": "Whether the row can be opened: its canonical target is a directory inside a root.",
+          "type": "boolean"
+        },
+        "isRepoRoot": {
+          "description": "Whether this directory is a repository root, holding a `.git` file or directory. Absent\nmeans the server does not say, never `false`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "What to show: the row's own name in the directory listed, a link's included, or a root's full\npath in the set of roots.",
+          "type": "string"
+        },
+        "path": {
+          "description": "The absolute path to send back as the next `path`: canonical for a row that can be opened,\nand where the link sits for one that points out of every root.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "path",
+        "browsable"
+      ],
+      "type": "object"
+    },
+    "DirectoryListing": {
+      "description": "What one directory holds.",
+      "properties": {
+        "entries": {
+          "default": [],
+          "description": "The rows that can be opened, then the rest, each group by `name` in code point order; the\nset of roots keeps the order its operator declared.",
+          "items": {
+            "$ref": "#/$defs/DirectoryEntry"
+          },
+          "type": "array"
+        },
+        "isGit": {
+          "description": "Whether `path` is inside a git repository. Absent when the server does not say, and for the\nset of roots.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "parent": {
+          "description": "Where \"up\" leads. Absent at the top of a root and for the set of roots.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "The canonical path of the directory listed. Absent when the listing is the set of roots.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "truncated": {
+          "description": "`true` when the directory holds entries this listing leaves out for its\nsize. Absent means none was left out for it.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ElicitationBody": {
+      "description": "A form the agent asked a person to fill in, and how it ended.",
+      "properties": {
+        "_meta": {
+          "additionalProperties": true,
+          "description": "The elicitation's `_meta`, as the agent sent it.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "decidedAt": {
+          "description": "When it ended; absent while pending.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "elicitationId": {
+          "$ref": "acp.json#/$defs/ElicitationId",
+          "description": "The server's id for the elicitation, the one `_sh.uniji/elicitation/respond` names."
+        },
+        "message": {
+          "description": "The agent's framing of the form.",
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/RaisedMode",
+          "default": "form",
+          "description": "ACP's mode; only `form` is raised."
+        },
+        "requestedAt": {
+          "default": 0,
+          "description": "When the agent asked; 0 when unknown.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "requestedSchema": {
+          "$ref": "acp.json#/$defs/ElicitationSchema",
+          "default": {
+            "properties": {},
+            "type": "object"
+          },
+          "description": "What was asked."
+        },
+        "response": {
+          "anyOf": [
+            {
+              "$ref": "acp.json#/$defs/CreateElicitationResponse"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How it ended; absent while pending."
+        },
+        "toolCallId": {
+          "description": "The id of the call the elicitation belongs to.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "elicitationId",
+        "message"
+      ],
+      "type": "object"
+    },
+    "ElicitationRequestMeta": {
+      "description": "What `_meta[\"sh.uniji/elicitation\"]` carries on an `elicitation/create`.",
+      "properties": {
+        "deadlineAt": {
+          "description": "Advisory: when the agent stops waiting, in epoch milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "elicitationId": {
+          "$ref": "acp.json#/$defs/ElicitationId",
+          "description": "The id its transcript entry, its push and `_sh.uniji/elicitation/respond` name."
+        }
+      },
+      "required": [
+        "elicitationId"
+      ],
+      "type": "object"
+    },
+    "ElicitationRequestedNotification": {
+      "description": "An agent asking a person to fill in a form. The turn behind it is blocked\nuntil a client answers.",
+      "properties": {
+        "_meta": {
+          "additionalProperties": true,
+          "description": "The agent's own `_meta` on the request, relayed.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "deadlineAt": {
+          "description": "Advisory: when the agent stops waiting. No server enforces it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "elicitationId": {
+          "$ref": "acp.json#/$defs/ElicitationId",
+          "description": "The server's id for this request, which an answer names."
+        },
+        "message": {
+          "description": "What the agent asks, as it worded it.",
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/RaisedMode",
+          "default": "form",
+          "description": "How the agent asks; always form."
+        },
+        "requestedSchema": {
+          "$ref": "acp.json#/$defs/ElicitationSchema",
+          "description": "The form to fill in."
+        },
+        "sessionId": {
+          "description": "The session whose turn is waiting.",
+          "type": "string"
+        },
+        "toolCallId": {
+          "description": "The tool call the form belongs to, when the agent scoped it to one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "sessionId",
+        "elicitationId",
+        "message",
+        "requestedSchema"
+      ],
+      "type": "object"
+    },
+    "ElicitationResolvedNotification": {
+      "description": "A pending elicitation ended, answered here, elsewhere, or withdrawn.",
+      "properties": {
+        "elicitationId": {
+          "$ref": "acp.json#/$defs/ElicitationId",
+          "description": "The elicitation that ended."
+        },
+        "response": {
+          "$ref": "acp.json#/$defs/CreateElicitationResponse",
+          "description": "The answer that ended it; `cancel` when it was withdrawn."
+        },
+        "sessionId": {
+          "description": "The session the elicitation belonged to.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "elicitationId",
+        "response"
+      ],
+      "type": "object"
+    },
+    "EntryBody": {
+      "description": "What an entry is: an ACP v2 session item, or one of Uniji's own kinds.",
+      "oneOf": [
+        {
+          "$ref": "acp.json#/$defs/UserMessage",
+          "description": "What a person said.",
+          "properties": {
+            "sessionUpdate": {
+              "const": "user_message",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "acp.json#/$defs/SessionMessage",
+          "description": "What another session sent, which opens a turn as a person's prompt does.",
+          "properties": {
+            "sessionUpdate": {
+              "const": "session_message",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "acp.json#/$defs/AgentMessage",
+          "description": "What the agent said.",
+          "properties": {
+            "sessionUpdate": {
+              "const": "agent_message",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "acp.json#/$defs/AgentThought",
+          "description": "The agent reasoning aloud.",
+          "properties": {
+            "sessionUpdate": {
+              "const": "agent_thought",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "acp.json#/$defs/ToolCallUpdate",
+          "description": "The agent doing something.",
+          "properties": {
+            "sessionUpdate": {
+              "const": "tool_call_update",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "acp.json#/$defs/PlanUpdate",
+          "description": "The agent's plan.",
+          "properties": {
+            "sessionUpdate": {
+              "const": "plan_update",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "acp.json#/$defs/TerminalUpdate",
+          "description": "A terminal the agent owns.",
+          "properties": {
+            "sessionUpdate": {
+              "const": "terminal_update",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "acp.json#/$defs/CompactionUpdate",
+          "description": "The agent compacting its context.",
+          "properties": {
+            "sessionUpdate": {
+              "const": "compaction_update",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/PermissionBody",
+          "description": "A permission the agent asked for, and how it ended.",
+          "properties": {
+            "sessionUpdate": {
+              "const": "_sh.uniji/permission",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ElicitationBody",
+          "description": "A form the agent asked a person to fill in, and how it ended.",
+          "properties": {
+            "sessionUpdate": {
+              "const": "_sh.uniji/elicitation",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Something the agent reported failing.",
+          "properties": {
+            "sessionUpdate": {
+              "const": "_sh.uniji/error",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/TurnEndBody",
+          "description": "Closes the turn it carries.",
+          "properties": {
+            "sessionUpdate": {
+              "const": "_sh.uniji/turn_end",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/UnknownBody",
+          "description": "An update or a body the server could not read, kept whole.",
+          "properties": {
+            "sessionUpdate": {
+              "const": "_sh.uniji/unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "EntryMeta": {
+      "description": "An entry's envelope: which entry, what `op` does to it, and its times. An `add` carries `turn`, `recordedAt` and `updatedAt`; an `append` or a `patch` carries `at`.",
+      "properties": {
+        "at": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "op": {
+          "$ref": "#/$defs/EntryOp"
+        },
+        "recordedAt": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "turn": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "updatedAt": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "op"
+      ],
+      "type": "object"
+    },
+    "EntryOp": {
+      "anyOf": [
+        {
+          "const": "add",
+          "description": "Adds `update`, whole, as a new entry.",
+          "type": "string"
+        },
+        {
+          "const": "append",
+          "description": "Appends `update`, the item's chunk, to the entry.",
+          "type": "string"
+        },
+        {
+          "const": "patch",
+          "description": "Patches the entry's body with `update`.",
+          "type": "string"
+        },
+        {
+          "description": "An operation this version does not know, kept as received. Its update is ignored.",
+          "type": "string"
+        }
+      ],
+      "description": "What a `session/update` carrying an entry's envelope does to the transcript."
+    },
+    "ErrorBody": {
+      "description": "Something the agent reported failing.",
+      "properties": {
+        "code": {
+          "description": "The failure's code, when it has one: an open vocabulary.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failure": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionFailure"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the agent said of the failure, typed, when it did."
+        },
+        "message": {
+          "description": "What failed, in the agent's words.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object"
+    },
+    "FetchCapability": {
+      "description": "`_sh.uniji/file/fetch`'s limit, under [`key::FETCH`].",
+      "properties": {
+        "maxSize": {
+          "description": "The largest file a whole fetch returns, in bytes before base64.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "paths": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FetchPathsCapability"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Present when a fetch reads a file in a browsable root by its path."
+        }
+      },
+      "required": [
+        "maxSize"
+      ],
+      "type": "object"
+    },
+    "FetchFileRequest": {
+      "description": "The result is ACP's `BlobResourceContents`.",
+      "properties": {
+        "preview": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PreviewSize"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "With it, a still no larger than this; without it, the whole file."
+        },
+        "sessionId": {
+          "description": "The session whose transcript holds the link; a link to a host path\nresolves only in it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "uri": {
+          "description": "A link the server issued, or a file in a browsable root.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "uri"
+      ],
+      "type": "object"
+    },
+    "FetchPathsCapability": {
+      "description": "Reads by path, under `sh.uniji/fetch`'s `paths`.",
+      "type": "object"
+    },
+    "FileLink": {
+      "description": "A span of text that names a file, and the file it names. A span may sit on a\nURL, whose target is then the file. `start` and `end` are UTF-8 byte offsets into\nthe message's text blocks concatenated in order, `end` exclusive.",
+      "properties": {
+        "end": {
+          "description": "Where the span ends, exclusive.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "heading": {
+          "description": "The heading the link named; absent when it named none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "line": {
+          "description": "The 1-based line the path named; absent when it named none.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "start": {
+          "description": "Where the span starts.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "uri": {
+          "description": "The file's `uniji://file/` address, of its canonical path.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "start",
+        "end",
+        "uri"
+      ],
+      "type": "object"
+    },
+    "ForkCapability": {
+      "description": "Whether a session can fork, and the histories a fork of it can carry.",
+      "properties": {
+        "history": {
+          "description": "The histories a fork can carry.",
+          "items": {
+            "$ref": "#/$defs/ForkHistory"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "history"
+      ],
+      "type": "object"
+    },
+    "ForkHistory": {
+      "anyOf": [
+        {
+          "const": "verbatim",
+          "description": "The source's transcript, copied.",
+          "type": "string"
+        },
+        {
+          "const": "summary",
+          "description": "A summary of the source, which the agent writes.",
+          "type": "string"
+        },
+        {
+          "const": "context",
+          "description": "The transcript as text, attached to the fork's first prompt.",
+          "type": "string"
+        },
+        {
+          "description": "A history this version does not know, kept as received.",
+          "type": "string"
+        }
+      ],
+      "description": "What a fork carries of its source session's history."
+    },
+    "ForkSessionRequest": {
+      "description": "`session/fork`'s params: start a new session from another one's history.",
+      "properties": {
+        "_meta": {
+          "additionalProperties": true,
+          "description": "Uniji's members under [`key::SESSION_FORK`], as [`SessionForkMeta`].",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "additionalDirectories": {
+          "description": "ACP's roots beyond `cwd` for the fork, kept or replaced as `mcpServers` is.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "configOptions": {
+          "description": "The values the fork starts with, over the source's.",
+          "items": {
+            "$ref": "acp.json#/$defs/InitialSessionConfigOption"
+          },
+          "type": "array"
+        },
+        "cwd": {
+          "description": "Where the fork runs; absent, it runs where the source does.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mcpServers": {
+          "description": "ACP's MCP servers for the fork. Absent and `null` keep the source's; a\nlist, empty included, replaces them.",
+          "items": {
+            "$ref": "acp.json#/$defs/McpServer"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "sessionId": {
+          "description": "The source session.",
+          "type": "string"
+        },
+        "systemPrompt": {
+          "anyOf": [
+            {
+              "$ref": "acp.json#/$defs/SystemPrompt"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "ACP's system-level instructions for the fork. Absent and `null` are the\nsame, and the fork keeps the source's."
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "FormMeta": {
+      "description": "What Uniji marks on a form, under `sh.uniji/form`.",
+      "properties": {
+        "order": {
+          "description": "Every property's key, once, in the order the agent asks them.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "order"
+      ],
+      "type": "object"
+    },
+    "InitializeRequestMeta": {
+      "description": "What a caller adds to `initialize`, under [`key::INITIALIZE`].",
+      "properties": {
+        "version": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UnijiVersion"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The Uniji protocol version the caller speaks; absent means none."
+        }
+      },
+      "type": "object"
+    },
+    "InitializeResponseMeta": {
+      "description": "What a server adds to `initialize`'s result, under [`key::INITIALIZE`].",
+      "properties": {
+        "version": {
+          "$ref": "#/$defs/UnijiVersion",
+          "description": "The agreed Uniji version, or the server's own when the caller sent none."
+        }
+      },
+      "required": [
+        "version"
+      ],
+      "type": "object"
+    },
+    "ListDirectoryRequest": {
+      "description": "`_sh.uniji/directory/list`'s params: which directory to list. The protocol specification's\n*Directories* page, § The entry screen and § Containment, states the rules.",
+      "properties": {
+        "path": {
+          "description": "The directory to list, an absolute path; absent asks for the entry screen.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ListSessionsResponse": {
+      "description": "`session/list`'s result: ACP's list of session summaries, numbered against\nthe `sessions` topic.",
+      "properties": {
+        "_meta": {
+          "additionalProperties": true,
+          "description": "Uniji's members under [`key::SESSION_LIST`], as [`SessionListResponseMeta`], which a result\ncannot go without.",
+          "type": "object"
+        },
+        "sessions": {
+          "description": "The session summaries, most recently active first: by `updatedAt`, or `createdAt` for a\nsession with none.",
+          "items": {
+            "$ref": "#/$defs/SessionInfo"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "sessions",
+        "_meta"
+      ],
+      "type": "object"
+    },
+    "LoadedTool": {
+      "description": "A tool a tool search loaded.",
+      "properties": {
+        "name": {
+          "description": "As the agent spells it.",
+          "type": "string"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolCallSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the tool comes from, when its spelling says."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "LocationMeta": {
+      "description": "What Uniji marks on a tool call's location, under `sh.uniji/location`.",
+      "properties": {
+        "uri": {
+          "description": "The `uniji://file/` uri a client reads the location through.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "MarkCapability": {
+      "description": "The marks a server holds, under [`key::MARK`].",
+      "properties": {
+        "marks": {
+          "description": "Each a mark `_sh.uniji/session/set_mark` takes; one this build does not know is ignored.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "marks"
+      ],
+      "type": "object"
+    },
+    "MarkReadRequest": {
+      "description": "`_sh.uniji/session/mark_read`'s params: a person has seen the session's\nlatest turn end.",
+      "properties": {
+        "sessionId": {
+          "description": "The session to mark read.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "MarkReadResponse": {
+      "description": "The answer to `_sh.uniji/session/mark_read`.",
+      "type": "object"
+    },
+    "MediaMeta": {
+      "description": "What Uniji marks on a resource link to media, under `sh.uniji/media`.",
+      "properties": {
+        "height": {
+          "description": "In pixels.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "width": {
+          "description": "In pixels.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "MessageMeta": {
+      "description": "What Uniji marks on a message chunk, under `sh.uniji/message`.",
+      "properties": {
+        "delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Delivery"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The scheduled job a prompt is the output of."
+        },
+        "links": {
+          "description": "The file links in an agent message's text.",
+          "items": {
+            "$ref": "#/$defs/FileLink"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "progressUpdate": {
+          "description": "A thought that reports progress rather than reasoning.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "sessionLinks": {
+          "description": "The sessions an agent message's text names.",
+          "items": {
+            "$ref": "#/$defs/SessionMention"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "NewSessionRequest": {
+      "description": "Create a session. Every field is optional, and `params` may be omitted entirely.",
+      "properties": {
+        "_meta": {
+          "additionalProperties": true,
+          "description": "Uniji's members under [`key::SESSION_NEW`], as [`SessionNewMeta`].",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "additionalDirectories": {
+          "description": "ACP's roots beyond `cwd`, absolute paths on the agent's host, relayed to\nan agent that takes them.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "configOptions": {
+          "description": "The values the session starts with, chosen from `session/options`'\npreview.",
+          "items": {
+            "$ref": "acp.json#/$defs/InitialSessionConfigOption"
+          },
+          "type": "array"
+        },
+        "cwd": {
+          "description": "The directory the session runs in: an absolute path naming a directory on the server's host.\nAbsent, the server chooses.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mcpServers": {
+          "description": "ACP's MCP servers for the session, merged with the server's own and\nrelayed to an agent that takes their transports.",
+          "items": {
+            "$ref": "acp.json#/$defs/McpServer"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "systemPrompt": {
+          "anyOf": [
+            {
+              "$ref": "acp.json#/$defs/SystemPrompt"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "ACP's system-level instructions for the session, relayed to an agent that\ntakes them. Absent and `null` are the same."
+        }
+      },
+      "type": "object"
+    },
+    "NewWorktree": {
+      "description": "A new worktree of the repository holding `cwd`, on a new branch the server names, cut from the\n`HEAD` of the checkout `cwd` is in.",
+      "type": "object"
+    },
+    "OpenSessionRequest": {
+      "description": "`_sh.uniji/session/open`'s params: read a session's transcript and live state.",
+      "properties": {
+        "limit": {
+          "description": "Answer at most `limit` of the newest entries. Honoured only where\n`capabilities.session._meta[\"sh.uniji/page\"]` is declared; elsewhere ignored.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sessionId": {
+          "description": "The session to open.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "OpenSessionResponse": {
+      "description": "`_sh.uniji/session/open`'s result: the session's transcript and the live state\na client arriving late cannot reconstruct.",
+      "properties": {
+        "availableCommands": {
+          "description": "The slash commands this session's agent offers right now.",
+          "items": {
+            "$ref": "acp.json#/$defs/AvailableCommand"
+          },
+          "type": "array"
+        },
+        "configOptions": {
+          "description": "The session's configuration options as they stand now; absent when there are none.",
+          "items": {
+            "$ref": "acp.json#/$defs/SessionConfigOption"
+          },
+          "type": "array"
+        },
+        "earlier": {
+          "description": "Present only when entries older than `transcript` exist: the `before`\nof the `_sh.uniji/session/page` that reads them.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "pendingElicitations": {
+          "description": "This session's elicitations still waiting for an answer, in the shape a\nlive [`ElicitationRequestedNotification`] has.",
+          "items": {
+            "$ref": "#/$defs/ElicitationRequestedNotification"
+          },
+          "type": "array"
+        },
+        "pendingPermissions": {
+          "description": "This session's permissions still waiting for an answer, each in the shape a live\n[`PermissionRequestedNotification`] has.",
+          "items": {
+            "$ref": "#/$defs/PermissionRequestedNotification"
+          },
+          "type": "array"
+        },
+        "promptSuggestions": {
+          "description": "The prompts the agent suggests a person might send next.",
+          "items": {
+            "$ref": "acp.json#/$defs/PromptSuggestion"
+          },
+          "type": "array"
+        },
+        "seq": {
+          "description": "The session topic's `seq` this snapshot reflects: every record up to it is in `transcript`.\nThe protocol specification's *Subscriptions* page states what a client drops by it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sessionId": {
+          "description": "The opened session.",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState",
+          "description": "The session's state as `session/list` answers it, turn state included."
+        },
+        "transcript": {
+          "description": "The session's transcript entries, oldest first; only the newest of them when the server\nanswers the request's `limit`.",
+          "items": {
+            "$ref": "#/$defs/TranscriptEntry"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "sessionId",
+        "transcript",
+        "pendingPermissions",
+        "pendingElicitations",
+        "state",
+        "seq"
+      ],
+      "type": "object"
+    },
+    "OptionMeta": {
+      "description": "What Uniji marks on an option, under `sh.uniji/option`.",
+      "properties": {
+        "readOnly": {
+          "description": "The session cannot change it.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "OtherTagged": {
+      "additionalProperties": true,
+      "description": "A variant this version does not know, or whose members it cannot read, whole.",
+      "properties": {
+        "type": {
+          "description": "Which variant it is.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "PageRequest": {
+      "description": "`_sh.uniji/session/page`'s params: read the page of a transcript before one\nalready held, newest first.",
+      "properties": {
+        "before": {
+          "description": "The `earlier` marker of the page already held.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit": {
+          "description": "The most entries the page holds, at least 1.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "sessionId": {
+          "description": "The session whose transcript is paged.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "before",
+        "limit"
+      ],
+      "type": "object"
+    },
+    "PageResponse": {
+      "description": "`_sh.uniji/session/page`'s result: the entries below `before`, in order.",
+      "properties": {
+        "earlier": {
+          "description": "Absent once `transcript` reaches the transcript's head.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "seq": {
+          "description": "Every record up to and including `seq` is already in `transcript`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sessionId": {
+          "description": "The session whose transcript is paged.",
+          "type": "string"
+        },
+        "transcript": {
+          "description": "The page's entries, oldest first.",
+          "items": {
+            "$ref": "#/$defs/TranscriptEntry"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "sessionId",
+        "transcript",
+        "seq"
+      ],
+      "type": "object"
+    },
+    "PermissionBody": {
+      "description": "A permission the agent asked for, and how it ended.",
+      "properties": {
+        "_meta": {
+          "additionalProperties": true,
+          "description": "The request's `_meta`, as the agent sent it.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "decidedAt": {
+          "description": "When it ended; absent while pending.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "description": {
+          "description": "More of what was asked, as ACP's request describes it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "options": {
+          "description": "The choices offered, as ACP's request lists them.",
+          "items": {
+            "$ref": "acp.json#/$defs/PermissionOption"
+          },
+          "type": "array"
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "$ref": "acp.json#/$defs/RequestPermissionOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How it ended; absent while pending."
+        },
+        "permissionId": {
+          "description": "Uniji's id for the request, the one `_sh.uniji/permission/respond` names.",
+          "type": "string"
+        },
+        "requestedAt": {
+          "default": 0,
+          "description": "When the agent asked; 0 when unknown.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "subject": {
+          "anyOf": [
+            {
+              "$ref": "acp.json#/$defs/RequestPermissionSubject"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the request is about, as ACP's request names it."
+        },
+        "title": {
+          "description": "What was asked, as ACP's request titles it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "permissionId",
+        "title",
+        "options"
+      ],
+      "type": "object"
+    },
+    "PermissionRequestMeta": {
+      "description": "What `_meta[\"sh.uniji/permission\"]` carries on a `session/request_permission`.",
+      "properties": {
+        "permissionId": {
+          "description": "The id its transcript entry, its push and `_sh.uniji/permission/respond` name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "permissionId"
+      ],
+      "type": "object"
+    },
+    "PermissionRequestedNotification": {
+      "description": "A permission an agent asks for: ACP v2's `session/request_permission` params with the server's\nids, in the shape the `_sh.uniji/permission` entry records.",
+      "properties": {
+        "_meta": {
+          "additionalProperties": true,
+          "description": "The agent's own `_meta` on the request, relayed.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "description": {
+          "description": "More on what the agent asks, when it said more.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "options": {
+          "description": "The options the agent offers, in its order.",
+          "items": {
+            "$ref": "acp.json#/$defs/PermissionOption"
+          },
+          "type": "array"
+        },
+        "permissionId": {
+          "description": "The server's id for this request, which an answer names.",
+          "type": "string"
+        },
+        "sessionId": {
+          "description": "The session whose turn is waiting.",
+          "type": "string"
+        },
+        "subject": {
+          "anyOf": [
+            {
+              "$ref": "acp.json#/$defs/RequestPermissionSubject"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the request is about: a tool call, or a change it would make."
+        },
+        "title": {
+          "description": "What the agent asks to do, in one line.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "permissionId",
+        "title",
+        "options"
+      ],
+      "type": "object"
+    },
+    "PermissionResolvedNotification": {
+      "description": "A pending permission ended: answered here or elsewhere, or resolved without an answer.",
+      "properties": {
+        "outcome": {
+          "$ref": "acp.json#/$defs/RequestPermissionOutcome",
+          "description": "What it resolved with: the option chosen, or `cancelled` when there is none to read."
+        },
+        "permissionId": {
+          "description": "The permission that ended.",
+          "type": "string"
+        },
+        "sessionId": {
+          "description": "The session the permission belonged to.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "permissionId",
+        "outcome"
+      ],
+      "type": "object"
+    },
+    "PreviewSize": {
+      "description": "In pixels. The still fits inside both, keeps its aspect, and is never\nlarger than the original.",
+      "properties": {
+        "height": {
+          "description": "The tallest the still may be.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "width": {
+          "description": "The widest the still may be.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "width",
+        "height"
+      ],
+      "type": "object"
+    },
+    "PromptDelivery": {
+      "description": "Where a prompt goes while a turn runs. The server acts on it, so one it does not know is\nrefused, as ACP's prompt delivery RFD has it.",
+      "oneOf": [
+        {
+          "const": "steer",
+          "description": "Into the running turn, or into the next one ahead of every queued prompt.",
+          "type": "string"
+        }
+      ]
+    },
+    "PromptMeta": {
+      "description": "Uniji's members of a `session/prompt`, under `_meta[\"sh.uniji/prompt\"]`.",
+      "properties": {
+        "delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PromptDelivery"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the prompt goes while a turn runs. Absent queues it behind that turn."
+        },
+        "sender": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PromptSender"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The session the prompt is sent from. One that does not decode names none."
+        }
+      },
+      "type": "object"
+    },
+    "PromptSender": {
+      "description": "The session a prompt names as its sender: an id alone, since a server vouches for the rest.",
+      "properties": {
+        "sessionId": {
+          "description": "A server that keeps senders refuses one it does not list.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "PropertyMeta": {
+      "description": "What Uniji marks on a string property, under `sh.uniji/property`.",
+      "properties": {
+        "freeTextFor": {
+          "description": "The property this one is the \"type your own\" field of.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "PushCapability": {
+      "description": "What a server that serves push bounds, under [`key::PUSH`].",
+      "properties": {
+        "maxBindings": {
+          "description": "The most bindings the server holds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxPushUrl": {
+          "description": "The longest `pushUrl` it takes, in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxSendToken": {
+          "description": "The longest `sendToken` it takes, in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "version": {
+          "description": "The version of what serves push for the server, when that is not the server itself.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "PushEvent": {
+      "anyOf": [
+        {
+          "const": "needsUser",
+          "description": "The session waits on a person.",
+          "type": "string"
+        },
+        {
+          "const": "finished",
+          "description": "The session's work ended, background work included.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "The session's turn ended in an error; sent instead of `finished`.",
+          "type": "string"
+        },
+        {
+          "const": "lost",
+          "description": "The session's agent was lost.",
+          "type": "string"
+        },
+        {
+          "description": "A name this version does not know, kept as received and never bound.",
+          "type": "string"
+        }
+      ],
+      "description": "What a client can ask to be reached for."
+    },
+    "PushKey": {
+      "description": "The client's half of RFC 8291 for one binding, each base64url without padding.",
+      "properties": {
+        "auth": {
+          "description": "The auth secret, 16 bytes.",
+          "type": "string"
+        },
+        "p256dh": {
+          "description": "The uncompressed P-256 public key, 65 bytes.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "p256dh",
+        "auth"
+      ],
+      "type": "object"
+    },
+    "PushRegisterRequest": {
+      "description": "`_sh.uniji/push/register`'s params: binds a push endpoint for the events the client asks for.",
+      "properties": {
+        "events": {
+          "description": "The events the client asks for.",
+          "items": {
+            "$ref": "#/$defs/PushEvent"
+          },
+          "type": "array"
+        },
+        "key": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PushKey"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "With it, each push carries its detail sealed to this key."
+        },
+        "pushUrl": {
+          "description": "Where the server posts: `https`, or `http` to a loopback host, with no query or fragment.",
+          "type": "string"
+        },
+        "sendToken": {
+          "description": "The binding's identity; registering it again replaces the binding.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pushUrl",
+        "sendToken",
+        "events"
+      ],
+      "type": "object"
+    },
+    "PushRegisterResponse": {
+      "description": "`_sh.uniji/push/register`'s result.",
+      "properties": {
+        "events": {
+          "description": "The events bound: those asked for, without the names the server does\nnot know.",
+          "items": {
+            "$ref": "#/$defs/PushEvent"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "events"
+      ],
+      "type": "object"
+    },
+    "RaisedMode": {
+      "description": "ACP's `mode` on a raised elicitation. Form mode is the only one a server raises.",
+      "oneOf": [
+        {
+          "const": "form",
+          "description": "A form the person fills in.",
+          "type": "string"
+        }
+      ]
+    },
+    "ResourceMeta": {
+      "description": "What Uniji marks on a resource's contents, under `sh.uniji/resource`.",
+      "properties": {
+        "links": {
+          "description": "The file links in the resource's decoded text.",
+          "items": {
+            "$ref": "#/$defs/FileLink"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RespondElicitationRequest": {
+      "description": "Answer one pending elicitation. No `sessionId`, for the reason\n[`RespondPermissionRequest`](crate::permission::RespondPermissionRequest) has none.",
+      "properties": {
+        "elicitationId": {
+          "$ref": "acp.json#/$defs/ElicitationId",
+          "description": "The elicitation answered."
+        },
+        "response": {
+          "$ref": "acp.json#/$defs/CreateElicitationResponse",
+          "description": "The person's answer, checked against the form."
+        }
+      },
+      "required": [
+        "elicitationId",
+        "response"
+      ],
+      "type": "object"
+    },
+    "RespondElicitationResponse": {
+      "description": "The empty result of answering an elicitation.",
+      "type": "object"
+    },
+    "RespondPermissionRequest": {
+      "description": "Answer one pending permission. No `sessionId`: the permission id alone names the request.",
+      "properties": {
+        "outcome": {
+          "$ref": "acp.json#/$defs/RequestPermissionOutcome",
+          "description": "The option picked, or `cancelled` to dismiss the request."
+        },
+        "permissionId": {
+          "description": "The permission answered.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "permissionId",
+        "outcome"
+      ],
+      "type": "object"
+    },
+    "RespondPermissionResponse": {
+      "description": "The empty result of answering a permission.",
+      "type": "object"
+    },
+    "ResumeSessionRequest": {
+      "description": "`session/resume`'s params: restore a session's context and return it to the\nactive list.",
+      "properties": {
+        "additionalDirectories": {
+          "description": "ACP's roots beyond `cwd`, kept or replaced as `mcpServers` is.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "configOptions": {
+          "description": "ACP's starting values, applied before any replay and before the answer.",
+          "items": {
+            "$ref": "acp.json#/$defs/InitialSessionConfigOption"
+          },
+          "type": "array"
+        },
+        "mcpServers": {
+          "description": "ACP's MCP servers, replacing the session's own. Absent and `null` keep\nwhat it has; a list, empty included, replaces it.",
+          "items": {
+            "$ref": "acp.json#/$defs/McpServer"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "replayFrom": {
+          "anyOf": [
+            {
+              "$ref": "acp.json#/$defs/ReplayFrom"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "ACP's replay cursor: what of the transcript to replay as\n`session/update`s before answering. Absent replays nothing."
+        },
+        "sessionId": {
+          "description": "The session to resume.",
+          "type": "string"
+        },
+        "systemPrompt": {
+          "anyOf": [
+            {
+              "$ref": "acp.json#/$defs/SystemPrompt"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "ACP's system-level instructions, replacing the session's own. Absent and\n`null` are the same, and the session keeps what it has."
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "RewindCapability": {
+      "description": "Which ways `_sh.uniji/session/rewind` can cut the session.",
+      "properties": {
+        "duringTurn": {
+          "$ref": "#/$defs/RewindDuringTurn",
+          "description": "What a rewind does to a turn running on the session."
+        },
+        "modes": {
+          "description": "The modes served.",
+          "items": {
+            "$ref": "#/$defs/RewindMode"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "modes",
+        "duringTurn"
+      ],
+      "type": "object"
+    },
+    "RewindDuringTurn": {
+      "anyOf": [
+        {
+          "const": "stop",
+          "description": "The rewind stops the turn first.",
+          "type": "string"
+        },
+        {
+          "const": "refuse",
+          "description": "The rewind is refused while a turn runs.",
+          "type": "string"
+        },
+        {
+          "description": "A value this version does not know, kept as received. Read as\n[`Self::Refuse`].",
+          "type": "string"
+        }
+      ],
+      "description": "What a rewind does to a turn running on the session."
+    },
+    "RewindMode": {
+      "anyOf": [
+        {
+          "const": "conversation",
+          "description": "Rewind the conversation only.",
+          "type": "string"
+        },
+        {
+          "const": "files",
+          "description": "Rewind the files only.",
+          "type": "string"
+        },
+        {
+          "const": "both",
+          "description": "Rewind the conversation and the files.",
+          "type": "string"
+        },
+        {
+          "description": "A mode this version does not know, kept as received.",
+          "type": "string"
+        }
+      ],
+      "description": "What a rewind takes back."
+    },
+    "RewindRequest": {
+      "description": "`_sh.uniji/session/rewind`'s params: return a session to before one of its\nprompts.",
+      "properties": {
+        "messageId": {
+          "description": "The `messageId` of the `user_message` entry the session returns to\nbefore.",
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/RewindMode",
+          "description": "What is taken back."
+        },
+        "sessionId": {
+          "description": "The session to rewind.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "messageId",
+        "mode"
+      ],
+      "type": "object"
+    },
+    "RewindResponse": {
+      "description": "`_sh.uniji/session/rewind`'s result, `{}` once the agent has rewound.",
+      "type": "object"
+    },
+    "RpcError": {
+      "description": "A JSON-RPC error object. `code` is an integer by specification — not an\nenum — so an unrecognised peer code survives a round trip.",
+      "properties": {
+        "code": {
+          "description": "The error code: JSON-RPC's, ACP's or one of Uniji's own.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "data": {
+          "description": "Structured detail about the error, such as a `reason` member."
+        },
+        "message": {
+          "description": "A short human-readable description of the error.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "SeqMeta": {
+      "description": "Where a notification sits on its topic: the `sh.uniji/seq` of its `_meta`.\nAbsent on a live-only notification. The protocol specification's\n*Subscriptions* page, § Sequence numbers, tables which carry it.",
+      "properties": {
+        "seq": {
+          "description": "The record's ordinal on its topic.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "topic": {
+          "description": "The topic `seq` counts on.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "seq",
+        "topic"
+      ],
+      "type": "object"
+    },
+    "SequencedMeta": {
+      "description": "The `_meta` of a notification that can be sequenced and carries nothing else there.",
+      "properties": {
+        "sh.uniji/seq": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SeqMeta"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the notification sits on its topic, when it is sequenced."
+        }
+      },
+      "type": "object"
+    },
+    "ServerStoppingNotification": {
+      "description": "The params of `_sh.uniji/server/stopping`. Empty, so it can gain members.",
+      "type": "object"
+    },
+    "SessionChangedNotification": {
+      "description": "One session's whole row, as it now stands, never a delta. The protocol specification's *Session\nstate* page, § `_sh.uniji/session/changed`, states the rules.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SequencedMeta"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Uniji's members, absent on a notification that carries none."
+        },
+        "session": {
+          "$ref": "#/$defs/SessionInfo",
+          "description": "The session's whole row, as it stands now."
+        }
+      },
+      "required": [
+        "session"
+      ],
+      "type": "object"
+    },
+    "SessionCost": {
+      "description": "ACP's `Cost`: what the session has cost so far.",
+      "properties": {
+        "amount": {
+          "description": "The amount spent.",
+          "format": "double",
+          "type": "number"
+        },
+        "currency": {
+          "description": "An ISO 4217 code such as `USD`, or another unit such as `credits`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "amount",
+        "currency"
+      ],
+      "type": "object"
+    },
+    "SessionDeletedNotification": {
+      "description": "A session left the list for good.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SequencedMeta"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Uniji's members, absent on a notification that carries none."
+        },
+        "sessionId": {
+          "description": "The deleted session.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "SessionFailure": {
+      "description": "What the agent said of a failure, typed: its kind and what a person can do.",
+      "properties": {
+        "actions": {
+          "default": [],
+          "description": "What the agent offers a person, such as `login` or `retry`: an open vocabulary.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "category": {
+          "description": "The kind of failure, such as `access` or `limit`: an open vocabulary.",
+          "type": "string"
+        },
+        "details": {
+          "description": "More of the agent's words than the error's `message` carries.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "description": "The agent's refinement of the category, such as `rate_limit`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "category"
+      ],
+      "type": "object"
+    },
+    "SessionForkMeta": {
+      "description": "What Uniji adds to `session/fork`, under [`key::SESSION_FORK`].",
+      "properties": {
+        "history": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ForkHistory"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The kind of history the client prefers. The result names the one the\nfork carries."
+        },
+        "messageId": {
+          "description": "The `messageId` of the `user_message` entry the fork holds the session\nup to before. Absent forks the whole history.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prompt": {
+          "description": "The fork's first prompt, as `session/prompt` carries it. An empty one\nreads as absent.",
+          "items": {
+            "$ref": "acp.json#/$defs/ContentBlock"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SessionForkResponseMeta": {
+      "description": "What Uniji adds to `session/fork`'s result, under [`key::SESSION_FORK`].",
+      "properties": {
+        "history": {
+          "$ref": "#/$defs/ForkHistory",
+          "description": "The kind of history the fork carries."
+        }
+      },
+      "required": [
+        "history"
+      ],
+      "type": "object"
+    },
+    "SessionInfo": {
+      "description": "ACP's `SessionInfo`, with Uniji's members under `_meta[\"sh.uniji/session\"]`.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/SessionInfoMetaMap",
+          "description": "Uniji's members, under `sh.uniji/session`."
+        },
+        "additionalDirectories": {
+          "description": "ACP's `SessionInfo.additionalDirectories`: the session's roots beyond\n`cwd`, in order; absent when it has none.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "archived": {
+          "description": "ACP's `SessionInfo.archived`, sent by a server that advertises\n`capabilities.session.archive`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "cwd": {
+          "description": "The absolute directory the session runs in; null when the server does not know it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sessionId": {
+          "description": "The session's id.",
+          "type": "string"
+        },
+        "title": {
+          "description": "The session's title, never empty.",
+          "type": "string"
+        },
+        "updatedAt": {
+          "description": "ACP's own member: when the session last recorded a transcript entry, in RFC 3339;\nabsent when it has none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "sessionId",
+        "title",
+        "cwd",
+        "_meta"
+      ],
+      "type": "object"
+    },
+    "SessionInfoCapabilities": {
+      "description": "What a client may send to a session over its turn and its history, each in ACP\nv2's per-session capability form: present means served.",
+      "properties": {
+        "cancel": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CancelCapability"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`session/cancel` stops the running turn."
+        },
+        "fork": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ForkCapability"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`session/fork` is served, with these histories."
+        },
+        "rewind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RewindCapability"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`_sh.uniji/session/rewind` is served, in these modes."
+        },
+        "steer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SteerCapability"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A `session/prompt` delivered as a steer reaches the running turn."
+        }
+      },
+      "type": "object"
+    },
+    "SessionInfoMeta": {
+      "description": "What Uniji adds to `SessionInfo`, under `sh.uniji/session`.",
+      "properties": {
+        "account": {
+          "description": "The `accountId` of the account the session runs under; `None` until the\nserver has resolved it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "agent": {
+          "description": "The name of the agent the session runs on.",
+          "type": "string"
+        },
+        "agentSessionId": {
+          "description": "The ACP session's id as the agent knows it — what the agent's own resume takes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "archivedAt": {
+          "description": "When the session was archived, in Unix epoch milliseconds; `None` while\nit is active.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "background": {
+          "description": "How many pieces of the session's work are still live in the background,\npaused ones included; absent when the server cannot observe them.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "capabilities": {
+          "$ref": "#/$defs/SessionInfoCapabilities",
+          "description": "What a client may send to the session over its turn and its history, ACP's per-session\n`capabilities`. Empty while no agent is bound: what the next bind serves may differ."
+        },
+        "checkout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Checkout"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The git checkout `cwd` is in."
+        },
+        "createdAt": {
+          "description": "When the session was minted, in Unix epoch milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "headline": {
+          "description": "What the session is doing, in one phrase, sent whole however long; null when no entry says.\nThe protocol specification's *Session state* page, § Headline, states how it is read.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lastError": {
+          "description": "Why the session's most recent turn failed; null when it did not. Live state: a server\nrestart clears it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lastPromptAt": {
+          "description": "When a person last prompted the session, in Unix epoch milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mark": {
+          "$ref": "#/$defs/SessionMark",
+          "description": "Where a person keeps the session in the list; absent when unmarked."
+        },
+        "needsUser": {
+          "description": "What the agent says a person has to do before anything moves; absent\nwhen nobody is awaited.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "promptCapabilities": {
+          "$ref": "acp.json#/$defs/PromptCapabilities",
+          "description": "Grants nothing while no agent is bound, for the reason\n[`Self::capabilities`] is empty then."
+        },
+        "settings": {
+          "description": "The current value of each of the session's config options, in the\norder the options are listed.",
+          "items": {
+            "$ref": "#/$defs/SettingReading"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState",
+          "description": "The session's state, never null; absent on a pushed row whose server does not know the\nturn state of a session with an agent bound, and only there. The protocol specification's\n*Session state* page states the rules."
+        },
+        "turnStartedAt": {
+          "description": "When the running turn started, in Unix epoch milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "unattended": {
+          "description": "Started unattended: nobody watches it until it needs a person. Absent when false.",
+          "type": "boolean"
+        },
+        "unreadSince": {
+          "description": "The earliest turn end no client has read, in Unix epoch milliseconds;\nabsent when read.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionUsage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How full the context window is; the last reading is kept after the\nagent stops reporting one."
+        }
+      },
+      "required": [
+        "agent",
+        "createdAt",
+        "lastError",
+        "headline",
+        "capabilities",
+        "promptCapabilities",
+        "archivedAt",
+        "usage",
+        "account",
+        "settings",
+        "checkout",
+        "lastPromptAt",
+        "turnStartedAt",
+        "agentSessionId"
+      ],
+      "type": "object"
+    },
+    "SessionInfoMetaMap": {
+      "description": "`_meta` as [`SessionInfo`] carries it.",
+      "properties": {
+        "sh.uniji/session": {
+          "$ref": "#/$defs/SessionInfoMeta"
+        }
+      },
+      "required": [
+        "sh.uniji/session"
+      ],
+      "type": "object"
+    },
+    "SessionListMeta": {
+      "description": "What Uniji adds to `session/list`, under [`key::SESSION_LIST`].",
+      "properties": {
+        "reread": {
+          "description": "Re-read the agents' whole list before answering, rather than the copy\nthe server holds. Absent is false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SessionListResponseMeta": {
+      "description": "What Uniji adds to `session/list`'s result, under [`key::SESSION_LIST`].",
+      "properties": {
+        "partial": {
+          "description": "The server is still reading its agents' list, so a row left out may yet\narrive.",
+          "type": "boolean"
+        },
+        "seq": {
+          "description": "The `sessions` topic's `seq` this snapshot reflects. The protocol specification's *Session\nstate* page, § Ordering the `sessions` topic, states how a client applies it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "seq"
+      ],
+      "type": "object"
+    },
+    "SessionMark": {
+      "anyOf": [
+        {
+          "const": "pinned",
+          "description": "Kept at the top of the list.",
+          "type": "string"
+        },
+        {
+          "const": "default",
+          "description": "Neither pinned nor parked, sent as an absent `mark`.",
+          "type": "string"
+        },
+        {
+          "const": "parked",
+          "description": "Kept out of the way, below the rest.",
+          "type": "string"
+        },
+        {
+          "description": "A value this build does not know, kept as received. Read as [`Self::Unmarked`], and refused\nby `_sh.uniji/session/set_mark`.",
+          "type": "string"
+        }
+      ],
+      "description": "Where a person has put a session in the list."
+    },
+    "SessionMention": {
+      "description": "A span of text that names a session, and the session it names.\n`start` and `end` are UTF-8 byte offsets into the message's text blocks\nconcatenated in order, `end` exclusive.",
+      "properties": {
+        "end": {
+          "description": "Where the span ends, exclusive.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sessionId": {
+          "description": "The session, one the server lists.",
+          "type": "string"
+        },
+        "start": {
+          "description": "Where the span starts.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "start",
+        "end",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "SessionNewMeta": {
+      "description": "What Uniji adds to `session/new`, under [`key::SESSION_NEW`].",
+      "properties": {
+        "agent": {
+          "description": "Absent means the server's default agent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "notify": {
+          "description": "Whether the session pushes at all. Absent means true.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "prompt": {
+          "description": "The session's first prompt, accepted before `session/new` is answered,\nso a client gone by then still has it sent.",
+          "items": {
+            "$ref": "acp.json#/$defs/ContentBlock"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "startKey": {
+          "anyOf": [
+            {
+              "$ref": "acp.json#/$defs/IdempotencyKey"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A client-minted key naming this start, so that asking again cannot\nmake a second session: ACP's `idempotencyKey` form, keyed to a start."
+        },
+        "unattended": {
+          "description": "Asks for a session nobody watches until it needs a person. Absent means false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "worktree": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NewWorktree"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Asks for the session to run in a new worktree of the repository\nholding `cwd`."
+        }
+      },
+      "type": "object"
+    },
+    "SessionOptionsMeta": {
+      "description": "What Uniji adds to `session/options`, under [`key::SESSION_OPTIONS`].",
+      "properties": {
+        "agent": {
+          "description": "Absent means the server's default agent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "configOptions": {
+          "description": "Starting values, as `session/new` would take them.",
+          "items": {
+            "$ref": "acp.json#/$defs/InitialSessionConfigOption"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "SessionOptionsRequest": {
+      "description": "ACP's `session/options` request: the options a session would start with,\nasked before it exists.",
+      "properties": {
+        "_meta": {
+          "additionalProperties": true,
+          "description": "Uniji's members under [`key::SESSION_OPTIONS`], as [`SessionOptionsMeta`].",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "additionalDirectories": {
+          "description": "Accepted and ignored: departure D1.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cwd": {
+          "description": "The working directory, as on `session/new`; options can depend on it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sessionId": {
+          "description": "Present asks for that session's current set.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SessionSetTitleMeta": {
+      "description": "What Uniji adds to `session/set_title`, under [`key::SESSION_SET_TITLE`].",
+      "properties": {
+        "generated": {
+          "description": "A title nobody chose, such as a hook's answer: it leaves a title a person\ngave in place. An agent naming its own session acts for the person and\ndoes not set it. Absent means false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SessionState": {
+      "anyOf": [
+        {
+          "const": "running",
+          "description": "A turn is running, or has been accepted and is queued to run.",
+          "type": "string"
+        },
+        {
+          "const": "requires_action",
+          "description": "A permission or an elicitation is pending: the turn waits until somebody answers it.",
+          "type": "string"
+        },
+        {
+          "const": "idle",
+          "description": "An agent is bound, and nothing is running or waiting on a person.",
+          "type": "string"
+        },
+        {
+          "const": "_sh.uniji/asleep",
+          "description": "No agent, and nothing went wrong: restored after a restart and never prompted, or released\nby `session/close` or `session/archive`. The next prompt binds one.",
+          "type": "string"
+        },
+        {
+          "const": "_sh.uniji/lost",
+          "description": "No agent, because the connection to the session's agent ended under it. The next prompt\nbinds one.",
+          "type": "string"
+        },
+        {
+          "description": "A value this build does not know, kept as received. Read as unbound,\nnever as [`Self::Idle`].",
+          "type": "string"
+        }
+      ],
+      "description": "What a session is doing, and whether an agent is bound to it. The protocol specification's\n*Session state* page, § State, states the rules."
+    },
+    "SessionUpdateMeta": {
+      "description": "The `_meta` of a `session/update`.",
+      "properties": {
+        "sh.uniji/entry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EntryMeta"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The transcript entry the update adds, grows or patches."
+        },
+        "sh.uniji/seq": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SeqMeta"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the update sits on its topic, when it was recorded."
+        }
+      },
+      "type": "object"
+    },
+    "SessionUpdateNotification": {
+      "description": "`session/update`'s params.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionUpdateMeta"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Uniji's members, absent on an update that carries none."
+        },
+        "sessionId": {
+          "description": "The session the update belongs to.",
+          "type": "string"
+        },
+        "update": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EntryBody"
+            },
+            {
+              "$ref": "#/$defs/BodyPatch"
+            },
+            {
+              "$ref": "acp.json#/$defs/SessionUpdate"
+            }
+          ],
+          "description": "ACP's update: an entry's body, an item's chunk or patch, or a session update."
+        }
+      },
+      "required": [
+        "sessionId",
+        "update"
+      ],
+      "type": "object"
+    },
+    "SessionUsage": {
+      "description": "How full a session's context window is.",
+      "properties": {
+        "cost": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionCost"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the session has cost so far; absent until the agent reports one."
+        },
+        "measuredAt": {
+          "description": "When the reading was taken, in Unix epoch milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "size": {
+          "description": "Never 0: an agent reporting no window gives no reading.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "used": {
+          "description": "Tokens in the context window.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "used",
+        "size",
+        "measuredAt"
+      ],
+      "type": "object"
+    },
+    "SetMarkRequest": {
+      "description": "`_sh.uniji/session/set_mark`'s params: where a person keeps the session in\nthe list.",
+      "properties": {
+        "mark": {
+          "$ref": "#/$defs/SessionMark",
+          "description": "The mark to set."
+        },
+        "sessionId": {
+          "description": "The session to mark.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "mark"
+      ],
+      "type": "object"
+    },
+    "SetMarkResponse": {
+      "description": "The answer to `_sh.uniji/session/set_mark`.",
+      "type": "object"
+    },
+    "SettingReading": {
+      "description": "One config option's current value, as its own words say it.",
+      "properties": {
+        "category": {
+          "anyOf": [
+            {
+              "$ref": "acp.json#/$defs/SessionConfigOptionCategory"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The option's category, when the agent gives one."
+        },
+        "configId": {
+          "$ref": "acp.json#/$defs/SessionConfigId",
+          "description": "The config option this reads."
+        },
+        "name": {
+          "description": "The option's name, as the agent gives it.",
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/SettingValue",
+          "description": "The option's current value."
+        }
+      },
+      "required": [
+        "configId",
+        "name",
+        "value"
+      ],
+      "type": "object"
+    },
+    "SettingValue": {
+      "anyOf": [
+        {
+          "description": "A boolean option's value.",
+          "type": "boolean"
+        },
+        {
+          "description": "The selected choice's `name`.",
+          "type": "string"
+        }
+      ],
+      "description": "A config option's current value, as a row shows it."
+    },
+    "SteerCapability": {
+      "description": "A `session/prompt` delivered as a steer is served.",
+      "type": "object"
+    },
+    "SubscribeRequest": {
+      "description": "Name a stream to receive.",
+      "properties": {
+        "topic": {
+          "$ref": "#/$defs/Topic",
+          "description": "The stream to receive."
+        }
+      },
+      "required": [
+        "topic"
+      ],
+      "type": "object"
+    },
+    "SubscribeResponse": {
+      "description": "What a subscription was given.",
+      "properties": {
+        "seq": {
+          "description": "The topic's current `seq`: the last one the server has assigned. Every event of the topic\nabove it follows this reply.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "topic": {
+          "$ref": "#/$defs/Topic",
+          "description": "The stream subscribed to, as the request named it."
+        }
+      },
+      "required": [
+        "topic",
+        "seq"
+      ],
+      "type": "object"
+    },
+    "SubscriptionsCapability": {
+      "description": "What a server advertises about subscriptions, under [`key::SUBSCRIPTIONS`].",
+      "properties": {
+        "topics": {
+          "description": "The topic shapes served, as prefixes a client matches on: `session:`, `sessions`,\n`accounts`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "topics"
+      ],
+      "type": "object"
+    },
+    "ToolCallMeta": {
+      "description": "What Uniji marks on a tool call, under `sh.uniji/toolCall`.",
+      "properties": {
+        "lastLine": {
+          "description": "The last line a read reached.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "query": {
+          "description": "A search's query.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolCallRole"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the call is for, beyond its kind."
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolCallSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the call comes from."
+        },
+        "steps": {
+          "description": "What a sub-agent did, one step per tool call, in order.",
+          "items": {
+            "$ref": "#/$defs/ToolCallStep"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "url": {
+          "description": "A fetch's url.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ToolCallRole": {
+      "anyOf": [
+        {
+          "description": "A question put to a person, or several.",
+          "properties": {
+            "declined": {
+              "description": "Whether the person refused to answer.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "questions": {
+              "description": "In the order asked; empty when the agent does not report them.",
+              "items": {
+                "$ref": "#/$defs/AskedQuestion"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "question",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A report on background work that settled.",
+          "properties": {
+            "origin": {
+              "description": "The call reported on, by id.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "task_report",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The agent loading tools it has deferred.",
+          "properties": {
+            "loaded": {
+              "description": "The tools a call loaded by name, in place of `matches`.",
+              "items": {
+                "$ref": "#/$defs/LoadedTool"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "matches": {
+              "description": "How many tools a query found.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "tool_search",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/OtherTagged",
+          "description": "Kept as received, and read as no role."
+        }
+      ],
+      "description": "What a call is, beyond its kind."
+    },
+    "ToolCallSource": {
+      "anyOf": [
+        {
+          "description": "A tool an MCP server provides.",
+          "properties": {
+            "plugin": {
+              "description": "The plugin that supplied the server.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "server": {
+              "description": "Spelled as the agent configured it.",
+              "type": "string"
+            },
+            "tool": {
+              "description": "Spelled as the server does.",
+              "type": "string"
+            },
+            "type": {
+              "const": "mcp",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "server",
+            "tool"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A skill loaded by name.",
+          "properties": {
+            "name": {
+              "description": "The whole spelling the agent used, a scope prefix included.",
+              "type": "string"
+            },
+            "type": {
+              "const": "skill",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Work handed to a sub-agent.",
+          "properties": {
+            "agentType": {
+              "description": "The kind of agent, spelled whole.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "agent",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A tool from the agent's own tool set.",
+          "properties": {
+            "type": {
+              "const": "builtin",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/OtherTagged",
+          "description": "Kept as received, and read as no source."
+        }
+      ],
+      "description": "Where a call's tool comes from."
+    },
+    "ToolCallStep": {
+      "additionalProperties": true,
+      "description": "One tool call a sub-agent made, its `kind` an open vocabulary as a call's is.",
+      "properties": {
+        "kind": {
+          "$ref": "acp.json#/$defs/ToolKind",
+          "description": "The same kinds a call has."
+        },
+        "name": {
+          "description": "As the agent spells it.",
+          "type": "string"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolCallSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the step's tool comes from."
+        },
+        "title": {
+          "description": "What the step acted on, as the agent summarized it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "Topic": {
+      "description": "A stream a subscription names: `sessions`, `accounts`, or `session:` followed by a non-empty session id.",
+      "pattern": "^(sessions|accounts|session:.+)$",
+      "type": "string"
+    },
+    "Tracking": {
+      "description": "A ref and how far the branch has moved from it; a count is `None` when git\ncould not count.",
+      "properties": {
+        "ahead": {
+          "description": "Commits the branch has that `reference` lacks.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "behind": {
+          "description": "Commits `reference` has that the branch lacks.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "ref": {
+          "description": "The ref compared against.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ref"
+      ],
+      "type": "object"
+    },
+    "TranscriptEntry": {
+      "description": "One entry of a transcript: an item, with its identity, turn and stamps.",
+      "properties": {
+        "body": {
+          "$ref": "#/$defs/EntryBody",
+          "description": "What the entry is, tagged by `sessionUpdate`."
+        },
+        "id": {
+          "description": "The entry's identity within its transcript, minted by the server.",
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "recordedAt": {
+          "default": 0,
+          "description": "When the server opened the entry, in milliseconds since the epoch; 0 when unknown.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "turn": {
+          "default": 0,
+          "description": "The turn the entry belongs to.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "updatedAt": {
+          "default": 0,
+          "description": "When the entry last grew or was patched; 0 when it has not moved.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "body"
+      ],
+      "type": "object"
+    },
+    "TranscriptReplacedNotification": {
+      "description": "Says a session's transcript no longer extends what was served, so a client\nholding it discards it and re-reads it with `_sh.uniji/session/open`.",
+      "properties": {
+        "sessionId": {
+          "description": "The session whose transcript was replaced.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "TurnEndBody": {
+      "description": "Closes the turn it carries.",
+      "properties": {
+        "stopReason": {
+          "description": "Why the turn ended: ACP's `StopReason`, an open vocabulary.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "stopReason"
+      ],
+      "type": "object"
+    },
+    "UnavailableReason": {
+      "anyOf": [
+        {
+          "const": "expired",
+          "description": "The login needs renewing.",
+          "type": "string"
+        },
+        {
+          "const": "rejected",
+          "description": "The source refused the credentials.",
+          "type": "string"
+        },
+        {
+          "const": "noQuota",
+          "description": "The account has no plan limits to report.",
+          "type": "string"
+        },
+        {
+          "description": "A reason this build does not know.",
+          "type": "string"
+        }
+      ],
+      "description": "Why an account that exists cannot be read."
+    },
+    "UnijiVersion": {
+      "description": "A Uniji protocol version, `major.minor.patch`; 0.x is a draft.",
+      "pattern": "^\\d+\\.\\d+\\.\\d+$",
+      "type": "string"
+    },
+    "UnknownBody": {
+      "description": "An update or a body the server could not read.",
+      "properties": {
+        "update": {
+          "description": "What the server could not read, as received and tag included: an ACP\nupdate it could not type, or an entry's body. Null when it was not kept."
+        }
+      },
+      "required": [
+        "update"
+      ],
+      "type": "object"
+    },
+    "UploadCapability": {
+      "description": "`_sh.uniji/file/upload`'s limit, under [`key::UPLOAD`].",
+      "properties": {
+        "maxSize": {
+          "description": "In bytes before base64.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "maxSize"
+      ],
+      "type": "object"
+    },
+    "UploadFileRequest": {
+      "description": "The result is an ACP `resource_link` content block, which a prompt carries\nas it is.",
+      "properties": {
+        "data": {
+          "description": "The file's bytes, base64-encoded.",
+          "type": "string"
+        },
+        "mimeType": {
+          "description": "The file's media type.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The file's name, as a person would read it.",
+          "type": "string"
+        },
+        "sessionId": {
+          "description": "The session whose agent will be handed the file.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "name",
+        "mimeType",
+        "data"
+      ],
+      "type": "object"
+    },
+    "UpstreamCapability": {
+      "description": "The server this one reaches its agents through, under [`key::UPSTREAM`].",
+      "properties": {
+        "hostname": {
+          "description": "The machine the upstream runs on.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "The protocol the upstream speaks.",
+          "type": "string"
+        },
+        "version": {
+          "description": "The upstream server's own version.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "UsageBalance": {
+      "description": "A quantity rather than a share.",
+      "properties": {
+        "id": {
+          "description": "Stable within the account.",
+          "type": "string"
+        },
+        "label": {
+          "description": "The balance's name.",
+          "type": "string"
+        },
+        "level": {
+          "$ref": "#/$defs/UsageLevel",
+          "description": "The source's reading of how tight the balance is."
+        },
+        "limit": {
+          "description": "The amount allowed.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "remaining": {
+          "description": "The amount left.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "resetsAt": {
+          "description": "When the balance refills, in Unix epoch milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "unit": {
+          "$ref": "#/$defs/BalanceUnit",
+          "description": "What the amounts count."
+        },
+        "used": {
+          "description": "The amount used.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "unit",
+        "level"
+      ],
+      "type": "object"
+    },
+    "UsageLevel": {
+      "description": "The source's reading; thresholds differ per provider, so it is never derived\nfrom `used_pct`.",
+      "oneOf": [
+        {
+          "const": "normal",
+          "description": "Nothing to warn of.",
+          "type": "string"
+        },
+        {
+          "const": "warning",
+          "description": "Getting tight.",
+          "type": "string"
+        },
+        {
+          "const": "critical",
+          "description": "About to run out, or out.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "The source cannot say, or a level this build does not know.",
+          "type": "string"
+        }
+      ]
+    },
+    "UsageMeta": {
+      "description": "What Uniji adds to ACP's `usage_update`, under the update's `sh.uniji/usage`.",
+      "properties": {
+        "measuredAt": {
+          "description": "When the reading was taken, in Unix epoch milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "measuredAt"
+      ],
+      "type": "object"
+    },
+    "UsageWindow": {
+      "description": "A share of an allowance that resets.",
+      "properties": {
+        "duration": {
+          "description": "The window's length, in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Stable within the account.",
+          "type": "string"
+        },
+        "label": {
+          "description": "The window's name.",
+          "type": "string"
+        },
+        "level": {
+          "$ref": "#/$defs/UsageLevel",
+          "description": "The source's reading of how tight the window is."
+        },
+        "primary": {
+          "description": "Whether a client shows this window unfolded.",
+          "type": "boolean"
+        },
+        "resetsAt": {
+          "description": "When the window refills, in Unix epoch milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "runsOutAt": {
+          "description": "When the source forecasts the allowance running out at the current\nrate, in Unix epoch milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "shortLabel": {
+          "description": "A few characters for a compact surface. Empty means *show the value\nalone*.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "usedPct": {
+          "description": "How much of the allowance is used, from 0 to 100.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "primary",
+        "level"
+      ],
+      "type": "object"
+    },
+    "WorktreeKind": {
+      "anyOf": [
+        {
+          "const": "managed",
+          "description": "Made by the server for the session.",
+          "type": "string"
+        },
+        {
+          "const": "linked",
+          "description": "A linked worktree, made with `git worktree add`.",
+          "type": "string"
+        },
+        {
+          "description": "A kind this version does not know, kept as received.",
+          "type": "string"
+        }
+      ],
+      "description": "Absent on a [`Checkout`] for the repository's main checkout."
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Every params and result type on the Uniji protocol wire. The protocol is a draft while its version is 0.x: any surface may break when the minor moves. docs/protocol/ is the specification; meta.json names the method or notification each definition belongs to and the protocol version.",
+  "title": "uniji-protocol"
+}

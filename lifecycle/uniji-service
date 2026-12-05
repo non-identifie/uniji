@@ -1,0 +1,878 @@
+#!/usr/bin/env bash
+#
+# uniji-service — keeps the Uniji daemon running, and optionally serves it on a tailnet.
+#
+# Two jobs, because the daemon and the route fail independently:
+#
+#   sh.uniji[.<slug>].daemon  → uniji daemon --listen 127.0.0.1:PORT
+#   sh.uniji[.<slug>].expose  → tailscale serve → the same loopback port (optional)
+#
+# <slug> is UNIJI_INSTANCE; `paths` prints both labels. The state and asset
+# directories are named by <stem>: `uniji`, or `uniji-<slug>`.
+#
+# The supervisor is launchd on macOS and a systemd user manager on Linux, and is the
+# single owner: start/stop/restart/status all target job labels, never a pid file and
+# never "whoever holds the port". The expose job exits non-zero until the daemon
+# answers and tailscaled is reachable, so the supervisor retries the early-login race
+# instead of a sleep guessing at it.
+#
+# The daemon binds LOOPBACK ONLY, always. Its listener admits only paired devices,
+# and serves no TLS, so a device on another machine reaches it through
+# `tailscale serve` or another proxy that terminates TLS, never on an open port.
+#
+# Serving on a tailnet is optional. With no UNIJI_TAILNET_SERVICE, `expose` says it
+# is skipping and exits 0. With one, it runs `tailscale serve` for that Tailscale
+# Service, which must be declared and approved in the tailnet policy first; `expose`
+# reports that failure but cannot fix it.
+#
+# Config comes from the environment of the shell that runs `install`, which writes it
+# into the job:
+#
+#   UNIJI_PORT=<port>                           # the loopback port: 8450, or 8420 for another instance
+#   UNIJI_WORKDIR=<dir>                         # the daemon's working directory
+#   UNIJI_INSTANCE=<slug>                       # suffixes every label and path
+#   UNIJI_SUPERVISOR=launchd|systemd            # default: launchd on Darwin, systemd on Linux
+#   UNIJI_BIN=<path>                            # the uniji binary
+#   UNIJI_TAILNET_SERVICE=svc:<name>            # the Tailscale Service to serve, if any
+#   UNIJI_TAILNET_HOST=<name>.<tailnet>.ts.net  # its hostname, for reporting
+#
+# A `uniji-service.local` beside this script, when present, is sourced, so a checkout
+# can add instances and what they serve without editing this script. It may define `instance_port <stem>` (an instance's
+# default port), `serves_<name>` (fills `daemon_args` for UNIJI_SERVES=<name>),
+# `external_route <stem>` (prints who owns an instance's route, when not this
+# script) and `local_paths` (extra `paths` entries). No installed copy carries one.
+
+set -euo pipefail
+
+instance_stem() {
+  local raw="${UNIJI_INSTANCE:-}"
+  [ -n "$raw" ] || {
+    echo "uniji"
+    return
+  }
+  local slug="${raw#"${raw%%[![:space:]]*}"}"
+  slug="${slug%"${slug##*[![:space:]]}"}"
+  if [ -z "$slug" ] || [[ ! "$slug" =~ ^[A-Za-z0-9._-]+$ ]] || [ "$slug" = "." ] || [ "$slug" = ".." ]; then
+    echo "UNIJI_INSTANCE='$raw' — expected a slug of letters, digits, '.', '_' or '-'" >&2
+    return 1
+  fi
+  echo "uniji-$slug"
+}
+
+stem="$(instance_stem)" || exit 2
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=/dev/null
+[ -f "$script_dir/uniji-service.local" ] && . "$script_dir/uniji-service.local"
+
+supervisor="${UNIJI_SUPERVISOR:-}"
+if [ -z "$supervisor" ]; then
+  case "$(uname -s)" in
+    Darwin) supervisor=launchd ;;
+    Linux) supervisor=systemd ;;
+    *)
+      echo "no supervisor for $(uname -s) — set UNIJI_SUPERVISOR=launchd or systemd" >&2
+      exit 2
+      ;;
+  esac
+fi
+case "$supervisor" in
+  launchd | systemd) ;;
+  *)
+    echo "UNIJI_SUPERVISOR=$supervisor — expected launchd or systemd" >&2
+    exit 2
+    ;;
+esac
+
+case "$stem" in
+  uniji) default_port=8450 ;;
+  *)
+    declare -F instance_port >/dev/null && default_port="$(instance_port "$stem")" || default_port=8420
+    ;;
+esac
+
+port="${UNIJI_PORT:-$default_port}"
+service="${UNIJI_TAILNET_SERVICE:-}"
+route_owner=""
+host_routed=0
+if declare -F external_route >/dev/null && route_owner="$(external_route "$stem")"; then
+  host_routed=1
+  # The owner serves each instance under its stem, whatever this shell's environment names.
+  service="svc:$stem"
+fi
+host="${UNIJI_TAILNET_HOST:-}"
+if [ "$supervisor" = launchd ]; then
+  tailscale_bin="${TAILSCALE_BIN:-/Applications/Tailscale.app/Contents/MacOS/Tailscale}"
+else
+  tailscale_bin="${TAILSCALE_BIN:-tailscale}"
+fi
+
+# Every session an agent opens is rooted at the daemon's own working directory
+# — the daemon's `spawn_session` reads it straight off the process. So
+# this is not cosmetic: it decides what a session can reach. $HOME is the safe
+# default; a directory holding checkouts is the reason to override.
+workdir="${UNIJI_WORKDIR:-$HOME}"
+
+serves="${UNIJI_SERVES:-daemon}"
+
+# Homebrew puts `uniji` beside this script, the release tarball one directory above it; a checkout has neither.
+bin="${UNIJI_BIN:-$script_dir/uniji}"
+[ -f "$bin" ] && [ -x "$bin" ] || bin="$(cd "$script_dir/.." && pwd)/uniji"
+[ -f "$bin" ] && [ -x "$bin" ] || bin="${CARGO_HOME:-$HOME/.cargo}/bin/uniji"
+state="$HOME/.local/state/$stem"
+# Names the daemon's instance, its data directory `~/.uniji-<slug>`.
+instance="${stem#uniji}"
+instance="${instance#-}"
+# The default instance's whatever the instance, so one file answers for the host.
+restart_pending="$HOME/.local/state/uniji/restart-pending"
+if [ "$supervisor" = launchd ]; then
+  job_dir="$HOME/Library/LaunchAgents"
+  job_ext=plist
+else
+  job_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  job_ext=service
+fi
+
+label_prefix="sh.uniji"
+[ "$stem" = "uniji" ] || label_prefix="sh.uniji.${stem#uniji-}"
+daemon_label="$label_prefix.daemon"
+if [ "$host_routed" = 1 ]; then
+  expose_label=""
+  labels=("$daemon_label")
+else
+  expose_label="$label_prefix.expose"
+  labels=("$daemon_label" "$expose_label")
+fi
+
+# The formula's `service do` job: Homebrew names it, and writes its file beside ours.
+brew_label="homebrew.mxcl.uniji"
+[ "$supervisor" = systemd ] && brew_label="homebrew.uniji"
+
+self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+domain="gui/$(id -u)"
+
+target() { echo "$domain/$1"; }
+job_file() { echo "$job_dir/$1.$job_ext"; }
+
+# Only the default instance is Homebrew's. Asked lazily: answering reads the supervisor.
+homebrew_owns_daemon() {
+  [ "$stem" = uniji ] && [ "$(job_state "$brew_label")" != "not-loaded" ]
+}
+
+# A job file of ours outlives its bootout, so both supervisors would start a default daemon at the next login.
+refuse_leftover_daemon_job() {
+  [ -e "$(job_file "$daemon_label")" ] || return 0
+  echo "$stem: $(job_file "$daemon_label") still registers a default daemon beside Homebrew's — run \`uniji-service uninstall\` first" >&2
+  return 1
+}
+
+homebrew_noted=0
+note_homebrew_daemon() {
+  [ "$homebrew_noted" = 1 ] && return 0
+  homebrew_noted=1
+  echo "$stem: Homebrew's $brew_label supervises the default daemon — manage it with \`brew services start|restart|stop uniji\`" >&2
+}
+
+active_daemon_label() {
+  echo "$daemon_label"
+}
+
+# ── supervisor ───────────────────────────────────────────────
+
+# Every verb below goes through these primitives, so it reads the same on both
+# supervisors. The states are `running`, `loaded` (registered, not running) and
+# `not-loaded`; under systemd, registered means a unit file on disk.
+
+# `launchctl print` is the only reading that distinguishes "not loaded" from
+# "loaded but not running" — `list` conflates them behind an exit status.
+job_state() {
+  if [ "$supervisor" = systemd ]; then
+    if [ "$(systemctl --user is-active "$1.service" 2>/dev/null || true)" = active ]; then
+      echo "running"
+      return
+    fi
+    if [ -e "$(job_file "$1")" ]; then echo "loaded"; else echo "not-loaded"; fi
+    return
+  fi
+  local out
+  if ! out="$(launchctl print "$(target "$1")" 2>/dev/null)"; then
+    echo "not-loaded"
+    return
+  fi
+  if grep -qE '^[[:space:]]*pid = [0-9]+' <<<"$out"; then
+    echo "running"
+  else
+    echo "loaded"
+  fi
+}
+
+# `systemctl stop` returns once the process has exited, so only launchd can leave
+# the previous pid alive across a restart.
+job_pid() {
+  [ "$supervisor" = launchd ] || return 0
+  launchctl print "$(target "$1")" 2>/dev/null | sed -nE 's/^[[:space:]]*pid = ([0-9]+).*/\1/p' | head -n 1 || true
+}
+
+# The installer replaces the binary by rename, so a process still on the build it
+# replaced maps another inode. False when the process's files cannot be read.
+runs_installed() {
+  local pid inode maps
+  pid="$(job_pid "$1")"
+  inode="$(ls -diL "$bin" 2>/dev/null | awk '{ print $1 }')"
+  [ -n "$pid" ] && [ -n "$inode" ] || return 1
+  maps="$(PATH="$PATH:/usr/sbin" lsof -a -p "$pid" -d txt -Fi 2>/dev/null || true)"
+  grep -qx "i$inode" <<<"$maps"
+}
+
+job_report() {
+  if [ "$supervisor" = systemd ]; then
+    echo "systemctl reports $(systemctl --user is-active "$1.service" 2>/dev/null || true)"
+    return
+  fi
+  local out lines
+  if ! out="$(launchctl print "$(target "$1")" 2>/dev/null)"; then
+    echo "launchctl print reports it not loaded"
+    return
+  fi
+  lines="$(grep -E '^[[:space:]]*(state|pid|last exit code) = ' <<<"$out" | sed -E 's/^[[:space:]]+//' | paste -sd ',' - | sed 's/,/, /g' || true)"
+  echo "launchctl print reports ${lines:-no state}"
+}
+
+# Registers the job's file with the supervisor and starts it. The start does not
+# wait: the expose job is a oneshot that holds until the daemon answers.
+job_load() {
+  if [ "$supervisor" = systemd ]; then
+    systemctl --user daemon-reload &&
+      systemctl --user enable --quiet "$1.service" &&
+      systemctl --user start --no-block "$1.service"
+  else
+    launchctl bootstrap "$domain" "$(job_file "$1")"
+  fi
+}
+
+# Starts a registered job; a running one is left alone.
+job_start() {
+  if [ "$supervisor" = systemd ]; then
+    systemctl --user start --no-block "$1.service"
+  else
+    launchctl kickstart "$(target "$1")" >/dev/null
+  fi
+}
+
+job_restart() {
+  if [ "$supervisor" = systemd ]; then
+    systemctl --user restart --no-block "$1.service"
+  else
+    launchctl kickstart -k "$(target "$1")" >/dev/null
+  fi
+}
+
+# Forgets the job's file along with its registration.
+job_remove() {
+  [ -e "$(job_file "$1")" ] || return 0
+  if [ "$supervisor" = systemd ]; then
+    systemctl --user disable --quiet "$1.service" 2>/dev/null || true
+    rm -f "$(job_file "$1")"
+    systemctl --user daemon-reload
+  else
+    rm -f "$(job_file "$1")"
+  fi
+}
+
+# `bootout` returns once teardown is *initiated*, not once it is done: the label
+# can still be registered while its processes wind down, and bootstrapping a
+# label that has not finished leaving the domain fails with `Bootstrap failed:
+# 5: Input/output error`. Since install boots out and immediately bootstraps,
+# not waiting here makes a reinstall fail roughly every time and succeed on a
+# bare retry — with the runtime down in between.
+restart_wait="${UNIJI_RESTART_WAIT:-20}"
+
+wait_gone() {
+  local label="$1" deadline=$((SECONDS + restart_wait))
+  while [ "$(job_state "$label")" != "not-loaded" ]; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "⚠️  $label is still registered after bootout — bootstrap may fail" >&2
+      return 0
+    fi
+    sleep 0.2
+  done
+}
+
+boot_out_loaded() {
+  [ "$(job_state "$1")" != "not-loaded" ] || return 0
+  if [ "$supervisor" = systemd ]; then
+    systemctl --user stop "$1.service" 2>/dev/null || true
+  else
+    launchctl bootout "$(target "$1")" 2>/dev/null || true
+    wait_gone "$1"
+  fi
+}
+
+bootout_all() {
+  # Reverse order: the route first, then the daemon it points at.
+  local label
+  for label in ${expose_label:+"$expose_label"} "$daemon_label"; do
+    boot_out_loaded "$label"
+  done
+}
+
+# Only the variables the jobs actually read are forwarded. Both supervisors
+# start jobs with almost nothing inherited, so anything absent here is absent at runtime.
+forwarded_env="UNIJI_PORT UNIJI_TAILNET_SERVICE UNIJI_TAILNET_HOST TAILSCALE_BIN RUST_LOG"
+
+plist_env() {
+  local out=""
+  local key value
+  for key in $forwarded_env; do
+    value="${!key:-}"
+    [ -n "$value" ] || continue
+    out+="        <key>$key</key><string>$(xml_escape "$value")</string>"$'\n'
+  done
+  printf '%s' "$out"
+}
+
+# A user manager reads no shell profile, so `npx` is found only if its directory is named here.
+job_path() {
+  if [ "$supervisor" = launchd ]; then
+    path_of "$(dirname "$bin")" "$HOME/.local/bin" "$HOME/.local/share/mise/shims" /opt/homebrew/bin /usr/bin /bin /usr/sbin /sbin
+    return
+  fi
+  local npx
+  npx="$(command -v npx 2>/dev/null || true)"
+  path_of "${npx:+$(dirname "$npx")}" "$(dirname "$bin")" "$HOME/.local/bin" "$HOME/.local/share/mise/shims" /usr/local/bin /usr/bin /bin
+}
+
+adapters_use_npx() {
+  local checked
+  checked="$("$bin" config check 2>/dev/null || true)"
+  printf '%s\n' "$checked" | awk '
+    /^adapters:/ { inside = 1; next }
+    inside && !/^  / { exit }
+    inside && ($2 == "npx" || $2 ~ /\/npx$/) { found = 1 }
+    END { exit !found }
+  '
+}
+
+path_of() {
+  local joined="" dir
+  for dir in "$@"; do
+    [ -n "$dir" ] || continue
+    case ":$joined:" in *":$dir:"*) continue ;; esac
+    joined="${joined:+$joined:}$dir"
+  done
+  echo "$joined"
+}
+
+# The daemon is meant to be up forever, so any exit is a reason to restart it.
+# `always` is that; `on-failure` is for the route: it is asserted once and then
+# holds — `tailscale serve` returns after writing the config, it does not stay
+# resident. Restarting on success too would re-run it every ten seconds for as
+# long as the machine is up, so only a *failure* is worth retrying: that is the
+# early-login race, where tailscaled or the daemon is not ready yet.
+keepalive_always='    <key>KeepAlive</key><true/>'
+keepalive_on_failure='    <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>'
+
+xml_escape() {
+  local s="$1"
+  s="${s//&/&amp;}"
+  s="${s//</&lt;}"
+  s="${s//>/&gt;}"
+  printf '%s' "$s"
+}
+
+write_plist() {
+  local label="$1" log="$2" mode="$3"
+  shift 3
+  local keepalive="$keepalive_on_failure"
+  [ "$mode" = always ] && keepalive="$keepalive_always"
+  local arg args=""
+  for arg in "$@"; do
+    args+="        <string>$(xml_escape "$arg")</string>"$'\n'
+  done
+
+  cat >"$(job_file "$label")" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <key>Label</key><string>$label</string>
+    <key>ProgramArguments</key>
+    <array>
+$args    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key><string>$(xml_escape "$HOME")</string>
+        <key>PATH</key><string>$(xml_escape "$(job_path)")</string>
+$(plist_env)    </dict>
+    <key>RunAtLoad</key><true/>
+$keepalive
+    <key>ThrottleInterval</key><integer>10</integer>
+    <key>WorkingDirectory</key><string>$(xml_escape "$workdir")</string>
+    <key>StandardOutPath</key><string>$(xml_escape "$log")</string>
+    <key>StandardErrorPath</key><string>$(xml_escape "$log")</string>
+  </dict>
+</plist>
+PLIST
+}
+
+# `%` specifiers expand in ExecStart= and Environment=; `$` variables in ExecStart= only.
+# https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#Environment=
+unit_quote() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//\%/%%}"
+  [ "${2:-}" = env ] || s="${s//\$/\$\$}"
+  printf '"%s"' "$s"
+}
+
+unit_env() {
+  local key value
+  for key in HOME PATH $forwarded_env; do
+    case "$key" in
+      HOME) value="$HOME" ;;
+      PATH) value="$(job_path)" ;;
+      *) value="${!key:-}" ;;
+    esac
+    [ -n "$value" ] || continue
+    echo "Environment=$(unit_quote "$key=$value" env)"
+  done
+}
+
+write_unit() {
+  local label="$1" log="$2" mode="$3"
+  shift 3
+  local arg exec_start=""
+  for arg in "$@"; do
+    exec_start+=" $(unit_quote "$arg")"
+  done
+  # `mixed` sends the stop's SIGTERM to the daemon alone, so it admits its last prompt and exits cleanly.
+  # https://www.freedesktop.org/software/systemd/man/latest/systemd.kill.html
+  local kind="" supervision="Restart=always"$'\nKillMode=mixed'
+  if [ "$mode" = on-failure ]; then
+    kind=$'Type=oneshot\nRemainAfterExit=yes\n'
+    supervision="Restart=on-failure"
+  fi
+
+  cat >"$(job_file "$label")" <<UNIT
+[Unit]
+Description=$label
+
+[Service]
+${kind}ExecStart=${exec_start# }
+$(unit_env)
+WorkingDirectory=$workdir
+StandardOutput=append:$log
+StandardError=append:$log
+$supervision
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+UNIT
+}
+
+write_job() {
+  if [ "$supervisor" = systemd ]; then write_unit "$@"; else write_plist "$@"; fi
+}
+
+# A user unit stops at logout and does not start at boot unless the user lingers.
+# Enabling it is the owner's call: it changes the machine beyond this unit.
+report_linger() {
+  [ "$supervisor" = systemd ] || return 0
+  local user linger
+  user="$(id -un)"
+  linger="$(loginctl show-user "$user" --property=Linger --value 2>/dev/null || true)"
+  [ "$linger" = yes ] && return 0
+  echo "$stem: linger is off for $user — the daemon stops at logout and does not start at boot" >&2
+  echo "  loginctl enable-linger $user" >&2
+}
+
+# ── health ───────────────────────────────────────────────────
+
+# A TCP connect, not an HTTP request: a translator serves WebSocket only and
+# drops a plain GET with no reply, which curl reports as a failure. bash's own
+# `/dev/tcp` rather than `nc`, whose flags differ between macOS and Linux.
+healthy() {
+  (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null
+}
+
+wait_healthy() {
+  local deadline=$((SECONDS + ${1:-20}))
+  while ! healthy; do
+    [ "$SECONDS" -ge "$deadline" ] && return 1
+    sleep 0.5
+  done
+}
+
+restart_owed() {
+  grep -qxF "$(active_daemon_label)" "$restart_pending" 2>/dev/null
+}
+
+owe_restart() {
+  mkdir -p "$(dirname "$restart_pending")"
+  restart_owed || active_daemon_label >>"$restart_pending"
+}
+
+# Other labels stay: each instance's job settles only its own.
+settle_restart() {
+  [ -e "$restart_pending" ] || return 0
+  local remaining
+  remaining="$(grep -vxF "$(active_daemon_label)" "$restart_pending" || true)"
+  if [ -n "$remaining" ]; then
+    printf '%s\n' "$remaining" >"$restart_pending"
+  else
+    rm -f "$restart_pending"
+  fi
+}
+
+# ── verbs ────────────────────────────────────────────────────
+
+cmd_install() {
+  local -a registered=("${labels[@]}")
+  local brewed=0
+  if homebrew_owns_daemon; then
+    brewed=1
+    note_homebrew_daemon
+    refuse_leftover_daemon_job || return 1
+    [ -n "$expose_label" ] || return 1
+    registered=("$expose_label")
+  fi
+  [ -x "$bin" ] || {
+    echo "no uniji binary at $bin — install uniji with Homebrew or https://uniji.sh, or set UNIJI_BIN" >&2
+    return 1
+  }
+  # launchd refuses to spawn a job whose WorkingDirectory is missing, and says
+  # so only in its own log — caught here it is one line instead of a hunt.
+  [ -d "$workdir" ] || {
+    echo "UNIJI_WORKDIR=$workdir is not a directory" >&2
+    return 1
+  }
+  mkdir -p "$state" "$job_dir"
+
+  local daemon_args
+  case "$serves" in
+    daemon)
+      daemon_args=("$bin" "daemon" "--listen" "127.0.0.1:$port")
+      ;;
+    *)
+      if declare -F "serves_$serves" >/dev/null; then
+        "serves_$serves" || return 1
+      else
+        local -a known=(daemon)
+        local name
+        for name in $(compgen -A function serves_ || true); do known+=("${name#serves_}"); done
+        local listed="${known[*]}"
+        echo "UNIJI_SERVES=$serves — expected one of: ${listed// /, }" >&2
+        return 1
+      fi
+      ;;
+  esac
+
+  if [ "$supervisor" = systemd ] && ! command -v npx >/dev/null 2>&1 && adapters_use_npx; then
+    echo "no npx on PATH — the unit's PATH cannot name it, and adapters launched through npx will not start" >&2
+  fi
+
+  # Every job keeps its data, a translator's listener token included, in its instance's.
+  [ -n "$instance" ] && daemon_args+=("--instance" "$instance")
+  [ "$brewed" = 1 ] || write_job "$daemon_label" "$state/daemon.log" always "${daemon_args[@]}"
+  [ -n "$expose_label" ] && write_job "$expose_label" "$state/expose.log" on-failure "$self" "expose"
+
+  bootout_all
+  local label
+  for label in "${registered[@]}"; do
+    if ! job_load "$label"; then
+      echo "bootstrap $label failed" >&2
+      return 1
+    fi
+    echo "bootstrapped $label"
+  done
+  report_linger
+}
+
+cmd_uninstall() {
+  bootout_all
+  cmd_unexpose
+  local label
+  for label in "${labels[@]}"; do job_remove "$label"; done
+  echo "removed the $supervisor jobs"
+  stop_adapter_hosts
+}
+
+# Hosts outlive the daemon by design, and a
+# running daemon relaunches the ones its sessions need, so they end after it does.
+stop_adapter_hosts() {
+  if homebrew_owns_daemon; then
+    echo "$stem: Homebrew's $brew_label still supervises the daemon, so its adapter hosts stay — run \`brew services stop uniji\`, then \`uniji-service uninstall\` again" >&2
+    return 1
+  fi
+  [ -f "$bin" ] && [ -x "$bin" ] || {
+    echo "no uniji binary at $bin to end the adapter hosts with — set UNIJI_BIN to one" >&2
+    return 1
+  }
+  local -a cli=("$bin")
+  [ -n "$instance" ] && cli+=("--instance" "$instance")
+  "${cli[@]}" agent-host stop || {
+    echo "agent hosts left running — \`${cli[*]} agent-host list\` shows them" >&2
+    return 1
+  }
+}
+
+cmd_up() {
+  local -a started=("${labels[@]}")
+  local brewed=0
+  if homebrew_owns_daemon; then
+    brewed=1
+    note_homebrew_daemon
+    refuse_leftover_daemon_job || return 1
+    [ -n "$expose_label" ] || return 1
+    started=("$expose_label")
+  fi
+  if [ "$brewed" = 0 ] && restart_owed && [ -e "$(job_file "$daemon_label")" ] && [ "$(job_state "$daemon_label")" = "not-loaded" ]; then
+    # A failed restart's bootstrap: a reinstall here would replace the config the job carries with this shell's.
+    reregister_daemon || return
+    settle_restart
+  fi
+  local label needs_install=0
+  for label in "${started[@]}"; do
+    [ "$(job_state "$label")" = "not-loaded" ] && needs_install=1
+  done
+  if [ "$needs_install" = 1 ]; then
+    cmd_install || return 1
+  else
+    for label in "${started[@]}"; do job_start "$label"; done
+  fi
+  wait_healthy 20 || true
+  cmd_status
+}
+
+cmd_down() {
+  bootout_all
+  cmd_unexpose
+  echo "stopped uniji (all jobs booted out)"
+}
+
+# Not `kickstart -k`: after a reinstall re-signs the binary, a kickstarted job fails
+# to spawn (`needs LWCR update`, exit 78, nothing logged) until it is bootstrapped anew.
+reregister_daemon() {
+  local active plist_path
+  active="$(active_daemon_label)"
+  plist_path="$(job_file "$active")"
+  [ -r "$plist_path" ] || {
+    echo "$active has no plist at $plist_path — run \`uniji-service install\`; leaving the job as it is" >&2
+    return 1
+  }
+  local previous
+  previous="$(job_pid "$active")"
+  # An unloaded job is bootstrapped too: that is how a failed bootstrap is retried.
+  boot_out_loaded "$active"
+  reload_until_running "$active" "$previous"
+}
+
+# A bootstrap that races launchd's teardown fails with `5: Input/output error`, and
+# may succeed once the label leaves or see launchd start the job anyway, so a failed
+# one is retried to the deadline and the verdict is whether a new process runs.
+reload_until_running() {
+  local label="$1" previous="$2" deadline=$((SECONDS + restart_wait)) bootstrapped=0 state pid error=""
+  while :; do
+    if [ "$bootstrapped" = 0 ]; then
+      if error="$(job_load "$label" 2>&1)"; then bootstrapped=1; fi
+    fi
+    state="$(job_state "$label")"
+    if [ "$state" = running ]; then
+      pid="$(job_pid "$label")"
+      [ -z "$previous" ] || [ "$pid" != "$previous" ] && return 0
+    fi
+    if { [ "$state" = not-loaded ] && [ "$bootstrapped" = 1 ]; } || [ "$SECONDS" -ge "$deadline" ]; then
+      [ -z "$error" ] || echo "$error" >&2
+      if [ "$bootstrapped" = 1 ]; then
+        echo "$label is not running after its bootstrap — $(job_report "$label")" >&2
+      else
+        echo "bootstrap $label failed — $(job_report "$label")" >&2
+      fi
+      return 1
+    fi
+    sleep 0.2
+  done
+}
+
+# Waits for no session: adapter hosts outlive the daemon and hand their turns to
+# the next one.
+cmd_restart() {
+  if [ "$#" -gt 0 ]; then
+    echo "restart takes no arguments, got '$1'" >&2
+    return 2
+  fi
+  if ! reregister_daemon; then
+    owe_restart
+    return 1
+  fi
+  settle_restart
+  wait_healthy 20 || true
+  # Re-asserted after the daemon, not with it: `tailscale serve` against a port
+  # nothing is listening on is a route to a closed door.
+  [ -n "$expose_label" ] && { job_restart "$expose_label" >/dev/null 2>&1 || true; }
+  cmd_status
+}
+
+cmd_expose() {
+  if [ "$host_routed" = 1 ]; then
+    echo "$route_owner owns $service — assert it from there" >&2
+    return 1
+  fi
+  if [ -z "$service" ]; then
+    echo "no UNIJI_TAILNET_SERVICE — skipping tailnet exposure"
+    return 0
+  fi
+  if ! wait_healthy 60; then
+    echo "daemon not answering on 127.0.0.1:$port — deferring exposure ($supervisor will retry)" >&2
+    return 1
+  fi
+  local target_url="http://127.0.0.1:$port"
+  if ! "$tailscale_bin" serve --service="$service" --https=443 "$target_url"; then
+    echo "tailscale serve failed — is $service declared and approved in the tailnet policy?" >&2
+    return 1
+  fi
+  echo "exposed ${host:-$service} → $target_url"
+}
+
+cmd_unexpose() {
+  [ "$host_routed" = 0 ] || return 0
+  [ -n "$service" ] || return 0
+  "$tailscale_bin" serve --service="$service" --https=443 off >/dev/null 2>&1 || true
+}
+
+# Whether the route is actually asserted, which is the question worth asking —
+# the expose job is one-shot, so its own state says only that it ran, not that
+# it worked.
+route_state() {
+  # Materialised, not piped: `grep -q` exits on the first match, the CLI takes
+  # SIGPIPE, and `pipefail` turns that into a failed pipeline — so an asserted
+  # route reads as absent.
+  local served target
+  served="$("$tailscale_bin" serve status 2>/dev/null || true)"
+  if [ -z "$service" ]; then
+    target="$(printf '%s\n' "$served" | awk -v port="http://127.0.0.1:$port" '
+      /^https?:\/\// { url = $1 }
+      $NF == port { print url; exit }
+    ')"
+    if [ -n "$target" ]; then echo "served at $target"; else echo "not configured"; fi
+    return
+  fi
+  target="$(printf '%s\n' "$served" | awk -v svc="($service)" '
+    index($0, svc) { inside = 1; next }
+    inside && /^$/ { exit }
+    inside && $NF ~ /^https?:\/\// { print $NF; exit }
+  ')"
+  if [ -z "$target" ]; then
+    echo "not routed"
+  elif [ "$target" = "http://127.0.0.1:$port" ]; then
+    echo "serving 127.0.0.1:$port"
+  else
+    echo "routed to $target, not 127.0.0.1:$port"
+  fi
+}
+
+cmd_status() {
+  local active daemon_state health route verdict
+  active="$(active_daemon_label)"
+  homebrew_owns_daemon && active="$brew_label"
+  daemon_state="$(job_state "$active")"
+  if healthy; then health="ok"; else health="unreachable"; fi
+  route="$(route_state)"
+
+  # `down` leaves a systemd unit's file in place, so `loaded` is where it rests; launchd's bootout leaves `not-loaded`.
+  local at_rest=0
+  if [ "$daemon_state" = "not-loaded" ] || { [ "$supervisor" = systemd ] && [ "$daemon_state" = "loaded" ]; }; then
+    at_rest=1
+  fi
+
+  if [ "$daemon_state" = "running" ] && [ "$health" = "ok" ]; then
+    verdict="live"
+  elif [ "$at_rest" = 1 ] && [ "$health" = "unreachable" ]; then
+    verdict="down"
+  else
+    # launchd and the port disagree. Reported, never resolved by killing
+    # whoever holds the port: a port-keyed kill cannot tell a stray daemon from
+    # an unrelated service, and that guess is the failure this design removes.
+    verdict="inconsistent"
+  fi
+
+  echo "$stem: $verdict"
+  echo "  $active  $daemon_state ($serves)"
+  if [ -n "$expose_label" ]; then
+    # `loaded` is the healthy resting state here: the job asserted the route and
+    # exited, and KeepAlive brings it back only if that failed.
+    echo "  $expose_label  $(job_state "$expose_label")"
+  else
+    echo "  route owner  $route_owner"
+  fi
+  # Only for the `status` verb: `restart` reports through here too.
+  [ "$verb" = status ] && [ -x "$bin" ] && { { "$bin" agent-host list 2>&1 || true; } | sed 's/^/  /'; }
+  echo "  127.0.0.1:$port           $health"
+  echo "  ${host:-${service:-tailnet}}   $route"
+  [ "$verdict" = "live" ]
+}
+
+cmd_logs() {
+  local -a logs=("$state/daemon.log")
+  [ -n "$expose_label" ] && logs+=("$state/expose.log")
+  exec tail -f "${logs[@]}"
+}
+
+cmd_paths() {
+  local key="${1:-}"
+  local -a resolved=(
+    "daemon_label=$daemon_label"
+    "expose_label=$expose_label"
+    "state=$state"
+    "instance=$instance"
+  )
+  local entry
+  if declare -F local_paths >/dev/null; then
+    while IFS= read -r entry; do resolved+=("$entry"); done < <(local_paths)
+  fi
+  if [ -z "$key" ]; then
+    printf '%s\n' "${resolved[@]}"
+    return
+  fi
+  for entry in "${resolved[@]}"; do
+    if [ "${entry%%=*}" = "$key" ]; then
+      printf '%s\n' "${entry#*=}"
+      return
+    fi
+  done
+  local keys=("${resolved[@]%%=*}")
+  local listed="${keys[*]}"
+  echo "unknown path '$key' — expected one of: ${listed// /, }" >&2
+  return 2
+}
+
+verb="${1:-status}"
+case "$verb" in
+  install | uninstall | up | down | status | expose | unexpose | logs)
+    "cmd_$verb"
+    ;;
+  reregister)
+    reregister_daemon
+    ;;
+  runs-installed)
+    runs_installed "$(active_daemon_label)"
+    ;;
+  restart)
+    cmd_restart "${@:2}"
+    ;;
+  paths)
+    cmd_paths "${2:-}"
+    ;;
+  active-daemon-label)
+    active_daemon_label
+    ;;
+  help | -h | --help)
+    echo "usage: uniji-service <verb> — install, uninstall, up, down, restart, reregister, runs-installed, status, expose, unexpose, logs, paths, active-daemon-label"
+    ;;
+  *)
+    echo "unknown verb '$verb' — expected one of: install, uninstall, up, down, restart, reregister, runs-installed, status, expose, unexpose, logs, paths, active-daemon-label" >&2
+    exit 2
+    ;;
+esac

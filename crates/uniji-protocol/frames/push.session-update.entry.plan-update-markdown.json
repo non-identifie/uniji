@@ -1,0 +1,28 @@
+{
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "s1",
+    "update": {
+      "sessionUpdate": "plan_update",
+      "plan": {
+        "type": "markdown",
+        "planId": "plan-2",
+        "content": "# Plan\n\n- Parse the header\n"
+      }
+    },
+    "_meta": {
+      "sh.uniji/seq": {
+        "seq": 13,
+        "topic": "session:s1"
+      },
+      "sh.uniji/entry": {
+        "id": 13,
+        "op": "add",
+        "turn": 1,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0
+      }
+    }
+  }
+}

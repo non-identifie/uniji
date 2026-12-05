@@ -1,0 +1,25 @@
+{
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "s1",
+    "update": {
+      "sessionUpdate": "_sh.uniji/error",
+      "message": "boom",
+      "code": "overloaded"
+    },
+    "_meta": {
+      "sh.uniji/seq": {
+        "seq": 10,
+        "topic": "session:s1"
+      },
+      "sh.uniji/entry": {
+        "id": 10,
+        "op": "add",
+        "turn": 0,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0
+      }
+    }
+  }
+}

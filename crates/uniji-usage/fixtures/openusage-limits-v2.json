@@ -1,0 +1,30 @@
+{
+  "schema": "openusage.limits.v2",
+  "generatedAt": "2030-01-02T22:57:00.000Z",
+  "providers": {
+    "codex@1a2b3c4d": {
+      "displayName": "ChatGPT · Lab",
+      "plan": "Tier 4",
+      "fetchedAt": "2030-01-02T22:56:30.000Z",
+      "expiresAt": "2030-01-02T23:06:30.000Z",
+      "stale": false,
+      "resources": {
+        "session": {
+          "kind": "consumption",
+          "unit": "percent",
+          "used": 23,
+          "limit": 100,
+          "remaining": 77,
+          "utilization": 0.23,
+          "resetsAt": "2030-01-03T03:17:00.000Z",
+          "windowSeconds": 18000
+        },
+        "credits": {
+          "kind": "balance",
+          "unit": "credits",
+          "available": 350
+        }
+      }
+    }
+  }
+}

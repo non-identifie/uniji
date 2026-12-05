@@ -1,0 +1,32 @@
+{
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "s1",
+    "update": {
+      "sessionUpdate": "_sh.uniji/error",
+      "message": "The agent is temporarily rate limited.",
+      "code": "session_failure",
+      "failure": {
+        "category": "limit",
+        "reason": "rate_limit",
+        "actions": [
+          "retry"
+        ]
+      }
+    },
+    "_meta": {
+      "sh.uniji/seq": {
+        "seq": 11,
+        "topic": "session:s1"
+      },
+      "sh.uniji/entry": {
+        "id": 11,
+        "op": "add",
+        "turn": 0,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0
+      }
+    }
+  }
+}

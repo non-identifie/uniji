@@ -1,0 +1,131 @@
+//! The palette: every action by name, narrowed by what is typed.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::keymap::Action;
+
+/// The open palette: what was typed, and which match has the keyboard.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Palette {
+    query: String,
+    selected: usize,
+}
+
+pub(crate) enum Outcome {
+    Stay,
+    Close,
+    Run(Action),
+}
+
+impl Palette {
+    /// What was typed to narrow the list.
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// The `offered` actions whose name holds the query, whatever its case, in
+    /// the order given. An empty query lists every one.
+    pub fn matches(&self, offered: &[Action]) -> Vec<Action> {
+        let query = self.query.to_lowercase();
+        offered
+            .iter()
+            .copied()
+            .filter(|action| action.name().to_lowercase().contains(&query))
+            .collect()
+    }
+
+    /// The match Enter runs.
+    pub fn selected(&self, offered: &[Action]) -> Option<Action> {
+        self.matches(offered).get(self.selected).copied()
+    }
+
+    pub(crate) fn press(&mut self, key: KeyEvent, offered: &[Action]) -> Outcome {
+        let typing = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
+        match key.code {
+            KeyCode::Esc => return Outcome::Close,
+            KeyCode::Enter => return self.selected(offered).map_or(Outcome::Stay, Outcome::Run),
+            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Down => {
+                let last = self.matches(offered).len().saturating_sub(1);
+                self.selected = (self.selected + 1).min(last);
+            }
+            KeyCode::Backspace => {
+                self.query.pop();
+                self.selected = 0;
+            }
+            KeyCode::Char(typed) if typing => {
+                self.query.push(typed);
+                self.selected = 0;
+            }
+            _ => {}
+        }
+        Outcome::Stay
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(palette: &mut Palette, code: KeyCode) -> Outcome {
+        palette.press(KeyEvent::new(code, KeyModifiers::NONE), Action::ALL)
+    }
+
+    #[test]
+    fn typing_narrows_the_list_whatever_the_case() {
+        let mut palette = Palette::default();
+        assert_eq!(palette.matches(Action::ALL), Action::ALL);
+        for typed in "QUI".chars() {
+            press(&mut palette, KeyCode::Char(typed));
+        }
+        assert_eq!(palette.matches(Action::ALL), [Action::Quit]);
+        assert_eq!(palette.selected(Action::ALL), Some(Action::Quit));
+
+        press(&mut palette, KeyCode::Char('z'));
+        assert_eq!(palette.matches(Action::ALL), []);
+        assert!(matches!(press(&mut palette, KeyCode::Enter), Outcome::Stay));
+        press(&mut palette, KeyCode::Backspace);
+        assert_eq!(palette.matches(Action::ALL), [Action::Quit]);
+    }
+
+    #[test]
+    fn the_selection_stops_at_both_ends() {
+        let mut palette = Palette::default();
+        press(&mut palette, KeyCode::Up);
+        assert_eq!(palette.selected(Action::ALL), Action::ALL.first().copied());
+        for _ in 0..Action::ALL.len() + 2 {
+            press(&mut palette, KeyCode::Down);
+        }
+        assert_eq!(palette.selected(Action::ALL), Action::ALL.last().copied());
+    }
+
+    #[test]
+    fn only_the_offered_actions_are_listed() {
+        let mut palette = Palette::default();
+        let offered = [Action::Palette, Action::Quit];
+        assert_eq!(palette.matches(&offered), offered);
+        for typed in "session".chars() {
+            palette.press(
+                KeyEvent::new(KeyCode::Char(typed), KeyModifiers::NONE),
+                &offered,
+            );
+        }
+        assert_eq!(palette.matches(&offered), []);
+        assert_eq!(palette.selected(&offered), None);
+    }
+
+    #[test]
+    fn a_held_modifier_types_nothing() {
+        let mut palette = Palette::default();
+        palette.press(
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT),
+            Action::ALL,
+        );
+        assert_eq!(palette.query(), "");
+        palette.press(
+            KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::SHIFT),
+            Action::ALL,
+        );
+        assert_eq!(palette.query(), "Q");
+    }
+}

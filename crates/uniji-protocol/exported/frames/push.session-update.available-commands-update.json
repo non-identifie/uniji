@@ -1,0 +1,27 @@
+{
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "s1",
+    "update": {
+      "availableCommands": [
+        {
+          "type": "command",
+          "name": "review",
+          "description": "Review the diff",
+          "input": {
+            "type": "text",
+            "hint": "what to look at"
+          }
+        },
+        {
+          "type": "skill",
+          "name": "proofread",
+          "description": "Read a draft for typos and unclear sentences",
+          "path": "/home/a/skills/proofread/SKILL.md"
+        }
+      ],
+      "sessionUpdate": "available_commands_update"
+    }
+  }
+}

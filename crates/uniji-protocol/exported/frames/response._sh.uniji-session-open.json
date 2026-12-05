@@ -1,0 +1,688 @@
+{
+  "jsonrpc": "2.0",
+  "id": 5,
+  "result": {
+    "sessionId": "s1",
+    "transcript": [
+      {
+        "id": 1,
+        "turn": 0,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0,
+        "body": {
+          "sessionUpdate": "user_message",
+          "messageId": "user_message-1",
+          "content": [
+            {
+              "type": "text",
+              "text": "hello"
+            }
+          ],
+          "_meta": {
+            "sh.uniji/message": {
+              "delivery": {
+                "name": "Morning digest"
+              }
+            }
+          }
+        }
+      },
+      {
+        "id": 2,
+        "turn": 0,
+        "recordedAt": 1700000000000,
+        "updatedAt": 1700000005000,
+        "body": {
+          "sessionUpdate": "agent_message",
+          "messageId": "agent_message-1",
+          "content": [
+            {
+              "type": "text",
+              "text": "`src/lib.rs:12`, `README.md`, [setup](docs/Setup.md#install), 0a1b2c3d, [notes](notes://open?note=Setup)"
+            }
+          ],
+          "_meta": {
+            "sh.uniji/message": {
+              "links": [
+                {
+                  "start": 1,
+                  "end": 14,
+                  "uri": "uniji://file/work/app/src/lib.rs",
+                  "line": 12
+                },
+                {
+                  "start": 18,
+                  "end": 27,
+                  "uri": "uniji://file/work/app/README.md"
+                },
+                {
+                  "start": 31,
+                  "end": 36,
+                  "uri": "uniji://file/work/app/docs/Setup.md",
+                  "heading": "install"
+                },
+                {
+                  "start": 80,
+                  "end": 103,
+                  "uri": "uniji://file/work/app/docs/Setup.md"
+                }
+              ],
+              "sessionLinks": [
+                {
+                  "start": 62,
+                  "end": 70,
+                  "sessionId": "agent:1:0a1b2c3d-0000-4000-8000-000000000000"
+                }
+              ]
+            }
+          }
+        }
+      },
+      {
+        "id": 3,
+        "turn": 0,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0,
+        "body": {
+          "sessionUpdate": "agent_thought",
+          "messageId": "agent_thought-1",
+          "content": [
+            {
+              "type": "text",
+              "text": "hello"
+            }
+          ],
+          "_meta": {
+            "sh.uniji/message": {
+              "progressUpdate": true
+            }
+          }
+        }
+      },
+      {
+        "id": 4,
+        "turn": 0,
+        "recordedAt": 1700000000000,
+        "updatedAt": 1700000005000,
+        "body": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "t1",
+          "name": "Edit",
+          "title": "Edit src/lib.rs",
+          "kind": "edit",
+          "status": "completed",
+          "content": [
+            {
+              "type": "content",
+              "content": {
+                "type": "text",
+                "text": "done"
+              }
+            },
+            {
+              "type": "diff",
+              "changes": [
+                {
+                  "operation": "modify",
+                  "path": "/work/app/src/lib.rs",
+                  "_meta": {
+                    "sh.uniji/diffChange": {
+                      "unplaced": true
+                    }
+                  }
+                }
+              ],
+              "patch": {
+                "format": "git_patch",
+                "text": "@@ -1 +1 @@\n-a\n+b\n"
+              }
+            },
+            {
+              "type": "terminal",
+              "terminalId": "term-1"
+            }
+          ],
+          "locations": [
+            {
+              "path": "/work/app/src/lib.rs",
+              "line": 1,
+              "_meta": {
+                "sh.uniji/location": {
+                  "uri": "uniji://file/work/app/src/lib.rs"
+                }
+              }
+            }
+          ],
+          "rawInput": {
+            "file_path": "src/lib.rs"
+          },
+          "rawOutput": {
+            "ok": true
+          },
+          "_meta": {
+            "sh.uniji/toolCall": {
+              "source": {
+                "type": "mcp",
+                "server": "xcode",
+                "tool": "XcodeListWorkspaces",
+                "plugin": "xcode-integration"
+              },
+              "role": {
+                "type": "question",
+                "declined": false,
+                "questions": [
+                  {
+                    "question": "Which targets ship first?",
+                    "header": "Targets",
+                    "options": [
+                      {
+                        "label": "iOS",
+                        "description": "The phone first."
+                      }
+                    ],
+                    "multiSelect": true,
+                    "answer": "iOS"
+                  }
+                ]
+              },
+              "query": "lib.rs",
+              "url": "https://example.com",
+              "steps": [
+                {
+                  "name": "Read",
+                  "kind": "read",
+                  "title": "src/lib.rs",
+                  "source": {
+                    "type": "builtin"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      {
+        "id": 5,
+        "turn": 0,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0,
+        "body": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "t2",
+          "title": "sleep 60",
+          "kind": "execute",
+          "status": "paused"
+        }
+      },
+      {
+        "id": 6,
+        "turn": 0,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0,
+        "body": {
+          "sessionUpdate": "plan_update",
+          "plan": {
+            "type": "items",
+            "planId": "plan-1",
+            "entries": [
+              {
+                "content": "write the test",
+                "priority": "high",
+                "status": "in_progress"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": 7,
+        "turn": 0,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0,
+        "body": {
+          "sessionUpdate": "terminal_update",
+          "terminalId": "term-1",
+          "command": "cargo test",
+          "cwd": "/work/app",
+          "output": {
+            "data": "b2sK"
+          },
+          "exitStatus": {
+            "exitCode": 0,
+            "signal": "SIGTERM"
+          }
+        }
+      },
+      {
+        "id": 8,
+        "turn": 0,
+        "recordedAt": 1700000000000,
+        "updatedAt": 1700000002000,
+        "body": {
+          "sessionUpdate": "_sh.uniji/permission",
+          "permissionId": "p1",
+          "title": "Write file",
+          "description": "a",
+          "options": [
+            {
+              "optionId": "allow",
+              "name": "Allow",
+              "kind": "allow_once"
+            }
+          ],
+          "_meta": {
+            "vendor": {
+              "trace": "t-1"
+            }
+          },
+          "outcome": {
+            "outcome": "selected",
+            "optionId": "allow"
+          },
+          "requestedAt": 1700000000000,
+          "decidedAt": 1700000002000
+        }
+      },
+      {
+        "id": 9,
+        "turn": 0,
+        "recordedAt": 1700000000000,
+        "updatedAt": 1700000004000,
+        "body": {
+          "sessionUpdate": "_sh.uniji/elicitation",
+          "elicitationId": "elicitation-1",
+          "toolCallId": "t1",
+          "mode": "form",
+          "message": "A few questions",
+          "requestedSchema": {
+            "type": "object",
+            "title": "Before I continue",
+            "properties": {
+              "mode": {
+                "type": "string",
+                "title": "Mode",
+                "description": "Which mode?",
+                "default": "fast",
+                "oneOf": [
+                  {
+                    "const": "fast",
+                    "title": "Fast",
+                    "description": "Skip the checks"
+                  }
+                ]
+              },
+              "mode_other": {
+                "type": "string",
+                "title": "Other",
+                "description": "Type your own",
+                "_meta": {
+                  "sh.uniji/property": {
+                    "freeTextFor": "mode"
+                  }
+                }
+              },
+              "n": {
+                "type": "number",
+                "title": "How many",
+                "description": "Any number",
+                "minimum": 0.0,
+                "maximum": 9.5,
+                "default": 1.5
+              },
+              "count": {
+                "type": "integer",
+                "title": "Retries",
+                "description": "Whole retries",
+                "minimum": 0,
+                "maximum": 9,
+                "default": 3
+              },
+              "ok": {
+                "type": "boolean",
+                "title": "Proceed",
+                "description": "Carry on?",
+                "default": true
+              },
+              "targets": {
+                "type": "array",
+                "title": "Targets",
+                "description": "Which targets?",
+                "minItems": 1,
+                "maxItems": 2,
+                "items": {
+                  "anyOf": [
+                    {
+                      "const": "ios",
+                      "title": "iOS"
+                    }
+                  ]
+                },
+                "default": [
+                  "ios"
+                ]
+              }
+            },
+            "required": [
+              "mode"
+            ],
+            "description": "A few questions",
+            "_meta": {
+              "sh.uniji/form": {
+                "order": [
+                  "mode",
+                  "mode_other",
+                  "n",
+                  "count",
+                  "ok",
+                  "targets"
+                ]
+              }
+            }
+          },
+          "_meta": {
+            "vendor": {
+              "trace": "t-1"
+            }
+          },
+          "response": {
+            "action": "accept",
+            "content": {
+              "count": 3,
+              "mode": "fast",
+              "mode_other": "and quickly",
+              "n": 2.5,
+              "ok": true,
+              "targets": [
+                "ios"
+              ]
+            }
+          },
+          "requestedAt": 1700000000000,
+          "decidedAt": 1700000004000
+        }
+      },
+      {
+        "id": 10,
+        "turn": 0,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0,
+        "body": {
+          "sessionUpdate": "_sh.uniji/error",
+          "message": "boom",
+          "code": "overloaded"
+        }
+      },
+      {
+        "id": 11,
+        "turn": 0,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0,
+        "body": {
+          "sessionUpdate": "_sh.uniji/error",
+          "message": "The agent is temporarily rate limited.",
+          "code": "session_failure",
+          "failure": {
+            "category": "limit",
+            "reason": "rate_limit",
+            "actions": [
+              "retry"
+            ]
+          }
+        }
+      },
+      {
+        "id": 12,
+        "turn": 0,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0,
+        "body": {
+          "sessionUpdate": "_sh.uniji/turn_end",
+          "stopReason": "end_turn"
+        }
+      },
+      {
+        "id": 13,
+        "turn": 1,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0,
+        "body": {
+          "sessionUpdate": "plan_update",
+          "plan": {
+            "type": "markdown",
+            "planId": "plan-2",
+            "content": "# Plan\n\n- Parse the header\n"
+          }
+        }
+      },
+      {
+        "id": 14,
+        "turn": 1,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0,
+        "body": {
+          "sessionUpdate": "session_message",
+          "messageId": "session_message-1",
+          "senderSessionId": "s2",
+          "content": [
+            {
+              "type": "text",
+              "text": "hello"
+            }
+          ]
+        }
+      }
+    ],
+    "pendingPermissions": [
+      {
+        "sessionId": "s1",
+        "permissionId": "p1",
+        "title": "Write file",
+        "description": "a",
+        "options": [
+          {
+            "optionId": "allow",
+            "name": "Allow",
+            "kind": "allow_once"
+          }
+        ],
+        "_meta": {
+          "vendor": {
+            "trace": "t-1"
+          }
+        }
+      }
+    ],
+    "pendingElicitations": [
+      {
+        "sessionId": "s1",
+        "elicitationId": "elicitation-1",
+        "toolCallId": "t1",
+        "mode": "form",
+        "message": "A few questions",
+        "requestedSchema": {
+          "type": "object",
+          "title": "Before I continue",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "title": "Mode",
+              "description": "Which mode?",
+              "default": "fast",
+              "oneOf": [
+                {
+                  "const": "fast",
+                  "title": "Fast",
+                  "description": "Skip the checks"
+                }
+              ]
+            },
+            "mode_other": {
+              "type": "string",
+              "title": "Other",
+              "description": "Type your own",
+              "_meta": {
+                "sh.uniji/property": {
+                  "freeTextFor": "mode"
+                }
+              }
+            },
+            "n": {
+              "type": "number",
+              "title": "How many",
+              "description": "Any number",
+              "minimum": 0.0,
+              "maximum": 9.5,
+              "default": 1.5
+            },
+            "count": {
+              "type": "integer",
+              "title": "Retries",
+              "description": "Whole retries",
+              "minimum": 0,
+              "maximum": 9,
+              "default": 3
+            },
+            "ok": {
+              "type": "boolean",
+              "title": "Proceed",
+              "description": "Carry on?",
+              "default": true
+            },
+            "targets": {
+              "type": "array",
+              "title": "Targets",
+              "description": "Which targets?",
+              "minItems": 1,
+              "maxItems": 2,
+              "items": {
+                "anyOf": [
+                  {
+                    "const": "ios",
+                    "title": "iOS"
+                  }
+                ]
+              },
+              "default": [
+                "ios"
+              ]
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "description": "A few questions",
+          "_meta": {
+            "sh.uniji/form": {
+              "order": [
+                "mode",
+                "mode_other",
+                "n",
+                "count",
+                "ok",
+                "targets"
+              ]
+            }
+          }
+        },
+        "deadlineAt": 1700000060000,
+        "_meta": {
+          "vendor": {
+            "trace": "t-1"
+          }
+        }
+      }
+    ],
+    "state": "requires_action",
+    "seq": 1,
+    "configOptions": [
+      {
+        "configId": "model",
+        "name": "Model",
+        "description": "which model",
+        "category": "model",
+        "type": "boolean",
+        "currentValue": true,
+        "_meta": {
+          "sh.uniji/option": {
+            "readOnly": true
+          }
+        }
+      },
+      {
+        "configId": "model",
+        "name": "Model",
+        "description": "which model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "opus",
+        "options": [
+          {
+            "value": "opus",
+            "name": "Opus",
+            "description": "the big one",
+            "_meta": {
+              "sh.uniji/choice": {
+                "default": true
+              }
+            }
+          }
+        ]
+      },
+      {
+        "configId": "model",
+        "name": "Model",
+        "description": "which model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "opus",
+        "options": [
+          {
+            "groupId": "anthropic",
+            "name": "Anthropic",
+            "options": [
+              {
+                "value": "opus",
+                "name": "Opus",
+                "description": "the big one",
+                "_meta": {
+                  "sh.uniji/choice": {
+                    "default": true,
+                    "ladder": "Opus"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "availableCommands": [
+      {
+        "type": "command",
+        "name": "review",
+        "description": "Review the diff",
+        "input": {
+          "type": "text",
+          "hint": "what to look at"
+        }
+      },
+      {
+        "type": "skill",
+        "name": "proofread",
+        "description": "Read a draft for typos and unclear sentences",
+        "path": "/home/a/skills/proofread/SKILL.md"
+      }
+    ],
+    "promptSuggestions": [
+      {
+        "prompt": [
+          {
+            "type": "text",
+            "text": "Run the tests again"
+          }
+        ]
+      }
+    ],
+    "earlier": 41
+  }
+}

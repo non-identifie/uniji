@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ServerList",
+  "type": "object",
+  "properties": {
+    "servers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Server"
+      }
+    }
+  },
+  "required": [
+    "servers"
+  ],
+  "$defs": {
+    "Server": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ServerKind"
+        },
+        "name": {
+          "type": "string"
+        },
+        "address": {
+          "type": "string"
+        },
+        "off": {
+          "type": "boolean"
+        },
+        "credential": {
+          "description": "A credential is kept; the secret itself is never printed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "name",
+        "address",
+        "off",
+        "credential"
+      ]
+    },
+    "ServerKind": {
+      "description": "What answers at a server's address; a build lists the kinds it connects to.",
+      "type": "string",
+      "pattern": "^[a-z0-9-]+$"
+    }
+  }
+}

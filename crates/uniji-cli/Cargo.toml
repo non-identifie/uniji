@@ -1,0 +1,80 @@
+[package]
+autotests = false
+name = "uniji-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "The Uniji command line: what the arguments mean and which client they reach, with the seam a build links extensions through"
+repository = "https://github.com/non-identifie/uniji"
+readme = "README.md"
+keywords = ["uniji", "cli", "acp", "agent"]
+categories = ["command-line-utilities"]
+include = ["src/**/*.rs", "tests/**/*.rs", "tests/fixtures/**/*.json", "schema/**/*.json", "build.rs", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[lib]
+name = "uniji_cli"
+path = "src/lib.rs"
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[dependencies]
+uniji-config = { workspace = true }
+uniji-protocol = { workspace = true }
+jiff = { workspace = true }
+semver = { workspace = true }
+uniji-client = { workspace = true }
+uniji-daemon = { workspace = true }
+uniji-server = { workspace = true }
+uniji-tui = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "io-std", "time", "signal"] }
+clap = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+rmcp = { version = "3.8", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
+tower-service = "0.3"
+tokio-util = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+toml_edit = "0.25"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+sha2 = { workspace = true }
+flate2 = "1"
+tar = "0.4"
+bzip2 = "0.6"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+percent-encoding = { workspace = true }
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
+shell-words = { workspace = true }
+rustix = { workspace = true, features = ["system", "termios"] }
+clap_complete = "4"
+clap_mangen = "0.3.4"
+
+[dev-dependencies]
+rmcp = { version = "3.8", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server", "client"] }
+tempfile = { workspace = true }
+futures = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+# The in-process stub agents: the round-trip is exercised end to end over a real
+# socket without `npx`, a network, or a subscription.
+uniji-daemon = { workspace = true, features = ["testing"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+cargo_common_metadata = "warn"
+exhaustive_enums = "warn"
+unwrap_used = "warn"
+expect_used = "warn"

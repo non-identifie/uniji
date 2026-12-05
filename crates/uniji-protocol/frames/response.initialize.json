@@ -1,0 +1,105 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "protocolVersion": 2,
+    "info": {
+      "name": "example-server",
+      "version": "0.4.0"
+    },
+    "capabilities": {
+      "session": {
+        "prompt": {
+          "image": {},
+          "audio": {},
+          "embeddedContext": {}
+        },
+        "delete": {},
+        "systemPrompt": {
+          "mode": {
+            "override": {}
+          }
+        },
+        "fork": {},
+        "archive": {},
+        "options": {},
+        "title": {},
+        "_meta": {
+          "sh.uniji/sessionOptions": {},
+          "sh.uniji/worktree": {},
+          "sh.uniji/startKey": {},
+          "sh.uniji/page": {},
+          "sh.uniji/mark": {
+            "marks": [
+              "pinned",
+              "parked"
+            ]
+          }
+        }
+      },
+      "_meta": {
+        "sh.uniji/agents": [
+          {
+            "name": "agent-a",
+            "command": "agent-a-acp"
+          },
+          {
+            "name": "agent-b",
+            "command": "relay:agent-b",
+            "available": false,
+            "remedy": "Install agent-b on the relay host"
+          },
+          {
+            "name": "agent-a",
+            "command": "relay:agent-a",
+            "label": "Agent A"
+          },
+          {
+            "name": "bots:yuzu",
+            "command": "bots",
+            "label": "Yuzu",
+            "icons": [
+              {
+                "src": "uniji://media/bot-avatar/yuzu"
+              }
+            ]
+          }
+        ],
+        "sh.uniji/agentList": {},
+        "sh.uniji/home": "/home/u",
+        "sh.uniji/defaultCwd": "/home/u/Code",
+        "sh.uniji/subscriptions": {
+          "topics": [
+            "sessions",
+            "accounts"
+          ]
+        },
+        "sh.uniji/upload": {
+          "maxSize": 33554432
+        },
+        "sh.uniji/upstream": {
+          "name": "relay",
+          "version": "0.9.0",
+          "hostname": "build-host"
+        },
+        "sh.uniji/fetch": {
+          "maxSize": 33554432,
+          "paths": {}
+        },
+        "sh.uniji/accounts": {},
+        "sh.uniji/push": {
+          "version": "0.3.1",
+          "maxBindings": 32,
+          "maxPushUrl": 2048,
+          "maxSendToken": 512
+        },
+        "sh.uniji/directories": {}
+      }
+    },
+    "_meta": {
+      "sh.uniji/initialize": {
+        "version": "0.1.0"
+      }
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "s1",
+    "update": {
+      "error": {
+        "code": -31004,
+        "message": "adapter process exited"
+      },
+      "state": "idle",
+      "stopReason": "error",
+      "sessionUpdate": "state_update"
+    }
+  }
+}

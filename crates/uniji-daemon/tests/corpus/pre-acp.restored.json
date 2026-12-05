@@ -1,0 +1,299 @@
+{
+  "session": {
+    "title": "pre-acp",
+    "cwd": "/repo",
+    "archived": false,
+    "archivedAt": null,
+    "agent": "stub",
+    "createdAt": 1758870000000,
+    "updatedAt": "2025-09-26T07:00:17.000Z",
+    "agentSessionId": "acp-1",
+    "checkout": null,
+    "unreadSince": null,
+    "mark": null,
+    "needsUser": null,
+    "scripted": null
+  },
+  "notify": true,
+  "archiveArmed": false,
+  "sourceWorktree": null,
+  "background": null,
+  "seq": 18,
+  "configOptions": null,
+  "transcript": [
+    {
+      "id": 1,
+      "turn": 0,
+      "recordedAt": 1758870001000,
+      "updatedAt": 0,
+      "body": {
+        "sessionUpdate": "user_message",
+        "messageId": "pre-acp-1",
+        "content": [
+          {
+            "type": "text",
+            "text": "Read the lib"
+          }
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "turn": 0,
+      "recordedAt": 1758870002000,
+      "updatedAt": 1758870003000,
+      "body": {
+        "sessionUpdate": "agent_message",
+        "messageId": "pre-acp-2",
+        "content": [
+          {
+            "type": "text",
+            "text": "Hello"
+          },
+          {
+            "type": "text",
+            "text": " there"
+          }
+        ]
+      }
+    },
+    {
+      "id": 3,
+      "turn": 0,
+      "recordedAt": 1758870004000,
+      "updatedAt": 0,
+      "body": {
+        "sessionUpdate": "agent_thought",
+        "messageId": "pre-acp-3",
+        "content": [
+          {
+            "type": "text",
+            "text": "thinking"
+          }
+        ]
+      }
+    },
+    {
+      "id": 4,
+      "turn": 0,
+      "recordedAt": 1758870005000,
+      "updatedAt": 1758870006000,
+      "body": {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_1",
+        "title": "Read src/lib.rs",
+        "kind": "read",
+        "status": "completed",
+        "content": [
+          {
+            "type": "content",
+            "content": {
+              "type": "text",
+              "text": "fn main() {}"
+            }
+          }
+        ],
+        "locations": [
+          {
+            "path": "/repo/src/lib.rs"
+          }
+        ]
+      }
+    },
+    {
+      "id": 5,
+      "turn": 0,
+      "recordedAt": 1758870007000,
+      "updatedAt": 0,
+      "body": {
+        "sessionUpdate": "plan_update",
+        "plan": {
+          "type": "items",
+          "planId": "pre-acp-5",
+          "entries": [
+            {
+              "content": "Read the fold",
+              "priority": "high",
+              "status": "completed"
+            },
+            {
+              "content": "Widen the body",
+              "priority": "medium",
+              "status": "in_progress"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 6,
+      "turn": 0,
+      "recordedAt": 1758870008000,
+      "updatedAt": 0,
+      "body": {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "pre-acp-diff-6",
+        "title": "Edit /repo/src/lib.rs",
+        "kind": "edit",
+        "status": "completed",
+        "content": [
+          {
+            "type": "diff",
+            "changes": [
+              {
+                "fileType": "text",
+                "operation": "modify",
+                "path": "/repo/src/lib.rs"
+              }
+            ],
+            "patch": {
+              "format": "git_patch",
+              "text": "diff --git /repo/src/lib.rs /repo/src/lib.rs\n--- /repo/src/lib.rs\n+++ /repo/src/lib.rs\n@@ -1 +1,2 @@\n-fn main() {}\n+fn main() {\n+}\n\\ No newline at end of file\n"
+            }
+          }
+        ],
+        "locations": [
+          {
+            "path": "/repo/src/lib.rs"
+          }
+        ]
+      }
+    },
+    {
+      "id": 7,
+      "turn": 0,
+      "recordedAt": 1758870009000,
+      "updatedAt": 0,
+      "body": {
+        "sessionUpdate": "agent_message",
+        "messageId": "pre-acp-7",
+        "content": [
+          {
+            "type": "resource_link",
+            "name": "a.png",
+            "uri": "uniji://media/L3QvYS5wbmc",
+            "mimeType": "image/png",
+            "size": 48213
+          }
+        ]
+      }
+    },
+    {
+      "id": 8,
+      "turn": 0,
+      "recordedAt": 1758870010000,
+      "updatedAt": 1758870011000,
+      "body": {
+        "sessionUpdate": "_sh.uniji/permission",
+        "permissionId": "perm-1",
+        "title": "Write src/main.rs",
+        "subject": {
+          "type": "tool_call",
+          "toolCall": {
+            "toolCallId": "call_2",
+            "title": "Write src/main.rs",
+            "kind": "edit",
+            "content": [
+              {
+                "type": "content",
+                "content": {
+                  "type": "text",
+                  "text": "ok?"
+                }
+              }
+            ],
+            "locations": [
+              {
+                "path": "/repo/src/main.rs"
+              }
+            ]
+          }
+        },
+        "options": [
+          {
+            "optionId": "allow",
+            "name": "Allow",
+            "kind": "allow_once"
+          },
+          {
+            "optionId": "reject",
+            "name": "Reject",
+            "kind": "reject_once"
+          }
+        ],
+        "outcome": {
+          "outcome": "selected",
+          "optionId": "allow"
+        },
+        "requestedAt": 1758870010000,
+        "decidedAt": 1758870011000
+      }
+    },
+    {
+      "id": 9,
+      "turn": 0,
+      "recordedAt": 1758870012000,
+      "updatedAt": 1758870013000,
+      "body": {
+        "sessionUpdate": "_sh.uniji/elicitation",
+        "elicitationId": "elicitation-3",
+        "mode": "form",
+        "message": "Pick one",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {}
+        },
+        "response": {
+          "action": "decline"
+        },
+        "requestedAt": 1758870012000
+      }
+    },
+    {
+      "id": 10,
+      "turn": 0,
+      "recordedAt": 1758870014000,
+      "updatedAt": 0,
+      "body": {
+        "sessionUpdate": "_sh.uniji/turn_end",
+        "stopReason": "end_turn"
+      }
+    },
+    {
+      "id": 11,
+      "turn": 1,
+      "recordedAt": 1758870015000,
+      "updatedAt": 0,
+      "body": {
+        "sessionUpdate": "user_message",
+        "messageId": "pre-acp-11",
+        "content": [
+          {
+            "type": "text",
+            "text": "again"
+          }
+        ]
+      }
+    },
+    {
+      "id": 12,
+      "turn": 1,
+      "recordedAt": 1758870016000,
+      "updatedAt": 0,
+      "body": {
+        "sessionUpdate": "_sh.uniji/unknown",
+        "update": null
+      }
+    },
+    {
+      "id": 13,
+      "turn": 1,
+      "recordedAt": 1758870017000,
+      "updatedAt": 0,
+      "body": {
+        "sessionUpdate": "_sh.uniji/turn_end",
+        "stopReason": "cancelled"
+      }
+    }
+  ]
+}

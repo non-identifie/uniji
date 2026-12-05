@@ -1,0 +1,24 @@
+{
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "s1",
+    "update": {
+      "sessionUpdate": "_sh.uniji/turn_end",
+      "stopReason": "end_turn"
+    },
+    "_meta": {
+      "sh.uniji/seq": {
+        "seq": 12,
+        "topic": "session:s1"
+      },
+      "sh.uniji/entry": {
+        "id": 12,
+        "op": "add",
+        "turn": 0,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0
+      }
+    }
+  }
+}

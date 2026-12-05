@@ -1,0 +1,41 @@
+[package]
+name = "uniji-config"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "The configuration a Uniji daemon and its clients read from disk: the user's config.toml, its adapters and backends, and where Uniji keeps its data"
+repository = "https://github.com/non-identifie/uniji"
+readme = "README.md"
+keywords = ["uniji", "config", "toml", "acp", "agent"]
+categories = ["config"]
+include = ["src/**/*.rs", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[dependencies]
+dirs = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+uniji-protocol = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+cargo_common_metadata = "warn"
+exhaustive_enums = "warn"
+unwrap_used = "warn"
+expect_used = "warn"

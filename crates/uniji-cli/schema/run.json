@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Run",
+  "type": "object",
+  "properties": {
+    "sessionId": {
+      "description": "`null` when the run failed before a session existed.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "stopReason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "text": {
+      "description": "On a failure, what had streamed.",
+      "type": "string"
+    },
+    "error": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RunError"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "text"
+  ],
+  "$defs": {
+    "RunError": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ExitKind"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "message"
+      ]
+    },
+    "ExitKind": {
+      "description": "A kind of failure a script acts on. A new kind takes the next number, and a\nnumber is never reused.",
+      "type": "string",
+      "enum": [
+        "failed",
+        "usage",
+        "noDaemon",
+        "agentUnavailable",
+        "turnFailed",
+        "requiresAction",
+        "sessionBusy",
+        "interrupted",
+        "timedOut",
+        "refused",
+        "notFound"
+      ]
+    }
+  }
+}

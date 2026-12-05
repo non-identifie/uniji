@@ -1,0 +1,13 @@
+{
+  "jsonrpc": "2.0",
+  "method": "_sh.uniji/session/deleted",
+  "params": {
+    "sessionId": "s1",
+    "_meta": {
+      "sh.uniji/seq": {
+        "seq": 18,
+        "topic": "sessions"
+      }
+    }
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "s1",
+    "update": {
+      "sessionUpdate": "user_message",
+      "messageId": "user_message-1",
+      "content": [
+        {
+          "type": "text",
+          "text": "hello"
+        }
+      ],
+      "_meta": {
+        "sh.uniji/message": {
+          "delivery": {
+            "name": "Morning digest"
+          }
+        }
+      }
+    },
+    "_meta": {
+      "sh.uniji/seq": {
+        "seq": 1,
+        "topic": "session:s1"
+      },
+      "sh.uniji/entry": {
+        "id": 1,
+        "op": "add",
+        "turn": 0,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0
+      }
+    }
+  }
+}

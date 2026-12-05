@@ -1,0 +1,116 @@
+{
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "s1",
+    "update": {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "t1",
+      "name": "Edit",
+      "title": "Edit src/lib.rs",
+      "kind": "edit",
+      "status": "completed",
+      "content": [
+        {
+          "type": "content",
+          "content": {
+            "type": "text",
+            "text": "done"
+          }
+        },
+        {
+          "type": "diff",
+          "changes": [
+            {
+              "operation": "modify",
+              "path": "/work/app/src/lib.rs",
+              "_meta": {
+                "sh.uniji/diffChange": {
+                  "unplaced": true
+                }
+              }
+            }
+          ],
+          "patch": {
+            "format": "git_patch",
+            "text": "@@ -1 +1 @@\n-a\n+b\n"
+          }
+        },
+        {
+          "type": "terminal",
+          "terminalId": "term-1"
+        }
+      ],
+      "locations": [
+        {
+          "path": "/work/app/src/lib.rs",
+          "line": 1,
+          "_meta": {
+            "sh.uniji/location": {
+              "uri": "uniji://file/work/app/src/lib.rs"
+            }
+          }
+        }
+      ],
+      "rawInput": {
+        "file_path": "src/lib.rs"
+      },
+      "rawOutput": {
+        "ok": true
+      },
+      "_meta": {
+        "sh.uniji/toolCall": {
+          "source": {
+            "type": "mcp",
+            "server": "xcode",
+            "tool": "XcodeListWorkspaces",
+            "plugin": "xcode-integration"
+          },
+          "role": {
+            "type": "question",
+            "declined": false,
+            "questions": [
+              {
+                "question": "Which targets ship first?",
+                "header": "Targets",
+                "options": [
+                  {
+                    "label": "iOS",
+                    "description": "The phone first."
+                  }
+                ],
+                "multiSelect": true,
+                "answer": "iOS"
+              }
+            ]
+          },
+          "query": "lib.rs",
+          "url": "https://example.com",
+          "steps": [
+            {
+              "name": "Read",
+              "kind": "read",
+              "title": "src/lib.rs",
+              "source": {
+                "type": "builtin"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "_meta": {
+      "sh.uniji/seq": {
+        "seq": 4,
+        "topic": "session:s1"
+      },
+      "sh.uniji/entry": {
+        "id": 4,
+        "op": "add",
+        "turn": 0,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0
+      }
+    }
+  }
+}

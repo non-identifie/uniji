@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OutdatedList",
+  "type": "object",
+  "properties": {
+    "agents": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/OutdatedAgent"
+      }
+    }
+  },
+  "required": [
+    "agents"
+  ],
+  "$defs": {
+    "OutdatedAgent": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "install": {
+          "$ref": "#/$defs/AgentInstall"
+        },
+        "package": {
+          "description": "The npm or Python package, when the command or the program's path names one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "installed": {
+          "description": "What the agent answered `initialize` with; `null` when it could not be read.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "latest": {
+          "description": "`null` when it could not be read.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outdated": {
+          "description": "`null` when a version is unknown, or the two do not compare.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "upgrade": {
+          "description": "The command that upgrades it; `null` when none is known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "notes": {
+          "description": "Why a version or the command is missing.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "install",
+        "notes"
+      ]
+    },
+    "AgentInstall": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "npx",
+            "uvx"
+          ]
+        },
+        {
+          "description": "Downloaded by `uniji agent add`.",
+          "type": "string",
+          "const": "binary"
+        },
+        {
+          "description": "A program the person installed.",
+          "type": "string",
+          "const": "own"
+        }
+      ]
+    }
+  }
+}

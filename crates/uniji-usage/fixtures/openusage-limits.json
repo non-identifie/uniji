@@ -1,0 +1,162 @@
+{
+  "errors": [
+    "gemini: Session expired"
+  ],
+  "generatedAt": "2030-01-01T07:40:00.570Z",
+  "providers": {
+    "claude": {
+      "displayName": "Claude",
+      "expiresAt": "2030-01-01T07:40:38.956Z",
+      "fetchedAt": "2030-01-01T07:35:38.956Z",
+      "plan": "Tier 3",
+      "resources": {
+        "fable": {
+          "kind": "consumption",
+          "limit": 100,
+          "remaining": 100,
+          "resetsAt": "2030-01-06T20:17:00.000Z",
+          "unit": "percent",
+          "used": 0,
+          "utilization": 0,
+          "windowSeconds": 604800
+        },
+        "rateLimitResets": {
+          "available": 0,
+          "kind": "balance",
+          "unit": "resets"
+        },
+        "weekly": {
+          "kind": "consumption",
+          "limit": 100,
+          "remaining": 71,
+          "resetsAt": "2030-01-06T20:17:00.234Z",
+          "unit": "percent",
+          "used": 29,
+          "utilization": 0.29,
+          "windowSeconds": 604800
+        }
+      },
+      "stale": false
+    },
+    "codex": {
+      "displayName": "Codex",
+      "expiresAt": "2030-01-01T07:40:38.031Z",
+      "fetchedAt": "2030-01-01T07:35:38.031Z",
+      "plan": "Tier 1",
+      "resources": {
+        "creditValue": {
+          "available": 0,
+          "kind": "balance",
+          "unit": "usd"
+        },
+        "credits": {
+          "available": 0,
+          "kind": "balance",
+          "unit": "credits"
+        },
+        "rateLimitResets": {
+          "available": 2,
+          "expiresAt": [
+            "2030-01-06T20:30:42.219Z",
+            "2030-01-30T17:58:01.906Z"
+          ],
+          "kind": "balance",
+          "unit": "resets"
+        },
+        "session": {
+          "kind": "consumption",
+          "limit": 100,
+          "remaining": 88,
+          "resetsAt": "2030-01-01T09:03:26.000Z",
+          "unit": "percent",
+          "used": 12,
+          "utilization": 0.12,
+          "windowSeconds": 18000
+        },
+        "weekly": {
+          "kind": "consumption",
+          "limit": 100,
+          "remaining": 54,
+          "resetsAt": "2030-01-04T05:43:56.000Z",
+          "unit": "percent",
+          "used": 46,
+          "utilization": 0.46,
+          "windowSeconds": 604800
+        }
+      },
+      "stale": false
+    },
+    "cursor": {
+      "displayName": "Cursor",
+      "expiresAt": "2030-01-01T07:40:41.907Z",
+      "fetchedAt": "2030-01-01T07:35:41.907Z",
+      "plan": "Tier 2",
+      "resources": {
+        "apiUsage": {
+          "kind": "consumption",
+          "limit": 100,
+          "remaining": 100,
+          "resetsAt": "2030-01-09T07:13:05.000Z",
+          "unit": "percent",
+          "used": 0,
+          "utilization": 0,
+          "windowSeconds": 2678400
+        },
+        "autoUsage": {
+          "kind": "consumption",
+          "limit": 100,
+          "remaining": 97.5,
+          "resetsAt": "2030-01-09T07:13:05.000Z",
+          "unit": "percent",
+          "used": 2.5,
+          "utilization": 0.025,
+          "windowSeconds": 2678400
+        },
+        "grokBot": {
+          "kind": "consumption",
+          "limit": 100,
+          "remaining": 91.25,
+          "resetsAt": "2030-01-06T07:19:16.302Z",
+          "unit": "percent",
+          "used": 8.75,
+          "utilization": 0.0875,
+          "windowSeconds": 604800
+        },
+        "totalUsage": {
+          "kind": "consumption",
+          "limit": 100,
+          "remaining": 97.75,
+          "resetsAt": "2030-01-09T07:13:05.000Z",
+          "unit": "percent",
+          "used": 2.25,
+          "utilization": 0.0225,
+          "windowSeconds": 2678400
+        }
+      },
+      "stale": false
+    },
+    "openrouter": {
+      "displayName": "OpenRouter",
+      "expiresAt": "2030-01-01T07:40:37.414Z",
+      "fetchedAt": "2030-01-01T07:35:37.414Z",
+      "plan": "Metered",
+      "resources": {
+        "balance": {
+          "available": 1.84,
+          "kind": "balance",
+          "unit": "usd"
+        },
+        "credits": {
+          "kind": "consumption",
+          "limit": 10,
+          "remaining": 1.84,
+          "unit": "usd",
+          "used": 8.16,
+          "utilization": 0.816
+        }
+      },
+      "stale": false
+    }
+  },
+  "schema": "openusage.limits.v1"
+}

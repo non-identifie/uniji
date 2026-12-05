@@ -1,0 +1,131 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentHostList",
+  "type": "object",
+  "properties": {
+    "hosts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/AgentHost"
+      }
+    }
+  },
+  "required": [
+    "hosts"
+  ],
+  "$defs": {
+    "AgentHost": {
+      "description": "`name` is `<agent>.<generation>`, as `uniji agent-host stop` takes it.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "answered"
+            },
+            "name": {
+              "type": "string"
+            },
+            "agent": {
+              "type": "string"
+            },
+            "generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "pid": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "attached": {
+              "type": "boolean"
+            },
+            "idleExitInSecs": {
+              "description": "Seconds before an orphan ends; `null` while attached or while a turn holds it.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "sessions": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "memoryKib": {
+              "description": "The host's process tree; `null` when it could not be read.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "state",
+            "name",
+            "agent",
+            "generation",
+            "pid",
+            "attached",
+            "sessions"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "silent"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "state",
+            "name"
+          ]
+        },
+        {
+          "description": "A live host started on another host wire version.",
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "older"
+            },
+            "name": {
+              "type": "string"
+            },
+            "pid": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "memoryKib": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "state",
+            "name",
+            "pid"
+          ]
+        }
+      ]
+    }
+  }
+}

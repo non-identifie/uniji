@@ -1,0 +1,36 @@
+# Changelog
+
+## Unreleased
+
+- A session's state is named as the wire names it, with no alias (**breaking**): `session list
+  --state` replaces `--status` and takes `_sh.uniji/asleep` and `_sh.uniji/lost`; `session wait
+  --until requires_action` and `wait_session` replace `needs-user`; the `STATE` column, `session
+  show` and `list_sessions` say `state`; exit `6` is the error kind `requiresAction`, replacing
+  `permissionNeeded`.
+- `uniji session stop` is renamed `uniji session cancel`, ACP's word for ending the running
+  turn, with no alias (**breaking**).
+- `uniji session send`, `uniji session cancel` and a continued run resume the session on their
+  connection before prompting or cancelling it.
+- The `start_session` tool's refusal names the `model` and `effort` it could not check
+  against the agent's preview.
+- `uniji session start --unattended`, `uniji run --unattended` and the `start_session` tool's
+  `unattended` start an unattended session, and `session show` prints it. An unattended
+  `uniji run` keeps the pushes that need a person.
+- `session show --json` and the session's MCP server read and write the `sh.uniji/` keys, such
+  as `_meta["sh.uniji/session"]` (**breaking**).
+- The session's MCP server gains `send_message`, which sends a message to another session as its
+  next prompt, naming this one as the sender, and returns without waiting for its reply.
+- `session show --json` holds `scripted` at `_meta["sh.uniji/daemon"].scripted`, the daemon's own
+  key, rather than in `_meta["sh.uniji/session"]` (**breaking**).
+- The session's MCP server gains `start_session`, which starts a session on any agent with
+  the caller as its parent, `list_sessions`, which lists every session the daemon
+  holds (archived ones with `archived: true`), `close_session`, and an `id` on `archive_session` that archives another session at
+  once.
+- Opened in the public source. The Rust API carries no stability promise.
+- A build registers the server kinds it connects to, and `uniji server add` reads a pairing link through the kind it names.
+- A row the CLI prints as JSON carries the wire's `archivedAt` and `controls`
+  (**breaking**: `closedAt` and `turnCapabilities` are gone).
+- The session server's `archive_session` takes no arguments (**breaking**: `note` and
+  `force` are gone).
+- `uniji session send --steer` opens a turn when none runs, or when the running one ends first, and
+  returns once the message is in a turn (**breaking**).

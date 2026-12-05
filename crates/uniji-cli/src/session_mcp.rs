@@ -1,0 +1,1584 @@
+//! `uniji session-mcp`: the MCP server the daemon hands each session for the
+//! tools that act on the session itself, speaking MCP to the agent on stdio and
+//! uniji-protocol to the daemon.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
+use serde::Deserialize;
+use uniji_daemon::wire::{
+    ArchiveSelfOutcome, ArchiveSelfRequest, ArchiveSelfResponse, CloseSelfRequest, DaemonRequest,
+    ForkSelfRequest, ListSelfRequest, NeedsUserRequest, SendSelfRequest, SendSelfResponse,
+    SetSelfTitleRequest, StartSelfRequest,
+};
+use uniji_protocol::request::ClientRequest;
+use uniji_protocol::session::{
+    ForkSessionResponse, ListSessionsResponse, NewSessionResponse, SessionInfo,
+    SetSessionTitleResponse,
+};
+use uniji_protocol::session_options::{
+    InitialSessionConfigOption, SessionConfigOption, SessionOptionsRequest, SessionOptionsResponse,
+};
+use uniji_server::SESSION_TOKEN_ENV;
+
+use crate::daemon_link::{Link, Refusal, SOCKET_ENV, answered};
+use crate::exit::{ExitKind, exit_kind};
+use crate::session::{Preview, Until};
+
+/// Below the tool-call limit of the clients that set one shortest.
+const DEFAULT_WAIT_SECS: u64 = 50;
+
+pub(crate) const SESSION_INSTRUCTIONS: &str = "Uniji session tools. archive_session files this one \
+    away at turn end, only when the person asked. request_attention, as a turn's last call, tells \
+    the person nothing moves until they act. rename_session titles it. start_session starts a \
+    session, wait_session and read_reply follow it. send_message writes to one, and answers a \
+    message one sent, which names its id. `uniji docs` prints the CLI.";
+
+pub(crate) const ARCHIVE: &str = "Archive this session when the current turn ends. Call it last, \
+    and only when the person asked for the session to be archived. A cancelled or failed turn, or \
+    a new prompt, keeps the session. id: another session's, from list_sessions, archived at once \
+    with its running turn stopped; absent, or this session's own, archives this one.";
+
+pub(crate) const CLOSE: &str = "Stop another session's agent, keeping the session listed: the next \
+    prompt starts its agent again, and a running turn is stopped. Call it when the person asks, or \
+    when a session this one started has finished its work. id: from list_sessions.";
+
+pub(crate) const REQUEST_ATTENTION: &str = "Tell the person this session is waiting on them. Call it \
+    as the turn's last tool call, then end with the final message saying what they need to do, \
+    when ending a turn on something only they can do: a review, a merge, a command or an open \
+    question, and after checks have settled. Do not call it in a live back-and-forth, for a \
+    choice the question tool asks, or to repeat a question their newest message already \
+    answered. A tool call after it in the same turn clears it when the turn ends. A running \
+    watcher may continue. The next turn clears it, so call it again after any wake if that is \
+    still so. reason: one line, at most 200 characters, leading with what the person would act \
+    on.";
+
+pub(crate) const RENAME: &str = "Give this session a title of a few words saying what it is about. It \
+    replaces the session's title, whoever set it, and the answer names the title the session keeps.";
+
+pub(crate) const FORK: &str = "Start a new session from this session's history, beside this one, \
+    and answer its id. Call it only when the person asked for a fork. title: a few words naming \
+    the thread the fork will pull on, kept as a title the person gave.";
+
+pub(crate) const START: &str = "Start a new session, with this session as its parent, and answer \
+    its id. Call it when the person asks for work in another session or on another agent. agent: \
+    an agent's name, as list_sessions shows them; absent is the default. cwd: where it runs; absent \
+    is this session's directory. worktree: true runs it in a new worktree of that repository. \
+    title: a few words, kept as a title the person gave. prompt: its first message, sent without \
+    waiting for its turn. model, effort, mode: a value or name the agent offers, checked before \
+    the session exists; mode is the approval and sandboxing preset, such as read-only. It runs under its agent's own settings otherwise, not this session's. \
+    unattended: true when automation starts it and nobody watches: it is listed apart and reaches \
+    the person's phone only when it needs them. CLI: `uniji session start --model --effort \
+    --mode --unattended`.";
+
+pub(crate) const WAIT: &str = "Wait for another session's turn to end, and answer how it ended. \
+    until: \"requires_action\" also ends the wait as soon as the session needs the person. timeout: \
+    seconds, default 50; a client cuts off a tool call after its own limit, so to wait longer, \
+    call again when the answer says the timeout passed. id: from list_sessions. CLI: `uniji \
+    session wait <id> [--until requires_action] [--timeout <s>]`.";
+
+pub(crate) const READ_REPLY: &str = "Read another session's last reply, as text. While a turn \
+    runs, the answer says whether this is its reply so far or the previous turn's. id: from \
+    list_sessions. CLI: `uniji session tail <id>`.";
+
+pub(crate) const LIST: &str = "List every session the daemon holds, as a JSON array of {id, agent, \
+    state, title, cwd, parent}. parent is the id of the session that started it, or null. Call \
+    it to find a session's id before acting on it. archived: true includes archived sessions.";
+
+pub(crate) const SEND: &str = "Send a message to another session, as its next prompt, and return \
+    without waiting for its reply. Call it when the person asks, or to answer a message from another \
+    session, which names its id. id: from list_sessions. message: what its agent should read. A \
+    message runs under that session's own settings, and a long exchange with no person writing is \
+    refused.";
+
+const ATTENTION_REQUESTED: &str =
+    "The person is notified. End the turn now with the message saying what they need to do.";
+
+#[derive(Debug)]
+pub(crate) struct Environment {
+    pub(crate) socket: PathBuf,
+    pub(crate) token: String,
+}
+
+/// # Errors
+///
+/// When either variable is unset, naming it.
+pub(crate) fn from_env(var: impl Fn(&str) -> Option<String>) -> Result<Environment> {
+    let socket = var(SOCKET_ENV).with_context(|| format!("{SOCKET_ENV} is not set"))?;
+    let token =
+        var(SESSION_TOKEN_ENV).with_context(|| format!("{SESSION_TOKEN_ENV} is not set"))?;
+    Ok(Environment {
+        socket: PathBuf::from(socket),
+        token,
+    })
+}
+
+/// Serves MCP on stdio until the agent closes it.
+///
+/// # Errors
+///
+/// When the daemon cannot be reached or refuses the handshake.
+pub(crate) async fn run(environment: Environment) -> Result<()> {
+    let server = SessionServer::connect(&environment.socket, environment.token).await?;
+    server
+        .serve(rmcp::transport::stdio())
+        .await?
+        .waiting()
+        .await?;
+    Ok(())
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct RenameArgs {
+    /// A few words, at most 200 characters.
+    pub(crate) title: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct ForkArgs {
+    /// A few words, at most 200 characters.
+    pub(crate) title: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct ArchiveArgs {
+    /// Another session's id, archived at once; absent or this session's own archives this
+    /// session when its turn ends.
+    pub(crate) id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct ListArgs {
+    /// Includes archived sessions.
+    pub(crate) archived: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct CloseArgs {
+    /// The session's id.
+    pub(crate) id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct SendArgs {
+    /// The session's id.
+    pub(crate) id: String,
+    /// What its agent reads.
+    pub(crate) message: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct StartArgs {
+    /// The agent's name; absent is the daemon's default.
+    pub(crate) agent: Option<String>,
+    /// An absolute directory; absent is this session's.
+    pub(crate) cwd: Option<String>,
+    /// Runs the session in a new worktree of the repository holding `cwd`.
+    pub(crate) worktree: Option<bool>,
+    /// A few words, at most 200 characters.
+    pub(crate) title: Option<String>,
+    /// The new session's first message.
+    pub(crate) prompt: Option<String>,
+    /// A value or name the agent's model option offers.
+    pub(crate) model: Option<String>,
+    /// A value or name the agent's effort option offers.
+    pub(crate) effort: Option<String>,
+    /// A value or name the agent's mode option offers, such as read-only.
+    pub(crate) mode: Option<String>,
+    /// Nobody watches the session until it needs the person.
+    pub(crate) unattended: Option<bool>,
+}
+
+impl StartArgs {
+    fn asked(&self) -> crate::session::Asked<'_> {
+        crate::session::Asked {
+            model: self.model.as_deref(),
+            effort: self.effort.as_deref(),
+            mode: self.mode.as_deref(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum UntilArg {
+    /// The turn ends.
+    Idle,
+    /// The session needs the person, or its turn ends.
+    #[serde(rename = "requires_action")]
+    RequiresAction,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct WaitArgs {
+    /// The session's id.
+    pub(crate) id: String,
+    /// Absent waits for the turn's end.
+    pub(crate) until: Option<UntilArg>,
+    /// Seconds; absent is 50.
+    pub(crate) timeout: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct ReadReplyArgs {
+    /// The session's id.
+    pub(crate) id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct RequestAttentionArgs {
+    /// One line, at most 200 characters, leading with what the person would act on.
+    pub(crate) reason: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct SessionServer {
+    socket: PathBuf,
+    link: Arc<Link>,
+    token: String,
+    tool_router: ToolRouter<Self>,
+}
+
+impl SessionServer {
+    /// # Errors
+    ///
+    /// When the daemon cannot be reached or refuses the handshake.
+    pub(crate) async fn connect(socket: &Path, token: String) -> Result<Self> {
+        Ok(Self {
+            socket: socket.to_path_buf(),
+            link: Arc::new(Link::connect(socket).await?),
+            token,
+            tool_router: Self::tool_router(),
+        })
+    }
+
+    async fn call(&self, request: &DaemonRequest) -> Result<serde_json::Value, String> {
+        self.link
+            .call_method(request.method(), request.params())
+            .await
+    }
+
+    async fn sessions(&self, archived: bool) -> Result<Vec<SessionInfo>, String> {
+        Ok(self.listing_as_caller(archived).await?.1)
+    }
+
+    /// The session bound to the token, refused once it is unbound, and every listed session.
+    async fn listing_as_caller(
+        &self,
+        archived: bool,
+    ) -> Result<(Option<String>, Vec<SessionInfo>), String> {
+        let request = DaemonRequest::ListSelf(ListSelfRequest {
+            token: self.token.clone(),
+            archived: archived.then_some(true),
+        });
+        let mut listed = self.call(&request).await?;
+        let caller = listed
+            .as_object_mut()
+            .and_then(|members| members.remove("caller"))
+            .and_then(|caller| caller.as_str().map(str::to_string));
+        let sessions = serde_json::from_value::<ListSessionsResponse>(listed)
+            .map_err(|error| error.to_string())?
+            .sessions;
+        Ok((caller, sessions))
+    }
+
+    /// Checks the token is still bound and that `id` is another session's.
+    async fn other_session(&self, id: &str) -> Result<(), String> {
+        let (caller, _) = self.listing_as_caller(false).await?;
+        if caller.as_deref() == Some(id) {
+            return Err("a session cannot wait on or read itself".to_string());
+        }
+        Ok(())
+    }
+
+    /// The model, effort and mode asked for, checked against the agent's preview.
+    async fn starting_values(
+        &self,
+        args: &StartArgs,
+    ) -> Result<Vec<InitialSessionConfigOption>, String> {
+        if args.asked().is_empty() {
+            return Ok(Vec::new());
+        }
+        let cwd = if let Some(cwd) = &args.cwd {
+            Some(PathBuf::from(cwd))
+        } else {
+            let (caller, sessions) = self.listing_as_caller(false).await?;
+            sessions
+                .into_iter()
+                .find(|session| Some(&session.id) == caller.as_ref())
+                .and_then(|session| session.cwd)
+        };
+        let chosen = crate::session::starting_values(
+            args.asked(),
+            &mut Previewing {
+                link: &self.link,
+                agent: args.agent.clone(),
+                cwd,
+            },
+        )
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+        chosen
+            .map(|chosen| crate::session::starting_options(&chosen))
+            .ok_or_else(|| unvouched(args))
+    }
+
+    async fn start(&self, args: StartArgs) -> Result<String, String> {
+        let config_options = self.starting_values(&args).await?;
+        let request = DaemonRequest::StartSelf(StartSelfRequest {
+            token: self.token.clone(),
+            adapter: args.agent,
+            cwd: args.cwd,
+            worktree: args.worktree,
+            title: args.title,
+            prompt: args.prompt,
+            config_options,
+            unattended: args.unattended,
+        });
+        let answer = self
+            .link
+            .call_refusable(request.method(), request.params())
+            .await
+            .map_err(start_refused)?;
+        let started: NewSessionResponse =
+            serde_json::from_value(answer).map_err(|error| error.to_string())?;
+        let id = started.session_id.to_string();
+        let cwd = self
+            .sessions(false)
+            .await?
+            .into_iter()
+            .find(|session| session.id == id)
+            .and_then(|session| session.cwd);
+        Ok(match cwd {
+            Some(cwd) => format!("Started session {id} in {}.", cwd.display()),
+            None => format!("Started session {id}."),
+        })
+    }
+}
+
+struct Previewing<'a> {
+    link: &'a Link,
+    agent: Option<String>,
+    cwd: Option<PathBuf>,
+}
+
+impl Preview for Previewing<'_> {
+    async fn options(
+        &mut self,
+        starting: Vec<InitialSessionConfigOption>,
+    ) -> Result<Vec<SessionConfigOption>> {
+        let preview = SessionOptionsRequest {
+            cwd: self.cwd.clone(),
+            ..SessionOptionsRequest::default()
+        }
+        .with_adapter(self.agent.clone())
+        .with_starting_values(starting);
+        let answer = self
+            .link
+            .call(ClientRequest::SessionOptions(preview))
+            .await
+            .map_err(anyhow::Error::msg)?;
+        Ok(serde_json::from_value::<SessionOptionsResponse>(answer)?.config_options)
+    }
+}
+
+fn unvouched(args: &StartArgs) -> String {
+    let asked: Vec<String> = [
+        ("model", &args.model),
+        ("effort", &args.effort),
+        ("mode", &args.mode),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some(format!("{name} {}", value.as_ref()?)))
+    .collect();
+    format!(
+        "the agent's preview does not offer {} before a session runs; start without them, or \
+         with `uniji session start --model --effort --mode`, which checks them on the running \
+         session",
+        asked.join(" with ")
+    )
+}
+
+/// A step after the session exists can fail; the answer still names the session.
+fn start_refused(refusal: Refusal) -> String {
+    match refusal
+        .data
+        .as_ref()
+        .and_then(|data| data.get("sessionId"))
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(id) => format!("Started session {id}, but {}", refusal.message),
+        None => refusal.message,
+    }
+}
+
+fn listing(sessions: &[SessionInfo]) -> Result<String, String> {
+    let rows: Vec<serde_json::Value> = sessions
+        .iter()
+        .map(|session| {
+            serde_json::json!({
+                "id": session.id,
+                "agent": session.uniji.adapter,
+                "state": crate::session::state_of(session),
+                "title": session.title,
+                "cwd": session.cwd,
+                "parent": uniji_daemon::wire::parent_of(session),
+            })
+        })
+        .collect();
+    serde_json::to_string(&rows).map_err(|error| error.to_string())
+}
+
+#[tool_router]
+impl SessionServer {
+    #[tool(description = ARCHIVE)]
+    async fn archive_session(&self, Parameters(args): Parameters<ArchiveArgs>) -> CallToolResult {
+        let other = args.id.clone();
+        let request = DaemonRequest::ArchiveSelf(ArchiveSelfRequest {
+            token: self.token.clone(),
+            session_id: args.id,
+        });
+        answered(self.call(&request).await.and_then(|value| {
+            let result: ArchiveSelfResponse =
+                serde_json::from_value(value).map_err(|error| error.to_string())?;
+            Ok(match result.outcome {
+                ArchiveSelfOutcome::Armed => {
+                    "This session archives when this turn ends.".to_string()
+                }
+                ArchiveSelfOutcome::Archived => match &other {
+                    Some(id) => format!("Archived session {id}."),
+                    None => "This session is archived.".to_string(),
+                },
+                ArchiveSelfOutcome::Other(outcome) => {
+                    format!("The archive was answered {outcome}.")
+                }
+            })
+        }))
+    }
+
+    #[tool(description = RENAME)]
+    async fn rename_session(&self, Parameters(args): Parameters<RenameArgs>) -> CallToolResult {
+        let request = DaemonRequest::SetSelfTitle(SetSelfTitleRequest {
+            token: self.token.clone(),
+            title: args.title,
+        });
+        answered(self.call(&request).await.and_then(|value| {
+            let kept: SetSessionTitleResponse =
+                serde_json::from_value(value).map_err(|error| error.to_string())?;
+            Ok(format!("This session is titled {}.", kept.title))
+        }))
+    }
+
+    #[tool(description = FORK)]
+    async fn fork_session(&self, Parameters(args): Parameters<ForkArgs>) -> CallToolResult {
+        let request = DaemonRequest::ForkSelf(ForkSelfRequest {
+            token: self.token.clone(),
+            title: args.title,
+        });
+        answered(self.call(&request).await.and_then(|value| {
+            let fork: ForkSessionResponse =
+                serde_json::from_value(value).map_err(|error| error.to_string())?;
+            Ok(format!("Forked into session {}.", fork.session_id))
+        }))
+    }
+
+    #[tool(description = START)]
+    async fn start_session(&self, Parameters(args): Parameters<StartArgs>) -> CallToolResult {
+        answered(self.start(args).await)
+    }
+
+    #[tool(description = WAIT)]
+    async fn wait_session(&self, Parameters(args): Parameters<WaitArgs>) -> CallToolResult {
+        let until = match args.until {
+            Some(UntilArg::RequiresAction) => Until::RequiresAction,
+            Some(UntilArg::Idle) | None => Until::Idle,
+        };
+        let timeout = Duration::from_secs(args.timeout.unwrap_or(DEFAULT_WAIT_SECS));
+        let id = &args.id;
+        let timed_out = || {
+            format!(
+                "The timeout passed with session {id} still working; call again to keep waiting."
+            )
+        };
+        let waited = tokio::time::timeout(timeout, async {
+            self.other_session(id).await?;
+            let mut out = Vec::new();
+            let waited =
+                crate::session::wait(&self.socket, id, until, Some(timeout), false, &mut out).await;
+            match waited {
+                Ok(()) => Ok(format!("Session {id}'s turn ended.")),
+                Err(error) => match exit_kind(&error) {
+                    ExitKind::RequiresAction => Ok(format!("{error:#}.")),
+                    ExitKind::TimedOut => Ok(timed_out()),
+                    _ => Err(format!("{error:#}")),
+                },
+            }
+        })
+        .await;
+        answered(waited.unwrap_or_else(|_| Ok(timed_out())))
+    }
+
+    #[tool(description = READ_REPLY)]
+    async fn read_reply(&self, Parameters(args): Parameters<ReadReplyArgs>) -> CallToolResult {
+        if let Err(refused) = self.other_session(&args.id).await {
+            return answered(Err(refused));
+        }
+        let (mut out, mut note) = (Vec::new(), Vec::new());
+        let read = crate::session::tail(&self.socket, &args.id, false, &mut out, &mut note).await;
+        answered(read.map_err(|error| format!("{error:#}")).map(|()| {
+            let reply = String::from_utf8_lossy(&out).trim_end().to_string();
+            let note = String::from_utf8_lossy(&note);
+            match note.trim() {
+                "" => reply,
+                note => format!("({note})\n\n{reply}"),
+            }
+        }))
+    }
+
+    #[tool(description = CLOSE)]
+    async fn close_session(&self, Parameters(args): Parameters<CloseArgs>) -> CallToolResult {
+        let request = DaemonRequest::CloseSelf(CloseSelfRequest {
+            token: self.token.clone(),
+            session_id: args.id.clone(),
+        });
+        answered(self.call(&request).await.map(|_| {
+            format!(
+                "Closed session {}; the next prompt starts its agent again.",
+                args.id
+            )
+        }))
+    }
+
+    #[tool(description = SEND)]
+    async fn send_message(&self, Parameters(args): Parameters<SendArgs>) -> CallToolResult {
+        let request = DaemonRequest::SendSelf(SendSelfRequest {
+            token: self.token.clone(),
+            session_id: args.id.clone(),
+            message: args.message,
+        });
+        answered(self.call(&request).await.and_then(|value| {
+            let sent: SendSelfResponse =
+                serde_json::from_value(value).map_err(|error| error.to_string())?;
+            Ok(if sent.queued {
+                format!(
+                    "Sent to session {}; it queues behind the turn running there.",
+                    args.id
+                )
+            } else {
+                format!("Sent to session {}.", args.id)
+            })
+        }))
+    }
+
+    #[tool(description = LIST)]
+    async fn list_sessions(&self, Parameters(args): Parameters<ListArgs>) -> CallToolResult {
+        answered(
+            self.sessions(args.archived.unwrap_or(false))
+                .await
+                .and_then(|sessions| listing(&sessions)),
+        )
+    }
+
+    #[tool(description = REQUEST_ATTENTION)]
+    async fn request_attention(
+        &self,
+        Parameters(args): Parameters<RequestAttentionArgs>,
+    ) -> CallToolResult {
+        let request = DaemonRequest::NeedsUser(NeedsUserRequest {
+            token: self.token.clone(),
+            reason: args.reason,
+        });
+        answered(
+            self.call(&request)
+                .await
+                .map(|_| ATTENTION_REQUESTED.to_string()),
+        )
+    }
+}
+
+// `tool_handler` generates async trait methods with nothing to await (rmcp-macros 3.8).
+#[allow(clippy::unused_async_trait_impl)]
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for SessionServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("uniji", env!("CARGO_PKG_VERSION")))
+            .with_instructions(SESSION_INSTRUCTIONS)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    use rmcp::model::{CallToolRequestParams, CallToolResult, ClientConfig};
+    use rmcp::service::RunningService;
+    use rmcp::{ClientHandler, RoleClient, ServiceExt};
+    use uniji_daemon::state::SharedState;
+    use uniji_daemon::testing::Gate;
+    use uniji_protocol::prompt::{PromptRequest, PromptRequestExt};
+    use uniji_protocol::request::ClientRequest;
+    use uniji_protocol::session::{
+        ListSessionsRequest, ListSessionsResponse, NewSessionRequest, NewSessionResponse,
+        SessionId, SessionInfo, SettingValue,
+    };
+
+    use super::*;
+
+    #[derive(Debug, Clone, Default)]
+    struct Agent;
+
+    impl ClientHandler for Agent {
+        fn get_info(&self) -> ClientConfig {
+            ClientConfig::default()
+        }
+    }
+
+    struct Daemon {
+        _dir: tempfile::TempDir,
+        socket: PathBuf,
+        state: Arc<SharedState>,
+        session_id: SessionId,
+        gate: Gate,
+    }
+
+    async fn daemon() -> Daemon {
+        let gate = Gate::closed();
+        let runner = uniji_daemon::testing::stub_runner(
+            "stub-session",
+            Some(gate.clone()),
+            uniji_daemon::proxy::TraceLog::new(),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        daemon_on(runner, gate).await
+    }
+
+    async fn daemon_on(runner: uniji_daemon::adapter::AdapterRunner, gate: Gate) -> Daemon {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let adapters = vec![("stub".to_string(), runner)];
+        let (state, _events) =
+            uniji_daemon::testing::harness_at(dir.path().join("sessions"), adapters);
+        let socket = dir.path().join("uniji.sock");
+        let listener = uniji_daemon::ipc::bind(&socket).expect("binds");
+        tokio::spawn(uniji_daemon::ipc::serve_on(listener, state.clone()));
+        let created = uniji_daemon::ipc::handle_request(
+            ClientRequest::NewSession(NewSessionRequest::default()),
+            &state,
+        )
+        .await
+        .expect("the stub starts");
+        let session_id = serde_json::from_value::<NewSessionResponse>(created)
+            .expect("decodes")
+            .session_id
+            .to_string();
+        Daemon {
+            _dir: dir,
+            socket,
+            state,
+            session_id,
+            gate,
+        }
+    }
+
+    async fn agent(socket: &Path, token: &str) -> RunningService<RoleClient, Agent> {
+        let server = SessionServer::connect(socket, token.to_string())
+            .await
+            .expect("connects");
+        let (server_side, agent_side) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            if let Ok(running) = server.serve(server_side).await {
+                let _ = running.waiting().await;
+            }
+        });
+        Agent.serve(agent_side).await.expect("the agent connects")
+    }
+
+    fn text(result: &CallToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|content| content.as_text())
+            .map(|text| text.text.clone())
+            .collect()
+    }
+
+    fn request_attention(reason: &str) -> CallToolRequestParams {
+        CallToolRequestParams::new("request_attention").with_arguments(
+            serde_json::json!({"reason": reason})
+                .as_object()
+                .expect("an object")
+                .clone(),
+        )
+    }
+
+    fn archive() -> CallToolRequestParams {
+        CallToolRequestParams::new("archive_session")
+    }
+
+    async fn summary(state: &Arc<SharedState>, session_id: &str) -> SessionInfo {
+        let listed = uniji_daemon::ipc::handle_request(
+            ClientRequest::ListSessions(ListSessionsRequest::default()),
+            state,
+        )
+        .await
+        .expect("lists");
+        serde_json::from_value::<ListSessionsResponse>(listed)
+            .expect("decodes")
+            .sessions
+            .into_iter()
+            .find(|session| session.id == session_id)
+            .expect("listed")
+    }
+
+    #[tokio::test]
+    async fn archive_arms_the_session_bound_to_its_token() {
+        let daemon = daemon().await;
+        let tokens = daemon.state.extensions.session_tokens();
+        let token = tokens.mint().expect("mints");
+        tokens.bind(&token, daemon.session_id.clone());
+        uniji_daemon::ipc::handle_request(
+            ClientRequest::Prompt(PromptRequest::text(
+                daemon.session_id.clone(),
+                "work".to_string(),
+            )),
+            &daemon.state,
+        )
+        .await
+        .expect("accepted");
+        let agent = agent(&daemon.socket, &token).await;
+
+        let result = agent
+            .call_tool(archive())
+            .await
+            .expect("answered while the turn runs");
+
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(text(&result), "This session archives when this turn ends.");
+        let armed = summary(&daemon.state, &daemon.session_id).await;
+        assert!(
+            daemon.state.sessions.lock().await[&daemon.session_id].archive_armed,
+            "{armed:?}"
+        );
+        assert!(armed.uniji.archived_at.is_none());
+        daemon.gate.open();
+    }
+
+    #[tokio::test]
+    async fn archive_with_no_turn_running_archives_at_once() {
+        let daemon = daemon().await;
+        let tokens = daemon.state.extensions.session_tokens();
+        let token = tokens.mint().expect("mints");
+        tokens.bind(&token, daemon.session_id.clone());
+        let agent = agent(&daemon.socket, &token).await;
+
+        let result = agent.call_tool(archive()).await.expect("answered");
+
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(text(&result), "This session is archived.");
+    }
+
+    #[tokio::test]
+    async fn an_unbound_token_is_a_tool_error() {
+        let daemon = daemon().await;
+        let unbound = daemon
+            .state
+            .extensions
+            .session_tokens()
+            .mint()
+            .expect("mints");
+        let agent = agent(&daemon.socket, &unbound).await;
+
+        let result = agent
+            .call_tool(archive())
+            .await
+            .expect("a tool error is still an answer");
+
+        assert_eq!(result.is_error, Some(true));
+        assert!(text(&result).contains("this session is gone"), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn request_attention_marks_the_session_bound_to_its_token() {
+        let daemon = daemon().await;
+        let tokens = daemon.state.extensions.session_tokens();
+        let token = tokens.mint().expect("mints");
+        tokens.bind(&token, daemon.session_id.clone());
+        let agent = agent(&daemon.socket, &token).await;
+
+        let result = agent
+            .call_tool(request_attention("The draft is ready for a read"))
+            .await
+            .expect("answered");
+
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(text(&result), ATTENTION_REQUESTED);
+        assert_eq!(
+            summary(&daemon.state, &daemon.session_id)
+                .await
+                .uniji
+                .needs_user
+                .as_deref(),
+            Some("The draft is ready for a read")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_reason_is_a_tool_error() {
+        let daemon = daemon().await;
+        let tokens = daemon.state.extensions.session_tokens();
+        let token = tokens.mint().expect("mints");
+        tokens.bind(&token, daemon.session_id.clone());
+        let agent = agent(&daemon.socket, &token).await;
+
+        let result = agent
+            .call_tool(request_attention("one\ntwo"))
+            .await
+            .expect("answered");
+
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(text(&result).contains("one line"), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn rename_session_replaces_a_persons_title() {
+        let daemon = daemon().await;
+        let tokens = daemon.state.extensions.session_tokens();
+        let token = tokens.mint().expect("mints");
+        tokens.bind(&token, daemon.session_id.clone());
+        let agent = agent(&daemon.socket, &token).await;
+        let rename = |title: &str| {
+            CallToolRequestParams::new("rename_session").with_arguments(
+                serde_json::json!({"title": title})
+                    .as_object()
+                    .expect("an object")
+                    .clone(),
+            )
+        };
+
+        let result = agent
+            .call_tool(rename("Fix the parser"))
+            .await
+            .expect("answered");
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(
+            summary(&daemon.state, &daemon.session_id).await.title,
+            "Fix the parser"
+        );
+
+        uniji_daemon::ipc::handle_request(
+            ClientRequest::SetTitle(uniji_protocol::session::SetSessionTitleRequest::new(
+                daemon.session_id.clone(),
+                "Mine".to_string(),
+            )),
+            &daemon.state,
+        )
+        .await
+        .expect("a person renames");
+        let result = agent
+            .call_tool(rename("Sort the parser notes"))
+            .await
+            .expect("answered");
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert!(
+            text(&result).contains("Sort the parser notes"),
+            "{result:?}"
+        );
+        assert_eq!(
+            summary(&daemon.state, &daemon.session_id).await.title,
+            "Sort the parser notes"
+        );
+    }
+
+    #[tokio::test]
+    async fn fork_session_forks_the_session_bound_to_its_token() {
+        let gate = Gate::closed();
+        gate.open();
+        let runner = uniji_daemon::testing::forking_stub_runner(
+            "fork",
+            uniji_daemon::testing::cut_reader_packages()[0].clone(),
+            uniji_daemon::testing::ForkLog::new(),
+        );
+        let daemon = daemon_on(runner, gate).await;
+        let tokens = daemon.state.extensions.session_tokens();
+        let token = tokens.mint().expect("mints");
+        tokens.bind(&token, daemon.session_id.clone());
+        let agent = agent(&daemon.socket, &token).await;
+
+        let result = agent
+            .call_tool(CallToolRequestParams::new("fork_session"))
+            .await
+            .expect("answered");
+
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let fork = text(&result)
+            .split_whitespace()
+            .last()
+            .expect("names the fork")
+            .trim_end_matches('.')
+            .to_string();
+        assert_ne!(fork, daemon.session_id);
+        summary(&daemon.state, &fork).await;
+    }
+
+    #[tokio::test]
+    async fn fork_session_titles_the_fork_and_refuses_a_bad_title_before_forking() {
+        let gate = Gate::closed();
+        gate.open();
+        let runner = uniji_daemon::testing::forking_stub_runner(
+            "fork",
+            uniji_daemon::testing::cut_reader_packages()[0].clone(),
+            uniji_daemon::testing::ForkLog::new(),
+        );
+        let daemon = daemon_on(runner, gate).await;
+        let tokens = daemon.state.extensions.session_tokens();
+        let token = tokens.mint().expect("mints");
+        tokens.bind(&token, daemon.session_id.clone());
+        let agent = agent(&daemon.socket, &token).await;
+        let fork = |title: &str| {
+            CallToolRequestParams::new("fork_session").with_arguments(
+                serde_json::json!({"title": title})
+                    .as_object()
+                    .expect("an object")
+                    .clone(),
+            )
+        };
+        let listed = || async {
+            serde_json::from_value::<ListSessionsResponse>(
+                uniji_daemon::ipc::handle_request(
+                    ClientRequest::ListSessions(ListSessionsRequest::default()),
+                    &daemon.state,
+                )
+                .await
+                .expect("lists"),
+            )
+            .expect("decodes")
+            .sessions
+            .len()
+        };
+        let before = listed().await;
+
+        let refused = agent.call_tool(fork("  ")).await.expect("answered");
+        assert_eq!(refused.is_error, Some(true), "{refused:?}");
+        assert_eq!(listed().await, before, "nothing forked");
+
+        let result = agent
+            .call_tool(fork("Chase the flaky test"))
+            .await
+            .expect("answered");
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let forked = text(&result)
+            .split_whitespace()
+            .last()
+            .expect("names the fork")
+            .trim_end_matches('.')
+            .to_string();
+        assert_eq!(
+            summary(&daemon.state, &forked).await.title,
+            "Chase the flaky test"
+        );
+    }
+
+    async fn bound_agent(daemon: &Daemon) -> RunningService<RoleClient, Agent> {
+        let tokens = daemon.state.extensions.session_tokens();
+        let token = tokens.mint().expect("mints");
+        tokens.bind(&token, daemon.session_id.clone());
+        agent(&daemon.socket, &token).await
+    }
+
+    async fn listed(agent: &RunningService<RoleClient, Agent>) -> Vec<serde_json::Value> {
+        let result = agent
+            .call_tool(CallToolRequestParams::new("list_sessions"))
+            .await
+            .expect("answered");
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        serde_json::from_str(&text(&result)).expect("a JSON array")
+    }
+
+    #[tokio::test]
+    async fn start_session_answers_an_id_the_list_shows_with_this_session_as_parent() {
+        let daemon = daemon().await;
+        let agent = bound_agent(&daemon).await;
+        let start = CallToolRequestParams::new("start_session").with_arguments(
+            serde_json::json!({"title": "Review the parser"})
+                .as_object()
+                .expect("an object")
+                .clone(),
+        );
+
+        let result = agent.call_tool(start).await.expect("answered");
+
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let answer = text(&result);
+        let started = answer
+            .strip_prefix("Started session ")
+            .and_then(|rest| rest.split_whitespace().next())
+            .expect("names the session")
+            .trim_end_matches('.')
+            .to_string();
+        assert!(answer.contains(" in "), "names its directory: {answer}");
+        let row = listed(&agent)
+            .await
+            .into_iter()
+            .find(|row| row["id"] == started.as_str())
+            .expect("listed");
+        assert_eq!(row["parent"], daemon.session_id.as_str());
+        assert_eq!(row["title"], "Review the parser");
+        assert_eq!(row["agent"], "stub");
+        daemon.gate.open();
+    }
+
+    fn call(name: &'static str, arguments: &serde_json::Value) -> CallToolRequestParams {
+        CallToolRequestParams::new(name)
+            .with_arguments(arguments.as_object().expect("an object").clone())
+    }
+
+    fn started_id(answer: &str) -> String {
+        answer
+            .strip_prefix("Started session ")
+            .and_then(|rest| rest.split_whitespace().next())
+            .expect("names the session")
+            .trim_end_matches('.')
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn start_session_takes_a_model_effort_and_mode_the_agent_offers_and_refuses_others_first()
+    {
+        let (config, _) = uniji_daemon::testing::ConfigOptionsStub::new()
+            .declaring_a_mode()
+            .advertising_options();
+        let runner = uniji_daemon::testing::session_options_stub_runner("conf", config);
+        let daemon = daemon_on(runner, Gate::closed()).await;
+        let agent = bound_agent(&daemon).await;
+
+        let result = agent
+            .call_tool(call(
+                "start_session",
+                &serde_json::json!({"model": "Large", "effort": "high", "mode": "Read-only"}),
+            ))
+            .await
+            .expect("answered");
+
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let row = summary(&daemon.state, &started_id(&text(&result))).await;
+        let label = |id: &str| {
+            row.uniji
+                .settings
+                .iter()
+                .flatten()
+                .find(|reading| &*reading.config_id.0 == id)
+                .map(|reading| reading.value.clone())
+        };
+        assert_eq!(label("model"), Some(SettingValue::Label("Large".into())));
+        assert_eq!(label("effort"), Some(SettingValue::Label("High".into())));
+        assert_eq!(label("mode"), Some(SettingValue::Label("Read-only".into())));
+
+        let refused = agent
+            .call_tool(call(
+                "start_session",
+                &serde_json::json!({"model": "enormous", "prompt": "hello"}),
+            ))
+            .await
+            .expect("answered");
+
+        assert_eq!(refused.is_error, Some(true), "{refused:?}");
+        assert!(text(&refused).contains("standard"), "{refused:?}");
+        assert_eq!(daemon.state.sessions.lock().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn start_session_refuses_an_effort_or_a_mode_the_agent_does_not_offer_by_name() {
+        let (config, _) = uniji_daemon::testing::ConfigOptionsStub::new()
+            .declaring_a_mode()
+            .advertising_options();
+        let runner = uniji_daemon::testing::session_options_stub_runner("conf", config);
+        let daemon = daemon_on(runner, Gate::closed()).await;
+        let agent = bound_agent(&daemon).await;
+
+        for (args, named) in [
+            (
+                serde_json::json!({"effort": "ludicrous", "prompt": "hello"}),
+                &["ludicrous"][..],
+            ),
+            (
+                serde_json::json!({"model": "Large", "effort": "ludicrous", "prompt": "hello"}),
+                &["Large", "ludicrous"][..],
+            ),
+            (
+                serde_json::json!({"mode": "yolo", "prompt": "hello"}),
+                &["yolo"][..],
+            ),
+        ] {
+            let refused = agent
+                .call_tool(call("start_session", &args))
+                .await
+                .expect("answered");
+
+            assert_eq!(refused.is_error, Some(true), "{args}: {refused:?}");
+            for value in named {
+                assert!(text(&refused).contains(value), "{args}: {refused:?}");
+            }
+        }
+        assert_eq!(daemon.state.sessions.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_start_whose_starting_value_did_not_take_sends_no_prompt_and_names_the_child() {
+        let runner = uniji_daemon::testing::config_options_stub_runner("conf");
+        let daemon = daemon_on(runner, Gate::closed()).await;
+        let tokens = daemon.state.extensions.session_tokens();
+        let token = tokens.mint().expect("mints");
+        tokens.bind(&token, daemon.session_id.clone());
+        let server = SessionServer::connect(&daemon.socket, token.clone())
+            .await
+            .expect("connects");
+        let request = DaemonRequest::StartSelf(StartSelfRequest {
+            token,
+            config_options: vec![InitialSessionConfigOption::new(
+                "model",
+                uniji_protocol::session_options::SessionConfigOptionValue::id("enormous"),
+            )],
+            prompt: Some("hello".to_string()),
+            ..StartSelfRequest::default()
+        });
+
+        let refused = server
+            .link
+            .call_refusable(request.method(), request.params())
+            .await
+            .expect_err("refused");
+
+        let child = refused
+            .data
+            .as_ref()
+            .and_then(|data| data.get("sessionId"))
+            .and_then(serde_json::Value::as_str)
+            .expect("names the child")
+            .to_string();
+        let sessions = daemon.state.sessions.lock().await;
+        let transcript = sessions[&child].transcript.lock().await;
+        assert!(transcript.is_empty(), "no prompt was sent: {transcript:?}");
+    }
+
+    #[tokio::test]
+    async fn the_read_tools_refuse_this_session_and_a_revoked_token() {
+        let daemon = daemon().await;
+        let tokens = daemon.state.extensions.session_tokens();
+        let token = tokens.mint().expect("mints");
+        tokens.bind(&token, daemon.session_id.clone());
+        let agent = agent(&daemon.socket, &token).await;
+        let own = serde_json::json!({"id": daemon.session_id});
+
+        for tool in ["wait_session", "read_reply"] {
+            let refused = agent.call_tool(call(tool, &own)).await.expect("answered");
+            assert_eq!(refused.is_error, Some(true), "{tool}: {refused:?}");
+        }
+        tokens.forget_session(&daemon.session_id);
+        let other = serde_json::json!({"id": "stub-session-9"});
+        let refused = agent
+            .call_tool(call("read_reply", &other))
+            .await
+            .expect("answered");
+        assert_eq!(refused.is_error, Some(true), "{refused:?}");
+        assert!(text(&refused).contains("gone"), "{refused:?}");
+        daemon.gate.open();
+    }
+
+    #[tokio::test]
+    async fn wait_session_names_a_timeout_then_the_turns_end_and_read_reply_reads_it() {
+        let daemon = daemon().await;
+        let created = uniji_daemon::ipc::handle_request(
+            ClientRequest::NewSession(NewSessionRequest::default()),
+            &daemon.state,
+        )
+        .await
+        .expect("starts");
+        let other = serde_json::from_value::<NewSessionResponse>(created)
+            .expect("decodes")
+            .session_id
+            .to_string();
+        uniji_daemon::ipc::handle_request(
+            ClientRequest::Prompt(PromptRequest::text(other.clone(), "work".to_string())),
+            &daemon.state,
+        )
+        .await
+        .expect("accepted");
+        let agent = bound_agent(&daemon).await;
+        let wait = || {
+            call(
+                "wait_session",
+                &serde_json::json!({"id": other, "timeout": 1}),
+            )
+        };
+
+        let held = agent.call_tool(wait()).await.expect("answered");
+
+        assert_ne!(held.is_error, Some(true), "{held:?}");
+        assert!(text(&held).contains("call again"), "{held:?}");
+
+        daemon.gate.open();
+        let ended = agent.call_tool(wait()).await.expect("answered");
+
+        assert_eq!(text(&ended), format!("Session {other}'s turn ended."));
+        let reply = agent
+            .call_tool(call("read_reply", &serde_json::json!({"id": other})))
+            .await
+            .expect("answered");
+        assert_ne!(reply.is_error, Some(true), "{reply:?}");
+        assert_eq!(
+            text(&reply),
+            uniji_daemon::testing::CHUNKS.concat(),
+            "{reply:?}"
+        );
+    }
+
+    #[test]
+    fn wait_session_takes_the_wires_name_for_a_pending_person() {
+        let args = |until: &str| {
+            serde_json::from_value::<WaitArgs>(serde_json::json!({"id": "s", "until": until}))
+        };
+        assert!(args("requires_action").is_ok());
+        assert!(args("needs-user").is_err());
+    }
+
+    #[tokio::test]
+    async fn list_sessions_shows_a_session_this_one_did_not_start() {
+        let daemon = daemon().await;
+        let created = uniji_daemon::ipc::handle_request(
+            ClientRequest::NewSession(NewSessionRequest::default()),
+            &daemon.state,
+        )
+        .await
+        .expect("starts");
+        let other = serde_json::from_value::<NewSessionResponse>(created)
+            .expect("decodes")
+            .session_id
+            .to_string();
+        let agent = bound_agent(&daemon).await;
+
+        let rows = listed(&agent).await;
+
+        let row = rows
+            .iter()
+            .find(|row| row["id"] == other.as_str())
+            .expect("listed");
+        assert_eq!(row["parent"], serde_json::Value::Null);
+        assert_eq!(row["state"], "idle");
+        assert!(
+            rows.iter()
+                .any(|row| row["id"] == daemon.session_id.as_str())
+        );
+        daemon.gate.open();
+    }
+
+    async fn other_session(daemon: &Daemon) -> SessionId {
+        let created = uniji_daemon::ipc::handle_request(
+            ClientRequest::NewSession(NewSessionRequest::default()),
+            &daemon.state,
+        )
+        .await
+        .expect("starts");
+        serde_json::from_value::<NewSessionResponse>(created)
+            .expect("decodes")
+            .session_id
+            .to_string()
+    }
+
+    fn with_id(tool: &'static str, id: &str) -> CallToolRequestParams {
+        CallToolRequestParams::new(tool).with_arguments(
+            serde_json::json!({"id": id})
+                .as_object()
+                .expect("an object")
+                .clone(),
+        )
+    }
+
+    async fn senders(state: &Arc<SharedState>, session_id: &str) -> Vec<Option<String>> {
+        let opened = uniji_daemon::ipc::handle_request(
+            ClientRequest::OpenSession(uniji_protocol::session::OpenSessionRequest {
+                session_id: session_id.to_string(),
+                limit: None,
+            }),
+            state,
+        )
+        .await
+        .expect("opens");
+        serde_json::from_value::<uniji_protocol::session::OpenSessionResponse>(opened)
+            .expect("decodes")
+            .transcript
+            .into_iter()
+            .filter_map(|entry| match entry.body {
+                uniji_protocol::entry::EntryBody::UserMessage(_) => Some(None),
+                uniji_protocol::entry::EntryBody::SessionMessage(message) => {
+                    Some(message.sender_session_id.value().map(ToString::to_string))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn message_to(id: &str, message: &str) -> CallToolRequestParams {
+        CallToolRequestParams::new("send_message").with_arguments(
+            serde_json::json!({"id": id, "message": message})
+                .as_object()
+                .expect("an object")
+                .clone(),
+        )
+    }
+
+    #[tokio::test]
+    async fn send_message_reaches_another_session_named_as_its_sender() {
+        let daemon = daemon().await;
+        let other = other_session(&daemon).await;
+        let agent = bound_agent(&daemon).await;
+
+        let result = agent
+            .call_tool(message_to(&other, "hello"))
+            .await
+            .expect("answered");
+
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(text(&result), format!("Sent to session {other}."));
+        let recorded = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let found = senders(&daemon.state, &other).await;
+                if !found.is_empty() {
+                    return found;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the message is recorded");
+        assert_eq!(recorded, vec![Some(daemon.session_id.clone())]);
+        daemon.gate.open();
+    }
+
+    #[tokio::test]
+    async fn send_message_to_itself_is_a_tool_error() {
+        let daemon = daemon().await;
+        let agent = bound_agent(&daemon).await;
+
+        let result = agent
+            .call_tool(message_to(&daemon.session_id, "hello"))
+            .await
+            .expect("answered");
+
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(
+            text(&result).contains("cannot message itself"),
+            "{result:?}"
+        );
+        daemon.gate.open();
+    }
+
+    #[tokio::test]
+    async fn close_session_closes_another_session() {
+        let daemon = daemon().await;
+        let other = other_session(&daemon).await;
+        let agent = bound_agent(&daemon).await;
+
+        let result = agent
+            .call_tool(with_id("close_session", &other))
+            .await
+            .expect("answered");
+
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(
+            text(&result),
+            format!("Closed session {other}; the next prompt starts its agent again.")
+        );
+        assert_eq!(
+            crate::session::state_of(&summary(&daemon.state, &other).await),
+            "_sh.uniji/asleep"
+        );
+        daemon.gate.open();
+    }
+
+    #[tokio::test]
+    async fn archive_session_with_another_id_archives_it_at_once_and_without_one_arms_this_one() {
+        let daemon = daemon().await;
+        let other = other_session(&daemon).await;
+        let tokens = daemon.state.extensions.session_tokens();
+        let token = tokens.mint().expect("mints");
+        tokens.bind(&token, daemon.session_id.clone());
+        uniji_daemon::ipc::handle_request(
+            ClientRequest::Prompt(PromptRequest::text(
+                daemon.session_id.clone(),
+                "work".to_string(),
+            )),
+            &daemon.state,
+        )
+        .await
+        .expect("accepted");
+        let agent = agent(&daemon.socket, &token).await;
+
+        let result = agent
+            .call_tool(with_id("archive_session", &other))
+            .await
+            .expect("answered");
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(text(&result), format!("Archived session {other}."));
+        assert!(
+            daemon.state.sessions.lock().await[&other]
+                .archived_at
+                .is_some()
+        );
+
+        let result = agent.call_tool(archive()).await.expect("answered");
+        assert_eq!(text(&result), "This session archives when this turn ends.");
+        assert!(daemon.state.sessions.lock().await[&daemon.session_id].archive_armed);
+        daemon.gate.open();
+    }
+
+    #[tokio::test]
+    async fn list_sessions_shows_archived_sessions_only_when_asked() {
+        let daemon = daemon().await;
+        let other = other_session(&daemon).await;
+        uniji_daemon::ipc::handle_request(
+            ClientRequest::Archive(uniji_protocol::session::ArchiveSessionRequest::new(
+                other.clone(),
+            )),
+            &daemon.state,
+        )
+        .await
+        .expect("archives");
+        let agent = bound_agent(&daemon).await;
+        let archived = CallToolRequestParams::new("list_sessions").with_arguments(
+            serde_json::json!({"archived": true})
+                .as_object()
+                .expect("an object")
+                .clone(),
+        );
+
+        let active = listed(&agent).await;
+        let result = agent.call_tool(archived).await.expect("answered");
+
+        assert!(!active.iter().any(|row| row["id"] == other.as_str()));
+        let every: Vec<serde_json::Value> =
+            serde_json::from_str(&text(&result)).expect("a JSON array");
+        assert!(every.iter().any(|row| row["id"] == other.as_str()));
+        daemon.gate.open();
+    }
+
+    #[tokio::test]
+    async fn a_revoked_token_neither_lists_nor_closes() {
+        let daemon = daemon().await;
+        let other = other_session(&daemon).await;
+        let agent = bound_agent(&daemon).await;
+        daemon
+            .state
+            .extensions
+            .session_tokens()
+            .forget_session(&daemon.session_id);
+
+        let listing = agent
+            .call_tool(CallToolRequestParams::new("list_sessions"))
+            .await
+            .expect("answered");
+        let closing = agent
+            .call_tool(with_id("close_session", &other))
+            .await
+            .expect("answered");
+
+        for refused in [listing, closing] {
+            assert_eq!(refused.is_error, Some(true), "{refused:?}");
+            assert!(
+                text(&refused).contains("this session is gone"),
+                "{refused:?}"
+            );
+        }
+        daemon.gate.open();
+    }
+
+    #[tokio::test]
+    async fn the_tools_are_listed_with_their_descriptions() {
+        let daemon = daemon().await;
+        let agent = agent(&daemon.socket, "unused").await;
+
+        let tools = agent.list_all_tools().await.expect("lists");
+
+        let described = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .and_then(|tool| tool.description.as_deref().map(str::to_string))
+        };
+        let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "archive_session",
+                "close_session",
+                "fork_session",
+                "list_sessions",
+                "read_reply",
+                "rename_session",
+                "request_attention",
+                "send_message",
+                "start_session",
+                "wait_session"
+            ]
+        );
+        assert_eq!(described("wait_session").as_deref(), Some(WAIT));
+        assert_eq!(described("read_reply").as_deref(), Some(READ_REPLY));
+        assert_eq!(described("send_message").as_deref(), Some(SEND));
+        assert_eq!(described("archive_session").as_deref(), Some(ARCHIVE));
+        assert_eq!(described("start_session").as_deref(), Some(START));
+        assert_eq!(described("list_sessions").as_deref(), Some(LIST));
+        assert_eq!(described("close_session").as_deref(), Some(CLOSE));
+        assert_eq!(described("rename_session").as_deref(), Some(RENAME));
+        assert_eq!(described("fork_session").as_deref(), Some(FORK));
+        assert_eq!(
+            described("request_attention").as_deref(),
+            Some(REQUEST_ATTENTION)
+        );
+        let info = agent.peer_info().expect("initialized");
+        assert_eq!(
+            info.server_info.as_ref().map(|server| server.name.as_str()),
+            Some("uniji")
+        );
+        assert_eq!(info.instructions.as_deref(), Some(SESSION_INSTRUCTIONS));
+    }
+
+    #[test]
+    fn a_start_refused_after_the_session_exists_names_the_session() {
+        let after = Refusal {
+            message: "the daemon is restarting".to_string(),
+            data: Some(serde_json::json!({"sessionId": "stub:1:child"})),
+        };
+        assert_eq!(
+            start_refused(after),
+            "Started session stub:1:child, but the daemon is restarting"
+        );
+        let before = Refusal::from("the title is empty".to_string());
+        assert_eq!(start_refused(before), "the title is empty");
+    }
+
+    #[test]
+    fn the_instructions_fit_the_budget_and_name_the_cli_reference() {
+        assert!(SESSION_INSTRUCTIONS.chars().count() < 400);
+        assert!(SESSION_INSTRUCTIONS.contains("`uniji docs`"));
+    }
+
+    #[tokio::test]
+    async fn the_server_refuses_to_start_without_its_environment() {
+        let missing = from_env(|_| None).expect_err("refused");
+        assert!(missing.to_string().contains("UNIJI_SOCKET"), "{missing}");
+        let missing = from_env(|name| (name == "UNIJI_SOCKET").then(|| "/s".to_string()))
+            .expect_err("refused");
+        assert!(
+            missing.to_string().contains("UNIJI_SESSION_TOKEN"),
+            "{missing}"
+        );
+    }
+}

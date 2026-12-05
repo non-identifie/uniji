@@ -1,0 +1,25 @@
+{
+  "jsonrpc": "2.0",
+  "id": "question-1",
+  "method": "session/request_permission",
+  "params": {
+    "sessionId": "s1",
+    "title": "Write file",
+    "description": "a",
+    "options": [
+      {
+        "optionId": "allow",
+        "name": "Allow",
+        "kind": "allow_once"
+      }
+    ],
+    "_meta": {
+      "vendor": {
+        "trace": "t-1"
+      },
+      "sh.uniji/permission": {
+        "permissionId": "p1"
+      }
+    }
+  }
+}

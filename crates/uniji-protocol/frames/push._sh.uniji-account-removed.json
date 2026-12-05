@@ -1,0 +1,13 @@
+{
+  "jsonrpc": "2.0",
+  "method": "_sh.uniji/account/removed",
+  "params": {
+    "accountId": "agent-a:3f1c2e7a",
+    "_meta": {
+      "sh.uniji/seq": {
+        "seq": 21,
+        "topic": "accounts"
+      }
+    }
+  }
+}

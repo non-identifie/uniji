@@ -1,0 +1,88 @@
+{
+  "jsonrpc": "2.0",
+  "method": "_sh.uniji/session/changed",
+  "params": {
+    "session": {
+      "sessionId": "s1",
+      "title": "a session",
+      "cwd": "/tmp",
+      "updatedAt": "1970-01-01T00:00:00.001Z",
+      "archived": true,
+      "_meta": {
+        "sh.uniji/session": {
+          "agent": "default",
+          "createdAt": 1,
+          "state": "idle",
+          "lastError": "boom",
+          "headline": "cargo build",
+          "capabilities": {
+            "cancel": {},
+            "steer": {}
+          },
+          "promptCapabilities": {
+            "image": {},
+            "audio": {},
+            "embeddedContext": {}
+          },
+          "archivedAt": 1758870200000,
+          "usage": {
+            "used": 83769,
+            "size": 1000000,
+            "measuredAt": 1758870200000,
+            "cost": {
+              "amount": 1.25,
+              "currency": "USD"
+            }
+          },
+          "account": "agent-a:3f1c2e7a",
+          "settings": [
+            {
+              "configId": "model",
+              "name": "Model",
+              "category": "model",
+              "value": "Opus 5.5"
+            },
+            {
+              "configId": "feature:fast",
+              "name": "Fast mode",
+              "value": true
+            }
+          ],
+          "checkout": {
+            "isGit": true,
+            "repo": "app",
+            "branch": "feat/x",
+            "dirty": false,
+            "worktree": "managed",
+            "mainCheckout": "/home/u/Code/app",
+            "base": {
+              "ref": "main",
+              "ahead": 3,
+              "behind": 0
+            },
+            "upstream": {
+              "ref": "origin/feat/x",
+              "ahead": 0,
+              "behind": null
+            },
+            "kept": "a process works in it (pid 4242, Xcode)"
+          },
+          "lastPromptAt": 1758870100000,
+          "turnStartedAt": 1758870150000,
+          "agentSessionId": "9c3f6a7d",
+          "background": 1,
+          "unreadSince": 1758870200000,
+          "mark": "pinned",
+          "needsUser": "The draft is ready for a read",
+          "unattended": true
+        }
+      }
+    },
+    "_meta": {
+      "sh.uniji/seq": {
+        "seq": 17,
+        "topic": "sessions"
+      }
+    }
+  }
+}

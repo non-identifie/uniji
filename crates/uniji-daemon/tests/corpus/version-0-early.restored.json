@@ -1,0 +1,282 @@
+{
+  "session": {
+    "title": "Session 4",
+    "cwd": "/Users/someone/Code/app",
+    "archived": false,
+    "archivedAt": null,
+    "agent": "claude",
+    "createdAt": 1792000000000,
+    "updatedAt": "2026-10-14T17:46:52.000Z",
+    "agentSessionId": "v0",
+    "checkout": {
+      "isGit": true,
+      "repo": "app"
+    },
+    "unreadSince": null,
+    "mark": null,
+    "needsUser": null,
+    "scripted": null
+  },
+  "notify": true,
+  "archiveArmed": false,
+  "sourceWorktree": null,
+  "background": null,
+  "seq": 17,
+  "configOptions": [
+    {
+      "configId": "model",
+      "name": "Model",
+      "category": "model",
+      "type": "select",
+      "currentValue": "a-1",
+      "options": [
+        {
+          "value": "a-1",
+          "name": "A 1",
+          "_meta": {
+            "sh.uniji/choice": {
+              "recommended": true
+            }
+          }
+        },
+        {
+          "value": "a-2",
+          "name": "A 2"
+        }
+      ]
+    }
+  ],
+  "transcript": [
+    {
+      "id": 1,
+      "turn": 0,
+      "recordedAt": 1792000001000,
+      "updatedAt": 0,
+      "body": {
+        "sessionUpdate": "session_message",
+        "messageId": "msg-1",
+        "senderSessionId": "claude:2:parent",
+        "content": [
+          {
+            "type": "text",
+            "text": "Fix the login"
+          }
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "turn": 0,
+      "recordedAt": 1792000002000,
+      "updatedAt": 1792000003000,
+      "body": {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call-1",
+        "title": "Read login.rs",
+        "kind": "read",
+        "status": "completed",
+        "locations": [
+          {
+            "path": "/Users/someone/Code/app/login.rs",
+            "_meta": {
+              "sh.uniji/location": {
+                "uri": "uniji://file/login.rs"
+              }
+            }
+          }
+        ],
+        "rawInput": {
+          "_meta": {
+            "uniji/tool_call": {
+              "source": "the agent's own"
+            }
+          }
+        },
+        "_meta": {
+          "sh.uniji/review": {
+            "id": "rv_1",
+            "title": "Icons"
+          },
+          "sh.uniji/toolCall": {
+            "source": {
+              "type": "builtin"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 3,
+      "turn": 0,
+      "recordedAt": 1792000004000,
+      "updatedAt": 1792000005000,
+      "body": {
+        "sessionUpdate": "_sh.uniji/permission",
+        "permissionId": "perm-1",
+        "title": "Run the tests",
+        "subject": {
+          "type": "tool_call",
+          "toolCall": {
+            "toolCallId": "call-2",
+            "title": "cargo test",
+            "_meta": {
+              "sh.uniji/toolCall": {
+                "source": {
+                  "type": "builtin"
+                }
+              }
+            }
+          }
+        },
+        "options": [
+          {
+            "optionId": "allow",
+            "name": "Allow",
+            "kind": "allow_once"
+          }
+        ],
+        "outcome": {
+          "outcome": "selected",
+          "optionId": "allow"
+        },
+        "requestedAt": 1792000004000,
+        "decidedAt": 1792000005000
+      }
+    },
+    {
+      "id": 4,
+      "turn": 0,
+      "recordedAt": 1792000006000,
+      "updatedAt": 1792000007000,
+      "body": {
+        "sessionUpdate": "_sh.uniji/elicitation",
+        "elicitationId": "ask-1",
+        "mode": "form",
+        "message": "Which flow?",
+        "requestedSchema": {
+          "type": "object",
+          "properties": {
+            "question_0": {
+              "type": "string",
+              "title": "Flow",
+              "oneOf": [
+                {
+                  "const": "a",
+                  "title": "A"
+                }
+              ]
+            },
+            "question_0_custom": {
+              "type": "string",
+              "_meta": {
+                "sh.uniji/property": {
+                  "freeTextFor": "question_0"
+                }
+              }
+            }
+          },
+          "_meta": {
+            "sh.uniji/form": {
+              "order": [
+                "question_0",
+                "question_0_custom"
+              ]
+            }
+          }
+        },
+        "response": {
+          "action": "accept",
+          "content": {
+            "question_0": "a"
+          }
+        },
+        "requestedAt": 1792000006000,
+        "decidedAt": 1792000007000
+      }
+    },
+    {
+      "id": 5,
+      "turn": 0,
+      "recordedAt": 1792000008000,
+      "updatedAt": 1792000009000,
+      "body": {
+        "sessionUpdate": "agent_message",
+        "messageId": "msg-5",
+        "content": [
+          {
+            "type": "text",
+            "text": "See "
+          },
+          {
+            "type": "text",
+            "text": "login.rs"
+          }
+        ],
+        "_meta": {
+          "sh.uniji/message": {
+            "links": [
+              {
+                "start": 4,
+                "end": 12,
+                "uri": "uniji://file/login.rs"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "turn": 0,
+      "recordedAt": 1792000009500,
+      "updatedAt": 0,
+      "body": {
+        "sessionUpdate": "_sh.uniji/turn_end",
+        "stopReason": "end_turn"
+      }
+    },
+    {
+      "id": 7,
+      "turn": 1,
+      "recordedAt": 1792000010000,
+      "updatedAt": 0,
+      "body": {
+        "sessionUpdate": "user_message",
+        "messageId": "msg-7",
+        "content": [
+          {
+            "type": "text",
+            "text": "And again"
+          }
+        ]
+      }
+    },
+    {
+      "id": 8,
+      "turn": 1,
+      "recordedAt": 1792000011000,
+      "updatedAt": 0,
+      "body": {
+        "sessionUpdate": "_sh.uniji/error",
+        "message": "Not signed in",
+        "code": "session_failure",
+        "failure": {
+          "category": "access",
+          "actions": [
+            "login"
+          ]
+        }
+      }
+    },
+    {
+      "id": 9,
+      "turn": 1,
+      "recordedAt": 1792000012000,
+      "updatedAt": 0,
+      "body": {
+        "sessionUpdate": "_sh.uniji/turn_end",
+        "stopReason": "refusal"
+      }
+    }
+  ]
+}

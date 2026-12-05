@@ -1,0 +1,495 @@
+//! What a Uniji protocol server asks of whatever backs it.
+
+use std::future::Future;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use serde_json::Value;
+use tokio::sync::{broadcast, oneshot};
+use uniji_protocol::account::AccountListResponse;
+use uniji_protocol::directory::ListDirectoryRequest;
+use uniji_protocol::elicitation::RespondElicitationRequest;
+use uniji_protocol::envelope::RpcError;
+use uniji_protocol::event::Event;
+use uniji_protocol::file::{FetchFileRequest, UploadFileRequest};
+use uniji_protocol::initialize::{
+    AdvertisedAgent, AgentCapabilities, Implementation, PushCapability, UpstreamCapability,
+};
+use uniji_protocol::permission::RespondPermissionRequest;
+use uniji_protocol::prompt::{
+    CancelSessionNotification, CancelTerminalRequest, CancelToolCallRequest, PromptDelivery,
+    PromptRequest,
+};
+use uniji_protocol::push::{ClientPresenceNotification, PushRegisterRequest};
+use uniji_protocol::sequence::Seq;
+use uniji_protocol::session::{
+    ArchiveSessionRequest, CloseSessionRequest, CloseSessionResponse, DeleteSessionRequest,
+    ForkCapability, ForkSessionRequest, ListSessionsRequest, MarkReadRequest, NewSessionRequest,
+    OpenSessionRequest, PageRequest, ResumeSessionRequest, RewindRequest, SessionId,
+    SetMarkRequest, SetSessionTitleRequest, UnarchiveSessionRequest, UnarchiveSessionResponse,
+};
+use uniji_protocol::session_options::{SessionOptionsRequest, SetSessionConfigOptionRequest};
+
+use crate::questions::Pending;
+use crate::snapshot::SnapshotHold;
+use crate::submissions::Submissions;
+
+/// A request's answer: the result to send, or the error the client reads.
+pub type Reply = Result<Value, RpcError>;
+
+/// A client's `$/cancel_request` for one `session/prompt`, and the backend's
+/// word that the prompt queued behind a running turn. A queued prompt can be
+/// withdrawn; one already running cannot.
+#[derive(Debug)]
+pub struct Withdrawal {
+    withdrawn: Option<oneshot::Receiver<()>>,
+    queued: Option<oneshot::Sender<()>>,
+}
+
+impl Withdrawal {
+    /// The withdraw handle, the queued signal, and what the backend is handed.
+    pub fn new() -> (oneshot::Sender<()>, oneshot::Receiver<()>, Self) {
+        let (withdraw, withdrawn) = oneshot::channel();
+        let (queued, signal) = oneshot::channel();
+        let withdrawal = Self {
+            withdrawn: Some(withdrawn),
+            queued: Some(queued),
+        };
+        (withdraw, signal, withdrawal)
+    }
+
+    /// A withdrawal no client can request, for a prompt sent where none can be withdrawn.
+    pub fn never() -> Self {
+        Self {
+            withdrawn: None,
+            queued: None,
+        }
+    }
+
+    /// Splits off what withdraws the prompt, for a server whose other requests may
+    /// withdraw it too, and what still resolves when this request's client asks.
+    pub(crate) fn shared(mut self) -> (Withdraw, Self, Self) {
+        let (withdraw, withdrawn) = oneshot::channel();
+        let shared = Self {
+            withdrawn: Some(withdrawn),
+            queued: self.queued.take(),
+        };
+        (Withdraw::new(withdraw), shared, self)
+    }
+
+    /// Sent once the prompt queues behind a running turn, so the requests after
+    /// it are served meanwhile, out of arrival order.
+    pub fn queued(&mut self) -> Option<oneshot::Sender<()>> {
+        self.queued.take()
+    }
+
+    /// Resolves at most once; never once the connection is gone.
+    pub async fn requested(&mut self) {
+        if let Some(withdrawn) = self.withdrawn.as_mut() {
+            let asked = withdrawn.await.is_ok();
+            self.withdrawn = None;
+            if asked {
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Withdraws one prompt, from any of the requests that ask for it.
+#[derive(Clone, Debug)]
+pub struct Withdraw(Arc<Mutex<Option<oneshot::Sender<()>>>>);
+
+impl Withdraw {
+    fn new(withdraw: oneshot::Sender<()>) -> Self {
+        Self(Arc::new(Mutex::new(Some(withdraw))))
+    }
+
+    pub(crate) fn request(&self) {
+        let withdraw = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(withdraw) = withdraw {
+            let _ = withdraw.send(());
+        }
+    }
+}
+
+/// An event as a backend emits it, with the sequence number it carries, if any.
+pub type Emitted = (Event, Option<Seq>);
+
+/// A verb the backend has no equivalent for.
+pub fn not_served(name: &str) -> impl Future<Output = Reply> + Send + use<> {
+    std::future::ready(Err(RpcError::method_not_found(name)))
+}
+
+/// The events one connection hears, in the order the backend sent them.
+#[derive(Debug)]
+pub struct LiveEvents(Heard);
+
+#[derive(Debug)]
+enum Heard {
+    Numbered(broadcast::Receiver<Numbered>),
+    Counted(broadcast::Receiver<Emitted>, u64),
+}
+
+impl From<broadcast::Receiver<Numbered>> for LiveEvents {
+    fn from(events: broadcast::Receiver<Numbered>) -> Self {
+        Self(Heard::Numbered(events))
+    }
+}
+
+/// For a backend whose replay reflects none of its events: numbered as this connection hears them.
+impl From<broadcast::Receiver<Emitted>> for LiveEvents {
+    fn from(events: broadcast::Receiver<Emitted>) -> Self {
+        Self(Heard::Counted(events, 0))
+    }
+}
+
+impl LiveEvents {
+    /// The next event. Cancel safe.
+    ///
+    /// # Errors
+    ///
+    /// When this connection fell behind, or the backend is gone.
+    pub async fn recv(&mut self) -> Result<Numbered, broadcast::error::RecvError> {
+        match &mut self.0 {
+            Heard::Numbered(events) => events.recv().await,
+            Heard::Counted(events, number) => {
+                let emitted = events.recv().await?;
+                *number += 1;
+                Ok(Numbered {
+                    number: *number,
+                    emitted,
+                })
+            }
+        }
+    }
+
+    /// How many events were sent and not yet received here.
+    #[must_use]
+    pub fn waiting(&self) -> usize {
+        match &self.0 {
+            Heard::Numbered(events) => events.len(),
+            Heard::Counted(events, _) => events.len(),
+        }
+    }
+
+    /// `None` when the backend numbers its own events.
+    #[must_use]
+    pub fn queued_through(&self) -> Option<u64> {
+        match &self.0 {
+            Heard::Numbered(_) => None,
+            Heard::Counted(events, number) => Some(
+                u64::try_from(events.len()).map_or(*number, |queued| number.saturating_add(queued)),
+            ),
+        }
+    }
+}
+
+/// An event as every connection hears it, numbered in send order so that a
+/// replay can name the last one it reflects.
+#[derive(Debug, Clone)]
+pub struct Numbered {
+    /// The event's place in send order, counted from 1.
+    pub number: u64,
+    /// The event as the backend emitted it.
+    pub emitted: Emitted,
+}
+
+/// What `session/resume`'s `replayFrom: {type: "start"}` sends, and the number
+/// of the last [`Numbered`] it reflects.
+pub type History = (Vec<Event>, u64);
+
+/// Whatever backs a server: it answers each verb, and [`serve`](crate::serve::serve) reads the
+/// connection, frames the answers and keeps their order. A verb with a default is optional.
+pub trait Backend: Send + Sync + 'static {
+    /// Held for as long as one connection is greeted.
+    type Client: Send + Sync + 'static;
+
+    /// The server's name and version, as `initialize` reports them.
+    fn implementation(&self) -> Implementation;
+    /// Inserted before `adapters`, in the order given.
+    fn capabilities(&self) -> AgentCapabilities;
+    /// The transcript entry kinds the backend emits. Not on the wire: the backends table
+    /// reads it ([`crate::features`]).
+    fn entry_kinds(&self) -> &'static [&'static str] {
+        uniji_protocol::entry::ENTRY_KINDS
+    }
+    /// The adapters `initialize` advertises, which a new session may run on.
+    fn adapters(&self) -> impl Future<Output = Vec<AdvertisedAgent>> + Send;
+    /// Whether `initialize` advertises `sh.uniji/accounts`.
+    fn advertises_accounts(&self) -> bool;
+    /// What `_sh.uniji/account/list` answers, beginning `hold` under the lock it is read in.
+    /// Asked only of a backend that advertises accounts; none by default.
+    fn accounts(&self, _hold: &SnapshotHold) -> impl Future<Output = AccountListResponse> + Send {
+        std::future::ready(AccountListResponse::default())
+    }
+    /// The home directory `initialize` declares, when known.
+    fn home(&self) -> Option<&str>;
+    /// Where a `session/new` naming no `cwd` runs, when known.
+    fn default_cwd(&self) -> Option<String>;
+    /// What `initialize` declares of the upstream server a translator speaks to, if any.
+    fn upstream(&self) -> Option<UpstreamCapability>;
+
+    /// What `sh.uniji/push` declares, `None` while push is not served.
+    fn push(&self) -> Option<PushCapability> {
+        None
+    }
+
+    /// Answers a client's request for a method the protocol does not define; not served by
+    /// default.
+    fn extension(&self, method: &str, _params: Value) -> impl Future<Output = Reply> + Send {
+        not_served(method)
+    }
+
+    /// Answers `_sh.uniji/push/register`; not served by default.
+    fn push_register(&self, _params: PushRegisterRequest) -> impl Future<Output = Reply> + Send {
+        not_served(uniji_protocol::method::PUSH_REGISTER)
+    }
+
+    /// Takes a client's presence notification; ignored by default.
+    fn presence(&self, _params: ClientPresenceNotification) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
+
+    /// What one connection holds once `initialize` has answered, dropped with the connection.
+    fn connected(&self) -> Self::Client;
+    /// The live events a newly greeted connection hears.
+    fn greet(&self) -> impl Future<Output = LiveEvents> + Send;
+    /// Makes `session_id`'s history ready for [`Backend::replay`], before the live stream is
+    /// held back for it.
+    ///
+    /// # Errors
+    ///
+    /// The error the `session/resume` is answered with, such as an unknown session.
+    fn seed_known(&self, session_id: &str) -> impl Future<Output = Result<(), RpcError>> + Send;
+    /// What a `session/resume` replaying from the start sends for `session_id`.
+    ///
+    /// # Errors
+    ///
+    /// The error the `session/resume` is answered with, such as an unknown session.
+    fn replay(&self, session_id: &str) -> impl Future<Output = Result<History, RpcError>> + Send;
+    /// What a `session/resume` with no `replayFrom` sends for `session_id`, its state and usage
+    /// ([`crate::replay::current`]), and the number of the last [`Numbered`] it reflects: 0 for a
+    /// backend whose events are numbered as each connection hears them, whose connection counts
+    /// what it had queued before asking ([`LiveEvents::queued_through`]).
+    ///
+    /// # Errors
+    ///
+    /// [`RpcError::unknown_session`] for a session gone since the resume answered.
+    fn current_state(
+        &self,
+        session_id: &str,
+    ) -> impl Future<Output = Result<History, RpcError>> + Send;
+
+    /// Whether the server lists `session_id`, without binding it.
+    ///
+    /// # Errors
+    ///
+    /// [`RpcError::unknown_session`] for one it does not list, or the reason it cannot tell.
+    fn known_session(&self, session_id: &str) -> impl Future<Output = Result<(), RpcError>> + Send;
+
+    /// Answers `session/list`.
+    fn list_sessions(&self, params: ListSessionsRequest) -> impl Future<Output = Reply> + Send;
+    /// Answers `_sh.uniji/session/open`, beginning `hold` under the lock its snapshot is read in.
+    fn open_session(
+        &self,
+        params: OpenSessionRequest,
+        hold: &SnapshotHold,
+    ) -> impl Future<Output = Reply> + Send;
+
+    /// What `session_id` holds pending, as [`Backend::open_session`] lists it, asked of a
+    /// connection the session becomes active on. The forwarder waits on it, so it reads what the
+    /// backend already holds and asks its upstream nothing.
+    fn pending_questions(&self, session_id: &str) -> impl Future<Output = Pending> + Send;
+
+    /// Answers `_sh.uniji/session/page` with a page of transcript entries, beginning `hold` as
+    /// [`Backend::open_session`] does; not served by default.
+    fn page(
+        &self,
+        _params: PageRequest,
+        _hold: &SnapshotHold,
+    ) -> impl Future<Output = Reply> + Send {
+        not_served(uniji_protocol::method::PAGE)
+    }
+
+    /// The prompts sent with an `idempotencyKey`, which every connection to this backend shares.
+    /// A keyed prompt reaches [`Backend::prompt`] once, however many requests ask for it.
+    fn submissions(&self) -> &Submissions<Withdraw>;
+    /// Answers `session/prompt` once its message is inserted; `withdrawal` resolves if the client
+    /// withdraws it while it waits. Its queued signal says the backend accepted the prompt and
+    /// holds it, so the requests after it are served meanwhile. With no turn running, `delivery`
+    /// changes nothing.
+    fn prompt(
+        &self,
+        params: PromptRequest,
+        delivery: Option<PromptDelivery>,
+        withdrawal: Withdrawal,
+    ) -> impl Future<Output = Reply> + Send;
+    /// Answers `_sh.uniji/file/upload`.
+    fn upload(&self, params: UploadFileRequest) -> impl Future<Output = Reply> + Send;
+    /// Answers `_sh.uniji/file/fetch`.
+    fn fetch(&self, params: FetchFileRequest) -> impl Future<Output = Reply> + Send;
+    /// Answers `_sh.uniji/session/rewind`.
+    fn rewind(&self, params: RewindRequest) -> impl Future<Output = Reply> + Send;
+    /// The session's `capabilities.fork` as it is bound now, which
+    /// [`crate::fork::admit`] reads before [`Backend::fork`] is called.
+    fn fork_capability(
+        &self,
+        session_id: &str,
+    ) -> impl Future<Output = Result<Option<ForkCapability>, RpcError>> + Send;
+    /// Called only for a fork [`crate::fork::admit`] let through.
+    fn fork(&self, params: ForkSessionRequest) -> impl Future<Output = Reply> + Send;
+    /// Takes ACP's `session/cancel` notification, which stops the running turn. Nothing is
+    /// answered: a refusal is logged and the reply discarded.
+    fn cancel(&self, params: CancelSessionNotification) -> impl Future<Output = Reply> + Send;
+    /// Answers `tool_call/cancel`. A translator's calls advertise no
+    /// `capabilities.cancel`, so ACP's answer to naming one is `-32602`, the default.
+    fn cancel_tool_call(
+        &self,
+        params: CancelToolCallRequest,
+    ) -> impl Future<Output = Reply> + Send {
+        async move {
+            self.known_session(&params.session_id.0).await?;
+            Err(RpcError::invalid_params(format!(
+                "tool call {} cannot be cancelled",
+                params.tool_call_id
+            )))
+        }
+    }
+    /// Answers `terminal/cancel`. A translator whose terminals advertise no
+    /// `capabilities.cancel` keeps this default, ACP's `-32602`.
+    fn cancel_terminal(&self, params: CancelTerminalRequest) -> impl Future<Output = Reply> + Send {
+        async move {
+            self.known_session(&params.session_id.0).await?;
+            Err(RpcError::invalid_params(format!(
+                "terminal {} cannot be cancelled",
+                params.terminal_id
+            )))
+        }
+    }
+    /// Answers `session/set_title`.
+    fn rename(&self, params: SetSessionTitleRequest) -> impl Future<Output = Reply> + Send;
+    /// Answers `_sh.uniji/permission/respond` with the client's choice for a pending request, once
+    /// the agent has accepted it. Whatever the answer, a request that has resolved by then has
+    /// had its resolution sent to the live events.
+    fn respond_permission(
+        &self,
+        params: RespondPermissionRequest,
+    ) -> impl Future<Output = Reply> + Send;
+    /// Answers `_sh.uniji/elicitation/respond` with the client's answer to a pending question, as
+    /// [`Backend::respond_permission`] does.
+    fn respond_elicitation(
+        &self,
+        params: RespondElicitationRequest,
+    ) -> impl Future<Output = Reply> + Send;
+    /// Answers `session/set_config_option`.
+    fn set_config_option(
+        &self,
+        params: SetSessionConfigOptionRequest,
+    ) -> impl Future<Output = Reply> + Send;
+    /// Answers `session/new`.
+    fn new_session(&self, params: NewSessionRequest) -> impl Future<Output = Reply> + Send;
+    /// A preview of a new session: `session/options` naming no `sessionId`.
+    fn session_options(&self, params: SessionOptionsRequest) -> impl Future<Output = Reply> + Send;
+    /// `session/options` naming `session_id`: that session's current set and commands.
+    /// The default refuses.
+    fn current_options(&self, session_id: SessionId) -> impl Future<Output = Reply> + Send {
+        async move {
+            self.known_session(&session_id).await?;
+            Err(RpcError::invalid_params(format!(
+                "session/options for session {session_id} is not served here"
+            )))
+        }
+    }
+    /// Answers `_sh.uniji/directory/list`.
+    fn list_directory(&self, params: ListDirectoryRequest) -> impl Future<Output = Reply> + Send;
+    /// Answers `session/close`. ACP's close stops the running turn and leaves the session
+    /// listed. A backend that can free an agent only by filing it, as every translator's can,
+    /// serves no more than that. A session that does not exist is answered too.
+    fn close(&self, params: CloseSessionRequest) -> impl Future<Output = Reply> + Send {
+        async move {
+            let cancel = CancelSessionNotification::new(params.session_id);
+            let _ = self.cancel(cancel).await;
+            acknowledged(&CloseSessionResponse::new())
+        }
+    }
+    /// Answers `session/resume`, which brings an archived session back and binds no agent.
+    fn resume(&self, params: ResumeSessionRequest) -> impl Future<Output = Reply> + Send;
+    /// Answers `session/delete`.
+    fn delete(&self, params: DeleteSessionRequest) -> impl Future<Output = Reply> + Send;
+    /// Answers `_sh.uniji/session/mark_read`.
+    fn mark_read(&self, params: MarkReadRequest) -> impl Future<Output = Reply> + Send;
+
+    /// Answers `_sh.uniji/session/set_mark`, which pins or parks a session; not served by default.
+    fn set_mark(&self, _params: SetMarkRequest) -> impl Future<Output = Reply> + Send {
+        not_served(uniji_protocol::method::SET_MARK)
+    }
+
+    /// Answers `session/archive`.
+    fn archive(&self, params: ArchiveSessionRequest) -> impl Future<Output = Reply> + Send;
+
+    /// Resuming is the way back for a backend with no unarchive of its own,
+    /// though it binds the agent as well.
+    fn unarchive(&self, params: UnarchiveSessionRequest) -> impl Future<Output = Reply> + Send {
+        async move {
+            self.resume(ResumeSessionRequest {
+                system_prompt: None,
+                mcp_servers: None,
+                additional_directories: None,
+                session_id: params.session_id.to_string(),
+                replay_from: None,
+                config_options: Vec::new(),
+            })
+            .await?;
+            acknowledged(&UnarchiveSessionResponse::new())
+        }
+    }
+}
+
+fn acknowledged(result: &impl serde::Serialize) -> Reply {
+    serde_json::to_value(result).map_err(|error| RpcError::internal_error(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use uniji_protocol::event::Event;
+    use uniji_protocol::prompt::StateUpdateNotification;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn numbering_events_counts_them_in_order() {
+        let (events, heard) = broadcast::channel(8);
+        let mut numbered = LiveEvents::from(heard);
+        let turn_end = Event::StateUpdate(StateUpdateNotification::turn_ended(
+            "s1".into(),
+            "end_turn".into(),
+            None,
+        ));
+
+        events
+            .send((turn_end.clone(), Some(3)))
+            .expect("a listener");
+        events.send((turn_end.clone(), None)).expect("a listener");
+        assert_eq!(numbered.waiting(), 2);
+
+        let first = numbered.recv().await.expect("numbered");
+        let second = numbered.recv().await.expect("numbered");
+        assert_eq!(
+            (first.number, first.emitted),
+            (1, (turn_end.clone(), Some(3)))
+        );
+        assert_eq!((second.number, second.emitted), (2, (turn_end, None)));
+    }
+
+    #[tokio::test]
+    async fn an_unserved_verb_is_method_not_found() {
+        let error = not_served("_sh.uniji/session/rewind")
+            .await
+            .expect_err("refused");
+
+        assert_eq!(
+            error.code,
+            uniji_protocol::envelope::error_code::METHOD_NOT_FOUND
+        );
+    }
+}

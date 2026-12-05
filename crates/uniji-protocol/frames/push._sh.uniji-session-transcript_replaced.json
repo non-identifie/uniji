@@ -1,0 +1,7 @@
+{
+  "jsonrpc": "2.0",
+  "method": "_sh.uniji/session/transcript_replaced",
+  "params": {
+    "sessionId": "s1"
+  }
+}

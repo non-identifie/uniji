@@ -1,0 +1,7 @@
+{
+  "jsonrpc": "2.0",
+  "id": 19,
+  "result": {
+    "title": "Fix the parser"
+  }
+}

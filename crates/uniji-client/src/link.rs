@@ -1,0 +1,397 @@
+//! What carries protocol lines between a client and a backend.
+//!
+//! A [`Link`] sends a line and yields what arrives, whatever carries it. The
+//! handshake and the connection are written against a link and never against
+//! a kind; the Unix socket to a local daemon is [`UnixLink`], the WebSocket
+//! to a `uniji` backend is [`crate::WebSocketLink`], and a translator started
+//! as a child process is [`ChildLink`].
+
+use std::fmt;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader, Lines,
+};
+use tokio::net::UnixStream;
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::task::JoinHandle;
+
+pub(crate) type Sending<'a> = Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
+pub(crate) type Receiving<'a> = Pin<Box<dyn Future<Output = Incoming> + Send + 'a>>;
+
+/// What a link yields next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::exhaustive_enums)]
+pub enum Incoming {
+    /// One protocol line, without its terminator.
+    Line(String),
+    /// The link closed. Once closed, it yields nothing else.
+    Closed {
+        /// Why, when the close was not an orderly end.
+        reason: Option<String>,
+    },
+    /// The backend refused this client, so dialling again changes nothing until
+    /// the person acts. Once refused, the link yields nothing else.
+    Refused {
+        /// What the backend said.
+        reason: String,
+    },
+}
+
+/// A connection to a backend that carries one protocol message per line.
+///
+/// Split into its two ends so that reading and writing can be driven from
+/// different tasks.
+pub trait Link: Send {
+    /// The end that sends lines, and the end that yields them.
+    fn split(self: Box<Self>) -> (Box<dyn LineSink>, Box<dyn LineSource>);
+}
+
+impl Link for Box<dyn Link> {
+    fn split(self: Box<Self>) -> (Box<dyn LineSink>, Box<dyn LineSource>) {
+        (*self).split()
+    }
+}
+
+/// The sending end of a [`Link`].
+pub trait LineSink: Send + fmt::Debug {
+    /// Sends `line`, which carries no terminator; the link adds its own.
+    fn send_line<'a>(&'a mut self, line: &'a str) -> Sending<'a>;
+}
+
+/// The receiving end of a [`Link`].
+pub trait LineSource: Send + fmt::Debug {
+    /// The next line, or the close.
+    fn next_incoming(&mut self) -> Receiving<'_>;
+}
+
+/// The receiving end of a link, read line by line.
+#[derive(Debug)]
+pub struct LineReader {
+    source: Box<dyn LineSource>,
+}
+
+impl LineReader {
+    /// Takes the receiving end [`Link::split`] returned.
+    pub fn new(source: Box<dyn LineSource>) -> Self {
+        Self { source }
+    }
+
+    /// The next line, or the close with its reason.
+    pub async fn next_incoming(&mut self) -> Incoming {
+        self.source.next_incoming().await
+    }
+
+    /// The next line; `None` when the link ended in order.
+    ///
+    /// # Errors
+    ///
+    /// When the link closed for a reason, which the error carries.
+    pub async fn next_line(&mut self) -> io::Result<Option<String>> {
+        match self.next_incoming().await {
+            Incoming::Line(line) => Ok(Some(line)),
+            Incoming::Closed { reason: None } => Ok(None),
+            Incoming::Closed {
+                reason: Some(reason),
+            } => Err(io::Error::other(reason)),
+            Incoming::Refused { reason } => Err(io::Error::other(crate::Refused(reason))),
+        }
+    }
+}
+
+/// A Unix socket to a local daemon.
+#[derive(Debug)]
+pub struct UnixLink {
+    stream: UnixStream,
+}
+
+impl UnixLink {
+    /// A link over a connected socket.
+    pub fn new(stream: UnixStream) -> Self {
+        Self { stream }
+    }
+}
+
+impl Link for UnixLink {
+    fn split(self: Box<Self>) -> (Box<dyn LineSink>, Box<dyn LineSource>) {
+        let (read_half, write_half) = self.stream.into_split();
+        (
+            Box::new(StreamSink(write_half)),
+            Box::new(StreamSource(BufReader::new(read_half).lines())),
+        )
+    }
+}
+
+/// A child process that speaks the protocol on its stdin and stdout, one
+/// message per line. Dropping the receiving end kills it.
+#[derive(Debug)]
+pub struct ChildLink {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    last_error: Arc<Mutex<Option<String>>>,
+    stderr: JoinHandle<()>,
+    refusal_exit: Option<i32>,
+}
+
+impl ChildLink {
+    /// Starts `command` with its three streams piped; its stderr is kept back
+    /// from the terminal, and its last line becomes the link's close reason.
+    ///
+    /// # Errors
+    ///
+    /// When the program cannot be started.
+    pub fn spawn(mut command: Command) -> io::Result<Self> {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let missing = || io::Error::other("the child's pipes were not opened");
+        let stdin = child.stdin.take().ok_or_else(missing)?;
+        let stdout = child.stdout.take().ok_or_else(missing)?;
+        let stderr = child.stderr.take().ok_or_else(missing)?;
+        let last_error = Arc::new(Mutex::new(None));
+        let kept = Arc::clone(&last_error);
+        let stderr = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let line = line.trim();
+                if !line.is_empty() {
+                    *kept.lock().unwrap_or_else(PoisonError::into_inner) = Some(line.to_owned());
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+            last_error,
+            stderr,
+            refusal_exit: None,
+        })
+    }
+
+    /// Reads the child exiting with `code` as the backend refusing this client,
+    /// its last stderr line the refusal.
+    #[must_use]
+    pub fn refusing_with(self, code: i32) -> Self {
+        Self {
+            refusal_exit: Some(code),
+            ..self
+        }
+    }
+}
+
+impl Link for ChildLink {
+    fn split(self: Box<Self>) -> (Box<dyn LineSink>, Box<dyn LineSource>) {
+        (
+            Box::new(StreamSink(self.stdin)),
+            Box::new(ChildSource {
+                lines: StreamSource(BufReader::new(self.stdout).lines()),
+                child: self.child,
+                last_error: self.last_error,
+                stderr: Some(self.stderr),
+                refusal_exit: self.refusal_exit,
+            }),
+        )
+    }
+}
+
+#[derive(Debug)]
+struct ChildSource {
+    lines: StreamSource<ChildStdout>,
+    child: Child,
+    last_error: Arc<Mutex<Option<String>>>,
+    stderr: Option<JoinHandle<()>>,
+    refusal_exit: Option<i32>,
+}
+
+impl ChildSource {
+    async fn closed(&mut self) -> Incoming {
+        let status = self.child.wait().await;
+        if let Some(stderr) = self.stderr.take() {
+            let _ = stderr.await;
+        }
+        let last_error = self
+            .last_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let reason = match status {
+            Ok(status) if status.success() => None,
+            Ok(status) if status.code().is_some() && status.code() == self.refusal_exit => {
+                return Incoming::Refused {
+                    reason: last_error.unwrap_or_else(|| format!("it exited with {status}")),
+                };
+            }
+            Ok(status) => last_error.or_else(|| Some(format!("it exited with {status}"))),
+            Err(error) => Some(error.to_string()),
+        };
+        Incoming::Closed { reason }
+    }
+}
+
+impl Drop for ChildSource {
+    fn drop(&mut self) {
+        if let Some(stderr) = &self.stderr {
+            stderr.abort();
+        }
+    }
+}
+
+impl LineSource for ChildSource {
+    fn next_incoming(&mut self) -> Receiving<'_> {
+        Box::pin(async move {
+            match self.lines.next_incoming().await {
+                Incoming::Closed { reason: None } => self.closed().await,
+                other => other,
+            }
+        })
+    }
+}
+
+#[derive(Debug)]
+struct StreamSink<W>(W);
+
+impl<W: AsyncWrite + Unpin + Send + fmt::Debug> LineSink for StreamSink<W> {
+    fn send_line<'a>(&'a mut self, line: &'a str) -> Sending<'a> {
+        Box::pin(async move {
+            let mut framed = String::with_capacity(line.len() + 1);
+            framed.push_str(line);
+            framed.push('\n');
+            self.0.write_all(framed.as_bytes()).await?;
+            self.0.flush().await
+        })
+    }
+}
+
+#[derive(Debug)]
+struct StreamSource<R>(Lines<BufReader<R>>);
+
+impl<R: AsyncRead + Unpin + Send + fmt::Debug> LineSource for StreamSource<R> {
+    fn next_incoming(&mut self) -> Receiving<'_> {
+        Box::pin(async move {
+            match self.0.next_line().await {
+                Ok(Some(line)) => Incoming::Line(line),
+                Ok(None) => Incoming::Closed { reason: None },
+                Err(error) => Incoming::Closed {
+                    reason: Some(error.to_string()),
+                },
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    fn sh(script: &str) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[tokio::test]
+    async fn a_child_link_carries_lines_both_ways() {
+        let link = ChildLink::spawn(sh("read line; echo \"got $line\"")).unwrap();
+        let (mut sink, mut source) = Box::new(link).split();
+        sink.send_line("hello").await.unwrap();
+        assert_eq!(
+            source.next_incoming().await,
+            Incoming::Line("got hello".into())
+        );
+        assert_eq!(
+            source.next_incoming().await,
+            Incoming::Closed { reason: None }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_child_that_fails_closes_with_its_last_stderr_line() {
+        let link = ChildLink::spawn(sh(
+            "echo noise >&2; echo 'the server refused the password' >&2; exit 3",
+        ))
+        .unwrap();
+        let (_sink, mut source) = Box::new(link).split();
+        assert_eq!(
+            source.next_incoming().await,
+            Incoming::Closed {
+                reason: Some("the server refused the password".into())
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_silent_child_that_fails_closes_with_its_status() {
+        let link = ChildLink::spawn(sh("exit 3")).unwrap();
+        let (_sink, mut source) = Box::new(link).split();
+        let Incoming::Closed {
+            reason: Some(reason),
+        } = source.next_incoming().await
+        else {
+            panic!("a failed child closes with a reason");
+        };
+        assert!(reason.contains("exit status: 3"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn a_child_exiting_with_its_refusal_code_is_refused() {
+        let link = ChildLink::spawn(sh("echo 'uniji: Incorrect password' >&2; exit 9"))
+            .unwrap()
+            .refusing_with(9);
+        let (_sink, source) = Box::new(link).split();
+        let mut lines = LineReader::new(source);
+        let error = lines.next_line().await.expect_err("the child refused");
+        assert_eq!(error.to_string(), "uniji: Incorrect password");
+        assert!(crate::Refused::within(&anyhow::Error::from(error)));
+    }
+
+    #[tokio::test]
+    async fn another_failure_is_not_a_refusal() {
+        let link = ChildLink::spawn(sh("echo 'uniji: gone' >&2; exit 1"))
+            .unwrap()
+            .refusing_with(9);
+        let (_sink, source) = Box::new(link).split();
+        let error = LineReader::new(source)
+            .next_line()
+            .await
+            .expect_err("the child failed");
+        assert_eq!(error.to_string(), "uniji: gone");
+        assert!(!crate::Refused::within(&anyhow::Error::from(error)));
+    }
+
+    #[tokio::test]
+    async fn dropping_the_link_ends_the_child() {
+        let link = ChildLink::spawn(sh("echo $$; exec sleep 60")).unwrap();
+        let (sink, mut source) = Box::new(link).split();
+        let Incoming::Line(pid) = source.next_incoming().await else {
+            panic!("the child prints its pid");
+        };
+        drop((sink, source));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .status()
+            .unwrap()
+            .success()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the child {pid} outlived its link"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}

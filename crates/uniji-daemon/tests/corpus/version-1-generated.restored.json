@@ -1,0 +1,27 @@
+{
+  "session": {
+    "title": "Generated",
+    "cwd": "/w",
+    "archived": false,
+    "archivedAt": null,
+    "agent": "stub",
+    "createdAt": 5,
+    "updatedAt": null,
+    "agentSessionId": "generated",
+    "checkout": {
+      "isGit": true,
+      "repo": "r"
+    },
+    "unreadSince": null,
+    "mark": null,
+    "needsUser": null,
+    "scripted": null
+  },
+  "notify": true,
+  "archiveArmed": false,
+  "sourceWorktree": null,
+  "background": null,
+  "seq": 6,
+  "configOptions": null,
+  "transcript": []
+}

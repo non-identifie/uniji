@@ -1,0 +1,6292 @@
+{
+  "$defs": {
+    "AbsolutePath": {
+      "description": "An absolute filesystem path used by the protocol.\n\nUses the native syntax of the machine the Agent runs on, such as `/home/user/project`,\n`C:\\Users\\user\\project`, or `\\\\server\\share\\project`. It is not a URI.",
+      "type": "string"
+    },
+    "AgentMessage": {
+      "description": "An Agent message upsert.\n\nOnly `messageId` is required. `content` has patch semantics:\nan omitted field leaves existing message content unchanged, `null` clears the\nvalue, and a concrete array replaces the previous value. For a new\n`messageId`, omitted `content` starts empty. `content` is replaced as a\nwhole array. Send `[]` or `null` to clear it.\n\nMessage updates and chunks are applied in the order they are received. When\nan `agent_message` update includes `content`, that array replaces any\ncontent previously accumulated for the message, including content from\nearlier chunks. Later chunks with the same `messageId` append to the current\ncontent.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "content": {
+          "description": "Complete replacement content for this message.",
+          "items": {
+            "$ref": "#/$defs/ContentBlock"
+          },
+          "type": [
+            "array",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true,
+          "x-deserialize-skip-invalid-items": true
+        },
+        "messageId": {
+          "$ref": "#/$defs/MessageId",
+          "description": "A unique identifier for the message."
+        }
+      },
+      "required": [
+        "messageId"
+      ],
+      "type": "object"
+    },
+    "AgentThought": {
+      "description": "An Agent thought or reasoning message upsert.\n\nOnly `messageId` is required. `content` has patch semantics:\nan omitted field leaves existing thought content unchanged, `null` clears the\nvalue, and a concrete array replaces the previous value. For a new\n`messageId`, omitted `content` starts empty. `content` is replaced as a\nwhole array. Send `[]` or `null` to clear it.\n\nMessage updates and chunks are applied in the order they are received. When\nan `agent_thought` update includes `content`, that array replaces any\ncontent previously accumulated for the thought, including content from\nearlier chunks. Later chunks with the same `messageId` append to the current\ncontent.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "content": {
+          "description": "Complete replacement content for this thought message.",
+          "items": {
+            "$ref": "#/$defs/ContentBlock"
+          },
+          "type": [
+            "array",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true,
+          "x-deserialize-skip-invalid-items": true
+        },
+        "messageId": {
+          "$ref": "#/$defs/MessageId",
+          "description": "A unique identifier for the thought message."
+        }
+      },
+      "required": [
+        "messageId"
+      ],
+      "type": "object"
+    },
+    "Annotations": {
+      "description": "Optional annotations for the Client. The Client can use annotations to inform how objects are used or displayed",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "audience": {
+          "description": "Intended recipients for this content, such as the user or assistant.\n\nOmitted and `null` are equivalent and mean no audience is specified.",
+          "items": {
+            "$ref": "#/$defs/Role"
+          },
+          "type": [
+            "array",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true,
+          "x-deserialize-skip-invalid-items": true
+        },
+        "lastModified": {
+          "description": "Timestamp indicating when the underlying resource was last modified.\n\nShould be an ISO 8601 formatted string (e.g., \"2025-01-12T15:00:58Z\"), as in MCP.\n\nOmitted and `null` are equivalent and mean the modification time is not reported.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "priority": {
+          "description": "Relative importance of this content when Clients choose what to surface, from 0 (least\nimportant) to 1 (most important).\n\nOmitted and `null` are equivalent and mean no priority is specified.",
+          "format": "double",
+          "maximum": 1,
+          "minimum": 0,
+          "type": [
+            "number",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        }
+      },
+      "type": "object"
+    },
+    "Asked": {
+      "description": "A question put to a person, and what they answered.",
+      "properties": {
+        "answer": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "header": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "multiSelect": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "options": {
+          "items": {
+            "$ref": "#/$defs/AskedOption"
+          },
+          "type": "array"
+        },
+        "question": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "question",
+        "options"
+      ],
+      "type": "object"
+    },
+    "AskedOption": {
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "label"
+      ],
+      "type": "object"
+    },
+    "AudioContent": {
+      "description": "Audio provided to or from an LLM.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "annotations": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Annotations"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional annotations that help Clients decide how to display or route this content.\n\nOmitted and `null` are equivalent and mean no annotations are provided.",
+          "x-deserialize-default-on-error": true
+        },
+        "data": {
+          "contentEncoding": "base64",
+          "description": "Base64-encoded media payload.",
+          "type": "string"
+        },
+        "mimeType": {
+          "$ref": "#/$defs/MediaType",
+          "description": "MIME type describing the encoded media payload."
+        }
+      },
+      "required": [
+        "data",
+        "mimeType"
+      ],
+      "type": "object"
+    },
+    "BlobResourceContents": {
+      "description": "Binary resource contents.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "blob": {
+          "contentEncoding": "base64",
+          "description": "Base64-encoded bytes for a binary resource payload.",
+          "type": "string"
+        },
+        "mimeType": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MediaType"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "MIME type describing the encoded media payload.\n\nOmitted and `null` are equivalent and mean the MIME type is not specified.",
+          "x-deserialize-default-on-error": true
+        },
+        "uri": {
+          "description": "URI associated with this resource or media payload.",
+          "format": "uri",
+          "type": "string"
+        }
+      },
+      "required": [
+        "blob",
+        "uri"
+      ],
+      "type": "object"
+    },
+    "BooleanPropertySchema": {
+      "description": "Schema for boolean properties in an elicitation form.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "default": {
+          "description": "Default value.\n\nOptional. Omitted and `null` are equivalent and mean no default value is provided.",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "description": {
+          "description": "Plain-text help for the user filling out this field.\n\nOptional. Omitted and `null` are equivalent and mean no description is provided.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "title": {
+          "description": "Optional plain-text label for this field in the form.\n\nOptional. Omitted and `null` are equivalent and mean no title is provided.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        }
+      },
+      "type": "object"
+    },
+    "CallRole": {
+      "description": "What a call is.",
+      "oneOf": [
+        {
+          "properties": {
+            "declined": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "questions": {
+              "items": {
+                "$ref": "#/$defs/Asked"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "question",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "origin": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "task_report",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "loaded": {
+              "items": {
+                "$ref": "#/$defs/LoadedTool"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "matches": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "tool_search",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "CallSource": {
+      "description": "Where a call comes from.",
+      "oneOf": [
+        {
+          "properties": {
+            "plugin": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "server": {
+              "type": "string"
+            },
+            "tool": {
+              "type": "string"
+            },
+            "type": {
+              "const": "mcp",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "server",
+            "tool"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "const": "skill",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "agentType": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "agent",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "builtin",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "CallStep": {
+      "description": "One tool call a sub-agent made.",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CallSource"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "CancelledPermissionOutcome": {
+      "description": "The request was not approved and no option was selected.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ChoiceMeta": {
+      "properties": {
+        "default": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "ladder": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "noLevel": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "recommended": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "CommandPermissionSubject": {
+      "description": "Permission request details for a command.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "command": {
+          "description": "The command that would be run if permission is granted.",
+          "type": "string"
+        },
+        "cwd": {
+          "$ref": "#/$defs/AbsolutePath",
+          "description": "The absolute working directory for the command."
+        },
+        "terminalId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TerminalId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The associated terminal, when already known. Omitted and `null` are equivalent.",
+          "x-deserialize-default-on-error": true
+        },
+        "toolCallId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolCallId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The associated tool call, when known. Omitted and `null` are equivalent.",
+          "x-deserialize-default-on-error": true
+        }
+      },
+      "required": [
+        "command",
+        "cwd"
+      ],
+      "type": "object"
+    },
+    "CompactionId": {
+      "description": "Unique identifier for a context compaction within a session.",
+      "type": "string"
+    },
+    "CompactionStatus": {
+      "anyOf": [
+        {
+          "const": "in_progress",
+          "description": "Compaction has started and has not finished.",
+          "type": "string"
+        },
+        {
+          "const": "completed",
+          "description": "Compaction finished successfully.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Compaction finished unsuccessfully.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "Compaction was cancelled before it finished.",
+          "type": "string"
+        },
+        {
+          "description": "Custom or future compaction status.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Other unknown values are reserved for future ACP statuses.",
+          "type": "string"
+        }
+      ],
+      "description": "Lifecycle state of a context compaction."
+    },
+    "CompactionUpdate": {
+      "description": "A context compaction upsert. The first notification fixes the compaction's\ntimeline position. Later updates with the same ID patch that entity in place.\n\nOnly `compactionId` is required. `status`, `summary`, `error`, and `_meta` have\npatch semantics: omission leaves the stored value unchanged, `null` clears it\nor resets it to its default, and a concrete value replaces it.\n`summary: []` also clears the summary. A concrete `_meta` object patches the\nstored metadata by top-level key instead of replacing it.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "compactionId": {
+          "$ref": "#/$defs/CompactionId",
+          "description": "The Agent-owned ID of this compaction, unique within the session."
+        },
+        "error": {
+          "description": "Human-readable details of a compaction error, in plain text.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CompactionStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Current lifecycle status.\n\nOmission leaves the status unchanged, `null` resets it to `in_progress`, and a value\nreplaces it. A new compaction starts as `in_progress`.",
+          "x-deserialize-default-on-error": true
+        },
+        "summary": {
+          "description": "Complete replacement user-displayable summary content for the compaction.",
+          "items": {
+            "$ref": "#/$defs/ContentBlock"
+          },
+          "type": [
+            "array",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true,
+          "x-deserialize-skip-invalid-items": true
+        }
+      },
+      "required": [
+        "compactionId"
+      ],
+      "type": "object"
+    },
+    "Content": {
+      "description": "Standard content block (text, images, resources).",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "content": {
+          "$ref": "#/$defs/ContentBlock",
+          "description": "The actual content block."
+        }
+      },
+      "required": [
+        "content"
+      ],
+      "type": "object"
+    },
+    "ContentBlock": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TextContent",
+          "description": "Text content. May be plain text or formatted with Markdown.\n\nAll Agents MUST support text content blocks in prompts.\nClients SHOULD join adjacent text blocks without a separator before rendering.\nClients SHOULD render this text as CommonMark and MAY support GitHub Flavored Markdown\nextensions.",
+          "properties": {
+            "type": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ImageContent",
+          "description": "Images for visual context or analysis.\n\nRequires the `image` prompt capability when included in prompts.",
+          "properties": {
+            "type": {
+              "const": "image",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/AudioContent",
+          "description": "Audio data for transcription or analysis.\n\nRequires the `audio` prompt capability when included in prompts.",
+          "properties": {
+            "type": {
+              "const": "audio",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ResourceLink",
+          "description": "References to resources that the receiver may be able to read.\n\nAll Agents MUST support resource links in prompts.",
+          "properties": {
+            "type": {
+              "const": "resource_link",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/EmbeddedResource",
+          "description": "Complete resource contents embedded directly in the message.\n\nPreferred for including context as it avoids extra round-trips.\n\nRequires the `embeddedContext` prompt capability when included in prompts.",
+          "properties": {
+            "type": {
+              "const": "resource",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/SkillReference",
+          "description": "**UNSTABLE**\n\nThis capability is not part of the spec yet, and may be removed or changed at any point.\n\nA reference to a skill that the user invokes with this prompt.\n\nRequires the `skill` prompt capability when included in prompts. A skill\nreference has no meaning outside a user message.",
+          "properties": {
+            "type": {
+              "const": "skill",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": true,
+          "description": "Custom or future content block.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.\n\nReceivers that do not understand this content block type SHOULD preserve\nthe raw payload when storing, replaying, proxying, or forwarding content,\nand otherwise ignore it or display it generically. Agents MUST reject a\n`session/prompt` request with a content block type they do not support\nwith `-32602`.",
+          "not": {
+            "anyOf": [
+              {
+                "properties": {
+                  "type": {
+                    "const": "text",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "image",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "audio",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "resource_link",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "resource",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "skill",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "properties": {
+            "type": {
+              "description": "Custom or future content block type.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "Content blocks represent displayable information in the Agent Client Protocol.\n\nContent blocks appear in:\n- User prompts sent via `session/prompt`\n- Language model output reported through `session/update` notifications as\n  message updates or streamed chunks\n- Progress updates and results from tool calls\n\nThis structure is compatible with the Model Context Protocol (MCP), so Agents can\nforward content from MCP tool outputs without transformation.\n\nSee protocol docs: [Content](https://agentclientprotocol.com/protocol/v2/content)"
+    },
+    "CreateElicitationResponse": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ElicitationAcceptAction",
+          "description": "The user accepted and provided content.",
+          "properties": {
+            "action": {
+              "const": "accept",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The user declined the elicitation.",
+          "properties": {
+            "action": {
+              "const": "decline",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The elicitation was cancelled.",
+          "properties": {
+            "action": {
+              "const": "cancel",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": true,
+          "description": "Custom or future elicitation action.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.\n\nAgents that do not understand this action SHOULD preserve the raw\npayload when storing, replaying, proxying, or forwarding elicitation\nresponses, and otherwise MUST handle it as `cancel`.",
+          "not": {
+            "anyOf": [
+              {
+                "properties": {
+                  "action": {
+                    "const": "accept",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "action"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "action": {
+                    "const": "decline",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "action"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "action": {
+                    "const": "cancel",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "action"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "properties": {
+            "action": {
+              "description": "Custom or future elicitation action.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "Response from the Client to an elicitation request.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object",
+      "x-method": "elicitation/create",
+      "x-side": "client"
+    },
+    "Delivery": {
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "Diff": {
+      "description": "File changes produced by a tool call.\n\n`changes` is authoritative for affected absolute paths and operations.\n`patch` optionally carries renderable text for some or all of those changes\nand MUST be consistent with `changes`. Agents SHOULD provide `patch` whenever\nfeasible. Clients MUST handle diffs where `patch` is omitted or `null`.\n\nSee protocol docs: [Content](https://agentclientprotocol.com/protocol/v2/tool-calls#content)",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "changes": {
+          "description": "Structured file changes described by this diff. Agents MUST include at least one entry.\n\nClients can use this field without parsing patch text to determine affected paths.",
+          "items": {
+            "$ref": "#/$defs/DiffChange"
+          },
+          "minItems": 1,
+          "type": "array",
+          "x-deserialize-skip-invalid-items": true
+        },
+        "patch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiffPatch"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Renderable patch text for some or all of the structured changes.\n\nAgents SHOULD provide patch text whenever feasible. Omitted and `null` are\nequivalent and mean no renderable patch text was provided.",
+          "x-deserialize-default-on-error": true
+        }
+      },
+      "required": [
+        "changes"
+      ],
+      "type": "object"
+    },
+    "DiffChange": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DiffPathChange",
+          "description": "A file was added.",
+          "properties": {
+            "operation": {
+              "const": "add",
+              "type": "string"
+            }
+          },
+          "required": [
+            "operation"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/DiffPathChange",
+          "description": "A file was deleted.",
+          "properties": {
+            "operation": {
+              "const": "delete",
+              "type": "string"
+            }
+          },
+          "required": [
+            "operation"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/DiffPathChange",
+          "description": "A file was modified in place.",
+          "properties": {
+            "operation": {
+              "const": "modify",
+              "type": "string"
+            }
+          },
+          "required": [
+            "operation"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/DiffPathPairChange",
+          "description": "A file was moved or renamed.",
+          "properties": {
+            "operation": {
+              "const": "move",
+              "type": "string"
+            }
+          },
+          "required": [
+            "operation"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/DiffPathPairChange",
+          "description": "A file was copied.",
+          "properties": {
+            "operation": {
+              "const": "copy",
+              "type": "string"
+            }
+          },
+          "required": [
+            "operation"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": true,
+          "description": "Custom or future file operation.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.",
+          "not": {
+            "anyOf": [
+              {
+                "properties": {
+                  "operation": {
+                    "const": "add",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "operation"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "operation": {
+                    "const": "delete",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "operation"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "operation": {
+                    "const": "modify",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "operation"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "operation": {
+                    "const": "move",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "operation"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "operation": {
+                    "const": "copy",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "operation"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "properties": {
+            "operation": {
+              "description": "Custom or future file operation.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "operation"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "One file-level change described by a `Diff`.\n\nStructured change metadata lets Clients identify affected files and\noperations without parsing the text patch.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fileType": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiffFileType"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "File content kind after the operation (for `delete`, of the deleted file).\n\nOmitted and `null` are equivalent and mean the content kind is unknown.",
+          "x-deserialize-default-on-error": true
+        },
+        "mimeType": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MediaType"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "MIME type of the file contents after the operation (for `delete`, of the deleted file).\n\nOmitted and `null` are equivalent and mean the MIME type is unknown.",
+          "x-deserialize-default-on-error": true
+        }
+      },
+      "type": "object"
+    },
+    "DiffFileType": {
+      "anyOf": [
+        {
+          "const": "text",
+          "description": "Text content.",
+          "type": "string"
+        },
+        {
+          "const": "binary",
+          "description": "Binary or otherwise non-text content.",
+          "type": "string"
+        },
+        {
+          "const": "directory",
+          "description": "Directory entry.",
+          "type": "string"
+        },
+        {
+          "const": "symlink",
+          "description": "Symbolic link.",
+          "type": "string"
+        },
+        {
+          "description": "Custom or future file type.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.",
+          "type": "string"
+        }
+      ],
+      "description": "Kind of file content represented by a diff change."
+    },
+    "DiffMeta": {
+      "properties": {
+        "unplaced": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "DiffPatch": {
+      "description": "Renderable patch text and its format.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "format": {
+          "$ref": "#/$defs/DiffPatchFormat",
+          "description": "Patch format. The only ACP-defined value is `git_patch`."
+        },
+        "text": {
+          "description": "Patch text in the format named by `format`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "format",
+        "text"
+      ],
+      "type": "object"
+    },
+    "DiffPatchFormat": {
+      "anyOf": [
+        {
+          "const": "git_patch",
+          "description": "One or more `diff --git` sections in Git's `--patch` (`-p`) text format.\n\nUnlike Git, which writes paths relative to the repository root, every\npath MUST be absolute, including in `rename from`, `rename to`,\n`copy from`, and `copy to` lines, and MUST NOT have a prefix such as\nGit's default `a/` and `b/`. Otherwise paths follow Git: `/dev/null`\nnames the missing side of an added or deleted file in the `---` and\n`+++` lines, and paths with unusual characters are quoted as Git quotes\nthem. Each path, once unquoted, is the same native absolute path string as\nthe matching `changes` entry. Surrounding commit metadata and email envelopes MUST NOT be\nincluded.",
+          "type": "string"
+        },
+        {
+          "description": "Custom or future patch format.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.",
+          "type": "string"
+        }
+      ],
+      "description": "Text patch format used by `DiffPatch`."
+    },
+    "DiffPathChange": {
+      "description": "Operation metadata for add, delete, and modify changes.",
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/AbsolutePath",
+          "description": "Absolute path for the operation."
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "DiffPathPairChange": {
+      "description": "Operation metadata for move and copy changes.",
+      "properties": {
+        "oldPath": {
+          "$ref": "#/$defs/AbsolutePath",
+          "description": "Absolute path before the operation."
+        },
+        "path": {
+          "$ref": "#/$defs/AbsolutePath",
+          "description": "Absolute path after the operation."
+        }
+      },
+      "required": [
+        "oldPath",
+        "path"
+      ],
+      "type": "object"
+    },
+    "ElicitationAcceptAction": {
+      "description": "The user accepted the elicitation and provided content.",
+      "properties": {
+        "content": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ElicitationContentValue"
+          },
+          "description": "The user-provided content, if any, as an object matching the requested schema.\n\nOmitted and `null` are equivalent and mean no content is provided.",
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ElicitationContentValue": {
+      "anyOf": [
+        {
+          "description": "String value accepted in elicitation response content.",
+          "type": "string"
+        },
+        {
+          "description": "Integer value accepted in elicitation response content.",
+          "format": "int64",
+          "type": "integer"
+        },
+        {
+          "description": "Number value accepted in elicitation response content.",
+          "format": "double",
+          "type": "number"
+        },
+        {
+          "description": "Boolean value accepted in elicitation response content.",
+          "type": "boolean"
+        },
+        {
+          "description": "String array value accepted in elicitation response content.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        {
+          "description": "Any other JSON value, such as the value of a custom or future property type.\n\nPreserved as sent. Agents validate it against the requested schema like any\nother value."
+        }
+      ],
+      "description": "Allowed wire representations for `ElicitationContentValue`."
+    },
+    "ElicitationId": {
+      "description": "Unique identifier for an elicitation.",
+      "type": "string"
+    },
+    "ElicitationPropertySchema": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StringPropertySchema",
+          "description": "String property (or single-select enum when `enum`/`oneOf` is set).",
+          "properties": {
+            "type": {
+              "const": "string",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/NumberPropertySchema",
+          "description": "Number (floating-point) property.",
+          "properties": {
+            "type": {
+              "const": "number",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/IntegerPropertySchema",
+          "description": "Integer property.",
+          "properties": {
+            "type": {
+              "const": "integer",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/BooleanPropertySchema",
+          "description": "Boolean property.",
+          "properties": {
+            "type": {
+              "const": "boolean",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/MultiSelectPropertySchema",
+          "description": "Multi-select array property.",
+          "properties": {
+            "type": {
+              "const": "array",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": true,
+          "description": "Custom or future elicitation property schema.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.\n\nClients that do not understand this property schema type SHOULD preserve\nthe raw schema when storing, replaying, proxying, or forwarding\nelicitation requests. They MUST NOT render it as a known input control.",
+          "not": {
+            "anyOf": [
+              {
+                "properties": {
+                  "type": {
+                    "const": "string",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "number",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "integer",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "boolean",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "array",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "properties": {
+            "type": {
+              "description": "Custom or future elicitation property schema type.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "Property schema for elicitation form fields.\n\nEach variant corresponds to a JSON Schema `\"type\"` value.\nSingle-select enums use `type: \"string\"` with `enum` or `oneOf` set.\nMulti-select enums use `type: \"array\"`."
+    },
+    "ElicitationSchema": {
+      "description": "Type-safe elicitation schema for requesting structured user input.\n\nThis represents a JSON Schema object with primitive-typed properties,\nas required by the elicitation specification.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "description": {
+          "description": "Optional plain-text description of what the form asks the user to provide.\n\nOptional. Omitted and `null` are equivalent and mean no schema description is provided.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "properties": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ElicitationPropertySchema"
+          },
+          "description": "Property definitions (MUST be primitive types).",
+          "type": "object"
+        },
+        "required": {
+          "description": "List of required property names.\n\nOptional. Omitted and `null` are equivalent and mean no property names are required.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "Optional plain-text title for the form as a whole.\n\nOptional. Omitted and `null` are equivalent and mean no title is provided.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "type": {
+          "$ref": "#/$defs/ElicitationSchemaType",
+          "description": "Type discriminator. Always `\"object\"`. Any other value is rejected."
+        }
+      },
+      "required": [
+        "type",
+        "properties"
+      ],
+      "type": "object"
+    },
+    "ElicitationSchemaType": {
+      "description": "Type discriminator for elicitation schemas.",
+      "oneOf": [
+        {
+          "const": "object",
+          "description": "Object schema type.",
+          "type": "string"
+        }
+      ]
+    },
+    "EmbeddedResource": {
+      "description": "The contents of a resource, embedded into a prompt or tool call result.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "annotations": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Annotations"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional annotations that help Clients decide how to display or route this content.\n\nOmitted and `null` are equivalent and mean no annotations are provided.",
+          "x-deserialize-default-on-error": true
+        },
+        "resource": {
+          "$ref": "#/$defs/EmbeddedResourceResource",
+          "description": "Embedded resource payload, either text or binary data."
+        }
+      },
+      "required": [
+        "resource"
+      ],
+      "type": "object"
+    },
+    "EmbeddedResourceResource": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TextResourceContents",
+          "description": "Text resource contents embedded directly in the message."
+        },
+        {
+          "$ref": "#/$defs/BlobResourceContents",
+          "description": "Binary resource contents embedded directly in the message."
+        }
+      ],
+      "description": "Resource content that can be embedded in a message."
+    },
+    "EntryRecord": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StoredEntry",
+          "description": "An entry in today's shape."
+        },
+        {
+          "$ref": "#/$defs/PreAcpTranscriptEntry",
+          "description": "An entry in the vocabulary before ACP v2 items, read and never written."
+        },
+        {
+          "$ref": "#/$defs/LegacyEntry",
+          "description": "An entry from before entries carried a body union."
+        }
+      ],
+      "description": "An entry line, in any shape it has ever been written in.\n\nUntagged because every shape is spelled `\"kind\":\"entry\"` on disk and the\npast cannot be renamed. Tried in order and unambiguous: the current body\nrequires `sessionUpdate`, the pre-ACP one `kind`, and the legacy shape has\nno body but a `role`."
+    },
+    "EnumOption": {
+      "description": "A titled enum option with a const value, human-readable title, and optional description.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "const": {
+          "description": "The constant value for this option.",
+          "type": "string"
+        },
+        "description": {
+          "description": "Plain-text description to help the user choose between options.\n\nOptional. Omitted and `null` are equivalent and mean no description is provided.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "title": {
+          "description": "Human-readable title for this choice, in plain text. `const` holds the corresponding value.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "const",
+        "title"
+      ],
+      "type": "object"
+    },
+    "FileLink": {
+      "properties": {
+        "end": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "heading": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "line": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "start": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "uri": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "start",
+        "end",
+        "uri"
+      ],
+      "type": "object"
+    },
+    "Icon": {
+      "description": "An optionally-sized icon that can be displayed in a user interface.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mimeType": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MediaType"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional MIME type override if the source MIME type is missing or generic.\n\nOmitted and `null` are equivalent and mean the source MIME type is used.",
+          "x-deserialize-default-on-error": true
+        },
+        "sizes": {
+          "description": "Optional array of strings that specify sizes at which the icon can be used.\nEach string SHOULD be in `WxH` format (e.g., `\"48x48\"`, `\"96x96\"`) or\n`\"any\"` for scalable formats like SVG.\n\nIf not provided, the Client SHOULD assume that the icon can be used at any size.\n\nOmitted and `null` are equivalent and mean no sizes are specified.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true,
+          "x-deserialize-skip-invalid-items": true
+        },
+        "src": {
+          "description": "A standard URI pointing to an icon resource. May be an HTTP/HTTPS URL or a\n`data:` URI with Base64-encoded image data.\n\nClients MUST accept only `https:` and `data:` URIs, MUST fetch without\ncredentials, and MUST NOT follow redirects that change the scheme or origin.",
+          "format": "uri",
+          "type": "string"
+        },
+        "theme": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IconTheme"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional theme this icon is designed for.\n\nOmitted and `null` are equivalent and mean the icon is not theme-specific.",
+          "x-deserialize-default-on-error": true
+        }
+      },
+      "required": [
+        "src"
+      ],
+      "type": "object"
+    },
+    "IconTheme": {
+      "anyOf": [
+        {
+          "const": "light",
+          "description": "Icon designed for light backgrounds.",
+          "type": "string"
+        },
+        {
+          "const": "dark",
+          "description": "Icon designed for dark backgrounds.",
+          "type": "string"
+        },
+        {
+          "description": "Custom or future icon theme.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.",
+          "type": "string"
+        }
+      ],
+      "description": "Theme an icon is designed for."
+    },
+    "ImageContent": {
+      "description": "An image provided to or from an LLM.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "annotations": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Annotations"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional annotations that help Clients decide how to display or route this content.\n\nOmitted and `null` are equivalent and mean no annotations are provided.",
+          "x-deserialize-default-on-error": true
+        },
+        "data": {
+          "contentEncoding": "base64",
+          "description": "Base64-encoded media payload.",
+          "type": "string"
+        },
+        "mimeType": {
+          "$ref": "#/$defs/MediaType",
+          "description": "MIME type describing the encoded media payload."
+        },
+        "uri": {
+          "description": "URI associated with this resource or media payload.\n\nOmitted and `null` are equivalent and mean no URI is associated with the image.",
+          "format": "uri",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        }
+      },
+      "required": [
+        "data",
+        "mimeType"
+      ],
+      "type": "object"
+    },
+    "IntegerPropertySchema": {
+      "description": "Schema for integer properties in an elicitation form.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "default": {
+          "description": "Default value.\n\nOptional. Omitted and `null` are equivalent and mean no default value is provided.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "description": {
+          "description": "Plain-text help for the user filling out this field.\n\nOptional. Omitted and `null` are equivalent and mean no description is provided.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "maximum": {
+          "description": "Maximum value (inclusive).\n\nOptional. Omitted and `null` are equivalent and mean there is no inclusive upper bound.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "minimum": {
+          "description": "Minimum value (inclusive).\n\nOptional. Omitted and `null` are equivalent and mean there is no inclusive lower bound.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "Optional plain-text label for this field in the form.\n\nOptional. Omitted and `null` are equivalent and mean no title is provided.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        }
+      },
+      "type": "object"
+    },
+    "KeptTask": {
+      "description": "A live task as the transcript keeps it, so a daemon re-attaching to the\nhost that still runs it can count it again.\nThe adapter-host design page, § What the daemon's restore becomes.",
+      "properties": {
+        "canStop": {
+          "default": false,
+          "description": "Whether the adapter can stop the task.",
+          "type": "boolean"
+        },
+        "id": {
+          "description": "The adapter's id of the task.",
+          "type": "string"
+        },
+        "outputFile": {
+          "description": "The file the adapter writes the task's output to, when it has named one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/TaskState",
+          "description": "Where the task stood when the transcript last read it."
+        },
+        "stopAsked": {
+          "description": "A stop this daemon asked for, so the `stopped` that answers it after a\nrestart still reads as a cancel.",
+          "type": "boolean"
+        },
+        "toolCallId": {
+          "description": "The call the task is shown on, once the adapter has named it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "state"
+      ],
+      "type": "object"
+    },
+    "LegacyEntry": {
+      "description": "A transcript entry as written before entries carried a body union.\n\n**Deserialize-only in practice** — nothing constructs one. Replay lifts it\ninto a `message` (or a `thought`) body with a minted id and `turn: 0`,\nhonouring the same commitment `SessionHeader`'s defaults make: an older\ntranscript must still restore.",
+      "properties": {
+        "id": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "role": {
+          "$ref": "#/$defs/LegacyRole"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "role",
+        "text"
+      ],
+      "type": "object"
+    },
+    "LegacyRole": {
+      "description": "Roles as they were spelled before reasoning became its own entry kind.",
+      "enum": [
+        "user",
+        "agent",
+        "thought"
+      ],
+      "type": "string"
+    },
+    "LoadedTool": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CallSource"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "LocationMeta": {
+      "properties": {
+        "uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ManagedWorktree": {
+      "description": "A linked worktree the daemon made for one session.",
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "mainCheckout": {
+          "description": "The repository's main checkout, which the worktree was added to.",
+          "type": "string"
+        },
+        "path": {
+          "description": "The tree's directory.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "branch",
+        "mainCheckout"
+      ],
+      "type": "object"
+    },
+    "MediaMeta": {
+      "properties": {
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "MediaType": {
+      "description": "An Internet media type identifying the format of protocol content.",
+      "type": "string"
+    },
+    "MessageId": {
+      "description": "Identifier for a message, unique among messages of the same type within a session.\n\nEach message type, such as user messages, Agent messages, and Agent thoughts,\nhas its own ID space: messages of different types may share an ID and remain\ndistinct messages.",
+      "type": "string"
+    },
+    "MessageMeta": {
+      "properties": {
+        "delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Delivery"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "links": {
+          "items": {
+            "$ref": "#/$defs/FileLink"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "progressUpdate": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "sender": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Sender"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sessionLinks": {
+          "items": {
+            "$ref": "#/$defs/SessionMention"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Meta": {
+      "description": "The keys of Uniji's a stored `_meta` holds, beside an agent's own.",
+      "properties": {
+        "sh.uniji/choice": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChoiceMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sh.uniji/diffChange": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiffMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sh.uniji/location": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LocationMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sh.uniji/media": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MediaMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sh.uniji/message": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MessageMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sh.uniji/option": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OptionMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sh.uniji/property": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PropertyMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sh.uniji/resource": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResourceMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sh.uniji/review": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReviewMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sh.uniji/toolCall": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolCallMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "MultiSelectItems": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StringMultiSelectItems",
+          "description": "Multi-select string items with plain string values.",
+          "properties": {
+            "type": {
+              "const": "string",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": true,
+          "description": "Custom or future typed multi-select items.",
+          "not": {
+            "anyOf": [
+              {
+                "properties": {
+                  "type": {
+                    "const": "string",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "properties": {
+            "type": {
+              "description": "Custom or future multi-select item type.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/TitledMultiSelectItems",
+          "description": "Titled multi-select items with human-readable labels.\n\nAs in MCP, titled items omit `type` and are identified by `anyOf`."
+        }
+      ],
+      "description": "Items for a multi-select (array) property schema."
+    },
+    "MultiSelectPropertySchema": {
+      "description": "Schema for multi-select (array) properties in an elicitation form.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "default": {
+          "description": "Default selected values.\n\nOptional. Omitted and `null` are equivalent and mean no default selections are provided.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true,
+          "x-deserialize-skip-invalid-items": true
+        },
+        "description": {
+          "description": "Plain-text help for the user filling out this field.\n\nOptional. Omitted and `null` are equivalent and mean no description is provided.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "items": {
+          "$ref": "#/$defs/MultiSelectItems",
+          "description": "The items definition describing allowed values."
+        },
+        "maxItems": {
+          "description": "Maximum number of items to select.\n\nOptional. Omitted and `null` are equivalent and mean there is no maximum selection count.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "minItems": {
+          "description": "Minimum number of items to select.\n\nOptional. Omitted and `null` are equivalent and mean there is no minimum selection count.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "Optional plain-text label for this field in the form.\n\nOptional. Omitted and `null` are equivalent and mean no title is provided.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
+    "NumberPropertySchema": {
+      "description": "Schema for number (floating-point) properties in an elicitation form.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "default": {
+          "description": "Default value.\n\nOptional. Omitted and `null` are equivalent and mean no default value is provided.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "description": {
+          "description": "Plain-text help for the user filling out this field.\n\nOptional. Omitted and `null` are equivalent and mean no description is provided.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "maximum": {
+          "description": "Maximum value (inclusive).\n\nOptional. Omitted and `null` are equivalent and mean there is no inclusive upper bound.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "minimum": {
+          "description": "Minimum value (inclusive).\n\nOptional. Omitted and `null` are equivalent and mean there is no inclusive lower bound.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "Optional plain-text label for this field in the form.\n\nOptional. Omitted and `null` are equivalent and mean no title is provided.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        }
+      },
+      "type": "object"
+    },
+    "OptionMeta": {
+      "properties": {
+        "readOnly": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "PermissionOption": {
+      "description": "An option presented to the user when requesting permission.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/PermissionOptionKind",
+          "description": "What selecting this option means. Clients can also use it to choose how to display the option."
+        },
+        "name": {
+          "description": "Human-readable label for this choice, shown to the user as plain text.",
+          "type": "string"
+        },
+        "optionId": {
+          "$ref": "#/$defs/PermissionOptionId",
+          "description": "Identifier for this permission option. MUST be unique within the request."
+        }
+      },
+      "required": [
+        "optionId",
+        "name",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "PermissionOptionId": {
+      "description": "Unique identifier for a permission option.",
+      "type": "string"
+    },
+    "PermissionOptionKind": {
+      "anyOf": [
+        {
+          "const": "allow_once",
+          "description": "Allow this operation only this time.",
+          "type": "string"
+        },
+        {
+          "const": "allow_always",
+          "description": "Allow this operation and remember the choice.",
+          "type": "string"
+        },
+        {
+          "const": "reject_once",
+          "description": "Reject this operation only this time.",
+          "type": "string"
+        },
+        {
+          "const": "reject_always",
+          "description": "Reject this operation and remember the choice.",
+          "type": "string"
+        },
+        {
+          "description": "Custom or future permission option kind.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.",
+          "type": "string"
+        }
+      ],
+      "description": "The type of permission option being presented to the user.\n\nIf the user selects a `reject_once` or `reject_always` option, the Agent MUST NOT\nperform the requested operation. For `reject_always`, the Agent also remembers\nthe rejection for later operations within its scope."
+    },
+    "PlanEntry": {
+      "description": "A single entry in the execution plan.\n\nRepresents a task or goal that the assistant intends to accomplish\nas part of fulfilling the user's request.\nSee protocol docs: [Plan Entries](https://agentclientprotocol.com/protocol/v2/agent-plan#plan-entries)",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "content": {
+          "description": "Human-readable description of what this task aims to accomplish.\nMay contain Markdown.",
+          "type": "string"
+        },
+        "priority": {
+          "$ref": "#/$defs/PlanEntryPriority",
+          "description": "The relative importance of this task.\nUsed to indicate which tasks are most critical to the overall goal."
+        },
+        "status": {
+          "$ref": "#/$defs/PlanEntryStatus",
+          "description": "Current execution status of this task."
+        }
+      },
+      "required": [
+        "content",
+        "priority",
+        "status"
+      ],
+      "type": "object"
+    },
+    "PlanEntryPriority": {
+      "anyOf": [
+        {
+          "const": "high",
+          "description": "High priority task. Critical to the overall goal.",
+          "type": "string"
+        },
+        {
+          "const": "medium",
+          "description": "Medium priority task. Important but not critical.",
+          "type": "string"
+        },
+        {
+          "const": "low",
+          "description": "Low priority task. Nice to have but not essential.",
+          "type": "string"
+        },
+        {
+          "description": "Custom or future plan entry priority.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.",
+          "type": "string"
+        }
+      ],
+      "description": "Priority levels for plan entries.\n\nUsed to indicate the relative importance or urgency of different\ntasks in the execution plan.\nSee protocol docs: [Plan Entries](https://agentclientprotocol.com/protocol/v2/agent-plan#plan-entries)"
+    },
+    "PlanEntryStatus": {
+      "anyOf": [
+        {
+          "const": "pending",
+          "description": "The task has not started yet.",
+          "type": "string"
+        },
+        {
+          "const": "in_progress",
+          "description": "The task is currently being worked on.",
+          "type": "string"
+        },
+        {
+          "const": "completed",
+          "description": "The task has been successfully completed.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "The task was cancelled before it completed.",
+          "type": "string"
+        },
+        {
+          "description": "Custom or future plan entry status.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.",
+          "type": "string"
+        }
+      ],
+      "description": "Status of a plan entry in the execution flow.\n\nTracks the lifecycle of each task from planning through completion.\nSee protocol docs: [Plan Entries](https://agentclientprotocol.com/protocol/v2/agent-plan#plan-entries)"
+    },
+    "PlanId": {
+      "description": "Unique identifier for a plan within a session.",
+      "type": "string"
+    },
+    "PlanItems": {
+      "description": "A plan represented as structured entries.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "entries": {
+          "description": "The list of tasks to be accomplished.\n\nThe Agent MUST send all entries with their current status.\nThe Client MUST replace the checklist with this `planId` on each update.",
+          "items": {
+            "$ref": "#/$defs/PlanEntry"
+          },
+          "type": "array",
+          "x-deserialize-skip-invalid-items": true
+        },
+        "planId": {
+          "$ref": "#/$defs/PlanId",
+          "description": "The plan ID to update."
+        }
+      },
+      "required": [
+        "planId",
+        "entries"
+      ],
+      "type": "object"
+    },
+    "PlanMarkdown": {
+      "description": "A plan represented as Markdown.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "content": {
+          "description": "The complete plan as Markdown, not just the text that changed.",
+          "type": "string"
+        },
+        "path": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AbsolutePath"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The absolute path of the file that holds this plan.\n\nOmitted and `null` both mean the plan has no file. A supplied path MUST\nbe absolute. `content` is the plan to display whether or not `path` is set.\nClients can use `path` to open the file.",
+          "x-deserialize-default-on-error": true
+        },
+        "planId": {
+          "$ref": "#/$defs/PlanId",
+          "description": "The plan ID to update."
+        }
+      },
+      "required": [
+        "planId",
+        "content"
+      ],
+      "type": "object"
+    },
+    "PlanUpdate": {
+      "description": "A content update for a plan identified by ID.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "plan": {
+          "$ref": "#/$defs/PlanUpdateContent",
+          "description": "Replaces the whole plan with this `planId`, even if its `type` changes."
+        }
+      },
+      "required": [
+        "plan"
+      ],
+      "type": "object"
+    },
+    "PlanUpdateContent": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PlanItems",
+          "description": "Structured plan entries.",
+          "properties": {
+            "type": {
+              "const": "items",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/PlanMarkdown",
+          "description": "The complete plan as Markdown.",
+          "properties": {
+            "type": {
+              "const": "markdown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": true,
+          "description": "Custom or future plan update content.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.\n\nReceivers that do not understand this content type SHOULD preserve the\nraw payload when storing, replaying, proxying, or forwarding plans, and\notherwise ignore it or display it generically. It still replaces any earlier\ncontent for the same `planId`.",
+          "not": {
+            "anyOf": [
+              {
+                "properties": {
+                  "type": {
+                    "const": "items",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "markdown",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "properties": {
+            "planId": {
+              "$ref": "#/$defs/PlanId",
+              "description": "The plan ID to update."
+            },
+            "type": {
+              "description": "Custom or future plan update content type.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "planId"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "Updated content for a plan."
+    },
+    "PreAcpDiffBody": {
+      "properties": {
+        "created": {
+          "default": false,
+          "type": "boolean"
+        },
+        "hunks": {
+          "items": {
+            "$ref": "#/$defs/PreAcpDiffHunk"
+          },
+          "type": "array"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "PreAcpDiffHunk": {
+      "properties": {
+        "lines": {
+          "items": {
+            "$ref": "#/$defs/PreAcpDiffLine"
+          },
+          "type": "array"
+        },
+        "new_lines": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "new_start": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "old_lines": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "old_start": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "PreAcpDiffLine": {
+      "properties": {
+        "no_newline": {
+          "default": false,
+          "type": "boolean"
+        },
+        "op": {
+          "$ref": "#/$defs/PreAcpDiffOp"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "text"
+      ],
+      "type": "object"
+    },
+    "PreAcpDiffOp": {
+      "enum": [
+        "context",
+        "add",
+        "remove",
+        "other"
+      ],
+      "type": "string"
+    },
+    "PreAcpEntryBody": {
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "message",
+              "type": "string"
+            },
+            "role": {
+              "$ref": "#/$defs/PreAcpMessageRole"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "role",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "thought",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/PreAcpToolCallBody",
+          "properties": {
+            "kind": {
+              "const": "tool_call",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/PreAcpPermissionBody",
+          "properties": {
+            "kind": {
+              "const": "permission",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/StoredElicitation",
+          "properties": {
+            "kind": {
+              "const": "elicitation",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/PreAcpPlanBody",
+          "properties": {
+            "kind": {
+              "const": "plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/PreAcpDiffBody",
+          "properties": {
+            "kind": {
+              "const": "diff",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/PreAcpLinkBody",
+          "properties": {
+            "kind": {
+              "const": "resource_link",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "turn_end",
+              "type": "string"
+            },
+            "stop_reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "stop_reason"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PreAcpLinkBody": {
+      "description": "A link to a resource that the receiver may be able to read, included in a prompt or tool call result.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "annotations": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Annotations"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional annotations that help Clients decide how to display or route this content.\n\nOmitted and `null` are equivalent and mean no annotations are provided.",
+          "x-deserialize-default-on-error": true
+        },
+        "description": {
+          "description": "Optional human-readable description shown with the link. It describes the resource\ncontents in plain text.\n\nOmitted and `null` are equivalent and mean no description is provided.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "icons": {
+          "description": "Optional set of sized icons that the Client can display in a user interface.\n\nOmitted and `null` are equivalent and mean no icons are provided.",
+          "items": {
+            "$ref": "#/$defs/Icon"
+          },
+          "type": [
+            "array",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true,
+          "x-deserialize-skip-invalid-items": true
+        },
+        "mimeType": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MediaType"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "MIME type describing the encoded media payload.\n\nOmitted and `null` are equivalent and mean the MIME type is not specified.",
+          "x-deserialize-default-on-error": true
+        },
+        "name": {
+          "description": "Human-readable name shown for the linked resource, in plain text.",
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/$defs/PreAcpMessageRole"
+        },
+        "size": {
+          "description": "Optional size of the linked resource in bytes, if known.\n\nOmitted and `null` are equivalent and mean the size is not known.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "title": {
+          "description": "Optional plain-text display title for the resource, intended for end users.\n\nOmitted and `null` are equivalent and mean no title is provided.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "uri": {
+          "description": "URI associated with this resource or media payload.",
+          "format": "uri",
+          "type": "string"
+        }
+      },
+      "required": [
+        "role",
+        "name",
+        "uri"
+      ],
+      "type": "object"
+    },
+    "PreAcpMessageRole": {
+      "enum": [
+        "user",
+        "agent"
+      ],
+      "type": "string"
+    },
+    "PreAcpPermissionBody": {
+      "properties": {
+        "content": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "decided_at": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "diffs": {
+          "items": {
+            "$ref": "#/$defs/PreAcpDiffBody"
+          },
+          "type": "array"
+        },
+        "locations": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "options": {
+          "items": {
+            "$ref": "#/$defs/PreAcpPermissionOption"
+          },
+          "type": "array"
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PreAcpPermissionOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "permission_id": {
+          "type": "string"
+        },
+        "requested_at": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "title": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_call_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_kind": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "permission_id"
+      ],
+      "type": "object"
+    },
+    "PreAcpPermissionOption": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/PreAcpPermissionOptionKind"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "PreAcpPermissionOptionKind": {
+      "enum": [
+        "allow_once",
+        "allow_always",
+        "reject_once",
+        "reject_always"
+      ],
+      "type": "string"
+    },
+    "PreAcpPermissionOutcome": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "selected": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "selected"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "cancelled": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "cancelled"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PreAcpPlanBody": {
+      "properties": {
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/PreAcpPlanStep"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "PreAcpPlanStep": {
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "priority": {
+          "$ref": "#/$defs/PreAcpPlanStepPriority"
+        },
+        "status": {
+          "$ref": "#/$defs/PreAcpPlanStepStatus"
+        }
+      },
+      "required": [
+        "content"
+      ],
+      "type": "object"
+    },
+    "PreAcpPlanStepPriority": {
+      "enum": [
+        "high",
+        "medium",
+        "low",
+        "other"
+      ],
+      "type": "string"
+    },
+    "PreAcpPlanStepStatus": {
+      "enum": [
+        "pending",
+        "in_progress",
+        "completed",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "PreAcpToolCallBody": {
+      "properties": {
+        "locations": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "output": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "status": {
+          "$ref": "#/$defs/PreAcpToolCallStatus"
+        },
+        "title": {
+          "type": "string"
+        },
+        "tool_call_id": {
+          "type": "string"
+        },
+        "tool_kind": {
+          "$ref": "#/$defs/PreAcpToolCallKind"
+        }
+      },
+      "required": [
+        "tool_call_id",
+        "title"
+      ],
+      "type": "object"
+    },
+    "PreAcpToolCallKind": {
+      "enum": [
+        "read",
+        "edit",
+        "delete",
+        "move",
+        "search",
+        "execute",
+        "think",
+        "fetch",
+        "switch_mode",
+        "other"
+      ],
+      "type": "string"
+    },
+    "PreAcpToolCallStatus": {
+      "enum": [
+        "pending",
+        "in_progress",
+        "completed",
+        "failed",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "PreAcpTranscriptEntry": {
+      "properties": {
+        "body": {
+          "$ref": "#/$defs/PreAcpEntryBody"
+        },
+        "id": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "recorded_at": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "turn": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "updated_at": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "body"
+      ],
+      "type": "object"
+    },
+    "PropertyMeta": {
+      "properties": {
+        "freeTextFor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Record": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SessionHeader",
+          "description": "The file's first line.",
+          "properties": {
+            "kind": {
+              "const": "header",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/EntryRecord",
+          "description": "An entry, whole as it was first recorded.",
+          "properties": {
+            "kind": {
+              "const": "entry",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A streamed chunk grown onto an entry already recorded.",
+          "properties": {
+            "at": {
+              "default": 0,
+              "description": "Zero in a transcript written before appends were stamped.\n\nThe fold collapses a message's chunks, so the cadence it arrived at\nexists here or nowhere.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "content": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/StoredChunk"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The chunk, as an ACP content block."
+            },
+            "entryId": {
+              "default": 0,
+              "description": "Zero in a transcript written before appends named their target.\nReplay folds those onto the last entry, which is what the record\nmeant when it was written.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "append",
+              "type": "string"
+            },
+            "text": {
+              "description": "A pre-ACP chunk, which only ever grew a message or a thought.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An entry's body changing — a tool call progressing.\n\nAn appended record rather than a rewritten line, for the reason\n[`Record::Rebound`] is one: the file is append-only. Replay applies\nthese in order, so the restored entry is the entry the daemon held.",
+          "properties": {
+            "at": {
+              "default": 0,
+              "description": "Zero in a transcript written before updates were stamped.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "body": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PreAcpEntryBody"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "A pre-ACP body, which replaced the entry's whole.",
+              "writeOnly": true
+            },
+            "entryId": {
+              "description": "The entry whose body changed.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "update",
+              "type": "string"
+            },
+            "patch": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/StoredPatch"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The change, applied to the body as replay holds it."
+            }
+          },
+          "required": [
+            "kind",
+            "entryId"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The session is now backed by a *different* ACP session than the one the\nheader names — written whenever a resume could not load the old one and\nstarted a fresh one instead.\n\nAn appended record rather than a rewritten header because the file is\nappend-only: the header is line 1 and has already been written. Without\nthis, a fallback would leave the header pointing at the session the agent\njust refused, and the *next* restart would either fail the same way\nforever or — worse — succeed against a stale session, silently dropping\nevery turn taken since the fallback.",
+          "properties": {
+            "acpSessionId": {
+              "description": "The ACP session now backing this one.",
+              "type": "string"
+            },
+            "contextLost": {
+              "description": "Why the agent refused the load this rebind replaced.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "rebound",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "acpSessionId"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A conversation rewind: the session now runs on `acp_session_id`, and\nentry `from` and every entry recorded before this line after it are\ndropped. One record so a torn line leaves neither half.",
+          "properties": {
+            "acpSessionId": {
+              "description": "The ACP session the rewound conversation runs on.",
+              "type": "string"
+            },
+            "from": {
+              "description": "The first entry dropped.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "rewound",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "acpSessionId",
+            "from"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The session's label was changed by a `rename`.\n\nAn appended record rather than a rewritten header, for the reason\n[`Record::Rebound`] is one: the file is append-only, and the header is\nline 1 and has already been written. Replay applies these in order, so\nthe last one wins and the restored label is the label the daemon held.\n\nCarries the label alone. `label_n` stays what the header minted: it is\nthe ordinal `next_label` counts from, and a rename that freed it would\nlet a later `new_session` mint a second session with the label this one\nstill shows.",
+          "properties": {
+            "kind": {
+              "const": "renamed",
+              "type": "string"
+            },
+            "title": {
+              "description": "The label the rename set.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "title"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A title the *agent* volunteered, adopted as the session's label.\n\nCannot be flattened into [`Record::Renamed`]: a `rename` outranks any\nagent title arriving after it, and replay reconstructs that precedence\nfrom which record it is reading. Recorded as the same kind, a session\nrenamed by hand would come back carrying its agent's later title.",
+          "properties": {
+            "kind": {
+              "const": "titled",
+              "type": "string"
+            },
+            "title": {
+              "description": "The title the agent volunteered.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "title"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A title the session generated for itself, between a rename and an agent's title.",
+          "properties": {
+            "kind": {
+              "const": "generated",
+              "type": "string"
+            },
+            "title": {
+              "description": "The title the session gave itself.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "title"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/StoredConfig",
+          "description": "The session's declared configuration, whole, as it stood after a change.\n\nWhole rather than a delta because every source of a change — a bind, a\nset, the agent's own update — produces a whole set. Replay keeps the last\none, so a restored session offers the options its clients were last\nshown until the next bind replaces them with what the agent declares\nthen.",
+          "properties": {
+            "kind": {
+              "const": "configured",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The session was archived; replay keeps the last of these and `Unarchived`.",
+          "properties": {
+            "archivedAt": {
+              "description": "When it was archived, in Unix epoch milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "archived",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "archivedAt"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The session was brought back from the archive.",
+          "properties": {
+            "kind": {
+              "const": "unarchived",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The session's mark was set. Replay keeps the last, and a later\n`archived` unmarks it.",
+          "properties": {
+            "kind": {
+              "const": "marked",
+              "type": "string"
+            },
+            "mark": {
+              "$ref": "#/$defs/StoredMark",
+              "description": "The mark set."
+            }
+          },
+          "required": [
+            "kind",
+            "mark"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "What a person is awaited for, or `None` once that is over. Replay keeps\nthe last, and a later `archived` clears it.",
+          "properties": {
+            "kind": {
+              "const": "needs_user",
+              "type": "string"
+            },
+            "reason": {
+              "description": "What the agent says a person has to do.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The earliest turn end no client has read, or `None` once one has.\nReplay keeps the last, and a later `archived` clears it.",
+          "properties": {
+            "kind": {
+              "const": "unread",
+              "type": "string"
+            },
+            "since": {
+              "description": "When that turn ended, in Unix epoch milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A person removed the lock on the session's worktree, so the tree is theirs.",
+          "properties": {
+            "kind": {
+              "const": "worktree_released",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The branch the session's worktree had checked out at a turn end, when it\nchanged. Replay keeps the last.",
+          "properties": {
+            "branch": {
+              "description": "The branch checked out.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "worktree_branch",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "branch"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Why archiving left the session's worktree on disk, or `None` once nothing\nholds it. Replay keeps the last.",
+          "properties": {
+            "kind": {
+              "const": "worktree_kept",
+              "type": "string"
+            },
+            "reason": {
+              "description": "Why the worktree stays.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/SourceWorktree",
+          "description": "The managed worktree a fork was made in, which its source owns.",
+          "properties": {
+            "kind": {
+              "const": "worktree_source",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The session's live background tasks, whole, after a change. Replay keeps\nthe last, and a later `archived` clears it.",
+          "properties": {
+            "kind": {
+              "const": "background",
+              "type": "string"
+            },
+            "tasks": {
+              "description": "The tasks still live.",
+              "items": {
+                "$ref": "#/$defs/KeptTask"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "tasks"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Whether the session archives when its turn ends. Replay keeps the last,\nand a later turn end or `archived` clears it.",
+          "properties": {
+            "armed": {
+              "description": "Whether the archive is armed.",
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "archive_armed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "armed"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "One line of a transcript file.\n\nThe tag is what makes the log replayable. `append_entry` deliberately\nwrites one line per streamed chunk while coalescing in memory, so without a\nmarker distinguishing a continuation from a fresh message, a replay turns\none agent message into dozens of one-token entries."
+    },
+    "RequestPermissionOutcome": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CancelledPermissionOutcome",
+          "description": "The request was not approved and no option was selected: the session's work was\ncancelled, the user dismissed the prompt, or the Client declined it by policy.\nAgents MUST NOT proceed with the operation.\n\nThe Client answers a request the Agent cancels with `$/cancel_request` with\nthis outcome. After sending `session/cancel`, the Client MAY also send it\nwithout waiting for `$/cancel_request`, for a request it knows belongs to the\ncancelled foreground work.\n\nSee protocol docs: [Cancellation](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle#cancellation)",
+          "properties": {
+            "outcome": {
+              "const": "cancelled",
+              "type": "string"
+            }
+          },
+          "required": [
+            "outcome"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/SelectedPermissionOutcome",
+          "description": "The user selected an option. Selection is not approval by itself.\n\nThe Agent MUST match `optionId` against the options it offered in this request.\nFor `reject_once` or `reject_always`, the Agent MUST NOT perform the requested\noperation. If no option matches or the Agent does not understand its `kind`,\nthe Agent MUST NOT treat the response as approval.",
+          "properties": {
+            "outcome": {
+              "const": "selected",
+              "type": "string"
+            }
+          },
+          "required": [
+            "outcome"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": true,
+          "description": "Custom or future permission outcome.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.\n\nAgents that do not understand this outcome MUST NOT treat it as approval.\nThey SHOULD preserve the raw payload when storing, replaying, proxying, or\nforwarding permission responses, and otherwise fail or decline the\npermission request according to policy.",
+          "not": {
+            "anyOf": [
+              {
+                "properties": {
+                  "outcome": {
+                    "const": "cancelled",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "outcome"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "outcome": {
+                    "const": "selected",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "outcome"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "properties": {
+            "outcome": {
+              "description": "Custom or future permission outcome.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "outcome"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "The outcome of a permission request."
+    },
+    "RequestPermissionSubject": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ToolCallPermissionSubject",
+          "description": "Permission is requested before executing a tool call.",
+          "properties": {
+            "type": {
+              "const": "tool_call",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/CommandPermissionSubject",
+          "description": "Permission is requested before running a command.",
+          "properties": {
+            "type": {
+              "const": "command",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": true,
+          "description": "Custom or future permission subject.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.\n\nClients that do not understand this subject type SHOULD preserve the raw\npayload when storing, replaying, proxying, or forwarding permission\nrequests, and otherwise display a generic permission prompt or decline it\naccording to policy.",
+          "not": {
+            "anyOf": [
+              {
+                "properties": {
+                  "type": {
+                    "const": "tool_call",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "command",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "properties": {
+            "type": {
+              "description": "Custom or future permission subject type.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "The operation requiring permission."
+    },
+    "ResourceLink": {
+      "description": "A link to a resource that the receiver may be able to read, included in a prompt or tool call result.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "annotations": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Annotations"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional annotations that help Clients decide how to display or route this content.\n\nOmitted and `null` are equivalent and mean no annotations are provided.",
+          "x-deserialize-default-on-error": true
+        },
+        "description": {
+          "description": "Optional human-readable description shown with the link. It describes the resource\ncontents in plain text.\n\nOmitted and `null` are equivalent and mean no description is provided.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "icons": {
+          "description": "Optional set of sized icons that the Client can display in a user interface.\n\nOmitted and `null` are equivalent and mean no icons are provided.",
+          "items": {
+            "$ref": "#/$defs/Icon"
+          },
+          "type": [
+            "array",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true,
+          "x-deserialize-skip-invalid-items": true
+        },
+        "mimeType": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MediaType"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "MIME type describing the encoded media payload.\n\nOmitted and `null` are equivalent and mean the MIME type is not specified.",
+          "x-deserialize-default-on-error": true
+        },
+        "name": {
+          "description": "Human-readable name shown for the linked resource, in plain text.",
+          "type": "string"
+        },
+        "size": {
+          "description": "Optional size of the linked resource in bytes, if known.\n\nOmitted and `null` are equivalent and mean the size is not known.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "title": {
+          "description": "Optional plain-text display title for the resource, intended for end users.\n\nOmitted and `null` are equivalent and mean no title is provided.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "uri": {
+          "description": "URI associated with this resource or media payload.",
+          "format": "uri",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "uri"
+      ],
+      "type": "object"
+    },
+    "ResourceMeta": {
+      "properties": {
+        "links": {
+          "items": {
+            "$ref": "#/$defs/FileLink"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Review": {
+      "description": "The summary of the review a call posted.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "itemCount": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kinds": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "postedAt": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "replaces": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "itemCount",
+        "kinds",
+        "state",
+        "postedAt"
+      ],
+      "type": "object"
+    },
+    "ReviewMeta": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Review"
+        },
+        {
+          "$ref": "#/$defs/SubmittedReview"
+        }
+      ],
+      "description": "What `uniji/review` holds: on a tool call, the review it posted; on a user message, the\nreview it submits."
+    },
+    "Role": {
+      "anyOf": [
+        {
+          "const": "assistant",
+          "description": "The assistant side of a conversation.",
+          "type": "string"
+        },
+        {
+          "const": "user",
+          "description": "The user side of a conversation.",
+          "type": "string"
+        },
+        {
+          "description": "Custom or future role.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.",
+          "type": "string"
+        }
+      ],
+      "description": "The sender or recipient of messages and data in a conversation."
+    },
+    "SelectedPermissionOutcome": {
+      "description": "Identifies the option the user chose, whether it allows or rejects the operation.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "optionId": {
+          "$ref": "#/$defs/PermissionOptionId",
+          "description": "The ID of the option the user selected from this request's `options`."
+        }
+      },
+      "required": [
+        "optionId"
+      ],
+      "type": "object"
+    },
+    "Sender": {
+      "properties": {
+        "review": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SubmittedReview"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Written by builds before review took its own key, and kept as it comes; nothing reads it."
+        },
+        "sessionId": {
+          "description": "Absent on a `session_message` that names no sender; a build before it always wrote one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SessionConfigBoolean": {
+      "description": "A boolean on/off toggle session configuration option payload.",
+      "properties": {
+        "currentValue": {
+          "description": "The current value of the boolean option.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "currentValue"
+      ],
+      "type": "object"
+    },
+    "SessionConfigGroupId": {
+      "description": "Unique identifier for a session configuration option value group.",
+      "type": "string"
+    },
+    "SessionConfigId": {
+      "description": "Unique identifier for a session configuration option.",
+      "type": "string"
+    },
+    "SessionConfigOption": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SessionConfigSelect",
+          "description": "Single-value selector (dropdown).",
+          "properties": {
+            "type": {
+              "const": "select",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/SessionConfigBoolean",
+          "description": "Boolean on/off toggle.",
+          "properties": {
+            "type": {
+              "const": "boolean",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": true,
+          "description": "Custom or future session configuration option payload.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.\n\nClients that do not understand this option type SHOULD preserve the raw\npayload when storing, replaying, proxying, or forwarding configuration\ndata, and otherwise ignore the option. The Agent keeps using its `currentValue`.",
+          "not": {
+            "anyOf": [
+              {
+                "properties": {
+                  "type": {
+                    "const": "select",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "boolean",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "properties": {
+            "type": {
+              "description": "Custom or future session configuration option type.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "A session configuration option selector and its current state.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "category": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionConfigOptionCategory"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional semantic category for this option (UX only).\n\nOmitted and `null` are equivalent and mean no category is provided.",
+          "x-deserialize-default-on-error": true
+        },
+        "configId": {
+          "$ref": "#/$defs/SessionConfigId",
+          "description": "Identifier for the configuration option. MUST be unique within `configOptions`."
+        },
+        "description": {
+          "description": "Optional description for the Client to display to the user.\nMay contain Markdown.\n\nOmitted and `null` are equivalent and mean no description is provided.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "name": {
+          "description": "Human-readable label the Client can display for the option, in plain text.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "configId",
+        "name"
+      ],
+      "type": "object"
+    },
+    "SessionConfigOptionCategory": {
+      "anyOf": [
+        {
+          "const": "mode",
+          "description": "Session mode selector.",
+          "type": "string"
+        },
+        {
+          "const": "model",
+          "description": "Model selector.",
+          "type": "string"
+        },
+        {
+          "const": "model_config",
+          "description": "Model-related configuration parameter.",
+          "type": "string"
+        },
+        {
+          "const": "thought_level",
+          "description": "Thought/reasoning level selector.",
+          "type": "string"
+        },
+        {
+          "description": "Custom or future category.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.",
+          "type": "string"
+        }
+      ],
+      "description": "Semantic category for a session configuration option.\n\nThis is intended to help Clients distinguish broadly common selectors (e.g. model selector vs\nsession mode selector vs thought/reasoning level) for UX purposes (keyboard shortcuts, icons,\nplacement). It MUST NOT be required for correctness. Clients MUST handle missing or unknown\ncategories gracefully.\n\nCategory names beginning with `_` are free for custom use, like other ACP extension methods.\nCategory names that do not begin with `_` are reserved for the ACP spec."
+    },
+    "SessionConfigSelect": {
+      "description": "A single-value selector (dropdown) session configuration option payload.",
+      "properties": {
+        "currentValue": {
+          "$ref": "#/$defs/SessionConfigValueId",
+          "description": "The currently selected value. MUST be one of the `value`s in `options`."
+        },
+        "options": {
+          "$ref": "#/$defs/SessionConfigSelectOptions",
+          "description": "The set of selectable options. MUST contain at least one value, and each `value` MUST be\nunique within the option, including across groups."
+        }
+      },
+      "required": [
+        "currentValue",
+        "options"
+      ],
+      "type": "object"
+    },
+    "SessionConfigSelectGroup": {
+      "description": "A group of possible values for a session configuration option.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "groupId": {
+          "$ref": "#/$defs/SessionConfigGroupId",
+          "description": "Identifier for this group. MUST be unique within the option."
+        },
+        "name": {
+          "description": "Human-readable label the Client can display as a plain-text group header.",
+          "type": "string"
+        },
+        "options": {
+          "description": "The set of option values in this group. MUST contain at least one value.",
+          "items": {
+            "$ref": "#/$defs/SessionConfigSelectOption"
+          },
+          "minItems": 1,
+          "type": "array",
+          "x-deserialize-default-on-error": true,
+          "x-deserialize-skip-invalid-items": true
+        }
+      },
+      "required": [
+        "groupId",
+        "name",
+        "options"
+      ],
+      "type": "object"
+    },
+    "SessionConfigSelectOption": {
+      "description": "A possible value for a session configuration option.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "description": {
+          "description": "Optional description for this option value.\nMay contain Markdown.\n\nOmitted and `null` are equivalent and mean no description is provided.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "name": {
+          "description": "Human-readable label the Client can display for this option value, in plain text.",
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/SessionConfigValueId",
+          "description": "Unique identifier for this option value."
+        }
+      },
+      "required": [
+        "value",
+        "name"
+      ],
+      "type": "object"
+    },
+    "SessionConfigSelectOptions": {
+      "anyOf": [
+        {
+          "description": "A flat list of options with no grouping.",
+          "items": {
+            "$ref": "#/$defs/SessionConfigSelectOption"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        {
+          "description": "A list of options grouped under headers.",
+          "items": {
+            "$ref": "#/$defs/SessionConfigSelectGroup"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      ],
+      "description": "Possible values for a session configuration option."
+    },
+    "SessionConfigValueId": {
+      "description": "Unique identifier for a session configuration option value.",
+      "type": "string"
+    },
+    "SessionHeader": {
+      "description": "The first line of a session's transcript file: everything about a session\nthat is not a transcript entry.\n\nIt lives in the same file rather than a sidecar so a session stays one\nartifact written by one append-only path — two files would have to be kept\nin step, and a half-written pair is a state the restore would have to\ninvent a rule for.",
+      "properties": {
+        "acpSessionId": {
+          "default": null,
+          "description": "The agent's *own* id for this session, as `session/load` needs it.\n\nStored rather than split back out of [`Self::session_id`]: Uniji's id is\nan encoding Uniji owns, and re-deriving the ACP half at the call site\nwould make every future change to that format a silent break in the\nresume path.\n\n`None` for a transcript written before this field existed. Defaulted\nrather than required because a header that fails to parse takes its whole\nsession out of the session list — an older transcript must still restore, it\nsimply cannot be loaded and falls back to a fresh session.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "adapter": {
+          "description": "The adapter the session lives on.",
+          "type": "string"
+        },
+        "createdAt": {
+          "description": "When the session was minted, in Unix epoch milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cwd": {
+          "default": null,
+          "description": "The working directory the session was created in.\n\n`session/load` requires the request's `cwd` to match the session's own,\nand the daemon can be restarted from anywhere — so substituting the new\nprocess's current directory would have the agent refuse perfectly valid\nsessions. Defaulted for the same reason as [`Self::acp_session_id`].",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "generation": {
+          "description": "The adapter connection that minted this session. Carried so a restart\ncan resume the generation counter above it — an id is\n`<adapter>:<generation>:<acp id>`, and a counter that restarted at 1\nwould mint ids colliding with the restored ones.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "notify": {
+          "description": "Whether this session may reach a phone. Written only when false, and a\ntranscript from before the field reads true.",
+          "type": "boolean"
+        },
+        "parent": {
+          "description": "The session whose agent started this one. Written only when there is one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repo": {
+          "default": null,
+          "description": "The repo `cwd` resolved to at spawn: git cannot answer once a removed\nworktree has taken `cwd` with it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scripted": {
+          "description": "A program started the session. Written only when true.",
+          "type": "boolean"
+        },
+        "sessionId": {
+          "description": "Carried explicitly because the file *name* is a percent-escaped\nencoding of it. Reading the id back from the header keeps that encoding\na one-way routing detail instead of requiring an inverse decoder.",
+          "type": "string"
+        },
+        "title": {
+          "description": "The title the session was minted with.",
+          "type": "string"
+        },
+        "titleN": {
+          "description": "The ordinal `label` was minted from. `next_label` needs the number and\nthe session list needs the string; deriving one from the other would couple\nthe restore to the exact minting format.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unattended": {
+          "description": "Started unattended. Written only when true.",
+          "type": "boolean"
+        },
+        "version": {
+          "default": 0,
+          "description": "The format version the file was created in. Zero in a file written\nbefore the header carried one.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "worktree": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ManagedWorktree"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The worktree the daemon made for this session, whose path is `cwd`."
+        }
+      },
+      "required": [
+        "sessionId",
+        "title",
+        "titleN",
+        "adapter",
+        "generation",
+        "createdAt"
+      ],
+      "type": "object"
+    },
+    "SessionId": {
+      "description": "A unique identifier for a conversation session between a Client and Agent.\n\nEach session has its own context, conversation history, and state, so one\nAgent can run several independent sessions.\n\nSee protocol docs: [Session ID](https://agentclientprotocol.com/protocol/v2/session-setup#session-id)",
+      "type": "string"
+    },
+    "SessionMention": {
+      "properties": {
+        "end": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "start": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "start",
+        "end",
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "SessionReference": {
+      "description": "A display-only reference to another session that this tool call operates on,\nsuch as a subagent it created, delegated to, or is waiting on.\n\nThe referenced session MUST already be known to the Client through ordinary\nsession setup or a `subagent_update` announcement. The reference does not\nestablish ownership, grant any Client-initiated controls, or report that the\nreferenced session received or finished any work.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId",
+          "description": "The referenced session."
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "SkillReference": {
+      "description": "**UNSTABLE**\n\nThis capability is not part of the spec yet, and may be removed or changed at any point.\n\nA reference to a skill that the user invokes with a prompt.\n\nThe Client sends it in `session/prompt` to invoke a `skill` entry from the\nsession's command list. The Agent MUST treat each reference as the user\nexplicitly invoking that skill for this prompt, and applies the skill to\nthe prompt as a whole. The reference carries no input.\n\nAn Agent that advertises the `session.prompt.skill` capability accepts one\nskill reference per prompt, as the first content block. An Agent that also\nadvertises `session.prompt.skill.inline` accepts any number of them, at any\nposition. Clients MUST NOT send a skill reference that the Agent's\ncapability does not allow.\n\nThe `type` discriminator value is `skill`.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "description": "The `name` of a `skill` entry in the session's current command list.\n\nRequired and non-null. The Agent MUST reject the prompt with `-32602`\nwhen it cannot resolve the name to a skill the user can invoke.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "SourceWorktree": {
+      "description": "The managed worktree a fork was made in, recorded on the fork as a reference:\nremoval and the lock stay with `owner`, the session that made it.",
+      "properties": {
+        "lastSeenBranch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "owner": {
+          "description": "The session that made the tree.",
+          "type": "string"
+        },
+        "worktree": {
+          "$ref": "#/$defs/ManagedWorktree",
+          "description": "The tree itself."
+        }
+      },
+      "required": [
+        "owner",
+        "worktree"
+      ],
+      "type": "object"
+    },
+    "StoredBody": {
+      "description": "What an entry is: an ACP v2 session item, or one of Uniji's own kinds.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/UserMessage",
+          "properties": {
+            "sessionUpdate": {
+              "const": "user_message",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/AgentMessage",
+          "properties": {
+            "sessionUpdate": {
+              "const": "agent_message",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/AgentThought",
+          "properties": {
+            "sessionUpdate": {
+              "const": "agent_thought",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ToolCallUpdate",
+          "properties": {
+            "sessionUpdate": {
+              "const": "tool_call_update",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/PlanUpdate",
+          "properties": {
+            "sessionUpdate": {
+              "const": "plan_update",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/TerminalUpdate",
+          "properties": {
+            "sessionUpdate": {
+              "const": "terminal_update",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/CompactionUpdate",
+          "properties": {
+            "sessionUpdate": {
+              "const": "compaction_update",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/StoredPermission",
+          "properties": {
+            "sessionUpdate": {
+              "const": "_sh.uniji/permission",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/StoredElicitation",
+          "properties": {
+            "sessionUpdate": {
+              "const": "_sh.uniji/elicitation",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/StoredError",
+          "properties": {
+            "sessionUpdate": {
+              "const": "_sh.uniji/error",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/StoredTurnEnd",
+          "properties": {
+            "sessionUpdate": {
+              "const": "_sh.uniji/turn_end",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/StoredUnknown",
+          "properties": {
+            "sessionUpdate": {
+              "const": "_sh.uniji/unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "sessionUpdate"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "StoredChunk": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ContentBlock"
+        },
+        {
+          "$ref": "#/$defs/ToolCallContent"
+        }
+      ]
+    },
+    "StoredConfig": {
+      "description": "A session's declared options, as the agent declared them.",
+      "properties": {
+        "modeIsLegacy": {
+          "default": false,
+          "type": "boolean"
+        },
+        "options": {
+          "items": {
+            "$ref": "#/$defs/SessionConfigOption"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "options"
+      ],
+      "type": "object"
+    },
+    "StoredElicitation": {
+      "description": "A form the agent asked a person to fill in, and how it ended.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "decidedAt": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "elicitationId": {
+          "$ref": "#/$defs/ElicitationId"
+        },
+        "message": {
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/StoredMode",
+          "default": "form"
+        },
+        "requestedAt": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "requestedSchema": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ElicitationSchema"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "response": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CreateElicitationResponse"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "toolCallId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "elicitationId",
+        "message"
+      ],
+      "type": "object"
+    },
+    "StoredEntry": {
+      "description": "One entry of a transcript, as it was first recorded.",
+      "properties": {
+        "body": {
+          "$ref": "#/$defs/StoredBody"
+        },
+        "id": {
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "idempotencyKey": {
+          "description": "The `idempotencyKey` of the prompt the entry records.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recordedAt": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "turn": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "updatedAt": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "body"
+      ],
+      "type": "object"
+    },
+    "StoredError": {
+      "description": "Something the agent reported failing.",
+      "properties": {
+        "code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failure": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StoredFailure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object"
+    },
+    "StoredFailure": {
+      "description": "What the agent said of a failure, typed.",
+      "properties": {
+        "actions": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "category": {
+          "type": "string"
+        },
+        "details": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "category"
+      ],
+      "type": "object"
+    },
+    "StoredMark": {
+      "anyOf": [
+        {
+          "const": "pinned",
+          "description": "Kept at the top of the list.",
+          "type": "string"
+        },
+        {
+          "const": "default",
+          "description": "Neither pinned nor parked.",
+          "type": "string"
+        },
+        {
+          "const": "parked",
+          "description": "Kept out of the way, below the rest.",
+          "type": "string"
+        },
+        {
+          "description": "A value this build does not know, kept as written.",
+          "type": "string"
+        }
+      ],
+      "description": "Where a person has put a session in the list."
+    },
+    "StoredMode": {
+      "description": "How an elicitation asks.",
+      "enum": [
+        "form"
+      ],
+      "type": "string"
+    },
+    "StoredPatch": {
+      "description": "Members of the stored body it patches, named by that body's tag.",
+      "properties": {
+        "sessionUpdate": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "StoredPermission": {
+      "description": "A request to run a tool, and what was decided.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "decidedAt": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "options": {
+          "items": {
+            "$ref": "#/$defs/PermissionOption"
+          },
+          "type": "array"
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequestPermissionOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "permissionId": {
+          "type": "string"
+        },
+        "requestedAt": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "subject": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequestPermissionSubject"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "permissionId",
+        "title",
+        "options"
+      ],
+      "type": "object"
+    },
+    "StoredTurnEnd": {
+      "description": "Closes the turn it carries.",
+      "properties": {
+        "stopReason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "stopReason"
+      ],
+      "type": "object"
+    },
+    "StoredUnknown": {
+      "description": "An update or a body the daemon could not read.",
+      "properties": {
+        "body": {
+          "description": "`update` is an entry body this build could not read, not an update kept as it came.",
+          "type": "boolean"
+        },
+        "update": true
+      },
+      "type": "object"
+    },
+    "StringFormat": {
+      "anyOf": [
+        {
+          "const": "email",
+          "description": "Email address format.",
+          "type": "string"
+        },
+        {
+          "const": "uri",
+          "description": "URI format.",
+          "type": "string"
+        },
+        {
+          "const": "date",
+          "description": "Date format (YYYY-MM-DD).",
+          "type": "string"
+        },
+        {
+          "const": "date-time",
+          "description": "Date-time format (RFC 3339).",
+          "type": "string"
+        },
+        {
+          "description": "Custom or future string format.\n\nUnknown formats are preserved. Implementations that do not understand a\nformat SHOULD treat it as an annotation rather than rejecting the schema.",
+          "type": "string"
+        }
+      ],
+      "description": "String format types for string properties in elicitation schemas."
+    },
+    "StringMultiSelectItems": {
+      "description": "String item schema for multi-select enum properties.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "enum": {
+          "description": "Allowed enum values. Must contain at least one value.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "enum"
+      ],
+      "type": "object"
+    },
+    "StringPropertySchema": {
+      "description": "Schema for string properties in an elicitation form.\n\nWhen `enum` or `oneOf` is set, this represents a single-select enum\nwith `\"type\": \"string\"`.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "default": {
+          "description": "Default value.\n\nOptional. Omitted and `null` are equivalent and mean no default value is provided.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "description": {
+          "description": "Plain-text help for the user filling out this field.\n\nOptional. Omitted and `null` are equivalent and mean no description is provided.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "enum": {
+          "description": "Enum values for untitled single-select enums.\nMust contain at least one value when present.\nOptional. Omitted and `null` are equivalent and mean no untitled single-select choices are\ndeclared by `enum`.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "format": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StringFormat"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "String format.\n\nOptional. Omitted and `null` are equivalent and mean there is no format constraint."
+        },
+        "maxLength": {
+          "description": "Maximum string length.\n\nOptional. Omitted and `null` are equivalent and mean there is no maximum length constraint.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "minLength": {
+          "description": "Minimum string length.\n\nOptional. Omitted and `null` are equivalent and mean there is no minimum length constraint.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "oneOf": {
+          "description": "Titled enum options for titled single-select enums.\nMust contain at least one option when present.\nOptional. Omitted and `null` are equivalent and mean no titled single-select choices are\ndeclared by `oneOf`.",
+          "items": {
+            "$ref": "#/$defs/EnumOption"
+          },
+          "minItems": 1,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "Optional plain-text label for this field in the form.\n\nOptional. Omitted and `null` are equivalent and mean no title is provided.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        }
+      },
+      "type": "object"
+    },
+    "SubmittedReview": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title"
+      ],
+      "type": "object"
+    },
+    "TaskState": {
+      "description": "Where an adapter says a background task stands.",
+      "oneOf": [
+        {
+          "const": "running",
+          "description": "The task is running.",
+          "type": "string"
+        },
+        {
+          "const": "paused",
+          "description": "The task is suspended and can resume.",
+          "type": "string"
+        },
+        {
+          "const": "completed",
+          "description": "The task ended on its own.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "The task ended in error.",
+          "type": "string"
+        },
+        {
+          "const": "stopped",
+          "description": "The task was stopped, by a request or by the adapter's own reading.",
+          "type": "string"
+        }
+      ]
+    },
+    "Terminal": {
+      "description": "A display-only reference to an Agent-owned terminal.\n\nTerminal state and output are delivered separately through\n`terminal_update` and `terminal_output_chunk` session updates.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "terminalId": {
+          "$ref": "#/$defs/TerminalId",
+          "description": "The ID of the terminal to display."
+        }
+      },
+      "required": [
+        "terminalId"
+      ],
+      "type": "object"
+    },
+    "TerminalCancelCapabilities": {
+      "description": "Capability to cancel a terminal with `terminal/cancel`.\n\nSupplying `{}` advertises support. An omitted or `null` `cancel` does not.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "TerminalCapabilities": {
+      "description": "Client-initiated controls a terminal currently supports.\n\nSee protocol docs: [Cancelling Terminals](https://agentclientprotocol.com/protocol/v2/tool-calls#cancelling-terminals)",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cancel": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TerminalCancelCapabilities"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Permits the Client to cancel this terminal with `terminal/cancel`.\n\nOmitted and `null` are equivalent and mean unsupported. An object (including `{}`)\nmeans supported. Agents SHOULD stop advertising it once the terminal reports `exitStatus`.",
+          "x-deserialize-default-on-error": true
+        }
+      },
+      "type": "object"
+    },
+    "TerminalExitStatus": {
+      "description": "Exit information for an Agent-owned terminal.\n\nThe presence of this object marks the terminal as exited, even when neither\nan exit code nor a signal is known.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exitCode": {
+          "description": "Process exit code as the platform reports it, when known. Negative values are\nallowed, for example signed Windows exit codes. Omitted and `null` are equivalent.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "signal": {
+          "description": "Signal that terminated the process, when known.\n\nAgents SHOULD use the conventional platform signal name. POSIX examples\ninclude `SIGTERM`, `SIGKILL`, and `SIGINT`. Other platforms may use a\nplatform-specific name. Omitted and `null` are equivalent.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        }
+      },
+      "type": "object"
+    },
+    "TerminalId": {
+      "description": "Unique identifier for an Agent-owned terminal within a session.",
+      "type": "string"
+    },
+    "TerminalOutput": {
+      "description": "An authoritative replacement snapshot of terminal output bytes.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "data": {
+          "contentEncoding": "base64",
+          "description": "Base64-encoded replacement terminal output bytes.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "data"
+      ],
+      "type": "object"
+    },
+    "TerminalSize": {
+      "description": "The size of an Agent-owned terminal in character cells.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cols": {
+          "description": "Number of columns. At least 1.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "rows": {
+          "description": "Number of rows. At least 1.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cols",
+        "rows"
+      ],
+      "type": "object"
+    },
+    "TerminalUpdate": {
+      "description": "An upsert for the stored state of an Agent-owned terminal.\n\nOnly `terminalId` is required. Other fields have patch\nsemantics: omitted fields leave the stored value unchanged, `null` clears\nit, and concrete values replace it. A concrete `_meta` object instead\npatches the stored metadata by top-level key. When the terminal ID is new,\nomitted fields start unknown.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "capabilities": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TerminalCapabilities"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Client-initiated controls this terminal currently supports, such as cancellation.\n\nOmission leaves the capabilities unchanged, `null` clears them, and an object replaces\nthe whole previous value. A new terminal starts with none.",
+          "x-deserialize-default-on-error": true
+        },
+        "command": {
+          "description": "The command being run.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "cwd": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AbsolutePath"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The absolute working directory of the command.",
+          "x-deserialize-default-on-error": true
+        },
+        "exitStatus": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TerminalExitStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Exit information. A concrete object marks the terminal as exited.",
+          "x-deserialize-default-on-error": true
+        },
+        "output": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TerminalOutput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "An authoritative replacement snapshot of terminal output bytes.",
+          "x-deserialize-default-on-error": true
+        },
+        "size": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TerminalSize"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The terminal size the command runs with, when known.\n\nClients can render output at this size so that column layouts, progress bars,\nand cursor-positioned output display as the program wrote them.",
+          "x-deserialize-default-on-error": true
+        },
+        "terminalId": {
+          "$ref": "#/$defs/TerminalId",
+          "description": "Unique identifier for this terminal within the session."
+        }
+      },
+      "required": [
+        "terminalId"
+      ],
+      "type": "object"
+    },
+    "TextContent": {
+      "description": "Text provided to or from an LLM.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "annotations": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Annotations"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional annotations that help Clients decide how to display or route this content.\n\nOmitted and `null` are equivalent and mean no annotations are provided.",
+          "x-deserialize-default-on-error": true
+        },
+        "text": {
+          "description": "Text payload carried by this content block. It may be plain text or Markdown.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "TextResourceContents": {
+      "description": "Text-based resource contents.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mimeType": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MediaType"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "MIME type describing the encoded media payload.\n\nOmitted and `null` are equivalent and mean the MIME type is not specified.",
+          "x-deserialize-default-on-error": true
+        },
+        "text": {
+          "description": "The contents of the resource. Its `mimeType`, when provided, describes the format.",
+          "type": "string"
+        },
+        "uri": {
+          "description": "URI associated with this resource or media payload.",
+          "format": "uri",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text",
+        "uri"
+      ],
+      "type": "object"
+    },
+    "TitledMultiSelectItems": {
+      "description": "Titled multi-select items use `anyOf` and omit `type`.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "anyOf": {
+          "description": "Titled enum options. Must contain at least one option.",
+          "items": {
+            "$ref": "#/$defs/EnumOption"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "propertyNames": {
+        "not": {
+          "const": "type"
+        }
+      },
+      "required": [
+        "anyOf"
+      ],
+      "type": "object"
+    },
+    "ToolCallCancelCapabilities": {
+      "description": "Capability to cancel a tool call with `tool_call/cancel`.\n\nSupplying `{}` advertises support. An omitted or `null` `cancel` does not.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ToolCallCapabilities": {
+      "description": "Client-initiated controls a tool call currently supports.\n\nSee protocol docs: [Cancelling Tool Calls](https://agentclientprotocol.com/protocol/v2/tool-calls#cancelling-tool-calls)",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cancel": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolCallCancelCapabilities"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Permits the Client to cancel this tool call with `tool_call/cancel`.\n\nOmitted and `null` are equivalent and mean unsupported. An object (including `{}`)\nmeans supported. Agents SHOULD stop advertising it once the tool call reaches a final status.",
+          "x-deserialize-default-on-error": true
+        }
+      },
+      "type": "object"
+    },
+    "ToolCallContent": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Content",
+          "description": "Standard content block (text, images, resources).",
+          "properties": {
+            "type": {
+              "const": "content",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/Diff",
+          "description": "File modification shown as a diff.",
+          "properties": {
+            "type": {
+              "const": "diff",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/Terminal",
+          "description": "A display-only reference to an Agent-owned terminal.",
+          "properties": {
+            "type": {
+              "const": "terminal",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/SessionReference",
+          "description": "A display-only reference to another session, such as a subagent.",
+          "properties": {
+            "type": {
+              "const": "session",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": true,
+          "description": "Custom or future tool call content.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.\n\nReceivers that do not understand this content type SHOULD preserve the\nraw payload when storing, replaying, proxying, or forwarding tool call\noutput, and otherwise ignore it or display it generically.",
+          "not": {
+            "anyOf": [
+              {
+                "properties": {
+                  "type": {
+                    "const": "content",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "diff",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "terminal",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "type": {
+                    "const": "session",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "properties": {
+            "type": {
+              "description": "Custom or future tool call content type.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "Content produced by a tool call.\n\nTool calls can produce different types of content including standard\ncontent blocks (text, images), file diffs, or display-only terminals.\n\nSee protocol docs: [Content](https://agentclientprotocol.com/protocol/v2/tool-calls#content)"
+    },
+    "ToolCallId": {
+      "description": "Unique identifier for a tool call within a session.",
+      "type": "string"
+    },
+    "ToolCallLocation": {
+      "description": "A file location being accessed or modified by a tool.\n\nEnables Clients to implement \"follow-along\" features that track\nwhich files the Agent is working with in real-time.\n\nSee protocol docs: [Following the Agent](https://agentclientprotocol.com/protocol/v2/tool-calls#following-the-agent)",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "line": {
+          "description": "Optional 1-based line number within the file. Omitted and `null` are equivalent and\nmean no specific line. `0` is invalid.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "path": {
+          "$ref": "#/$defs/AbsolutePath",
+          "description": "The absolute file path being accessed or modified."
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "ToolCallMeta": {
+      "properties": {
+        "lastLine": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "query": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CallRole"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CallSource"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/CallStep"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ToolCallPermissionSubject": {
+      "description": "Permission request details for a tool call.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "toolCall": {
+          "$ref": "#/$defs/ToolCallUpdate",
+          "description": "Details about the tool call requiring permission.\n\nClients apply this to their stored tool call exactly like a `tool_call_update`\nnotification, in the order it was received, before showing the prompt. A first-seen\n`toolCallId` creates the tool call."
+        }
+      },
+      "required": [
+        "toolCall"
+      ],
+      "type": "object"
+    },
+    "ToolCallStatus": {
+      "anyOf": [
+        {
+          "const": "pending",
+          "description": "The tool call hasn't started running yet, for example because its input is\nstreaming, it is awaiting approval, or it is scheduled to run later.",
+          "type": "string"
+        },
+        {
+          "const": "in_progress",
+          "description": "The tool call is currently running.",
+          "type": "string"
+        },
+        {
+          "const": "paused",
+          "description": "The tool call has started, is not running now, and will not continue until\nsomething resumes it. It may return to `in_progress` any number of times.",
+          "type": "string"
+        },
+        {
+          "const": "completed",
+          "description": "The tool call completed successfully.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "The tool call failed with an error.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "The tool call was cancelled before it completed.",
+          "type": "string"
+        },
+        {
+          "description": "Custom or future tool call status.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants.\n\nClients treat a tool call with an unrecognized status as still in progress.",
+          "type": "string"
+        }
+      ],
+      "description": "Execution status of a tool call.\n\nTool calls progress through different statuses during their lifecycle.\n\nSee protocol docs: [Status](https://agentclientprotocol.com/protocol/v2/tool-calls#status)"
+    },
+    "ToolCallUpdate": {
+      "description": "Represents an upsert for a tool call that the language model has requested.\n\nTool calls are actions that the Agent executes on behalf of the language model,\nsuch as reading files, executing code, or fetching data from external sources.\n\nOnly `toolCallId` is required. Other fields have patch semantics:\nomitted fields leave the existing tool call value unchanged, `null` clears or\nunsets the value, and concrete values replace the previous value. For\ncollection fields, concrete arrays replace the previous collection, and both\n`null` and `[]` clear the collection. A concrete `_meta` object instead\npatches the stored metadata by top-level key. When a Client receives a tool\ncall ID it has not seen before, omitted fields start at their protocol defaults.\n\nSee protocol docs: [Tool Calls](https://agentclientprotocol.com/protocol/v2/tool-calls)",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "capabilities": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolCallCapabilities"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Client-initiated controls this tool call currently supports, such as cancellation.\n\nOmission leaves the capabilities unchanged, `null` clears them, and an object replaces\nthe whole previous value. A new tool call starts with none.",
+          "x-deserialize-default-on-error": true
+        },
+        "content": {
+          "description": "Content produced by the tool call.",
+          "items": {
+            "$ref": "#/$defs/ToolCallContent"
+          },
+          "type": [
+            "array",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true,
+          "x-deserialize-skip-invalid-items": true
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The category of tool being invoked.\nHelps Clients choose appropriate icons and UI treatment.\n\nOmission leaves the kind unchanged, `null` resets it to `other`, and a value replaces it.\nA new tool call starts as `other`.",
+          "x-deserialize-default-on-error": true
+        },
+        "locations": {
+          "description": "File locations affected by this tool call.\nEnables \"follow-along\" features in Clients.",
+          "items": {
+            "$ref": "#/$defs/ToolCallLocation"
+          },
+          "type": [
+            "array",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true,
+          "x-deserialize-skip-invalid-items": true
+        },
+        "name": {
+          "description": "Programmatic name of the tool being invoked.\n\nThis field is optional and has patch semantics. Omission means no\nchange, `null` clears the name, and a string replaces it. For a tool\ncall ID the Client has not seen before, omission or `null` means that no\ntool name is available.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "rawInput": {
+          "description": "Raw input parameters sent to the tool.",
+          "x-deserialize-default-on-error": true
+        },
+        "rawOutput": {
+          "description": "Raw output returned by the tool.",
+          "x-deserialize-default-on-error": true
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolCallStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Current execution status of the tool call.\n\nOmission leaves the status unchanged, `null` resets it to `pending`, and a value\nreplaces it. A new tool call starts as `pending`. Agents do not move a tool call\nback to `pending` once it has another status.",
+          "x-deserialize-default-on-error": true
+        },
+        "title": {
+          "description": "Human-readable plain-text title describing what the tool is doing.\n\nOmission leaves the title unchanged, `null` unsets it, and a string replaces it.\nA new tool call starts without a title.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true
+        },
+        "toolCallId": {
+          "$ref": "#/$defs/ToolCallId",
+          "description": "Unique identifier for this tool call within the session."
+        }
+      },
+      "required": [
+        "toolCallId"
+      ],
+      "type": "object"
+    },
+    "ToolKind": {
+      "anyOf": [
+        {
+          "const": "read",
+          "description": "Reading files or data.",
+          "type": "string"
+        },
+        {
+          "const": "edit",
+          "description": "Modifying files or content.",
+          "type": "string"
+        },
+        {
+          "const": "delete",
+          "description": "Removing files or data.",
+          "type": "string"
+        },
+        {
+          "const": "move",
+          "description": "Moving or renaming files.",
+          "type": "string"
+        },
+        {
+          "const": "search",
+          "description": "Searching for information.",
+          "type": "string"
+        },
+        {
+          "const": "execute",
+          "description": "Running commands or code.",
+          "type": "string"
+        },
+        {
+          "const": "think",
+          "description": "Internal reasoning or planning.",
+          "type": "string"
+        },
+        {
+          "const": "fetch",
+          "description": "Retrieving external data.",
+          "type": "string"
+        },
+        {
+          "const": "switch_mode",
+          "description": "Changing the session's mode, a [config option](https://agentclientprotocol.com/protocol/v2/session-config-options) with the `mode` category.",
+          "type": "string"
+        },
+        {
+          "const": "other",
+          "description": "Other tool types (default).",
+          "type": "string"
+        },
+        {
+          "description": "Custom or future tool kind.\n\nValues beginning with `_` are reserved for implementation-specific\nextensions. Unknown values that do not begin with `_` are reserved for\nfuture ACP variants. Clients display an unrecognized kind as `other`.",
+          "type": "string"
+        }
+      ],
+      "description": "Categories of tools that can be invoked.\n\nTool kinds help Clients choose appropriate icons and optimize how they\ndisplay tool execution progress.\n\nSee protocol docs: [Reporting](https://agentclientprotocol.com/protocol/v2/tool-calls#reporting)"
+    },
+    "UserMessage": {
+      "description": "A user message upsert.\n\nOnly `messageId` is required. `content` has patch semantics:\nan omitted field leaves existing message content unchanged, `null` clears the\nvalue, and a concrete array replaces the previous value. For a new\n`messageId`, omitted `content` starts empty. `content` is replaced as a\nwhole array. Send `[]` or `null` to clear it.\n\nMessage updates and chunks are applied in the order they are received. When\na `user_message` update includes `content`, that array replaces any content\npreviously accumulated for the message, including content from earlier\nchunks. Later chunks with the same `messageId` append to the current\ncontent.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Meta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "content": {
+          "description": "Complete replacement content for this message.",
+          "items": {
+            "$ref": "#/$defs/ContentBlock"
+          },
+          "type": [
+            "array",
+            "null"
+          ],
+          "x-deserialize-default-on-error": true,
+          "x-deserialize-skip-invalid-items": true
+        },
+        "messageId": {
+          "$ref": "#/$defs/MessageId",
+          "description": "A unique identifier for the message."
+        }
+      },
+      "required": [
+        "messageId"
+      ],
+      "type": "object"
+    }
+  },
+  "$ref": "#/$defs/Record",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One line of a session file, as the daemon reads it. The protocol specification's \"The session file\" page states what each record means.",
+  "title": "A record of a Uniji session file",
+  "x-format-version": 1
+}

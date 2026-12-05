@@ -1,0 +1,17 @@
+# The model a family's vendor starts a session on, for a model select whose
+# backend marks no default.
+#
+# Compiled into the binary. A family is `<vendor>-<family>` as
+# `uniji_server::model_name` parses it; the newest model of the first listed
+# family a select offers is marked. Each entry cites the page or wire text it
+# was read from and the date it was read.
+
+[[family]]
+id = "claude-opus"
+source = "a backend's model list marks `opus` `isDefault`"
+read = "2026-11-08"
+
+[[family]]
+id = "gpt-sol"
+source = "codex-acp 2.5.0 describes gpt-6.1-sol as the \"Latest workhorse model for coding and everyday work\" in its `session/new` reply"
+read = "2026-11-08"

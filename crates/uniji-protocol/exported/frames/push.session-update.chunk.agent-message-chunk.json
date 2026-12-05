@@ -1,0 +1,26 @@
+{
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "s1",
+    "update": {
+      "sessionUpdate": "agent_message_chunk",
+      "messageId": "m1",
+      "content": {
+        "type": "text",
+        "text": "more"
+      }
+    },
+    "_meta": {
+      "sh.uniji/seq": {
+        "seq": 15,
+        "topic": "session:s1"
+      },
+      "sh.uniji/entry": {
+        "id": 1,
+        "op": "append",
+        "at": 1700000000123
+      }
+    }
+  }
+}

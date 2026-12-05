@@ -1,0 +1,520 @@
+//! What a translator holds of one session: the folded transcript, and the
+//! dense `seq` Uniji mints over its backend's own.
+
+use std::collections::BTreeMap;
+
+use tokio::sync::{Mutex, broadcast};
+use uniji_protocol::entry::{
+    BodyPatch, EntryBody, PlanRemovedNotification, TranscriptAppendNotification, TranscriptEntry,
+    TranscriptEntryNotification, TranscriptUpdateNotification, TurnEndBody, v2,
+};
+use uniji_protocol::entry::{EntryId, TurnIndex};
+use uniji_protocol::envelope::RpcError;
+use uniji_protocol::event::Event;
+use uniji_protocol::prompt::{
+    STOP_ERROR, SessionNoticeNotification, StateUpdateNotification, TurnState,
+};
+use uniji_protocol::sequence::Seq;
+use uniji_protocol::session::{
+    SessionCommandsChangedNotification, SessionUsage, SessionUsageChangedNotification,
+};
+use uniji_protocol::session_options::SessionConfigChangedNotification;
+use uniji_protocol::session_options::SessionConfigOption;
+
+use crate::backend::Emitted;
+use crate::config;
+use crate::sink::{SessionChange, TranscriptSink};
+use crate::time::now_ms;
+
+/// What a translator holds of one session, with `X` for whatever else its backend makes it keep.
+#[derive(Debug, Default)]
+pub struct Transcript<X = ()> {
+    entries: Vec<TranscriptEntry>,
+    /// Never lowered by a cut, so a re-read transcript reuses no entry id.
+    last_id: EntryId,
+    seq: Seq,
+    /// The upstream `seq` of the frame each minted `seq` came from.
+    minted: BTreeMap<Seq, u64>,
+    folded_through: Option<u64>,
+    /// Whether a turn is running.
+    pub running: bool,
+    /// The commands the agent last offered.
+    pub commands: Vec<v2::AvailableCommand>,
+    /// The options the agent last declared, before presentation.
+    pub config_options: Vec<SessionConfigOption>,
+    pub(crate) usage: Option<SessionUsage>,
+    pub(crate) title: Option<String>,
+    /// What the backend makes the translator keep beside the transcript.
+    pub own: X,
+}
+
+impl<X> Transcript<X> {
+    /// Every entry folded so far, oldest first.
+    #[must_use]
+    pub fn entries(&self) -> &[TranscriptEntry] {
+        &self.entries
+    }
+
+    /// Whether a turn is open. A terminal never opens a turn: a background shell's output is
+    /// recorded after its turn ended.
+    #[must_use]
+    pub fn turn_open(&self) -> bool {
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| !matches!(entry.body, EntryBody::TerminalUpdate(_)))
+            .is_some_and(|entry| !matches!(entry.body, EntryBody::TurnEnd(_)))
+    }
+
+    /// The newest `seq` minted.
+    #[must_use]
+    pub fn seq(&self) -> Seq {
+        self.seq
+    }
+
+    /// The upstream frame `seq` was minted from, or the newest one minted below it.
+    #[must_use]
+    pub fn upstream_seq_at(&self, seq: Seq) -> Option<u64> {
+        self.minted
+            .range(..=seq)
+            .next_back()
+            .map(|(_, upstream)| *upstream)
+    }
+
+    /// The upstream `seq` ascends within a session, so a frame at or below the
+    /// newest one folded is one this transcript already holds.
+    #[must_use]
+    pub fn holds(&self, upstream_seq: u64) -> bool {
+        self.folded_through
+            .is_some_and(|through| upstream_seq <= through)
+    }
+
+    /// Records that the frame at `upstream_seq` is folded.
+    pub fn folded(&mut self, upstream_seq: u64) {
+        self.folded_through = Some(
+            self.folded_through
+                .map_or(upstream_seq, |through| through.max(upstream_seq)),
+        );
+    }
+
+    /// Cuts the transcript to its first `len` entries.
+    pub fn truncate(&mut self, len: usize) {
+        self.entries.truncate(len);
+    }
+
+    /// Every entry and resume point goes, so the next attach replays the
+    /// whole upstream history; entry ids and `seq` still only rise.
+    pub fn forget_history(&mut self) {
+        self.entries.clear();
+        self.minted.clear();
+        self.folded_through = None;
+    }
+
+    fn mint(&mut self, origin: Origin) -> Seq {
+        self.seq += 1;
+        if let Some(upstream_seq) = origin.seq {
+            self.minted.insert(self.seq, upstream_seq);
+        }
+        self.seq
+    }
+
+    fn next_turn(&self) -> TurnIndex {
+        match self.entries.last() {
+            None => 0,
+            Some(entry) if matches!(entry.body, EntryBody::TurnEnd(_)) => entry.turn + 1,
+            Some(entry) => entry.turn,
+        }
+    }
+}
+
+/// Where a folded frame came from.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Origin {
+    /// The upstream `seq` of the frame, when the backend numbers its frames.
+    pub seq: Option<u64>,
+    /// When the frame was recorded upstream, in milliseconds; the clock reads now when `None`.
+    pub recorded_at: Option<u64>,
+}
+
+/// The event that tells subscribers the session's options changed, as a client reads them.
+#[must_use]
+pub fn config_changed(session_id: String, config_options: &[SessionConfigOption]) -> Event {
+    Event::SessionConfigChanged(SessionConfigChangedNotification {
+        session_id,
+        config_options: crate::model_config::present(config_options),
+    })
+}
+
+/// A [`TranscriptSink`] over a translator's transcript, publishing each change to subscribers.
+#[derive(Debug)]
+pub struct Sink<'a, X> {
+    /// The session folded into.
+    pub session_id: &'a str,
+    /// The session's transcript.
+    pub transcript: &'a Mutex<Transcript<X>>,
+    /// Where each change is published.
+    pub events: &'a broadcast::Sender<Emitted>,
+    /// Where the frame being folded came from.
+    pub origin: Origin,
+}
+
+impl<X> Sink<'_, X> {
+    fn at(&self) -> u64 {
+        self.origin.recorded_at.unwrap_or_else(now_ms)
+    }
+
+    fn emit(&self, event: Event, seq: Option<Seq>) {
+        let _ = self.events.send((event, seq));
+    }
+}
+
+impl<X: Send> TranscriptSink for Sink<'_, X> {
+    fn session_id(&self) -> &str {
+        self.session_id
+    }
+
+    async fn find_held<T: Send>(
+        &self,
+        pick: impl FnMut(&TranscriptEntry) -> Option<T> + Send,
+    ) -> Option<T> {
+        self.transcript
+            .lock()
+            .await
+            .entries
+            .iter()
+            .rev()
+            .find_map(pick)
+    }
+
+    async fn record(&self, body: impl FnOnce(EntryId) -> EntryBody + Send) -> EntryId {
+        let mut held = self.transcript.lock().await;
+        held.last_id += 1;
+        let id = held.last_id;
+        let entry = TranscriptEntry {
+            id,
+            turn: held.next_turn(),
+            recorded_at: self.at(),
+            updated_at: 0,
+            body: body(id),
+        };
+        held.entries.push(entry.clone());
+        let seq = held.mint(self.origin);
+        self.emit(
+            Event::TranscriptEntry(TranscriptEntryNotification {
+                session_id: self.session_id.to_string(),
+                entry,
+            }),
+            Some(seq),
+        );
+        id
+    }
+
+    async fn append(&self, entry_id: EntryId, chunk: serde_json::Value) {
+        let mut held = self.transcript.lock().await;
+        let at = self.at();
+        let Some(target) = held
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.id == entry_id)
+        else {
+            tracing::warn!(session_id = %self.session_id, entry_id, "dropping a continuation of no held entry");
+            return;
+        };
+        let chunk_target = match target.body.grow(&chunk) {
+            Ok(chunk_target) => chunk_target,
+            Err(refused) => {
+                tracing::warn!(session_id = %self.session_id, entry_id, %refused, "dropping a continuation");
+                return;
+            }
+        };
+        target.updated_at = at;
+        let seq = held.mint(self.origin);
+        self.emit(
+            Event::TranscriptAppend(TranscriptAppendNotification {
+                session_id: self.session_id.to_string(),
+                entry_id,
+                target: chunk_target,
+                content: chunk,
+                at,
+            }),
+            Some(seq),
+        );
+    }
+
+    async fn update(&self, entry_id: EntryId, body: EntryBody) {
+        let mut held = self.transcript.lock().await;
+        let at = self.at();
+        let Some(target) = held
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.id == entry_id)
+        else {
+            tracing::warn!(session_id = %self.session_id, entry_id, "dropping an update of no held entry");
+            return;
+        };
+        let Some(patch) = BodyPatch::between(&target.body, &body) else {
+            return;
+        };
+        target.body = body;
+        target.updated_at = at;
+        let seq = held.mint(self.origin);
+        self.emit(
+            Event::TranscriptUpdate(TranscriptUpdateNotification {
+                session_id: self.session_id.to_string(),
+                entry_id,
+                body: patch,
+                at,
+            }),
+            Some(seq),
+        );
+    }
+
+    async fn change_session(&self, change: SessionChange) {
+        let session_id = self.session_id.to_string();
+        match change {
+            SessionChange::Usage { used, size, cost } => {
+                let usage = {
+                    let mut held = self.transcript.lock().await;
+                    let Some(usage) =
+                        crate::usage::changed(held.usage.as_ref(), used, size, cost, self.at())
+                    else {
+                        return;
+                    };
+                    held.usage = Some(usage.clone());
+                    usage
+                };
+                self.emit(
+                    Event::SessionUsageChanged(SessionUsageChangedNotification {
+                        session_id,
+                        usage,
+                    }),
+                    None,
+                );
+            }
+            SessionChange::Commands(update) => {
+                self.transcript.lock().await.commands = update.available_commands.clone();
+                self.emit(
+                    Event::SessionCommandsChanged(SessionCommandsChangedNotification {
+                        session_id,
+                        update,
+                    }),
+                    None,
+                );
+            }
+            SessionChange::AgentTitle(title) => {
+                self.transcript.lock().await.title = Some(title);
+            }
+            SessionChange::Notice(notice) => {
+                self.emit(
+                    Event::SessionNotice(SessionNoticeNotification { session_id, notice }),
+                    None,
+                );
+            }
+            SessionChange::PlanRemoved(plan_id) => {
+                self.emit(
+                    Event::PlanRemoved(PlanRemovedNotification {
+                        session_id,
+                        removed: v2::PlanRemoved::new(plan_id),
+                    }),
+                    None,
+                );
+            }
+            SessionChange::Mode(mode_id) => {
+                let config_options = {
+                    let mut held = self.transcript.lock().await;
+                    config::set_current_mode(&mut held.config_options, &mode_id);
+                    held.config_options.clone()
+                };
+                self.emit(config_changed(session_id, &config_options), None);
+            }
+            SessionChange::ConfigOptions(options) => {
+                let config_options = {
+                    let mut held = self.transcript.lock().await;
+                    config::merge_keeping_unknown_shapes(
+                        &mut held.config_options,
+                        config::options_from_acp(&options),
+                    );
+                    held.config_options.clone()
+                };
+                self.emit(config_changed(session_id, &config_options), None);
+            }
+        }
+    }
+}
+
+/// Settles calls still running, records the turn's end and, when `live`, tells
+/// subscribers. A replayed turn is `live: false`: it ended before this attach.
+pub async fn end_turn<X: Send>(sink: &Sink<'_, X>, stop_reason: String, live: bool) {
+    close_turn(sink, stop_reason, None, live).await;
+}
+
+/// Stops following a turn the server can no longer see, without recording an end: the agent
+/// may still be running it, and the session read again says how it went.
+pub async fn let_go_of_turn<X: Send>(sink: &Sink<'_, X>) {
+    sink.transcript.lock().await.running = false;
+    sink.emit(
+        Event::StateUpdate(StateUpdateNotification {
+            session_id: sink.session_id.to_string(),
+            state: TurnState::Idle,
+            stop_reason: None,
+            error: None,
+        }),
+        None,
+    );
+}
+
+/// Records the failure, then ends the turn with ACP's `error` stop reason.
+pub async fn fail_turn<X: Send>(sink: &Sink<'_, X>, error: RpcError, live: bool) {
+    let recorded = crate::turn::failure(&error);
+    sink.record(move |_| recorded).await;
+    close_turn(sink, STOP_ERROR.to_string(), Some(error), live).await;
+}
+
+async fn close_turn<X: Send>(
+    sink: &Sink<'_, X>,
+    stop_reason: String,
+    error: Option<RpcError>,
+    live: bool,
+) {
+    let open = crate::turn::cancel_open_calls(sink.transcript.lock().await.entries());
+    for (id, settled) in open {
+        sink.update(id, settled).await;
+    }
+    let body = EntryBody::TurnEnd(TurnEndBody {
+        stop_reason: stop_reason.clone(),
+    });
+    sink.record(move |_| body).await;
+    sink.transcript.lock().await.running = false;
+    if live {
+        sink.emit(
+            Event::StateUpdate(StateUpdateNotification::turn_ended(
+                sink.session_id.to_string(),
+                stop_reason,
+                error,
+            )),
+            None,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::{Mutex, broadcast};
+    use uniji_protocol::entry::{EntryBody, v2};
+    use uniji_protocol::event::Event;
+
+    use super::*;
+    use crate::sink::TranscriptSink;
+
+    #[tokio::test]
+    async fn ending_a_turn_settles_open_calls_records_the_end_and_emits_it() {
+        let transcript = Mutex::new(Transcript::<()>::default());
+        let (events, mut heard) = broadcast::channel(16);
+        let sink = Sink {
+            session_id: "s1",
+            transcript: &transcript,
+            events: &events,
+            origin: Origin::default(),
+        };
+        sink.record(|_| {
+            EntryBody::ToolCallUpdate(
+                v2::ToolCallUpdate::new("call_1").status(v2::ToolCallStatus::InProgress),
+            )
+        })
+        .await;
+        transcript.lock().await.running = true;
+        heard.recv().await.expect("the call's entry");
+
+        end_turn(&sink, "end_turn".into(), true).await;
+
+        let held = transcript.lock().await;
+        assert!(!held.running);
+        let [call, end] = held.entries() else {
+            panic!("expected two entries, got {:?}", held.entries());
+        };
+        assert!(matches!(
+            &call.body,
+            EntryBody::ToolCallUpdate(call)
+                if call.status.value() == Some(&v2::ToolCallStatus::Cancelled)
+        ));
+        assert!(matches!(&end.body, EntryBody::TurnEnd(end) if end.stop_reason == "end_turn"));
+        drop(held);
+        let mut ended = false;
+        while let Ok((event, _)) = heard.try_recv() {
+            ended |= matches!(event, Event::StateUpdate(params) if params.stop_reason.as_deref() == Some("end_turn"));
+        }
+        assert!(ended);
+    }
+
+    #[tokio::test]
+    async fn a_removed_plan_is_patched_empty_then_removed_live() {
+        let transcript = Mutex::new(Transcript::<()>::default());
+        let (events, mut heard) = broadcast::channel(16);
+        let sink = Sink {
+            session_id: "s1",
+            transcript: &transcript,
+            events: &events,
+            origin: Origin::default(),
+        };
+        let mut turn = crate::fold::TurnState::default();
+        for update in [
+            serde_json::json!({
+                "sessionUpdate": "plan_update",
+                "plan": {"type": "markdown", "planId": "p1", "content": "# Plan"},
+            }),
+            serde_json::json!({"sessionUpdate": "plan_removed", "planId": "p1"}),
+            serde_json::json!({"sessionUpdate": "plan_removed", "planId": "unseen"}),
+        ] {
+            let update: agent_client_protocol::v1::schema::SessionUpdate =
+                serde_json::from_value(update).expect("an ACP session update");
+            crate::fold::handle_update(&sink, update.into(), &mut turn).await;
+        }
+
+        let mut frames = Vec::new();
+        while let Ok((event, seq)) = heard.try_recv() {
+            let envelope = event.into_sequenced_envelope(seq).expect("encodes");
+            frames.push(serde_json::to_value(envelope).expect("serialises")["params"].clone());
+        }
+        let [_announced, emptied, removed] = frames.as_slice() else {
+            panic!("expected three frames, got {frames:#?}");
+        };
+        assert_eq!(
+            emptied["update"],
+            serde_json::json!({
+                "sessionUpdate": "plan_update",
+                "plan": {"type": "items", "planId": "p1", "entries": []},
+            })
+        );
+        assert_eq!(emptied["_meta"]["sh.uniji/entry"]["op"], "patch");
+        assert_eq!(
+            *removed,
+            serde_json::json!({
+                "sessionId": "s1",
+                "update": {"sessionUpdate": "plan_removed", "planId": "p1"},
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_terminal_recorded_after_a_turn_ended_does_not_reopen_it() {
+        let transcript = Mutex::new(Transcript::<()>::default());
+        let (events, _heard) = broadcast::channel(16);
+        let sink = Sink {
+            session_id: "s1",
+            transcript: &transcript,
+            events: &events,
+            origin: Origin::default(),
+        };
+        sink.record(|_| EntryBody::ToolCallUpdate(v2::ToolCallUpdate::new("call_1")))
+            .await;
+        assert!(transcript.lock().await.turn_open());
+
+        end_turn(&sink, "end_turn".into(), false).await;
+        sink.record(|_| EntryBody::TerminalUpdate(v2::TerminalUpdate::new("call_1")))
+            .await;
+
+        assert!(!transcript.lock().await.turn_open());
+    }
+}

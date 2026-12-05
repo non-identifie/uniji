@@ -1,0 +1,37 @@
+{"kind":"header","sessionId":"default:2:82d48db2-c111-40e6-a3c5-380b9a85d681","title":"Session 2","titleN":2,"adapter":"default","generation":2,"createdAt":1787035060,"acpSessionId":"82d48db2-c111-40e6-a3c5-380b9a85d681","cwd":"/tmp/project"}
+{"kind": "entry", "role": "user", "text": "say hi"}
+{"kind": "entry", "role": "agent", "text": "Sure — "}
+{"kind": "append", "text": "across several chunks "}
+{"kind": "entry", "role": "agent", "text": "Here goes: "}
+{"kind": "append", "text": "one append at a time "}
+{"kind": "append", "text": "until the message is whole "}
+{"kind": "entry", "role": "user", "text": "why?"}
+{"kind": "entry", "role": "agent", "text": "Sure — "}
+{"kind": "append", "text": "continues here "}
+{"kind": "append", "text": "across several chunks "}
+{"kind": "append", "text": "exactly as a stream would arrive "}
+{"kind": "append", "text": "one append at a time "}
+{"kind": "append", "text": "until the message is whole "}
+{"kind": "append", "text": "and then it ends. "}
+{"kind": "append", "text": "the rest of the sentence "}
+{"kind": "entry", "role": "user", "text": "explain that"}
+{"kind": "entry", "role": "agent", "text": "Right, "}
+{"kind": "append", "text": "exactly as a stream would arrive "}
+{"kind": "append", "text": "one append at a time "}
+{"kind": "append", "text": "until the message is whole "}
+{"kind": "append", "text": "and then it ends. "}
+{"kind": "append", "text": "the rest of the sentence "}
+{"kind": "append", "text": "continues here "}
+{"kind": "append", "text": "across several chunks "}
+{"kind": "append", "text": "exactly as a stream would arrive "}
+{"kind": "append", "text": "one append at a time "}
+{"kind": "append", "text": "until the message is whole "}
+{"kind": "append", "text": "and then it ends. "}
+{"kind": "append", "text": "the rest of the sentence "}
+{"kind": "append", "text": "continues here "}
+{"kind": "append", "text": "across several chunks "}
+{"kind": "append", "text": "exactly as a stream would arrive "}
+{"kind": "entry", "role": "user", "text": "what is 2+2?"}
+{"kind": "entry", "role": "agent", "text": "Here goes: "}
+{"kind": "append", "text": "and then it ends. "}
+{"kind": "append", "text": "the rest of the sentence "}

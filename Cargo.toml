@@ -1,0 +1,60 @@
+[workspace]
+resolver = "3"
+members = ["crates/uniji-protocol", "crates/uniji-config", "crates/uniji-server", "crates/uniji-usage", "crates/uniji-client", "crates/uniji-daemon", "crates/uniji-tui", "crates/uniji-cli", "crates/uniji"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+uniji-protocol = { path = "crates/uniji-protocol", version = "0.1.0" }
+uniji-config = { path = "crates/uniji-config", version = "0.1.0" }
+uniji-server = { path = "crates/uniji-server", version = "0.1.0" }
+uniji-usage = { path = "crates/uniji-usage", version = "0.1.0" }
+uniji-client = { path = "crates/uniji-client", version = "0.1.0" }
+uniji-daemon = { path = "crates/uniji-daemon", version = "0.1.0" }
+uniji-tui = { path = "crates/uniji-tui", version = "0.1.0" }
+uniji-cli = { path = "crates/uniji-cli", version = "0.1.0" }
+# Exact while ACP v2 is a draft.
+agent-client-protocol = "=5.6.1"
+# Exact while ACP v2 is a draft.
+agent-client-protocol-conductor = "=5.6.1"
+# Exact while ACP v2 is a draft: uniji-protocol re-exports it.
+agent-client-protocol-schema = "=1.22.0"
+anyhow = "1"
+base64 = "0.23"
+clap = "4"
+crossterm = "0.29"
+data-encoding = "2.11"
+dirs = "7"
+futures = "0.3"
+getrandom = "0.4"
+http-body-util = "0.1"
+jiff = "1.0"
+percent-encoding = "2.3"
+proptest = "1"
+pulldown-cmark = { version = "0.13", default-features = false }
+ratatui = "0.30"
+rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
+schemars = "1.2"
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.11"
+shell-words = "1"
+similar = { version = "3", default-features = false, features = ["text"] }
+tempfile = "3"
+thiserror = "2"
+tokio = "1"
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

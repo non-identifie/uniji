@@ -1,0 +1,110 @@
+//! A real daemon on a real Unix socket, backed by in-process stub adapters —
+//! shared by every suite that drives a CLI verb end to end.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::net::UnixStream;
+use tokio::sync::broadcast;
+
+use uniji_daemon::adapter::AdapterRunner;
+use uniji_daemon::ipc;
+use uniji_daemon::sequence::SequencedEvent;
+use uniji_daemon::state::SharedState;
+use uniji_daemon::testing::{harness_at, harness_with_specs};
+use uniji_protocol::initialize::AdvertisedAgent;
+use uniji_protocol::session::SessionId;
+
+/// What every fixture adapter advertises.
+pub(crate) const ADAPTER_COMMAND: &str = "stub-command";
+
+pub(crate) struct TestDaemon {
+    pub instance: uniji_config::Instance,
+    pub state: Arc<SharedState>,
+    pub events: broadcast::Receiver<SequencedEvent>,
+    /// What a client run against this daemon asks for: exactly what it
+    /// advertises, or the staleness check refuses it.
+    pub wanted: uniji_client::daemon::Wanted,
+    _dir: tempfile::TempDir,
+}
+
+impl TestDaemon {
+    /// The session ids the daemon currently holds.
+    #[allow(
+        dead_code,
+        reason = "each test binary compiles this module; not all read it"
+    )]
+    pub(crate) async fn session_ids(&self) -> Vec<SessionId> {
+        self.state.sessions.lock().await.keys().cloned().collect()
+    }
+}
+
+pub(crate) async fn start_daemon(runner: AdapterRunner) -> TestDaemon {
+    start_daemon_with(vec![("default".to_string(), runner)]).await
+}
+
+/// A daemon declaring each of `adapters`, all advertised as [`ADAPTER_COMMAND`].
+pub(crate) async fn start_daemon_with(adapters: Vec<(String, AdapterRunner)>) -> TestDaemon {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let specs: Vec<_> = adapters
+        .iter()
+        .map(|(name, _)| AdvertisedAgent::new(name.clone(), ADAPTER_COMMAND))
+        .collect();
+    let (state, events) = harness_with_specs(adapters, specs.clone());
+    serve(dir, state, events, specs).await
+}
+
+/// A daemon keeping its sessions under the instance, so it can cut worktrees.
+#[allow(
+    dead_code,
+    reason = "each test binary compiles this module; not all read it"
+)]
+pub(crate) async fn start_daemon_keeping(adapters: Vec<(String, AdapterRunner)>) -> TestDaemon {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let specs: Vec<_> = adapters
+        .iter()
+        .map(|(name, _)| AdvertisedAgent::new(name.clone(), String::new()))
+        .collect();
+    let (state, events) = harness_at(dir.path().join("data/sessions"), adapters);
+    serve(dir, state, events, specs).await
+}
+
+async fn serve(
+    dir: tempfile::TempDir,
+    state: Arc<SharedState>,
+    events: broadcast::Receiver<SequencedEvent>,
+    specs: Vec<AdvertisedAgent>,
+) -> TestDaemon {
+    let instance = uniji_config::Instance::at(dir.path());
+    let socket_path = instance.socket();
+    let wanted = uniji_client::daemon::Wanted {
+        client: uniji_protocol::initialize::Implementation::new("test-client", "0"),
+        adapters: specs,
+        settings: Vec::new(),
+    };
+
+    let serve_state = state.clone();
+    let serve_path = socket_path.clone();
+    tokio::spawn(async move {
+        let _ = ipc::serve(serve_path, serve_state).await;
+    });
+    wait_for_socket(&socket_path).await;
+
+    TestDaemon {
+        instance,
+        state,
+        events,
+        wanted,
+        _dir: dir,
+    }
+}
+
+async fn wait_for_socket(path: &std::path::Path) {
+    for _ in 0..100 {
+        if UnixStream::connect(path).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("daemon did not bind {} in time", path.display());
+}

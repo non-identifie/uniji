@@ -1,0 +1,46 @@
+{
+  "jsonrpc": "2.0",
+  "id": 15,
+  "result": {
+    "accounts": [
+      {
+        "accountId": "provider-a:3f1c2e7a",
+        "provider": "provider-a",
+        "providerName": "Provider A",
+        "agents": [
+          "agent-a"
+        ],
+        "login": "someone@example.com",
+        "plan": "Tier 3",
+        "observedAt": 1759740000000,
+        "report": {
+          "status": "available",
+          "windows": [
+            {
+              "id": "weekly",
+              "label": "Weekly",
+              "shortLabel": "wk",
+              "primary": true,
+              "usedPct": 78.0,
+              "duration": 604800000,
+              "resetsAt": 1760054400000,
+              "level": "warning"
+            }
+          ],
+          "balances": [
+            {
+              "id": "extra_usage",
+              "label": "Extra usage",
+              "unit": "usd",
+              "used": 3.2,
+              "remaining": 46.8,
+              "limit": 50.0,
+              "level": "normal"
+            }
+          ]
+        }
+      }
+    ],
+    "seq": 30
+  }
+}

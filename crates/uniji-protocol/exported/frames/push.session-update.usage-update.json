@@ -1,0 +1,21 @@
+{
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "s1",
+    "update": {
+      "used": 83769,
+      "size": 1000000,
+      "cost": {
+        "amount": 1.25,
+        "currency": "USD"
+      },
+      "sessionUpdate": "usage_update",
+      "_meta": {
+        "sh.uniji/usage": {
+          "measuredAt": 1758870200000
+        }
+      }
+    }
+  }
+}

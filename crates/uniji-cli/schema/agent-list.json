@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentList",
+  "type": "object",
+  "properties": {
+    "agents": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Agent"
+      }
+    }
+  },
+  "required": [
+    "agents"
+  ],
+  "$defs": {
+    "Agent": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "source": {
+          "description": "`null` when the registry offers no way to install it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentSource"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "description": {
+          "type": "string"
+        },
+        "configured": {
+          "description": "Declared in the configuration file.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "version",
+        "description",
+        "configured"
+      ]
+    },
+    "AgentSource": {
+      "type": "string",
+      "enum": [
+        "binary",
+        "npx",
+        "uvx"
+      ]
+    }
+  }
+}

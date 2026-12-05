@@ -1,0 +1,102 @@
+{
+  "jsonrpc": "2.0",
+  "method": "_sh.uniji/elicitation/requested",
+  "params": {
+    "sessionId": "s1",
+    "elicitationId": "elicitation-1",
+    "toolCallId": "t1",
+    "mode": "form",
+    "message": "A few questions",
+    "requestedSchema": {
+      "type": "object",
+      "title": "Before I continue",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "title": "Mode",
+          "description": "Which mode?",
+          "default": "fast",
+          "oneOf": [
+            {
+              "const": "fast",
+              "title": "Fast",
+              "description": "Skip the checks"
+            }
+          ]
+        },
+        "mode_other": {
+          "type": "string",
+          "title": "Other",
+          "description": "Type your own",
+          "_meta": {
+            "sh.uniji/property": {
+              "freeTextFor": "mode"
+            }
+          }
+        },
+        "n": {
+          "type": "number",
+          "title": "How many",
+          "description": "Any number",
+          "minimum": 0.0,
+          "maximum": 9.5,
+          "default": 1.5
+        },
+        "count": {
+          "type": "integer",
+          "title": "Retries",
+          "description": "Whole retries",
+          "minimum": 0,
+          "maximum": 9,
+          "default": 3
+        },
+        "ok": {
+          "type": "boolean",
+          "title": "Proceed",
+          "description": "Carry on?",
+          "default": true
+        },
+        "targets": {
+          "type": "array",
+          "title": "Targets",
+          "description": "Which targets?",
+          "minItems": 1,
+          "maxItems": 2,
+          "items": {
+            "anyOf": [
+              {
+                "const": "ios",
+                "title": "iOS"
+              }
+            ]
+          },
+          "default": [
+            "ios"
+          ]
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "description": "A few questions",
+      "_meta": {
+        "sh.uniji/form": {
+          "order": [
+            "mode",
+            "mode_other",
+            "n",
+            "count",
+            "ok",
+            "targets"
+          ]
+        }
+      }
+    },
+    "deadlineAt": 1700000060000,
+    "_meta": {
+      "vendor": {
+        "trace": "t-1"
+      }
+    }
+  }
+}

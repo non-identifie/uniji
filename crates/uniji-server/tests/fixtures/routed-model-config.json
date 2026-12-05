@@ -1,0 +1,181 @@
+[
+  {
+    "id": "model",
+    "name": "Model",
+    "category": "model",
+    "type": "select",
+    "currentValue": "anthropic:claude-opus-5-5",
+    "options": [
+      {
+        "value": "anthropic:claude-fable-5.1",
+        "name": "Anthropic \u00b7 claude-fable-5.1",
+        "description": "Provider: Anthropic"
+      },
+      {
+        "value": "anthropic:claude-fable-5",
+        "name": "Anthropic \u00b7 claude-fable-5",
+        "description": "Provider: Anthropic"
+      },
+      {
+        "value": "anthropic:claude-opus-5-5",
+        "name": "Anthropic \u00b7 claude-opus-5-5",
+        "description": "Provider: Anthropic \u2022 current"
+      },
+      {
+        "value": "anthropic:claude-opus-5",
+        "name": "Anthropic \u00b7 claude-opus-5",
+        "description": "Provider: Anthropic"
+      },
+      {
+        "value": "anthropic:claude-sonnet-5",
+        "name": "Anthropic \u00b7 claude-sonnet-5",
+        "description": "Provider: Anthropic"
+      },
+      {
+        "value": "anthropic:claude-opus-4-8",
+        "name": "Anthropic \u00b7 claude-opus-4-8",
+        "description": "Provider: Anthropic"
+      },
+      {
+        "value": "anthropic:claude-opus-4-7",
+        "name": "Anthropic \u00b7 claude-opus-4-7",
+        "description": "Provider: Anthropic"
+      },
+      {
+        "value": "anthropic:claude-opus-4-6",
+        "name": "Anthropic \u00b7 claude-opus-4-6",
+        "description": "Provider: Anthropic"
+      },
+      {
+        "value": "anthropic:claude-sonnet-4-6",
+        "name": "Anthropic \u00b7 claude-sonnet-4-6",
+        "description": "Provider: Anthropic"
+      },
+      {
+        "value": "anthropic:claude-opus-4-5-20251101",
+        "name": "Anthropic \u00b7 claude-opus-4-5-20251101",
+        "description": "Provider: Anthropic"
+      },
+      {
+        "value": "anthropic:claude-sonnet-4-5-20250929",
+        "name": "Anthropic \u00b7 claude-sonnet-4-5-20250929",
+        "description": "Provider: Anthropic"
+      },
+      {
+        "value": "anthropic:claude-opus-4-20250514",
+        "name": "Anthropic \u00b7 claude-opus-4-20250514",
+        "description": "Provider: Anthropic"
+      },
+      {
+        "value": "anthropic:claude-sonnet-4-20250514",
+        "name": "Anthropic \u00b7 claude-sonnet-4-20250514",
+        "description": "Provider: Anthropic"
+      },
+      {
+        "value": "anthropic:claude-haiku-4-5-20251001",
+        "name": "Anthropic \u00b7 claude-haiku-4-5-20251001",
+        "description": "Provider: Anthropic"
+      },
+      {
+        "value": "anthropic:claude-sonnet-5-5",
+        "name": "Anthropic \u00b7 claude-sonnet-5-5",
+        "description": "Provider: Anthropic"
+      },
+      {
+        "value": "anthropic:claude-haiku-5-5",
+        "name": "Anthropic \u00b7 claude-haiku-5-5",
+        "description": "Provider: Anthropic"
+      },
+      {
+        "value": "anthropic:claude-fable-5-1",
+        "name": "Anthropic \u00b7 claude-fable-5-1",
+        "description": "Provider: Anthropic"
+      },
+      {
+        "value": "copilot:gpt-5.4",
+        "name": "GitHub Copilot \u00b7 gpt-5.4",
+        "description": "Provider: GitHub Copilot"
+      },
+      {
+        "value": "copilot:gpt-5.4-mini",
+        "name": "GitHub Copilot \u00b7 gpt-5.4-mini",
+        "description": "Provider: GitHub Copilot"
+      },
+      {
+        "value": "copilot:gpt-5-mini",
+        "name": "GitHub Copilot \u00b7 gpt-5-mini",
+        "description": "Provider: GitHub Copilot"
+      },
+      {
+        "value": "copilot:gpt-5.3-codex",
+        "name": "GitHub Copilot \u00b7 gpt-5.3-codex",
+        "description": "Provider: GitHub Copilot"
+      },
+      {
+        "value": "copilot:gpt-5.2-codex",
+        "name": "GitHub Copilot \u00b7 gpt-5.2-codex",
+        "description": "Provider: GitHub Copilot"
+      },
+      {
+        "value": "copilot:gpt-4.1",
+        "name": "GitHub Copilot \u00b7 gpt-4.1",
+        "description": "Provider: GitHub Copilot"
+      },
+      {
+        "value": "copilot:gpt-4o",
+        "name": "GitHub Copilot \u00b7 gpt-4o",
+        "description": "Provider: GitHub Copilot"
+      },
+      {
+        "value": "copilot:gpt-4o-mini",
+        "name": "GitHub Copilot \u00b7 gpt-4o-mini",
+        "description": "Provider: GitHub Copilot"
+      },
+      {
+        "value": "copilot:claude-sonnet-4.6",
+        "name": "GitHub Copilot \u00b7 claude-sonnet-4.6",
+        "description": "Provider: GitHub Copilot"
+      },
+      {
+        "value": "copilot:claude-sonnet-5",
+        "name": "GitHub Copilot \u00b7 claude-sonnet-5",
+        "description": "Provider: GitHub Copilot"
+      },
+      {
+        "value": "copilot:claude-sonnet-4",
+        "name": "GitHub Copilot \u00b7 claude-sonnet-4",
+        "description": "Provider: GitHub Copilot"
+      },
+      {
+        "value": "copilot:claude-sonnet-4.5",
+        "name": "GitHub Copilot \u00b7 claude-sonnet-4.5",
+        "description": "Provider: GitHub Copilot"
+      },
+      {
+        "value": "copilot:claude-haiku-4.5",
+        "name": "GitHub Copilot \u00b7 claude-haiku-4.5",
+        "description": "Provider: GitHub Copilot"
+      },
+      {
+        "value": "copilot:gemini-3.1-pro-preview",
+        "name": "GitHub Copilot \u00b7 gemini-3.1-pro-preview",
+        "description": "Provider: GitHub Copilot"
+      },
+      {
+        "value": "copilot:gemini-3-pro-preview",
+        "name": "GitHub Copilot \u00b7 gemini-3-pro-preview",
+        "description": "Provider: GitHub Copilot"
+      },
+      {
+        "value": "copilot:gemini-3-flash-preview",
+        "name": "GitHub Copilot \u00b7 gemini-3-flash-preview",
+        "description": "Provider: GitHub Copilot"
+      },
+      {
+        "value": "copilot:gemini-2.5-pro",
+        "name": "GitHub Copilot \u00b7 gemini-2.5-pro",
+        "description": "Provider: GitHub Copilot"
+      }
+    ]
+  }
+]

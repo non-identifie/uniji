@@ -1,0 +1,209 @@
+{
+  "session": {
+    "title": "Session 1",
+    "cwd": "/tmp/project",
+    "archived": false,
+    "archivedAt": null,
+    "agent": "default",
+    "createdAt": 1786735072,
+    "updatedAt": null,
+    "agentSessionId": "352ebad0-fd66-41ff-bdd8-1ffff1d33f6b",
+    "checkout": null,
+    "unreadSince": null,
+    "mark": null,
+    "needsUser": null,
+    "scripted": null
+  },
+  "notify": true,
+  "archiveArmed": false,
+  "sourceWorktree": null,
+  "background": null,
+  "seq": 20,
+  "configOptions": null,
+  "transcript": [
+    {
+      "id": 1,
+      "turn": 0,
+      "recordedAt": 0,
+      "updatedAt": 0,
+      "body": {
+        "sessionUpdate": "user_message",
+        "messageId": "pre-acp-1",
+        "content": [
+          {
+            "type": "text",
+            "text": "say hi"
+          }
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "turn": 0,
+      "recordedAt": 0,
+      "updatedAt": 0,
+      "body": {
+        "sessionUpdate": "agent_message",
+        "messageId": "pre-acp-2",
+        "content": [
+          {
+            "type": "text",
+            "text": "Sure — "
+          },
+          {
+            "type": "text",
+            "text": "across several chunks "
+          }
+        ]
+      }
+    },
+    {
+      "id": 3,
+      "turn": 0,
+      "recordedAt": 0,
+      "updatedAt": 0,
+      "body": {
+        "sessionUpdate": "user_message",
+        "messageId": "pre-acp-3",
+        "content": [
+          {
+            "type": "text",
+            "text": "thanks"
+          }
+        ]
+      }
+    },
+    {
+      "id": 4,
+      "turn": 0,
+      "recordedAt": 0,
+      "updatedAt": 0,
+      "body": {
+        "sessionUpdate": "agent_message",
+        "messageId": "pre-acp-4",
+        "content": [
+          {
+            "type": "text",
+            "text": "Right, "
+          },
+          {
+            "type": "text",
+            "text": "until the message is whole "
+          },
+          {
+            "type": "text",
+            "text": "and then it ends. "
+          }
+        ]
+      }
+    },
+    {
+      "id": 5,
+      "turn": 0,
+      "recordedAt": 0,
+      "updatedAt": 0,
+      "body": {
+        "sessionUpdate": "user_message",
+        "messageId": "pre-acp-5",
+        "content": [
+          {
+            "type": "text",
+            "text": "go on"
+          }
+        ]
+      }
+    },
+    {
+      "id": 6,
+      "turn": 0,
+      "recordedAt": 0,
+      "updatedAt": 0,
+      "body": {
+        "sessionUpdate": "user_message",
+        "messageId": "pre-acp-6",
+        "content": [
+          {
+            "type": "text",
+            "text": "anything else"
+          }
+        ]
+      }
+    },
+    {
+      "id": 7,
+      "turn": 0,
+      "recordedAt": 0,
+      "updatedAt": 0,
+      "body": {
+        "sessionUpdate": "agent_message",
+        "messageId": "pre-acp-7",
+        "content": [
+          {
+            "type": "text",
+            "text": "Here goes: "
+          },
+          {
+            "type": "text",
+            "text": "exactly as a stream would arrive "
+          },
+          {
+            "type": "text",
+            "text": "one append at a time "
+          },
+          {
+            "type": "text",
+            "text": "until the message is whole "
+          },
+          {
+            "type": "text",
+            "text": "and then it ends. "
+          },
+          {
+            "type": "text",
+            "text": "the rest of the sentence "
+          },
+          {
+            "type": "text",
+            "text": "continues here "
+          }
+        ]
+      }
+    },
+    {
+      "id": 8,
+      "turn": 0,
+      "recordedAt": 0,
+      "updatedAt": 0,
+      "body": {
+        "sessionUpdate": "user_message",
+        "messageId": "pre-acp-8",
+        "content": [
+          {
+            "type": "text",
+            "text": "why?"
+          }
+        ]
+      }
+    },
+    {
+      "id": 9,
+      "turn": 0,
+      "recordedAt": 0,
+      "updatedAt": 0,
+      "body": {
+        "sessionUpdate": "agent_message",
+        "messageId": "pre-acp-9",
+        "content": [
+          {
+            "type": "text",
+            "text": "Well, "
+          },
+          {
+            "type": "text",
+            "text": "one append at a time "
+          }
+        ]
+      }
+    }
+  ]
+}

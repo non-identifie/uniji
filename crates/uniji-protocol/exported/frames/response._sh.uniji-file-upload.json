@@ -1,0 +1,11 @@
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "result": {
+    "type": "resource_link",
+    "name": "a.txt",
+    "uri": "uniji://upload/u1",
+    "mimeType": "text/plain",
+    "size": 2
+  }
+}

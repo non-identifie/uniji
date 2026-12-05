@@ -1,0 +1,73 @@
+# Changelog
+
+## Unreleased
+
+- `_sh.uniji/self/start` takes `agent` where it took `adapter`, as `session/new` does
+  (**breaking**).
+- A pushed `_sh.uniji/session/changed` states `running`, `requires_action` or `idle`, read from
+  the same source as `state_update`.
+- A session takes a prompt, an option change or a cancellation only on a connection it is
+  active on, as ACP has it, and `session/resume` binds no agent: the first prompt does, with
+  the system prompt, MCP servers and directories the resume named (**breaking**).
+- `session/new`'s `unattended` and `_sh.uniji/self/start`'s are kept in the session file's header
+  and on the row, and an unattended session never pushes `finished`.
+- A `session/resume` with no `replayFrom` sends the session's `state_update`, and its
+  `usage_update` when there is a reading, before it answers.
+- A turn a restart cut off ends `cancelled`, stored as it is; the session file's
+  `_interrupted` spelling is gone, and one already stored is read as written (**breaking**).
+- Serves the `_sh.uniji/` and `sh.uniji/` names on the wire, and no longer the `_uniji/` and
+  `uniji/` ones; `wire::SESSION_KEY` is `sh.uniji/daemon`. A session file still stores
+  `_uniji/` and `uniji/`, and its format version stays 1 (**breaking**).
+- `_sh.uniji/self/send`: a session sends a message to another as its next prompt, naming itself as
+  the sender, and is answered without waiting for the turn: `wire::SendSelfRequest`,
+  `wire::SendSelfResponse`. A prompt naming a sender is refused once 8 have passed between
+  sessions since a person last wrote: `message_hops::MESSAGE_HOPS_MAX`.
+- A Markdown link's `#fragment` is its file link's `heading`, percent-decoded, as a wikilink's
+  `#heading` already was.
+- `scripted` is the daemon's own mark, under `_meta["sh.uniji/daemon"]` on `session/new` and on a
+  row rather than in the protocol's objects: `wire::SESSION_KEY`, `wire::scripted`,
+  `wire::asks_scripted`, `wire::mark_scripted` and `wire::is_scripted` (**breaking**).
+- `Host::prompt` takes the `_meta` keys an extension marks the recorded message with, beside
+  its sender; a client's prompt sets none of them.
+- `_sh.uniji/self/list` and `_sh.uniji/self/close`: every session listed or closed under a bound
+  token.
+- `wire::ArchiveSelfRequest::session_id`: `_sh.uniji/self/archive` naming another session archives it
+  at once; naming the caller arms as before.
+- `_sh.uniji/self/start`: a session starts a scripted session on any adapter under the
+  daemon's configuration for it, and the new session keeps the caller as `parent` in its
+  header and on its row, under `_meta["sh.uniji/daemon"]`: `wire::StartSelfRequest`,
+  `wire::mark_parent`, `wire::parent_of`.
+- `_sh.uniji/subscribe` replays nothing and reports no gap, and `sh.uniji/subscriptions` lists
+  `topics` alone. `transcript::replay_from` is `transcript::replay_file`, which reads the whole
+  file.
+- `_sh.uniji/unsubscribe` is gone: no client called it.
+- The daemon: it runs ACP agents under adapter hosts that outlive it, keeps each
+  session's transcript on disk, and serves the Uniji protocol over a Unix socket and,
+  when given an address, over WebSocket.
+- Restoring sessions and re-attaching their agents across a restart.
+- Background work, push, worktrees, file upload and fetch, fork and rewind.
+- A `testing` feature with in-process stub agents and daemon harnesses, and
+  `testing::WebSocketDaemon`, a WebSocket listener for a client crate's tests.
+- The Rust API carries no stability promise; the wire does.
+- A session `session/new` marks scripted keeps it in its header and reports it on its
+  row; a title the session generates for itself ranks between a person's and the
+  agent's; a prompt or a steer naming its sending session records it.
+- The session's MCP server is `uniji` (was `uniji-session`), with `archive_session`
+  (was `archive`), `request_attention`, `rename_session` and `fork_session`.
+- A turn a restart cut off ends `_sh.uniji/interrupted` on the wire. The session file still
+  holds `_interrupted`.
+- The session file still holds `sh.uniji/tool_call`, its role `notice` and `sh.uniji/diff`, and
+  `push.json` the event `needs_you`, for what the wire renamed.
+- `_sh.uniji/unsubscribe`, and a `gap` that names its reason. `sh.uniji/subscriptions` lists
+  `accounts` where `sh.uniji/accounts` is advertised.
+- `_sh.uniji/account/list`. Account changes reach only a `client` connection subscribed to
+  `accounts`, and nothing is sent after `initialize`.
+- `sh.uniji/push` carries the bounds on push bindings, and a refused `_sh.uniji/push/register`
+  its reason.
+- A client's presence is read on the daemon's clock, and one silent for a minute is absent.
+- A prompt delivered as a steer joins the running turn, or opens the next ahead of the queued
+  prompts when that turn ends first. `testing::SteerLog::held_by` and `testing::exiting_runner`
+  stage one. `Insertion::answered` carries why a steer failed (**breaking**).
+- A `session/prompt`'s `idempotencyKey`, kept with its message in the session file, so a retry
+  after a restart answers the first `messageId`. `Transcript::lock` answers an `Entries`
+  (**breaking**).

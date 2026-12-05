@@ -1,0 +1,1218 @@
+//! The one user configuration file.
+//!
+//! Uniji is driven by a single TOML file — `config.toml` under the platform
+//! config directory. This module reads it; the writers are `uniji agent add`,
+//! which upserts an `[agents.<id>]` table, and `uniji server add|remove`. Uniji ships no
+//! adapter list of its own: the adapters are the ones this file declares.
+//!
+//! Absence is the ordinary case, not a failure. A file that *is* present and
+//! unreadable is the opposite: it refuses to start rather than degrading to
+//! defaults, because the operator asked for something specific and silently
+//! not doing it is worse than stopping.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// One agent as the file declares it, under `[agents.<id>]`: what `uniji
+/// agent add` writes.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename = "UserAgent", rename_all = "kebab-case")]
+pub struct UserAdapter {
+    /// The full command line that starts the agent, split as a POSIX shell splits words.
+    #[schemars(extend("x-read-by" = "daemon, client"))]
+    pub command: String,
+    /// The name shown wherever a person picks between agents. Falls back to
+    /// the id.
+    #[schemars(extend("x-read-by" = "daemon, client"))]
+    pub name: Option<String>,
+    /// What the agent is. Falls back to the id.
+    #[schemars(extend("x-read-by" = "daemon, client"))]
+    pub description: Option<String>,
+    /// A table sent unread as `_meta` on every `session/new` to this agent;
+    /// the agent's own docs say what it reads (claude-agent-acp:
+    /// `claudeCode.options`).
+    #[schemars(extend("x-read-by" = "daemon"))]
+    pub session_meta: Option<serde_json::Value>,
+    /// Sets `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=true` in the agent's
+    /// environment, so claude-agent-acp suggests a next prompt even while the
+    /// account nears its rate limit. Other agents ignore the variable.
+    #[serde(default = "on")]
+    #[schemars(extend("x-read-by" = "daemon", "x-experimental" = true))]
+    pub force_prompt_suggestions: bool,
+    #[serde(flatten, skip_serializing)]
+    #[schemars(skip)]
+    unknown: BTreeMap<String, toml::Value>,
+}
+
+/// `[sessions]`: what a session gets when it names nothing.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub struct Sessions {
+    /// The agent a session gets when it names none. May be left out when
+    /// one agent is declared; required with several, since the order of the
+    /// `[agents]` tables decides nothing.
+    #[serde(default, rename = "agent")]
+    #[schemars(extend("x-read-by" = "daemon, client"))]
+    pub adapter: Option<String>,
+    /// The server a client connects to when `--server` names none. Absent,
+    /// a client uses this instance's local daemon.
+    #[serde(default, rename = "server")]
+    #[schemars(extend("x-read-by" = "client"))]
+    pub backend: Option<String>,
+    #[serde(flatten, skip_serializing)]
+    #[schemars(skip)]
+    unknown: BTreeMap<String, toml::Value>,
+}
+
+/// `[files]`: what the daemon lets a client browse and fetch.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub struct Files {
+    /// The absolute paths a client may browse, and no others. Left out, the
+    /// daemon's working directory is the one root.
+    #[schemars(extend("x-default-text" = "the daemon's working directory"))]
+    #[serde(default)]
+    #[schemars(extend("x-read-by" = "daemon"))]
+    pub roots: Vec<PathBuf>,
+    #[serde(flatten, skip_serializing)]
+    #[schemars(skip)]
+    unknown: BTreeMap<String, toml::Value>,
+}
+
+/// `[worktrees]`: the daemon's session worktrees.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub struct Worktrees {
+    /// Whether Time Machine skips the daemon's worktree root. Off by default, because
+    /// a live worktree's uncommitted changes are often their only copy.
+    #[serde(default)]
+    #[schemars(extend("x-read-by" = "daemon"))]
+    pub exclude_from_backups: bool,
+    /// How long after a session is archived a process that only has its working
+    /// directory in the session's worktree still keeps it, in minutes. Past it, the
+    /// tree is removed under the process, which runs on.
+    #[serde(default = "an_hour")]
+    #[schemars(extend("x-read-by" = "daemon"))]
+    pub idle_process_grace_minutes: u64,
+    #[serde(flatten, skip_serializing)]
+    #[schemars(skip)]
+    unknown: BTreeMap<String, toml::Value>,
+}
+
+impl Default for Worktrees {
+    fn default() -> Self {
+        Self {
+            exclude_from_backups: false,
+            idle_process_grace_minutes: an_hour(),
+            unknown: BTreeMap::new(),
+        }
+    }
+}
+
+fn an_hour() -> u64 {
+    60
+}
+
+/// `[redaction]`: what the daemon blanks out of an agent's own text.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub struct Redaction {
+    /// Whether the daemon blanks tokens a vendor prefix marks as credentials (`sk-`,
+    /// `ghp_`, `github_pat_`, `xoxb-`, `AKIA`, `AIza`, JWTs) out of agent stderr before
+    /// any client or log sees it. Nothing else is touched; `false` passes stderr through.
+    #[serde(default = "on", rename = "agent-stderr")]
+    #[schemars(extend("x-read-by" = "daemon"))]
+    pub adapter_stderr: bool,
+    #[serde(flatten, skip_serializing)]
+    #[schemars(skip)]
+    unknown: BTreeMap<String, toml::Value>,
+}
+
+impl Default for Redaction {
+    fn default() -> Self {
+        Self {
+            adapter_stderr: true,
+            unknown: BTreeMap::new(),
+        }
+    }
+}
+
+fn on() -> bool {
+    true
+}
+
+/// One of the MCP servers the daemon hands a session, under `[tools.<server>]`,
+/// keyed by the server's name.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub struct UserTool {
+    /// Turns the server off: no session is handed it, and the daemon does not
+    /// advertise what it serves.
+    #[serde(default)]
+    #[schemars(extend("x-read-by" = "daemon"))]
+    pub off: bool,
+    #[serde(flatten, skip_serializing)]
+    #[schemars(skip)]
+    unknown: BTreeMap<String, toml::Value>,
+}
+
+/// `[listener]`: serving the Uniji protocol over WebSocket.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub struct Listener {
+    /// Where the daemon serves the Uniji protocol over WebSocket, as `PORT` or
+    /// `HOST:PORT`; a bare port binds loopback only. Absent, there is no
+    /// listener. `--listen` wins over it.
+    #[serde(default)]
+    #[schemars(extend("x-read-by" = "daemon"))]
+    pub address: Option<String>,
+    #[serde(flatten, skip_serializing)]
+    #[schemars(skip)]
+    unknown: BTreeMap<String, toml::Value>,
+}
+
+/// The user's file, parsed and validated as far as it can be on its own.
+///
+/// What needs the whole adapter set to check — does `sessions.agent` name a
+/// declared adapter — belongs to [`Self::resolve`].
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub struct UserConfig {
+    /// What a session gets when it names nothing.
+    #[serde(default)]
+    pub sessions: Sessions,
+    /// The agents Uniji runs, keyed by id, one `[agents.<id>]` table each;
+    /// `uniji agent add` writes them.
+    #[serde(default, rename = "agents")]
+    pub adapters: BTreeMap<String, UserAdapter>,
+    /// What the daemon lets a client browse and fetch.
+    #[serde(default)]
+    pub files: Files,
+    /// The daemon's session worktrees.
+    #[serde(default)]
+    pub worktrees: Worktrees,
+    /// Serving the Uniji protocol over WebSocket.
+    #[serde(default)]
+    pub listener: Listener,
+    /// What the daemon blanks out of an agent's own text.
+    #[serde(default)]
+    pub redaction: Redaction,
+    /// The servers this machine's clients connect to, keyed by id; `uniji
+    /// server add` writes them.
+    #[serde(default, rename = "servers")]
+    pub backends: BTreeMap<String, crate::UserBackend>,
+    /// How the terminal client draws.
+    #[serde(default)]
+    pub terminal: crate::Terminal,
+    /// The built-in MCP servers, one `[tools.<server>]` table each. Every
+    /// server is on unless its table turns it off.
+    #[serde(default)]
+    #[schemars(extend("x-entry" = "server"))]
+    pub tools: BTreeMap<String, UserTool>,
+    #[serde(flatten, skip_serializing)]
+    #[schemars(skip)]
+    unknown: BTreeMap<String, toml::Value>,
+}
+
+/// How a key the configuration renamed is written now, or `None` for any other key.
+/// The old key's value is never read: this only names where it goes.
+#[must_use]
+pub fn renamed_key(key: &str) -> Option<String> {
+    const RENAMED: [(&str, &str); 5] = [
+        ("adapters", "agents"),
+        ("backends", "servers"),
+        ("sessions.adapter", "sessions.agent"),
+        ("sessions.backend", "sessions.server"),
+        ("redaction.adapter-stderr", "redaction.agent-stderr"),
+    ];
+    RENAMED.iter().find_map(|(old, new)| {
+        let rest = key.strip_prefix(old)?;
+        (rest.is_empty() || rest.starts_with('.')).then(|| format!("{new}{rest}"))
+    })
+}
+
+/// Reads a listener address: a bare port is loopback-scoped rather than
+/// wildcard, so widening past this machine stays something written on purpose.
+///
+/// # Errors
+///
+/// Fails with a message when `value` is neither a port nor `ADDR:PORT`.
+pub fn parse_listener_address(value: &str) -> Result<SocketAddr, String> {
+    if let Ok(port) = value.parse::<u16>() {
+        return Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+    }
+    value
+        .parse::<SocketAddr>()
+        .map_err(|_| format!("expected `PORT` or `ADDR:PORT`, got {value:?}"))
+}
+
+/// A user configuration Uniji refuses to start on.
+///
+/// Every variant names the file, because the first thing an operator needs is
+/// *which* file — there is only one, but its path is platform-dependent and
+/// not everyone knows where their config directory is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UserConfigError {
+    /// The file exists and cannot be read.
+    Unreadable {
+        /// The configuration file.
+        path: PathBuf,
+        /// What the read reported.
+        detail: String,
+    },
+    /// The file is not valid TOML, or not a configuration.
+    Malformed {
+        /// The configuration file.
+        path: PathBuf,
+        /// What the parser reported.
+        detail: String,
+    },
+    /// An adapter field is empty or blank.
+    EmptyField {
+        /// The configuration file.
+        path: PathBuf,
+        /// The adapter's id.
+        id: String,
+        /// The field that is empty.
+        field: &'static str,
+    },
+    /// An adapter id carries the session-id separator.
+    IdCarriesSeparator {
+        /// The configuration file.
+        path: PathBuf,
+        /// The offending id.
+        id: String,
+    },
+    /// `sessions.agent` names an adapter the file does not declare.
+    UnknownDefault {
+        /// The configuration file.
+        path: PathBuf,
+        /// The id `sessions.agent` names.
+        id: String,
+    },
+    /// Several adapters and no `sessions.agent`: the order of the tables is
+    /// not allowed to pick one.
+    NoDefault {
+        /// The configuration file.
+        path: PathBuf,
+        /// The declared ids.
+        ids: Vec<String>,
+    },
+    /// A browsable root that is not an absolute path.
+    ///
+    /// Refused rather than resolved against the daemon's working directory: a
+    /// relative root means something different depending on where the daemon
+    /// was started, and a security boundary that moves with the launch
+    /// directory is not one.
+    RelativeRoot {
+        /// The configuration file.
+        path: PathBuf,
+        /// The root as written.
+        root: PathBuf,
+    },
+    /// `listener.address` is neither `PORT` nor `HOST:PORT`.
+    ListenerAddress {
+        /// The configuration file.
+        path: PathBuf,
+        /// What the address parse reported.
+        detail: String,
+    },
+    /// A backend field is empty or blank.
+    EmptyBackendField {
+        /// The configuration file.
+        path: PathBuf,
+        /// The backend's id.
+        id: String,
+        /// The field that is empty.
+        field: &'static str,
+    },
+    /// The declared adapters fail a rule every adapter set obeys; see
+    /// [`crate::CatalogError`].
+    Catalog(crate::CatalogError),
+    /// The file is valid alone, and the environment, `--config` or a flag
+    /// made it invalid.
+    Overridden(Box<UserConfigError>),
+}
+
+impl From<crate::CatalogError> for UserConfigError {
+    fn from(err: crate::CatalogError) -> Self {
+        Self::Catalog(err)
+    }
+}
+
+impl fmt::Display for UserConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unreadable { path, detail } => {
+                write!(f, "{} could not be read: {detail}", path.display())
+            }
+            Self::Malformed { path, detail } => {
+                write!(
+                    f,
+                    "{} is not a valid Uniji configuration: {detail}",
+                    path.display()
+                )
+            }
+            Self::EmptyField { path, id, field } => {
+                write!(f, "{}: agent {id:?} has an empty {field}", path.display())
+            }
+            Self::IdCarriesSeparator { path, id } => write!(
+                f,
+                "{}: agent id {id:?} must not contain {:?}",
+                path.display(),
+                crate::ADAPTER_ID_SEPARATOR
+            ),
+            Self::UnknownDefault { path, id } => write!(
+                f,
+                "{}: sessions.agent names agent {id:?}, which this file does not declare",
+                path.display()
+            ),
+            Self::NoDefault { path, ids } => write!(
+                f,
+                "{}: {} agents are declared ({}), so sessions.agent must name the one a session gets by default",
+                path.display(),
+                ids.len(),
+                ids.join(", ")
+            ),
+            Self::RelativeRoot { path, root } => write!(
+                f,
+                "{}: files.roots entry {:?} must be an absolute path",
+                path.display(),
+                root.display().to_string()
+            ),
+            Self::ListenerAddress { path, detail } => {
+                write!(f, "{}: listener.address: {detail}", path.display())
+            }
+            Self::EmptyBackendField { path, id, field } => {
+                write!(f, "{}: server {id:?} has an empty {field}", path.display())
+            }
+            Self::Catalog(err) => write!(f, "{err}"),
+            Self::Overridden(err) => write!(
+                f,
+                "{err}, once the environment, --config and flags are applied over it"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for UserConfigError {}
+
+impl UserConfig {
+    /// Read the user's file, treating its absence as an empty configuration.
+    ///
+    /// Only `NotFound` is the empty case: a file that exists but cannot be
+    /// read is a real failure, and reporting it as "no config" would be the
+    /// silent degrade this whole surface refuses.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file exists and cannot be read, or is refused by [`Self::parse`].
+    pub fn load_from(path: &Path) -> Result<Self, UserConfigError> {
+        let source = match std::fs::read_to_string(path) {
+            Ok(source) => source,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => {
+                return Err(UserConfigError::Unreadable {
+                    path: path.to_path_buf(),
+                    detail: err.to_string(),
+                });
+            }
+        };
+        Self::parse(&source, path)
+    }
+
+    /// Read the file from its one real location, with the environment and
+    /// this process's `--config` over it ([`crate::layers`]).
+    ///
+    /// A platform with no config directory ([`crate::config_path`] returning
+    /// `None`) is treated exactly like an absent file, not like an error: the
+    /// alternative — falling back to a shared temp directory to have
+    /// somewhere to read — is the unsafe fallback this file's location
+    /// deliberately does not have. See [`crate::config_dir`].
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file cannot be read, or the configuration is refused with
+    /// every layer applied.
+    pub fn load() -> Result<Self, UserConfigError> {
+        crate::layers::Layered::load(&[]).map(|layered| layered.config)
+    }
+
+    /// Parse and validate a configuration source.
+    ///
+    /// `path` is carried purely so every message can name the file; it is not
+    /// read.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `source` is not valid TOML, not a configuration, or breaks a rule
+    /// checkable on the file alone.
+    pub fn parse(source: &str, path: &Path) -> Result<Self, UserConfigError> {
+        let config: Self = toml::from_str(source).map_err(|err| UserConfigError::Malformed {
+            path: path.to_path_buf(),
+            detail: err.to_string(),
+        })?;
+        config.validate(path)?;
+        for key in config.unknown_keys() {
+            if let Some(renamed) = renamed_key(&key) {
+                tracing::warn!(
+                    file = %path.display(),
+                    key,
+                    "ignoring a key the Uniji configuration renamed: write it as {renamed}"
+                );
+            } else {
+                tracing::warn!(
+                    file = %path.display(),
+                    key,
+                    "ignoring an unknown key in the Uniji configuration"
+                );
+            }
+        }
+        Ok(config)
+    }
+
+    pub(crate) fn from_table(table: toml::Table, path: &Path) -> Result<Self, UserConfigError> {
+        let config: Self =
+            toml::Value::Table(table)
+                .try_into()
+                .map_err(|err: toml::de::Error| UserConfigError::Malformed {
+                    path: path.to_path_buf(),
+                    detail: err.to_string(),
+                })?;
+        config.validate(path)?;
+        Ok(config)
+    }
+
+    /// Keys this build does not know, by dotted path. They are ignored rather
+    /// than refused so a file written by another build still starts the daemon.
+    #[must_use]
+    pub fn unknown_keys(&self) -> Vec<String> {
+        let under = |table: &str, unknown: &BTreeMap<String, toml::Value>| {
+            unknown
+                .keys()
+                .map(|key| format!("{table}.{key}"))
+                .collect::<Vec<_>>()
+        };
+        let mut keys: Vec<String> = self.unknown.keys().cloned().collect();
+        keys.extend(under("sessions", &self.sessions.unknown));
+        for (id, adapter) in &self.adapters {
+            keys.extend(under(&format!("agents.{id}"), &adapter.unknown));
+        }
+        keys.extend(under("files", &self.files.unknown));
+        keys.extend(under("worktrees", &self.worktrees.unknown));
+        keys.extend(under("listener", &self.listener.unknown));
+        keys.extend(under("redaction", &self.redaction.unknown));
+        for (id, backend) in &self.backends {
+            keys.extend(under(&format!("servers.{id}"), &backend.unknown));
+        }
+        keys.extend(under("terminal", &self.terminal.unknown));
+        for (server, tool) in &self.tools {
+            keys.extend(under(&format!("tools.{server}"), &tool.unknown));
+        }
+        keys
+    }
+
+    /// What to say when no agent is declared: the plain hint, or, when the file still
+    /// declares agents under the old `[adapters]` table, that table's new name.
+    #[must_use]
+    pub fn no_agent_hint(&self) -> String {
+        if self.unknown.contains_key("adapters") {
+            "no agent is configured: `[adapters]` is now `[agents]`, so rename the table".into()
+        } else {
+            crate::NO_ADAPTER_HINT.into()
+        }
+    }
+
+    /// Each adapter's `session-meta`, by id, for the adapters that declare one.
+    #[must_use]
+    pub fn session_meta(&self) -> Vec<(String, serde_json::Value)> {
+        self.adapters
+            .iter()
+            .filter_map(|(id, adapter)| Some((id.clone(), adapter.session_meta.clone()?)))
+            .collect()
+    }
+
+    /// The ids of the adapters that set `force-prompt-suggestions`.
+    #[must_use]
+    pub fn forcing_prompt_suggestions(&self) -> Vec<String> {
+        self.adapters
+            .iter()
+            .filter(|(_, adapter)| adapter.force_prompt_suggestions)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// The names of the built-in servers the file turns off.
+    #[must_use]
+    pub fn tools_off(&self) -> BTreeSet<String> {
+        self.tools
+            .iter()
+            .filter(|(_, tool)| tool.off)
+            .map(|(server, _)| server.clone())
+            .collect()
+    }
+
+    /// Whether the file asks for anything at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.sessions.adapter.is_none()
+            && self.adapters.is_empty()
+            && self.files.roots.is_empty()
+            && self.listener.address.is_none()
+            && self.redaction.adapter_stderr
+            && self.sessions.backend.is_none()
+            && self.backends.is_empty()
+            && self.tools.is_empty()
+            && self.terminal.glyphs == crate::Glyphs::default()
+            && self.terminal.notifications == crate::Notifications::default()
+    }
+
+    /// The listener address the file declares, read as `--listen` reads one.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `listener.address` is neither a port nor `HOST:PORT`.
+    pub fn listener_address(&self, path: &Path) -> Result<Option<SocketAddr>, UserConfigError> {
+        self.listener
+            .address
+            .as_deref()
+            .map(parse_listener_address)
+            .transpose()
+            .map_err(|detail| UserConfigError::ListenerAddress {
+                path: path.to_path_buf(),
+                detail,
+            })
+    }
+
+    /// Everything checkable on the file alone: no blank fields, ids that can
+    /// round-trip through a session id, absolute roots and a readable listener
+    /// address. A duplicate id is already a TOML error.
+    fn validate(&self, path: &Path) -> Result<(), UserConfigError> {
+        for (id, adapter) in &self.adapters {
+            let named: [(&'static str, Option<&String>); 4] = [
+                ("id", Some(id)),
+                ("name", adapter.name.as_ref()),
+                ("description", adapter.description.as_ref()),
+                ("command", Some(&adapter.command)),
+            ];
+            for (field, value) in named {
+                if value.is_some_and(|value| value.trim().is_empty()) {
+                    return Err(UserConfigError::EmptyField {
+                        path: path.to_path_buf(),
+                        id: id.clone(),
+                        field,
+                    });
+                }
+            }
+            if id.contains(crate::ADAPTER_ID_SEPARATOR) {
+                return Err(UserConfigError::IdCarriesSeparator {
+                    path: path.to_path_buf(),
+                    id: id.clone(),
+                });
+            }
+        }
+        for root in &self.files.roots {
+            if !root.is_absolute() {
+                return Err(UserConfigError::RelativeRoot {
+                    path: path.to_path_buf(),
+                    root: root.clone(),
+                });
+            }
+        }
+        self.listener_address(path)?;
+        self.validate_backends(path)
+    }
+
+    fn validate_backends(&self, path: &Path) -> Result<(), UserConfigError> {
+        for (id, backend) in &self.backends {
+            let named: [(&'static str, Option<&String>); 4] = [
+                ("id", Some(id)),
+                ("address", Some(&backend.address)),
+                ("name", backend.name.as_ref()),
+                ("username", backend.username.as_ref()),
+            ];
+            for (field, value) in named {
+                if value.is_some_and(|value| value.trim().is_empty()) {
+                    return Err(UserConfigError::EmptyBackendField {
+                        path: path.to_path_buf(),
+                        id: id.clone(),
+                        field,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The adapters this file declares; none when it declares none.
+    ///
+    /// `path` names the file in any error; pass the path the config was read
+    /// from.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `sessions.agent` names an adapter the file does not declare,
+    /// or several are declared and none is named.
+    pub fn resolve(&self, path: &Path) -> Result<crate::catalog::AdapterCatalog, UserConfigError> {
+        let adapters = self
+            .adapters
+            .iter()
+            .map(|(id, user)| crate::catalog::CatalogAdapter {
+                id: id.clone(),
+                name: user.name.clone().unwrap_or_else(|| id.clone()),
+                description: user.description.clone().unwrap_or_else(|| id.clone()),
+                command: user.command.clone(),
+            })
+            .collect();
+
+        crate::catalog::AdapterCatalog::from_parts(adapters, self.sessions.adapter.clone()).map_err(
+            |err| match err {
+                crate::CatalogError::UnknownDefault { id } => UserConfigError::UnknownDefault {
+                    path: path.to_path_buf(),
+                    id,
+                },
+                crate::CatalogError::NoDefault { ids } => UserConfigError::NoDefault {
+                    path: path.to_path_buf(),
+                    ids,
+                },
+                other => UserConfigError::Catalog(other),
+            },
+        )
+    }
+
+    /// [`Self::resolve`] against the file's real location.
+    ///
+    /// On the platforms Uniji supports, [`crate::config_path`] is always
+    /// `Some`; the placeholder below only stands in for a message on the
+    /// platform-with-no-config-dir case, which reaches here at all only if a
+    /// caller resolves a hand-built (non-empty) configuration directly rather
+    /// than going through [`Self::load`] — [`Self::load`] itself never
+    /// reaches this path with anything but an empty, unfailing config.
+    pub(crate) fn resolve_default(
+        &self,
+    ) -> Result<crate::catalog::AdapterCatalog, UserConfigError> {
+        let path = crate::config_path();
+        let path = path
+            .as_deref()
+            .unwrap_or_else(|| Path::new("uniji/config.toml"));
+        self.resolve(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(source: &str) -> Result<UserConfig, UserConfigError> {
+        UserConfig::parse(source, Path::new("/home/u/.config/uniji/config.toml"))
+    }
+
+    fn resolve(source: &str) -> Result<crate::catalog::AdapterCatalog, UserConfigError> {
+        let path = Path::new("/home/u/.config/uniji/config.toml");
+        parse(source).expect("parses").resolve(path)
+    }
+
+    #[test]
+    fn a_tools_table_turns_off_only_the_servers_that_say_so() {
+        let config =
+            parse("[tools.uniji]\noff = true\n[tools.other]\noff = false\n[tools.third]\n")
+                .expect("parses");
+        assert_eq!(
+            config.tools_off().into_iter().collect::<Vec<_>>(),
+            ["uniji"]
+        );
+        assert!(!config.is_empty());
+        assert!(parse("").expect("parses").tools_off().is_empty());
+    }
+
+    #[test]
+    fn an_unknown_key_in_a_tools_table_is_reported() {
+        let config = parse("[tools.uniji]\nenabled = false\n").expect("parses");
+        assert!(config.tools_off().is_empty());
+        assert_eq!(config.unknown_keys(), ["tools.uniji.enabled"]);
+    }
+
+    #[test]
+    fn adapter_stderr_is_redacted_unless_the_file_says_otherwise() {
+        let default = parse("").unwrap();
+        assert!(default.redaction.adapter_stderr);
+        assert!(default.is_empty());
+        let off = parse("[redaction]\nagent-stderr = false").unwrap();
+        assert!(!off.redaction.adapter_stderr);
+        assert!(!off.is_empty());
+        assert_eq!(off.unknown_keys(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn worktrees_stay_in_backups_unless_the_file_says_otherwise() {
+        assert!(!parse("").unwrap().worktrees.exclude_from_backups);
+        let set = parse("[worktrees]\nexclude-from-backups = true").unwrap();
+        assert!(set.worktrees.exclude_from_backups);
+    }
+
+    #[test]
+    fn an_idle_process_keeps_a_worktree_for_an_hour_unless_the_file_says_otherwise() {
+        assert_eq!(parse("").unwrap().worktrees.idle_process_grace_minutes, 60);
+        let set = parse("[worktrees]\nidle-process-grace-minutes = 5").unwrap();
+        assert_eq!(set.worktrees.idle_process_grace_minutes, 5);
+    }
+
+    #[test]
+    fn a_missing_file_is_an_empty_config() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("uniji").join("config.toml");
+        let config = UserConfig::load_from(&path).expect("absence is not an error");
+        assert!(config.is_empty());
+    }
+
+    /// Uniji owns no file next to the user's — reading must not create one.
+    #[test]
+    fn reading_an_absent_file_writes_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("uniji").join("config.toml");
+        UserConfig::load_from(&path).expect("absence is not an error");
+        assert!(!path.exists(), "Uniji must not create the config file");
+        assert!(
+            !path.parent().expect("has a parent").exists(),
+            "Uniji must not create the config directory"
+        );
+    }
+
+    #[test]
+    fn parses_every_table_of_the_documented_shape() {
+        let config = parse(
+            r#"
+            [sessions]
+            agent = "codex"
+
+            [files]
+            roots = ["/home/u/Code"]
+
+            [agents.codex]
+            name = "Codex ACP"
+            description = "d"
+            command = "my-codex"
+
+            [agents.claude]
+            command = "my-claude"
+
+            [worktrees]
+            exclude-from-backups = true
+
+            [listener]
+            address = "0.0.0.0:8420"
+            "#,
+        )
+        .expect("parses");
+        assert_eq!(config.sessions.adapter.as_deref(), Some("codex"));
+        assert_eq!(config.adapters["codex"].command, "my-codex");
+        assert_eq!(config.adapters["codex"].name.as_deref(), Some("Codex ACP"));
+        assert_eq!(config.files.roots, [PathBuf::from("/home/u/Code")]);
+        assert!(config.worktrees.exclude_from_backups);
+        assert_eq!(config.listener.address.as_deref(), Some("0.0.0.0:8420"));
+        assert_eq!(config.unknown_keys(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn force_prompt_suggestions_is_on_unless_an_adapter_turns_it_off() {
+        let config = parse(
+            r#"
+            [sessions]
+            agent = "claude"
+
+            [agents.claude]
+            command = "claude-agent-acp"
+
+            [agents.codex]
+            command = "codex-acp"
+            force-prompt-suggestions = false
+            "#,
+        )
+        .expect("parses");
+        assert_eq!(config.forcing_prompt_suggestions(), ["claude"]);
+        assert_eq!(config.unknown_keys(), Vec::<String>::new());
+        assert_eq!(
+            parse("").unwrap().forcing_prompt_suggestions(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn session_meta_is_read_as_json_per_adapter() {
+        let config = parse(
+            r#"
+            [sessions]
+            agent = "claude"
+
+            [agents.claude]
+            command = "c"
+
+            [agents.claude.session-meta.claudeCode.options.extraArgs]
+            thinking-display = "summarized"
+
+            [agents.codex]
+            command = "x"
+            "#,
+        )
+        .expect("parses");
+        assert_eq!(
+            config.session_meta(),
+            [(
+                "claude".to_string(),
+                serde_json::json!({
+                    "claudeCode": {"options": {"extraArgs": {"thinking-display": "summarized"}}}
+                })
+            )]
+        );
+        assert_eq!(config.unknown_keys(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_renamed_key_names_its_new_spelling_and_no_other_key_does() {
+        for (old, new) in [
+            ("adapters", "agents"),
+            ("adapters.claude.command", "agents.claude.command"),
+            ("backends.desk.kind", "servers.desk.kind"),
+            ("sessions.adapter", "sessions.agent"),
+            ("sessions.backend", "sessions.server"),
+            ("redaction.adapter-stderr", "redaction.agent-stderr"),
+        ] {
+            assert_eq!(renamed_key(old).as_deref(), Some(new), "{old}");
+        }
+        for other in [
+            "surprise",
+            "adaptersx",
+            "sessions.adapters",
+            "agents.claude",
+        ] {
+            assert_eq!(renamed_key(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn an_old_adapters_table_reads_as_no_agent_and_the_hint_names_the_rename() {
+        let config = parse("[adapters.claude]\ncommand = \"c\"\n").expect("parses");
+        assert!(config.adapters.is_empty());
+        assert!(
+            config
+                .no_agent_hint()
+                .contains("`[adapters]` is now `[agents]`"),
+            "{}",
+            config.no_agent_hint()
+        );
+        assert_eq!(
+            parse("").expect("parses").no_agent_hint(),
+            crate::NO_ADAPTER_HINT
+        );
+    }
+
+    #[test]
+    fn an_unknown_key_is_ignored_and_named_by_its_path() {
+        let config = parse(
+            r#"
+            surprise = 1
+
+            [sessions]
+            adapter = "work"
+
+            [agents.claude]
+            command = "c"
+            install = "mise use -g node@22"
+            "#,
+        )
+        .expect("parses");
+        assert_eq!(config.adapters["claude"].command, "c");
+        assert_eq!(
+            config.unknown_keys(),
+            ["surprise", "sessions.adapter", "agents.claude.install"]
+        );
+    }
+
+    #[test]
+    fn a_snake_case_key_is_not_its_kebab_case_spelling() {
+        let config = parse("[worktrees]\nexclude_from_backups = true").expect("parses");
+        assert!(!config.worktrees.exclude_from_backups);
+        assert_eq!(config.unknown_keys(), ["worktrees.exclude_from_backups"]);
+    }
+
+    #[test]
+    fn a_typo_that_leaves_a_required_field_missing_is_still_refused() {
+        let err = parse("[agents.claude]\ncommnd = \"typo\"\n").expect_err("refuses");
+        assert!(err.to_string().contains("command"), "{err}");
+    }
+
+    #[test]
+    fn an_empty_field_is_refused_and_named() {
+        let err = parse("[agents.claude]\ncommand = \"   \"\n").expect_err("refuses");
+        let message = err.to_string();
+        assert!(
+            message.contains("/home/u/.config/uniji/config.toml"),
+            "{message}"
+        );
+        assert!(message.contains("command"), "{message}");
+        assert!(message.contains("empty"), "{message}");
+    }
+
+    #[test]
+    fn an_empty_id_is_refused() {
+        let err = parse("[agents.\"\"]\ncommand = \"c\"\n").expect_err("refuses");
+        assert!(
+            matches!(err, UserConfigError::EmptyField { field: "id", .. }),
+            "{err:?}"
+        );
+    }
+
+    /// The same injectivity rule `--agent` ids and catalog ids obey —
+    /// session ids are `<adapter>:<generation>:<acp id>`.
+    #[test]
+    fn an_id_carrying_the_session_separator_is_refused() {
+        let err = parse("[agents.\"a:b\"]\ncommand = \"c\"\n").expect_err("refuses");
+        assert!(
+            matches!(err, UserConfigError::IdCarriesSeparator { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_duplicate_id_is_a_toml_error() {
+        let err = parse("[agents.claude]\ncommand = \"one\"\n[agents.claude]\ncommand = \"two\"\n")
+            .expect_err("refuses");
+        assert!(matches!(err, UserConfigError::Malformed { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn an_empty_file_parses_as_an_empty_config() {
+        assert!(parse("").expect("parses").is_empty());
+    }
+
+    #[test]
+    fn a_present_file_is_read_from_disk() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[agents.claude]\ncommand = \"mine\"\n").expect("writes fixture");
+        let config = UserConfig::load_from(&path).expect("loads");
+        assert_eq!(config.adapters["claude"].command, "mine");
+    }
+
+    #[test]
+    fn no_config_resolves_to_an_empty_catalog() {
+        let catalog = resolve("").expect("resolves");
+        assert_eq!(catalog.adapters(), []);
+        assert!(catalog.default_adapter().is_none());
+        assert_eq!(catalog.advertised(), []);
+    }
+
+    #[test]
+    fn one_adapter_is_the_default_without_sessions_adapter() {
+        let catalog = resolve("[agents.only]\ncommand = \"x\"\n").expect("resolves");
+        assert_eq!(catalog.advertised()[0].name, "only");
+    }
+
+    #[test]
+    fn sessions_adapter_leads_the_advertised_set() {
+        let catalog = resolve(
+            "[sessions]\nagent = \"b\"\n[agents.a]\ncommand = \"x\"\n[agents.b]\ncommand = \"y\"\n",
+        )
+        .expect("resolves");
+        let names: Vec<_> = catalog.advertised().into_iter().map(|a| a.name).collect();
+        assert_eq!(names, ["b", "a"]);
+    }
+
+    #[test]
+    fn several_adapters_without_sessions_adapter_are_refused_naming_the_key() {
+        let err = resolve("[agents.b]\ncommand = \"y\"\n[agents.a]\ncommand = \"x\"\n")
+            .expect_err("refuses");
+        assert!(matches!(err, UserConfigError::NoDefault { .. }), "{err:?}");
+        let message = err.to_string();
+        assert!(message.contains("sessions.agent"), "{message}");
+        assert!(
+            message.contains("/home/u/.config/uniji/config.toml"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn the_order_of_the_adapter_tables_decides_nothing() {
+        let forward = "[sessions]\nagent = \"m\"\n[agents.z]\ncommand = \"1\"\n[agents.m]\ncommand = \"2\"\n[agents.a]\ncommand = \"3\"\n";
+        let backward = "[sessions]\nagent = \"m\"\n[agents.a]\ncommand = \"3\"\n[agents.m]\ncommand = \"2\"\n[agents.z]\ncommand = \"1\"\n";
+        assert_eq!(
+            resolve(forward).expect("resolves"),
+            resolve(backward).expect("resolves")
+        );
+    }
+
+    #[test]
+    fn a_default_naming_no_adapter_is_refused() {
+        for source in [
+            "[sessions]\nagent = \"nope\"",
+            "[sessions]\nagent = \"nope\"\n[agents.a]\ncommand = \"x\"\n",
+        ] {
+            let err = resolve(source).expect_err("refuses");
+            assert!(
+                matches!(err, UserConfigError::UnknownDefault { .. }),
+                "{err:?}"
+            );
+            assert!(err.to_string().contains("sessions.agent"), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_adapter_without_a_command_fails_to_parse() {
+        let err = parse("[agents.mine]\nname = \"Mine\"\n").expect_err("refuses");
+        assert!(err.to_string().contains("command"), "{err}");
+    }
+
+    #[test]
+    fn browsable_roots_are_read_as_written() {
+        let config = parse(r#"files.roots = ["/home/u/Code", "/srv/work"]"#).expect("parses");
+        assert_eq!(
+            config.files.roots,
+            [PathBuf::from("/home/u/Code"), PathBuf::from("/srv/work")]
+        );
+        assert!(
+            !config.is_empty(),
+            "a file declaring roots asks for something"
+        );
+    }
+
+    /// A root that moves with the daemon's launch directory is not a boundary.
+    #[test]
+    fn a_relative_root_is_refused() {
+        let err = parse("[files]\nroots = [\"Code\"]").expect_err("refuses");
+        assert!(
+            matches!(err, UserConfigError::RelativeRoot { .. }),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("/home/u/.config/uniji/config.toml"),
+            "the message names the file to fix: {err}"
+        );
+    }
+
+    /// Absence is the ordinary case, and it means the daemon's own directory —
+    /// which is the *daemon's* rule, not this parser's. All this asserts is
+    /// that no roots parses, so the daemon gets to apply it.
+    #[test]
+    fn no_roots_is_an_ordinary_config() {
+        let config = parse("").expect("parses");
+        assert_eq!(config.files.roots, [] as [PathBuf; 0]);
+        assert!(config.is_empty());
+    }
+
+    #[test]
+    fn a_listener_address_reads_as_listen_does() {
+        let path = Path::new("/tmp/config.toml");
+        let port = parse("[listener]\naddress = \"8420\"").expect("parses");
+        assert_eq!(
+            port.listener_address(path).expect("reads"),
+            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 8420)))
+        );
+        let wide = parse("[listener]\naddress = \"0.0.0.0:8420\"").expect("parses");
+        assert_eq!(
+            wide.listener_address(path).expect("reads"),
+            Some("0.0.0.0:8420".parse().expect("an address"))
+        );
+        assert_eq!(parse("").expect("parses").listener_address(path), Ok(None));
+    }
+
+    #[test]
+    fn an_unreadable_listener_address_is_refused_naming_the_key() {
+        let err = parse("[listener]\naddress = \"everywhere\"").expect_err("refuses");
+        assert!(
+            matches!(err, UserConfigError::ListenerAddress { .. }),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("listener.address"), "{err}");
+    }
+
+    #[test]
+    fn a_backend_reads_every_key_and_sessions_backend_names_one() {
+        let config = parse(
+            r#"
+            [sessions]
+            server = "work"
+
+            [servers.work]
+            kind = "uniji"
+            address = "wss://work.example.ts.net"
+
+            [servers.dash]
+            kind = "dashboard"
+            address = "https://dash.example.ts.net"
+            name = "Dashboard"
+            username = "operator"
+            off = true
+            "#,
+        )
+        .expect("parses");
+        assert_eq!(config.sessions.backend.as_deref(), Some("work"));
+        let work = &config.backends["work"];
+        assert_eq!(work.kind, crate::BackendKind::UNIJI);
+        assert_eq!(work.address, "wss://work.example.ts.net");
+        assert_eq!(work.name_or("work"), "work");
+        assert!(!work.off);
+        let dash = &config.backends["dash"];
+        assert_eq!(dash.kind.as_str(), "dashboard");
+        assert_eq!(dash.name_or("dash"), "Dashboard");
+        assert_eq!(dash.username.as_deref(), Some("operator"));
+        assert!(dash.off);
+        assert_eq!(config.unknown_keys(), Vec::<String>::new());
+        assert!(!config.is_empty());
+    }
+
+    /// No secret is declared: one written in the table is an unknown key, not a
+    /// credential.
+    #[test]
+    fn a_secret_in_a_backend_table_is_warned_as_unknown() {
+        let config = parse(
+            "[servers.work]\nkind = \"uniji\"\naddress = \"wss://t\"\ntoken = \"t\"\npassword = \"p\"\n",
+        )
+        .expect("parses");
+        assert_eq!(
+            config.unknown_keys(),
+            ["servers.work.password", "servers.work.token"]
+        );
+    }
+
+    #[test]
+    fn a_backend_of_a_misspelled_kind_or_without_an_address_is_refused() {
+        let err = parse("[servers.a]\nkind = \"Other\"\naddress = \"x\"\n").expect_err("refuses");
+        assert!(matches!(err, UserConfigError::Malformed { .. }), "{err:?}");
+        let err = parse("[servers.a]\nkind = \"other\"\n").expect_err("refuses");
+        assert!(err.to_string().contains("address"), "{err}");
+    }
+
+    #[test]
+    fn an_empty_backend_field_is_refused_and_named() {
+        let err = parse("[servers.a]\nkind = \"other\"\naddress = \" \"\n").expect_err("refuses");
+        assert!(
+            matches!(
+                err,
+                UserConfigError::EmptyBackendField {
+                    field: "address",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("server \"a\""), "{err}");
+    }
+
+    /// The daemon reads none of it, so a backend never decides whether a
+    /// daemon starts.
+    #[test]
+    fn backends_leave_the_adapter_catalog_alone() {
+        let catalog = resolve(
+            "[sessions]\nserver = \"nowhere\"\n[servers.a]\nkind = \"other\"\naddress = \"x\"\n",
+        )
+        .expect("resolves");
+        assert_eq!(catalog.adapters(), []);
+    }
+}

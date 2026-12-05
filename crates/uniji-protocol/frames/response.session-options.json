@@ -1,0 +1,85 @@
+{
+  "jsonrpc": "2.0",
+  "id": 4,
+  "result": {
+    "configOptions": [
+      {
+        "configId": "model",
+        "name": "Model",
+        "description": "which model",
+        "category": "model",
+        "type": "boolean",
+        "currentValue": true,
+        "_meta": {
+          "sh.uniji/option": {
+            "readOnly": true
+          }
+        }
+      },
+      {
+        "configId": "model",
+        "name": "Model",
+        "description": "which model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "opus",
+        "options": [
+          {
+            "value": "opus",
+            "name": "Opus",
+            "description": "the big one",
+            "_meta": {
+              "sh.uniji/choice": {
+                "default": true
+              }
+            }
+          }
+        ]
+      },
+      {
+        "configId": "model",
+        "name": "Model",
+        "description": "which model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "opus",
+        "options": [
+          {
+            "groupId": "anthropic",
+            "name": "Anthropic",
+            "options": [
+              {
+                "value": "opus",
+                "name": "Opus",
+                "description": "the big one",
+                "_meta": {
+                  "sh.uniji/choice": {
+                    "default": true,
+                    "ladder": "Opus"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "availableCommands": [
+      {
+        "type": "command",
+        "name": "review",
+        "description": "Review the diff",
+        "input": {
+          "type": "text",
+          "hint": "what to look at"
+        }
+      },
+      {
+        "type": "skill",
+        "name": "proofread",
+        "description": "Read a draft for typos and unclear sentences",
+        "path": "/home/a/skills/proofread/SKILL.md"
+      }
+    ]
+  }
+}

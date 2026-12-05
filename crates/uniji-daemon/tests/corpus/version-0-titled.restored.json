@@ -1,0 +1,27 @@
+{
+  "session": {
+    "title": "Titled as label",
+    "cwd": "/w",
+    "archived": false,
+    "archivedAt": null,
+    "agent": "stub",
+    "createdAt": 5,
+    "updatedAt": null,
+    "agentSessionId": "titled",
+    "checkout": {
+      "isGit": true,
+      "repo": "r"
+    },
+    "unreadSince": null,
+    "mark": "parked",
+    "needsUser": null,
+    "scripted": null
+  },
+  "notify": true,
+  "archiveArmed": false,
+  "sourceWorktree": null,
+  "background": null,
+  "seq": 3,
+  "configOptions": null,
+  "transcript": []
+}

@@ -1,0 +1,11 @@
+{
+  "jsonrpc": "2.0",
+  "id": 100,
+  "error": {
+    "code": -32002,
+    "message": "unknown session s9",
+    "data": {
+      "sessionId": "s9"
+    }
+  }
+}

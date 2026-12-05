@@ -1,0 +1,9 @@
+{
+  "jsonrpc": "2.0",
+  "id": 8,
+  "result": {
+    "blob": "AAAA",
+    "uri": "uniji://upload/u1",
+    "mimeType": "image/webp"
+  }
+}

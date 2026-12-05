@@ -1,0 +1,102 @@
+[package]
+autotests = false
+name = "uniji-daemon"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "A daemon that runs ACP agents under adapter hosts and serves the Uniji protocol to clients over a Unix socket and WebSocket"
+repository = "https://github.com/non-identifie/uniji"
+readme = "README.md"
+keywords = ["acp", "agent", "daemon", "json-rpc", "websocket"]
+categories = ["network-programming", "asynchronous"]
+include = ["src/**/*.rs", "schema/*.json", "tests/**/*.rs", "tests/**/*.json", "tests/**/*.jsonl", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[lib]
+name = "uniji_daemon"
+path = "src/lib.rs"
+
+[features]
+# Exposes the in-process stub agents and daemon fixtures in `testing` to other
+# crates' tests. Off by default so the stubs stay out of release builds; the
+# crate's own tests get the module without it.
+testing = []
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+required-features = ["testing"]
+
+[dependencies]
+uniji-config = { workspace = true }
+uniji-protocol = { workspace = true }
+uniji-server = { workspace = true }
+uniji-usage = { workspace = true }
+semver = { workspace = true }
+agent-client-protocol = { workspace = true, features = ["unstable_auth_status", "unstable_session_archive", "unstable_session_fork", "unstable_session_options"] }
+agent-client-protocol-conductor = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "fs", "process", "time", "signal"] }
+tokio-tungstenite = { workspace = true }
+futures = { workspace = true }
+rustix = { workspace = true }
+tokio-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+shell-words = { workspace = true }
+tracing = { workspace = true }
+dirs = { workspace = true }
+data-encoding = { workspace = true }
+percent-encoding = { workspace = true }
+sha2 = { workspace = true }
+getrandom = { workspace = true }
+hmac = "0.13"
+# The push service's one POST and the MCP endpoints, on the HTTP stack the
+# translators already bring.
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = { workspace = true }
+http = "1"
+bytes = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+# RFC 8291 push encryption, on the crypto rustls already brings.
+ring = "0.17"
+thiserror = { workspace = true }
+tempfile = { workspace = true }
+regex = "1"
+toml = { workspace = true }
+pulldown-cmark = { workspace = true }
+
+[dev-dependencies]
+# Pinned to the major the ACP schema crate itself derives against; the graph
+# also carries schemars 0.9, whose `JsonSchema` is a different trait.
+schemars = { workspace = true }
+uniji-usage = { workspace = true, features = ["testing"] }
+proptest = { workspace = true }
+# why: an unprompted turn's quiet window is 30s, which a test crosses on a
+# paused clock rather than by waiting it out.
+tokio = { workspace = true, features = ["test-util"] }
+
+[[test]]
+name = "command_runner_tape"
+required-features = ["testing"]
+
+[[example]]
+name = "restore_report"
+required-features = ["testing"]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+cargo_common_metadata = "warn"
+exhaustive_enums = "warn"
+unwrap_used = "warn"
+expect_used = "warn"

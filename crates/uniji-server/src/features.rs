@@ -1,0 +1,341 @@
+//! A backend's column in the backends README's table of what each backend serves,
+//! read against what its translator advertises.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use uniji_protocol::initialize::AgentCapabilitiesExt;
+use uniji_protocol::initialize::CapabilitiesExt;
+use uniji_protocol::initialize::InitializeRequestExt;
+
+use uniji_protocol::initialize::{
+    AgentCapabilities, Implementation, InitializeRequest, InitializeResponse, MarkKind,
+    SessionCapabilitiesExt,
+};
+use uniji_protocol::meta::key;
+use uniji_protocol::session::{ListSessionsRequest, ListSessionsResponse};
+
+/// The capability key review advertises under. Review is linked above this crate,
+/// so the crate repeats the key to read it.
+pub const REVIEW_KEY: &str = "sh.uniji/review";
+
+use crate::backend::Backend;
+
+/// What a client is handed: the `initialize` result's capabilities, and the
+/// sessions `sessions/list` answers.
+pub trait Advertises: Sync {
+    /// The capabilities the translator's `initialize` result carries.
+    ///
+    /// # Errors
+    ///
+    /// When the handshake or its reply fails.
+    fn capabilities(&self) -> impl Future<Output = Result<AgentCapabilities, String>> + Send;
+    /// The sessions the translator lists.
+    ///
+    /// # Errors
+    ///
+    /// When the listing or its reply fails.
+    fn sessions(&self) -> impl Future<Output = Result<ListSessionsResponse, String>> + Send;
+    /// The transcript entry kinds the translator emits, which no capability announces.
+    fn entry_kinds(&self) -> &'static [&'static str];
+}
+
+impl<B: Backend> Advertises for B {
+    async fn capabilities(&self) -> Result<AgentCapabilities, String> {
+        let params = InitializeRequest::uniji_client(Implementation::new("features", "0"));
+        let params = serde_json::to_value(params).map_err(|error| error.to_string())?;
+        let result = crate::serve::handshake(self, params)
+            .await
+            .map_err(|error| error.to_string())?;
+        let result: InitializeResponse =
+            serde_json::from_value(result).map_err(|error| error.to_string())?;
+        Ok(result.capabilities)
+    }
+
+    async fn sessions(&self) -> Result<ListSessionsResponse, String> {
+        let listed = self
+            .list_sessions(ListSessionsRequest::default())
+            .await
+            .map_err(|error| error.to_string())?;
+        serde_json::from_value(listed).map_err(|error| error.to_string())
+    }
+
+    fn entry_kinds(&self) -> &'static [&'static str] {
+        Backend::entry_kinds(self)
+    }
+}
+
+const KEYS: &[&str] = &[
+    "prompt.image",
+    "prompt.skill",
+    "turn.cancel",
+    "turn.steer",
+    "turn.rewind",
+    "turn.fork",
+    "session.options",
+    "session.delete",
+    "session.archive",
+    "session.worktree",
+    "session.pin",
+    "session.park",
+    "session.startKey",
+    "session.page",
+    "session.mcp",
+    "session.additionalDirectories",
+    "entry/agent_thought",
+    "entry/plan_update",
+    "entry/terminal_update",
+    "entry/_sh.uniji/elicitation",
+    "upload",
+    "fetch",
+    "fetch.paths",
+    "directories",
+    "home",
+    "defaultCwd",
+    "accounts",
+    "review",
+];
+
+/// Rows no capability advertises, so `check()` cannot read them: each translator's own tests read
+/// its cell with `served()`, beside the behaviour the cell describes.
+pub(crate) const UNADVERTISED: &[&str] = &[
+    "session.background",
+    "session.unread",
+    "fileLinks",
+    "directories.isRepoRoot",
+];
+
+/// Whether `backend`'s cell in the row for `key` starts with ✅.
+///
+/// # Errors
+///
+/// When no table has a `backend` column, a cell is malformed, or no row names `key`.
+pub fn served(doc: &str, backend: &str, key: &str) -> Result<bool, String> {
+    column(doc, backend)?
+        .get(key)
+        .copied()
+        .ok_or_else(|| format!("{key}: no row"))
+}
+
+/// A `✅ when …` cell reads as advertised, so `translator` must meet every
+/// condition its column names, and list at least one session.
+///
+/// # Errors
+///
+/// Names each row the table and the translator disagree on, or the reason the
+/// column or the translator could not be read.
+pub async fn check<A: Advertises>(doc: &str, backend: &str, translator: &A) -> Result<(), String> {
+    let column = column(doc, backend)?;
+    let advertised = advertised(translator).await?;
+    let mut wrong = Vec::new();
+    for key in KEYS {
+        match column.get(*key) {
+            None => wrong.push(format!("{key}: no row")),
+            Some(&said) if said != advertised.contains(*key) => wrong.push(format!(
+                "{key}: the table says {}, the translator {}",
+                mark(said),
+                mark(!said)
+            )),
+            Some(_) => {}
+        }
+    }
+    for key in column.keys() {
+        if !KEYS.contains(&key.as_str()) && !UNADVERTISED.contains(&key.as_str()) {
+            wrong.push(format!("{key}: a row nothing reads"));
+        }
+    }
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(wrong.join("\n"))
+    }
+}
+
+fn mark(served: bool) -> &'static str {
+    if served { "✅" } else { "❌" }
+}
+
+fn column(doc: &str, backend: &str) -> Result<BTreeMap<String, bool>, String> {
+    let mut column = BTreeMap::new();
+    let mut found = false;
+    let mut lines = doc.lines().peekable();
+    while let Some(line) = lines.next() {
+        let is_header = line.starts_with('|')
+            && lines
+                .peek()
+                .is_some_and(|next| next.starts_with("|---") || next.starts_with("| ---"));
+        if !is_header {
+            continue;
+        }
+        let header = cells(line);
+        let at = |name: &str| header.iter().position(|cell| *cell == name);
+        let (Some(key_at), Some(backend_at)) = (at("Key"), at(backend)) else {
+            continue;
+        };
+        found = true;
+        lines.next();
+        while let Some(row) = lines.next_if(|row| row.starts_with('|')) {
+            let row = cells(row);
+            let (Some(key), Some(cell)) = (row.get(key_at), row.get(backend_at)) else {
+                return Err(format!("a row too short for its table: {row:?}"));
+            };
+            let key = key.trim_matches('`').to_string();
+            let served = if cell.starts_with('✅') {
+                true
+            } else if cell.starts_with('❌') {
+                false
+            } else {
+                return Err(format!(
+                    "{key}: {backend}'s cell starts with neither ✅ nor ❌"
+                ));
+            };
+            if column.insert(key.clone(), served).is_some() {
+                return Err(format!("{key}: two rows"));
+            }
+        }
+    }
+    if found {
+        Ok(column)
+    } else {
+        Err(format!("no table has a {backend} column"))
+    }
+}
+
+fn cells(row: &str) -> Vec<&str> {
+    row.trim()
+        .trim_start_matches('|')
+        .trim_end_matches('|')
+        .split('|')
+        .map(str::trim)
+        .collect()
+}
+
+async fn advertised<A: Advertises>(translator: &A) -> Result<BTreeSet<String>, String> {
+    let mut advertised = BTreeSet::new();
+    let mut read = |key: &str, served: bool| {
+        if served {
+            advertised.insert(key.to_string());
+        }
+    };
+    let capabilities = translator.capabilities().await?;
+    let declared = |name: &str| capabilities.capability::<serde_json::Value>(name).is_some();
+    for name in [key::UPLOAD, key::FETCH, key::DIRECTORIES, REVIEW_KEY] {
+        read(name.trim_start_matches("sh.uniji/"), declared(name));
+    }
+    let fetch = capabilities.fetch();
+    read(
+        "fetch.paths",
+        fetch.is_some_and(|fetch| fetch.paths.is_some()),
+    );
+    let session = capabilities.session_capabilities();
+    let marks = session.marks();
+    for (field, served) in [
+        ("delete", session.delete.is_some()),
+        ("archive", session.archive.is_some()),
+        ("worktree", session.worktree()),
+        ("pin", marks.contains(&MarkKind::Pinned)),
+        ("park", marks.contains(&MarkKind::Parked)),
+        ("startKey", session.start_key()),
+        ("page", session.page()),
+        ("options", session.options.is_some()),
+        ("mcp", session.mcp.is_some()),
+        (
+            "additionalDirectories",
+            session.additional_directories.is_some(),
+        ),
+    ] {
+        read(&format!("session.{field}"), served);
+    }
+    let kinds = translator.entry_kinds();
+    for kind in [
+        "agent_thought",
+        "plan_update",
+        "terminal_update",
+        "_sh.uniji/elicitation",
+    ] {
+        read(&format!("entry/{kind}"), kinds.contains(&kind));
+    }
+    read("home", declared(key::HOME));
+    read("defaultCwd", declared(key::DEFAULT_CWD));
+    read("accounts", capabilities.accounts().is_some());
+
+    if let Some(prompt) = capabilities.session_capabilities().prompt {
+        read("prompt.image", prompt.image.is_some());
+        read("prompt.skill", prompt.skill.is_some());
+    }
+    let listed = translator.sessions().await?;
+    if listed.sessions.is_empty() {
+        return Err("no session listed, so no turn.* or prompt.* row can be read".into());
+    }
+    for session in &listed.sessions {
+        let turn = &session.uniji.capabilities;
+        read("turn.cancel", turn.cancel.is_some());
+        read("turn.steer", turn.steer.is_some());
+        read("turn.rewind", turn.rewind.is_some());
+        read("turn.fork", turn.fork.is_some());
+        if session.status().is_bound() {
+            read(
+                "prompt.image",
+                session.uniji.prompt_capabilities.image.is_some(),
+            );
+            read(
+                "prompt.skill",
+                session.uniji.prompt_capabilities.skill.is_some(),
+            );
+        }
+    }
+    Ok(advertised)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DOC: &str = "\
+| Group | Key | One | Two |
+|---|---|---|---|
+| A | `upload` | ✅ | ❌ |
+| | `fetch` | ✅ when asked | ❌ |
+
+| Key | One |
+|---|---|
+| `home` | ❌ |
+";
+
+    #[test]
+    fn a_column_is_read_across_every_table_naming_it() {
+        let one = column(DOC, "One").expect("read");
+        assert_eq!(
+            one,
+            BTreeMap::from([
+                ("upload".into(), true),
+                ("fetch".into(), true),
+                ("home".into(), false),
+            ])
+        );
+        assert_eq!(column(DOC, "Two").expect("read").len(), 2);
+    }
+
+    #[test]
+    fn a_single_cell_is_read_by_its_key() {
+        assert_eq!(served(DOC, "One", "upload"), Ok(true));
+        assert_eq!(served(DOC, "Two", "fetch"), Ok(false));
+        assert!(served(DOC, "One", "review").is_err());
+    }
+
+    #[test]
+    fn a_column_no_table_has_is_refused() {
+        assert!(column(DOC, "Three").is_err());
+    }
+
+    #[test]
+    fn a_cell_that_is_neither_yes_nor_no_is_refused() {
+        let doc = "| Key | One |\n|---|---|\n| `home` | maybe |\n";
+        assert!(column(doc, "One").is_err());
+    }
+
+    #[test]
+    fn a_key_twice_is_refused() {
+        let doc = "| Key | One |\n|---|---|\n| `home` | ✅ |\n| `home` | ❌ |\n";
+        assert!(column(doc, "One").is_err());
+    }
+}

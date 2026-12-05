@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ConfigList",
+  "type": "object",
+  "properties": {
+    "keys": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ConfigKey"
+      }
+    }
+  },
+  "required": [
+    "keys"
+  ],
+  "$defs": {
+    "ConfigKey": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "value": {
+          "description": "TOML, as `--config <key>=<value>` takes it.",
+          "type": "string"
+        },
+        "origin": {
+          "description": "`file`, `environment`, `--config` or `flag`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "value",
+        "origin"
+      ]
+    }
+  }
+}

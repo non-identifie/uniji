@@ -1,0 +1,3 @@
+# `just test`'s runner. CI installs the version this line names.
+[tools]
+"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.152"

@@ -1,0 +1,31 @@
+{
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "s1",
+    "update": {
+      "sessionUpdate": "session_message",
+      "messageId": "session_message-1",
+      "senderSessionId": "s2",
+      "content": [
+        {
+          "type": "text",
+          "text": "hello"
+        }
+      ]
+    },
+    "_meta": {
+      "sh.uniji/seq": {
+        "seq": 14,
+        "topic": "session:s1"
+      },
+      "sh.uniji/entry": {
+        "id": 14,
+        "op": "add",
+        "turn": 1,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0
+      }
+    }
+  }
+}

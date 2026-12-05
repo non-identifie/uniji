@@ -1,0 +1,18 @@
+{
+  "jsonrpc": "2.0",
+  "id": 13,
+  "result": {
+    "path": "/tmp",
+    "parent": "/",
+    "entries": [
+      {
+        "name": "src",
+        "path": "/tmp/src",
+        "browsable": true,
+        "isRepoRoot": true
+      }
+    ],
+    "isGit": true,
+    "truncated": true
+  }
+}

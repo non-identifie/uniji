@@ -1,0 +1,23 @@
+{
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "s1",
+    "update": {
+      "sessionUpdate": "tool_call_update",
+      "status": "failed",
+      "toolCallId": "t1"
+    },
+    "_meta": {
+      "sh.uniji/seq": {
+        "seq": 16,
+        "topic": "session:s1"
+      },
+      "sh.uniji/entry": {
+        "id": 4,
+        "op": "patch",
+        "at": 1700000002000
+      }
+    }
+  }
+}
