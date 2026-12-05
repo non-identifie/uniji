@@ -1,8 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/monogram-dark.svg">
-    <img src="assets/monogram-light.svg" alt="" width="96">
-  </picture>
+  <img src="assets/monogram.svg" alt="" width="96">
 </p>
 
 <h1 align="center">Uniji</h1>
