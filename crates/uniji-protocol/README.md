@@ -13,11 +13,16 @@ The checked-in JSON Schema under `schema/` and the canonical frames under
 `frames/` ship with the crate: the schema states each payload's shape, and a
 frame is a shape fixture, one whole message with invented values.
 
-## Stability
+## Versions
 
-The wire is the contract. The Rust API carries no stability promise: a
-release may change a type's fields, constructors or module while the bytes it
-reads and writes stay the same.
+This release holds wire version **0.1.0** of the Uniji protocol, the version a
+peer reads from `initialize`. The crate's version and the wire's move
+separately: a release that only changes the Rust API leaves the wire version
+where it was.
+
+While the crate is 0.x, a release that breaks its Rust API or the wire bumps
+its minor, and any other release bumps its patch. The wire is a 0.x draft too,
+where a break bumps the wire's minor and both peers need the same one.
 
 ## ACP's types
 

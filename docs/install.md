@@ -5,6 +5,8 @@ or on Linux on x86_64 or aarch64, and keeps it running under the machine's own s
 launchd on a Mac, a systemd user manager on Linux. [Your first session](quickstart.md)
 takes it from there.
 
+There is no build for an Intel Mac; on one, the installer and the formula stop with a message.
+
 Install with Homebrew, or without it through the installer. Pick one: each comes with its
 own supervisor, and the commands below differ between them.
 

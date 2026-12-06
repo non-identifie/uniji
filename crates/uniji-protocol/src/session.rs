@@ -1776,7 +1776,7 @@ mod tests {
         assert_eq!(listed.sessions, [stating(Some("running"))]);
     }
 
-    /// `docs/protocol/session-state.md` § Merging a pushed row
+    // docs/protocol/session-state.md § Merging a pushed row
     #[test]
     fn a_pushed_row_merges_as_the_table_has_it() {
         const ASLEEP: &str = "_sh.uniji/asleep";
@@ -1819,7 +1819,7 @@ mod tests {
         }
     }
 
-    /// `docs/protocol/session-state.md` § Merging a pushed row
+    // docs/protocol/session-state.md § Merging a pushed row
     #[test]
     fn a_state_update_moves_a_status_as_the_table_has_it() {
         use TurnState::{Idle, RequiresAction, Running};
@@ -2497,7 +2497,7 @@ mod requests_and_results {
         assert!(ListSessionsRequest::default().admits()(&at(None)));
     }
 
-    /// `docs/protocol/session-setup.md` § Listing sessions
+    // docs/protocol/session-setup.md § Listing sessions
     #[test]
     fn a_cwd_matches_by_component_and_resolves_nothing() {
         let matching = |asked: &str, row: &str| {

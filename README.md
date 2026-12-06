@@ -109,7 +109,7 @@ walks through the first prompt.
 - [Your first session](docs/quickstart.md): from a running daemon to a first prompt.
 - [The protocol](docs/protocol/): the normative specification.
 - `uniji docs` prints every command, and `uniji config docs` every configuration key.
-- [Release notes](https://github.com/non-identifie/homebrew-tap/releases), one entry per
+- [Release notes](https://github.com/non-identifie/uniji/releases), one entry per
   release.
 
 ## Contributing

@@ -55,10 +55,10 @@ pub struct ChoiceMeta {
     /// the model the agent advises.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommended: Option<bool>,
-    /// The model family a ladder stop stands for. `docs/protocol/session-config-options.md`.
+    /// The model family a ladder stop stands for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ladder: Option<String>,
-    /// Default effort beside a model row. `docs/protocol/session-config-options.md`.
+    /// Default effort beside a model row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
 }
@@ -106,19 +106,19 @@ pub fn unmarked_recommended(choice: SessionConfigSelectOption) -> SessionConfigS
     marked(choice, |held| held.recommended = None)
 }
 
-/// The `ladder` string on a model choice. `docs/protocol/session-config-options.md`.
+/// The `ladder` string on a model choice.
 #[must_use]
 pub fn ladder_stop(choice: &SessionConfigSelectOption) -> Option<&str> {
     meta::member(choice.meta.as_ref(), key::CHOICE, "ladder")?.as_str()
 }
 
-/// Marks `choice` as the ladder stop of `family`. `docs/protocol/session-config-options.md`.
+/// Marks `choice` as the ladder stop of `family`.
 #[must_use]
 pub fn marked_ladder(choice: SessionConfigSelectOption, family: &str) -> SessionConfigSelectOption {
     marked(choice, |held| held.ladder = Some(family.to_string()))
 }
 
-/// The default effort beside a model row. `docs/protocol/session-config-options.md`.
+/// The default effort beside a model row.
 #[must_use]
 pub fn default_effort(choice: &SessionConfigSelectOption) -> Option<&str> {
     meta::member(choice.meta.as_ref(), key::CHOICE, "effort")?.as_str()

@@ -488,14 +488,14 @@
           ]
         },
         "effort": {
-          "description": "Default effort beside a model row. `docs/protocol/session-config-options.md`.",
+          "description": "Default effort beside a model row.",
           "type": [
             "string",
             "null"
           ]
         },
         "ladder": {
-          "description": "The model family a ladder stop stands for. `docs/protocol/session-config-options.md`.",
+          "description": "The model family a ladder stop stands for.",
           "type": [
             "string",
             "null"
