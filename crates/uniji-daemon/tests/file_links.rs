@@ -8,6 +8,7 @@ use agent_client_protocol::v1::schema::StopReason;
 use data_encoding::BASE64;
 use uniji_daemon::file_links::link_turn;
 use uniji_daemon::ipc::handle_request;
+use uniji_daemon::media::path_media_id;
 use uniji_daemon::restore::restore;
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{
@@ -18,9 +19,10 @@ use uniji_daemon::turn_end::Ending;
 use uniji_protocol::entry::{EntryBody, v2};
 use uniji_protocol::{
     entry::EntryId,
+    error_code,
     file::FetchFileRequest,
     file_link::{FileLink, blob_links, location_uri, message_links},
-    prompt::{BlobResourceContents, file_uri},
+    prompt::{BlobResourceContents, file_uri, media_uri},
     request::ClientRequest,
     session::{NewSessionRequest, NewSessionResponse},
 };
@@ -194,6 +196,7 @@ fn link(start: usize, end: usize, path: &Path, line: Option<u32>) -> FileLink {
         start: u32::try_from(start).expect("fits"),
         end: u32::try_from(end).expect("fits"),
         uri: file_uri(path),
+        mime_type: None,
         line,
         heading: None,
     }
@@ -267,15 +270,55 @@ async fn a_candidate_outside_every_root_gets_no_span() {
 }
 
 #[tokio::test]
-async fn an_absent_path_a_directory_and_a_file_that_is_not_text_get_no_span() {
+async fn an_absent_path_and_a_directory_get_no_span() {
     let daemon = Daemon::new();
     std::fs::create_dir(daemon.root().join("dir.d")).expect("dir");
-    daemon.file("pic.png", &[0x89, b'P', b'N', b'G', 0, 1, 2]);
     let session = daemon.session().await;
-    let id = daemon.say(&session, "`missing.rs` `dir.d` `pic.png`").await;
+    let id = daemon.say(&session, "`missing.rs` `dir.d`").await;
     daemon.settle(&session).await;
 
     assert_eq!(daemon.links(&session, id).await, vec![]);
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+#[tokio::test]
+async fn a_file_that_is_not_text_links_as_media_and_fetches_only_in_its_session() {
+    let daemon = Daemon::new();
+    let pic = daemon.file("shots/pic.txt", PNG);
+    let session = daemon.session().await;
+
+    let links = daemon.linked_by(&session, "`shots/pic.txt`").await;
+
+    let uri = media_uri(&path_media_id(&pic));
+    assert_eq!(
+        links,
+        vec![FileLink {
+            mime_type: Some("image/png".to_string()),
+            uri: uri.clone(),
+            ..link(1, 14, &pic, None)
+        }]
+    );
+    let fetch = |session_id: Option<String>| {
+        handle_request(
+            ClientRequest::FetchFile(FetchFileRequest {
+                uri: uri.clone(),
+                session_id,
+                preview: None,
+            }),
+            &daemon.state,
+        )
+    };
+    let blob: BlobResourceContents =
+        serde_json::from_value(fetch(Some(session.id.clone())).await.expect("fetched"))
+            .expect("a blob");
+    assert_eq!(
+        blob.mime_type.as_ref().map(AsRef::as_ref),
+        Some("image/png")
+    );
+    assert_eq!(BASE64.decode(blob.blob.as_bytes()).expect("base64"), PNG);
+    let refused = fetch(None).await.expect_err("no session holds it");
+    assert_eq!(refused.code, error_code::RESOURCE_NOT_FOUND);
 }
 
 #[tokio::test]
@@ -356,11 +399,12 @@ async fn a_session_without_a_cwd_drops_relative_candidates_and_keeps_absolute_on
 }
 
 #[tokio::test]
-async fn a_read_and_an_edit_call_location_inside_a_root_carry_the_address() {
+async fn a_call_location_naming_a_text_file_inside_a_root_carries_the_address() {
     let daemon = Daemon::new();
     let main = daemon.file("src/main.rs", b"fn main() {}\n");
     let secret = daemon.outside().join("secret.txt");
     std::fs::write(&secret, b"x").expect("file");
+    let pic = daemon.file("pic.png", PNG);
     let session = daemon.session().await;
     let id = daemon
         .call(
@@ -368,6 +412,7 @@ async fn a_read_and_an_edit_call_location_inside_a_root_carry_the_address() {
             vec![
                 v2::ToolCallLocation::new(main.clone()).line(3),
                 v2::ToolCallLocation::new(secret),
+                v2::ToolCallLocation::new(pic),
             ],
         )
         .await;
@@ -379,6 +424,7 @@ async fn a_read_and_an_edit_call_location_inside_a_root_carry_the_address() {
     let locations = call.locations.value().expect("locations");
     assert_eq!(location_uri(&locations[0]), Some(file_uri(&main).as_str()));
     assert_eq!(location_uri(&locations[1]), None);
+    assert_eq!(location_uri(&locations[2]), None);
 }
 
 #[tokio::test]
@@ -755,14 +801,12 @@ mod vault_links {
     #[tokio::test]
     async fn an_absent_file_vault_or_path_leaves_the_url_as_it_is() {
         let (daemon, _) = daemon_with_a_vault();
-        daemon.file("notes/image.png", &[0x89, 0, 1]);
         let session = daemon.session().await;
 
         for url in [
             "obsidian://open?vault=notes&file=absent",
             "obsidian://open?vault=other&file=tasks%2Fmy%20note",
             "obsidian://open?vault=notes&file=tasks",
-            "obsidian://open?vault=notes&file=image.png",
             "obsidian://open?vault=notes",
         ] {
             let links = daemon.linked_by(&session, &format!("[n]({url})")).await;
@@ -919,6 +963,20 @@ mod fetched_markdown {
             ]
         );
         assert_eq!(marked(text, &links[2]), b"[[named#Part]]");
+    }
+
+    #[tokio::test]
+    async fn a_fetched_file_marks_no_link_to_a_file_that_is_not_text() {
+        let daemon = Daemon::new();
+        std::fs::create_dir_all(daemon.root().join(".obsidian")).expect("vault");
+        daemon.file("docs/pic.png", super::PNG);
+        let sibling = daemon.file("docs/sibling.md", b"s\n");
+        let text = "[a](pic.png) [[pic.png]] [b](sibling.md)\n";
+        let guide = daemon.file("docs/guide.md", text.as_bytes());
+
+        let (_, links) = daemon.fetched_links(&guide).await;
+
+        assert_eq!(links, vec![link(26, 27, &sibling, None)]);
     }
 
     #[tokio::test]

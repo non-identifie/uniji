@@ -35,6 +35,7 @@ const FILE_LINK: &[Name] = &[
     alike("start"),
     alike("end"),
     alike("uri"),
+    alike("mimeType"),
     alike("line"),
     alike("heading"),
 ];

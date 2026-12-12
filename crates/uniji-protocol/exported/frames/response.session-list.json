@@ -75,7 +75,9 @@
             "unreadSince": 1758870200000,
             "mark": "pinned",
             "needsUser": "The draft is ready for a read",
-            "unattended": true
+            "unattended": true,
+            "parent": "s0",
+            "subagent": true
           }
         }
       }

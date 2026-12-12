@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use uniji_protocol::initialize::AdvertisedAgent;
+use crate::DeclaredAdapter;
 
 /// One declared adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,7 +161,7 @@ impl AdapterCatalog {
     /// The set as a daemon declares it, the default first: position carries
     /// the default to the registry and the handshake.
     #[must_use]
-    pub fn advertised(&self) -> Vec<AdvertisedAgent> {
+    pub fn declared(&self) -> Vec<DeclaredAdapter> {
         let Some(default) = self.default_adapter() else {
             return Vec::new();
         };
@@ -171,9 +171,9 @@ impl AdapterCatalog {
                     .iter()
                     .filter(|adapter| adapter.id != default.id),
             )
-            .map(|adapter| AdvertisedAgent {
+            .map(|adapter| DeclaredAdapter {
                 label: (adapter.name != adapter.id).then(|| adapter.name.clone()),
-                ..AdvertisedAgent::new(adapter.id.clone(), adapter.command.clone())
+                ..DeclaredAdapter::new(adapter.id.clone(), adapter.command.clone())
             })
             .collect()
     }
@@ -196,7 +196,7 @@ mod tests {
     fn an_empty_catalog_has_no_default_and_advertises_nothing() {
         let catalog = AdapterCatalog::from_parts(Vec::new(), None).expect("builds");
         assert!(catalog.default_adapter().is_none());
-        assert_eq!(catalog.advertised(), []);
+        assert_eq!(catalog.declared(), []);
     }
 
     #[test]
@@ -222,7 +222,7 @@ mod tests {
             Some("b".to_string()),
         )
         .expect("builds");
-        let names: Vec<_> = catalog.advertised().into_iter().map(|a| a.name).collect();
+        let names: Vec<_> = catalog.declared().into_iter().map(|a| a.name).collect();
         assert_eq!(names, ["b", "a"]);
     }
 
@@ -235,7 +235,7 @@ mod tests {
         let catalog =
             AdapterCatalog::from_parts(vec![named, adapter("k7", "y")], Some("claude-acp".into()))
                 .expect("builds");
-        let labels: Vec<_> = catalog.advertised().into_iter().map(|a| a.label).collect();
+        let labels: Vec<_> = catalog.declared().into_iter().map(|a| a.label).collect();
         assert_eq!(labels, [Some("Claude".to_string()), None]);
     }
 

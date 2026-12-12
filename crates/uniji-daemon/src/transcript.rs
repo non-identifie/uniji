@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
 
 use uniji_protocol::entry::{
     BodyPatch, ChunkTarget, EntryBody, TranscriptAppendNotification, TranscriptEntry,
@@ -18,15 +17,27 @@ use uniji_protocol::{
     event::Event,
     prompt::IdempotencyKey,
     sequence::Seq,
-    session::SessionMark,
     session_options::SessionConfigChangedNotification,
 };
 
+pub(crate) mod append;
 #[cfg(test)]
 pub(crate) mod bytes;
 pub mod held;
+mod open_turn;
+pub(crate) mod read;
+mod standing;
+
+pub(crate) use append::write_record;
+use read::{Change, ReadRecord};
 
 pub use held::{Entries, Transcript};
+pub(crate) use open_turn::{HeldEntries, hold_open_turn};
+pub(crate) use standing::{
+    record_archive_armed, record_background, record_child_report, record_closed, record_mark,
+    record_needs_user, record_unread, record_worktree_branch, record_worktree_kept,
+    record_worktree_released, record_worktree_source,
+};
 
 use crate::config::SessionConfig;
 use crate::pre_acp;
@@ -43,6 +54,10 @@ use crate::stored::{StoredChunk, StoredConfig, StoredEntry, StoredMark, StoredPa
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Each flag is a separate fact a file writes only when it holds, and a stored enum of their combinations would break every file on the next flag."
+)]
 pub struct SessionHeader {
     /// The format version the file was created in. Zero in a file written
     /// before the header carried one.
@@ -110,6 +125,10 @@ pub struct SessionHeader {
     /// The session whose agent started this one. Written only when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// An agent's own sub-agent, whose `parent` delegated to it: restored beside the session
+    /// list, never into it. Written only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subagent: bool,
 }
 
 const fn may_notify() -> bool {
@@ -349,6 +368,9 @@ pub enum Record {
         #[serde(deserialize_with = "readable_tasks")]
         tasks: Vec<crate::air_tasks::KeptTask>,
     },
+    /// A chunk of a live sub-agent's last message, which replay adds to the report of
+    /// its `background` task.
+    ChildReport(crate::air_tasks::ReportChunk),
     /// Whether the session archives when its turn ends. Replay keeps the last,
     /// and a later turn end or `archived` clears it.
     ArchiveArmed {
@@ -452,6 +474,7 @@ impl Record {
         "background",
         "archive_armed",
         "generated",
+        "child_report",
     ];
 }
 
@@ -519,10 +542,7 @@ pub struct Replayed {
 /// already holds.
 #[must_use]
 pub(crate) fn count_records(contents: &str) -> Seq {
-    contents
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .count() as Seq
+    read::record_lines(contents).count() as Seq
 }
 
 /// Reads a session's file back as the events its records produce, in order.
@@ -543,34 +563,17 @@ pub(crate) fn count_records(contents: &str) -> Seq {
 )]
 pub fn replay_file(session_id: &str, contents: &str) -> Vec<Replayed> {
     let mut replayed = Vec::new();
-    let mut seq: Seq = 0;
-    // `restore`'s normalisation, from the start of the file: a zero id or append target resolves
-    // against what came before, which a suffix cannot know.
-    let mut highest_id: EntryId = 0;
+    // A zero append target resolves against what came before, which a suffix cannot know.
     let mut last_id: EntryId = 0;
-    let mut header: Option<SessionHeader> = None;
     // Restore folds a pre-ACP text chunk only into a message or a thought.
     let mut texts: HashSet<EntryId> = HashSet::new();
     let mut targets: HashMap<EntryId, ChunkTarget> = HashMap::new();
     let mut held: HashMap<EntryId, EntryBody> = HashMap::new();
-    for line in contents.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        seq += 1;
-        let Ok(record) = serde_json::from_str::<Record>(line) else {
-            continue;
-        };
-        let cwd = header.as_ref().and_then(|header| header.cwd.as_deref());
-        let version = header.as_ref().map_or(0, |header| header.version);
-        let event = match record {
-            Record::Header(found) => {
-                header.get_or_insert(found);
-                continue;
-            }
-            Record::Entry(entry) => {
-                let entry = lift_entry(entry, highest_id, cwd, version);
-                highest_id = highest_id.max(entry.id);
+    for line in read::records(contents) {
+        let (seq, version) = (line.seq, line.version);
+        let event = match line.record {
+            ReadRecord::Unparsed(_) | ReadRecord::Header(_) => continue,
+            ReadRecord::Entry { entry, .. } => {
                 last_id = entry.id;
                 if entry.body.text().is_some() {
                     texts.insert(entry.id);
@@ -582,7 +585,7 @@ pub fn replay_file(session_id: &str, contents: &str) -> Vec<Replayed> {
                     entry,
                 })
             }
-            Record::Append {
+            ReadRecord::Append {
                 entry_id,
                 text,
                 content,
@@ -592,7 +595,6 @@ pub fn replay_file(session_id: &str, contents: &str) -> Vec<Replayed> {
                 if content.is_none() && !texts.contains(&entry_id) {
                     continue;
                 }
-                let content = content.map(StoredChunk::read);
                 let Some(content) = append_chunk(text.as_deref(), content) else {
                     continue;
                 };
@@ -607,24 +609,21 @@ pub fn replay_file(session_id: &str, contents: &str) -> Vec<Replayed> {
                     at,
                 })
             }
-            Record::Update {
+            ReadRecord::Update {
                 entry_id,
-                body,
-                patch,
+                change,
                 at,
             } => {
-                let patch = match (patch, body, held.get_mut(&entry_id)) {
-                    (Some(patch), _, Some(target)) => match patch.apply(target, version) {
+                let patch = match (change, held.get_mut(&entry_id)) {
+                    (Change::Patch(patch), Some(target)) => match patch.apply(target, version) {
                         Ok(patch) => patch,
                         Err(_) => continue,
                     },
-                    (Some(patch), _, None) => patch.read(version),
-                    (None, Some(old), _) => {
-                        let lifted = pre_acp::lift_body(&old, entry_id, cwd);
-                        held.insert(entry_id, lifted.clone());
-                        BodyPatch::whole(&lifted)
+                    (Change::Patch(patch), None) => patch.read(version),
+                    (Change::Whole(lifted), _) => {
+                        BodyPatch::whole(held.entry(entry_id).insert_entry(*lifted).get())
                     }
-                    (None, None, _) => continue,
+                    (Change::Missing, _) => continue,
                 };
                 Event::TranscriptUpdate(TranscriptUpdateNotification {
                     session_id: session_id.to_string(),
@@ -633,34 +632,44 @@ pub fn replay_file(session_id: &str, contents: &str) -> Vec<Replayed> {
                     at,
                 })
             }
-            Record::Rewound { .. } => Event::TranscriptReplaced(TranscriptReplacedNotification {
-                session_id: session_id.to_string(),
-            }),
-            Record::Configured(config) => {
-                let Ok(config) = SessionConfig::from_stored(&config) else {
-                    continue;
-                };
-                Event::SessionConfigChanged(SessionConfigChangedNotification {
-                    session_id: session_id.to_string(),
-                    config_options: config.presented(),
-                })
-            }
-            Record::Rebound { .. }
-            | Record::Renamed { .. }
-            | Record::Titled { .. }
-            | Record::Archived { .. }
-            | Record::Unarchived
-            | Record::Marked { .. }
-            | Record::NeedsUser { .. }
-            | Record::Unread { .. }
-            | Record::WorktreeReleased
-            | Record::WorktreeBranch { .. }
-            | Record::WorktreeKept { .. }
-            | Record::WorktreeSource(_)
-            | Record::Background { .. }
-            | Record::ArchiveArmed { .. }
-            | Record::Generated { .. }
-            | Record::Unrecognized(_) => continue,
+            ReadRecord::Other(record) => match record {
+                Record::Rewound { .. } => {
+                    Event::TranscriptReplaced(TranscriptReplacedNotification {
+                        session_id: session_id.to_string(),
+                    })
+                }
+                Record::Configured(config) => {
+                    let Ok(config) = SessionConfig::from_stored(&config) else {
+                        continue;
+                    };
+                    Event::SessionConfigChanged(SessionConfigChangedNotification {
+                        session_id: session_id.to_string(),
+                        config_options: config.presented(),
+                    })
+                }
+                // The first four the reader yields normalised, never as `Other`.
+                Record::Header(_)
+                | Record::Entry(_)
+                | Record::Append { .. }
+                | Record::Update { .. }
+                | Record::Rebound { .. }
+                | Record::Renamed { .. }
+                | Record::Titled { .. }
+                | Record::Archived { .. }
+                | Record::Unarchived
+                | Record::Marked { .. }
+                | Record::NeedsUser { .. }
+                | Record::Unread { .. }
+                | Record::WorktreeReleased
+                | Record::WorktreeBranch { .. }
+                | Record::WorktreeKept { .. }
+                | Record::WorktreeSource(_)
+                | Record::Background { .. }
+                | Record::ChildReport(_)
+                | Record::ArchiveArmed { .. }
+                | Record::Generated { .. }
+                | Record::Unrecognized(_) => continue,
+            },
         };
         replayed.push(Replayed { event, seq });
     }
@@ -738,7 +747,17 @@ pub(crate) async fn record_prompt(
     key: Option<&IdempotencyKey>,
     body: impl FnOnce(EntryId) -> EntryBody,
 ) -> EntryId {
-    let mut held = transcript.lock().await;
+    record_held(state, session_id, transcript.lock().await, key, body).await
+}
+
+/// [`record_entry`] on a transcript already held.
+pub(crate) async fn record_held(
+    state: &SharedState,
+    session_id: &str,
+    mut held: HeldEntries<'_>,
+    key: Option<&IdempotencyKey>,
+    body: impl FnOnce(EntryId) -> EntryBody,
+) -> EntryId {
     // Ids only ascend, so the last entry holds the highest, after a restore as during a run.
     let id = held.last().map_or(0, |last| last.id) + 1;
     let entry = TranscriptEntry {
@@ -778,7 +797,7 @@ pub(crate) async fn persist_entries(
     entries: &[TranscriptEntry],
 ) {
     for entry in entries {
-        let _ = write_record(state, session_id, Record::entry(entry), None).await;
+        let _ = persist(state, session_id, Record::entry(entry), None).await;
     }
 }
 
@@ -802,7 +821,7 @@ pub(crate) async fn record_rename(state: &SharedState, session_id: &str, label: 
 /// Persists a configuration no client hears of: one written before the session
 /// is visible, or a bind step short of its last. Lock as [`record_config`].
 pub(crate) async fn persist_config(state: &SharedState, session_id: &str, config: &SessionConfig) {
-    let _ = write_record(state, session_id, Record::configured(config), None).await;
+    let _ = persist(state, session_id, Record::configured(config), None).await;
 }
 
 /// Persists a session's configuration after a change, and announces it at the
@@ -825,86 +844,6 @@ pub(crate) async fn record_config(
         }),
     )
     .await
-}
-
-/// Persists a close or a resume. The caller holds the session-list lock, for
-/// [`record_rename`]'s reason.
-pub(crate) async fn record_closed(state: &SharedState, session_id: &str, archived_at: Option<u64>) {
-    let record = match archived_at {
-        Some(archived_at) => Record::Archived { archived_at },
-        None => Record::Unarchived,
-    };
-    let _ = persist_record(state, session_id, record).await;
-}
-
-/// Persists a mark change. The caller holds the session-list lock, for
-/// [`record_rename`]'s reason.
-pub(crate) async fn record_mark(state: &SharedState, session_id: &str, mark: &SessionMark) {
-    let record = StoredMark::of(mark).map(|mark| Record::Marked { mark });
-    let _ = write_record(state, session_id, record, None).await;
-}
-
-/// Persists what a person is awaited for. The caller holds the session-list
-/// lock, for [`record_rename`]'s reason.
-pub(crate) async fn record_needs_user(
-    state: &SharedState,
-    session_id: &str,
-    reason: Option<String>,
-) {
-    let _ = persist_record(state, session_id, Record::NeedsUser { reason }).await;
-}
-
-/// Persists whether the session archives when its turn ends. The caller holds
-/// the session-list lock, for [`record_rename`]'s reason.
-pub(crate) async fn record_archive_armed(state: &SharedState, session_id: &str, armed: bool) {
-    let _ = persist_record(state, session_id, Record::ArchiveArmed { armed }).await;
-}
-
-/// Persists the earliest unread turn end. The caller holds the session-list
-/// lock, for [`record_rename`]'s reason.
-pub(crate) async fn record_unread(state: &SharedState, session_id: &str, since: Option<u64>) {
-    let _ = persist_record(state, session_id, Record::Unread { since }).await;
-}
-
-/// Persists a person's takeover of the session's worktree. The caller holds the
-/// session-list lock, for [`record_rename`]'s reason.
-pub(crate) async fn record_worktree_released(state: &SharedState, session_id: &str) {
-    let _ = persist_record(state, session_id, Record::WorktreeReleased).await;
-}
-
-/// Persists the branch the session's worktree has checked out. The caller holds the
-/// session-list lock, for [`record_rename`]'s reason.
-pub(crate) async fn record_worktree_branch(state: &SharedState, session_id: &str, branch: String) {
-    let _ = persist_record(state, session_id, Record::WorktreeBranch { branch }).await;
-}
-
-/// Persists why the session's worktree was kept, or that nothing holds it now.
-pub(crate) async fn record_worktree_kept(
-    state: &SharedState,
-    session_id: &str,
-    reason: Option<String>,
-) {
-    let _ = persist_record(state, session_id, Record::WorktreeKept { reason }).await;
-}
-
-/// Persists the worktree a fork was made in. The caller holds the session-list
-/// lock, for [`record_rename`]'s reason.
-pub(crate) async fn record_worktree_source(
-    state: &SharedState,
-    session_id: &str,
-    source: crate::worktree::SourceWorktree,
-) {
-    let _ = persist_record(state, session_id, Record::WorktreeSource(source)).await;
-}
-
-/// Persists the session's live background tasks. The caller holds the
-/// session-list lock, for [`record_rename`]'s reason.
-pub(crate) async fn record_background(
-    state: &SharedState,
-    session_id: &str,
-    tasks: Vec<crate::air_tasks::KeptTask>,
-) {
-    let _ = persist_record(state, session_id, Record::Background { tasks }).await;
 }
 
 /// Unlinks a deleted session's file, after which no record for it is written.
@@ -1168,8 +1107,12 @@ pub(crate) async fn persist_rebound(
 ///
 /// `None` when nothing was written — an unserializable record, or a file that
 /// would not open.
-async fn persist_record(state: &SharedState, session_id: &str, record: Record) -> Option<Seq> {
-    write_record(state, session_id, Ok(record), None).await
+pub(crate) async fn persist_record(
+    state: &SharedState,
+    session_id: &str,
+    record: Record,
+) -> Option<Seq> {
+    persist(state, session_id, Ok(record), None).await
 }
 
 /// [`persist_record`], broadcasting `event` at the record's sequence number
@@ -1181,10 +1124,10 @@ async fn persist_and_publish(
     record: serde_json::Result<Record>,
     event: Event,
 ) -> Option<Seq> {
-    write_record(state, session_id, record, Some(event)).await
+    persist(state, session_id, record, Some(event)).await
 }
 
-async fn write_record(
+async fn persist(
     state: &SharedState,
     session_id: &str,
     record: serde_json::Result<Record>,
@@ -1196,46 +1139,19 @@ async fn write_record(
     state.stalls.transcript.wait(session_id).await;
 
     let path = state.sessions_dir.join(transcript_file_name(session_id));
-    let Ok(mut line) = record.and_then(|record| serde_json::to_string(&record)) else {
-        if let Some(event) = publish {
-            state.publish(event);
-        }
-        return None;
-    };
-    line.push('\n');
-
-    state
-        .sequences
-        .session(session_id)
-        .await
-        .append(|seq| async move {
-            let written = append_line(state, session_id, &path, &line).await;
-            match publish {
-                Some(event) if written => state.publish_at(event, seq),
-                Some(event) => state.publish(event),
-                None => {}
-            }
-            written
-        })
-        .await
-}
-
-async fn append_line(state: &SharedState, session_id: &str, path: &Path, line: &str) -> bool {
+    let log = state.sequences.session(session_id).await;
     // Read under the log's lock, which `remove_session_file` unlinks under.
-    if state.is_deleted(session_id) {
-        return false;
-    }
-    let Ok(mut file) = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .await
-    else {
-        return false;
-    };
-    // tokio's `File` writes on a blocking thread: unflushed, `restore()` may not see the bytes.
-    // https://docs.rs/tokio/latest/tokio/fs/struct.File.html#method.flush
-    file.write_all(line.as_bytes()).await.is_ok() && file.flush().await.is_ok()
+    let open = || !state.is_deleted(session_id);
+    // Boxed: every caller's future would otherwise carry the append's state machine inline.
+    let records = record.map(|record| vec![record]);
+    Box::pin(write_record(&log, &path, records, open, |seq| {
+        match (publish, seq) {
+            (Some(event), Some(seq)) => state.publish_at(event, seq),
+            (Some(event), None) => state.publish(event),
+            (None, _) => {}
+        }
+    }))
+    .await
 }
 
 #[cfg(test)]
@@ -1302,6 +1218,7 @@ mod tests {
             scripted: false,
             unattended: false,
             parent: None,
+            subagent: false,
         }
     }
 
@@ -1698,6 +1615,7 @@ mod tests {
                 Record::Background { .. } => 18,
                 Record::ArchiveArmed { .. } => 19,
                 Record::Generated { .. } => 20,
+                Record::ChildReport(_) => 21,
                 Record::Unrecognized(_) => unreachable!("not a tagged variant"),
             }
         }
@@ -1748,6 +1666,7 @@ mod tests {
             Record::Generated {
                 title: "Fix the parser".to_string(),
             },
+            Record::ChildReport(crate::air_tasks::ReportChunk::default()),
         ];
 
         let mut kinds: Vec<String> = samples
@@ -2098,6 +2017,7 @@ mod tests {
                 scripted: false,
                 unattended: false,
                 parent: None,
+                subagent: false,
             }))
             .expect("serializes"),
             serde_json::to_string(&Record::Entry(EntryRecord::Legacy(LegacyEntry {
@@ -2271,6 +2191,7 @@ mod tests {
             scripted: false,
             unattended: false,
             parent: None,
+            subagent: false,
         };
 
         let line = serde_json::to_string(&Record::Header(header.clone())).expect("serialises");

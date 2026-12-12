@@ -344,6 +344,9 @@ impl<X: Send> TranscriptSink for Sink<'_, X> {
     }
 }
 
+/// The stop reason of a turn the agent finished on its own: ACP's `end_turn`.
+pub const END_TURN: &str = "end_turn";
+
 /// Settles calls still running, records the turn's end and, when `live`, tells
 /// subscribers. A replayed turn is `live: false`: it ended before this attach.
 pub async fn end_turn<X: Send>(sink: &Sink<'_, X>, stop_reason: String, live: bool) {

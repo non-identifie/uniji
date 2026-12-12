@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
-    ContentBlock, ResourceLink, SessionNotification, SessionUpdate, ToolCallContent,
+    CompactionSummaryChunk, CompactionUpdate, ContentBlock, ContentChunk, ResourceLink,
+    SessionNotification, SessionUpdate, ToolCallContent,
 };
 use data_encoding::{BASE64, BASE64URL_NOPAD, HEXLOWER};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
@@ -17,9 +19,10 @@ use uniji_protocol::entry::{EntryBody, TranscriptEntry, v2};
 use uniji_protocol::{
     RpcError,
     file::{FetchFileRequest, UploadFileRequest},
-    file_link::{FileLink, set_blob_links},
+    file_link::{FileLink, message_links, set_blob_links},
     prompt::{BlobResourceContents, file_path, media_id, media_uri, upload_id, upload_uri},
 };
+use uniji_server::file_links::{host_media_id, sniff, sniff::media_type_of};
 use uniji_server::{fetch, upload};
 
 use crate::file_links::{DEADLINE, links_in_markdown_file};
@@ -27,9 +30,6 @@ use crate::state::SharedState;
 
 /// The largest file a whole `_sh.uniji/file/fetch` returns, advertised as `fetch.maxSize`.
 pub const MAX_FETCH: u64 = upload::MAX_UPLOAD;
-
-/// How much of an unrecognised file is read to tell text from binary.
-const SNIFF_BYTES: u64 = 8 * 1024;
 
 /// A preview is not bounded by `maxSize`, but the file it is drawn from is read whole.
 const MAX_PREVIEW_SOURCE: u64 = 4 * MAX_FETCH;
@@ -316,7 +316,7 @@ fn is_hash(id: &str) -> bool {
 /// Derived from the path, as a translator derives it, so a link outlives
 /// a restart.
 pub fn path_media_id(path: &Path) -> String {
-    BASE64URL_NOPAD.encode(path.as_os_str().as_encoded_bytes())
+    host_media_id(path)
 }
 
 fn linked_path(uri: &str) -> Option<PathBuf> {
@@ -336,8 +336,19 @@ pub async fn link_agent_media(
 ) -> SessionNotification {
     let store = Store::media(sessions_dir);
     match &mut notification.update {
-        SessionUpdate::AgentMessageChunk(chunk) | SessionUpdate::AgentThoughtChunk(chunk) => {
-            link_block(&mut chunk.content, &store, sessions_dir).await;
+        SessionUpdate::UserMessageChunk(ContentChunk { content, .. })
+        | SessionUpdate::AgentMessageChunk(ContentChunk { content, .. })
+        | SessionUpdate::AgentThoughtChunk(ContentChunk { content, .. })
+        | SessionUpdate::CompactionSummaryChunk(CompactionSummaryChunk { content, .. }) => {
+            link_block(content, &store, sessions_dir).await;
+        }
+        SessionUpdate::CompactionUpdate(CompactionUpdate {
+            summary: MaybeUndefined::Value(summary),
+            ..
+        }) => {
+            for block in summary {
+                link_block(block, &store, sessions_dir).await;
+            }
         }
         SessionUpdate::ToolCall(call) => {
             link_content(&mut call.content, &store, sessions_dir).await;
@@ -687,31 +698,12 @@ async fn resolve_in_roots(
     Ok((path, mime_type))
 }
 
-/// `None` for a file that is not text: the extension's type when it names text,
-/// else `text/plain` for an unrecognised file whose first bytes read as UTF-8.
+/// `None` for a file that is not text, read from its bytes.
 pub(crate) async fn text_type_of(path: &Path) -> Option<String> {
-    match extension_of(path).as_deref() {
-        Some("md") => return Some("text/markdown".to_string()),
-        Some(
-            "txt" | "log" | "rs" | "toml" | "json" | "yaml" | "yml" | "js" | "ts" | "swift" | "py"
-            | "sh" | "css" | "html" | "xml" | "csv",
-        ) => return Some("text/plain".to_string()),
-        _ => {}
-    }
-    if mime_for(path) != "application/octet-stream" {
-        return None;
-    }
-    let mut head = Vec::new();
-    tokio::fs::File::open(path)
+    media_type_of(path)
         .await
-        .ok()?
-        .take(SNIFF_BYTES)
-        .read_to_end(&mut head)
-        .await
-        .ok()?;
-    let text = !head.contains(&0)
-        && std::str::from_utf8(&head).map_or_else(|error| error.error_len().is_none(), |_| true);
-    text.then(|| "text/plain".to_string())
+        .ok()
+        .filter(|mime_type| sniff::is_text(mime_type))
 }
 
 /// A file the daemon stored is named by its hash alone, so its type is its
@@ -726,7 +718,9 @@ async fn type_of_path(path: &Path, sessions_dir: &Path) -> String {
             return mime_type;
         }
     }
-    mime_for(path).to_string()
+    media_type_of(path)
+        .await
+        .unwrap_or_else(|_| mime_for(path).to_string())
 }
 
 async fn linked_in(session_id: &str, uri: &str, state: &SharedState) -> bool {
@@ -742,12 +736,16 @@ async fn linked_in(session_id: &str, uri: &str, state: &SharedState) -> bool {
     transcript.any(|entry| links(entry, uri)).await
 }
 
-/// Only a typed `resource_link` the agent said or a tool returned links: a
-/// `uri` in raw tool input, a form or a user message is not one.
+/// Only a typed `resource_link` the agent said or a tool returned links, or a file link the
+/// daemon set on an agent message: a `uri` in raw tool input, a form or a user message is
+/// not one.
 fn links(entry: &TranscriptEntry, uri: &str) -> bool {
     let is_link = |block: &v2::ContentBlock| matches!(block, v2::ContentBlock::ResourceLink(link) if link.uri == uri);
     match &entry.body {
-        EntryBody::AgentMessage(message) => message.content.value().into_iter().flatten().any(is_link),
+        EntryBody::AgentMessage(message) => {
+            message.content.value().into_iter().flatten().any(is_link)
+                || message_links(&entry.body).iter().any(|link| link.uri == uri)
+        }
         EntryBody::AgentThought(thought) => thought.content.value().into_iter().flatten().any(is_link),
         EntryBody::ToolCallUpdate(call) => call.content.value().into_iter().flatten().any(|item| {
             matches!(item, v2::ToolCallContent::Content(content) if is_link(&content.content))
@@ -942,6 +940,41 @@ mod tests {
         let (path, kept_type) = Store::media(sessions_dir).held(id).await.expect("held");
         assert_eq!(std::fs::read(path).expect("read"), bytes);
         assert_eq!(kept_type, mime_type);
+    }
+
+    #[tokio::test]
+    async fn a_replayed_prompt_and_a_compaction_summary_link_their_media() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sessions_dir = dir.path().join("sessions");
+        let audio =
+            serde_json::json!({ "type": "audio", "data": "UklGRg==", "mimeType": "audio/wav" });
+        let updates = [
+            serde_json::json!({ "sessionUpdate": "user_message_chunk", "content": audio }),
+            serde_json::json!({
+                "sessionUpdate": "compaction_summary_chunk",
+                "compactionId": "c1",
+                "content": audio,
+            }),
+            serde_json::json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c1",
+                "status": "completed",
+                "summary": [audio],
+            }),
+        ];
+
+        for update in updates {
+            let notification: SessionNotification =
+                serde_json::from_value(serde_json::json!({ "sessionId": "s", "update": update }))
+                    .expect("a notification");
+            let linked = serde_json::to_value(link_agent_media(notification, &sessions_dir).await)
+                .expect("json");
+            let block = linked["update"]
+                .get("content")
+                .unwrap_or(&linked["update"]["summary"][0]);
+
+            assert_stored_link(block, "audio.wav", "audio/wav", b"RIFF", &sessions_dir).await;
+        }
     }
 
     #[tokio::test]

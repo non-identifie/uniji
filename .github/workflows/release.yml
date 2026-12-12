@@ -1,0 +1,173 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - run: rustup toolchain install
+      - uses: jdx/mise-action@v5
+        with:
+          version: 2026.12.6
+          cache: false
+      - name: Build the binary and lay out the tarball's members
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: bun scripts/release-artifacts.ts "$VERSION" stage "$TARGET" --sha "${GITHUB_SHA::12}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: staged-${{ matrix.target }}
+          path: target/release-artifacts/${{ steps.version.outputs.version }}/staged/${{ matrix.target }}
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  sign:
+    name: sign and notarize
+    needs: build
+    runs-on: macos-latest
+    timeout-minutes: 100
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - uses: jdx/mise-action@v5
+        with:
+          version: 2026.12.6
+          cache: false
+          install_args: bun
+      - uses: actions/download-artifact@v8
+        with:
+          name: staged-aarch64-apple-darwin
+          path: target/release-artifacts/${{ steps.version.outputs.version }}/staged/aarch64-apple-darwin
+      - name: Import the Developer ID certificate and the notary key
+        env:
+          UNIJI_DEVELOPER_ID_P12: ${{ secrets.UNIJI_DEVELOPER_ID_P12 }}
+          UNIJI_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.UNIJI_DEVELOPER_ID_P12_PASSWORD }}
+          UNIJI_ASC_KEY_P8: ${{ secrets.UNIJI_ASC_KEY_P8 }}
+          UNIJI_ASC_KEY_ID: ${{ secrets.UNIJI_ASC_KEY_ID }}
+          UNIJI_ASC_ISSUER_ID: ${{ secrets.UNIJI_ASC_ISSUER_ID }}
+        run: |
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          certificate="$RUNNER_TEMP/developer-id.p12"
+          notary="$RUNNER_TEMP/notary"
+          umask 077
+          printf '%s' "$UNIJI_DEVELOPER_ID_P12" | base64 --decode > "$certificate"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$certificate" -P "$UNIJI_DEVELOPER_ID_P12_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain" > /dev/null
+          security list-keychain -d user -s "$keychain"
+          rm "$certificate"
+          mkdir "$notary"
+          printf '%s' "$UNIJI_ASC_KEY_P8" | base64 --decode > "$notary/AuthKey.p8"
+          printf 'UNIJI_ASC_KEY_ID=%s\nUNIJI_ASC_ISSUER_ID=%s\n' "$UNIJI_ASC_KEY_ID" "$UNIJI_ASC_ISSUER_ID" > "$notary/asc.env"
+      - name: Sign the binary and have Apple notarize it
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          UNIJI_ASC_LOCAL_DIR: ${{ runner.temp }}/notary
+        run: bun scripts/release-artifacts.ts "$VERSION" sign
+      - name: Print the notary's log
+        if: always()
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          for log in "target/release-artifacts/$VERSION"/notary-*.json; do
+            if [ -e "$log" ]; then cat "$log"; fi
+          done
+      - name: Remove the certificate and the key
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/release.keychain-db" || true
+          rm -rf "$RUNNER_TEMP/notary" "$RUNNER_TEMP/developer-id.p12"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: signed-aarch64-apple-darwin
+          path: target/release-artifacts/${{ steps.version.outputs.version }}/staged/aarch64-apple-darwin
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  publish:
+    name: pack, attest and publish
+    needs: [build, sign]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # creates the release and uploads its files
+      id-token: write # the identity the attestation is signed under
+      attestations: write # stores the attestation
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - uses: jdx/mise-action@v5
+        with:
+          version: 2026.12.6
+          cache: false
+          install_args: bun
+      - uses: actions/download-artifact@v8
+        with:
+          name: signed-aarch64-apple-darwin
+          path: target/release-artifacts/${{ steps.version.outputs.version }}/staged/aarch64-apple-darwin
+      - uses: actions/download-artifact@v8
+        with:
+          name: staged-x86_64-unknown-linux-gnu
+          path: target/release-artifacts/${{ steps.version.outputs.version }}/staged/x86_64-unknown-linux-gnu
+      - uses: actions/download-artifact@v8
+        with:
+          name: staged-aarch64-unknown-linux-gnu
+          path: target/release-artifacts/${{ steps.version.outputs.version }}/staged/aarch64-unknown-linux-gnu
+      - name: Pack the tarballs and their checksums
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: bun scripts/release-artifacts.ts "$VERSION" pack
+      - uses: actions/attest@v4
+        with:
+          subject-path: target/release-artifacts/${{ steps.version.outputs.version }}/*.tar.gz
+      - name: Publish the release, with the tagged commit's message as its notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git log -1 --format=%b > "$RUNNER_TEMP/notes.md"
+          bun scripts/release-artifacts.ts "$VERSION" publish "$RUNNER_TEMP/notes.md" --repo "$GITHUB_REPOSITORY"

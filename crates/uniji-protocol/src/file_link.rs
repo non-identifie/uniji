@@ -21,8 +21,13 @@ pub struct FileLink {
     pub start: u32,
     /// Where the span ends, exclusive.
     pub end: u32,
-    /// The file's `uniji://file/` address, of its canonical path.
+    /// The file's `uniji://file/` address, of its canonical path, when it is text; its
+    /// `uniji://media/` address otherwise.
     pub uri: String,
+    /// The type read from the file's bytes, on a `uniji://media/` link; absent on a
+    /// `uniji://file/` one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
     /// The 1-based line the path named; absent when it named none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
@@ -125,6 +130,7 @@ mod tests {
             start,
             end,
             uri: uri.to_string(),
+            mime_type: None,
             line,
             heading: None,
         }

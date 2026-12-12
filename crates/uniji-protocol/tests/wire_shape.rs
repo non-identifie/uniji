@@ -870,6 +870,8 @@ fn session_summary() -> SessionInfo {
             mark: SessionMark::Pinned,
             needs_user: Some("The draft is ready for a read".to_string()),
             unattended: true,
+            parent: Some("s0".to_string()),
+            subagent: true,
         },
         extensions: serde_json::Map::new(),
     }

@@ -38,7 +38,7 @@
           "content": [
             {
               "type": "text",
-              "text": "`src/lib.rs:12`, `README.md`, [setup](docs/Setup.md#install), 0a1b2c3d, [notes](notes://open?note=Setup)"
+              "text": "`src/lib.rs:12`, `README.md`, [setup](docs/Setup.md#install), 0a1b2c3d, [notes](notes://open?note=Setup), `shots/demo.mp4`"
             }
           ],
           "_meta": {
@@ -65,6 +65,12 @@
                   "start": 80,
                   "end": 103,
                   "uri": "uniji://file/work/app/docs/Setup.md"
+                },
+                {
+                  "start": 107,
+                  "end": 121,
+                  "uri": "uniji://media/L3dvcmsvYXBwL3Nob3RzL2RlbW8ubXA0",
+                  "mimeType": "video/mp4"
                 }
               ],
               "sessionLinks": [

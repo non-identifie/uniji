@@ -17,8 +17,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
-use crate::host::attach::HostIdentity;
-use crate::host::relay::{DRAIN_TIMEOUT, HostEnd, HostListeners, RelayTiming, relay};
+use crate::host::attach::{ADAPTER_ENV, GENERATION_ENV, HostIdentity};
+use crate::host::relay::{DRAIN_TIMEOUT, HostEnd, HostListeners, RelayTiming, SOCKET_CHECK, relay};
 use crate::instance::SOCKET_MODE;
 
 pub(crate) const READY_LINE: &str = "ready";
@@ -164,6 +164,14 @@ fn serve_argv(uniji: &Path, stage: &StageArgs, scope_tag: Option<u32>) -> (PathB
 /// replacement host has taken the path since: its pid is in the file then.
 struct HostFiles<'a>(&'a Path);
 
+impl HostFiles<'_> {
+    /// For a host whose socket was replaced: what its paths hold may be a
+    /// successor's, mid-start, before its pid file names it.
+    fn leave(self) {
+        std::mem::forget(self);
+    }
+}
+
 impl Drop for HostFiles<'_> {
     fn drop(&mut self) {
         let pid = pid_path(self.0);
@@ -186,7 +194,7 @@ async fn serve(args: StageArgs) -> Result<()> {
     let socket = &args.socket;
     let listeners =
         HostListeners::bind(socket).with_context(|| format!("binding {}", socket.display()))?;
-    let _files = HostFiles(socket);
+    let files = HostFiles(socket);
     for path in [socket.clone(), status_path(socket)] {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(SOCKET_MODE))
             .with_context(|| format!("narrowing {}", path.display()))?;
@@ -229,6 +237,10 @@ async fn serve(args: StageArgs) -> Result<()> {
     }
     if let Some(stderr) = stderr {
         let _ = tokio::time::timeout(DRAIN_TIMEOUT, stderr).await;
+    }
+    let replaced = std::fs::symlink_metadata(socket).is_ok();
+    if replaced && matches!(relayed, Ok(HostEnd::Unreachable)) {
+        files.leave();
     }
     relayed.map(|_| ())
 }
@@ -321,6 +333,7 @@ async fn relay_adapter(
         replay_cap: crate::host::replay::REPLAY_CAP_BYTES,
         first_attach: READY_TIMEOUT,
         idle: args.idle_timeout,
+        socket_check: SOCKET_CHECK,
     };
     let exited = async {
         let status = adapter.wait().await.ok();
@@ -339,8 +352,8 @@ async fn relay_adapter(
 
 fn identity_from_env(command: &[String]) -> HostIdentity {
     HostIdentity {
-        adapter: std::env::var(crate::acp::ADAPTER_ENV).unwrap_or_default(),
-        generation: std::env::var(crate::acp::GENERATION_ENV)
+        adapter: std::env::var(ADAPTER_ENV).unwrap_or_default(),
+        generation: std::env::var(GENERATION_ENV)
             .ok()
             .and_then(|generation| generation.parse().ok())
             .unwrap_or_default(),

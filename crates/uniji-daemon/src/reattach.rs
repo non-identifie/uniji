@@ -30,7 +30,8 @@ pub struct Reattached {
     pub handed: Vec<String>,
     /// Hosts on another wire version, left to finish their turns.
     pub waiting: Vec<PathBuf>,
-    /// Hosts adopted only to finish their turns, since their adapter's command changed.
+    /// Hosts adopted only to finish their work, since their adapter's command
+    /// changed or its program was replaced after they started.
     pub retiring: Vec<(String, u64)>,
 }
 
@@ -99,7 +100,7 @@ pub(crate) async fn reattach(
     let mut report = Reattached::default();
     let (by_adapter, waiting) = sort_hosts(state, hosts_dir, &mut report).await;
 
-    let chosen = newest_per_adapter(state, by_adapter, &mut report).await;
+    let chosen = newest_per_adapter(state, by_adapter, &unsettled, &mut report).await;
 
     let (mut deferred, mut left_running, cut_off) =
         sort_unsettled(state, &chosen, &waiting, unsettled).await;
@@ -125,11 +126,7 @@ pub(crate) async fn reattach(
             retiring,
         } = newest;
         let generation = attached.generation;
-        let held = if retiring {
-            [attached.turns.clone(), attached.asking.clone()].concat()
-        } else {
-            attached.sessions.clone()
-        };
+        let held = sessions_to_bind(state, &name, &attached, retiring, &left_running).await;
         let run_socket = socket.clone();
         let run = move |ctx| {
             Box::pin(crate::acp::run_attached(ctx, stream, run_socket))
@@ -140,6 +137,7 @@ pub(crate) async fn reattach(
             Ok(()) => {
                 tracing::info!(adapter = %name, generation, socket = %socket.display(), "re-attached to a running adapter host");
                 bind_held_sessions(state, &name, &held, &turns, &inherited, &mut report).await;
+                state.adapters.adopted(&name, generation).await;
                 // Before the replay starts: a call a new turn opens has no task either.
                 for session_id in sessions_holding(state, &name, &held).await {
                     if left_running.contains_key(&session_id) && report.bound.contains(&session_id)
@@ -153,6 +151,7 @@ pub(crate) async fn reattach(
                 } else {
                     for session_id in sessions_holding(state, &name, &held).await {
                         if report.bound.contains(&session_id) {
+                            crate::air_subagents::seed_routes(state, &session_id).await;
                             crate::air_tasks::resume_tails(state, &session_id).await;
                         }
                     }
@@ -277,7 +276,7 @@ async fn sort_hosts(
                 stop(&socket, report);
             }
             Ok((stream, attached)) => {
-                let retiring = match refusal(state, &attached) {
+                let retiring = match refusal(state, &attached, &socket) {
                     None => false,
                     Some(Refusal::WireVersion(why)) if attached.asking.is_empty() => {
                         tracing::info!(socket = %socket.display(), generation = attached.generation, %why, "waiting out an adapter host");
@@ -291,7 +290,7 @@ async fn sort_hosts(
                         waiting.push((socket, turns));
                         continue;
                     }
-                    Some(Refusal::Command(why)) => {
+                    Some(Refusal::Command(why) | Refusal::Upgraded(why)) => {
                         tracing::info!(socket = %socket.display(), generation = attached.generation, %why, "retiring an adapter host");
                         true
                     }
@@ -319,11 +318,12 @@ async fn sort_hosts(
 }
 
 /// Each adapter's newest host, with the restored sessions whose turn it still
-/// runs. An older host with work in flight is retired and listed before the
-/// newest, which must take the adapter's slot last.
+/// runs. An older host with work in flight, background work included, is
+/// retired and listed before the newest, which must take the adapter's slot last.
 async fn newest_per_adapter(
     state: &SharedState,
     by_adapter: HashMap<String, Vec<Answered>>,
+    unsettled: &Unsettled,
     report: &mut Reattached,
 ) -> Vec<(String, Answered, Vec<String>)> {
     let mut chosen = Vec::new();
@@ -333,8 +333,20 @@ async fn newest_per_adapter(
         let Some(newest) = hosts.next() else {
             continue;
         };
+        let mut newer: HashSet<String> = newest.attached.sessions.iter().cloned().collect();
         for mut older in hosts {
-            if older.attached.turns.is_empty() && older.attached.asking.is_empty() {
+            // An ACP session a newer host also holds moved there; its work is the newer host's.
+            older.attached.sessions.retain(|acp| !newer.contains(acp));
+            newer.extend(older.attached.sessions.iter().cloned());
+            let working = sessions_holding(state, &name, &older.attached.sessions)
+                .await
+                .into_iter()
+                .any(|session_id| {
+                    unsettled
+                        .get(&session_id)
+                        .is_some_and(|cut| cut.left == Left::BackgroundWork)
+                });
+            if older.attached.turns.is_empty() && older.attached.asking.is_empty() && !working {
                 tracing::info!(socket = %older.socket.display(), generation = older.attached.generation, "stopping an adapter host a newer one replaced");
                 drop(older.stream);
                 stop(&older.socket, report);
@@ -378,14 +390,14 @@ async fn sort_unsettled(
     (deferred, left_running, cut_off)
 }
 
-/// The restored sessions held by a host the daemon will keep, whose background
-/// work outlives the restart with it.
+/// The restored sessions held by a host the daemon adopts, whose background
+/// work outlives the restart with it; a retiring host keeps it until it ends.
 async fn sessions_kept_by_their_host(
     state: &SharedState,
     chosen: &[(String, Answered, Vec<String>)],
 ) -> HashSet<String> {
     let mut kept = HashSet::new();
-    for (name, host, _) in chosen.iter().filter(|(_, host, _)| !host.retiring) {
+    for (name, host, _) in chosen {
         kept.extend(sessions_holding(state, name, &host.attached.sessions).await);
     }
     kept
@@ -452,6 +464,43 @@ async fn resume_host(state: &Arc<SharedState>, adapter: &str, socket: &Path) {
     }
 }
 
+/// The ACP sessions to bind to an adopted host: every one it holds, or, on a
+/// retiring host, those with a turn, a question or background work in flight.
+async fn sessions_to_bind(
+    state: &SharedState,
+    adapter: &str,
+    attached: &Attached,
+    retiring: bool,
+    left_running: &Unsettled,
+) -> Vec<String> {
+    if !retiring {
+        return attached.sessions.clone();
+    }
+    let working = acp_ids_of(state, adapter, &attached.sessions, left_running).await;
+    [attached.turns.clone(), attached.asking.clone(), working].concat()
+}
+
+/// The ACP sessions of `acp_session_ids` whose restored session of `adapter` is in `of`.
+async fn acp_ids_of(
+    state: &SharedState,
+    adapter: &str,
+    acp_session_ids: &[String],
+    of: &Unsettled,
+) -> Vec<String> {
+    let sessions = state.sessions.lock().await;
+    acp_session_ids
+        .iter()
+        .filter(|acp_session_id| {
+            sessions.iter().any(|(session_id, entry)| {
+                entry.adapter == adapter
+                    && entry.acp_session_id.as_ref() == Some(*acp_session_id)
+                    && of.contains_key(session_id)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 /// The open restored sessions of `adapter` whose ACP session is one of `acp_session_ids`.
 async fn sessions_holding(
     state: &SharedState,
@@ -510,9 +559,10 @@ enum Refusal {
     WireVersion(String),
     Undeclared(String),
     Command(String),
+    Upgraded(String),
 }
 
-fn refusal(state: &SharedState, attached: &Attached) -> Option<Refusal> {
+fn refusal(state: &SharedState, attached: &Attached, socket: &Path) -> Option<Refusal> {
     if attached.wire_version != HOST_WIRE_VERSION {
         return Some(Refusal::WireVersion(format!(
             "it speaks host wire version {}, this daemon {HOST_WIRE_VERSION}",
@@ -534,6 +584,12 @@ fn refusal(state: &SharedState, attached: &Attached) -> Option<Refusal> {
     {
         return Some(Refusal::Command(format!(
             "agent {:?} is declared with another command",
+            attached.adapter
+        )));
+    }
+    if crate::adapter_upgrade::runs_an_older_adapter(&attached.command, socket) {
+        return Some(Refusal::Upgraded(format!(
+            "agent {:?} was upgraded after the host started",
             attached.adapter
         )));
     }

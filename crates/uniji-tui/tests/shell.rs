@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use tokio::net::UnixStream;
 use tokio::runtime::Runtime;
 
@@ -60,7 +60,7 @@ async fn start_daemon() -> TestDaemon {
                 instance,
                 wanted: Wanted {
                     client: Implementation::new("test-client", "0"),
-                    adapters: specs,
+                    adapters: crate::support::declared(&specs),
                     settings: Vec::new(),
                 },
                 runtime: Some(runtime),
@@ -111,7 +111,10 @@ async fn connects_to_the_local_daemon() {
 async fn a_daemon_running_other_adapters_is_refused_before_any_shell() {
     let daemon = start_daemon().await;
     let wanted = Wanted {
-        adapters: vec![AdvertisedAgent::new("default", "another-command")],
+        adapters: vec![uniji_config::DeclaredAdapter::new(
+            "default",
+            "another-command",
+        )],
         ..daemon.wanted.clone()
     };
 
@@ -158,4 +161,15 @@ fn every_keymap_entry_has_a_palette_action() {
 
         assert_eq!(by_name, by_chord, "{binding:?}");
     }
+}
+
+#[test]
+fn a_key_release_is_not_a_press() {
+    let mut shell = Shell::new();
+    shell.press(KeyEvent::new_with_kind(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+        KeyEventKind::Release,
+    ));
+    assert!(!shell.quitting());
 }

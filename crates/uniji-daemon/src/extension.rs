@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use uniji_server::backend::Notice;
 
 use agent_client_protocol::v1::schema::{EnvVariable, McpServer, McpServerHttp, McpServerStdio};
 use futures::future::BoxFuture;
@@ -137,11 +138,6 @@ impl From<Value> for Reply {
             follow_ups: Vec::new(),
         }
     }
-}
-
-pub(crate) struct Notice {
-    pub(crate) envelope: Envelope,
-    pub(crate) taken: Option<oneshot::Sender<()>>,
 }
 
 /// A connection an extension can notify on its own.

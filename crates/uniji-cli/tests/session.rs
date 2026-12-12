@@ -159,6 +159,7 @@ async fn started(
             prompt: prompt.map(str::to_string),
             ..session::StartRequest::default()
         },
+        &|_: &str| None,
         false,
         &mut out,
     )

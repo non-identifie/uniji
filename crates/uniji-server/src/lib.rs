@@ -5,8 +5,15 @@
 //! does not depend on that backend lives here, for every server to share: the
 //! connection loop over WebSocket or a byte stream ([`serve`]), the [`Backend`]
 //! trait a server implements to answer it, the transports and their framing
-//! ([`transport`]), device pairing and the listener's credentials, and the rules a
-//! request is checked against before a backend sees it.
+//! ([`transport`]), device pairing and the listener's credentials ([`devices`]),
+//! the checks a server applies to a request's working directory, uploads and push
+//! URLs, how a transcript is folded from agent updates ([`fold`]), and which pieces of a
+//! message's text link to files ([`file_links`]).
+//!
+//! It runs no agent and keeps no session: a backend does, `uniji-daemon` being the
+//! one that runs ACP agents itself. The wire types are `uniji-protocol`'s, and the
+//! client side of a connection is `uniji-client`'s. Start at [`serve`] and
+//! [`Backend`].
 //!
 //! The wire is the contract. This crate's Rust API carries no stability promise:
 //! a release may change a type's fields, constructors or module while the bytes a
@@ -47,6 +54,7 @@ pub mod effect_order;
 pub mod elicitation;
 pub mod features;
 pub mod fetch;
+pub mod file_links;
 pub mod fold;
 pub mod fork;
 pub mod grants;
@@ -82,7 +90,7 @@ pub mod source;
 pub mod starting_values;
 pub mod state;
 pub mod submissions;
-pub mod time;
+pub use uniji_protocol::time;
 pub mod title;
 pub mod tls;
 pub mod transcript;

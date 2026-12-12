@@ -15,7 +15,7 @@ use uniji_protocol::account::{
 };
 
 use crate::source::AccountSource;
-use uniji_server::time::{millis, now_ms};
+use uniji_protocol::time::{millis, now_ms};
 
 /// Where the `OpenUsage` app bundles its command on macOS.
 pub const BUNDLED_COMMAND: &str = "/Applications/OpenUsage.app/Contents/Helpers/openusage";

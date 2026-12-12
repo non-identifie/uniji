@@ -14,7 +14,6 @@ use uniji_daemon::state::{SharedState, TurnControl};
 use uniji_daemon::testing::{FixtureRewind, said, stub_runner};
 use uniji_protocol::entry::EntryBody;
 use uniji_protocol::{
-    error_code,
     event::Event,
     prompt::{PromptRequest, PromptRequestExt},
     request::ClientRequest,
@@ -177,7 +176,7 @@ async fn a_refused_fixture_rewind_changes_nothing() {
         .await
         .expect_err("the fixture refuses this one");
 
-    assert_eq!(error.code, error_code::REWIND_UNSUPPORTED);
+    assert!(error.is_rewind_unsupported(), "{error:?}");
     assert!(!replaced(&mut events, &session_id));
     assert_eq!(prompts(&state, &session_id).await, ["one", "two"]);
     rewind(&state, &session_id, &ids[1])
@@ -260,5 +259,5 @@ async fn an_unarmed_daemon_still_refuses_rewind() {
         .await
         .expect_err("the shipped daemon serves no rewind");
 
-    assert_eq!(error.code, error_code::REWIND_UNSUPPORTED);
+    assert!(error.is_rewind_unsupported(), "{error:?}");
 }

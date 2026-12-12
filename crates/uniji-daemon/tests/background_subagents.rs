@@ -1,6 +1,7 @@
 //! A turn that launched a background sub-agent ends at its result, the way
-//! claude-agent-acp ends it for a client declaring AIR's `backgroundSubagents`,
-//! and the sub-agent's later work still lands after its Agent call, as its own
+//! claude-agent-acp ends it for a client declaring AIR's `backgroundSubagents`.
+//! An adapter that does not report the sub-agent as a child session keeps its
+//! Agent call, and the sub-agent's later work still lands after it, as its own
 //! calls, live and on reload.
 
 use std::sync::Arc;
@@ -241,7 +242,7 @@ async fn a_turn_ends_at_its_result_while_its_background_sub_agent_runs_on() {
     assert_eq!(
         background(&state, &session_id).await,
         None,
-        "the adapter sends no end for a sub-agent, so the daemon counts none"
+        "a sub-agent not reported as a child session has no end to count it by"
     );
 
     let opened = transcript(&state, &session_id).await;

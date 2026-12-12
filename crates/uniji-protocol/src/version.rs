@@ -16,7 +16,7 @@ pub struct UnijiVersion {
     pub major: u16,
     /// Under 0.x, any change that breaks a peer; from 1.0.0, an addition.
     pub minor: u16,
-    /// A correction no peer can tell apart.
+    /// A change no peer breaks on: a correction, or a refusal moved to another code and reason.
     pub patch: u16,
 }
 

@@ -169,14 +169,24 @@ pub async fn decide<S: TranscriptSink>(
     }
 }
 
-/// [`decide`] for an ask whose call the server named itself, ending that call too.
+/// The call the subject names when the server minted it for an ask whose agent named none:
+/// a minted call is named after the permission, and any other id is the agent's own call.
+#[must_use]
+pub fn own_call<'a>(
+    permission_id: &str,
+    subject: Option<&'a v2::RequestPermissionSubject>,
+) -> Option<&'a v2::ToolCallUpdate> {
+    subject_call(subject).filter(|call| call.tool_call_id.to_string() == permission_id)
+}
+
+/// [`decide`], ending the subject's call too when the server minted it ([`own_call`]).
 pub async fn decide_with_own_call<S: TranscriptSink>(
     sink: &S,
     request: &PermissionRequestedNotification,
     outcome: &v2::RequestPermissionOutcome,
 ) {
     decide(sink, request, outcome).await;
-    if let Some(call) = subject_call(request.subject.as_ref()) {
+    if let Some(call) = own_call(&request.permission_id, request.subject.as_ref()) {
         let status = minted_call_status(&request.options, outcome);
         let id = call.tool_call_id.to_string();
         crate::fold::amend_held_call(sink, &id, |held| held.status(status)).await;
@@ -367,5 +377,16 @@ mod tests {
         ] {
             assert_eq!(minted_call_status(&request.options, &outcome), status);
         }
+    }
+
+    #[test]
+    fn only_a_call_named_after_the_permission_is_the_servers_own() {
+        let minted = asking(&serde_json::json!({"type": "tool_call",
+            "toolCall": {"toolCallId": "p1"}}));
+        let agents = asking(&serde_json::json!({"type": "tool_call",
+            "toolCall": {"toolCallId": "toolu_1"}}));
+
+        assert!(own_call(&minted.permission_id, minted.subject.as_ref()).is_some());
+        assert!(own_call(&agents.permission_id, agents.subject.as_ref()).is_none());
     }
 }

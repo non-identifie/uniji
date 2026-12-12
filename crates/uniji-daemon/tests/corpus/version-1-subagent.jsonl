@@ -1,0 +1,3 @@
+{"kind":"header","version":1,"sessionId":"stub:1:subagent","title":"Session 1","titleN":1,"adapter":"stub","generation":1,"createdAt":5,"acpSessionId":"subagent","cwd":"/w","repo":"r"}
+{"kind":"background","tasks":[{"id":"child-1","state":"running","toolCallId":"subagent-child-1","canStop":false,"subagent":{"report":{"messageId":"m-1","text":"Found "},"nested":["child-2"]}}]}
+{"kind":"child_report","child":"child-1","messageId":"m-1","text":"it"}

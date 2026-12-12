@@ -96,16 +96,18 @@ any other key of `_meta`:
 | `mark` | string, absent when `default` | Where a person keeps the session in the list: `pinned` or `parked` ([Mark](#mark)) |
 | `needsUser` | string, absent when nobody is awaited | What the agent says a person has to do before anything moves ([Background and unread](#background-and-unread)) |
 | `unattended` | boolean, absent when false | The session was started unattended ([Unattended](#unattended)) |
+| `parent` | string, absent when none | The id of the session whose agent started this one ([Parent](#parent)) |
+| `subagent` | boolean, absent when false | The session is an agent's own sub-agent ([Sub-agent](#sub-agent)) |
 
 Every timestamp Uniji defines is Unix epoch milliseconds. `updatedAt` is ACP's,
 and carries ACP's format.
 
 A server MUST emit every field but `updatedAt`, `archived`, `background`,
-`unreadSince`, `mark`, `needsUser`, `unattended` and a
+`unreadSince`, `mark`, `needsUser`, `unattended`, `parent`, `subagent` and a
 pushed row's `state`, sending `null`
 for an optional field with no value rather than omitting it, and MUST omit
 `updatedAt` for a session that has recorded no entry. A client MUST read an absent
-field that may be `null` as `null`, an absent `mark` as `default`, an absent `unattended` as false, an absent member of `capabilities` as unsupported and
+field that may be `null` as `null`, an absent `mark` as `default`, an absent `unattended` as false, an absent `parent` as none, an absent `subagent` as false, an absent member of `capabilities` as unsupported and
 an absent member of `promptCapabilities` as not granted, as ACP reads an absent
 capability. It reads a pushed row's absent `state` by the
 [merge table](#merging-a-pushed-row). No other field has a reading when absent
@@ -333,6 +335,66 @@ once, at the start, and the server keeps it for as long as it keeps the session.
   `needsUser`.
 - A server that does not keep it ignores the request, and its rows carry none.
 
+### Parent
+
+`parent` is the id of the session whose agent started this one, on the same
+server. It is set once, at the start, from `session/new`'s `parent`
+([session-setup.md](./session-setup.md#creating-a-session)) or by the server
+itself, and the server keeps it for as long as it keeps the session.
+
+- **It is information for a reader**, never a gate: it changes nothing either
+  session may do. A client MAY draw a session under its parent.
+- **A fork has no parent.**
+- **A session outlives its parent.** A session whose parent is not in the list
+  is drawn as a row of its own.
+- A server with nothing to say omits it, and its sessions are drawn flat.
+
+### Sub-agent
+
+`subagent` marks a session an agent brought about on its own to do part of its
+parent's work: ACP's subagent session
+(`subagent_update`,
+[#2939](https://github.com/agentclientprotocol/agent-client-protocol/pull/2939)),
+which a server lists as a session of its own. Its `parent` is the session whose
+agent delegated to it, and the `agent` call on the parent names it
+([tool-calls.md](./tool-calls.md#what-each-kind-carries)).
+
+- **It is listed while it is live.** A server lists a sub-agent while its
+  `state` is `running` or `requires_action`: a `session/list` result omits it
+  otherwise, and the `_sh.uniji/session/changed` that takes it to `idle` is its
+  last on the `sessions` topic. A client MUST remove a sub-agent's row whose
+  pushed `state` is neither.
+- **Its transcript stays readable.** `_sh.uniji/session/open` and
+  `_sh.uniji/session/page` serve it, live or ended, and across a server restart
+  ([session-setup.md](./session-setup.md#opening-a-session)). It opens on the
+  `session_message` its parent delegated with
+  ([transcript.md](./transcript.md#messages-from-another-session)).
+- **Its `state` is its own**: `running` while it works, `requires_action`
+  while a permission it asked for waits, and `idle` once it ended. It is never
+  `_sh.uniji/asleep` or `_sh.uniji/lost`: a sub-agent is never bound anew.
+- **It takes no prompt, mark or archive.** Its `promptCapabilities` grant
+  nothing, and a server MUST refuse `session/prompt`,
+  `_sh.uniji/session/set_mark` and `session/archive` on it. A client MUST NOT
+  offer a composer, pin, park or archive on its row.
+- **It is cancelled only where its agent permits.** `capabilities.cancel` is
+  present exactly when the agent granted the child `cancel`
+  (`SubagentSessionCapabilities.cancel`), and `session/cancel` then stops the
+  child's work alone, leaving its parent's turn running. Every other member
+  of `capabilities` is absent.
+- **It is active wherever its root is.** A sub-agent is never resumed, so a
+  server delivers its session topic to every connection its root session is
+  active on ([subscriptions.md](./subscriptions.md#a-session-active-on-a-connection)),
+  and takes its `session/cancel` there.
+- **A permission it asks for is answerable on every session above it.** It is
+  requested on its own topic, on its root session's and on each sub-agent's
+  between them, carried by each one's `_sh.uniji/session/open`, and resolved on
+  each ([permissions.md](./permissions.md#asking-every-connection)).
+- **It ends with its root's agent.** When the agent behind its root session
+  goes, a server ends a sub-agent still running with a turn end and an
+  `error` `state_update`.
+- A server that does not serve sub-agents as sessions omits it, and a
+  sub-agent stays a call on its parent.
+
 ## State
 
 `state`, under the row's `_meta["sh.uniji/session"]`, says what a session is
@@ -474,7 +536,7 @@ connection.
 `state_update` travels on `session:<id>` only, and the `sessions` topic carries
 each session's turn state on its rows. What a list shows does not depend on
 which of them its connection receives
-([subscriptions.md](./subscriptions.md#what-a-connection-receives)):
+([subscriptions.md](./subscriptions.md#a-session-active-on-a-connection)):
 
 - For a session active on its connection, a client shows the turn state its
   `state_update`s say.

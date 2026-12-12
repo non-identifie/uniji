@@ -2,6 +2,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+mod acp_client_walk;
 mod acp_coverage;
 mod agent_error;
 mod air_names;
@@ -59,6 +60,7 @@ mod request_starves_events;
 mod restart;
 mod rewind;
 mod rewind_files;
+mod self_attach;
 mod self_list_close;
 mod self_send;
 mod session_activity;
@@ -70,6 +72,7 @@ mod session_mentions;
 mod session_meta;
 #[cfg(feature = "testing")]
 mod session_options;
+mod session_parent;
 #[cfg(feature = "testing")]
 mod session_repo;
 mod session_restore;
@@ -79,6 +82,7 @@ mod stalled_client;
 mod start_self;
 #[cfg(feature = "testing")]
 mod steer;
+mod subagent_sessions;
 mod system_prompt;
 mod terminal_cancel;
 mod unprompted_turn;

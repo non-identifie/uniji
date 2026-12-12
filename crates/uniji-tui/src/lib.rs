@@ -15,6 +15,11 @@
 //! [`Focus`] is elsewhere. The accounts the backends report, and the open
 //! session's background work, are each read in a view the palette opens.
 //!
+//! It draws and nothing else: reaching a daemon and merging backends is
+//! `uniji-client`'s, running agents `uniji-daemon`'s, and the command line that
+//! opens it `uniji-cli`'s. A [`Shell`] holds no terminal and no connection, so it
+//! draws into any Ratatui backend.
+//!
 //! # Example
 //!
 //! A [`Shell`] draws into any Ratatui backend, here a buffer of cells:

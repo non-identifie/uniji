@@ -742,6 +742,34 @@ pub(crate) async fn remove(worktree: &ManagedWorktree) {
     }
 }
 
+/// Removes the linked worktree at `path` and the branch it has checked out, for a
+/// start whose session was deleted before anyone used it.
+///
+/// # Errors
+///
+/// When `path` is not a linked worktree on a branch, or a removal step fails.
+pub async fn remove_unused(path: &Path) -> Result<(), String> {
+    let branch = git_lines(path, &["symbolic-ref", "--short", "HEAD"])
+        .await
+        .and_then(|lines| lines.into_iter().next());
+    let main = main_checkout(path).await;
+    let (Some(branch), Some(main_checkout)) = (branch, main) else {
+        return Err(format!("{} is not a worktree on a branch", path.display()));
+    };
+    if canonical_even_if_gone(&main_checkout).await == canonical_even_if_gone(path).await {
+        return Err(format!("{} is a main checkout", path.display()));
+    }
+    try_remove(&ManagedWorktree {
+        path: path.to_path_buf(),
+        branch,
+        main_checkout,
+        released: false,
+        last_seen_branch: None,
+        kept: None,
+    })
+    .await
+}
+
 /// Every failed step, each with git's own message and the worktree path: `git worktree
 /// remove` names only the worktree root, and stops at the first entry it cannot delete.
 async fn try_remove(worktree: &ManagedWorktree) -> Result<(), String> {
@@ -887,6 +915,23 @@ mod removal_tests {
                 assert!(path.join("sub/stuck.txt").exists(), "{failure}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_unused_tree_is_never_read_as_a_main_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_checkout = tmp.path().join("main");
+        std::fs::create_dir_all(&main_checkout).unwrap();
+        git(&main_checkout, &["init", "-q", "-b", "main"]);
+        git(
+            &main_checkout,
+            &["commit", "-q", "--allow-empty", "-m", "first"],
+        );
+
+        let refused = remove_unused(&main_checkout).await;
+
+        assert!(refused.is_err_and(|why| why.contains("main checkout")));
+        assert!(main_checkout.join(".git").exists());
     }
 
     #[tokio::test]

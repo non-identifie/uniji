@@ -38,6 +38,9 @@ pub struct UserAdapter {
     /// `claudeCode.options`).
     #[schemars(extend("x-read-by" = "daemon"))]
     pub session_meta: Option<serde_json::Value>,
+    /// What differs for a session nobody watches until it needs a person.
+    #[serde(default)]
+    pub unattended: Unattended,
     /// Sets `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=true` in the agent's
     /// environment, so claude-agent-acp suggests a next prompt even while the
     /// account nears its rate limit. Other agents ignore the variable.
@@ -47,6 +50,17 @@ pub struct UserAdapter {
     #[serde(flatten, skip_serializing)]
     #[schemars(skip)]
     unknown: BTreeMap<String, toml::Value>,
+}
+
+/// `[agents.<id>.unattended]`: an agent's settings for its unattended sessions.
+/// Unlike the other tables, it refuses an unknown key.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Unattended {
+    /// A table merged key by key over the agent's `session-meta` for an
+    /// unattended session: tables merge, anything else replaces.
+    #[schemars(extend("x-read-by" = "daemon"))]
+    pub session_meta: Option<serde_json::Value>,
 }
 
 /// `[sessions]`: what a session gets when it names nothing.
@@ -538,6 +552,18 @@ impl UserConfig {
             .collect()
     }
 
+    /// Each adapter's `unattended.session-meta`, by id, for the adapters that declare one.
+    #[must_use]
+    pub fn unattended_session_meta(&self) -> Vec<(String, serde_json::Value)> {
+        self.adapters
+            .iter()
+            .filter_map(|(id, adapter)| {
+                let meta = adapter.unattended.session_meta.clone()?;
+                Some((id.clone(), meta))
+            })
+            .collect()
+    }
+
     /// The ids of the adapters that set `force-prompt-suggestions`.
     #[must_use]
     pub fn forcing_prompt_suggestions(&self) -> Vec<String> {
@@ -874,6 +900,60 @@ mod tests {
     }
 
     #[test]
+    fn unattended_session_meta_is_read_apart_from_the_base() {
+        let config = parse(
+            r#"
+            [sessions]
+            agent = "claude"
+
+            [agents.claude]
+            command = "c"
+
+            [agents.claude.session-meta.claudeCode.options.env]
+            A = "1"
+
+            [agents.claude.unattended.session-meta.claudeCode.options.env]
+            CLAUDE_CODE_AUTO_COMPACT_WINDOW = "400000"
+
+            [agents.codex]
+            command = "x"
+            "#,
+        )
+        .expect("parses");
+        assert_eq!(
+            config.unattended_session_meta(),
+            [(
+                "claude".to_string(),
+                serde_json::json!({
+                    "claudeCode": {"options": {"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "400000"}}}
+                })
+            )]
+        );
+        assert_eq!(
+            config.session_meta(),
+            [(
+                "claude".to_string(),
+                serde_json::json!({"claudeCode": {"options": {"env": {"A": "1"}}}})
+            )]
+        );
+    }
+
+    #[test]
+    fn an_unknown_key_under_unattended_fails_to_load() {
+        let error = parse(
+            r#"
+            [agents.claude]
+            command = "c"
+
+            [agents.claude.unattended]
+            sesion-meta = { a = 1 }
+            "#,
+        )
+        .expect_err("refused");
+        assert!(error.to_string().contains("sesion-meta"), "{error}");
+    }
+
+    #[test]
     fn a_renamed_key_names_its_new_spelling_and_no_other_key_does() {
         for (old, new) in [
             ("adapters", "agents"),
@@ -1005,13 +1085,13 @@ mod tests {
         let catalog = resolve("").expect("resolves");
         assert_eq!(catalog.adapters(), []);
         assert!(catalog.default_adapter().is_none());
-        assert_eq!(catalog.advertised(), []);
+        assert_eq!(catalog.declared(), []);
     }
 
     #[test]
     fn one_adapter_is_the_default_without_sessions_adapter() {
         let catalog = resolve("[agents.only]\ncommand = \"x\"\n").expect("resolves");
-        assert_eq!(catalog.advertised()[0].name, "only");
+        assert_eq!(catalog.declared()[0].name, "only");
     }
 
     #[test]
@@ -1020,7 +1100,7 @@ mod tests {
             "[sessions]\nagent = \"b\"\n[agents.a]\ncommand = \"x\"\n[agents.b]\ncommand = \"y\"\n",
         )
         .expect("resolves");
-        let names: Vec<_> = catalog.advertised().into_iter().map(|a| a.name).collect();
+        let names: Vec<_> = catalog.declared().into_iter().map(|a| a.name).collect();
         assert_eq!(names, ["b", "a"]);
     }
 

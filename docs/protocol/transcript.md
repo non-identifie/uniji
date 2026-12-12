@@ -233,8 +233,19 @@ record it a second time.
 }
 ```
 
+```json
+{
+  "sessionUpdate": "agent_message",
+  "messageId": "msg_5",
+  "content": [{ "type": "text", "text": "The demo is `shots/demo.mp4`." }],
+  "_meta": { "sh.uniji/message": { "links": [
+    { "start": 13, "end": 27, "uri": "uniji://media/L3Nydi94L3Nob3RzL2RlbW8ubXA0", "mimeType": "video/mp4" }
+  ] } }
+}
+```
+
 An `agent_message` MAY carry `_meta["sh.uniji/message"].links`: the paths and URLs
-in its text that the server resolved to a readable text file. A server that
+in its text that the server resolved to a file. A server that
 marks file links writes them, as [file-links.md](./file-links.md) specifies. A client draws a
 link only where the wire marks one and detects nothing itself, so every client
 links the same spans.
@@ -242,7 +253,8 @@ links the same spans.
 | Member | Type | Meaning |
 | --- | --- | --- |
 | `start`, `end` | integer | UTF-8 byte offsets into the message's text: its `text` blocks concatenated in order. `end` is exclusive |
-| `uri` | string | The file's [`uniji://file/` address](./files.md#reading-a-file-in-a-browsable-root), of its canonical path |
+| `uri` | string | For a text file, its [`uniji://file/` address](./files.md#reading-a-file-in-a-browsable-root), of its canonical path. For any other file, a [`uniji://media/` address](./files.md#fetching-a-file) a client fetches with the message's `sessionId` |
+| `mimeType` | string | The file's type, read from its bytes. Present on a `uniji://media/` link, absent on a `uniji://file/` one |
 | `line` | integer | The 1-based line the path named, absent when it named none |
 | `heading` | string | The heading a Markdown link's `#fragment` named, percent-decoded ([file-links.md](./file-links.md#reading-a-token)); absent when it named none. A client scrolls to the first heading of the file whose text, or whose anchor (its text lowercased, punctuation but `-` and `_` dropped, spaces as `-`), reads as it, case aside |
 
@@ -250,6 +262,10 @@ links the same spans.
   none.
 - A span MAY sit on a URL. A client then opens the link's `uri` in that URL's place
   ([file-links.md § A span on a URL](./file-links.md#a-span-on-a-url)).
+- A client opens a `uniji://file/` link in a file reader and a `uniji://media/`
+  link as it opens a [`resource_link`](#media) of the same `uri` and `mimeType`.
+  A linked file is not media the message carries: a client that collects a
+  message's media does not collect it.
 - A client MUST read an item it cannot decode as absent and keep the others, and
   MUST ignore a link whose range is empty, runs past the end of the text or
   does not fall on character boundaries of it.
@@ -403,8 +419,8 @@ Uniji adds what it means by them:
 **What becomes a link.** A server MUST turn media an agent produces into
 `resource_link` blocks, whatever shape its agent delivers it in, storing the
 bytes where it has to: an ACP `image` or `audio` block, or an embedded
-resource's `blob`, in a message or in a tool call's content, is stored and
-linked. A blob's link takes the last path segment of its `uri`,
+resource's `blob`, in a message, a tool call's content or a compaction's
+summary, is stored and linked, and one whose bytes are not base64 is dropped. A blob's link takes the last path segment of its `uri`,
 percent-decoded, as its name, or `resource.<ext>` when that segment is empty,
 `.` or `..`, holds a separator or a control character, or the `uri` is a
 `data:` URI; its type is `application/octet-stream` when the blob names none. An ACP
@@ -413,9 +429,11 @@ given the `mimeType` the server stored its file with when it links a file the
 server holds, and one read from its extension otherwise. A
 person's own attachments are linked the same way: the `user_message` the
 server records for a prompt carries the prompt's blocks in prompt order, each
-block that carries bytes stored and linked. A server MUST keep what a person sent for
+block that carries bytes stored and linked, whether the person sent the
+prompt live or the agent replays it. A server MUST keep what a person sent for
 as long as it serves the transcript that links it, so the links survive a
-reopen and resolve from another client.
+reopen and resolve from another client. A file a server attaches to an agent's turn on the
+agent's behalf is stored and linked the same way, in an `agent_message` of its own.
 
 A link whose target is gone stays in the transcript. Telling it apart is
 `_sh.uniji/file/fetch`'s job.

@@ -1,0 +1,16 @@
+---
+source: crates/uniji-hydra-acp/tests/acp_items.rs
+---
+[
+  {
+    "sessionUpdate": "terminal_update",
+    "terminalId": "term_1",
+    "command": "ls",
+    "output": {
+      "data": "aGkgdGhlcmU="
+    },
+    "exitStatus": {
+      "exitCode": 0
+    }
+  }
+]

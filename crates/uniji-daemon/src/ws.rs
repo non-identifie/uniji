@@ -131,7 +131,8 @@ where
         let gate = gate.clone();
         let mcp = mcp.clone();
         connections.spawn(async move {
-            if let Err(err) = serve_connection(stream, state, gate, admitting, mcp, limits).await {
+            let served = serve_connection(stream, peer, state, gate, admitting, mcp, limits);
+            if let Err(err) = served.await {
                 // A phone locking is ordinary: the Unix loop's `warn`, not an escalation.
                 tracing::warn!(?err, %peer, "websocket connection ended with an error");
             }
@@ -143,6 +144,7 @@ where
 /// WebSocket handshake, replaying the head either reads again.
 async fn serve_connection<S>(
     mut stream: S,
+    peer: SocketAddr,
     state: Arc<SharedState>,
     gate: Option<(DeviceStore, Revocations)>,
     admitting: OwnedSemaphorePermit,
@@ -178,7 +180,7 @@ where
             drop(open);
             served.unwrap_or(Ok(()))
         }
-        _ => serve_protocol(stream, state, gate, admitting, limits.initialize).await,
+        _ => serve_protocol(stream, peer, state, gate, admitting, limits.initialize).await,
     }
 }
 
@@ -194,6 +196,7 @@ async fn unless_stopping<T>(state: &SharedState, work: impl Future<Output = T>) 
 /// `admitting` is held until the peer is admitted or refused.
 async fn serve_protocol<S>(
     stream: S,
+    peer: SocketAddr,
     state: Arc<SharedState>,
     gate: Option<(DeviceStore, Revocations)>,
     admitting: OwnedSemaphorePermit,
@@ -218,8 +221,11 @@ where
         let (source, sink) = acked_halves(ws, landings);
         return ipc::serve_connection(source, sink, state).await;
     };
-    let upgraded =
-        unless_stopping(&state, uniji_server::pair::upgrade_device(stream, &devices)).await;
+    let upgraded = unless_stopping(
+        &state,
+        uniji_server::pair::upgrade_device(stream, &devices, peer.ip()),
+    )
+    .await;
     drop(admitting);
     let Some((ws, device)) = upgraded
         .transpose()
@@ -1473,39 +1479,6 @@ mod tests {
                 "got {rest:?}"
             );
             assert!(is_stopping(rest.last().expect("told")), "got {rest:?}");
-            assert!(daemon.exited().await < Duration::from_secs(1));
-        }
-    }
-
-    #[tokio::test]
-    async fn an_answer_behind_an_event_past_the_bound_is_dropped_and_the_close_stays_clean() {
-        for at in 0..2 {
-            let daemon = Leaving::start(stock_runner()).await;
-            let client = &mut daemon.clients().await[at];
-            client.initialize(1).await;
-            let stall = daemon.state.stalls.forward.arm();
-            daemon.state.publish(Event::Extension(ExtensionEvent {
-                method: "test/event",
-                session_id: None,
-                params: json!({}),
-            }));
-            stall.reached().await;
-            client
-                .request(
-                    2,
-                    method::PERMISSION_RESPOND,
-                    json!({
-                        "permissionId": "gone",
-                        "outcome": {"outcome": "cancelled"},
-                    }),
-                )
-                .await;
-            tokio::time::sleep(Duration::from_millis(50)).await;
-
-            daemon.state.shutdown.trigger();
-            let rest = client.rest_until_closed().await;
-            assert_eq!(rest.len(), 1, "got {rest:?}");
-            assert!(is_stopping(&rest[0]), "got {rest:?}");
             assert!(daemon.exited().await < Duration::from_secs(1));
         }
     }

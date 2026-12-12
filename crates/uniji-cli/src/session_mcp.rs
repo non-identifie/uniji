@@ -13,9 +13,9 @@ use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConf
 use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 use uniji_daemon::wire::{
-    ArchiveSelfOutcome, ArchiveSelfRequest, ArchiveSelfResponse, CloseSelfRequest, DaemonRequest,
-    ForkSelfRequest, ListSelfRequest, NeedsUserRequest, SendSelfRequest, SendSelfResponse,
-    SetSelfTitleRequest, StartSelfRequest,
+    ArchiveSelfOutcome, ArchiveSelfRequest, ArchiveSelfResponse, AttachSelfRequest,
+    AttachSelfResponse, CloseSelfRequest, DaemonRequest, ForkSelfRequest, ListSelfRequest,
+    NeedsUserRequest, SendSelfRequest, SendSelfResponse, SetSelfTitleRequest, StartSelfRequest,
 };
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{
@@ -34,11 +34,11 @@ use crate::session::{Preview, Until};
 /// Below the tool-call limit of the clients that set one shortest.
 const DEFAULT_WAIT_SECS: u64 = 50;
 
-pub(crate) const SESSION_INSTRUCTIONS: &str = "Uniji session tools. archive_session files this one \
-    away at turn end, only when the person asked. request_attention, as a turn's last call, tells \
-    the person nothing moves until they act. rename_session titles it. start_session starts a \
-    session, wait_session and read_reply follow it. send_message writes to one, and answers a \
-    message one sent, which names its id. `uniji docs` prints the CLI.";
+pub(crate) const SESSION_INSTRUCTIONS: &str = "Uniji session tools. attach_file puts a file in \
+    this turn for the person to open: use it, not just a path. request_attention, as a turn's last \
+    call, says nothing moves until they act. archive_session files this one away, only when asked. \
+    rename_session titles it. start_session starts a session; wait_session and read_reply follow \
+    it; send_message writes to one. `uniji docs` prints the CLI.";
 
 pub(crate) const ARCHIVE: &str = "Archive this session when the current turn ends. Call it last, \
     and only when the person asked for the session to be archived. A cancelled or failed turn, or \
@@ -96,6 +96,12 @@ pub(crate) const SEND: &str = "Send a message to another session, as its next pr
     session, which names its id. id: from list_sessions. message: what its agent should read. A \
     message runs under that session's own settings, and a long exchange with no person writing is \
     refused.";
+
+pub(crate) const ATTACH: &str = "Hand the person a file you made or found, such as a video, a \
+    recording, a screenshot or a PDF: it joins this turn's media, opens in their viewer and stays \
+    with the session. Call it when the file is something to look at, rather than only writing its \
+    path; a path in text opens from the reply but is not attached. path: absolute, ~/, or relative \
+    to this session's directory, inside a directory the daemon reads, at most 32 MiB.";
 
 const ATTENTION_REQUESTED: &str =
     "The person is notified. End the turn now with the message saying what they need to do.";
@@ -163,6 +169,12 @@ pub(crate) struct ListArgs {
 pub(crate) struct CloseArgs {
     /// The session's id.
     pub(crate) id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub(crate) struct AttachArgs {
+    /// The file: absolute, under ~/, or relative to this session's directory.
+    pub(crate) path: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -428,7 +440,7 @@ fn listing(sessions: &[SessionInfo]) -> Result<String, String> {
                 "state": crate::session::state_of(session),
                 "title": session.title,
                 "cwd": session.cwd,
-                "parent": uniji_daemon::wire::parent_of(session),
+                "parent": session.uniji.parent,
             })
         })
         .collect();
@@ -572,6 +584,25 @@ impl SessionServer {
                 )
             } else {
                 format!("Sent to session {}.", args.id)
+            })
+        }))
+    }
+
+    #[tool(description = ATTACH)]
+    async fn attach_file(&self, Parameters(args): Parameters<AttachArgs>) -> CallToolResult {
+        let request = DaemonRequest::AttachSelf(AttachSelfRequest {
+            token: self.token.clone(),
+            path: args.path,
+        });
+        answered(self.call(&request).await.and_then(|value| {
+            let attached: AttachSelfResponse =
+                serde_json::from_value(value).map_err(|error| error.to_string())?;
+            let link = attached.link;
+            Ok(match link.mime_type {
+                Some(mime_type) => {
+                    format!("Attached {} ({}) to this turn.", link.name, mime_type.0)
+                }
+                None => format!("Attached {} to this turn.", link.name),
             })
         }))
     }
@@ -1381,6 +1412,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attach_file_names_why_a_file_is_refused() {
+        let daemon = daemon().await;
+        let agent = bound_agent(&daemon).await;
+
+        let result = agent
+            .call_tool(
+                CallToolRequestParams::new("attach_file").with_arguments(
+                    serde_json::json!({"path": "/nonexistent/uniji-attach/demo.mp4"})
+                        .as_object()
+                        .expect("an object")
+                        .clone(),
+                ),
+            )
+            .await
+            .expect("answered");
+
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert_eq!(
+            text(&result),
+            "there is no file at /nonexistent/uniji-attach/demo.mp4"
+        );
+        daemon.gate.open();
+    }
+
+    #[tokio::test]
     async fn close_session_closes_another_session() {
         let daemon = daemon().await;
         let other = other_session(&daemon).await;
@@ -1518,6 +1574,7 @@ mod tests {
             names,
             [
                 "archive_session",
+                "attach_file",
                 "close_session",
                 "fork_session",
                 "list_sessions",
@@ -1532,6 +1589,7 @@ mod tests {
         assert_eq!(described("wait_session").as_deref(), Some(WAIT));
         assert_eq!(described("read_reply").as_deref(), Some(READ_REPLY));
         assert_eq!(described("send_message").as_deref(), Some(SEND));
+        assert_eq!(described("attach_file").as_deref(), Some(ATTACH));
         assert_eq!(described("archive_session").as_deref(), Some(ARCHIVE));
         assert_eq!(described("start_session").as_deref(), Some(START));
         assert_eq!(described("list_sessions").as_deref(), Some(LIST));

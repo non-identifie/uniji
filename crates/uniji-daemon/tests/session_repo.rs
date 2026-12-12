@@ -121,6 +121,7 @@ async fn a_header_without_a_repo_resolves_from_the_removed_worktrees_ancestor() 
         scripted: false,
         unattended: false,
         parent: None,
+        subagent: false,
     }))
     .expect("serializes");
     std::fs::write(

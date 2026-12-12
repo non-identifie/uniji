@@ -33,7 +33,7 @@ pub use crate::version::UnijiVersion;
 /// The Uniji protocol version this build speaks; under 0.x a break moves the minor.
 #[must_use]
 pub const fn protocol_version() -> UnijiVersion {
-    UnijiVersion::new(0, 1, 0)
+    UnijiVersion::new(0, 1, 1)
 }
 
 /// The ACP protocol version a server answers.
@@ -652,10 +652,6 @@ pub trait SessionCapabilitiesExt {
     #[must_use]
     fn start_key(&self) -> bool;
 
-    /// `session/new` takes a first prompt.
-    #[must_use]
-    fn first_prompt(&self) -> bool;
-
     /// `_sh.uniji/session/open` takes a `limit` and `_sh.uniji/session/page` is served.
     #[must_use]
     fn page(&self) -> bool;
@@ -690,10 +686,6 @@ impl SessionCapabilitiesExt for SessionCapabilities {
 
     fn start_key(&self) -> bool {
         self.declares(key::START_KEY)
-    }
-
-    fn first_prompt(&self) -> bool {
-        self.declares(key::FIRST_PROMPT)
     }
 
     fn page(&self) -> bool {
@@ -805,8 +797,8 @@ mod tests {
     }
 
     #[test]
-    fn the_first_public_protocol_version_is_the_0_1_0_draft() {
-        assert_eq!(protocol_version(), v(0, 1, 0));
+    fn the_protocol_version_is_the_0_1_1_draft() {
+        assert_eq!(protocol_version(), v(0, 1, 1));
         assert!(protocol_version().is_draft());
     }
 

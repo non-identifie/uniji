@@ -136,17 +136,6 @@
       }
     },
     {
-      "at": "capabilities.session._meta",
-      "name": "sh.uniji/firstPrompt",
-      "on": [
-        "acp.json#/$defs/InitializeResponse"
-      ],
-      "value": {
-        "maxProperties": 0,
-        "type": "object"
-      }
-    },
-    {
       "at": "_meta",
       "name": "sh.uniji/form",
       "on": [
@@ -643,5 +632,5 @@
       "params": "#/$defs/SessionUpdateNotification"
     }
   },
-  "protocol_version": "0.1.0"
+  "protocol_version": "0.1.1"
 }

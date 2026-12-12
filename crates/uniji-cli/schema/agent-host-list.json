@@ -66,6 +66,10 @@
               ],
               "format": "uint64",
               "minimum": 0
+            },
+            "agentUpgraded": {
+              "description": "The agent's program was replaced after the host started, so the host\nruns the agent as it was before.",
+              "type": "boolean"
             }
           },
           "required": [
@@ -75,7 +79,8 @@
             "generation",
             "pid",
             "attached",
-            "sessions"
+            "sessions",
+            "agentUpgraded"
           ]
         },
         {

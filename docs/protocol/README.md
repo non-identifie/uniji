@@ -54,15 +54,9 @@ ACP is the foundation for four reasons:
   adds what it needs inside ACP's own rules, and takes up ACP's new features as
   they arrive.
 
-ACP specifies a connection between one client and one agent, and
-[leaves to the agent](https://agentclientprotocol.com/protocol/v2/session-setup#session-lifecycle)
-whether a session can be active on more than one connection at once. A Uniji
-server makes that the rule and stands
-between several clients and several agents: every client sees the same
-sessions, and several may show the same one at once. The main extensions serve
-that case: a list of sessions kept current for every client, one transcript
-stream that every client reads alike, and a question that any client may
-answer.
+ACP is specified for one client and one agent, and a Uniji server has several
+of each. [overview.md](./overview.md#what-uniji-adds) says what the protocol
+adds for that.
 
 ACP is a facility here, not a constraint. The protocol follows ACP by default,
 for what it gives, and departs where a need of its own calls for another shape:
@@ -78,7 +72,7 @@ stream. Uniji's additions reach it as `_meta` keys, and as `_sh.uniji/` update
 kinds, values and notifications, which it meets as it meets any
 [extension](https://agentclientprotocol.com/protocol/v2/extensibility) it does
 not know. The table of every ACP method, and what the Uniji protocol does with
-each, is in [overview.md](./overview.md#the-superset).
+each, is in [superset.md](./superset.md#the-superset).
 
 What differs for such a client:
 
@@ -140,7 +134,7 @@ behaviour, the page is.
 
 | Page | Concern |
 | --- | --- |
-| [Overview](./overview.md) | Roles, the topology, and how the Uniji protocol relates to ACP |
+| [Overview](./overview.md) | Roles, the topology, what Uniji adds to ACP and for what need |
 | [Conformance](./conformance.md) | What a server MUST serve, send and keep, what it may leave out, and whether a memory-only server conforms |
 | [Changelog](./CHANGELOG.md) | Each break and addition, by protocol version |
 
@@ -191,6 +185,7 @@ behaviour, the page is.
 
 | Page | Concern |
 | --- | --- |
+| [ACP, method by method](./superset.md) | What becomes of each part of ACP v2, and every addition with its gate |
 | [Schema](./schema.md) | The generated JSON Schema: what it covers and how it is kept current |
 | [Departures from ACP](./departures.md) | Every deliberate departure from ACP, and why each stands |
 

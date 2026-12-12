@@ -145,8 +145,9 @@ the requested `uri`, the bytes base64 in `blob`, and their `mimeType`.
 - A link a server mints for a file on the host, rather than for bytes it
   holds, resolves only in the session `sessionId` names, and only once that
   session's transcript holds it as a `resource_link` block the agent sent or a
-  tool call returned. A `uri` that only appears inside a tool call's raw input,
-  a form's answer or a user message does not count. Without `sessionId`,
+  tool call returned, or as an `agent_message`'s
+  [file link](./transcript.md#file-links). A `uri` that only appears inside a tool
+  call's raw input, a form's answer or a user message does not count. Without `sessionId`,
   from another session, or from one that does not exist, it answers `-32002` as
   above. The server reads only a regular file there: a directory, a pipe or a
   device answers `-32002` and is never opened.
@@ -174,15 +175,16 @@ in a file link, and it is the one a client MAY also build.
   reads it only when the result is a text file inside a root. Any other path
   answers `-32002`, whether it is outside every root, absent, a directory, or
   a file that is not text, so the answer does not say which.
-- A text file is one with a known text extension, or an unrecognised one whose
-  first 8 KiB is UTF-8 without a NUL byte. `mimeType` is `text/markdown` for
-  `.md`, and a `text/*` type for any other text file.
+- A text file is one whose first 8 KiB reads as UTF-8 without a NUL byte,
+  whatever its name or the signatures those bytes hold
+  ([file-links.md](./file-links.md#resolving-a-candidate)). `mimeType` is
+  `text/markdown` for `.md`, and `text/plain` for any other text file.
 - The file is returned whole, as above: over the capability's `maxSize` it is
   refused with `INVALID_PARAMS` and reason `tooLarge`.
 - A `text/markdown` file fetched whole carries
   [`_meta["sh.uniji/resource"].links`](./transcript.md#file-links) on the result,
   as an `agent_message` does: every [candidate](./file-links.md#candidates) the
-  server reads but a code span. Offsets are
+  server reads but a code span, and only those naming a text file. Offsets are
   UTF-8 bytes into the file's decoded text, and a path resolves against the
   file's own directory where a transcript's resolves against the session's.
   A file that is not UTF-8 and a preview carry none, and a server whose

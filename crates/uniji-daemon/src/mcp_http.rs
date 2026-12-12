@@ -54,8 +54,7 @@ impl std::fmt::Debug for HttpMount {
     }
 }
 
-/// One server per token, so an MCP session opened under one token is unknown
-/// to the server another token reaches.
+/// One server per token, acting for the session the token is bound to.
 pub(crate) struct Mount {
     pub(crate) path: &'static str,
     tokens: Arc<SessionTokens>,

@@ -249,7 +249,7 @@ async fn an_unarmed_daemon_refuses_fork() {
         .await
         .expect_err("the plain stub serves no session/fork");
 
-    assert_eq!(error.code, error_code::FORK_UNSUPPORTED);
+    assert!(error.is_fork_unsupported(), "{error:?}");
     assert_eq!(listed(&state).await.len(), count, "no session was made");
 }
 
@@ -299,7 +299,7 @@ async fn a_fixture_fork_armed_to_refuse_refuses_once_and_counts_each_request() {
     let error = fork(&state, &source, None)
         .await
         .expect_err("armed to refuse");
-    assert_eq!(error.code, error_code::FORK_UNSUPPORTED);
+    assert!(error.is_fork_unsupported(), "{error:?}");
     assert_eq!(listed(&state).await.len(), count, "no session was made");
 
     fork(&state, &source, None)

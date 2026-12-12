@@ -329,10 +329,10 @@ async fn pairing_listener(store: Arc<DeviceStore>) -> String {
         .expect("binds");
     let address = format!("ws://{}", listener.local_addr().expect("address"));
     tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
+        while let Ok((stream, peer)) = listener.accept().await {
             let store = Arc::clone(&store);
             tokio::spawn(async move {
-                let _ = uniji_server::pair::upgrade_device(stream, &store).await;
+                let _ = uniji_server::pair::upgrade_device(stream, &store, peer.ip()).await;
             });
         }
     });

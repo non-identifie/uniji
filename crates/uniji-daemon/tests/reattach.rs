@@ -13,7 +13,7 @@ use uniji_daemon::reattach::{Reattached, resume_last_run};
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{
     CancelLog, ForeignHost, Gate, HostedKit, HostedStub, PromptLog, Wake, boot_restored_declaring,
-    harness_keeping_tokens, kit_hosted_stub_runner,
+    harness_keeping_tokens_declaring, kit_hosted_stub_runner,
 };
 use uniji_daemon::wire::ArchiveSelfRequest;
 use uniji_daemon::wire::DaemonRequest;
@@ -32,6 +32,9 @@ use uniji_protocol::{
     },
 };
 
+mod adapter_upgrade;
+mod background_work;
+
 const SOON: Duration = Duration::from_secs(5);
 
 struct Restart {
@@ -41,7 +44,7 @@ struct Restart {
     hosts: Arc<Mutex<Vec<HostedStub>>>,
     kit: HostedKit,
     /// The command the second daemon declares `stub` with, when not none.
-    declared: Option<&'static str>,
+    declared: Option<String>,
 }
 
 impl Restart {
@@ -88,7 +91,7 @@ impl Restart {
     fn retargeted() -> Self {
         let mut restart = Self::gated();
         restart.kit.command = vec!["old".to_string()];
-        restart.declared = Some("new");
+        restart.declared = Some("new".to_string());
         restart
     }
 
@@ -123,8 +126,12 @@ impl Restart {
     {
         let runtime = runtime();
         let out = runtime.block_on(async {
+            let specs = vec![AdvertisedAgent::new(
+                "stub".to_string(),
+                self.kit.command.join(" "),
+            )];
             let (state, _events) =
-                harness_keeping_tokens(self.sessions_dir.clone(), self.adapters());
+                harness_keeping_tokens_declaring(self.sessions_dir.clone(), self.adapters(), specs);
             state.extensions.serve_at(self.socket());
             let out = work(state.clone()).await;
             self.ended_turns_are_acknowledged(&state).await;
@@ -165,7 +172,7 @@ impl Restart {
         let out = runtime.block_on(async {
             let specs = vec![AdvertisedAgent::new(
                 "stub".to_string(),
-                self.declared.unwrap_or_default().to_string(),
+                self.declared.clone().unwrap_or_default(),
             )];
             let (state, unsettled) =
                 boot_restored_declaring(&self.sessions_dir, self.adapters(), specs).await;
@@ -865,19 +872,58 @@ fn end_the_turn_on_disk(restart: &Restart, session_id: &str) {
 /// A cleanly ended turn left a call running, as a background shell does, with
 /// the task behind it kept.
 fn leave_work_running_on_disk(restart: &Restart, session_id: &str) {
-    let call = v2::ToolCallUpdate::new("call-bg").status(v2::ToolCallStatus::InProgress);
+    leave_work_on_disk(
+        restart,
+        session_id,
+        v2::ToolCallStatus::InProgress,
+        uniji_daemon::air_tasks::TaskState::Running,
+    );
+}
+
+/// A cleanly ended turn left a call paused, as a suspended `Monitor` does,
+/// with the task behind it kept.
+fn leave_work_paused_on_disk(restart: &Restart, session_id: &str) {
+    leave_work_on_disk(
+        restart,
+        session_id,
+        v2::ToolCallStatus::Paused,
+        uniji_daemon::air_tasks::TaskState::Paused,
+    );
+}
+
+fn leave_work_on_disk(
+    restart: &Restart,
+    session_id: &str,
+    status: v2::ToolCallStatus,
+    task_state: uniji_daemon::air_tasks::TaskState,
+) {
+    let call = v2::ToolCallUpdate::new("call-bg").status(status);
     append_on_disk(
         restart,
         session_id,
         true,
         vec![EntryBody::ToolCallUpdate(call), clean_end()],
     );
-    keep_task_on_disk(restart, session_id, "call-bg");
+    keep_task_in_state_on_disk(restart, session_id, "call-bg", task_state);
 }
 
 /// Records one running task kept for `tool_call_id`, as the daemon does when
 /// an agent starts one.
 fn keep_task_on_disk(restart: &Restart, session_id: &str, tool_call_id: &str) {
+    keep_task_in_state_on_disk(
+        restart,
+        session_id,
+        tool_call_id,
+        uniji_daemon::air_tasks::TaskState::Running,
+    );
+}
+
+fn keep_task_in_state_on_disk(
+    restart: &Restart,
+    session_id: &str,
+    tool_call_id: &str,
+    state: uniji_daemon::air_tasks::TaskState,
+) {
     let path = restart
         .sessions_dir
         .join(uniji_daemon::transcript::transcript_file_name(session_id));
@@ -887,11 +933,12 @@ fn keep_task_on_disk(restart: &Restart, session_id: &str, tool_call_id: &str) {
         .expect("the transcript");
     let task = uniji_daemon::air_tasks::KeptTask {
         id: format!("task-of-{tool_call_id}"),
-        state: uniji_daemon::air_tasks::TaskState::Running,
+        state,
         tool_call_id: Some(tool_call_id.to_string()),
         can_stop: true,
         output_file: None,
         stop_asked: false,
+        subagent: None,
     };
     let line =
         serde_json::to_string(&uniji_daemon::transcript::Record::Background { tasks: vec![task] })
@@ -935,6 +982,26 @@ fn background_work_a_kept_host_still_runs_is_not_cut_off() {
         assert_eq!(
             background_call_status(&state, &id).await,
             Some(v2::ToolCallStatus::InProgress)
+        );
+    });
+}
+
+#[test]
+fn paused_background_work_its_lost_host_ran_is_cut_off() {
+    let restart = Restart::new();
+    let id = restart.first_daemon(async |state| {
+        let id = new_session(&state).await;
+        prompt(&state, &id).await;
+        id
+    });
+    leave_work_paused_on_disk(&restart, &id);
+    restart.lose_hosts();
+
+    restart.second_daemon(async |state, _| {
+        assert_eq!(turn_ends(&state, &id).await, 3, "a cut-off end of its own");
+        assert_eq!(
+            background_call_status(&state, &id).await,
+            Some(v2::ToolCallStatus::Cancelled)
         );
     });
 }
@@ -1004,7 +1071,7 @@ fn a_turn_the_transcript_ended_with_work_running_is_not_taken_back() {
 }
 
 #[test]
-fn a_turn_the_transcript_ended_with_work_running_is_not_taken_back_from_a_retiring_host() {
+fn background_work_a_retiring_host_runs_is_kept_with_it() {
     let restart = Restart::retargeted();
     let id = restart.first_daemon(async |state| {
         let id = new_session(&state).await;
@@ -1019,12 +1086,17 @@ fn a_turn_the_transcript_ended_with_work_running_is_not_taken_back_from_a_retiri
 
     restart.second_daemon(async |state, report| {
         assert_eq!(report.handed, Vec::<String>::new());
+        assert_eq!(report.retiring, vec![("stub".to_string(), 1)]);
+        assert_eq!(report.bound, vec![id.clone()]);
         assert_ne!(status(&state, &id).await, SessionState::Running);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
         assert_eq!(
             background_call_status(&state, &id).await,
-            Some(v2::ToolCallStatus::Cancelled),
-            "a host that stops takes its work with it"
+            Some(v2::ToolCallStatus::InProgress),
+            "a retiring host keeps the work it runs"
         );
+        assert_eq!(generation(&state, &id).await, 1);
+        restart.open_gate();
     });
 }
 
@@ -1686,423 +1758,6 @@ fn a_session_whose_turn_ended_leaves_a_retiring_host_while_another_runs() {
         .expect("the prompt is accepted");
         assert!(generation(&state, &done).await >= 2);
         restart.open_gate();
-    });
-}
-
-const BACKGROUND_CALL: &str = "call_bg";
-const BACKGROUND_TASK: &str = "task_bg";
-
-async fn background(state: &Arc<SharedState>, session_id: &str) -> Option<u32> {
-    let listed = handle_request(
-        ClientRequest::ListSessions(
-            ListSessionsRequest::default()
-                .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-        ),
-        state,
-    )
-    .await
-    .expect("a session list");
-    serde_json::from_value::<ListSessionsResponse>(listed)
-        .expect("decodes")
-        .sessions
-        .into_iter()
-        .find(|session| session.id == session_id)
-        .and_then(|session| session.uniji.background)
-}
-
-async fn shell_call_status(state: &Arc<SharedState>, session_id: &str) -> Option<String> {
-    call_status(state, session_id, BACKGROUND_CALL).await
-}
-
-async fn call_status(state: &Arc<SharedState>, session_id: &str, call: &str) -> Option<String> {
-    let transcript = state
-        .sessions
-        .lock()
-        .await
-        .get(session_id)
-        .map(|entry| entry.transcript.clone())
-        .expect("the session is listed");
-    let entries = transcript.lock().await;
-    entries.iter().find_map(|entry| {
-        let body = serde_json::to_value(&entry.body).ok()?;
-        (body["toolCallId"] == call)
-            .then(|| body["status"].as_str().unwrap_or_default().to_string())
-    })
-}
-
-fn background_task_state(state: &str) -> serde_json::Value {
-    serde_json::json!({
-        "sessionUpdate": "async_task_state_update", "asyncTaskId": BACKGROUND_TASK, "state": state,
-    })
-}
-
-/// A prompted turn that starts a background shell, as `run_in_background` does,
-/// and ends cleanly while the shell runs on.
-async fn leave_background_shell(restart: &Restart, state: &Arc<SharedState>, id: &str) -> String {
-    use agent_client_protocol::v1::schema::{
-        ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
-    };
-    let before = turn_ends(state, id).await;
-    prompt_unanswered(state, id).await;
-    until("the stub has the prompt", async || {
-        !restart.kit.prompts.prompts().is_empty()
-    })
-    .await;
-    let acp = acp_session_id(state, id).await;
-    let wake = restart.wake();
-    wake.say(
-        &acp,
-        SessionUpdate::ToolCall(ToolCall::new(BACKGROUND_CALL, "until …; do sleep 60; done")),
-    )
-    .expect("says");
-    wake.raw(
-        &acp,
-        &serde_json::json!({
-            "sessionUpdate": "async_task_spawned", "asyncTaskId": BACKGROUND_TASK,
-            "name": "watch", "taskType": "shell", "description": "",
-            "showInTranscript": false, "canStop": true, "toolCallId": BACKGROUND_CALL,
-        }),
-    )
-    .expect("spawns");
-    wake.say(
-        &acp,
-        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-            BACKGROUND_CALL,
-            ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
-        )),
-    )
-    .expect("detaches");
-    restart.open_gate();
-    until("the turn ends cleanly with the shell running", async || {
-        turn_ends(state, id).await == before + 1
-            && background(state, id).await == Some(1)
-            && shell_call_status(state, id).await.as_deref() == Some("in_progress")
-    })
-    .await;
-    acp
-}
-
-#[test]
-fn background_work_outlives_the_restart_that_reads_it() {
-    let restart = Restart::gated();
-    let (id, acp, ended) = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        let acp = leave_background_shell(&restart, &state, &id).await;
-        let ended = turn_ends(&state, &id).await;
-        (id, acp, ended)
-    });
-
-    restart.second_daemon(async |state, report| {
-        assert_eq!(report.bound, vec![id.clone()]);
-        assert_eq!(background(&state, &id).await, Some(1));
-        assert_eq!(status(&state, &id).await, SessionState::Idle);
-        assert_eq!(
-            shell_call_status(&state, &id).await.as_deref(),
-            Some("in_progress")
-        );
-        assert_eq!(
-            turn_ends(&state, &id).await,
-            ended,
-            "no turn closed as cancelled"
-        );
-
-        restart
-            .wake()
-            .raw(&acp, &background_task_state("completed"))
-            .expect("completes");
-        until("the work ends with its task", async || {
-            background(&state, &id).await.is_none()
-                && shell_call_status(&state, &id).await.as_deref() == Some("completed")
-        })
-        .await;
-
-        restart.wake().start(&acp).expect("the agent wakes");
-        until("the agent's own turn opens", async || {
-            status(&state, &id).await == SessionState::Running
-        })
-        .await;
-        restart.wake().end(&acp).expect("the agent's turn ends");
-        until("the agent's own turn ends", async || {
-            turn_ends(&state, &id).await == ended + 1
-        })
-        .await;
-    });
-}
-
-#[test]
-fn background_work_that_ended_while_no_daemon_listened_ends_from_the_replay() {
-    let restart = Restart::gated();
-    let (id, acp) = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        let acp = leave_background_shell(&restart, &state, &id).await;
-        (id, acp)
-    });
-    restart
-        .wake()
-        .raw(&acp, &background_task_state("completed"))
-        .expect("completes");
-
-    restart.second_daemon(async |state, _| {
-        until("the replayed end closes the work", async || {
-            background(&state, &id).await.is_none()
-                && shell_call_status(&state, &id).await.as_deref() == Some("completed")
-        })
-        .await;
-    });
-}
-
-#[test]
-fn background_work_a_lost_host_held_ends_with_it() {
-    let restart = Restart::gated();
-    let id = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        leave_background_shell(&restart, &state, &id).await;
-        id
-    });
-    restart.lose_hosts();
-
-    restart.second_daemon(async |state, _| {
-        assert_eq!(background(&state, &id).await, None);
-        assert_eq!(
-            shell_call_status(&state, &id).await.as_deref(),
-            Some("cancelled")
-        );
-    });
-}
-
-#[test]
-fn a_running_call_no_kept_task_holds_ends_cancelled() {
-    let restart = Restart::gated();
-    let (id, ended) = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        leave_background_shell(&restart, &state, &id).await;
-        let ended = turn_ends(&state, &id).await;
-        (id, ended)
-    });
-    keep_task_on_disk(&restart, &id, "call_other");
-
-    restart.second_daemon(async |state, _| {
-        assert_eq!(turn_ends(&state, &id).await, ended, "no cut-off end");
-        until("the call no task holds ends", async || {
-            shell_call_status(&state, &id).await.as_deref() == Some("cancelled")
-        })
-        .await;
-    });
-}
-
-#[test]
-fn an_agents_own_turn_and_its_background_work_both_outlive_the_restart() {
-    let restart = Restart::gated();
-    let (id, ended) = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        let acp = leave_background_shell(&restart, &state, &id).await;
-        restart.wake().start(&acp).expect("the agent starts a turn");
-        until("the agent's own turn opens", async || {
-            status(&state, &id).await == SessionState::Running
-        })
-        .await;
-        let ended = turn_ends(&state, &id).await;
-        (id, ended)
-    });
-
-    restart.second_daemon(async |state, _| {
-        assert_eq!(
-            turn_ends(&state, &id).await,
-            ended,
-            "the open turn stays open"
-        );
-        assert_eq!(status(&state, &id).await, SessionState::Running);
-        assert_eq!(background(&state, &id).await, Some(1));
-        assert_eq!(
-            shell_call_status(&state, &id).await.as_deref(),
-            Some("in_progress")
-        );
-    });
-}
-
-#[test]
-fn a_call_the_agent_opens_while_no_daemon_listens_is_left_running() {
-    let restart = Restart::gated();
-    let (id, acp) = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        let acp = leave_background_shell(&restart, &state, &id).await;
-        (id, acp)
-    });
-    restart
-        .wake()
-        .say(
-            &acp,
-            SessionUpdate::ToolCall(
-                agent_client_protocol::v1::schema::ToolCall::new("call_new", "a fresh turn's call")
-                    .status(agent_client_protocol::v1::schema::ToolCallStatus::InProgress),
-            ),
-        )
-        .expect("says");
-
-    restart.second_daemon(async |state, _| {
-        until("the replayed call is in the transcript", async || {
-            entries_json(&state, &id).await.contains("call_new")
-        })
-        .await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(
-            call_status(&state, &id, "call_new").await.as_deref(),
-            Some("in_progress"),
-            "a fresh call is not swept"
-        );
-        assert_eq!(
-            shell_call_status(&state, &id).await.as_deref(),
-            Some("in_progress")
-        );
-    });
-}
-
-async fn terminal_text(state: &Arc<SharedState>, session_id: &str) -> String {
-    let transcript = state
-        .sessions
-        .lock()
-        .await
-        .get(session_id)
-        .map(|entry| entry.transcript.clone())
-        .expect("the session is listed");
-    let entries = transcript.lock().await;
-    entries
-        .iter()
-        .find_map(|entry| match &entry.body {
-            EntryBody::TerminalUpdate(terminal) => terminal.output.value().cloned(),
-            _ => None,
-        })
-        .and_then(|output| data_encoding::BASE64.decode(output.data.as_bytes()).ok())
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default()
-}
-
-#[test]
-fn a_kept_shells_output_goes_on_from_where_the_restart_left_it() {
-    let restart = Restart::gated();
-    restart.open_gate();
-    let output = restart.sessions_dir.with_file_name("task.output");
-    std::fs::write(&output, "before|").expect("the shell's output");
-    let (id, acp) = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        let acp = acp_session_id(&state, &id).await;
-        let wake = restart.wake();
-        wake.say(
-            &acp,
-            SessionUpdate::ToolCall(agent_client_protocol::v1::schema::ToolCall::new(
-                BACKGROUND_CALL,
-                "make watch &",
-            )),
-        )
-        .expect("says");
-        wake.raw(
-            &acp,
-            &serde_json::json!({
-                "sessionUpdate": "async_task_spawned", "asyncTaskId": BACKGROUND_TASK,
-                "name": "watch", "taskType": "shell", "description": "",
-                "showInTranscript": false, "canStop": true, "toolCallId": BACKGROUND_CALL,
-                "outputFilePath": output,
-            }),
-        )
-        .expect("spawns");
-        wake.end(&acp).expect("ends");
-        until("the turn ends with the output read", async || {
-            turn_ends(&state, &id).await == 1 && terminal_text(&state, &id).await == "before|"
-        })
-        .await;
-        (id, acp)
-    });
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(&output)
-        .and_then(|mut file| std::io::Write::write_all(&mut file, b"while down|"))
-        .expect("output while no daemon listens");
-
-    restart.second_daemon(async |state, report| {
-        assert_eq!(report.bound, vec![id.clone()]);
-        until("the output goes on, once", async || {
-            terminal_text(&state, &id).await == "before|while down|"
-        })
-        .await;
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(&output)
-            .and_then(|mut file| std::io::Write::write_all(&mut file, b"after|"))
-            .expect("output after the restart");
-        restart
-            .wake()
-            .raw(&acp, &background_task_state("completed"))
-            .expect("completes");
-        until("the rest is read and the call ends", async || {
-            terminal_text(&state, &id).await == "before|while down|after|"
-                && shell_call_status(&state, &id).await.as_deref() == Some("completed")
-        })
-        .await;
-    });
-}
-
-async fn call_shows_its_terminal(state: &Arc<SharedState>, session_id: &str) -> bool {
-    let transcript = state
-        .sessions
-        .lock()
-        .await
-        .get(session_id)
-        .map(|entry| entry.transcript.clone())
-        .expect("the session is listed");
-    let entries = transcript.lock().await;
-    entries.iter().any(|entry| {
-        let body = serde_json::to_value(&entry.body).unwrap_or_default();
-        body["toolCallId"] == BACKGROUND_CALL
-            && body["content"].as_array().is_some_and(|content| {
-                content
-                    .iter()
-                    .any(|item| item["terminalId"] == BACKGROUND_CALL)
-            })
-    })
-}
-
-#[test]
-fn a_kept_shell_whose_terminal_never_opened_gets_one_on_resume() {
-    let restart = Restart::gated();
-    restart.open_gate();
-    let output = restart.sessions_dir.with_file_name("task.output");
-    std::fs::write(&output, "unseen|").expect("the shell's output");
-    let id = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        let acp = acp_session_id(&state, &id).await;
-        let wake = restart.wake();
-        wake.say(
-            &acp,
-            SessionUpdate::ToolCall(agent_client_protocol::v1::schema::ToolCall::new(
-                BACKGROUND_CALL,
-                "make watch &",
-            )),
-        )
-        .expect("says");
-        wake.end(&acp).expect("ends");
-        until("the turn ends", async || turn_ends(&state, &id).await == 1).await;
-        id
-    });
-    let kept = serde_json::json!({"kind": "background", "tasks": [{
-        "id": BACKGROUND_TASK, "state": "running", "toolCallId": BACKGROUND_CALL,
-        "canStop": true, "shell": true, "outputFile": output,
-    }]});
-    let path = restart
-        .sessions_dir
-        .join(uniji_daemon::transcript::transcript_file_name(&id));
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(path)
-        .and_then(|mut file| std::io::Write::write_all(&mut file, format!("{kept}\n").as_bytes()))
-        .expect("the task kept, its terminal not yet opened");
-
-    restart.second_daemon(async |state, report| {
-        assert_eq!(report.bound, vec![id.clone()]);
-        until("the call shows the output", async || {
-            terminal_text(&state, &id).await == "unseen|"
-                && call_shows_its_terminal(&state, &id).await
-        })
-        .await;
     });
 }
 

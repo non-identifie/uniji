@@ -33,6 +33,49 @@ checksums, and puts `uniji` and `uniji-service` in `~/.local/bin`. It says so wh
 directory is not on your `PATH`. `UNIJI_BIN_DIR` installs them elsewhere, and
 `UNIJI_VERSION` picks a release other than the latest.
 
+Two more checks run when they can. With [`gh`](https://cli.github.com) installed and
+signed in, the installer verifies the download against the release's attestation. On a
+Mac, it checks the binary's Developer ID signature with `codesign`. Either check failing
+stops the install before anything is replaced. One that cannot run, because `gh` is
+missing, signed out or older than 2.93.0, or `codesign` is
+missing, is printed as *not verified* or *not checked* and the install goes on:
+[check the download](#check-a-download) yourself.
+
+### Check a download
+
+The checksums prove a download is whole, not who published it, since they are served
+beside the tarballs. What vouches for a release:
+
+- **On any platform**, GitHub's attestation of the release: each release is immutable and
+  attested, listing every file's SHA-256 digest. Use `gh` 2.93.0 or later: an older one
+  sends its token outside GitHub's API while it verifies
+  ([GHSA-8xvp-7hj6-mcj9](https://github.com/cli/cli/security/advisories/GHSA-8xvp-7hj6-mcj9)).
+  For the latest release:
+
+  ```sh
+  gh release verify -R non-identifie/uniji
+  ```
+
+  It prints `Release <tag> verified!` and each file's digest; a tag, such as `v0.1.0`,
+  before `-R` checks another release. That reads no local file. To check a tarball you
+  downloaded before unpacking it:
+
+  ```sh
+  gh release verify-asset <tag> <tarball> -R non-identifie/uniji
+  ```
+
+  On Linux, where the binaries are not signed, this is the only proof beyond the checksum.
+
+- **On a Mac**, the binary's signature as well: it is signed with a Developer ID and
+  notarized by Apple.
+
+  ```sh
+  codesign --verify --check-notarization -R=notarized -v ~/.local/bin/uniji
+  ```
+
+  It answers `valid on disk` and `explicit requirement satisfied`. A Homebrew install's
+  binary is the same file, at `$(brew --prefix)/bin/uniji`.
+
 Homebrew installs the shell completions and the man page. With the installer,
 `uniji completions <bash|zsh|fish>` prints a completion script and `uniji man` prints the man
 page:

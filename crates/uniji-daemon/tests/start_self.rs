@@ -100,10 +100,7 @@ async fn a_session_starts_another_agent_scripted_titled_and_prompted_as_its_pare
 
     let started = row(&state, &child).await;
     assert_eq!(started.uniji.adapter, "codex");
-    assert_eq!(
-        uniji_daemon::wire::parent_of(&started).as_deref(),
-        Some(parent.as_str())
-    );
+    assert_eq!(started.uniji.parent.as_deref(), Some(parent.as_str()));
     assert!(uniji_daemon::wire::is_scripted(&started));
     assert_eq!(started.title, "Review the parser");
     assert_eq!(
@@ -144,10 +141,7 @@ async fn a_session_starts_another_agent_scripted_titled_and_prompted_as_its_pare
         None,
         "no person wrote it"
     );
-    assert_eq!(
-        uniji_daemon::wire::parent_of(&row(&state, &parent).await),
-        None
-    );
+    assert_eq!(row(&state, &parent).await.uniji.parent, None);
 }
 
 #[tokio::test]
@@ -212,11 +206,25 @@ async fn a_started_session_keeps_its_parent_across_a_restart() {
     let (state, _unsettled) = boot_restored(sessions.path(), adapters()).await;
 
     let restored = row(&state, &child).await;
-    assert_eq!(
-        uniji_daemon::wire::parent_of(&restored).as_deref(),
-        Some(parent.as_str())
-    );
+    assert_eq!(restored.uniji.parent.as_deref(), Some(parent.as_str()));
     assert!(uniji_daemon::wire::is_scripted(&restored));
+    let listed = handle_request(
+        ClientRequest::ListSessions(ListSessionsRequest::default()),
+        &state,
+    )
+    .await
+    .expect("lists");
+    let sent = listed["sessions"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["sessionId"] == child.as_str()))
+        .expect("the child's row")["_meta"]
+        .clone();
+    assert_eq!(sent["sh.uniji/session"]["parent"], parent.as_str());
+    assert_eq!(
+        sent["sh.uniji/daemon"],
+        serde_json::json!({"scripted": true}),
+        "the summary's member, never a copy under the daemon's key"
+    );
 }
 
 #[tokio::test]

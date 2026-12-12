@@ -1,0 +1,14 @@
+---
+source: crates/uniji-hydra-acp/tests/prompt.rs
+---
+[
+  {
+    "type": "text",
+    "text": "look"
+  },
+  {
+    "type": "image",
+    "data": "iVBORw==",
+    "mimeType": "image/png"
+  }
+]

@@ -56,7 +56,7 @@ fn a_code_of_the_protocols_own_lies_outside_the_reserved_ranges() {
         .into_iter()
         .filter(|(name, _)| !JSON_RPC_AND_ACP.contains(name))
         .collect();
-    assert!(own.len() >= 10, "the protocol's own codes were not found");
+    assert!(own.len() >= 8, "the protocol's own codes were not found");
     let inside: Vec<_> = own.iter().filter(|(_, code)| is_reserved(*code)).collect();
     assert!(
         inside.is_empty(),

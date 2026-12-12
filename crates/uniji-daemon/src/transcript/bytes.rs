@@ -8,10 +8,11 @@ use uniji_protocol::session_options::SessionConfigOption;
 
 use super::{
     Record, SessionHeader, Transcript, append_entry, persist_entries, persist_header,
-    persist_rebound, persist_rewound, record_archive_armed, record_background, record_closed,
-    record_config, record_entry, record_generated, record_mark, record_needs_user, record_prompt,
-    record_rename, record_title, record_unread, record_worktree_branch, record_worktree_kept,
-    record_worktree_released, record_worktree_source, transcript_file_name, update_entry,
+    persist_rebound, persist_rewound, record_archive_armed, record_background, record_child_report,
+    record_closed, record_config, record_entry, record_generated, record_mark, record_needs_user,
+    record_prompt, record_rename, record_title, record_unread, record_worktree_branch,
+    record_worktree_kept, record_worktree_released, record_worktree_source, transcript_file_name,
+    update_entry,
 };
 use crate::config::SessionConfig;
 use crate::state::SharedState;
@@ -215,6 +216,13 @@ async fn write_the_rest(state: &SharedState) {
     .expect("kept tasks decode");
     record_background(state, SESSION, tasks).await;
     record_archive_armed(state, SESSION, true).await;
+    let chunk = crate::air_tasks::ReportChunk {
+        child: "child-1".to_string(),
+        message_id: Some("m-1".to_string()),
+        text: "Found it".to_string(),
+        seq: Some(7),
+    };
+    record_child_report(state, SESSION, chunk).await;
 }
 
 fn normalized(contents: &str) -> String {

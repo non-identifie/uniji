@@ -23,6 +23,8 @@ pub struct Delivery {
     setting_up: Option<SettingUp>,
     /// Per session, the last event number its set-up's result already reflects.
     settled_config: HashMap<String, u64>,
+    /// Whether the client declared `session.promptSuggestions`.
+    suggestions: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +56,16 @@ impl Delivery {
             active: ActiveSessions::default(),
             setting_up: None,
             settled_config: HashMap::new(),
+            suggestions: false,
         }
+    }
+
+    /// Whether the connection hears `prompt_suggestions_update`, which only a client declaring
+    /// `session.promptSuggestions` does.
+    #[must_use]
+    pub fn hearing_suggestions(mut self, heard: bool) -> Self {
+        self.suggestions = heard;
+        self
     }
 
     /// Whether an event on `topic`, numbered `seq`, reaches the connection.
@@ -93,9 +104,28 @@ impl Delivery {
     }
 
     /// [`Delivery::verdict`] for `event`, numbered `number` in send order, except that the
-    /// connection hears no `config_option_update` its own set-up raised: the result carries the set.
+    /// connection hears no `config_option_update` its own set-up raised, since the result carries
+    /// the set, and no suggestion it did not declare. A sub-agent's event, `via` its root
+    /// session, reaches the connection while that root is active on it.
     #[must_use]
-    pub fn judge(&self, event: &Event, seq: Option<Seq>, number: u64) -> Verdict {
+    pub fn judge(
+        &self,
+        event: &Event,
+        seq: Option<Seq>,
+        number: u64,
+        via: Option<&str>,
+    ) -> Verdict {
+        if matches!(event, Event::SessionPromptSuggestionsUpdate(_)) && !self.suggestions {
+            return Verdict::Drop;
+        }
+        let verdict = self.judge_on_topic(event, seq, number);
+        if verdict != Verdict::Deliver && via.is_some_and(|root| self.active.holds(root)) {
+            return Verdict::Deliver;
+        }
+        verdict
+    }
+
+    fn judge_on_topic(&self, event: &Event, seq: Option<Seq>, number: u64) -> Verdict {
         let topic = event.topic();
         if let (Event::SessionConfigChanged(_), Some(session_id)) =
             (event, topic.as_ref().and_then(Topic::session_id))
@@ -379,22 +409,22 @@ mod tests {
         delivery.answered(&resumed, Some(&json!({})));
         delivery.setting_up(&resumed);
         assert_eq!(
-            delivery.judge(&config_changed("s1"), Some(4), 1),
+            delivery.judge(&config_changed("s1"), Some(4), 1, None),
             Verdict::Drop
         );
         delivery.answered(&resumed, Some(&json!({})));
         assert_eq!(
-            delivery.judge(&config_changed("s1"), Some(5), 2),
+            delivery.judge(&config_changed("s1"), Some(5), 2, None),
             Verdict::Deliver
         );
 
         delivery.setting_up(&SetUpVerb::Created);
         assert_eq!(
-            delivery.judge(&config_changed("s2"), Some(1), 3),
+            delivery.judge(&config_changed("s2"), Some(1), 3, None),
             Verdict::Drop
         );
         assert_eq!(
-            delivery.judge(&config_changed("s1"), Some(6), 4),
+            delivery.judge(&config_changed("s1"), Some(6), 4, None),
             Verdict::Deliver
         );
     }
@@ -409,11 +439,11 @@ mod tests {
         let session_id = Delivery::set_up_session(&created, &result).expect("a session");
         delivery.settle_config(&session_id, 7);
         assert_eq!(
-            delivery.judge(&config_changed("s1"), Some(2), 7),
+            delivery.judge(&config_changed("s1"), Some(2), 7, None),
             Verdict::Drop
         );
         assert_eq!(
-            delivery.judge(&config_changed("s1"), Some(3), 8),
+            delivery.judge(&config_changed("s1"), Some(3), 8, None),
             Verdict::Deliver
         );
     }
@@ -463,5 +493,52 @@ mod tests {
             held.hold(event).expect("room");
         }
         assert_eq!(held.hold(EVENT_BACKLOG), Err(Overflow));
+    }
+
+    fn suggestions(session_id: &str) -> Event {
+        Event::SessionPromptSuggestionsUpdate(
+            uniji_protocol::prompt::SessionPromptSuggestionsUpdateNotification {
+                session_id: session_id.to_owned(),
+                suggestions: Vec::new(),
+            },
+        )
+    }
+
+    fn following(session_id: &str) -> Delivery {
+        let mut delivery = Delivery::promoted(true);
+        delivery.answered(&SetUpVerb::Resumed(session_id.into()), Some(&json!({})));
+        delivery
+    }
+
+    #[test]
+    fn a_suggestion_is_dropped_for_a_client_that_did_not_declare_them() {
+        let delivery = following("s1");
+        assert_eq!(
+            delivery.judge(&suggestions("s1"), None, 1, None),
+            Verdict::Drop
+        );
+    }
+
+    #[test]
+    fn a_suggestion_is_delivered_to_a_client_that_declared_them() {
+        let delivery = following("s1").hearing_suggestions(true);
+        assert_eq!(
+            delivery.judge(&suggestions("s1"), None, 1, None),
+            Verdict::Deliver
+        );
+    }
+
+    #[test]
+    fn a_sub_agent_event_follows_its_root_session() {
+        let mut delivery = following("root");
+        assert_eq!(
+            delivery.judge(&config_changed("child"), Some(1), 1, Some("root")),
+            Verdict::Deliver
+        );
+        delivery.answered(&SetUpVerb::Ended("root".into()), Some(&json!({})));
+        assert_eq!(
+            delivery.judge(&config_changed("child"), Some(2), 2, Some("root")),
+            Verdict::Drop
+        );
     }
 }

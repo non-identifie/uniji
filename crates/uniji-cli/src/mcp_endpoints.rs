@@ -25,8 +25,12 @@ where
 {
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
-        Arc::new(sessions()),
-        StreamableHttpServerConfig::default().with_cancellation_token(token_dropped),
+        Arc::new(LocalSessionManager::default()),
+        // Stateless, since an agent holding a session id across a daemon restart never
+        // re-initializes on the 404 (Cursor 2026.10.22, measured 2026-12-07).
+        StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_cancellation_token(token_dropped),
     );
     Arc::new(move |request| {
         let mut service = service.clone();
@@ -37,14 +41,6 @@ where
             }
         })
     })
-}
-
-/// An MCP session lives as long as the token it was opened under: an agent can idle for
-/// hours before its next call, and the token's drop cancels every session it opened.
-fn sessions() -> LocalSessionManager {
-    let mut sessions = LocalSessionManager::default();
-    sessions.session_config.keep_alive = None;
-    sessions
 }
 
 /// The MCP server `connect` opens, served at `path` to whoever presents one of `tokens`.
@@ -98,7 +94,8 @@ mod tests {
     use super::*;
 
     const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}}"#;
-    const INITIALIZED: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    const WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+    const LIST_TOOLS: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
 
     struct Answer {
         status: u16,
@@ -186,12 +183,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_session_tools_endpoint_refuses_a_token_that_is_not_its_own() {
+    async fn the_session_tools_endpoint_refuses_a_token_it_did_not_mint() {
         let Endpoint {
             addr, tokens, _dir, ..
         } = serve_session_tools().await;
         let mine = tokens.mint().expect("mints");
-        let theirs = tokens.mint().expect("mints");
 
         let anonymous = post(addr, None, None, INITIALIZE).await;
         assert_eq!(anonymous.status, 401);
@@ -202,57 +198,65 @@ mod tests {
                 .status,
             401
         );
-        let opened = post(addr, Some(&mine), None, INITIALIZE).await;
-        assert_eq!(opened.status, 200);
-        let session = opened.session.expect("an MCP session");
-
-        assert_eq!(
-            post(addr, Some(&theirs), Some(&session), INITIALIZED)
-                .await
-                .status,
-            404,
-            "another session's token reaches a server that never opened this MCP session"
-        );
-        assert_eq!(
-            post(addr, Some(&mine), Some(&session), INITIALIZED)
-                .await
-                .status,
-            202
-        );
+        assert_eq!(post(addr, Some(&mine), None, INITIALIZE).await.status, 200);
     }
 
     #[tokio::test]
-    async fn an_mcp_session_outlives_an_idle_agent() {
+    async fn a_session_id_from_before_a_restart_still_reaches_the_tools() {
         let Endpoint {
             addr, tokens, _dir, ..
         } = serve_session_tools().await;
         let token = tokens.mint().expect("mints");
+
+        let answer = tokio::time::timeout(
+            WITHIN,
+            post_to_the_end(addr, &token, Some("from-the-previous-daemon"), LIST_TOOLS),
+        )
+        .await
+        .expect("the call is answered");
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(
+            answer.contains(r#""id":2,"result":{"tools":["#)
+                && answer.contains(r#""name":"list_sessions""#),
+            "an agent that never re-initializes keeps its tools: {answer}"
+        );
+
         let opened = post(addr, Some(&token), None, INITIALIZE).await;
-        let session = opened.session.expect("an MCP session");
-
-        tokio::time::pause();
-        tokio::time::advance(std::time::Duration::from_secs(60 * 60)).await;
-        tokio::time::resume();
-        tokio::task::yield_now().await;
-
+        assert_eq!(opened.status, 200);
         assert_eq!(
-            post(addr, Some(&token), Some(&session), INITIALIZED)
-                .await
-                .status,
-            202,
-            "an agent quiet for an hour still reaches its MCP session"
+            opened.session, None,
+            "no session id is handed out to go stale"
         );
     }
 
     #[derive(Clone)]
-    struct Probe(Arc<()>);
+    struct Stalling(tokio::sync::mpsc::UnboundedSender<&'static str>);
 
-    impl ServerHandler for Probe {}
+    impl ServerHandler for Stalling {
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            rmcp::model::ServerConfig::new(
+                rmcp::model::ServerCapabilities::builder()
+                    .enable_tools()
+                    .build(),
+            )
+        }
+
+        async fn list_tools(
+            &self,
+            _: Option<rmcp::model::PaginatedRequestParams>,
+            context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+            let _ = self.0.send("entered");
+            context.ct.cancelled().await;
+            let _ = self.0.send("cancelled");
+            std::future::pending().await
+        }
+    }
 
     #[tokio::test]
-    async fn a_dropped_token_ends_the_mcp_sessions_it_opened() {
-        let probe = Probe(Arc::new(()));
-        let served = probe.clone();
+    async fn a_dropped_token_cancels_the_call_it_has_in_flight() {
+        let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let served = Stalling(events);
         let Endpoint {
             addr, tokens, _dir, ..
         } = serve(move |socket, tokens| {
@@ -264,18 +268,53 @@ mod tests {
         .await;
         let token = tokens.mint().expect("mints");
         tokens.bind(&token, "stub:1:a".to_string());
-        let opened = post(addr, Some(&token), None, INITIALIZE).await;
-        assert_eq!(opened.status, 200);
-        let idle = Arc::strong_count(&probe.0);
+        let call = tokio::spawn(async move {
+            post_to_the_end(addr, &token, None, LIST_TOOLS).await;
+        });
+        assert_eq!(
+            tokio::time::timeout(WITHIN, seen.recv())
+                .await
+                .expect("the call reaches its handler"),
+            Some("entered")
+        );
 
         tokens.forget_session(&"stub:1:a".to_string());
 
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while Arc::strong_count(&probe.0) >= idle {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the session's worker lets go of its server with no further request");
+        assert_eq!(
+            tokio::time::timeout(WITHIN, seen.recv())
+                .await
+                .expect("the handler is told its token is gone"),
+            Some("cancelled")
+        );
+        tokio::time::timeout(WITHIN, call)
+            .await
+            .expect("the response ends with its token")
+            .expect("the call's task completes");
+    }
+
+    async fn post_to_the_end(
+        addr: SocketAddr,
+        token: &str,
+        session: Option<&str>,
+        body: &str,
+    ) -> String {
+        let session = session
+            .map(|session| format!("Mcp-Session-Id: {session}\r\n"))
+            .unwrap_or_default();
+        let request = format!(
+            "POST {SESSION_PATH} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nConnection: close\r\n\
+             MCP-Protocol-Version: 2025-06-18\r\n\
+             Authorization: Bearer {token}\r\n{session}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut stream = TcpStream::connect(addr).await.expect("connects");
+        stream.write_all(request.as_bytes()).await.expect("sends");
+        let mut answer = Vec::new();
+        stream
+            .read_to_end(&mut answer)
+            .await
+            .expect("reads the answer");
+        String::from_utf8_lossy(&answer).into_owned()
     }
 }

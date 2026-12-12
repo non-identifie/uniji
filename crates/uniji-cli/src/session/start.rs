@@ -7,23 +7,24 @@ use anyhow::{Context, Result};
 use tokio::io::AsyncWrite;
 
 use uniji_client::daemon::{Connection, Wanted};
-use uniji_protocol::initialize::{AgentCapabilitiesExt as _, SessionCapabilitiesExt as _};
-use uniji_protocol::prompt::{ContentBlock, PromptRequest};
+use uniji_protocol::meta::{self, key};
+use uniji_protocol::prompt::{ContentBlock, IdempotencyKey, PromptRequest, name_sender};
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{
-    DeleteSessionRequest, NewSessionRequest, NewSessionResponse, NewWorktree,
+    DeleteSessionRequest, NewSessionRequest, NewSessionResponse, NewWorktree, SessionNewMeta,
 };
 use uniji_protocol::session_options::{
     InitialSessionConfigOption, SessionConfigId, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOptions,
-    SessionOptionsRequest, SessionOptionsResponse, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse,
+    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOption,
+    SessionConfigSelectOptions, SessionOptionsRequest, SessionOptionsResponse,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
 };
 
-use super::{call, write};
+use super::caller::{self, Env};
+use super::{answered, call, write};
 use crate::document;
 use crate::exit::{ExitKind, Failure};
-use crate::print::connect;
+use crate::print::{await_response, connect};
 
 /// What `uniji session start` asks for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -49,7 +50,8 @@ pub struct StartRequest {
 }
 
 /// Starts the session and prints its id, or with `json` `{"sessionId", "cwd"}`.
-/// Starts the daemon when none runs, as `uniji run` does.
+/// Starts the daemon when none runs, as `uniji run` does. Run inside a session
+/// the daemon lists, that session is the new one's parent and its first prompt's sender.
 ///
 /// # Errors
 ///
@@ -59,10 +61,13 @@ pub async fn start(
     instance: &uniji_config::Instance,
     wanted: &Wanted,
     request: StartRequest,
+    env: Env<'_>,
     json: bool,
     out: &mut (impl AsyncWrite + Unpin),
 ) -> Result<()> {
     let mut connection = connect(instance, wanted).await?;
+    let rows = super::rows(&mut connection).await?;
+    let parent = caller::calling_if_any(&rows, env).map(|row| row.id.clone());
     let previewed = starting_values(
         request.asked(),
         &mut Previewing {
@@ -72,38 +77,7 @@ pub async fn start(
     )
     .await?;
     let chosen = previewed.as_deref().unwrap_or_default();
-    let mut new = uniji_daemon::wire::titled(
-        uniji_daemon::wire::scripted(
-            NewSessionRequest {
-                cwd: Some(request.cwd.clone()),
-                config_options: initial(chosen),
-                ..NewSessionRequest::default()
-            }
-            .with_adapter(request.agent.clone()),
-        ),
-        request.title.clone(),
-    );
-    if request.worktree {
-        new = new.with_worktree(NewWorktree {});
-    }
-    if request.unattended {
-        new = new.with_unattended(true);
-    }
-    let mut prompt = request
-        .prompt
-        .clone()
-        .map(|prompt| vec![ContentBlock::from(prompt)]);
-    let first_prompt = connection
-        .initialized
-        .capabilities
-        .session_capabilities()
-        .first_prompt();
-    if previewed.is_some()
-        && first_prompt
-        && let Some(prompt) = prompt.take()
-    {
-        new = new.with_prompt(prompt);
-    }
+    let new = new_session(&request, chosen, parent.as_deref());
     let created: NewSessionResponse = serde_json::from_value(
         call(&mut connection, "start", ClientRequest::NewSession(new)).await?,
     )
@@ -134,19 +108,34 @@ pub async fn start(
             .await
         }
     };
-    let settled = match (settled, prompt) {
-        (Ok(()), Some(prompt)) => {
-            let prompt = PromptRequest::new(session_id.clone(), prompt);
-            call(&mut connection, "start", ClientRequest::Prompt(prompt))
-                .await
-                .map(drop)
-        }
+    let settled = match (settled, request.prompt.clone()) {
+        (Ok(()), Some(prompt)) => match first_prompt(&session_id, prompt) {
+            Ok(mut prompt) => {
+                if let Some(parent) = parent {
+                    name_sender(&mut prompt.meta, parent);
+                }
+                send_first(&mut connection, instance, wanted, prompt).await
+            }
+            Err(error) => Err(error),
+        },
         (settled, _) => settled,
     };
     if let Err(error) = settled {
+        let made = if request.worktree {
+            super::row(&mut connection, &session_id).await?.cwd
+        } else {
+            None
+        };
         let delete = DeleteSessionRequest::new(session_id.clone());
         call(&mut connection, "start", ClientRequest::Delete(delete)).await?;
-        return Err(error.context(format!("session {session_id} was deleted")));
+        let deleted = format!("session {session_id} was deleted");
+        return Err(match made {
+            Some(tree) => match uniji_daemon::worktree::remove_unused(&tree).await {
+                Ok(()) => error.context(format!("{deleted} with its worktree")),
+                Err(left) => error.context(format!("{deleted}; its worktree was left: {left}")),
+            },
+            None => error.context(deleted),
+        });
     }
 
     let row = super::row(&mut connection, &session_id).await?;
@@ -159,6 +148,85 @@ pub async fn start(
         format!("{session_id}\n")
     };
     write(out, &text).await
+}
+
+/// The `session/new` a start sends: scripted, under `parent` when it runs inside a session.
+fn new_session(
+    request: &StartRequest,
+    chosen: &[Chosen],
+    parent: Option<&str>,
+) -> NewSessionRequest {
+    let mut new = uniji_daemon::wire::titled(
+        uniji_daemon::wire::scripted(
+            NewSessionRequest {
+                cwd: Some(request.cwd.clone()),
+                config_options: initial(chosen),
+                ..NewSessionRequest::default()
+            }
+            .with_adapter(request.agent.clone()),
+        ),
+        request.title.clone(),
+    );
+    if request.worktree {
+        new = new.with_worktree(NewWorktree {});
+    }
+    if request.unattended {
+        new = new.with_unattended(true);
+    }
+    if let Some(parent) = parent {
+        meta::update(
+            &mut new.meta,
+            key::SESSION_NEW,
+            |held: &mut SessionNewMeta| {
+                held.parent = Some(parent.to_string());
+            },
+        );
+    }
+    new
+}
+
+/// A session's first prompt, under a key minted for it, so that sending it
+/// again is the same submission.
+///
+/// # Errors
+///
+/// When the system has no random source.
+pub fn first_prompt(session_id: &str, text: String) -> Result<PromptRequest> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!("no random source: {error}"))?;
+    let key = format!("{:032x}", u128::from_le_bytes(bytes));
+    let key = IdempotencyKey::new(key).context("minting the prompt's key")?;
+    Ok(
+        PromptRequest::new(session_id.to_string(), vec![ContentBlock::from(text)])
+            .idempotency_key(key),
+    )
+}
+
+/// Sends the first prompt, and once more on a new connection when the answer
+/// is lost with the connection. A refusal is never resent.
+/// <https://agentclientprotocol.com/protocol/v2/prompt-lifecycle#retrying-a-prompt>
+async fn send_first(
+    connection: &mut Connection,
+    instance: &uniji_config::Instance,
+    wanted: &Wanted,
+    prompt: PromptRequest,
+) -> Result<()> {
+    let attempt = async {
+        let (id, _) = connection
+            .writer
+            .send(ClientRequest::Prompt(prompt.clone()))
+            .await?;
+        await_response(&mut connection.lines, &id).await
+    };
+    match attempt.await {
+        Ok(payload) => answered(&connection.initialized, "start", payload).map(drop),
+        Err(_lost) => {
+            *connection = connect(instance, wanted).await?;
+            call(connection, "start", ClientRequest::Prompt(prompt))
+                .await
+                .map(drop)
+        }
+    }
 }
 
 impl StartRequest {
@@ -330,37 +398,197 @@ fn choose(
             format!("--{flag}: the agent offers no {flag} option"),
         ));
     };
-    let Some((value, _)) = choices
-        .iter()
-        .find(|(value, name)| value == wanted || name.eq_ignore_ascii_case(wanted))
+    let all = || choices.iter().flat_map(|group| &group.choices);
+    let Some(choice) = all()
+        .find(|choice| choice.value == wanted)
+        .or_else(|| all().find(|choice| choice.name.eq_ignore_ascii_case(wanted)))
     else {
-        let offered: Vec<&str> = choices.iter().map(|(value, _)| value.as_str()).collect();
         return Err(Failure::error(
             ExitKind::Usage,
             format!(
                 "--{flag}: the agent offers no {wanted}, only {}",
-                offered.join(", ")
+                offered(&choices)
             ),
         ));
     };
     Ok(Chosen {
         flag,
         config_id: option.config_id.clone(),
-        value: value.clone(),
+        value: choice.value.clone(),
     })
 }
 
-/// Each choice as `(value, name)`.
-fn choices_of(options: &SessionConfigSelectOptions) -> Vec<(String, String)> {
-    let choices: Vec<_> = match options {
-        SessionConfigSelectOptions::Ungrouped(choices) => choices.iter().collect(),
-        SessionConfigSelectOptions::Grouped(groups) => {
-            groups.iter().flat_map(|group| &group.options).collect()
-        }
-        _ => Vec::new(),
+struct Choice {
+    value: String,
+    name: String,
+}
+
+/// The choices under a group's name; `None` for an ungrouped list.
+struct Group {
+    name: Option<String>,
+    choices: Vec<Choice>,
+}
+
+fn choices_of(options: &SessionConfigSelectOptions) -> Vec<Group> {
+    let choices = |list: &[SessionConfigSelectOption]| {
+        list.iter()
+            .map(|choice| Choice {
+                value: choice.value.0.to_string(),
+                name: choice.name.clone(),
+            })
+            .collect()
     };
-    choices
-        .into_iter()
-        .map(|choice| (choice.value.0.to_string(), choice.name.clone()))
-        .collect()
+    match options {
+        SessionConfigSelectOptions::Ungrouped(list) => vec![Group {
+            name: None,
+            choices: choices(list),
+        }],
+        SessionConfigSelectOptions::Grouped(groups) => groups
+            .iter()
+            .map(|group| Group {
+                name: Some(group.name.clone()),
+                choices: choices(&group.options),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn offered(groups: &[Group]) -> String {
+    groups
+        .iter()
+        .filter(|group| !group.choices.is_empty())
+        .map(|group| {
+            let choices: Vec<String> = group
+                .choices
+                .iter()
+                .map(|choice| {
+                    if choice.name.eq_ignore_ascii_case(&choice.value) {
+                        choice.value.clone()
+                    } else {
+                        format!("{} ({})", choice.value, choice.name)
+                    }
+                })
+                .collect();
+            match &group.name {
+                Some(name) => format!("{name}: {}", choices.join(", ")),
+                None => choices.join(", "),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+#[cfg(test)]
+mod tests {
+    use uniji_protocol::session_options::SessionConfigSelectGroup;
+
+    use super::*;
+
+    fn models() -> Vec<SessionConfigOption> {
+        let group = |id: &str, name: &str, choices: &[(&str, &str)]| {
+            SessionConfigSelectGroup::new(
+                id.to_string(),
+                name.to_string(),
+                choices
+                    .iter()
+                    .map(|(value, name)| SessionConfigSelectOption::new(*value, *name))
+                    .collect(),
+            )
+        };
+        vec![
+            SessionConfigOption::select(
+                "model",
+                "Model",
+                "opus",
+                SessionConfigSelectOptions::Grouped(vec![
+                    group(
+                        "current",
+                        "Current",
+                        &[("fable", "Fable 5.2"), ("opus", "Opus 5.5")],
+                    ),
+                    group("older", "Older", &[("claude-fable-5-1", "Fable 5.1")]),
+                ]),
+            )
+            .category(SessionConfigOptionCategory::Model),
+        ]
+    }
+
+    fn model(wanted: &str) -> Result<String> {
+        choose(
+            &models(),
+            &SessionConfigOptionCategory::Model,
+            "model",
+            wanted,
+        )
+        .map(|chosen| chosen.value)
+    }
+
+    #[test]
+    fn a_choice_is_taken_by_its_value_or_by_the_name_a_person_reads() {
+        assert_eq!(model("fable").expect("by value"), "fable");
+        assert_eq!(model("Fable 5.2").expect("by name"), "fable");
+    }
+
+    #[test]
+    fn a_value_wins_over_an_earlier_choice_carrying_it_as_a_name() {
+        let options = vec![
+            SessionConfigOption::select(
+                "mode",
+                "Mode",
+                "fast",
+                SessionConfigSelectOptions::Ungrouped(vec![
+                    SessionConfigSelectOption::new("fast", "Balanced"),
+                    SessionConfigSelectOption::new("balanced", "Careful"),
+                ]),
+            )
+            .category(SessionConfigOptionCategory::Mode),
+        ];
+        let chosen = choose(
+            &options,
+            &SessionConfigOptionCategory::Mode,
+            "mode",
+            "balanced",
+        )
+        .expect("offered");
+        assert_eq!(chosen.value, "balanced");
+    }
+
+    #[test]
+    fn a_refusal_names_each_choice_under_its_group() {
+        let refusal = model("claude-fable-5-2").expect_err("not offered");
+        assert_eq!(
+            format!("{refusal:#}"),
+            "--model: the agent offers no claude-fable-5-2, only Current: fable (Fable 5.2), \
+             opus (Opus 5.5); Older: claude-fable-5-1 (Fable 5.1)"
+        );
+    }
+
+    #[test]
+    fn an_ungrouped_refusal_drops_a_name_that_only_repeats_the_value() {
+        let options = vec![
+            SessionConfigOption::select(
+                "effort",
+                "Effort",
+                "high",
+                SessionConfigSelectOptions::Ungrouped(vec![
+                    SessionConfigSelectOption::new("high", "High"),
+                    SessionConfigSelectOption::new("xhigh", "Extra high"),
+                ]),
+            )
+            .category(SessionConfigOptionCategory::ThoughtLevel),
+        ];
+        let refusal = choose(
+            &options,
+            &SessionConfigOptionCategory::ThoughtLevel,
+            "effort",
+            "max",
+        )
+        .map(|chosen| chosen.value)
+        .expect_err("not offered");
+        assert_eq!(
+            format!("{refusal:#}"),
+            "--effort: the agent offers no max, only high, xhigh (Extra high)"
+        );
+    }
 }

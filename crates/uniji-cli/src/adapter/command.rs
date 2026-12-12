@@ -397,7 +397,7 @@ fn upgrade_command(parts: &[&str], program: &str, npm: Option<&str>) -> Option<S
 mod tests {
     use super::*;
 
-    const ADAPTERS: &str = "/home/p/.uniji/adapters";
+    const ADAPTERS: &str = "/home/u/.uniji/adapters";
 
     fn install(command: &str) -> Install {
         read(command, Path::new(ADAPTERS), &|_| None).expect("a program")
@@ -477,7 +477,7 @@ mod tests {
     #[test]
     fn a_program_under_the_adapters_directory_is_a_downloaded_binary() {
         assert_eq!(
-            install("/usr/bin/env X=1 /home/p/.uniji/adapters/kimi/1.2.0/bin/kimi acp"),
+            install("/usr/bin/env X=1 /home/u/.uniji/adapters/kimi/1.2.0/bin/kimi acp"),
             Install::Binary(Binary {
                 word: 2,
                 id: "kimi".to_string(),
@@ -583,8 +583,8 @@ mod tests {
 
     #[test]
     fn a_downloaded_path_with_an_apostrophe_is_edited_at_its_version() {
-        let old = "/Users/O'Brien/adapters/claude-acp/0.107.0/claude-agent-acp";
-        let new = "/Users/O'Brien/adapters/claude-acp/0.108.0/claude-agent-acp";
+        let old = "/opt/O'Brien/adapters/claude-acp/0.107.0/claude-agent-acp";
+        let new = "/opt/O'Brien/adapters/claude-acp/0.108.0/claude-agent-acp";
         let command = shell_words::join([old, "", "a b"]);
         let edit = CommandEdit::new(&command, 0, new).expect("edits");
         assert_eq!(

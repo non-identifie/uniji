@@ -165,6 +165,33 @@ pub fn inline_media(block: &Value) -> Option<InlineMedia> {
     }
 }
 
+/// The media blocks of an agent's `session/update` params, in its content and a compaction's
+/// summary. A block whose bytes are not base64 is left out.
+pub fn update_media(params: &mut Value) -> Vec<(&mut Value, InlineMedia)> {
+    let Some(update) = params.get_mut("update").and_then(Value::as_object_mut) else {
+        return Vec::new();
+    };
+    let mut blocks: Vec<&mut Value> = Vec::new();
+    for (key, value) in update.iter_mut() {
+        match (key.as_str(), value) {
+            ("content", Value::Array(items)) => {
+                blocks.extend(items.iter_mut().filter_map(|item| item.get_mut("content")));
+            }
+            ("content", block) => blocks.push(block),
+            ("summary", Value::Array(summary)) => blocks.extend(summary.iter_mut()),
+            _ => {}
+        }
+    }
+    blocks
+        .into_iter()
+        .filter_map(|block| {
+            let media = inline_media(block)?;
+            data_encoding::BASE64.decode(media.data.as_bytes()).ok()?;
+            Some((block, media))
+        })
+        .collect()
+}
+
 /// A client may save under a link's name, so a segment that could leave a directory is refused.
 fn blob_name(uri: &str) -> Option<String> {
     if uri

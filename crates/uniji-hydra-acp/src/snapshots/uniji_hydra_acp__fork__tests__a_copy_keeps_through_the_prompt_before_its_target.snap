@@ -1,0 +1,19 @@
+---
+source: crates/uniji-hydra-acp/src/fork.rs
+---
+[
+  {
+    "sessionId": "s",
+    "mode": "verbatim",
+    "forkAt": "m1"
+  },
+  {
+    "sessionId": "s",
+    "mode": "verbatim",
+    "cwd": "/work"
+  },
+  {
+    "sessionId": "s",
+    "mode": "verbatim"
+  }
+]

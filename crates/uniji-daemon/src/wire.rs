@@ -30,13 +30,15 @@ pub mod method {
     pub const SELF_CLOSE: &str = "_sh.uniji/self/close";
     /// Send a message to another session, under the authority of a token.
     pub const SELF_SEND: &str = "_sh.uniji/self/send";
+    /// Attach a file to the turn of the session a token is bound to.
+    pub const SELF_ATTACH: &str = "_sh.uniji/self/attach";
 }
 
 /// The capabilities, under `capabilities._meta`, that announce [`method`].
 pub mod key {
     /// The daemon serves [`super::method::SHUTDOWN`].
     pub const SHUTDOWN: &str = "sh.uniji/shutdown";
-    /// The daemon serves the eight `_sh.uniji/self/*` methods.
+    /// The daemon serves the `_sh.uniji/self/*` methods.
     pub const SESSION_TOOLS: &str = "sh.uniji/sessionTools";
 }
 
@@ -91,7 +93,7 @@ pub fn initialize_as(info: Implementation, profile: Profile) -> InitializeReques
     request
 }
 
-const TRUSTED_GRANTED: [&str; 26] = [
+const TRUSTED_GRANTED: [&str; 27] = [
     protocol::INITIALIZE,
     protocol::LIST_SESSIONS,
     protocol::NEW_SESSION,
@@ -114,13 +116,14 @@ const TRUSTED_GRANTED: [&str; 26] = [
     method::SELF_LIST,
     method::SELF_CLOSE,
     method::SELF_SEND,
+    method::SELF_ATTACH,
     protocol::SET_CONFIG_OPTION,
     protocol::SUBSCRIBE,
     protocol::LIST_DIRECTORY,
     protocol::LIST_AGENTS,
 ];
 
-const OWN: [&str; 9] = [
+const OWN: [&str; 10] = [
     method::SHUTDOWN,
     method::SELF_ARCHIVE,
     method::SELF_NEEDS_USER,
@@ -130,6 +133,7 @@ const OWN: [&str; 9] = [
     method::SELF_LIST,
     method::SELF_CLOSE,
     method::SELF_SEND,
+    method::SELF_ATTACH,
 ];
 
 /// Whether `method` is one only the daemon serves.
@@ -179,8 +183,6 @@ pub const SESSION_KEY: &str = "sh.uniji/daemon";
 struct DaemonSession {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     scripted: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    parent: Option<SessionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     title: Option<String>,
 }
@@ -238,18 +240,6 @@ fn mark(row: &mut SessionInfo, change: impl FnOnce(&mut DaemonSession)) {
 /// Says on `row` that a program started its session.
 pub fn mark_scripted(row: &mut SessionInfo) {
     mark(row, |held| held.scripted = true);
-}
-
-/// Says on `row` which session's agent started its session.
-pub fn mark_parent(row: &mut SessionInfo, parent: SessionId) {
-    mark(row, |held| held.parent = Some(parent));
-}
-
-/// The session whose agent started `row`'s, when one did.
-#[must_use]
-pub fn parent_of(row: &SessionInfo) -> Option<SessionId> {
-    row.extension::<DaemonSession>(SESSION_KEY)
-        .and_then(|held| held.parent)
 }
 
 /// Absent or undecodable is false.
@@ -408,6 +398,24 @@ pub struct SendSelfResponse {
     pub queued: bool,
 }
 
+/// `_sh.uniji/self/attach`'s params: a file the session a token is bound to hands the person,
+/// recorded in its turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachSelfRequest {
+    /// The token bound to the calling session.
+    pub token: String,
+    /// The file: absolute, under `~/`, or relative to the session's directory.
+    pub path: String,
+}
+
+/// `_sh.uniji/self/attach`'s result: the link the turn now carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachSelfResponse {
+    /// The `resource_link` recorded, as the transcript holds it.
+    pub link: uniji_protocol::entry::v2::ResourceLink,
+}
+
 /// `_sh.uniji/shutdown`'s result, written before the daemon stops.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShutdownResponse {}
@@ -432,6 +440,8 @@ pub enum DaemonRequest {
     CloseSelf(CloseSelfRequest),
     /// The calling session messages another.
     SendSelf(SendSelfRequest),
+    /// The calling session attaches a file to its turn.
+    AttachSelf(AttachSelfRequest),
     /// The daemon stops.
     Shutdown,
 }
@@ -455,6 +465,7 @@ impl DaemonRequest {
             method::SELF_LIST => params_of(params).map(Self::ListSelf),
             method::SELF_CLOSE => params_of(params).map(Self::CloseSelf),
             method::SELF_SEND => params_of(params).map(Self::SendSelf),
+            method::SELF_ATTACH => params_of(params).map(Self::AttachSelf),
             method::SHUTDOWN => Ok(Self::Shutdown),
             unknown => Err(RpcError::method_not_found(unknown)),
         }
@@ -472,6 +483,7 @@ impl DaemonRequest {
             Self::ListSelf(_) => method::SELF_LIST,
             Self::CloseSelf(_) => method::SELF_CLOSE,
             Self::SendSelf(_) => method::SELF_SEND,
+            Self::AttachSelf(_) => method::SELF_ATTACH,
             Self::Shutdown => method::SHUTDOWN,
         }
     }
@@ -488,6 +500,7 @@ impl DaemonRequest {
             Self::ListSelf(params) => serde_json::to_value(params),
             Self::CloseSelf(params) => serde_json::to_value(params),
             Self::SendSelf(params) => serde_json::to_value(params),
+            Self::AttachSelf(params) => serde_json::to_value(params),
             Self::Shutdown => Ok(Value::Null),
         };
         encoded.unwrap_or(Value::Null)
@@ -536,35 +549,6 @@ mod tests {
         assert!(is_scripted(
             &serde_json::from_value(written).expect("reads back")
         ));
-    }
-
-    #[test]
-    fn a_parent_sits_beside_scripted_under_the_daemons_key() {
-        let mut row: SessionInfo = serde_json::from_value(json!({
-            "sessionId": "s", "title": "t", "cwd": null,
-            "_meta": {"sh.uniji/session": {
-                "agent": "a", "createdAt": 1, "state": "idle",
-                "lastError": null, "headline": null, "capabilities": {},
-                "promptCapabilities": {}, "archivedAt": null, "usage": null,
-                "account": null, "settings": null, "checkout": null,
-                "lastPromptAt": null, "turnStartedAt": null, "agentSessionId": null,
-            }},
-        }))
-        .expect("a row");
-        assert_eq!(parent_of(&row), None);
-
-        mark_scripted(&mut row);
-        mark_parent(&mut row, "p".to_string());
-
-        let written = serde_json::to_value(&row).expect("serializes");
-        assert_eq!(
-            written["_meta"]["sh.uniji/daemon"],
-            json!({"scripted": true, "parent": "p"})
-        );
-        assert!(written["_meta"]["sh.uniji/session"].get("parent").is_none());
-        let read: SessionInfo = serde_json::from_value(written).expect("reads back");
-        assert_eq!(parent_of(&read).as_deref(), Some("p"));
-        assert!(is_scripted(&read));
     }
 
     #[test]

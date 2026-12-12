@@ -19,6 +19,14 @@ pub(crate) fn session_gone() -> RpcError {
     RpcError::invalid_params("this session is gone")
 }
 
+pub(crate) fn token_session(state: &SharedState, token: &str) -> Result<SessionId, RpcError> {
+    state
+        .extensions
+        .session_tokens()
+        .session(token)
+        .ok_or_else(session_gone)
+}
+
 /// Arms a session whose turn is running, since the caller is that turn and
 /// archiving now would cancel it. With no turn running it archives at once.
 pub(crate) async fn arm(

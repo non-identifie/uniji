@@ -41,7 +41,7 @@ call is taken; a call it refuses is refused with the code given, never with
 | `session/prompt` | none | [prompt-turn.md](./prompt-turn.md) |
 | `session/cancel` | The session's `capabilities.cancel`. ACP's notification, never answered, so a cancel the gate shuts changes nothing | [cancellation.md](./cancellation.md) |
 | `session/set_config_option` | none | [session-config-options.md](./session-config-options.md) |
-| `_sh.uniji/session/rewind` | The session's `capabilities.rewind`: `REWIND_UNSUPPORTED` (`-31018`) | [rewind.md](./rewind.md) |
+| `_sh.uniji/session/rewind` | The session's `capabilities.rewind`: `INVALID_PARAMS`, reason `rewindUnsupported` | [rewind.md](./rewind.md) |
 | `_sh.uniji/permission/respond` | none | [permissions.md](./permissions.md) |
 | `_sh.uniji/elicitation/respond` | none | [elicitation.md](./elicitation.md) |
 | `tool_call/cancel` | The call's `capabilities.cancel`: `INVALID_PARAMS` (`-32602`) | [tool-calls.md](./tool-calls.md#background-work) |
@@ -107,7 +107,7 @@ that connection ([errors.md](./errors.md)).
 | `session/unarchive` | `capabilities.session.archive` | `METHOD_NOT_FOUND` |
 | `session/set_title` | `capabilities.session.title` | `METHOD_NOT_FOUND` |
 | `session/options` | `capabilities.session.options` | `METHOD_NOT_FOUND` |
-| `session/fork` | `capabilities.session.fork`, then the session's `capabilities.fork` | `METHOD_NOT_FOUND`, then `FORK_UNSUPPORTED` (`-31019`) |
+| `session/fork` | `capabilities.session.fork`, then the session's `capabilities.fork` | `METHOD_NOT_FOUND`, then `INVALID_PARAMS`, reason `forkUnsupported` |
 | `_sh.uniji/session/page` | `sh.uniji/page` | `METHOD_NOT_FOUND`; `limit` on an open is ignored |
 | `_sh.uniji/session/set_mark` | `sh.uniji/mark` | `METHOD_NOT_FOUND`; a mark not listed, `INVALID_PARAMS` |
 | `_sh.uniji/agent/list` | `sh.uniji/agentList` | `METHOD_NOT_FOUND` |
@@ -142,7 +142,6 @@ does instead. ACP's own, in `capabilities.session`, are in
 | `sh.uniji/worktree` | `capabilities.session._meta` | A `session/new` asking for a worktree is refused `INVALID_PARAMS`, never run in `cwd` |
 | `sh.uniji/mark` | `capabilities.session._meta` | Every session reads `default` |
 | `sh.uniji/startKey` | `capabilities.session._meta` | A `startKey` is ignored, and a client never repeats a start on its own ([session-setup.md](./session-setup.md#reclaiming-a-start)) |
-| `sh.uniji/firstPrompt` | `capabilities.session._meta` | A `session/new` takes no first prompt ([session-setup.md](./session-setup.md#creating-a-session)) |
 | `sh.uniji/page` | `capabilities.session._meta` | An open answers the whole transcript, with no `earlier` |
 
 ### What each session grants

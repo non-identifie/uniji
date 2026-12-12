@@ -26,7 +26,7 @@ use crate::config::SessionConfig;
 use crate::elicitation_lease::ElicitationRegistry;
 use crate::extension::ConnectionId;
 use crate::permission::{AskScope, PermissionRegistry};
-use crate::sequence::{NumberedEvent, SequencedEvent, Sequences};
+use crate::sequence::{SequencedEvent, Sequences};
 use crate::transcript::Transcript;
 
 /// The stream every connection reads: each event numbered in send order, so
@@ -34,7 +34,7 @@ use crate::transcript::Transcript;
 #[derive(Debug)]
 pub struct NumberedStream {
     number: std::sync::Mutex<u64>,
-    pub(crate) tx: broadcast::Sender<NumberedEvent>,
+    pub(crate) tx: broadcast::Sender<uniji_server::backend::Numbered>,
 }
 
 impl Default for NumberedStream {
@@ -59,6 +59,11 @@ impl NumberedStream {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// A receiver of every event sent from now on.
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<uniji_server::backend::Numbered> {
+        self.tx.subscribe()
+    }
+
     /// The number of the last event sent, which a replay taken now reflects.
     pub(crate) fn last(&self) -> u64 {
         *self.locked()
@@ -68,9 +73,10 @@ impl NumberedStream {
     fn publish(&self, source: &SequencedEvent) {
         let mut number = self.locked();
         *number += 1;
-        let _ = self.tx.send(NumberedEvent {
-            source: source.clone(),
+        let _ = self.tx.send(uniji_server::backend::Numbered {
             number: *number,
+            emitted: (source.event.clone(), source.seq),
+            via: source.via.clone(),
         });
     }
 }
@@ -312,6 +318,7 @@ pub struct TurnControl {
     ask_settled: Arc<tokio::sync::Notify>,
     steers: PromptTx,
     calls: Option<CallQueue>,
+    subagents: Option<crate::air_subagents::SubagentRoutes>,
     /// The compaction the agent started on its own that the running turn holds alone.
     upkeep: Arc<std::sync::Mutex<Option<String>>>,
 }
@@ -344,6 +351,7 @@ impl TurnControl {
             ask_settled: Arc::new(tokio::sync::Notify::new()),
             steers,
             calls: None,
+            subagents: None,
             upkeep: Arc::default(),
         }
     }
@@ -352,6 +360,25 @@ impl TurnControl {
     pub(crate) fn queueing_calls(mut self, calls: Option<CallQueue>) -> Self {
         self.calls = calls;
         self
+    }
+
+    pub(crate) fn routing_subagents(
+        mut self,
+        subagents: Option<crate::air_subagents::SubagentRoutes>,
+    ) -> Self {
+        self.subagents = subagents;
+        self
+    }
+
+    /// ACP's `session/cancel` for a sub-agent's child session, on the session's connection.
+    pub(crate) fn cancel_child(&self, agent_id: &str) -> Result<(), agent_client_protocol::Error> {
+        self.cancel.cancel_other(agent_id)
+    }
+
+    /// The sub-agents' child sessions the session's channel takes the updates of.
+    #[must_use]
+    pub(crate) fn subagent_routes(&self) -> Option<&crate::air_subagents::SubagentRoutes> {
+        self.subagents.as_ref()
     }
 
     /// [`CallQueue::queue`] on the session's queue.
@@ -814,10 +841,9 @@ impl QueuedReply {
     /// How a client withdraws this prompt. Holds no answer itself, so a
     /// dropped prompt is still answered `-32800`.
     #[must_use]
-    pub(crate) fn withdrawal(&self, session_id: SessionId, turn: TurnControl) -> Withdrawal {
+    pub(crate) fn withdrawal(&self, turn: TurnControl) -> Withdrawal {
         Withdrawal {
             reply: Arc::downgrade(&self.0),
-            session_id,
             turn,
         }
     }
@@ -864,7 +890,6 @@ fn withdraw(slot: &ReplySlot) -> Withdrawn {
 #[derive(Clone, Debug)]
 pub struct Withdrawal {
     reply: std::sync::Weak<ReplySlot>,
-    pub(crate) session_id: SessionId,
     turn: TurnControl,
 }
 
@@ -912,6 +937,14 @@ impl std::fmt::Debug for SessionEntry {
 }
 
 impl SessionEntry {
+    /// Whether one of the session's sub-agents runs in the child session `child`.
+    pub(crate) fn routes_child(&self, child: &str) -> bool {
+        self.turn
+            .as_ref()
+            .and_then(TurnControl::subagent_routes)
+            .is_some_and(|routes| routes.top_of(child).is_some())
+    }
+
     /// Each field cleared here is `None` exactly when `prompt_tx` is; the
     /// declared options stay for a later bind.
     pub(crate) fn release_binding(&mut self) -> bool {
@@ -1085,6 +1118,8 @@ pub struct SharedState {
     /// holds each agent's responder open against an entry here and selects
     /// nothing itself — see [`crate::permission`].
     pub permissions: PermissionRegistry,
+    /// The sub-agents served as sessions of their own, beside [`Self::sessions`].
+    pub subagents: crate::subagent_sessions::Subagents,
     /// Elicitations waiting for a client — see [`crate::elicitation_lease`].
     pub elicitations: ElicitationRegistry,
     /// Hands each connection an identity the command registry can key on.
@@ -1125,7 +1160,7 @@ pub struct SharedState {
     /// The keys that make a repeated session start return the first.
     pub start_keys: crate::start_keys::StartKeys,
     /// The prompts sent with an `idempotencyKey` and not answered yet.
-    pub submissions: uniji_server::submissions::Submissions<Option<Withdrawal>>,
+    pub submissions: uniji_server::submissions::Submissions<uniji_server::backend::Withdraw>,
     /// Set when a client asks the daemon to stop.
     pub shutdown: Shutdown,
     /// The accounts read from usage sources on this host — see [`crate::usage`].
@@ -1247,6 +1282,14 @@ pub fn idle_grace(worktrees: &uniji_config::Worktrees) -> std::time::Duration {
 }
 
 impl SharedState {
+    /// The command an adapter is configured to start with.
+    pub(crate) fn adapter_command(&self, adapter: &str) -> Option<String> {
+        self.adapter_specs
+            .iter()
+            .find(|spec| spec.name == adapter)
+            .map(|spec| spec.command.clone())
+    }
+
     /// The one constructor every daemon, ephemeral core and test harness uses.
     #[must_use]
     pub fn new(parts: Parts) -> Arc<Self> {
@@ -1279,6 +1322,7 @@ impl SharedState {
             lifecycle_tx,
             trusted_write_timeout: TRUSTED_WRITE_TIMEOUT,
             permissions: PermissionRegistry::default(),
+            subagents: crate::subagent_sessions::Subagents::default(),
             elicitations: ElicitationRegistry::default(),
             next_connection_id: AtomicU64::new(1),
             sessions_dir,
@@ -1376,17 +1420,24 @@ impl SharedState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = follower.follow(&event);
+        let via = self.subagent_root(&event);
         let sequenced = match event.topic() {
             Some(Topic::Sessions) => SequencedEvent::at(event, self.sequences.next_session_list()),
-            _ => SequencedEvent::unsequenced(event),
+            _ => SequencedEvent::unsequenced(event).via(via),
         };
         self.numbered.publish(&sequenced);
         let _ = self.events_tx.send(sequenced);
         if let Some(state) = state {
-            let sequenced = SequencedEvent::unsequenced(state);
+            let via = self.subagent_root(&state);
+            let sequenced = SequencedEvent::unsequenced(state).via(via);
             self.numbered.publish(&sequenced);
             let _ = self.events_tx.send(sequenced);
         }
+    }
+
+    fn subagent_root(&self, event: &Event) -> Option<SessionId> {
+        let topic = event.topic()?;
+        crate::subagent_sessions::root_of(self, topic.session_id()?)
     }
 
     /// The session list's current sequence number, read under the lock
@@ -1406,7 +1457,8 @@ impl SharedState {
     /// the number: it is handed out inside the write, so nothing downstream can
     /// recover it.
     pub(crate) fn publish_at(&self, event: Event, seq: Seq) {
-        let sequenced = SequencedEvent::at(event, seq);
+        let via = self.subagent_root(&event);
+        let sequenced = SequencedEvent::at(event, seq).via(via);
         self.numbered.publish(&sequenced);
         let _ = self.events_tx.send(sequenced);
     }

@@ -126,6 +126,7 @@ async fn every_recipe_runs_as_written() {
         &daemon.instance,
         &daemon.wanted,
         request,
+        &|_: &str| None,
         true,
         &mut started,
     )

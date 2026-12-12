@@ -691,6 +691,7 @@ impl Shell {
         if action == Action::CancelTurn {
             return self.open().is_some_and(|row| {
                 !row.last_known
+                    && !sessions::archived(&row.info)
                     && row.info.status().has_turn()
                     && row.info.uniji.capabilities.cancel.is_some()
             });
@@ -2114,17 +2115,6 @@ mod tests {
         shell.press(key(KeyCode::Enter, KeyModifiers::NONE));
         shell.press(key(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(shell, Shell::new());
-    }
-
-    #[test]
-    fn a_key_release_is_not_a_press() {
-        let mut shell = Shell::new();
-        shell.press(KeyEvent::new_with_kind(
-            KeyCode::Char('c'),
-            KeyModifiers::CONTROL,
-            KeyEventKind::Release,
-        ));
-        assert!(!shell.quitting());
     }
 
     #[test]

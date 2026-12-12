@@ -109,11 +109,30 @@ air_names! {
     AsyncTaskProgress = "async_task_progress", [Read], [CLAUDE, CODEX];
     /// The method that stops a task.
     AsyncTaskStop = "_session/async_task/stop", [Sent], [CLAUDE, CODEX];
+    /// A sub-agent reported as a child session, the subagents RFD's earlier draft. Not
+    /// codex-acp's: 2.13 leaves a spawn whose child ends unannounced running for good.
+    NativeSubagentSessions = "nativeSubagentSessions", [Declared], [CLAUDE];
+    /// A `nativeSubagentSessions` update kind: a child session started.
+    SubagentSpawned = "subagent_spawned", [Read], [CLAUDE];
+    /// A `nativeSubagentSessions` update kind: a child session ended.
+    SubagentStateUpdate = "subagent_state_update", [Read], [CLAUDE];
 }
 
 impl AirName {
     fn is_declared(self) -> bool {
         self.roles().contains(&AirRole::Declared)
+    }
+
+    /// Declared to the adapter `command` starts when that adapter is listed, and to
+    /// a command naming no known adapter only when every adapter is.
+    fn is_declared_to(self, command: Option<&str>) -> bool {
+        self.is_declared()
+            && match command.and_then(adapter_named) {
+                Some(adapter) => self.adapters().contains(&adapter),
+                None => ADAPTERS
+                    .iter()
+                    .all(|adapter| self.adapters().contains(adapter)),
+            }
     }
 
     /// Finds the name a wire string spells, among `names`.
@@ -135,12 +154,46 @@ impl AirName {
     }
 }
 
-/// The `_meta` that declares every [`AirRole::Declared`] name.
+const ADAPTERS: [&str; 2] = [CLAUDE, CODEX];
+
+/// The adapter a command line starts, read as the launcher splits it: its program after any
+/// `env` and assignments, or the package a package runner's program runs, versioned or not.
+/// A runner given options that name what it runs starts no adapter it can name.
 #[must_use]
-pub fn declaration() -> Meta {
+pub fn adapter_named(command: &str) -> Option<&'static str> {
+    let words = shell_words::split(command).ok()?;
+    let mut words = words
+        .iter()
+        .map(String::as_str)
+        .skip_while(|word| file_name(word) == "env" || word.contains('='));
+    let mut target = words.next()?;
+    if matches!(file_name(target), "bun" | "pnpm") {
+        words.next().filter(|verb| matches!(*verb, "x" | "dlx"))?;
+        target = "npx";
+    }
+    if matches!(file_name(target), "npx" | "bunx" | "pnpx") {
+        target =
+            words.find(|word| !matches!(*word, "-y" | "--yes" | "-q" | "--quiet" | "--silent"))?;
+        if target.starts_with('-') {
+            return None;
+        }
+    }
+    let file = file_name(target);
+    let name = file.split('@').next().unwrap_or(file);
+    ADAPTERS.into_iter().find(|adapter| *adapter == name)
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The `_meta` that declares the [`AirRole::Declared`] names the adapter `command`
+/// starts is listed for.
+#[must_use]
+pub fn declaration(command: Option<&str>) -> Meta {
     let names: Vec<&str> = AirName::ALL
         .iter()
-        .filter(|name| name.is_declared())
+        .filter(|name| name.is_declared_to(command))
         .map(|name| name.as_str())
         .collect();
     wrapped(&json!({VERSION_KEY: VERSION, CAPABILITIES_KEY: names}))
@@ -156,12 +209,68 @@ fn wrapped(air: &Value) -> Meta {
 mod tests {
     use super::*;
 
+    fn declared(command: Option<&str>) -> Value {
+        Value::Object(declaration(command))["jetbrains"]["air"]["capabilities"].clone()
+    }
+
     #[test]
-    fn the_declaration_lists_the_declared_names_and_no_other() {
+    fn claude_is_declared_every_name_it_is_listed_for() {
         assert_eq!(
-            Value::Object(declaration()),
-            json!({"jetbrains": {"air": {"version": 1, "capabilities":
-                ["recommendedValue", "asyncTasks", "backgroundSubagents", "sessionFailure"]}}})
+            declared(Some("/opt/homebrew/bin/claude-agent-acp --verbose")),
+            json!([
+                "recommendedValue",
+                "asyncTasks",
+                "backgroundSubagents",
+                "sessionFailure",
+                "nativeSubagentSessions"
+            ])
+        );
+    }
+
+    #[test]
+    fn codex_is_declared_no_name_listed_for_claude_alone() {
+        assert_eq!(
+            declared(Some("/usr/bin/env X=1 /opt/bin/codex-acp")),
+            json!(["recommendedValue", "asyncTasks", "sessionFailure"])
+        );
+    }
+
+    #[test]
+    fn an_adapter_is_named_by_a_word_of_its_command_not_a_substring() {
+        assert_eq!(
+            adapter_named("/opt/claude-agent-acp-tools/bin/codex-acp"),
+            Some(CODEX)
+        );
+        assert_eq!(
+            adapter_named(&format!("npx -y @agentclientprotocol/{CLAUDE}@0.115.1")),
+            Some(CLAUDE)
+        );
+        assert_eq!(adapter_named("/opt/bin/claude-agent-acp-wrapper"), None);
+        assert_eq!(
+            adapter_named(&format!("\"/opt/bin/codex-acp\" --label {CLAUDE}")),
+            Some(CODEX)
+        );
+        assert_eq!(
+            adapter_named(&format!("bun x @agentclientprotocol/{CODEX}")),
+            Some(CODEX)
+        );
+        assert_eq!(adapter_named(&format!("/bin/my-agent {CLAUDE}")), None);
+        assert_eq!(
+            adapter_named(&format!("npx --package {CLAUDE} -- /opt/bin/codex-acp")),
+            None
+        );
+    }
+
+    #[test]
+    fn an_unknown_adapter_is_declared_what_every_adapter_serves() {
+        assert_eq!(declared(Some("my-agent --acp")), declared(None));
+        assert_eq!(
+            declared(None),
+            json!(["recommendedValue", "asyncTasks", "sessionFailure"])
+        );
+        assert_eq!(
+            Value::Object(declaration(None))["jetbrains"]["air"]["version"],
+            json!(1)
         );
     }
 

@@ -12,7 +12,7 @@ use uniji_client::daemon::Wanted;
 use uniji_daemon::ipc;
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{NewSessionLog, fixture_git, harness_at, logging_stub_runner};
-use uniji_protocol::initialize::{AdvertisedAgent, Implementation};
+use uniji_protocol::initialize::Implementation;
 use uniji_protocol::session::WorktreeKind;
 use uniji_tui::keymap::Action;
 use uniji_tui::new_session::Field;
@@ -57,7 +57,7 @@ async fn start_daemon(agents: &[(&str, &NewSessionLog)]) -> Daemon {
                     client: Implementation::new("test-client", "0"),
                     adapters: agents
                         .iter()
-                        .map(|(name, _)| AdvertisedAgent::new(*name, ""))
+                        .map(|(name, _)| uniji_config::DeclaredAdapter::new(*name, ""))
                         .collect(),
                     settings: Vec::new(),
                 },

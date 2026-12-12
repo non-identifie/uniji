@@ -217,6 +217,8 @@ mod tests {
                 "agents.<id>.force-prompt-suggestions",
                 "agents.<id>.name",
                 "agents.<id>.session-meta",
+                "agents.<id>.unattended",
+                "agents.<id>.unattended.session-meta",
                 "files",
                 "files.roots",
                 "listener",

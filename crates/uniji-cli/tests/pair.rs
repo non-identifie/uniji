@@ -1,6 +1,7 @@
 //! `uniji pair`, `uniji device` and `uniji translator rotate-token`: the link a device
 //! pairs from, the devices paired, and replacing a translator's token.
 
+use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
@@ -50,7 +51,7 @@ fn pair_for_the_daemon_prints_a_code_not_a_token() {
     let devices = DeviceStore::open(&store).expect("opens");
     assert!(
         devices
-            .redeem(code, "phone", None)
+            .redeem(code, "phone", None, Ipv4Addr::LOCALHOST.into())
             .expect("reads")
             .is_some()
     );

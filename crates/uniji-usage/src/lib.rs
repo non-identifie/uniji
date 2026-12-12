@@ -8,6 +8,10 @@
 //! sources and keeps, for each provider, the accounts of the first source to report
 //! it ([`first_reported`]).
 //!
+//! It only reads: when to read, and sending the accounts to a client, are the
+//! server's, and the account types are `uniji-protocol`'s. The `testing` feature adds
+//! a fake source for a test to answer for.
+//!
 //! This crate's Rust API carries no stability promise: a release may change a
 //! type, a constant or a module while the accounts a server sends stay the same.
 //!

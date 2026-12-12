@@ -304,9 +304,9 @@ async fn initialize_advertises_form_elicitation_compaction_notices_plans_and_air
             .as_ref()
             .and_then(|meta| meta.get("jetbrains").cloned()),
         Some(
-            serde_json::json!({"air": {"version": 1, "capabilities": ["recommendedValue", "asyncTasks", "backgroundSubagents", "sessionFailure"]}})
+            serde_json::json!({"air": {"version": 1, "capabilities": ["recommendedValue", "asyncTasks", "sessionFailure"]}})
         ),
-        "claude-agent-acp names what a default stands for, reports background tasks and ends a turn at its result, with no native sub-agent sessions"
+        "an adapter whose command names neither claude-agent-acp nor codex-acp is declared what both serve"
     );
     assert_eq!(
         capabilities

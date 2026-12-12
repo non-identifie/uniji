@@ -39,6 +39,7 @@ use serde::Deserialize as _;
 use tokio::sync::oneshot;
 use uniji_protocol::entry::v2;
 
+use crate::air_subagents::{ChildUpdate, SubagentRoutes};
 use crate::config::{
     LoadSessionAsDeclared, ResumeSessionAsDeclared, SessionConfig, SetConfigOption,
 };
@@ -71,6 +72,8 @@ pub(crate) enum TurnUpdate {
     },
     /// A turn the previous daemon prompted is over, as its adapter host says.
     HandedOver(Result<StopReason, agent_client_protocol::Error>),
+    /// An update of a sub-agent's child session.
+    Child(ChildUpdate),
     /// The agent answered the prompt with an error. The turn is over, having
     /// produced nothing.
     ///
@@ -126,8 +129,18 @@ impl CancelHandle {
     ///
     /// When the notification could not be written.
     pub(crate) fn cancel(&self) -> Result<(), agent_client_protocol::Error> {
+        self.cancel_other(&self.acp_session_id)
+    }
+
+    /// # Errors
+    ///
+    /// When the notification could not be written.
+    pub(crate) fn cancel_other(
+        &self,
+        acp_session_id: &str,
+    ) -> Result<(), agent_client_protocol::Error> {
         self.cx
-            .send_notification(CancelNotification::new(self.acp_session_id.clone()))
+            .send_notification(CancelNotification::new(acp_session_id.to_string()))
     }
 
     /// Sends AIR's `_session/async_task/stop`, answering whether the adapter
@@ -342,6 +355,11 @@ pub(crate) trait SessionChannel: Send {
     /// Acknowledges this session's updates to the adapter host it runs on.
     fn ack_to(&mut self, _acks: &HostAcks) {}
 
+    /// The sub-agents' child sessions whose updates this channel takes.
+    fn subagent_routes(&self) -> Option<SubagentRoutes> {
+        None
+    }
+
     /// Whether an adapter host reports this session's adapter exiting.
     fn is_hosted(&self) -> bool {
         false
@@ -368,6 +386,7 @@ pub(crate) struct AttachedSession {
     _handler: DynamicHandlerGuard<Agent>,
     last_seq: Option<u64>,
     acks: Option<(HostAcks, Route)>,
+    routes: SubagentRoutes,
 }
 
 impl AttachedSession {
@@ -450,9 +469,11 @@ impl AttachedSession {
         acp_session_id: String,
     ) -> Result<Self, agent_client_protocol::Error> {
         let (updates_tx, updates_rx) = mpsc::unbounded();
+        let routes = SubagentRoutes::default();
         let handler = cx.add_dynamic_handler(AttachedSessionHandler {
             session_id: acp_session_id.clone(),
             updates_tx: updates_tx.clone(),
+            routes: routes.clone(),
         })?;
 
         Ok(Self {
@@ -463,6 +484,7 @@ impl AttachedSession {
             _handler: handler,
             last_seq: None,
             acks: None,
+            routes,
         })
     }
 }
@@ -532,6 +554,11 @@ impl SessionChannel for AttachedSession {
 
     fn ack_to(&mut self, acks: &HostAcks) {
         self.acks = Some((acks.clone(), acks.route(&self.session_id)));
+        self.routes.ack_to(acks);
+    }
+
+    fn subagent_routes(&self) -> Option<SubagentRoutes> {
+        Some(self.routes.clone())
     }
 
     fn is_hosted(&self) -> bool {
@@ -541,6 +568,7 @@ impl SessionChannel for AttachedSession {
 
 impl Drop for AttachedSession {
     fn drop(&mut self) {
+        self.routes.release();
         release(self.acks.take(), self.last_seq, &mut self.updates_rx);
     }
 }
@@ -568,6 +596,7 @@ fn release(
 struct AttachedSessionHandler {
     session_id: String,
     updates_tx: mpsc::UnboundedSender<Sequenced>,
+    routes: SubagentRoutes,
 }
 
 impl HandleDispatchFrom<Agent> for AttachedSessionHandler {
@@ -578,17 +607,28 @@ impl HandleDispatchFrom<Agent> for AttachedSessionHandler {
     ) -> Result<Handled<Dispatch>, agent_client_protocol::Error> {
         MatchDispatchFrom::new(message, &cx)
             .if_notification_from(Agent, async |notification: LooseSessionUpdate| {
-                if notification.session_id() != Some(self.session_id.as_str()) {
+                let own = notification.session_id() == Some(self.session_id.as_str());
+                let top = match notification.session_id() {
+                    Some(id) if !own => self.routes.top_of(id),
+                    _ => None,
+                };
+                if !own && top.is_none() {
                     return Ok(Handled::No {
                         message: notification,
                         retry: false,
                     });
                 }
+                // Before the update goes on: the child's own updates may follow at once.
+                if let Some(child) = notification.spawned_child() {
+                    self.routes.admit(child, top.as_deref());
+                }
+                let update = match top {
+                    Some(top) => notification.into_child_update(top),
+                    None => notification.into_turn_update(),
+                };
                 // A closed receiver means the session was torn down; the
                 // update has nowhere to go and dropping it is correct.
-                let _ = self
-                    .updates_tx
-                    .unbounded_send(notification.into_turn_update());
+                let _ = self.updates_tx.unbounded_send(update);
                 Ok(Handled::Yes)
             })
             .await
@@ -737,6 +777,33 @@ impl LooseSessionUpdate {
             .get("_meta")?
             .get(crate::host::attach::HOST_SEQ_META)?
             .as_u64()
+    }
+
+    /// The child session a `subagent_spawned` announces.
+    fn spawned_child(&self) -> Option<&str> {
+        let update = self.params.get("update")?;
+        crate::air_subagents::spawned_child(update)
+    }
+
+    fn into_child_update(mut self, top: String) -> Sequenced {
+        let seq = take_host_seq(&mut self.params);
+        let from = self.session_id().unwrap_or_default().to_string();
+        let subagent = self
+            .params
+            .get("update")
+            .and_then(crate::air_subagents::SubagentUpdate::parse)
+            .and_then(Result::ok);
+        let notification = SessionNotification::parse_message(SESSION_UPDATE, &self.params)
+            .ok()
+            .map(Box::new);
+        let child = ChildUpdate {
+            top,
+            from,
+            notification,
+            subagent,
+            seq,
+        };
+        (TurnUpdate::Child(child), seq)
     }
 
     fn into_turn_update(mut self) -> Sequenced {

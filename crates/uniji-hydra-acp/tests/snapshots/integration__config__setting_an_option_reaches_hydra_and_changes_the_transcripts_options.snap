@@ -1,0 +1,11 @@
+---
+source: crates/uniji-hydra-acp/tests/config.rs
+---
+[
+  {
+    "sessionId": "hydra_session_1",
+    "configId": "model",
+    "type": "id",
+    "value": "sonnet"
+  }
+]

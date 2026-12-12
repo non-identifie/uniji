@@ -11,12 +11,32 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use uniji_protocol::initialize::AdvertisedAgent;
-
 /// Separates the components of a session id
 /// (`<adapter>:<generation>:<acp id>`). Adapter names may not contain it, so
 /// the split stays unambiguous.
 pub const ADAPTER_ID_SEPARATOR: char = ':';
+
+/// One adapter a configuration declares: what a daemon runs and advertises it as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredAdapter {
+    /// What a session is asked for by.
+    pub name: String,
+    /// The command line that starts it.
+    pub command: String,
+    /// What a reader is shown, when it differs from `name`.
+    pub label: Option<String>,
+}
+
+impl DeclaredAdapter {
+    /// An adapter declared with no label.
+    pub fn new(name: impl Into<String>, command: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            command: command.into(),
+            label: None,
+        }
+    }
+}
 
 /// What a daemon, a client and `uniji config check` say when no adapter is
 /// declared.
@@ -103,7 +123,7 @@ impl std::error::Error for AdapterConfigError {}
 /// Both halves are trimmed: the daemon and its clients compare these strings
 /// verbatim, so a stray space either side of the `=` must not be what decides
 /// a daemon is stale.
-pub(crate) fn parse_adapter(raw: &str) -> Result<AdvertisedAgent, AdapterConfigError> {
+pub(crate) fn parse_adapter(raw: &str) -> Result<DeclaredAdapter, AdapterConfigError> {
     let Some((name, command)) = raw.split_once('=') else {
         return Err(AdapterConfigError::MissingSeparator {
             raw: raw.to_string(),
@@ -127,12 +147,12 @@ pub(crate) fn parse_adapter(raw: &str) -> Result<AdvertisedAgent, AdapterConfigE
             name: name.to_string(),
         });
     }
-    Ok(AdvertisedAgent::new(name, command))
+    Ok(DeclaredAdapter::new(name, command))
 }
 
 /// The set-level rule the per-declaration parse cannot see: two adapters may
 /// not share a name, since the name is what routes a session.
-pub(crate) fn validate_adapter_set(adapters: &[AdvertisedAgent]) -> Result<(), AdapterConfigError> {
+pub(crate) fn validate_adapter_set(adapters: &[DeclaredAdapter]) -> Result<(), AdapterConfigError> {
     let mut seen = HashSet::with_capacity(adapters.len());
     for adapter in adapters {
         if !seen.insert(adapter.name.as_str()) {
@@ -144,8 +164,8 @@ pub(crate) fn validate_adapter_set(adapters: &[AdvertisedAgent]) -> Result<(), A
     Ok(())
 }
 
-/// The adapters this process's configuration declares, in the shape a daemon
-/// advertises them back: the file under the environment and `--config`.
+/// The adapters this process's configuration declares, in the order a daemon
+/// advertises them: the file under the environment and `--config`.
 ///
 /// A client resolves through this and hands its `--config` values to a daemon
 /// it starts, so both read one set; a client that read another set would take
@@ -154,7 +174,7 @@ pub(crate) fn validate_adapter_set(adapters: &[AdvertisedAgent]) -> Result<(), A
 /// # Errors
 ///
 /// Fails when the configuration is refused; see [`resolve_adapters_with`].
-pub fn resolve_adapters() -> Result<Vec<AdvertisedAgent>, AdapterConfigError> {
+pub fn resolve_adapters() -> Result<Vec<DeclaredAdapter>, AdapterConfigError> {
     resolve_adapters_with(&crate::UserConfig::load()?, &[])
 }
 
@@ -171,10 +191,10 @@ pub fn resolve_adapters() -> Result<Vec<AdvertisedAgent>, AdapterConfigError> {
 pub fn resolve_adapters_with(
     config: &crate::UserConfig,
     declared: &[String],
-) -> Result<Vec<AdvertisedAgent>, AdapterConfigError> {
+) -> Result<Vec<DeclaredAdapter>, AdapterConfigError> {
     let catalog = config.resolve_default()?;
     if declared.is_empty() {
-        return Ok(catalog.advertised());
+        return Ok(catalog.declared());
     }
     let adapters = declared
         .iter()

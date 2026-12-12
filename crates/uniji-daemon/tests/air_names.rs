@@ -19,9 +19,10 @@ const EXEMPT: [&str; 6] = [
 ];
 
 /// A spelling only the extension has, and no other code of ours.
-const MARKS: [&str; 5] = [
+const MARKS: [&str; 6] = [
     "jetbrains",
     "\"async_task_",
+    "\"subagent_",
     "\"_session/",
     "promptSuggestions",
     "_askUserQuestionCustomAnswer",

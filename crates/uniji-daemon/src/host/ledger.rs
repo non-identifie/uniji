@@ -11,9 +11,7 @@ use agent_client_protocol::v1::schema::{
 use serde_json::Value;
 use uniji_server::air::AirName;
 use uniji_server::fold::FoldUpdate;
-use uniji_server::own_turn::{OwnTurns, StateSignal};
-
-use crate::acp::{UNPROMPTED_QUIET, ends_unprompted_turn};
+use uniji_server::own_turn::{OwnTurns, StateSignal, UNPROMPTED_QUIET, ends_unprompted_turn};
 
 use crate::host::attach::{
     ACK_METHOD, ATTACH_METHOD, Attached, HOST_WIRE_VERSION, HOST_WRAPPED_DATA, HostIdentity,

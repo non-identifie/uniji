@@ -267,7 +267,7 @@ async fn an_adapter_granted_no_fork_is_granted_no_rewind() {
         .expect_err("refused");
 
     assert_eq!(granted(&state, &session).await, None);
-    assert_eq!(error.code, error_code::REWIND_UNSUPPORTED);
+    assert!(error.is_rewind_unsupported(), "{error:?}");
     assert_eq!(log.forks(), Vec::new());
 }
 
@@ -281,7 +281,7 @@ async fn a_rewind_touching_files_is_refused_with_nothing_sent() {
         let error = rewind(&state, &session, &ids[1], mode)
             .await
             .expect_err("refused");
-        assert_eq!(error.code, error_code::REWIND_UNSUPPORTED);
+        assert!(error.is_rewind_unsupported(), "{error:?}");
     }
 
     assert_eq!(log.forks(), Vec::new());

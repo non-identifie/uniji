@@ -1736,6 +1736,13 @@
             "null"
           ]
         },
+        "mimeType": {
+          "description": "Absent on a link to a text file, and on every link a build before it wrote.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "start": {
           "format": "uint32",
           "minimum": 0,
@@ -1964,6 +1971,17 @@
         "stopAsked": {
           "description": "A stop this daemon asked for, so the `stopped` that answers it after a\nrestart still reads as a cancel.",
           "type": "boolean"
+        },
+        "subagent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Subagent"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A sub-agent's, whose child session's id is the task's."
         },
         "toolCallId": {
           "description": "The call the task is shown on, once the adapter has named it.",
@@ -3815,6 +3833,20 @@
           "type": "object"
         },
         {
+          "$ref": "#/$defs/ReportChunk",
+          "description": "A chunk of a live sub-agent's last message, which replay adds to the report of\nits `background` task.",
+          "properties": {
+            "kind": {
+              "const": "child_report",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Whether the session archives when its turn ends. Replay keeps the last,\nand a later turn end or `archived` clears it.",
           "properties": {
             "armed": {
@@ -3834,6 +3866,69 @@
         }
       ],
       "description": "One line of a transcript file.\n\nThe tag is what makes the log replayable. `append_entry` deliberately\nwrites one line per streamed chunk while coalescing in memory, so without a\nmarker distinguishing a continuation from a fresh message, a replay turns\none agent message into dozens of one-token entries."
+    },
+    "Report": {
+      "description": "A sub-agent's last message.",
+      "properties": {
+        "messageId": {
+          "description": "The message's id, when the adapter names one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "seq": {
+          "description": "The adapter host's sequence number of the last chunk added.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "text": {
+          "description": "The message's text.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "ReportChunk": {
+      "description": "A chunk of a sub-agent's last message, as the session file keeps it.",
+      "properties": {
+        "child": {
+          "description": "The sub-agent's child session, its task's id.",
+          "type": "string"
+        },
+        "messageId": {
+          "description": "The message's id, when the adapter names one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "seq": {
+          "description": "The adapter host's sequence number of the update that carried it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "text": {
+          "description": "The chunk's text.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "child",
+        "text"
+      ],
+      "type": "object"
     },
     "RequestPermissionOutcome": {
       "anyOf": [
@@ -4376,6 +4471,11 @@
           "type": "string"
         },
         {
+          "const": "speed",
+          "description": "Response speed selector, such as a fast mode toggle.",
+          "type": "string"
+        },
+        {
           "const": "thought_level",
           "description": "Thought/reasoning level selector.",
           "type": "string"
@@ -4566,6 +4666,10 @@
         "sessionId": {
           "description": "Carried explicitly because the file *name* is a percent-escaped\nencoding of it. Reading the id back from the header keeps that encoding\na one-way routing detail instead of requiring an inverse decoder.",
           "type": "string"
+        },
+        "subagent": {
+          "description": "An agent's own sub-agent, whose `parent` delegated to it: restored beside the session\nlist, never into it. Written only when true.",
+          "type": "boolean"
         },
         "title": {
           "description": "The title the session was minted with.",
@@ -5348,6 +5452,30 @@
             "null"
           ],
           "x-deserialize-default-on-error": true
+        }
+      },
+      "type": "object"
+    },
+    "Subagent": {
+      "description": "What a sub-agent's task holds beyond a task's.",
+      "properties": {
+        "nested": {
+          "description": "The child sessions this child started, whose updates fold into its call.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "report": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Report"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The child's last message so far, which its call ends with."
         }
       },
       "type": "object"

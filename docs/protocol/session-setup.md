@@ -19,7 +19,7 @@ archived session back; deleting removes it for good. An archived session has
 
 | Method | Params | Result | ACP v2 |
 | --- | --- | --- | --- |
-| `session/new` | `{cwd?, configOptions?, systemPrompt?, _meta?: {"sh.uniji/sessionNew": {agent?, worktree?, notify?, unattended?, startKey?, prompt?}}}` | `{sessionId, configOptions?, availableCommands?}` | [`session/new`](https://agentclientprotocol.com/protocol/v2/session-setup#creating-a-session) |
+| `session/new` | `{cwd?, configOptions?, systemPrompt?, _meta?: {"sh.uniji/sessionNew": {agent?, worktree?, notify?, unattended?, startKey?}}}` | `{sessionId, configOptions?, availableCommands?}` | [`session/new`](https://agentclientprotocol.com/protocol/v2/session-setup#creating-a-session) |
 | `session/list` | `{cwd?, archived?, _meta?: {"sh.uniji/sessionList": {reread?}}}` | `{sessions, _meta: {"sh.uniji/sessionList": {seq, partial?}}}` | [`session/list`](https://agentclientprotocol.com/protocol/v2/session-list) |
 | `_sh.uniji/session/open` | `{sessionId, limit?}` | `{sessionId, transcript, pendingPermissions, pendingElicitations, state, seq, configOptions?, availableCommands?, promptSuggestions?, earlier?}` | none |
 | `_sh.uniji/session/page` | `{sessionId, before, limit}` | `{sessionId, transcript, earlier?, seq}` | none |
@@ -65,7 +65,6 @@ this page is gated by `capabilities.session`, in `initialize`'s result
 | `_meta["sh.uniji/worktree"]` | `{}` | Uniji's. `session/new` takes `_meta["sh.uniji/sessionNew"].worktree` ([Creating a session](#creating-a-session)) |
 | `_meta["sh.uniji/mark"]` | `{marks}` | Uniji's. `_sh.uniji/session/set_mark` is served for each mark `marks` lists, `pinned` or `parked`, and each session's `mark` is held ([Pinning or parking a session](#pinning-or-parking-a-session)) |
 | `_meta["sh.uniji/startKey"]` | `{}` | Uniji's. `session/new` answers a repeated `_meta["sh.uniji/sessionNew"].startKey` with the session it already made ([Reclaiming a start](#reclaiming-a-start)) |
-| `_meta["sh.uniji/firstPrompt"]` | `{}` | Uniji's. `session/new` takes `_meta["sh.uniji/sessionNew"].prompt` ([Creating a session](#creating-a-session)) |
 | `_meta["sh.uniji/page"]` | `{}` | Uniji's. `_sh.uniji/session/open` takes `limit` and `_sh.uniji/session/page` is served ([Paging a transcript](#paging-a-transcript)) |
 
 A client MUST offer only what is declared. A server MUST answer a method whose
@@ -151,7 +150,7 @@ device has no directory on the server's host to name. ACP's `mcpServers` and
 refused otherwise ([MCP servers and directories](#mcp-servers-and-directories)).
 
 ACP's members sit at the root of `params`. Uniji's, `agent`, `worktree`,
-`notify`, `unattended`, `startKey` and `prompt`, sit in one object under `_meta["sh.uniji/sessionNew"]`.
+`notify`, `unattended`, `startKey`, `parent` and `prompt`, sit in one object under `_meta["sh.uniji/sessionNew"]`.
 
 - **`agent`** names one of the agents the server
   advertises in the `sh.uniji/agents` capability ([initialization.md](./initialization.md)).
@@ -191,16 +190,17 @@ ACP's members sit at the root of `params`. Uniji's, `agent`, `worktree`,
   not keep it ignores it.
 - **`startKey`** names this start, so that asking again cannot make a second
   session ([Reclaiming a start](#reclaiming-a-start)).
-- **`prompt`**, an array of ACP [content blocks](https://agentclientprotocol.com/protocol/v2/content),
-  is the session's first prompt. Only a server advertising
-  `capabilities.session._meta["sh.uniji/firstPrompt"]` takes it. A server MUST
-  accept it as a `session/prompt` would, after the starting values, before
-  it answers, and MUST carry the start through when the connection that sent
-  it closes first. A starting value the agent did not take, or a prompt it
-  refuses, fails the start with `INVALID_PARAMS` or that refusal, before the
-  prompt runs: the session is deleted with any worktree made for it, unless
-  another client has prompted it, when the error names its `sessionId`. The
-  answer does not wait for the prompt to be inserted.
+- **`parent`** is the id of the session whose agent asks for this one, and
+  becomes the row's `parent` ([session-state.md](./session-state.md#parent)).
+  A server that keeps parents MUST refuse an id it does not hold with
+  `INVALID_PARAMS`, and create no session. A server that does not keep them
+  ignores it.
+
+A session's first prompt is a `session/prompt` sent once `session/new` has
+answered, under an `idempotencyKey`, so that a client which lost the answer
+sends it again without inserting it twice
+([Retrying a prompt](./prompt-turn.md#retrying-a-prompt)). A start whose client
+is gone before then leaves a session with no prompt.
 
 > **Divergence.** A server whose agent cuts a
 > worktree detached runs the session on no branch.
@@ -498,6 +498,14 @@ included.
   [`_sh.uniji/session/page`](#paging-a-transcript) that reads the entries older
   than `transcript`, present only when the request carried `limit` and such
   entries exist.
+
+A [sub-agent's](./session-state.md#sub-agent) session opens like any other,
+while it runs and after it ended, and after a server restart, whether or not
+`session/list` still lists it. Its `transcript` opens on the `session_message`
+its parent delegated with, and ends on its turn's end once it ended. Its
+`pendingPermissions` carry the requests it asked for, which its parent's carry
+too, and its `configOptions`, `availableCommands` and `promptSuggestions` are
+omitted.
 
 ### Paging a transcript
 

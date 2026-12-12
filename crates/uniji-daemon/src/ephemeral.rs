@@ -17,6 +17,7 @@ use crate::hosted::AdapterSpawn;
 use crate::session_meta::SessionMeta;
 use crate::state::{Parts, SharedState};
 use crate::transport::{ByteLines, ByteSink};
+use uniji_config::DeclaredAdapter;
 use uniji_protocol::initialize::AdvertisedAgent;
 
 /// Beneath a device file, so no store can create anything under it.
@@ -29,13 +30,13 @@ const NOWHERE: &str = "/dev/null/uniji-ephemeral";
 ///
 /// When an adapter's name is malformed, or the socketpair cannot be made.
 pub fn serve_in_process(
-    specs: Vec<AdvertisedAgent>,
+    declared: Vec<DeclaredAdapter>,
     session_meta: SessionMeta,
     adapter_env: &AdapterEnv,
     product_version: semver::Version,
 ) -> Result<(UnixStream, JoinHandle<()>)> {
     serve_under(
-        specs,
+        declared,
         session_meta,
         adapter_env,
         Path::new(NOWHERE),
@@ -50,13 +51,19 @@ pub fn serve_in_process(
 ///
 /// When an adapter's name is malformed, or the socketpair cannot be made.
 pub fn serve_under(
-    specs: Vec<AdvertisedAgent>,
+    declared: Vec<DeclaredAdapter>,
     session_meta: SessionMeta,
     adapter_env: &AdapterEnv,
     data_dir: &Path,
     product_version: semver::Version,
 ) -> Result<(UnixStream, JoinHandle<()>)> {
-    let state = core(specs, session_meta, adapter_env, data_dir, product_version)?;
+    let state = core(
+        crate::advertised(declared),
+        session_meta,
+        adapter_env,
+        data_dir,
+        product_version,
+    )?;
     let (client, server) = UnixStream::pair()?;
     let serving = tokio::spawn(async move {
         let (read_half, write_half) = server.into_split();

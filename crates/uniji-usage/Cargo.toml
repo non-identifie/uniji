@@ -7,10 +7,10 @@ license.workspace = true
 publish = false
 description = "The usage sources a Uniji server reads provider accounts from, beside its backends"
 repository = "https://github.com/non-identifie/uniji"
-readme = "README.md"
+readme = false
 keywords = ["acp", "usage", "quota", "agent"]
 categories = ["api-bindings", "asynchronous"]
-include = ["src/**/*.rs", "fixtures/*.json", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["src/**/*.rs", "fixtures/*.json", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [lib]
 name = "uniji_usage"
@@ -18,7 +18,6 @@ path = "src/lib.rs"
 
 [dependencies]
 uniji-protocol = { workspace = true }
-uniji-server = { workspace = true }
 tokio = { workspace = true, features = ["process", "time"] }
 futures = { workspace = true }
 serde = { workspace = true }
@@ -34,7 +33,7 @@ tempfile = { workspace = true }
 
 [lints.rust]
 unsafe_code = "forbid"
-missing_docs = "warn"
+missing_docs = "deny"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
 

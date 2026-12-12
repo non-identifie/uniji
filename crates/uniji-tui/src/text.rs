@@ -374,15 +374,15 @@ mod tests {
         );
         assert_eq!(words(&wrap(&prose, 80)), ["The gate waits on a warm build"]);
 
-        let token = [Run::prose("see /Users/demo/garden/a-very-long-path.rs now")];
+        let token = [Run::prose("see /srv/demos/garden/a-very-long-path.rs now")];
         assert_eq!(
             words(&wrap(&token, 10)),
             [
                 "see",
-                "/Users/dem",
-                "o/garden/a",
-                "-very-long",
-                "-path.rs",
+                "/srv/demos",
+                "/garden/a-",
+                "very-long-",
+                "path.rs",
                 "now"
             ]
         );

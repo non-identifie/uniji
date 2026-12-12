@@ -12,12 +12,11 @@ use uniji_cli::session::{self, Filters, StartRequest, Until, Which};
 use uniji_daemon::proxy::TraceLog;
 use uniji_daemon::state::TurnControl;
 use uniji_daemon::testing::{
-    CancelLog, ConfigOptionsStub, ForkLog, Gate, LifecycleLog, NewSessionLog, PermissionLog,
-    PromptLog, SteerAnswer, SteerLog, UNPROMPTED_CHUNK, Wake, asking_stub_runner,
-    cancellable_stub_runner, config_options_stub_runner, cut_reader_packages, fixture_git,
-    forking_stub_runner, lifecycle_stub_runner, logging_stub_runner, prompt_stub_runner,
-    session_options_stub_runner, steering_stub_runner, stoppable_runner, stub_runner,
-    waking_stub_runner, writing_main,
+    CancelLog, ConfigOptionsStub, ForkLog, Gate, LifecycleLog, PermissionLog, PromptLog,
+    SteerAnswer, SteerLog, UNPROMPTED_CHUNK, Wake, asking_stub_runner, cancellable_stub_runner,
+    config_options_stub_runner, cut_reader_packages, fixture_git, forking_stub_runner,
+    lifecycle_stub_runner, prompt_stub_runner, session_options_stub_runner, steering_stub_runner,
+    stoppable_runner, stub_runner, waking_stub_runner, writing_main,
 };
 use uniji_protocol::entry::{self, EntryBody};
 use uniji_protocol::session::{SessionInfo, SettingValue};
@@ -46,9 +45,16 @@ fn inside(row: &SessionInfo) -> impl Fn(&str) -> Option<String> + Sync + use<> {
 
 async fn start_with(daemon: &TestDaemon, request: StartRequest) -> serde_json::Value {
     let mut out = Vec::new();
-    session::start(&daemon.instance, &daemon.wanted, request, true, &mut out)
-        .await
-        .expect("the session starts");
+    session::start(
+        &daemon.instance,
+        &daemon.wanted,
+        request,
+        &outside,
+        true,
+        &mut out,
+    )
+    .await
+    .expect("the session starts");
     serde_json::from_slice(&out).expect("one JSON document")
 }
 
@@ -186,6 +192,44 @@ async fn start_runs_on_the_agent_in_the_directory_with_its_title_and_first_promp
 }
 
 #[tokio::test]
+async fn start_inside_a_session_lists_under_it_and_names_it_on_the_first_prompt() {
+    let prompts = PromptLog::new();
+    let daemon = common::start_daemon(prompt_stub_runner("q", None, prompts.clone())).await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let parent = start_in(&daemon, dir.path(), None).await;
+    let parent_row = row_of(&daemon, &parent).await;
+
+    let mut out = Vec::new();
+    session::start(
+        &daemon.instance,
+        &daemon.wanted,
+        StartRequest {
+            cwd: dir.path().to_path_buf(),
+            prompt: Some("go".to_string()),
+            ..StartRequest::default()
+        },
+        &inside(&parent_row),
+        true,
+        &mut out,
+    )
+    .await
+    .expect("the session starts");
+    let started: serde_json::Value = serde_json::from_slice(&out).expect("json");
+    let child = started["sessionId"].as_str().expect("an id").to_string();
+
+    assert_eq!(
+        row_of(&daemon, &child).await.uniji.parent,
+        Some(parent.clone())
+    );
+    assert_eq!(row_of(&daemon, &parent).await.uniji.parent, None);
+    wait_idle(&daemon, &child).await;
+    assert_eq!(
+        user_senders(&transcript(&daemon, &child).await),
+        vec![Some(parent)]
+    );
+}
+
+#[tokio::test]
 async fn start_reads_a_relative_cwd_against_the_current_directory() {
     let daemon = common::start_daemon(plain(None)).await;
     let dir = tempfile::tempdir().expect("temp dir");
@@ -259,6 +303,58 @@ async fn start_with_a_worktree_prints_the_worktrees_directory() {
     assert!(cwd.join(".git").exists(), "{} is a worktree", cwd.display());
 }
 
+#[tokio::test]
+async fn a_refused_start_in_a_worktree_removes_the_worktree_and_its_branch() {
+    let daemon = common::start_daemon_keeping(vec![(
+        "default".to_string(),
+        config_options_stub_runner("conf"),
+    )])
+    .await;
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let repo = tmp.path().join("project");
+    std::fs::create_dir(&repo).expect("repo dir");
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["commit", "-q", "--allow-empty", "-m", "first"][..],
+    ] {
+        let ran = fixture_git(&repo).args(args).output().expect("git runs");
+        assert!(ran.status.success(), "{ran:?}");
+    }
+
+    let error = session::start(
+        &daemon.instance,
+        &daemon.wanted,
+        StartRequest {
+            cwd: repo.clone(),
+            worktree: true,
+            model: Some("enormous".to_string()),
+            prompt: Some("hello".to_string()),
+            ..StartRequest::default()
+        },
+        &outside,
+        false,
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("a model the agent does not offer is refused");
+
+    assert!(
+        format!("{error:#}").contains("with its worktree"),
+        "{error:#}"
+    );
+    let listed = fixture_git(&repo)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .expect("git runs");
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
+    let branches = fixture_git(&repo)
+        .args(["branch", "--format=%(refname:short)"])
+        .output()
+        .expect("git runs");
+    assert_eq!(String::from_utf8_lossy(&branches.stdout).trim(), "main");
+}
+
 fn mode_declaring_stub() -> uniji_daemon::adapter::AdapterRunner {
     uniji_daemon::testing::session_options_stub_runner(
         "conf",
@@ -313,6 +409,7 @@ async fn start_sets_the_model_the_effort_and_the_mode() {
             model: Some("enormous".to_string()),
             ..StartRequest::default()
         },
+        &outside,
         false,
         &mut Vec::new(),
     )
@@ -336,6 +433,7 @@ async fn start_refuses_a_mode_the_agent_does_not_offer_and_starts_nothing() {
             prompt: Some("hello".to_string()),
             ..StartRequest::default()
         },
+        &outside,
         false,
         &mut Vec::new(),
     )
@@ -360,6 +458,7 @@ async fn start_with_no_preview_deletes_the_session_a_refused_model_made() {
             prompt: Some("hello".to_string()),
             ..StartRequest::default()
         },
+        &outside,
         false,
         &mut Vec::new(),
     )
@@ -368,30 +467,6 @@ async fn start_with_no_preview_deletes_the_session_a_refused_model_made() {
 
     assert!(format!("{error:#}").contains("standard"), "{error:#}");
     assert!(format!("{error:#}").contains("was deleted"), "{error:#}");
-    assert!(daemon.state.sessions.lock().await.is_empty());
-}
-
-#[tokio::test]
-async fn a_first_prompt_waits_on_its_starting_values_and_a_refusal_leaves_nothing() {
-    use uniji_protocol::request::ClientRequest;
-    use uniji_protocol::session::NewSessionRequest;
-    use uniji_protocol::session_options::{InitialSessionConfigOption, SessionConfigOptionValue};
-    let daemon = common::start_daemon(config_options_stub_runner("conf")).await;
-    let dir = tempfile::tempdir().expect("temp dir");
-    let new = NewSessionRequest {
-        cwd: Some(dir.path().to_path_buf()),
-        config_options: vec![InitialSessionConfigOption::new(
-            "model",
-            SessionConfigOptionValue::id("enormous"),
-        )],
-        ..NewSessionRequest::default()
-    }
-    .with_prompt(vec!["hello".into()]);
-
-    let refused =
-        uniji_daemon::ipc::handle_request(ClientRequest::NewSession(new), &daemon.state).await;
-
-    assert!(refused.is_err(), "{refused:?}");
     assert!(daemon.state.sessions.lock().await.is_empty());
 }
 
@@ -409,6 +484,7 @@ async fn start_refuses_an_empty_title_before_making_the_session() {
             prompt: Some("hello".to_string()),
             ..StartRequest::default()
         },
+        &outside,
         false,
         &mut Vec::new(),
     )
@@ -434,6 +510,7 @@ async fn start_refuses_a_model_the_preview_lacks_and_creates_nothing() {
             prompt: Some("hello".to_string()),
             ..StartRequest::default()
         },
+        &outside,
         false,
         &mut Vec::new(),
     )
@@ -446,52 +523,33 @@ async fn start_refuses_a_model_the_preview_lacks_and_creates_nothing() {
 }
 
 #[tokio::test]
-async fn a_first_prompt_is_sent_when_its_caller_leaves_mid_start() {
-    let gate = Gate::closed();
-    let news = NewSessionLog::new().held_by(gate.clone());
-    let daemon = common::start_daemon(logging_stub_runner("held", None, news.clone())).await;
+async fn a_resent_first_prompt_is_inserted_once() {
+    use uniji_protocol::request::ClientRequest;
+    let prompts = PromptLog::new();
+    let daemon = common::start_daemon(prompt_stub_runner("stub", None, prompts.clone())).await;
     let dir = tempfile::tempdir().expect("temp dir");
-    let (instance, wanted) = (daemon.instance.clone(), daemon.wanted.clone());
-    let cwd = dir.path().to_path_buf();
-    let caller = tokio::spawn(async move {
-        session::start(
-            &instance,
-            &wanted,
-            StartRequest {
-                cwd,
-                prompt: Some("hello".to_string()),
-                ..StartRequest::default()
-            },
-            false,
-            &mut Vec::new(),
-        )
+    let id = start_in(&daemon, dir.path(), None).await;
+    let prompt = session::first_prompt(&id, "hello".to_string()).expect("a keyed prompt");
+    assert!(prompt.idempotency_key.is_some());
+
+    let sent =
+        uniji_daemon::ipc::handle_request(ClientRequest::Prompt(prompt.clone()), &daemon.state)
+            .await
+            .expect("the prompt is accepted");
+    let resent = uniji_daemon::ipc::handle_request(ClientRequest::Prompt(prompt), &daemon.state)
         .await
-    });
+        .expect("the resend is answered");
+
+    assert_eq!(sent, resent);
     tokio::time::timeout(SOON, async {
-        while news.cwds().is_empty() {
+        while prompts.prompts().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the agent is asked for a session");
-
-    caller.abort();
-    let _ = caller.await;
-    gate.open();
-
-    tokio::time::timeout(SOON, async {
-        loop {
-            let ids: Vec<String> = daemon.state.sessions.lock().await.keys().cloned().collect();
-            for id in ids {
-                if !user_senders(&transcript(&daemon, &id).await).is_empty() {
-                    return;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the first prompt reaches the session its caller left");
+    .expect("the prompt reaches the agent");
+    assert_eq!(user_senders(&transcript(&daemon, &id).await).len(), 1);
+    assert_eq!(prompts.prompts().len(), 1);
 }
 
 #[tokio::test]

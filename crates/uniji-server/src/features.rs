@@ -100,6 +100,8 @@ const KEYS: &[&str] = &[
 pub(crate) const UNADVERTISED: &[&str] = &[
     "session.background",
     "session.unread",
+    "session.parent",
+    "session.subagent",
     "fileLinks",
     "directories.isRepoRoot",
 ];

@@ -45,8 +45,6 @@ pub mod key {
     pub const WORKTREE: &str = "sh.uniji/worktree";
     /// In `capabilities.session._meta`: `session/new` reclaims a start.
     pub const START_KEY: &str = "sh.uniji/startKey";
-    /// In `capabilities.session._meta`: `session/new` takes a first prompt.
-    pub const FIRST_PROMPT: &str = "sh.uniji/firstPrompt";
     /// In `capabilities.session._meta`: the server pages a transcript.
     pub const PAGE: &str = "sh.uniji/page";
     /// In `capabilities.session._meta`: the marks `_sh.uniji/session/set_mark` takes.
@@ -110,7 +108,6 @@ pub mod key {
         PUSH,
         WORKTREE,
         START_KEY,
-        FIRST_PROMPT,
         PAGE,
         MARK,
         SESSION_OPTIONS,
@@ -364,7 +361,7 @@ mod tests {
 
     #[test]
     fn every_key_is_uniji_and_one_camel_case_name() {
-        assert_eq!(key::ALL.len(), 39);
+        assert_eq!(key::ALL.len(), 38);
         for name in key::ALL {
             let rest = name.strip_prefix("sh.uniji/").unwrap_or_default();
             assert!(

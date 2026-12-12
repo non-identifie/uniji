@@ -12,12 +12,12 @@
 //! exit status — with no interface to speak of once the arguments are parsed.
 //!
 //! [`run`] is the public build. A build that links more passes it to [`run_with`] as
-//! [`Extras`]: the daemon extensions it serves and the verbs that reach them. The
-//! translators are a binary of their own, which [`translator::program`] finds.
+//! [`Extras`]: the daemon extensions it serves and the verbs that reach them. The translators
+//! are a binary the public build leaves out, which [`translator::program`] finds.
 //!
 //! The Rust API carries no stability promise: a release may change a type, a function or a
-//! module without a version that says so. What a release promises is the command line,
-//! as `uniji docs` prints it.
+//! module without a version. A release promises the command line `uniji docs` prints, less
+//! the commands it marks experimental.
 //!
 //! # Example
 //!
@@ -72,8 +72,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
-
-use uniji_protocol::initialize::AdvertisedAgent;
+use uniji_config::DeclaredAdapter;
 
 pub use secret_prompt::device_name;
 pub use server_kind::ServerKind;
@@ -454,8 +453,8 @@ enum SessionAction {
         #[command(flatten)]
         output: JsonArg,
     },
-    /// (experimental) Start a session, and return once its first prompt is
-    /// accepted, without waiting for the turn. Prints its id.
+    /// (experimental) Start a session, and return once its first prompt is accepted, without
+    /// waiting for the turn. Prints its id. Run inside a session, that session is its parent.
     Start(SessionStartArgs),
     /// (experimental) Print a session's id, title, agent, state, directory and
     /// whether `session start` made it; with no id, the session this runs inside.
@@ -562,13 +561,13 @@ struct SessionStartArgs {
     /// when it needs a person, never when a turn just finishes.
     #[arg(long)]
     unattended: bool,
-    /// The model, by a value or a name the agent offers.
+    /// The model, by a value or a name the agent offers; a refusal lists both.
     #[arg(long, value_name = "M")]
     model: Option<String>,
-    /// The reasoning level, by a value or a name the agent offers.
+    /// The reasoning level, by a value or a name the agent offers; a refusal lists both.
     #[arg(long, value_name = "E")]
     effort: Option<String>,
-    /// The approval and sandboxing mode, by a value or a name the agent offers.
+    /// The approval and sandboxing mode, by a value or a name the agent offers; a refusal lists both.
     #[arg(long, value_name = "MODE")]
     mode: Option<String>,
     /// The first prompt.
@@ -1068,7 +1067,7 @@ impl DaemonArgs {
     }
 
     /// Resolved by the rules a client applies before deciding this daemon is stale.
-    fn adapter_specs(&self, config: &uniji_config::UserConfig) -> Result<Vec<AdvertisedAgent>> {
+    fn adapter_specs(&self, config: &uniji_config::UserConfig) -> Result<Vec<DeclaredAdapter>> {
         Ok(uniji_config::resolve_adapters_with(config, &self.adapters)?)
     }
 }
@@ -1118,7 +1117,7 @@ async fn serve_session_tools() -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 async fn serve_daemon(
     daemon: DaemonExtras,
-    specs: Vec<AdvertisedAgent>,
+    specs: Vec<DeclaredAdapter>,
     session_meta: uniji_daemon::session_meta::SessionMeta,
     adapter_env: uniji_daemon::adapter_env::AdapterEnv,
     roots: uniji_daemon::browse::Roots,
@@ -1167,6 +1166,7 @@ async fn run_daemon(
     // Resolved before anything consumes `args` or the daemon sets up, so a bad `--agent`,
     // root or `--listen` fails before a session list is restored or a socket opens.
     let specs = args.adapter_specs(&config)?;
+    uniji_daemon::warn_if_none_declared(&specs, &config);
     let roots = uniji_daemon::browse::Roots::resolve(&config.files.roots, &instance)?;
     let listen_addr = listen_addr(&config)?;
     uniji_daemon::redact_adapter_stderr(config.redaction.adapter_stderr);
@@ -1174,7 +1174,7 @@ async fn run_daemon(
     serve_daemon(
         daemon,
         specs,
-        uniji_daemon::session_meta::SessionMeta::from_declared(config.session_meta()),
+        uniji_daemon::session_meta::SessionMeta::from_config(&config),
         uniji_daemon::adapter_env::AdapterEnv::forcing_prompt_suggestions(
             config.forcing_prompt_suggestions(),
         ),
@@ -1372,7 +1372,7 @@ async fn run_ephemeral(
     let config = uniji_config::layers::Layered::load(&[])?.config;
     let core = uniji_daemon::ephemeral::serve_in_process(
         wanted.adapters.clone(),
-        uniji_daemon::session_meta::SessionMeta::from_declared(config.session_meta()),
+        uniji_daemon::session_meta::SessionMeta::from_config(&config),
         &uniji_daemon::adapter_env::AdapterEnv::forcing_prompt_suggestions(
             config.forcing_prompt_suggestions(),
         ),
@@ -1617,7 +1617,7 @@ async fn run_session_with(
                 configured = uniji_client::daemon::Wanted::configured(client_implementation())?;
                 &configured
             };
-            session::start(instance, wanted, request, args.output.json, out).await
+            session::start(instance, wanted, request, env, args.output.json, out).await
         }
         SessionAction::Show { id, output, .. } => {
             session::show(socket, &id.into(), env, output.json, out).await

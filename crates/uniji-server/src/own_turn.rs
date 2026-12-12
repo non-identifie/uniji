@@ -4,9 +4,35 @@
 //!
 //! docs/protocol/prompt-turn.md § A turn the agent starts on its own
 
+use std::time::Duration;
+
+use agent_client_protocol::v1::schema::SessionUpdate;
 use serde_json::Value;
 
 use crate::fold::FoldUpdate;
+
+/// How long a turn the agent started on its own may stay silent, with nothing
+/// pending for a person to answer, before it is taken as over.
+///
+/// A fallback, not the usual end: ACP ends a turn by answering `session/prompt`,
+/// and a turn nobody prompted has no request to answer. Without it, an adapter
+/// that never marks the end (see [`ends_unprompted_turn`]) would leave the
+/// session busy and a queued prompt waiting forever. Output arriving after the
+/// window is not lost — it opens another turn.
+pub const UNPROMPTED_QUIET: Duration = Duration::from_secs(30);
+
+/// Whether this update ends a turn the agent started on its own.
+///
+/// `claude-agent-acp` sends nothing named "turn over" for one, but it reports
+/// each cycle's result as a `usage_update` stamped `_meta["_claude/origin"]`,
+/// and stamps no other update of that cycle that way (`acp-agent.js`, read at
+/// 0.81.2; recorded at 0.95.0 in
+/// `crates/uniji-daemon/tests/fixtures/acp/background-wake.tape.jsonl`).
+#[must_use]
+pub fn ends_unprompted_turn(update: &SessionUpdate) -> bool {
+    matches!(update, SessionUpdate::UsageUpdate(usage)
+        if usage.meta.as_ref().is_some_and(|meta| meta.contains_key("_claude/origin")))
+}
 
 /// One session's reading of the agent's own turns.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -42,12 +68,6 @@ impl OwnTurns {
         Self {
             reports_state: major >= 2,
         }
-    }
-
-    /// Whether the agent's turns are read from its `state_update`s.
-    #[must_use]
-    pub fn reports_state(&self) -> bool {
-        self.reports_state
     }
 
     /// Reads a `session/update`'s raw `update`: `Some` only for a
@@ -103,6 +123,32 @@ mod tests {
         )
     }
 
+    fn usage_update(meta: &Value) -> SessionUpdate {
+        serde_json::from_value(json!({
+            "sessionUpdate": "usage_update",
+            "used": 1,
+            "size": 2,
+            "_meta": meta,
+        }))
+        .expect("a v1 usage_update")
+    }
+
+    #[test]
+    fn only_a_usage_update_stamped_with_its_origin_ends_an_unprompted_turn() {
+        assert!(ends_unprompted_turn(&usage_update(
+            &json!({"_claude/origin": {}})
+        )));
+        assert!(!ends_unprompted_turn(&usage_update(&json!({}))));
+        assert!(!ends_unprompted_turn(
+            &serde_json::from_value(json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "hi"},
+                "_meta": {"_claude/origin": {}},
+            }))
+            .expect("a v1 agent_message_chunk")
+        ));
+    }
+
     #[test]
     fn an_agent_that_sends_no_state_opens_a_turn_on_output() {
         let turns = OwnTurns::for_protocol(1);
@@ -154,7 +200,7 @@ mod tests {
             Some(StateSignal::Other),
             "a host's resend names no state"
         );
-        assert!(resumed.reports_state());
+        assert!(!resumed.infers_end());
         assert_eq!(
             turns.state(&json!({"sessionUpdate": "agent_message_chunk"})),
             None

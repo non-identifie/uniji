@@ -83,7 +83,7 @@ async fn start_daemon() -> Daemon {
                 instance,
                 wanted: Wanted {
                     client: Implementation::new("test-client", "0"),
-                    adapters: specs,
+                    adapters: crate::support::declared(&specs),
                     settings: Vec::new(),
                 },
                 state,

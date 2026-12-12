@@ -77,6 +77,30 @@ pub struct RequestedPermission {
     pub meta: Option<v2::Meta>,
 }
 
+/// How a request is held: the work it belongs to, and whether a turn opening may adopt it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AskHold {
+    scope: AskScope,
+    pinned: bool,
+}
+
+impl AskHold {
+    /// A sub-agent's ask on its root: background work's for good.
+    pub const SUBAGENT: Self = Self {
+        scope: AskScope::Background,
+        pinned: true,
+    };
+}
+
+impl From<AskScope> for AskHold {
+    fn from(scope: AskScope) -> Self {
+        Self {
+            scope,
+            pinned: false,
+        }
+    }
+}
+
 /// One request waiting for a client.
 struct Pending {
     /// What was broadcast, kept verbatim so a client attaching later is handed
@@ -87,14 +111,39 @@ struct Pending {
     answer: oneshot::Sender<v2::RequestPermissionOutcome>,
     seq: u64,
     scope: AskScope,
+    /// A turn opening never adopts it.
+    pinned: bool,
+    /// The sub-agent's session that asked and each sub-agent above it, where the request is
+    /// also shown.
+    children: Vec<SessionId>,
 }
 
 impl Pending {
-    fn resolved(&self, outcome: v2::RequestPermissionOutcome) -> PermissionResolvedNotification {
-        PermissionResolvedNotification {
-            session_id: self.params.session_id.clone(),
-            permission_id: self.params.permission_id.clone(),
-            outcome,
+    fn shown_on(&self, session_id: &str) -> bool {
+        self.params.session_id == session_id
+            || self.children.iter().any(|child| child == session_id)
+    }
+
+    /// Each session it is shown on, as each one's resolution.
+    fn announce(
+        &self,
+        outcome: &v2::RequestPermissionOutcome,
+        announce: &mut impl FnMut(PermissionResolvedNotification),
+    ) {
+        for session_id in std::iter::once(&self.params.session_id).chain(&self.children) {
+            announce(PermissionResolvedNotification {
+                session_id: session_id.clone(),
+                permission_id: self.params.permission_id.clone(),
+                outcome: outcome.clone(),
+            });
+        }
+    }
+
+    /// Its params as read on `session_id`.
+    fn params_on(&self, session_id: &str) -> PermissionRequestedNotification {
+        PermissionRequestedNotification {
+            session_id: session_id.to_string(),
+            ..self.params.clone()
         }
     }
 }
@@ -115,7 +164,7 @@ impl Held {
         let entry = self.pending.remove(permission_id)?;
         let _ = (entry.deliver)(&cancelled());
         self.resolutions.keep(permission_id, cancelled());
-        announce(entry.resolved(cancelled()));
+        entry.announce(&cancelled(), announce);
         Some(entry)
     }
 }
@@ -177,7 +226,7 @@ impl PermissionRegistry {
         earlier: Option<PermissionId>,
         session_id: SessionId,
         requested: RequestedPermission,
-        scope: AskScope,
+        hold: impl Into<AskHold>,
         deliver: impl Fn(&v2::RequestPermissionOutcome) -> Result<(), AgentGone> + Send + 'static,
     ) -> (
         PermissionRequestedNotification,
@@ -195,6 +244,7 @@ impl PermissionRegistry {
             meta: requested.meta,
         };
         let (answer, receiver) = oneshot::channel();
+        let AskHold { scope, pinned } = hold.into();
         self.held().pending.insert(
             permission_id,
             Pending {
@@ -203,9 +253,29 @@ impl PermissionRegistry {
                 answer,
                 seq,
                 scope,
+                pinned,
+                children: Vec::new(),
             },
         );
         (params, receiver)
+    }
+
+    /// Shows a request a sub-agent asked on its root on the sub-agent's own session too:
+    /// carried by both sessions' pending requests, and resolved on both. `announce` takes the
+    /// params as the sub-agent's session reads them, under the lock a resolution is announced
+    /// under, so the request goes out before its resolution can.
+    pub(crate) fn show_on_child(
+        &self,
+        permission_id: &str,
+        child: SessionId,
+        announce: impl FnOnce(PermissionRequestedNotification),
+    ) {
+        let mut held = self.held();
+        let Some(entry) = held.pending.get_mut(permission_id) else {
+            return;
+        };
+        announce(entry.params_on(&child));
+        entry.children.push(child);
     }
 
     /// Resolves `permission_id` with the option a client picked, returning the
@@ -228,7 +298,7 @@ impl PermissionRegistry {
         &self,
         permission_id: &str,
         option_id: &str,
-        announce: impl FnOnce(PermissionResolvedNotification),
+        announce: impl FnMut(PermissionResolvedNotification),
     ) -> Result<SessionId, AnswerError> {
         self.resolve(permission_id, selected(option_id), announce)
     }
@@ -243,7 +313,7 @@ impl PermissionRegistry {
     pub fn dismiss(
         &self,
         permission_id: &str,
-        announce: impl FnOnce(PermissionResolvedNotification),
+        announce: impl FnMut(PermissionResolvedNotification),
     ) -> Result<SessionId, AnswerError> {
         self.resolve(permission_id, cancelled(), announce)
     }
@@ -252,7 +322,7 @@ impl PermissionRegistry {
         &self,
         permission_id: &str,
         outcome: v2::RequestPermissionOutcome,
-        announce: impl FnOnce(PermissionResolvedNotification),
+        mut announce: impl FnMut(PermissionResolvedNotification),
     ) -> Result<SessionId, AnswerError> {
         let mut held = self.held();
         let not_pending = AnswerError::NotPending(held.resolutions.of(permission_id).cloned());
@@ -279,7 +349,7 @@ impl PermissionRegistry {
             return Err(not_pending);
         };
         held.resolutions.keep(permission_id, outcome.clone());
-        announce(entry.resolved(outcome.clone()));
+        entry.announce(&outcome, &mut announce);
         // A receiver that had gone away would have withdrawn this entry through its lease first.
         let _ = entry.answer.send(outcome);
         Ok(entry.params.session_id)
@@ -341,10 +411,12 @@ impl PermissionRegistry {
         let mut ours: Vec<&Pending> = held
             .pending
             .values()
-            .filter(|entry| entry.params.session_id == session_id)
+            .filter(|entry| entry.shown_on(session_id))
             .collect();
         ours.sort_by_key(|entry| entry.seq);
-        ours.into_iter().map(|entry| entry.params.clone()).collect()
+        ours.into_iter()
+            .map(|entry| entry.params_on(session_id))
+            .collect()
     }
 
     /// Whether this session is waiting on a person.
@@ -355,7 +427,7 @@ impl PermissionRegistry {
     /// one is work proportional to what is pending, for a fact that is not.
     pub(crate) fn adopt_into_turn(&self, session_id: &str) {
         for entry in self.held().pending.values_mut() {
-            if entry.params.session_id == session_id {
+            if entry.params.session_id == session_id && !entry.pinned {
                 entry.scope = AskScope::Turn;
             }
         }
@@ -367,7 +439,7 @@ impl PermissionRegistry {
 
     pub(crate) fn has_pending_for(&self, session_id: &str, only: Option<AskScope>) -> bool {
         self.held().pending.values().any(|entry| {
-            entry.params.session_id == session_id && only.is_none_or(|scope| entry.scope == scope)
+            entry.shown_on(session_id) && only.is_none_or(|scope| entry.scope == scope)
         })
     }
 }
@@ -512,6 +584,22 @@ mod tests {
             |_| Ok(()),
         );
         (params.permission_id, receiver)
+    }
+
+    #[test]
+    fn a_turn_opening_adopts_a_background_ask_but_not_a_sub_agents() {
+        let registry = PermissionRegistry::default();
+        let held = |hold: AskHold| {
+            let (params, _) = registry.register(None, "s1".into(), requested(), hold, |_| Ok(()));
+            params.permission_id
+        };
+        let background = held(AskScope::Background.into());
+        let subagent = held(AskHold::SUBAGENT);
+
+        registry.adopt_into_turn("s1");
+
+        assert_eq!(registry.scope_of(&background), Some(AskScope::Turn));
+        assert_eq!(registry.scope_of(&subagent), Some(AskScope::Background));
     }
 
     #[tokio::test]

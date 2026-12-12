@@ -25,7 +25,7 @@ use uniji_protocol::session::{
 pub use act::{archive, cancel, close, fork, rename, send, show};
 pub use caller::Env;
 pub(crate) use start::{Asked, Preview, initial as starting_options, starting_values};
-pub use start::{StartRequest, start};
+pub use start::{StartRequest, first_prompt, start};
 pub use tail::tail;
 pub use wait::{Until, wait};
 

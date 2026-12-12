@@ -1,8 +1,9 @@
 //! The devices paired with a listener, and the one-time codes that pair them.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::Write as _;
+use std::net::{IpAddr, Ipv6Addr};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -22,8 +23,10 @@ pub const CODE_LIFETIME: Duration = Duration::from_secs(300);
 /// Crockford's base32, so a code read aloud or typed has no 0/O or 1/I/L to confuse.
 pub(crate) const CODE_ALPHABET: &str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const CODE_LEN: usize = 10;
-/// Refused trades a store answers within [`CODE_LIFETIME`] before it refuses every trade.
+/// Refused trades per source within [`CODE_LIFETIME`] before that source is refused outright.
 pub(crate) const PAIR_FAILURE_LIMIT: usize = 10;
+/// The same across every source, so many sources still cannot guess a code in its lifetime.
+pub(crate) const PAIR_FAILURE_TOTAL: usize = 10_000;
 const NAME_LIMIT: usize = 64;
 const UNNAMED: &str = "device";
 
@@ -98,8 +101,62 @@ pub(crate) enum Redemption {
     Token(String),
     /// The code is unknown, used or expired.
     Refused,
-    /// Too many codes were refused lately; this one was not read.
+    /// Too many codes were refused lately, from this source or from all of them; this
+    /// one was not read.
     Throttled,
+}
+
+/// Refused trades within the last [`CODE_LIFETIME`], each one counted against its
+/// source and against the total.
+#[derive(Default)]
+struct Refusals {
+    total: VecDeque<u64>,
+    by_source: HashMap<IpAddr, VecDeque<u64>>,
+}
+
+impl Refusals {
+    fn throttled(&mut self, source: IpAddr, now: u64) -> bool {
+        self.forget_before(now);
+        self.total.len() >= PAIR_FAILURE_TOTAL
+            || self
+                .by_source
+                .get(&source_key(source))
+                .is_some_and(|refused| refused.len() >= PAIR_FAILURE_LIMIT)
+    }
+
+    fn refuse(&mut self, source: IpAddr, now: u64) {
+        self.forget_before(now);
+        self.total.push_back(now);
+        self.by_source
+            .entry(source_key(source))
+            .or_default()
+            .push_back(now);
+    }
+
+    /// Every source's entry is also in `total`, so the map shrinks only when `total` does.
+    fn forget_before(&mut self, now: u64) {
+        let before = self.total.len();
+        forget_before(&mut self.total, now);
+        if self.total.len() < before {
+            self.by_source.retain(|_, refused| {
+                forget_before(refused, now);
+                !refused.is_empty()
+            });
+        }
+    }
+}
+
+/// One host can hold a whole IPv6 /64, so it is counted as one source.
+fn source_key(source: IpAddr) -> IpAddr {
+    match source {
+        IpAddr::V6(address) => match address.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(Ipv6Addr::from_bits(
+                address.to_bits() & !u128::from(u64::MAX),
+            )),
+        },
+        IpAddr::V4(_) => source,
+    }
 }
 
 type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -110,7 +167,7 @@ type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 pub struct DeviceStore {
     path: PathBuf,
     clock: Clock,
-    refused_trades: Arc<Mutex<VecDeque<u64>>>,
+    refusals: Arc<Mutex<Refusals>>,
 }
 
 impl fmt::Debug for DeviceStore {
@@ -132,7 +189,7 @@ impl DeviceStore {
         let store = Self {
             path: path.to_path_buf(),
             clock: Arc::new(unix_now),
-            refused_trades: Arc::default(),
+            refusals: Arc::default(),
         };
         let _lock = store.lock()?;
         if !path.exists() {
@@ -174,8 +231,8 @@ impl DeviceStore {
         })
     }
 
-    /// `Ok(None)` for a code that is unknown, used or expired, or a store throttled after
-    /// too many refused codes.
+    /// `Ok(None)` for a code that is unknown, used or expired, or a `source` throttled
+    /// after too many refused codes.
     ///
     /// # Errors
     ///
@@ -185,8 +242,9 @@ impl DeviceStore {
         code: &str,
         name: &str,
         replacing: Option<&str>,
+        source: IpAddr,
     ) -> Result<Option<String>> {
-        Ok(match self.trade(code, name, replacing)? {
+        Ok(match self.trade(code, name, replacing, source)? {
             Redemption::Token(token) => Some(token),
             Redemption::Refused | Redemption::Throttled => None,
         })
@@ -194,19 +252,20 @@ impl DeviceStore {
 
     /// A `replacing` token that names a device re-keys that device instead of
     /// adding one. A refused code leaves the file unwritten and counts toward
-    /// [`PAIR_FAILURE_LIMIT`]; the count is read and written under the file lock, so
-    /// concurrent trades cannot slip past the limit.
+    /// `source`'s [`PAIR_FAILURE_LIMIT`] and the [`PAIR_FAILURE_TOTAL`]; the counts are
+    /// read and written under the file lock, so concurrent trades cannot slip past them.
     pub(crate) fn trade(
         &self,
         code: &str,
         name: &str,
         replacing: Option<&str>,
+        source: IpAddr,
     ) -> Result<Redemption> {
         let presented = code.trim().to_ascii_uppercase();
         let token = mint()?;
         let id = DeviceId(mint()?[..8].to_string());
         let _lock = self.lock()?;
-        if self.throttled() {
+        if self.refusals().throttled(source, (self.clock)()) {
             return Ok(Redemption::Throttled);
         }
         let redeemed = self.change_if(|contents, now| {
@@ -232,33 +291,17 @@ impl DeviceStore {
         })?;
         Ok(redeemed.map_or_else(
             || {
-                self.refused_trade();
+                self.refusals().refuse(source, (self.clock)());
                 Redemption::Refused
             },
             Redemption::Token,
         ))
     }
 
-    /// Whether [`PAIR_FAILURE_LIMIT`] codes were refused within the last
-    /// [`CODE_LIFETIME`], counted across every clone of this handle.
-    fn throttled(&self) -> bool {
-        let now = (self.clock)();
-        let mut refused = self
-            .refused_trades
+    fn refusals(&self) -> std::sync::MutexGuard<'_, Refusals> {
+        self.refusals
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        forget_before(&mut refused, now);
-        refused.len() >= PAIR_FAILURE_LIMIT
-    }
-
-    fn refused_trade(&self) {
-        let now = (self.clock)();
-        let mut refused = self
-            .refused_trades
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        forget_before(&mut refused, now);
-        refused.push_back(now);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Records when the device was last seen. A store that cannot be read admits
@@ -487,10 +530,21 @@ fn unix_now() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
     use std::os::unix::fs::PermissionsExt as _;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
+
+    const HERE: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    fn peer(last: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(100, 64, 0, last))
+    }
+
+    fn refuse(store: &DeviceStore, source: IpAddr) -> Redemption {
+        store.trade("NOTACODE00", "x", None, source).expect("reads")
+    }
 
     fn store_at(dir: &tempfile::TempDir) -> DeviceStore {
         DeviceStore::open(&dir.path().join(DEVICES_FILE)).expect("opens")
@@ -527,12 +581,17 @@ mod tests {
         let store = store_at(&dir);
         let code = store.mint_code().expect("mints");
         let token = store
-            .redeem(&code, "phone", None)
+            .redeem(&code, "phone", None, HERE)
             .expect("reads")
             .expect("a token");
         assert_eq!(token.len(), 64);
         assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
-        assert!(store.redeem(&code, "phone", None).expect("reads").is_none());
+        assert!(
+            store
+                .redeem(&code, "phone", None, HERE)
+                .expect("reads")
+                .is_none()
+        );
         let listed = store.list().expect("lists");
         assert_eq!(listed.len(), 1);
         assert_eq!(store.admit(&token), Some(listed[0].id.clone()));
@@ -546,9 +605,19 @@ mod tests {
         let late = store.mint_code().expect("mints");
         let early = store.mint_code().expect("mints");
         now.store(1_000 + CODE_LIFETIME.as_secs() - 1, Ordering::SeqCst);
-        assert!(store.redeem(&early, "a", None).expect("reads").is_some());
+        assert!(
+            store
+                .redeem(&early, "a", None, HERE)
+                .expect("reads")
+                .is_some()
+        );
         now.store(1_000 + CODE_LIFETIME.as_secs(), Ordering::SeqCst);
-        assert!(store.redeem(&late, "b", None).expect("reads").is_none());
+        assert!(
+            store
+                .redeem(&late, "b", None, HERE)
+                .expect("reads")
+                .is_none()
+        );
     }
 
     #[test]
@@ -566,7 +635,7 @@ mod tests {
                     scope.spawn(move || {
                         DeviceStore::open(path)
                             .expect("opens")
-                            .redeem(code, &format!("racer {n}"), None)
+                            .redeem(code, &format!("racer {n}"), None, HERE)
                             .expect("reads")
                             .is_some()
                     })
@@ -608,7 +677,7 @@ mod tests {
         assert_eq!(store.admit("nope"), None);
         assert!(
             store
-                .redeem("NOTACODE00", "x", None)
+                .redeem("NOTACODE00", "x", None, HERE)
                 .expect("reads")
                 .is_none()
         );
@@ -617,29 +686,91 @@ mod tests {
     }
 
     #[test]
-    fn trades_are_throttled_after_the_failure_limit_until_the_window_passes() {
+    fn a_source_is_throttled_after_the_failure_limit_until_the_window_passes() {
         let dir = tempfile::tempdir().expect("tempdir");
         let now = Arc::new(AtomicU64::new(1_000));
         let store = clocked(store_at(&dir), &now);
         let other_handle = store.clone();
         for _ in 0..PAIR_FAILURE_LIMIT - 1 {
-            assert!(
-                store
-                    .redeem("NOTACODE00", "x", None)
-                    .expect("reads")
-                    .is_none()
-            );
+            assert_eq!(refuse(&store, peer(1)), Redemption::Refused);
         }
-        assert!(!other_handle.throttled());
-        assert!(
-            other_handle
-                .redeem("NOTACODE00", "x", None)
-                .expect("reads")
-                .is_none()
-        );
-        assert!(store.throttled());
+        assert_eq!(refuse(&other_handle, peer(1)), Redemption::Refused);
+        assert_eq!(refuse(&store, peer(1)), Redemption::Throttled);
         now.store(1_000 + CODE_LIFETIME.as_secs(), Ordering::SeqCst);
-        assert!(!store.throttled());
+        assert_eq!(refuse(&store, peer(1)), Redemption::Refused);
+    }
+
+    #[test]
+    fn wrong_codes_from_one_source_leave_a_good_code_open_to_another() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store_at(&dir);
+        for _ in 0..PAIR_FAILURE_LIMIT {
+            assert_eq!(refuse(&store, peer(1)), Redemption::Refused);
+        }
+        let code = store.mint_code().expect("mints");
+        assert_eq!(
+            store.trade(&code, "x", None, peer(1)).expect("reads"),
+            Redemption::Throttled
+        );
+        assert!(matches!(
+            store.trade(&code, "phone", None, peer(2)).expect("reads"),
+            Redemption::Token(_)
+        ));
+    }
+
+    #[test]
+    fn every_source_is_throttled_once_refusals_reach_the_total_limit() {
+        let mut refusals = Refusals::default();
+        let mut sources = (1..).map(|n: u32| IpAddr::V4(Ipv4Addr::from(n)));
+        for source in sources.by_ref().take(PAIR_FAILURE_TOTAL) {
+            assert!(!refusals.throttled(source, 1_000));
+            refusals.refuse(source, 1_000);
+        }
+        let fresh = sources.next().expect("another source");
+        assert!(refusals.throttled(fresh, 1_000));
+        assert!(!refusals.throttled(fresh, 1_000 + CODE_LIFETIME.as_secs()));
+    }
+
+    #[test]
+    fn a_source_the_window_forgot_holds_no_memory() {
+        let mut refusals = Refusals::default();
+        refusals.refuse(peer(1), 1_000);
+        refusals.refuse(peer(2), 1_000 + CODE_LIFETIME.as_secs());
+        assert_eq!(refusals.by_source.len(), 1);
+    }
+
+    #[test]
+    fn addresses_in_one_ipv6_64_share_a_budget() {
+        let mut refusals = Refusals::default();
+        for host in 0..PAIR_FAILURE_LIMIT {
+            let host = u16::try_from(host).expect("small");
+            let address = Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, host);
+            refusals.refuse(IpAddr::V6(address), 1_000);
+        }
+        let same_64 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0xffff, 0, 0, 1));
+        let next_64 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 2, 0, 0, 0, 1));
+        assert!(refusals.throttled(same_64, 1_000));
+        assert!(!refusals.throttled(next_64, 1_000));
+    }
+
+    #[test]
+    fn an_ipv4_mapped_address_counts_as_its_ipv4_source() {
+        let mut refusals = Refusals::default();
+        for _ in 0..PAIR_FAILURE_LIMIT {
+            refusals.refuse(peer(1), 1_000);
+        }
+        let mapped = IpAddr::V6(Ipv4Addr::new(100, 64, 0, 1).to_ipv6_mapped());
+        assert!(refusals.throttled(mapped, 1_000));
+    }
+
+    /// The bound the pairing doc states: every refusal the total allows in a code's
+    /// lifetime, all spent on one code, finds it with odds under one in ten billion.
+    #[test]
+    fn the_total_limit_leaves_a_code_unguessable_within_its_lifetime() {
+        let alphabet = f64::from(u32::try_from(CODE_ALPHABET.len()).expect("small"));
+        let codes = alphabet.powi(i32::try_from(CODE_LEN).expect("small"));
+        let guesses = f64::from(u32::try_from(PAIR_FAILURE_TOTAL).expect("small"));
+        assert!(guesses / codes < 1e-10, "{}", guesses / codes);
     }
 
     #[test]
@@ -650,7 +781,7 @@ mod tests {
             let racers: Vec<_> = (0..PAIR_FAILURE_LIMIT * 3)
                 .map(|_| {
                     let store = store.clone();
-                    scope.spawn(move || store.trade("NOTACODE00", "x", None).expect("reads"))
+                    scope.spawn(move || refuse(&store, peer(1)))
                 })
                 .collect();
             racers
@@ -698,7 +829,7 @@ mod tests {
         let id = store.provision("phone", "old").expect("provisions");
         let code = store.mint_code().expect("mints");
         let new = store
-            .redeem(&code, "other", Some("old"))
+            .redeem(&code, "other", Some("old"), HERE)
             .expect("reads")
             .expect("a token");
         let listed = store.list().expect("lists");
@@ -720,7 +851,7 @@ mod tests {
             .expect("provisions");
         let code = store.mint_code().expect("mints");
         let redeemed = store
-            .redeem(&code, "phone", None)
+            .redeem(&code, "phone", None, HERE)
             .expect("reads")
             .expect("a token");
         assert!(store.admit(&redeemed).is_some());

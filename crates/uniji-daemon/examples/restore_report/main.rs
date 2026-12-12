@@ -26,7 +26,7 @@ async fn main() -> Result<()> {
     let tally = logged::Tally::default();
     tracing::subscriber::set_global_default(tally.clone())?;
 
-    let restored = uniji_daemon::restore::restore(&dir).await;
+    let mut restored = uniji_daemon::restore::restore(&dir).await;
     let adapters: BTreeSet<String> = restored
         .sessions
         .values()
@@ -39,7 +39,8 @@ async fn main() -> Result<()> {
             .map(|adapter| (adapter, failing_runner()))
             .collect(),
     );
-    let ids: Vec<String> = restored.sessions.keys().cloned().collect();
+    let mut ids: Vec<String> = restored.sessions.keys().cloned().collect();
+    ids.extend(restored.seed_subagents(&state));
     let sequences = restored.sequences;
     state.sessions.lock().await.extend(restored.sessions);
 

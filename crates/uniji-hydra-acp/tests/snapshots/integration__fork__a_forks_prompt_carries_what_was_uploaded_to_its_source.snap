@@ -1,0 +1,10 @@
+---
+source: crates/uniji-hydra-acp/tests/fork.rs
+---
+[
+  {
+    "type": "image",
+    "data": "cG5n",
+    "mimeType": "image/png"
+  }
+]

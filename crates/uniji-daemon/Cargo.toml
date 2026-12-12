@@ -8,10 +8,10 @@ license.workspace = true
 publish = false
 description = "A daemon that runs ACP agents under adapter hosts and serves the Uniji protocol to clients over a Unix socket and WebSocket"
 repository = "https://github.com/non-identifie/uniji"
-readme = "README.md"
+readme = false
 keywords = ["acp", "agent", "daemon", "json-rpc", "websocket"]
 categories = ["network-programming", "asynchronous"]
-include = ["src/**/*.rs", "schema/*.json", "tests/**/*.rs", "tests/**/*.json", "tests/**/*.jsonl", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["src/**/*.rs", "schema/*.json", "tests/**/*.rs", "tests/**/*.json", "tests/**/*.jsonl", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [lib]
 name = "uniji_daemon"
@@ -34,7 +34,7 @@ uniji-protocol = { workspace = true }
 uniji-server = { workspace = true }
 uniji-usage = { workspace = true }
 semver = { workspace = true }
-agent-client-protocol = { workspace = true, features = ["unstable_auth_status", "unstable_session_archive", "unstable_session_fork", "unstable_session_options"] }
+agent-client-protocol = { workspace = true, features = ["unstable_session_archive", "unstable_session_fork", "unstable_session_options"] }
 agent-client-protocol-conductor = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "fs", "process", "time", "signal"] }
 tokio-tungstenite = { workspace = true }
@@ -88,7 +88,7 @@ required-features = ["testing"]
 
 [lints.rust]
 unsafe_code = "forbid"
-missing_docs = "warn"
+missing_docs = "deny"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
 

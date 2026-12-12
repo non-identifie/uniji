@@ -32,6 +32,7 @@ fn header(session_id: &str, label_n: u64) -> String {
         scripted: false,
         unattended: false,
         parent: None,
+        subagent: false,
     }))
 }
 

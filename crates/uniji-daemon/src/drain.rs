@@ -44,7 +44,7 @@ impl Drains {
     }
 }
 
-/// Lets the adopted host at `socket`, retiring in the registry, finish what its
+/// Lets the host at `socket`, retiring in the registry, finish what its
 /// sessions have in flight, putting each to sleep as its work ends, then stops it.
 pub(crate) fn retire(state: &Arc<SharedState>, adapter: String, generation: u64, socket: PathBuf) {
     let state = state.clone();
@@ -68,8 +68,8 @@ pub(crate) fn retire(state: &Arc<SharedState>, adapter: String, generation: u64,
 }
 
 /// Unbinds each session bound to `adapter`'s connection `generation` with no
-/// turn or question in flight, under one lock so no prompt starts a turn in
-/// between; returns them and how many stay bound.
+/// turn, question or background work in flight, under one lock so no prompt
+/// starts a turn in between; returns them and how many stay bound.
 async fn sleep_idle(state: &SharedState, adapter: &str, generation: u64) -> (Vec<String>, usize) {
     let mut sessions = state.sessions.lock().await;
     let mut slept = Vec::new();
@@ -82,7 +82,8 @@ async fn sleep_idle(state: &SharedState, adapter: &str, generation: u64) -> (Vec
             .turn
             .as_ref()
             .is_some_and(crate::state::TurnControl::is_running)
-            || state.has_pending_asks(session_id);
+            || state.has_pending_asks(session_id)
+            || entry.async_tasks.background().is_some();
         if busy {
             bound += 1;
         } else {

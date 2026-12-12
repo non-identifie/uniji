@@ -1,0 +1,10 @@
+---
+source: crates/uniji-hydra-acp/tests/fork.rs
+---
+[
+  {
+    "sessionId": "hydra_session_1",
+    "mode": "synthesis",
+    "cwd": "/elsewhere"
+  }
+]

@@ -60,10 +60,13 @@ struct Delivery {
 }
 
 #[derive(JsonSchema)]
+#[serde(rename_all = "camelCase")]
 struct FileLink {
     start: u32,
     end: u32,
     uri: String,
+    /// Absent on a link to a text file, and on every link a build before it wrote.
+    mime_type: Option<String>,
     line: Option<u32>,
     heading: Option<String>,
 }

@@ -42,8 +42,7 @@ use agent_client_protocol::{Agent, Client, ConnectTo, ConnectionTo, UntypedMessa
 use anyhow::{Result, anyhow, bail};
 use futures::future::BoxFuture;
 use tokio::sync::{broadcast, watch};
-use uniji_protocol::entry::EntryId;
-use uniji_protocol::entry::{self, v2};
+use uniji_protocol::entry::{self, EntryId, v2};
 
 pub use crate::fork::cut_reader_packages;
 pub use crate::fork_fixture::ForkFixture;
@@ -74,10 +73,10 @@ pub(crate) const IDENTITY_VARS: [&str; 6] = [
     "GIT_COMMITTER_DATE",
 ];
 
-/// The capabilities the daemon declares to every adapter at `initialize`.
+/// The capabilities the daemon declares at `initialize` to an adapter its command does not name.
 #[must_use]
 pub fn client_capabilities() -> agent_client_protocol::v1::schema::ClientCapabilities {
-    crate::acp::client_capabilities()
+    crate::acp::client_capabilities(None)
 }
 
 /// The only way a test spawns `git`: an inherited `GIT_DIR` outranks `-C`, so an
@@ -100,7 +99,7 @@ pub const CHUNKS: [&str; 3] = ["hello", " from ", "the stub"];
 
 /// A long unbreakable token for the transcript's wrapping invariant.
 pub(crate) const LONG_TOKEN: &str =
-    "/Users/someone/Code/a-project/with/a/very/deeply/nested/path/that/never/breaks/main.rs";
+    "/Users/demo/Code/a-project/with/a/very/deeply/nested/path/that/never/breaks/main.rs";
 
 /// The tool call every plain stub raises after streaming [`CHUNKS`], and what
 /// it completes with — a real call for a client to render, not a mock one.
@@ -211,7 +210,7 @@ fn list_stress_answers_briefly(prompt: &str) -> bool {
 pub(crate) const WIDE_TOOL_OUTPUT: &str = concat!(
     "     1\tuse std::collections::HashMap; // the first line is already wider than a phone column, deliberately\n",
     "     2\tpub fn resolve(paths: &HashMap<String, String>, key: &str) -> Option<String> { paths.get(key).cloned() }\n",
-    "     3\t// /Users/someone/Code/a-project/with/a/very/deeply/nested/path/that/never/breaks/main.rs\n",
+    "     3\t// /Users/demo/Code/a-project/with/a/very/deeply/nested/path/that/never/breaks/main.rs\n",
     "     4\tpub struct AVeryLongTypeNameThatWillNotWrapBecauseItIsOneToken<AndAGenericParameter> { field: AndAGenericParameter }\n",
     "     5\t}\n"
 );
@@ -292,6 +291,21 @@ impl Wake {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A wake that keeps speaking to the agent this one speaks to now, whichever
+    /// agent mints a session next.
+    #[must_use]
+    pub fn pinned(&self) -> Self {
+        let peer = self
+            .peer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        Self {
+            peer: Arc::new(std::sync::Mutex::new(peer)),
+            ..self.clone()
+        }
     }
 
     /// The `_session/async_task/stop` requests the stub has received.
@@ -4193,6 +4207,7 @@ impl HostedStub {
                 .expect("a nonblocking listener");
             listener
         });
+        let socket_file = crate::host::relay::SocketFile::of(&socket);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -4213,7 +4228,11 @@ impl HostedStub {
             ) else {
                 return;
             };
-            let listeners = crate::host::relay::HostListeners { daemon, status };
+            let listeners = crate::host::relay::HostListeners {
+                daemon,
+                status,
+                socket: socket_file,
+            };
             let (to_adapter, agent_in) = tokio::io::duplex(1 << 16);
             let (agent_out, from_adapter) = tokio::io::duplex(1 << 16);
             started.fetch_add(1, Ordering::SeqCst);
@@ -4241,6 +4260,7 @@ impl HostedStub {
             let timing = crate::host::relay::RelayTiming {
                 first_attach: std::time::Duration::from_secs(60),
                 idle: std::time::Duration::from_secs(60),
+                socket_check: crate::host::relay::SOCKET_CHECK,
                 replay_cap: kit
                     .replay_cap
                     .unwrap_or(crate::host::replay::REPLAY_CAP_BYTES),
@@ -4275,183 +4295,8 @@ impl HostedStub {
     }
 }
 
-/// A host on another wire version that speaks only the frames frozen across
-/// versions: it answers `_sh.uniji/attach`, replays the turn ends it holds on
-/// `_sh.uniji/resume`, and pushes later ones, on a runtime of its own as
-/// [`HostedStub`] has.
-#[derive(Debug)]
-pub struct ForeignHost {
-    socket: PathBuf,
-    ended: Arc<std::sync::Mutex<Vec<String>>>,
-    live: tokio::sync::broadcast::Sender<String>,
-    other_frames: Arc<AtomicUsize>,
-    _runtime: tokio::runtime::Runtime,
-}
-
-impl ForeignHost {
-    /// # Panics
-    ///
-    /// If the host's runtime or socket cannot be made.
-    #[must_use]
-    // A fixture for tests, where a host that cannot bind is a broken test; `# Panics` says so.
-    #[allow(clippy::expect_used)]
-    pub fn start(
-        hosts_dir: &Path,
-        adapter: &str,
-        generation: u64,
-        wire_version: u32,
-        turns: Vec<String>,
-        asking: Vec<String>,
-    ) -> Self {
-        std::fs::create_dir_all(hosts_dir).expect("the hosts dir");
-        let socket = crate::hosted::host_paths(hosts_dir, adapter, generation).socket;
-        let _ = std::fs::remove_file(&socket);
-        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("the host binds");
-        listener
-            .set_nonblocking(true)
-            .expect("a nonblocking listener");
-        let attached = crate::host::attach::Attached {
-            wire_version,
-            adapter: adapter.to_string(),
-            generation,
-            command: Vec::new(),
-            sessions: turns.clone(),
-            turns,
-            unprompted: Vec::new(),
-            cancelled: Vec::new(),
-            asking,
-            overflowed: false,
-        };
-        let ended = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (live, _) = tokio::sync::broadcast::channel(16);
-        let other_frames = Arc::new(AtomicUsize::new(0));
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("the host's runtime");
-        let peer = ForeignPeer {
-            attached,
-            ended: ended.clone(),
-            live: live.clone(),
-            other_frames: other_frames.clone(),
-        };
-        runtime.spawn(async move {
-            let Ok(listener) = tokio::net::UnixListener::from_std(listener) else {
-                return;
-            };
-            while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(peer.clone().serve(stream));
-            }
-        });
-        Self {
-            socket,
-            ended,
-            live,
-            other_frames,
-            _runtime: runtime,
-        }
-    }
-
-    /// The socket a daemon attaches to.
-    #[must_use]
-    pub fn socket(&self) -> &Path {
-        &self.socket
-    }
-
-    /// Ends `acp_session_id`'s turn. Its end stays held and listed in `turns`,
-    /// as a host keeps an end nobody acknowledged.
-    pub fn end_turn(&self, acp_session_id: &str) {
-        self.ended
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(acp_session_id.to_string());
-        let _ = self.live.send(turn_ended(acp_session_id));
-    }
-
-    /// Asks a person something on `acp_session_id`, as an agent mid-turn would.
-    pub fn ask(&self, acp_session_id: &str) {
-        let request = serde_json::json!({
-            "jsonrpc": "2.0", "id": "ask-1", "method": "session/request_permission",
-            "params": {"sessionId": acp_session_id},
-        });
-        let _ = self.live.send(format!(
-            "{request}
-"
-        ));
-    }
-
-    /// Frames other than `_sh.uniji/attach` and `_sh.uniji/resume`.
-    #[must_use]
-    pub fn frames_beyond_the_handshake(&self) -> usize {
-        self.other_frames.load(Ordering::SeqCst)
-    }
-}
-
-fn turn_ended(acp_session_id: &str) -> String {
-    let frame = serde_json::json!({
-        "jsonrpc": "2.0", "method": crate::host::attach::TURN_ENDED_METHOD,
-        "params": {"sessionId": acp_session_id, "stopReason": "end_turn"},
-    });
-    format!(
-        "{frame}
-"
-    )
-}
-
-#[derive(Clone)]
-struct ForeignPeer {
-    attached: crate::host::attach::Attached,
-    ended: Arc<std::sync::Mutex<Vec<String>>>,
-    live: tokio::sync::broadcast::Sender<String>,
-    other_frames: Arc<AtomicUsize>,
-}
-
-impl ForeignPeer {
-    async fn serve(self, stream: tokio::net::UnixStream) {
-        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
-
-        let mut pushed_lines = self.live.subscribe();
-        let (read, mut write) = stream.into_split();
-        let mut lines = tokio::io::BufReader::new(read).lines();
-        loop {
-            let out = tokio::select! {
-                line = lines.next_line() => {
-                    let Ok(Some(line)) = line else { return };
-                    self.answer(&line)
-                }
-                pushed = pushed_lines.recv() => match pushed {
-                    Ok(line) => line,
-                    Err(_) => return,
-                },
-            };
-            if write.write_all(out.as_bytes()).await.is_err() {
-                return;
-            }
-        }
-    }
-
-    fn answer(&self, line: &str) -> String {
-        let frame: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
-        if frame["method"] == crate::host::attach::ATTACH_METHOD {
-            let result = serde_json::to_value(&self.attached).unwrap_or_default();
-            let answer = serde_json::json!({"jsonrpc": "2.0", "id": frame["id"], "result": result});
-            return format!(
-                "{answer}
-"
-            );
-        }
-        if frame["method"] == crate::host::attach::RESUME_METHOD {
-            return self
-                .ended
-                .lock()
-                .map(|ended| ended.iter().map(|acp| turn_ended(acp)).collect())
-                .unwrap_or_default();
-        }
-        self.other_frames.fetch_add(1, Ordering::SeqCst);
-        String::new()
-    }
-}
+mod foreign_host;
+pub use foreign_host::ForeignHost;
 
 /// What a hosted stub is built with.
 #[derive(Clone, Debug, Default)]
@@ -4524,6 +4369,7 @@ pub async fn boot_restored_declaring(
         harness_keeping_tokens_declaring(sessions_dir.to_path_buf(), adapters, specs);
     state.adapters.seed_generations(&restored.generations);
     *state.sessions.lock().await = restored.sessions;
+    state.subagents.seed(restored.subagents);
     state
         .next_label
         .store(restored.next_label, Ordering::SeqCst);
@@ -5145,7 +4991,8 @@ pub fn harness_keeping_tokens(
     harness_keeping_tokens_declaring(sessions_dir, adapters, specs)
 }
 
-fn harness_keeping_tokens_declaring(
+/// [`harness_keeping_tokens`], with the adapters declared as `specs` says.
+pub fn harness_keeping_tokens_declaring(
     sessions_dir: PathBuf,
     adapters: Vec<(String, AdapterRunner)>,
     specs: Vec<uniji_protocol::initialize::AdvertisedAgent>,

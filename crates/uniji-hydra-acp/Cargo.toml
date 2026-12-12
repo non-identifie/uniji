@@ -1,0 +1,72 @@
+[package]
+autotests = false
+name = "uniji-hydra-acp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "A Uniji protocol server in front of a hydra-acp daemon"
+repository = "https://github.com/non-identifie/uniji"
+readme = false
+keywords = ["acp", "agent", "translator", "websocket"]
+categories = ["network-programming", "asynchronous"]
+include = ["src/**/*.rs", "src/snapshots/*.snap", "tests/**/*.rs", "tests/snapshots/*.snap", "examples/*.rs", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[lib]
+name = "uniji_hydra_acp"
+path = "src/lib.rs"
+
+[features]
+# Exposes `testing::FakeHydra`, a scripted hydra-acp daemon, to tests.
+testing = []
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[[example]]
+name = "hydra-harness"
+required-features = ["testing"]
+
+[dependencies]
+uniji-protocol = { workspace = true }
+uniji-server = { workspace = true }
+agent-client-protocol = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-webpki-roots"] }
+# hydra's REST list, on the TLS stack above: no client crate the graph lacked
+#.
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = { workspace = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+jiff = { workspace = true }
+data-encoding = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+insta = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util", "io-std", "io-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+cargo_common_metadata = "warn"
+exhaustive_enums = "warn"
+unwrap_used = "warn"
+expect_used = "warn"

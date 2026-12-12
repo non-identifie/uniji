@@ -1,0 +1,20 @@
+---
+source: crates/uniji-hydra-acp/tests/acp_items.rs
+---
+[
+  {
+    "sessionUpdate": "compaction_update",
+    "compactionId": "cmp_1",
+    "status": "completed",
+    "summary": [
+      {
+        "type": "text",
+        "text": "Kept "
+      },
+      {
+        "type": "text",
+        "text": "the plan."
+      }
+    ]
+  }
+]

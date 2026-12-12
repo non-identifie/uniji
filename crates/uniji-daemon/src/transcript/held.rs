@@ -228,11 +228,12 @@ pub(crate) fn watch(state: &Arc<SharedState>) {
 /// check and the release.
 pub(crate) async fn release_idle(state: &SharedState, idle: Duration) -> usize {
     let sessions = state.sessions.lock().await;
-    sessions
+    let released = sessions
         .values()
         .filter(|entry| entry.prompt_tx.is_none() && entry.turn.is_none())
         .filter(|entry| entry.transcript.release_if_idle(idle))
-        .count()
+        .count();
+    released + state.subagents.release_idle(idle)
 }
 
 /// Sessions whose transcript is in memory: read back since the last release,

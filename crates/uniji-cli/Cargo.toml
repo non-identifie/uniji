@@ -8,10 +8,10 @@ license.workspace = true
 publish = false
 description = "The Uniji command line: what the arguments mean and which client they reach, with the seam a build links extensions through"
 repository = "https://github.com/non-identifie/uniji"
-readme = "README.md"
+readme = false
 keywords = ["uniji", "cli", "acp", "agent"]
 categories = ["command-line-utilities"]
-include = ["src/**/*.rs", "tests/**/*.rs", "tests/fixtures/**/*.json", "schema/**/*.json", "build.rs", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["src/**/*.rs", "tests/**/*.rs", "tests/fixtures/**/*.json", "schema/**/*.json", "build.rs", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [lib]
 name = "uniji_cli"
@@ -34,6 +34,7 @@ tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "io-st
 clap = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
+getrandom = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 rmcp = { version = "3.8", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
 tower-service = "0.3"
@@ -66,7 +67,7 @@ uniji-daemon = { workspace = true, features = ["testing"] }
 
 [lints.rust]
 unsafe_code = "forbid"
-missing_docs = "warn"
+missing_docs = "deny"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
 

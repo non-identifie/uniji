@@ -42,7 +42,7 @@ mod tests {
     }
 
     fn refused(result: Result<(), RpcError>) -> bool {
-        result.is_err_and(|error| error.code == error_code::REWIND_UNSUPPORTED)
+        result.is_err_and(|error| error.is_rewind_unsupported())
     }
 
     #[test]

@@ -7,6 +7,13 @@
 //! shares this part. [`daemon::connect_or_spawn`] is the entry point, and
 //! [`backends::Connectors`] reaches the backends the configuration declares.
 //!
+//! [`merge::Merge`] holds several backends' connections and merges their session
+//! lists, and the one session a client has open; [`transcript::Transcript`] reads a
+//! transcript one entry at a time, so an entry that does not decode costs that
+//! entry only. The crate knows no translator: a binary hands in one connector per
+//! backend kind. Drawing is the client's own, as in `uniji-tui`, and answering is a
+//! server's, as in `uniji-daemon`.
+//!
 //! # Example
 //!
 //! A [`DaemonWriter`] mints request ids and writes one JSON line per request

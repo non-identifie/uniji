@@ -9,6 +9,12 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
+/// The `data.reason` of a refusal for a capability the session lacks.
+pub(crate) mod capability_reason {
+    pub(crate) const FORK: &str = "forkUnsupported";
+    pub(crate) const REWIND: &str = "rewindUnsupported";
+}
+
 /// The only JSON-RPC version the protocol speaks.
 pub const JSONRPC_VERSION: &str = "2.0";
 
@@ -55,10 +61,6 @@ pub mod error_code {
     /// The elicitation `_sh.uniji/elicitation/respond` names is not pending: never raised, already
     /// answered, or resolved as cancelled.
     pub const UNKNOWN_ELICITATION: i64 = -31013;
-    /// `_sh.uniji/session/rewind` asked a session for a mode its `capabilities.rewind` does not list.
-    pub const REWIND_UNSUPPORTED: i64 = -31018;
-    /// `session/fork` asked a session its `capabilities.fork` does not let fork that way.
-    pub const FORK_UNSUPPORTED: i64 = -31019;
     /// The session is at work, and the method needs it between turns.
     pub const TURN_RUNNING: i64 = -31020;
 }
@@ -163,7 +165,7 @@ impl RpcError {
         self
     }
 
-    fn with_reason(mut self, reason: &str) -> Self {
+    pub(crate) fn with_reason(mut self, reason: &str) -> Self {
         self.data = Some(serde_json::json!({ "reason": reason }));
         self
     }
@@ -217,6 +219,13 @@ impl RpcError {
             .with_reason("cannotRun")
             .with_member("name", name)
             .with_optional("detail", detail)
+    }
+
+    /// `-31004`, reason `notConfigured`: the server's configuration declares no agent `name`.
+    pub fn not_configured(name: &str, message: impl Into<String>) -> Self {
+        Self::new(error_code::AGENT_UNAVAILABLE, message)
+            .with_reason("notConfigured")
+            .with_member("name", name)
     }
 
     /// `-31004`, reason `noProvider`: nothing can run the agent asked for.
@@ -569,12 +578,22 @@ impl RpcError {
         .with_reason("steeringUnsupported")
     }
 
-    /// `-31019`: the session cannot fork that way, saying `why`.
+    /// `-32602`, reason `forkUnsupported`: the session cannot fork that way, saying `why`.
     pub fn fork_unsupported(session_id: &str, why: &str) -> Self {
-        Self::new(
-            error_code::FORK_UNSUPPORTED,
-            format!("session {session_id} cannot fork: {why}"),
-        )
+        Self::invalid_params(format!("session {session_id} cannot fork: {why}"))
+            .with_reason(capability_reason::FORK)
+    }
+
+    /// Whether this is [`Self::fork_unsupported`]'s refusal.
+    #[must_use]
+    pub fn is_fork_unsupported(&self) -> bool {
+        self.code == error_code::INVALID_PARAMS && self.reason() == Some(capability_reason::FORK)
+    }
+
+    /// Whether this is [`crate::session::rewind_unsupported`]'s refusal.
+    #[must_use]
+    pub fn is_rewind_unsupported(&self) -> bool {
+        self.code == error_code::INVALID_PARAMS && self.reason() == Some(capability_reason::REWIND)
     }
 
     /// `-31011`: the path will not be listed. Echoes it as sent, and says nothing else.

@@ -9,7 +9,6 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use tokio::io::AsyncWrite;
-use uniji_protocol::initialize::AdvertisedAgent;
 
 use crate::{print, terminal};
 
@@ -91,7 +90,7 @@ async fn an_ephemeral_run_prints_the_reply_and_leaves_nothing_behind() {
     );
 
     let core = uniji_daemon::ephemeral::serve_under(
-        vec![AdvertisedAgent::new("tape", command)],
+        vec![uniji_config::DeclaredAdapter::new("tape", command)],
         uniji_daemon::session_meta::SessionMeta::default(),
         &uniji_daemon::adapter_env::AdapterEnv::default(),
         data_dir.path(),

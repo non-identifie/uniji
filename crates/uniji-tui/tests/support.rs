@@ -10,8 +10,18 @@ use ratatui::layout::Size;
 use serde_json::{Value, json};
 
 use uniji_client::merge::{ListState, MergedSession, SessionKey};
+use uniji_config::DeclaredAdapter;
+use uniji_protocol::initialize::AdvertisedAgent;
 use uniji_tui::sessions::Reading;
 use uniji_tui::{Capabilities, Client, LOCAL, Shell};
+
+/// What a client asks for when the daemon was started on `specs`.
+pub(crate) fn declared(specs: &[AdvertisedAgent]) -> Vec<DeclaredAdapter> {
+    specs
+        .iter()
+        .map(|spec| DeclaredAdapter::new(spec.name.clone(), spec.command.clone()))
+        .collect()
+}
 
 pub(crate) const NOW: u64 = 1_800_000_000_000;
 pub(crate) const MINUTE: u64 = 60_000;

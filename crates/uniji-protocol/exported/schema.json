@@ -1165,6 +1165,13 @@
             "null"
           ]
         },
+        "mimeType": {
+          "description": "The type read from the file's bytes, on a `uniji://media/` link; absent on a\n`uniji://file/` one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "start": {
           "description": "Where the span starts.",
           "format": "uint32",
@@ -1172,7 +1179,7 @@
           "type": "integer"
         },
         "uri": {
-          "description": "The file's `uniji://file/` address, of its canonical path.",
+          "description": "The file's `uniji://file/` address, of its canonical path, when it is text; its\n`uniji://media/` address otherwise.",
           "type": "string"
         }
       },
@@ -2792,6 +2799,13 @@
             "null"
           ]
         },
+        "parent": {
+          "description": "The session whose agent started this one; absent when none did, as for a fork.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "promptCapabilities": {
           "$ref": "acp.json#/$defs/PromptCapabilities",
           "description": "Grants nothing while no agent is bound, for the reason\n[`Self::capabilities`] is empty then."
@@ -2809,6 +2823,10 @@
         "state": {
           "$ref": "#/$defs/SessionState",
           "description": "The session's state, never null; absent on a pushed row whose server does not know the\nturn state of a session with an agent bound, and only there. The protocol specification's\n*Session state* page states the rules."
+        },
+        "subagent": {
+          "description": "An agent's own sub-agent: listed while it runs or needs its reader, and taking no prompt,\nmark or archive. Absent when false.",
+          "type": "boolean"
         },
         "turnStartedAt": {
           "description": "When the running turn started, in Unix epoch milliseconds.",
@@ -2974,13 +2992,10 @@
             "null"
           ]
         },
-        "prompt": {
-          "description": "The session's first prompt, accepted before `session/new` is answered,\nso a client gone by then still has it sent.",
-          "items": {
-            "$ref": "acp.json#/$defs/ContentBlock"
-          },
+        "parent": {
+          "description": "The session this one is started from; refused when the daemon holds no such session.",
           "type": [
-            "array",
+            "string",
             "null"
           ]
         },

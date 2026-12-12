@@ -3,6 +3,11 @@
 
 use serde::{Deserialize, Serialize};
 
+/// An agent composes its Uniji session id as `<UNIJI_ADAPTER>:<UNIJI_GENERATION>:<its ACP id>`,
+/// from these two variables in its environment.
+pub(crate) const ADAPTER_ENV: &str = "UNIJI_ADAPTER";
+pub(crate) const GENERATION_ENV: &str = "UNIJI_GENERATION";
+
 pub(crate) const ATTACH_METHOD: &str = "_sh.uniji/attach";
 pub(crate) const HOST_WIRE_VERSION: u32 = 3;
 pub(crate) const ATTACH_ID: &str = "uniji-attach";

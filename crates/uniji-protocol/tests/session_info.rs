@@ -40,6 +40,8 @@ fn summary_at(activity: Option<u64>) -> SessionInfo {
             mark: SessionMark::Unmarked,
             needs_user: None,
             unattended: false,
+            parent: None,
+            subagent: false,
         },
         extensions: serde_json::Map::new(),
     }
@@ -68,7 +70,7 @@ fn summary_with_session_info() -> SessionInfo {
                 branch: Some("feat/x".to_string()),
                 dirty: Some(true),
                 worktree: Some(WorktreeKind::Managed),
-                main_checkout: Some("/Users/someone/Code/app".to_string()),
+                main_checkout: Some("/Users/demo/Code/app".to_string()),
                 base: Some(Tracking {
                     reference: "main".to_string(),
                     ahead: Some(3),
@@ -114,7 +116,7 @@ fn session_info_travels_under_its_wire_names() {
         value["_meta"]["sh.uniji/session"]["checkout"],
         json!({
             "isGit": true, "repo": "app", "branch": "feat/x", "dirty": true, "worktree": "managed",
-            "mainCheckout": "/Users/someone/Code/app",
+            "mainCheckout": "/Users/demo/Code/app",
             "base": {"ref": "main", "ahead": 3, "behind": 0},
             "upstream": {"ref": "origin/feat/x", "ahead": null, "behind": null},
         })

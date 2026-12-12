@@ -300,6 +300,7 @@ async fn a_config_change_carries_the_seq_its_record_landed_under() {
             if let Ok(SequencedEvent {
                 event: Event::SessionConfigChanged(params),
                 seq,
+                ..
             }) = events.recv().await
                 && params.session_id == created.session_id.to_string()
                 && current(&params.config_options) == MODES[1].0
@@ -421,8 +422,9 @@ async fn a_value_type_v1_cannot_spell_reaches_the_agent() {
 
     assert_eq!(error.code, uniji_protocol::error_code::INVALID_PARAMS);
     assert!(
-        error.message.contains("_vendor_number") && error.message.contains("\"acp-1\""),
-        "the refusal quotes the request as the agent received it; got {:?}",
+        error.message.contains("SessionConfigOptionValue")
+            && error.message.contains("\"deserialization\""),
+        "the refusal is the agent failing to decode the value; got {:?}",
         error.message
     );
 }

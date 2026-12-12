@@ -853,6 +853,8 @@ mod tests {
                 mark: crate::session::SessionMark::Unmarked,
                 needs_user: None,
                 unattended: false,
+                parent: None,
+                subagent: false,
             },
             extensions: serde_json::Map::new(),
         }

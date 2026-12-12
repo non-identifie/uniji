@@ -97,6 +97,11 @@ a notification or an enum member; making an optional field required; changing
 a field's type or meaning; adding a member to an enum with no fallback. A
 rename forced by an ACP clash is one too, and is made all the same.
 
+A refusal that moves to another code and `data.reason` is not a break: the
+request was refused before and is refused after, and only what a person is
+told changes ([errors.md](./errors.md#who-an-error-is-for)). It is listed in
+the changelog and moves the patch.
+
 ## Open and closed enums
 
 Every enum whose values come from ACP or an agent is widened by
@@ -157,3 +162,10 @@ one: when an ACP release renames a method, member or value the protocol
 carries, taking it moves the minor under 0.x and the major from 1.0.0. Each
 break and addition is listed by version in the protocol changelog
 ([CHANGELOG.md](./CHANGELOG.md)).
+
+A break is judged by the peers it fails, not by the schema alone. Removing a
+member a client sends only under a capability, together with that capability,
+fails no peer, since no conforming client sends it once the capability is
+gone. `crates/uniji-protocol/tests/wire_break.rs` cannot tell, so such a removal
+is named in its `NOT_BREAKS` with why, and the entry is deleted once the
+exported snapshot no longer holds the member.

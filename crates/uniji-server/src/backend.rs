@@ -4,15 +4,16 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::Value;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use uniji_protocol::account::AccountListResponse;
 use uniji_protocol::directory::ListDirectoryRequest;
 use uniji_protocol::elicitation::RespondElicitationRequest;
-use uniji_protocol::envelope::RpcError;
+use uniji_protocol::envelope::{Envelope, RpcError};
 use uniji_protocol::event::Event;
 use uniji_protocol::file::{FetchFileRequest, UploadFileRequest};
 use uniji_protocol::initialize::{
-    AdvertisedAgent, AgentCapabilities, Implementation, PushCapability, UpstreamCapability,
+    AccountsCapability, AdvertisedAgent, AgentCapabilities, Implementation, InitializeRequest,
+    PushCapability, UpstreamCapability,
 };
 use uniji_protocol::permission::RespondPermissionRequest;
 use uniji_protocol::prompt::{
@@ -20,7 +21,7 @@ use uniji_protocol::prompt::{
     PromptRequest,
 };
 use uniji_protocol::push::{ClientPresenceNotification, PushRegisterRequest};
-use uniji_protocol::sequence::Seq;
+use uniji_protocol::sequence::{Seq, Topic};
 use uniji_protocol::session::{
     ArchiveSessionRequest, CloseSessionRequest, CloseSessionResponse, DeleteSessionRequest,
     ForkCapability, ForkSessionRequest, ListSessionsRequest, MarkReadRequest, NewSessionRequest,
@@ -30,6 +31,7 @@ use uniji_protocol::session::{
 use uniji_protocol::session_options::{SessionOptionsRequest, SetSessionConfigOptionRequest};
 
 use crate::questions::Pending;
+use crate::serve::Origin;
 use crate::snapshot::SnapshotHold;
 use crate::submissions::Submissions;
 
@@ -115,6 +117,15 @@ impl Withdraw {
 /// An event as a backend emits it, with the sequence number it carries, if any.
 pub type Emitted = (Event, Option<Seq>);
 
+/// A notification for one connection alone, as [`Backend::notices`] hands it on.
+#[derive(Debug)]
+pub struct Notice {
+    /// What the connection is sent.
+    pub envelope: Envelope,
+    /// Fired once the notice is queued on the connection.
+    pub taken: Option<oneshot::Sender<()>>,
+}
+
 /// A verb the backend has no equivalent for.
 pub fn not_served(name: &str) -> impl Future<Output = Reply> + Send + use<> {
     std::future::ready(Err(RpcError::method_not_found(name)))
@@ -158,6 +169,7 @@ impl LiveEvents {
                 Ok(Numbered {
                     number: *number,
                     emitted,
+                    via: None,
                 })
             }
         }
@@ -192,11 +204,36 @@ pub struct Numbered {
     pub number: u64,
     /// The event as the backend emitted it.
     pub emitted: Emitted,
+    /// For a sub-agent's event, its root session: the event reaches every connection the root
+    /// is active on.
+    pub via: Option<String>,
 }
 
-/// What `session/resume`'s `replayFrom: {type: "start"}` sends, and the number
-/// of the last [`Numbered`] it reflects.
+/// What `session/resume` with no `replayFrom` sends, and the number of the last [`Numbered`] it
+/// reflects.
 pub type History = (Vec<Event>, u64);
+
+/// What `session/resume`'s `replayFrom: {type: "start"}` sends, and the number of the last
+/// [`Numbered`] each half reflects: a state read before the transcript reflects less.
+#[derive(Debug)]
+pub struct Replayed {
+    /// The transcript, then the session's state and usage.
+    pub events: Vec<Event>,
+    /// The last event the state and usage reflect.
+    pub state_through: u64,
+    /// The last event the transcript reflects.
+    pub transcript_through: u64,
+}
+
+impl From<History> for Replayed {
+    fn from((events, through): History) -> Self {
+        Self {
+            events,
+            state_through: through,
+            transcript_through: through,
+        }
+    }
+}
 
 /// Whatever backs a server: it answers each verb, and [`serve`](crate::serve::serve) reads the
 /// connection, frames the answers and keeps their order. A verb with a default is optional.
@@ -222,6 +259,30 @@ pub trait Backend: Send + Sync + 'static {
     fn accounts(&self, _hold: &SnapshotHold) -> impl Future<Output = AccountListResponse> + Send {
         std::future::ready(AccountListResponse::default())
     }
+    /// What `sh.uniji/accounts` declares, for a backend that advertises accounts.
+    fn accounts_capability(&self) -> AccountsCapability {
+        AccountsCapability::default()
+    }
+    /// The topics besides `accounts` a connection may subscribe to, which `initialize` declares;
+    /// none by default.
+    fn topics(&self) -> Vec<Topic> {
+        Vec::new()
+    }
+    /// The `seq` a subscription to `topic`, one of [`Backend::topics`], starts after: a snapshot
+    /// read now carries every event up to it.
+    fn topic_seq(&self, _topic: &Topic) -> Option<Seq> {
+        None
+    }
+    /// The root of `session_id` when it is a sub-agent's session: a `session/cancel` naming it
+    /// counts as the root's activity.
+    fn root_of(&self, _session_id: &str) -> Option<String> {
+        None
+    }
+    /// The number of the last [`Numbered`] the options a set-up of `session_id` answered with
+    /// reflect: its config changes numbered up to it are not heard again.
+    fn options_through(&self, _session_id: &str) -> Option<u64> {
+        None
+    }
     /// The home directory `initialize` declares, when known.
     fn home(&self) -> Option<&str>;
     /// Where a `session/new` naming no `cwd` runs, when known.
@@ -234,24 +295,104 @@ pub trait Backend: Send + Sync + 'static {
         None
     }
 
+    /// The notifications meant for `client`'s connection alone, taken once when it is greeted;
+    /// none by default.
+    fn notices(&self, _client: &Self::Client) -> Option<mpsc::UnboundedReceiver<Notice>> {
+        None
+    }
+
+    /// Work that waits until the reply to `client`'s `method`, a success or not, has been
+    /// written or has failed to be, awaited before the connection reads its next request;
+    /// none by default.
+    fn after_reply(
+        &self,
+        _client: &Self::Client,
+        _method: &str,
+        _succeeded: bool,
+    ) -> Option<impl Future<Output = ()> + Send> {
+        None::<std::future::Ready<()>>
+    }
+
+    /// Resolves when the server is stopping. Each greeted connection is then told
+    /// `_sh.uniji/server/stopping`, if it hears that topic, as the last thing it is sent, and is
+    /// closed. Never resolves by default.
+    fn stopping(&self) -> impl Future<Output = ()> + Send {
+        std::future::pending()
+    }
+
+    /// Whether `client` may send `method`, asked of every request and notification once the
+    /// connection is greeted. A refused request is answered with the error, a refused
+    /// notification is dropped, and a client that may not answer a question is asked none.
+    ///
+    /// # Errors
+    ///
+    /// The refusal a request for `method` is answered with.
+    fn admit(
+        &self,
+        _client: &Self::Client,
+        _method: &str,
+        _params: &Value,
+    ) -> Result<(), RpcError> {
+        Ok(())
+    }
+
     /// Answers a client's request for a method the protocol does not define; not served by
     /// default.
-    fn extension(&self, method: &str, _params: Value) -> impl Future<Output = Reply> + Send {
+    fn extension(
+        &self,
+        _client: &Self::Client,
+        method: &str,
+        _params: Value,
+    ) -> impl Future<Output = Reply> + Send {
         not_served(method)
     }
 
     /// Answers `_sh.uniji/push/register`; not served by default.
-    fn push_register(&self, _params: PushRegisterRequest) -> impl Future<Output = Reply> + Send {
+    fn push_register(
+        &self,
+        _client: &Self::Client,
+        _params: PushRegisterRequest,
+    ) -> impl Future<Output = Reply> + Send {
         not_served(uniji_protocol::method::PUSH_REGISTER)
     }
 
     /// Takes a client's presence notification; ignored by default.
-    fn presence(&self, _params: ClientPresenceNotification) -> impl Future<Output = ()> + Send {
+    fn presence(
+        &self,
+        _client: &Self::Client,
+        _params: ClientPresenceNotification,
+    ) -> impl Future<Output = ()> + Send {
         std::future::ready(())
     }
 
-    /// What one connection holds once `initialize` has answered, dropped with the connection.
-    fn connected(&self) -> Self::Client;
+    /// What one connection holds once its first `initialize` is accepted, dropped with the
+    /// connection.
+    ///
+    /// # Errors
+    ///
+    /// The error that `initialize` is answered with, leaving the connection ungreeted.
+    fn connected(
+        &self,
+        origin: &Origin,
+        initialize: &InitializeRequest,
+    ) -> Result<Self::Client, RpcError>;
+    /// Takes a repeated `initialize` into `client`, which is left as it was when refused.
+    ///
+    /// # Errors
+    ///
+    /// The error the repeat is answered with, leaving the previous `initialize` in effect.
+    fn reconnected(
+        &self,
+        _client: &mut Self::Client,
+        _initialize: &InitializeRequest,
+    ) -> Result<(), RpcError> {
+        Ok(())
+    }
+    /// How long one write to `client` may take before its connection is dropped; unbounded by
+    /// default.
+    fn write_within(&self, _client: &Self::Client) -> Option<std::time::Duration> {
+        None
+    }
     /// The live events a newly greeted connection hears.
     fn greet(&self) -> impl Future<Output = LiveEvents> + Send;
     /// Makes `session_id`'s history ready for [`Backend::replay`], before the live stream is
@@ -266,7 +407,7 @@ pub trait Backend: Send + Sync + 'static {
     /// # Errors
     ///
     /// The error the `session/resume` is answered with, such as an unknown session.
-    fn replay(&self, session_id: &str) -> impl Future<Output = Result<History, RpcError>> + Send;
+    fn replay(&self, session_id: &str) -> impl Future<Output = Result<Replayed, RpcError>> + Send;
     /// What a `session/resume` with no `replayFrom` sends for `session_id`, its state and usage
     /// ([`crate::replay::current`]), and the number of the last [`Numbered`] it reflects: 0 for a
     /// backend whose events are numbered as each connection hears them, whose connection counts

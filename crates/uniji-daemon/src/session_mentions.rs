@@ -9,7 +9,7 @@ use uniji_protocol::entry::{EntryBody, EntryId};
 use uniji_protocol::session_mention::SessionMention;
 
 use crate::state::SharedState;
-use crate::wikilink;
+use uniji_server::file_links::wikilink;
 
 pub(crate) struct Named {
     pub(crate) text: String,

@@ -1,6 +1,14 @@
 //! The configuration a Uniji daemon and its clients read from disk: the
-//! user's `config.toml`, the adapters it declares, and where Uniji keeps its
-//! data. None of it is on the wire.
+//! user's `config.toml`, the adapters and backends it declares, and where Uniji
+//! keeps its data.
+//!
+//! It owns the typed file and its checks ([`UserConfig`]), where each value came
+//! from ([`layers`]), the keys the file accepts, read back from its schema
+//! ([`config_keys`]), the paths of one Uniji instance ([`Instance`]) and the
+//! credentials a client keeps for the backends it connects to
+//! ([`CredentialStore`]). It reads and checks; it starts nothing and connects to
+//! nothing, and what a daemon announces from it in `initialize` is the daemon's
+//! to choose.
 //!
 //! The Rust API carries no stability promise: a release may change a type,
 //! a function or a module while `config.toml` keeps reading the same way.
@@ -28,7 +36,7 @@ mod terminal;
 mod user_config;
 
 pub use adapters::{
-    ADAPTER_ID_SEPARATOR, AdapterConfigError, NO_ADAPTER_HINT, resolve_adapters,
+    ADAPTER_ID_SEPARATOR, AdapterConfigError, DeclaredAdapter, NO_ADAPTER_HINT, resolve_adapters,
     resolve_adapters_with,
 };
 pub use backends::{BackendKind, UnknownKind, UserBackend};

@@ -49,16 +49,18 @@ impl Answer {
 pub async fn initialize(command: &str, within: Duration) -> Result<Answer> {
     let parts = shell_words::split(command).context("parsing agent command")?;
     crate::preflight::check(&parts).map_err(|message| anyhow!("{message}"))?;
-    initialize_agent(AcpAgent::new(agent_config(parts)?), within).await
+    initialize_agent(AcpAgent::new(agent_config(parts)?), Some(command), within).await
 }
 
 async fn initialize_agent(
     agent: impl ConnectTo<Client> + 'static,
+    command: Option<&str>,
     within: Duration,
 ) -> Result<Answer> {
     let handshake = Client.v1().connect_with(agent, async |cx| {
         cx.send_request(
-            InitializeRequest::new(ProtocolVersion::V1).client_capabilities(client_capabilities()),
+            InitializeRequest::new(ProtocolVersion::V1)
+                .client_capabilities(client_capabilities(command)),
         )
         .block_task()
         .await
@@ -81,7 +83,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_agent_that_answers_initialize_passes() {
-        let answer = initialize_agent(crate::testing::stub_agent("probe", None), BRIEF)
+        let answer = initialize_agent(crate::testing::stub_agent("probe", None), None, BRIEF)
             .await
             .expect("answers");
         assert_eq!(answer.sign_in, Vec::<String>::new());

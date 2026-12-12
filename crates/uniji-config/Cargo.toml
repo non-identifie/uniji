@@ -7,10 +7,10 @@ license.workspace = true
 publish = false
 description = "The configuration a Uniji daemon and its clients read from disk: the user's config.toml, its adapters and backends, and where Uniji keeps its data"
 repository = "https://github.com/non-identifie/uniji"
-readme = "README.md"
+readme = false
 keywords = ["uniji", "config", "toml", "acp", "agent"]
 categories = ["config"]
-include = ["src/**/*.rs", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["src/**/*.rs", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [dependencies]
 dirs = { workspace = true }
@@ -20,14 +20,13 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
-uniji-protocol = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
 
 [lints.rust]
 unsafe_code = "forbid"
-missing_docs = "warn"
+missing_docs = "deny"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
 

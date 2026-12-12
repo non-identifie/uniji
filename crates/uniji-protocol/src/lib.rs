@@ -1,13 +1,35 @@
 //! Wire types for the Uniji protocol, an extension of the
 //! [Agent Client Protocol](https://agentclientprotocol.com).
 //!
-//! Every message is one JSON-RPC 2.0 value per line, carried in an
-//! [`Envelope`]. A refusal is an [`RpcError`], whose `code` comes from
-//! [`error_code`].
+//! The crate owns what goes over the wire and nothing that moves it: every message is
+//! one JSON-RPC 2.0 value carried in an [`Envelope`], a refusal is an [`RpcError`]
+//! whose `code` comes from [`error_code`], and the method set is named in [`method`]
+//! and [`notification`] and typed in [`request::ClientRequest`] and [`event::Event`].
+//! Connections, transports and framing belong to `uniji-server`, reaching a daemon to
+//! `uniji-client`. The JSON Schema under `schema/` and the frames under `frames/`, one
+//! whole message each with invented values, ship with the crate.
 //!
-//! The wire is the contract. This crate's Rust API carries no stability promise:
-//! a release may change a type's fields, constructors or module while the bytes it
-//! reads and writes stay the same.
+//! # Versions
+//!
+//! This release holds wire version **0.1.1** of the Uniji protocol, the version a peer
+//! reads from `initialize` ([`initialize::protocol_version`]). The crate's version and
+//! the wire's move apart: a release that only changes the Rust API leaves the wire where
+//! it was. While both are 0.x, a break bumps the minor and anything else the patch.
+//!
+//! The wire is the contract. This crate's Rust API carries no stability promise: a
+//! release may change a type's fields, constructors or module while the bytes it reads
+//! and writes stay the same.
+//!
+//! # ACP's types
+//!
+//! The crate re-exports types of
+//! [`agent-client-protocol-schema`](https://crates.io/crates/agent-client-protocol-schema),
+//! its whole `v2` module as [`entry::v2`] among them, and they are part of its API. While
+//! ACP v2 is a draft it requires one exact version of that crate with `unstable_`
+//! features on: the types it re-exports are that version's, and another version's types,
+//! even in the same build, do not mix with them.
+//!
+//! # Example
 //!
 //! ```
 //! use uniji_protocol::Envelope;
@@ -40,6 +62,7 @@ pub mod sequence;
 pub mod session;
 pub mod session_mention;
 pub mod session_options;
+pub mod time;
 pub mod tool_call;
 pub mod update;
 pub mod version;

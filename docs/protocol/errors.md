@@ -109,7 +109,7 @@ so a client never has to guess from a message whether a person can act on it.
 
 | For | Codes |
 | --- | --- |
-| The user, by the code alone | `-32000`, `-32002`, `-32022`, `-32800`, `-31001`, `-31008`, `-31011`, `-31013`, `-31018`, `-31019`, `-31020` |
+| The user, by the code alone | `-32000`, `-32002`, `-32022`, `-32800`, `-31001`, `-31008`, `-31011`, `-31013`, `-31020` |
 | The user, by `data.reason` | `-31004`; `-32602` when it carries one |
 | A developer | `-32700`, `-32600`, `-32601`, `-32603`, `-31009`; `-32602` when it carries no `data.reason` |
 
@@ -124,6 +124,7 @@ under `-32600` are for a developer:
 | `-31004` | `unanswered` | | The request was sent and no answer came, so what it asked may have been done. Only on a method whose page gives it |
 | `-31004` | `agentFailed` | `detail?` | The agent answered, with a failure no method's page specifies as a refusal |
 | `-31004` | `cannotRun` | `name`, `detail?` | The named agent is installed wrongly or cannot start |
+| `-31004` | `notConfigured` | `name` | The server's configuration no longer declares the session's agent |
 | `-31004` | `noProvider` | | The server has no agent it can run |
 | `-32602` | `unknownAgent` | `name`, `available?` | The server offers no agent by that name |
 | `-32602` | `noDefault` | `what` (`agent`, `cwd`) | The request named none, and the server has no usable default |
@@ -144,6 +145,8 @@ under `-32600` are for a developer:
 | `-32602` | `setupBound` | `member` | The session is bound to an agent holding other `mcpServers` or `additionalDirectories` |
 | `-32602` | `uploadGone` | `name` | The server no longer holds the upload |
 | `-32602` | `steeringUnsupported` | | The session, as it is bound now, has a turn running that takes no message |
+| `-32602` | `rewindUnsupported` | | The session's `capabilities.rewind` does not list the mode asked for |
+| `-32602` | `forkUnsupported` | | The session's `capabilities.fork` is absent, or lists only `context` and the fork has no `prompt` |
 | `-32602` | `noForkPoint` | `detail?` | The session cannot be cut at the point asked for |
 | `-32602` | `answerRequired` | `key` | An elicitation's answer leaves out a required field |
 | `-32602` | `answerRefused` | `key?`, `detail?` | The server or the agent refused the answer to an elicitation, over the field `key` when it names one |
@@ -179,8 +182,8 @@ of params that decode:
 | `session/options` | An agent, a `cwd` or `additionalDirectories` that `session/new` would refuse; `additionalDirectories` other than those of the session `sessionId` names; the `sessionId` of a listed session whose set the server does not read ([session-config-options.md](./session-config-options.md#before-a-session-exists)) |
 | `tool_call/cancel`, `terminal/cancel` | A tool call or terminal that does not advertise `capabilities.cancel`, as ACP has it |
 | `session/prompt` | An empty `prompt`; a block the session's `promptCapabilities` do not grant; a `resource_link` to an upload the server no longer holds; a `_meta["sh.uniji/prompt"].sender` naming a session the server does not list; a `_meta["sh.uniji/prompt"].delivery` the server does not know; a steer to a running turn that takes no message (`steeringUnsupported`) |
-| `_sh.uniji/session/rewind` | A `messageId` that names no prompt, or one the agent cannot cut before (`noForkPoint`) |
-| `session/fork` | A `cwd` `session/new` would refuse; a non-null `cursorId`, which the server never issued; a `messageId` that names no prompt, or a point the agent cannot cut at (`noForkPoint`); a `prompt` `session/prompt` would refuse, unless it is empty; a `systemPrompt` the agent cannot apply (`systemPromptUnsupported`); servers or roots `session/new` would refuse |
+| `_sh.uniji/session/rewind` | A `mode` the session's `capabilities.rewind` does not list (`rewindUnsupported`); a `messageId` that names no prompt, or one the agent cannot cut before (`noForkPoint`) |
+| `session/fork` | A fork the session's `capabilities.fork` does not grant (`forkUnsupported`); a `cwd` `session/new` would refuse; a non-null `cursorId`, which the server never issued; a `messageId` that names no prompt, or a point the agent cannot cut at (`noForkPoint`); a `prompt` `session/prompt` would refuse, unless it is empty; a `systemPrompt` the agent cannot apply (`systemPromptUnsupported`); servers or roots `session/new` would refuse |
 | `session/resume` | A `replayFrom` cursor the server does not know; a `systemPrompt` the session's agent cannot apply (`systemPromptUnsupported`), or another than the bound agent holds (`systemPromptBound`); servers or roots `session/new` would refuse, or others than the bound agent holds (`setupBound`) |
 | `_sh.uniji/file/upload` | `data` that is not base64, or larger once decoded than the advertised `maxSize` |
 | `_sh.uniji/file/fetch` | A `uri` outside the schemes the server issues; a file over `maxSize`; a `preview` of a file the server cannot draw a still of |
@@ -204,8 +207,6 @@ of params that decode:
 | `-31009` | `METHOD_NOT_GRANTED` | The method exists, but this connection is not granted it | Any method a server withholds from a connection of its own kind, such as a write to a read-only server |
 | `-31011` | `PATH_NOT_BROWSABLE` | The server will not list that path | `_sh.uniji/directory/list` |
 | `-31013` | `UNKNOWN_ELICITATION` | The elicitation is not pending: it never existed, it was already answered, or it was already resolved as `cancel`. `data.response?` is what it resolved with | `_sh.uniji/elicitation/respond` |
-| `-31018` | `REWIND_UNSUPPORTED` | The session's `capabilities.rewind` does not list the mode asked for | `_sh.uniji/session/rewind` |
-| `-31019` | `FORK_UNSUPPORTED` | The session's `capabilities.fork` is absent, or lists only `context` and the fork has no `prompt` | `session/fork` |
 | `-31020` | `TURN_RUNNING` | The session is at work, on a turn or on the agent's own work, and the method needs it between turns | `_sh.uniji/session/rewind` on a session whose `capabilities.rewind.duringTurn` is `refuse`; `session/prompt` for a slash command, from a server that runs one only between turns ([prompt-turn.md](./prompt-turn.md#where-the-prompt-is-recorded)) |
 
 What each method raises, and when, is specified on the method's own page. The
@@ -281,11 +282,12 @@ permissions. The correct handling is the same: dismiss the elicitation.
 `data.response`, where it is there, says what won. See
 [elicitation.md](./elicitation.md).
 
-### `-31018` REWIND_UNSUPPORTED and `-31020` TURN_RUNNING
+### `rewindUnsupported` and `-31020` TURN_RUNNING
 
-`-31020` means *not now*: retry when no turn runs. `-31018` means *never on
-this session as it is bound now*. `_sh.uniji/session/rewind` checks the mode
-first, so a mode a session does not list answers `-31018` whatever runs on it.
+`-31020` means *not now*: retry when no turn runs. `-32602` with the reason
+`rewindUnsupported` means *never on this session as it is bound now*.
+`_sh.uniji/session/rewind` checks the mode first, so a mode a session does not
+list is refused `rewindUnsupported` whatever runs on it.
 See [rewind.md](./rewind.md).
 
 ### `-31011` PATH_NOT_BROWSABLE

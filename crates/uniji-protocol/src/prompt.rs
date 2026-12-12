@@ -427,11 +427,11 @@ mod tests {
 
     #[test]
     fn file_uris_round_trip_a_path_percent_encoded() {
-        let path = std::path::Path::new("/Users/u/My Notes/100% #1 é.md");
+        let path = std::path::Path::new("/Users/demo/My Notes/100% #1 é.md");
         let uri = file_uri(path);
         assert_eq!(
             uri,
-            "uniji://file/Users/u/My%20Notes/100%25%20%231%20%C3%A9.md"
+            "uniji://file/Users/demo/My%20Notes/100%25%20%231%20%C3%A9.md"
         );
         assert_eq!(file_path(&uri), Some(path.to_path_buf()));
     }

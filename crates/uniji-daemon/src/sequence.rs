@@ -16,23 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::Mutex;
 
-use uniji_protocol::{
-    event::Event,
-    initialize::SubscriptionsCapability,
-    sequence::{Seq, Topic},
-    session::SessionId,
-};
-
-/// What this build advertises under `sh.uniji/subscriptions`, which names `accounts`
-/// where `sh.uniji/accounts` is advertised.
-#[must_use]
-pub(crate) fn declared_subscriptions(accounts: bool) -> SubscriptionsCapability {
-    let mut topics = vec![Topic::Sessions.to_string()];
-    if accounts {
-        topics.push(Topic::Accounts.to_string());
-    }
-    SubscriptionsCapability { topics }
-}
+use uniji_protocol::{event::Event, sequence::Seq, session::SessionId};
 
 /// An event and the place on its topic it was assigned.
 ///
@@ -46,13 +30,20 @@ pub struct SequencedEvent {
     pub event: Event,
     /// Its place on its topic, when it has one.
     pub seq: Option<Seq>,
+    /// For a sub-agent's event, its root session: the topic reaches every connection the
+    /// root is active on.
+    pub via: Option<SessionId>,
 }
 
 impl SequencedEvent {
     /// An event carrying no sequence number.
     #[must_use]
     pub(crate) fn unsequenced(event: Event) -> Self {
-        Self { event, seq: None }
+        Self {
+            event,
+            seq: None,
+            via: None,
+        }
     }
 
     /// An event at a known place on its topic.
@@ -61,24 +52,15 @@ impl SequencedEvent {
         Self {
             event,
             seq: Some(seq),
+            via: None,
         }
     }
 
-    /// The topic this event belongs to, if any.
     #[must_use]
-    pub(crate) fn topic(&self) -> Option<Topic> {
-        self.event.topic()
+    pub(crate) fn via(mut self, root: Option<SessionId>) -> Self {
+        self.via = root;
+        self
     }
-}
-
-/// A [`SequencedEvent`] as every connection receives it, numbered in send
-/// order so that a replay can name the last one it covers.
-#[derive(Debug, Clone)]
-pub struct NumberedEvent {
-    /// The event and its place on its topic.
-    pub(crate) source: SequencedEvent,
-    /// The place in this connection's send order.
-    pub(crate) number: u64,
 }
 
 /// One session's place in its own record stream.
@@ -89,16 +71,21 @@ pub struct NumberedEvent {
 /// same reason: the file must end up in the order the daemon handed out.
 #[derive(Debug, Default)]
 pub(crate) struct SessionLog {
-    seq: Mutex<Seq>,
+    seq: Arc<Mutex<Seq>>,
 }
 
 impl SessionLog {
-    /// Takes the next sequence number and hands it to `write`, which runs
-    /// while the counter is still held.
+    /// Takes the next `count` sequence numbers for records written as one, and
+    /// hands the last to `write`, which runs while the counter is still held.
     ///
     /// The closure shape is what makes the invariant unstateable-wrongly: a
     /// caller cannot take a number and write later, because the number never
     /// leaves the lock.
+    ///
+    /// `open` is asked first, under the lock. `write` blocks, so it runs on a
+    /// blocking thread that owns the lock until it returns: a caller cancelled
+    /// meanwhile cannot release the counter under a write still landing.
+    /// `landed` runs under the lock afterwards, with the seq or `None`.
     ///
     /// `write` reports whether the record landed. A write that failed does not
     /// advance the counter and yields `None` — and the decision is made *under*
@@ -107,18 +94,33 @@ impl SessionLog {
     /// one. An ordinal consumed by a line that was never written is worse than
     /// it sounds: every later seq then names the line before the one it means,
     /// so a snapshot's `seq` is silently off by one from that point on.
-    pub(crate) async fn append<F, Fut>(&self, write: F) -> Option<Seq>
-    where
-        F: FnOnce(Seq) -> Fut,
-        Fut: Future<Output = bool>,
-    {
-        let mut held = self.seq.lock().await;
-        let seq = *held + 1;
-        if !write(seq).await {
+    pub(crate) async fn append(
+        &self,
+        count: Seq,
+        open: impl FnOnce() -> bool,
+        write: impl FnOnce(Seq) -> bool + Send + 'static,
+        landed: impl FnOnce(Option<Seq>),
+    ) -> Option<Seq> {
+        let mut held = Arc::clone(&self.seq).lock_owned().await;
+        let seq = *held + count;
+        if !open() {
+            landed(None);
             return None;
         }
-        *held = seq;
-        Some(seq)
+        let writing = tokio::task::spawn_blocking(move || {
+            let written = write(seq);
+            if written {
+                *held = seq;
+            }
+            (held, written)
+        });
+        let Ok((_held, written)) = writing.await else {
+            landed(None);
+            return None;
+        };
+        let seq = written.then_some(seq);
+        landed(seq);
+        seq
     }
 
     /// The last sequence number assigned — what a snapshot taken now reflects.
@@ -151,7 +153,7 @@ impl SessionLog {
     #[must_use]
     pub(crate) fn at(seq: Seq) -> Self {
         Self {
-            seq: Mutex::new(seq),
+            seq: Arc::new(Mutex::new(seq)),
         }
     }
 }
@@ -213,7 +215,11 @@ impl Sequences {
 mod tests {
     use std::sync::Arc;
 
-    use super::Sequences;
+    use super::{Sequences, SessionLog};
+
+    async fn append(log: &SessionLog, written: bool) -> Option<u64> {
+        log.append(1, || true, move |_| written, |_| {}).await
+    }
 
     #[tokio::test]
     async fn a_session_log_hands_out_ascending_numbers_from_one() {
@@ -221,8 +227,8 @@ mod tests {
         let log = sequences.session("abc").await;
 
         assert_eq!(log.current().await, 0, "nothing written is before record 1");
-        assert_eq!(log.append(|_| async { true }).await, Some(1));
-        assert_eq!(log.append(|_| async { true }).await, Some(2));
+        assert_eq!(append(&log, true).await, Some(1));
+        assert_eq!(append(&log, true).await, Some(2));
         assert_eq!(log.current().await, 2);
     }
 
@@ -232,31 +238,25 @@ mod tests {
     async fn concurrent_appends_land_in_the_order_they_were_numbered() {
         let sequences = Arc::new(Sequences::default());
         let log = sequences.session("abc").await;
-        let landed = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let landed = Arc::new(std::sync::Mutex::new(Vec::new()));
 
         let mut writers = Vec::new();
         for _ in 0..32 {
             let log = Arc::clone(&log);
             let landed = Arc::clone(&landed);
             writers.push(tokio::spawn(async move {
-                log.append(|seq| {
-                    let landed = Arc::clone(&landed);
-                    async move {
-                        // Stands in for a file append's await point, where another writer could
-                        // slip through.
-                        tokio::task::yield_now().await;
-                        landed.lock().await.push(seq);
-                        true
-                    }
-                })
-                .await
+                let write = move |seq| {
+                    landed.lock().expect("unpoisoned").push(seq);
+                    true
+                };
+                log.append(1, || true, write, |_| {}).await
             }));
         }
         for writer in writers {
             writer.await.expect("the writer completes");
         }
 
-        let landed = landed.lock().await.clone();
+        let landed = landed.lock().expect("unpoisoned").clone();
         assert_eq!(landed, (1..=32).collect::<Vec<_>>());
     }
 
@@ -270,7 +270,7 @@ mod tests {
         let log = sequences.session("abc").await;
 
         assert_eq!(log.current().await, 9);
-        assert_eq!(log.append(|_| async { true }).await, Some(10));
+        assert_eq!(append(&log, true).await, Some(10));
     }
 
     /// A write that failed leaves the counter where it was, so no ordinal is
@@ -280,10 +280,10 @@ mod tests {
         let sequences = Sequences::default();
         let log = sequences.session("abc").await;
 
-        assert_eq!(log.append(|_| async { true }).await, Some(1));
-        assert_eq!(log.append(|_| async { false }).await, None);
+        assert_eq!(append(&log, true).await, Some(1));
+        assert_eq!(append(&log, false).await, None);
         assert_eq!(log.current().await, 1);
-        assert_eq!(log.append(|_| async { true }).await, Some(2));
+        assert_eq!(append(&log, true).await, Some(2));
     }
 
     #[tokio::test]
@@ -292,9 +292,9 @@ mod tests {
         let one = sequences.session("one").await;
         let two = sequences.session("two").await;
 
-        assert_eq!(one.append(|_| async { true }).await, Some(1));
-        assert_eq!(one.append(|_| async { true }).await, Some(2));
-        assert_eq!(two.append(|_| async { true }).await, Some(1));
+        assert_eq!(append(&one, true).await, Some(1));
+        assert_eq!(append(&one, true).await, Some(2));
+        assert_eq!(append(&two, true).await, Some(1));
 
         assert_eq!(sequences.session_list(), 0);
         assert_eq!(sequences.next_session_list(), 1);
@@ -308,19 +308,11 @@ mod tests {
     async fn a_session_log_is_looked_up_not_re_minted() {
         let sequences = Sequences::default();
         assert_eq!(
-            sequences
-                .session("abc")
-                .await
-                .append(|_| async { true })
-                .await,
+            append(&*sequences.session("abc").await, true).await,
             Some(1)
         );
         assert_eq!(
-            sequences
-                .session("abc")
-                .await
-                .append(|_| async { true })
-                .await,
+            append(&*sequences.session("abc").await, true).await,
             Some(2)
         );
     }

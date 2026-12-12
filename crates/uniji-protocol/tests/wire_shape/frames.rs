@@ -182,12 +182,13 @@ fn user_message_body() -> Value {
 fn agent_message_body() -> Value {
     message_body(
         "agent_message",
-        "`src/lib.rs:12`, `README.md`, [setup](docs/Setup.md#install), 0a1b2c3d, [notes](notes://open?note=Setup)",
+        "`src/lib.rs:12`, `README.md`, [setup](docs/Setup.md#install), 0a1b2c3d, [notes](notes://open?note=Setup), `shots/demo.mp4`",
         &json!({"links": [
             {"start": 1, "end": 14, "uri": "uniji://file/work/app/src/lib.rs", "line": 12},
             {"start": 18, "end": 27, "uri": "uniji://file/work/app/README.md"},
             {"start": 31, "end": 36, "uri": "uniji://file/work/app/docs/Setup.md", "heading": "install"},
             {"start": 80, "end": 103, "uri": "uniji://file/work/app/docs/Setup.md"},
+            {"start": 107, "end": 121, "uri": "uniji://media/L3dvcmsvYXBwL3Nob3RzL2RlbW8ubXA0", "mimeType": "video/mp4"},
         ], "sessionLinks": [
             {"start": 62, "end": 70, "sessionId": "agent:1:0a1b2c3d-0000-4000-8000-000000000000"},
         ]}),

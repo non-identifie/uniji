@@ -11,7 +11,11 @@ use uniji_daemon::hosted;
 use crate::document;
 
 pub(crate) enum Reading {
-    Answered(HostStatus),
+    Answered {
+        host: HostStatus,
+        /// The program its command starts was replaced after it started.
+        upgraded: bool,
+    },
     Silent {
         socket: PathBuf,
     },
@@ -48,13 +52,21 @@ pub(crate) fn render(readings: &[Reading], rss: &dyn Fn(u32) -> Option<u64>) -> 
     let mut hints = Vec::new();
     for reading in readings {
         match reading {
-            Reading::Answered(host) => {
+            Reading::Answered { host, upgraded } => {
                 let name = format!("{}.{}", host.adapter, host.generation);
                 let memory = rss(host.pid).map_or_else(
                     || "?".to_string(),
                     |kib| format!("{} MB", (kib + 512) / 1024),
                 );
-                let state = host_state(host);
+                let mut state = host_state(host);
+                if *upgraded {
+                    state.push_str(", agent upgraded");
+                    hints.push(format!(
+                        "{name} runs {} as it was before an upgrade: the next session to \
+                         start or wake retires it, and it ends once the work it holds does.",
+                        host.adapter
+                    ));
+                }
                 let mut sessions = host.sessions.clone();
                 if sessions.is_empty() {
                     sessions.push("(no session)".to_string());
@@ -125,7 +137,7 @@ pub(crate) fn hosts_document(
     let hosts = readings
         .iter()
         .map(|reading| match reading {
-            Reading::Answered(host) => document::AdapterHost::Answered {
+            Reading::Answered { host, upgraded } => document::AdapterHost::Answered {
                 name: format!("{}.{}", host.adapter, host.generation),
                 adapter: host.adapter.clone(),
                 generation: host.generation,
@@ -134,6 +146,7 @@ pub(crate) fn hosts_document(
                 idle_exit_in_secs: host.idle_exit_in_secs,
                 sessions: host.sessions.clone(),
                 memory_kib: rss(host.pid),
+                agent_upgraded: *upgraded,
             },
             Reading::Silent { socket } => document::AdapterHost::Silent { name: stem(socket) },
             Reading::Older { socket, pid } => document::AdapterHost::Older {
@@ -229,7 +242,13 @@ pub(crate) async fn read_hosts(hosts_dir: &Path) -> Vec<Reading> {
     for (order, socket) in hosted::host_sockets(hosts_dir).into_iter().enumerate() {
         probes.spawn(async move {
             let reading = match hosted::status(&socket).await {
-                Ok(status) => Reading::Answered(status),
+                Ok(host) => Reading::Answered {
+                    upgraded: uniji_daemon::adapter_upgrade::runs_an_older_adapter(
+                        &host.command,
+                        &socket,
+                    ),
+                    host,
+                },
                 Err(hosted::Unreachable::NoListener) => match hosted::live_pid(&socket) {
                     Some(pid) if !uniji_daemon::host::status_path(&socket).exists() => {
                         Reading::Older { socket, pid }
@@ -306,7 +325,13 @@ mod tests {
             idle_exit_in_secs: Some(552),
             ..host("claude", 2, &["abc"])
         };
-        let out = render(&[Reading::Answered(orphan)], &rss_312_mb());
+        let out = render(
+            &[Reading::Answered {
+                host: orphan,
+                upgraded: false,
+            }],
+            &rss_312_mb(),
+        );
         assert!(
             !out.contains("claude:2:abc"),
             "a rebound session keeps another id:
@@ -331,14 +356,23 @@ mod tests {
             attached: false,
             ..host("claude", 2, &["abc"])
         };
-        let out = render(&[Reading::Answered(orphan)], &rss_312_mb());
+        let out = render(
+            &[Reading::Answered {
+                host: orphan,
+                upgraded: false,
+            }],
+            &rss_312_mb(),
+        );
         assert!(out.contains("orphan, waiting on a turn"), "{out}");
     }
 
     #[test]
     fn an_attached_host_gets_no_hint() {
         let out = render(
-            &[Reading::Answered(host("claude", 4, &["a", "b"]))],
+            &[Reading::Answered {
+                host: host("claude", 4, &["a", "b"]),
+                upgraded: false,
+            }],
             &rss_312_mb(),
         );
         assert!(out.starts_with("a  "), "{out}");
@@ -355,11 +389,39 @@ b  "
 
     #[test]
     fn an_empty_host_gets_one_row() {
-        let out = render(&[Reading::Answered(host("codex", 1, &[]))], &|_| None);
+        let out = render(
+            &[Reading::Answered {
+                host: host("codex", 1, &[]),
+                upgraded: false,
+            }],
+            &|_| None,
+        );
         assert_eq!(out.lines().count(), 1, "{out}");
         assert!(out.contains("(no session)"), "{out}");
         assert!(out.contains("codex.1"), "{out}");
         assert!(out.contains(" ? "), "{out}");
+    }
+
+    #[test]
+    fn a_host_whose_agent_was_upgraded_says_so() {
+        let upgraded = Reading::Answered {
+            host: host("claude-acp", 250, &["a"]),
+            upgraded: true,
+        };
+        let out = render(&[upgraded], &rss_312_mb());
+        assert!(out.contains("attached, agent upgraded"), "{out}");
+        assert!(
+            out.contains("claude-acp.250 runs claude-acp as it was before an upgrade"),
+            "{out}"
+        );
+        let unchanged = render(
+            &[Reading::Answered {
+                host: host("claude-acp", 251, &["b"]),
+                upgraded: false,
+            }],
+            &rss_312_mb(),
+        );
+        assert!(!unchanged.contains("upgrade"), "{unchanged}");
     }
 
     #[test]

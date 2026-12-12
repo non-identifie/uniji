@@ -32,7 +32,10 @@ forms are read, anywhere in the text outside a fenced code block:
 - **A Markdown link.** `[label](destination)`, where the label is not empty
   and holds no `[`, and the destination holds no whitespace and no `(`. The destination
   is the token; the span the link covers is the label. An image,
-  `![label](destination)`, is not a candidate.
+  `![label](destination)`, is not a candidate. Nor is any other link form, such
+  as a link with a title or a reference link, and nothing in any link's text is
+  read as a candidate of its own. A `[` escaped
+  by a backslash opens no link.
 
 A server MAY read other forms, which its own documentation states: a link syntax
 its files use among themselves, or a URL that names a file on its host
@@ -78,13 +81,25 @@ the path `notes/setup.md` with the heading `install-steps`, its span covering `s
 A server MUST keep only a candidate that resolves, against the directory
 the session's agent runs in when relative and the server host's home directory when it
 starts with `~/`, to a regular file inside a
-[browsable root](./directories.md#browsable-roots) that `_sh.uniji/file/fetch` would
-read as text, whatever its size: a file over the fetch limit links, and a
-`_sh.uniji/file/fetch` of it is refused as too large. Any other candidate gets no link,
-and nothing says why.
+[browsable root](./directories.md#browsable-roots), whatever its size: a file over
+the fetch limit links, and a `_sh.uniji/file/fetch` of it is refused as too large. Any
+other candidate gets no link, and nothing says why.
 
-The link's `uri` is the file's `uniji://file/` address, of its canonical
-path ([files.md](./files.md#reading-a-file-in-a-browsable-root)).
+The file's type is read from its first bytes, never from its name:
+
+- a text type, when the bytes read as UTF-8 without a NUL byte, whatever
+  signature they start with or hold: `text/markdown` for a `.md` file,
+  `text/plain` for any other;
+- else a type a known signature names, such as `image/png`, `video/mp4`,
+  `audio/mp4` or `application/pdf`;
+- else `application/octet-stream`.
+
+A text file's link `uri` is its `uniji://file/` address, of its canonical
+path ([files.md](./files.md#reading-a-file-in-a-browsable-root)), and it carries no
+`mimeType`. Any other file's link `uri` is a `uniji://media/` address for the file
+on the host, and its `mimeType` is the type read. That address resolves only in the
+session whose transcript links it ([files.md](./files.md#fetching-a-file)), as an
+agent's `resource_link` to a host file does.
 
 A form a server reads beyond the two above MAY resolve the name it holds by a rule
 of its own, such as a lookup by name below a directory. The file it comes to MUST

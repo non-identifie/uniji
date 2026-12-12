@@ -16,7 +16,7 @@ use agent_client_protocol::v1::schema::{
     ElicitationFormCapabilities, ElicitationScope, InitializeRequest, NoticeCapabilities,
     PermissionOptionId as AcpPermissionOptionId, PlanCapabilities, RequestPermissionOutcome,
     RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
-    SessionConfigOptionsCapabilities, SessionUpdate, StopReason, UnarchiveSessionRequest,
+    SessionConfigOptionsCapabilities, StopReason, UnarchiveSessionRequest,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{
@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
-use crate::host::attach::HostExit;
+use crate::host::attach::{ADAPTER_ENV, GENERATION_ENV, HostExit};
 use crate::lifecycle::Lifecycle;
 use uniji_config::ADAPTER_ID_SEPARATOR;
 use uniji_protocol::entry::{self, TranscriptEntry, lift_v1, v2};
@@ -58,7 +58,7 @@ use uniji_server::fold::{
     FoldUpdate, TurnState, apply_call, fold_idle_update, fold_terminal_item, handle_update,
     minted_message_id, record_unknown,
 };
-use uniji_server::own_turn::{OwnTurns, StateSignal};
+use uniji_server::own_turn::{OwnTurns, StateSignal, UNPROMPTED_QUIET, ends_unprompted_turn};
 use uniji_server::sink::{SessionChange, TranscriptSink};
 
 use crate::adapter::{AdapterCtx, AdapterRunner, ReadySignal};
@@ -79,7 +79,7 @@ use crate::hosted::{AdapterSpawn, host_paths, launch_host};
 use crate::ipc::{publish_session_changed, settings_of, summary_of};
 use crate::pending_steers::{PendingSteers, Progress};
 use crate::permission::{
-    AgentGone, AskScope, PermissionLease, RecordedPermission, RequestedPermission,
+    AgentGone, AskHold, AskScope, PermissionLease, RecordedPermission, RequestedPermission,
 };
 use crate::proxy::TraceLog;
 use crate::state::{
@@ -298,11 +298,6 @@ impl StderrTail {
     }
 }
 
-/// An agent composes its Uniji session id as `<UNIJI_ADAPTER>:<UNIJI_GENERATION>:<its ACP id>`,
-/// from these two variables in its environment.
-pub(crate) const ADAPTER_ENV: &str = "UNIJI_ADAPTER";
-pub(crate) const GENERATION_ENV: &str = "UNIJI_GENERATION";
-
 /// Turn an already-split adapter command into an ACP agent config. Never
 /// hardcoded — the daemon takes whatever stock adapter it is given.
 pub(crate) fn agent_config(mut parts: Vec<String>) -> Result<AcpAgentConfig> {
@@ -396,7 +391,8 @@ where
             let ready = ready.clone();
             async move {
                 let mut over = std::pin::pin!(over(acks.clone()));
-                let initialized = initialize(&cx, over.as_mut()).await?;
+                let command = state.adapter_command(&adapter);
+                let initialized = initialize(&cx, command.as_deref(), over.as_mut()).await?;
                 // Negotiated per connection: a respawned adapter may be a different build.
                 let rebind = rebind_of(&initialized.agent_capabilities);
                 let offers = offers_of(&initialized);
@@ -905,13 +901,9 @@ async fn await_permission(
     request: RequestPermissionRequest,
     open: OpenRequest<RequestPermissionResponse>,
 ) {
-    let session_id = daemon_session_id(
-        &state,
-        &adapter,
-        generation,
-        &request.session_id.to_string(),
-    )
-    .await;
+    let acp_session_id = request.session_id.to_string();
+    let (session_id, subagent) =
+        daemon_session_id(&state, &adapter, generation, &acp_session_id).await;
     let dir = agent_dir(&state, &session_id).await;
     let request = link_call_media(&state, request).await;
     let requested = requested_permission(&request, dir.as_deref());
@@ -929,16 +921,17 @@ async fn await_permission(
     }
     #[cfg(test)]
     state.stalls.ask.wait(&session_id).await;
-    let scope = match arrived {
-        AskScope::Turn => arrived,
-        _ => ask_scope(&state, &session_id).await,
+    let hold = match arrived {
+        _ if subagent => AskHold::SUBAGENT,
+        AskScope::Turn => arrived.into(),
+        _ => ask_scope(&state, &session_id).await.into(),
     };
     // Recorded pending, before the broadcast: a client re-reading on the notification finds it,
     // and it sits where the agent asked rather than below what streamed while a person decided.
     let (params, answer, recorded) = raise_permission(
         &state,
         session_id,
-        scope,
+        hold,
         requested,
         permission_delivery(open),
     )
@@ -958,6 +951,9 @@ async fn await_permission(
     let session_id = params.session_id.clone();
     let asked_id = params.permission_id.clone();
     state.publish(Event::PermissionRequested(params));
+    if subagent {
+        crate::subagent_sessions::show_permission(&state, &session_id, &acp_session_id, &asked_id);
+    }
     // A cancel sent while the call was queued swept before the ask was held.
     let scope = state.permissions.scope_of(&asked_id);
     let missed_cancel = scope == Some(AskScope::Turn)
@@ -1134,7 +1130,7 @@ async fn transcript_of(state: &SharedState, session_id: &str) -> Option<Arc<Tran
 async fn raise_permission(
     state: &Arc<SharedState>,
     session_id: SessionId,
-    scope: AskScope,
+    held_as: impl Into<AskHold>,
     requested: RequestedPermission,
     deliver: impl Fn(&v2::RequestPermissionOutcome) -> Result<(), AgentGone> + Send + 'static,
 ) -> (
@@ -1172,7 +1168,7 @@ async fn raise_permission(
     let (earlier_entry, earlier_id) = earlier.unzip();
     let (params, answer) = state
         .permissions
-        .register(earlier_id, session_id, requested, scope, deliver);
+        .register(earlier_id, session_id, requested, held_as, deliver);
     drop(held);
     let Some(transcript) = transcript else {
         return (params, answer, None);
@@ -1269,7 +1265,7 @@ async fn raisable_form(
     mark_order(&mut requested_schema, order.iter().map(String::as_str));
     let requested_schema = normalize(requested_schema)
         .map_err(|Unrepresentable(field)| Unraisable::Form(format!("property `{field}`")))?;
-    let session_id =
+    let (session_id, _) =
         daemon_session_id(state, adapter, generation, &scope.session_id.to_string()).await;
     Ok(Asked {
         session_id,
@@ -1442,30 +1438,35 @@ async fn raise_elicitation(
 
 /// The daemon's id for the session an ACP request names.
 ///
-/// Read from the session list, since a rebound ACP session keeps its old daemon id. The minted
-/// form is the fallback, for a request arriving before the list has the session.
+/// Read from the session list, since a rebound ACP session keeps its old daemon id. A sub-agent's
+/// child session asks on its root's, and says so with `true`. The minted form is the fallback, for
+/// a request arriving before the list has the session.
 async fn daemon_session_id(
     state: &SharedState,
     adapter: &str,
     generation: u64,
     acp_session_id: &str,
-) -> SessionId {
+) -> (SessionId, bool) {
     let sessions = state.sessions.lock().await;
-    sessions
-        .iter()
-        .find(|(_, entry)| {
-            entry.adapter == adapter
-                && entry.generation == generation
-                && entry.acp_session_id.as_deref() == Some(acp_session_id)
+    let on_adapter = || {
+        sessions
+            .iter()
+            .filter(|(_, entry)| entry.adapter == adapter && entry.generation == generation)
+    };
+    on_adapter()
+        .find(|(_, entry)| entry.acp_session_id.as_deref() == Some(acp_session_id))
+        .map(|(id, _)| (id.clone(), false))
+        .or_else(|| {
+            on_adapter()
+                .find(|(_, entry)| entry.routes_child(acp_session_id))
+                .map(|(id, _)| (id.clone(), true))
         })
-        .map_or_else(
-            || {
-                format!(
-                    "{adapter}{ADAPTER_ID_SEPARATOR}{generation}{ADAPTER_ID_SEPARATOR}{acp_session_id}"
-                )
-            },
-            |(id, _)| id.clone(),
-        )
+        .unwrap_or_else(|| {
+            let id = format!(
+                "{adapter}{ADAPTER_ID_SEPARATOR}{generation}{ADAPTER_ID_SEPARATOR}{acp_session_id}"
+            );
+            (id, false)
+        })
 }
 
 /// What the daemon tells an adapter it can handle.
@@ -1496,15 +1497,15 @@ async fn daemon_session_id(
 /// And claude-agent-acp's AIR capabilities, under `JetBrains` AIR's `_meta`:
 /// `recommendedValue` names the model and level a `default` choice stands for,
 /// and `backgroundSubagents` ends a turn at its result while its background
-/// sub-agents still run. `nativeSubagentSessions` stays out: it would move a
-/// sub-agent's updates off the root session and drop its Agent call.
+/// sub-agents still run. `nativeSubagentSessions` reports each sub-agent as a
+/// child session and drops its Agent call, which `air_subagents` rebuilds.
 /// `sessionFailure` sends a failure typed, and takes the raw detail off the
 /// internal errors it replaces, so `air_failure` reads it in the same change.
 ///
 /// `parameterizedModelPicker` asks Cursor for one row per model. Without it
 /// the same agent sends a bracketed id per combination and rejects any other.
-pub(crate) fn client_capabilities() -> ClientCapabilities {
-    let mut meta = uniji_server::air::declaration();
+pub(crate) fn client_capabilities(command: Option<&str>) -> ClientCapabilities {
+    let mut meta = uniji_server::air::declaration(command);
     meta.insert(
         "parameterizedModelPicker".to_string(),
         serde_json::json!(true),
@@ -1697,7 +1698,7 @@ async fn spawn_session(
         setup.handed(servers),
         crate::system_prompt::for_agent(system_prompt.as_deref()),
         offers.verbs.options,
-        state.session_meta.for_adapter(&adapter),
+        state.session_meta.for_adapter(&adapter, unattended),
     )
     .await?;
     let acp_session_id = declared.session_id.clone();
@@ -1745,6 +1746,7 @@ async fn spawn_session(
             scripted,
             unattended,
             parent: parent.clone(),
+            subagent: false,
         },
     )
     .await;
@@ -2454,8 +2456,11 @@ async fn adapter_session_meta(
     state: &SharedState,
     session_id: &str,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
-    let adapter = state.sessions.lock().await.get(session_id)?.adapter.clone();
-    state.session_meta.for_adapter(&adapter)
+    let sessions = state.sessions.lock().await;
+    let entry = sessions.get(session_id)?;
+    state
+        .session_meta
+        .for_adapter(&entry.adapter, entry.unattended)
 }
 
 /// Creates an ACP session and attaches to it, keeping the whole declaration.
@@ -2596,8 +2601,10 @@ fn drive_turns(
     let mut inbox = Inbox::new(prompts, steers);
     // Taken before the session moves into the task, after which nothing outside can reach it.
     let cancel = session.cancel_handle();
+    let routes = session.subagent_routes();
     let turn = TurnControl::new(Arc::new(AtomicUsize::new(0)), cancel, steer_tx)
-        .queueing_calls(session.call_queue());
+        .queueing_calls(session.call_queue())
+        .routing_subagents(routes);
     let driving = turn.clone();
 
     let DriverStart {
@@ -2971,9 +2978,11 @@ const ASKED_PROTOCOL: ProtocolVersion = ProtocolVersion::V1;
 
 async fn initialize(
     cx: &ConnectionTo<Agent>,
+    command: Option<&str>,
     over: impl Future<Output = ()>,
 ) -> Result<v1::InitializeResponse, agent_client_protocol::Error> {
-    let request = InitializeRequest::new(ASKED_PROTOCOL).client_capabilities(client_capabilities());
+    let request =
+        InitializeRequest::new(ASKED_PROTOCOL).client_capabilities(client_capabilities(command));
     tokio::select! {
         initialized = cx.send_request(request).block_task() => initialized,
         () = over => Err(agent_client_protocol::Error::internal_error()
@@ -3036,6 +3045,21 @@ async fn agent_dir(state: &SharedState, session_id: &str) -> Option<PathBuf> {
 }
 
 async fn fold_unknown(sink: &DaemonSink<'_>, turn: &mut TurnState, update: serde_json::Value) {
+    fold_unknown_in(sink, Some(turn), update).await;
+}
+
+/// `turn` is `None` between turns, where nothing may open one.
+async fn fold_unknown_in(
+    sink: &DaemonSink<'_>,
+    turn: Option<&mut TurnState>,
+    update: serde_json::Value,
+) {
+    let mut idle = TurnState::default();
+    let open = turn.is_some();
+    let turn = turn.unwrap_or(&mut idle);
+    if crate::air_subagents::fold(sink.state, sink, open.then_some(&mut *turn), &update).await {
+        return;
+    }
     if !crate::air_tasks::fold(sink.state, sink, &update).await
         && !fold_terminal_item(sink, turn, &update).await
     {
@@ -3121,6 +3145,10 @@ async fn run_turn(
             }
             TurnUpdate::Asked { call, applied } => {
                 asked(sink, &call, Some(&mut turn), applied).await;
+            }
+            TurnUpdate::Child(child) => {
+                crate::air_subagents::fold_child(state, sink, child).await;
+                session.handled();
             }
             TurnUpdate::HandedOver(_) => session.handled(),
             // The adapter's exit ends this turn, saying how it exited.
@@ -3393,7 +3421,7 @@ async fn next_prompt(
                             end_own_turn(session_id, transcript, state, turns, Ok(inferred_end(turns))).await;
                         }
                     } else {
-                        fold_between_turns(&sink, update, settles_ended_task, inbox.own_turns).await;
+                        fold_between_turns(&sink, update, settles_ended_task).await;
                     }
                     if let Some(skill) = skill {
                         skill.attach(&sink).await;
@@ -3405,6 +3433,8 @@ async fn next_prompt(
                     session.handled();
                 }
                 Ok(TurnUpdate::Asked { call, applied }) => asked(&sink, &call, unprompted.as_mut(), applied).await,
+                // A child's work is the background work it is counted as: it opens no turn of the root's.
+                Ok(TurnUpdate::Child(child)) => { crate::air_subagents::fold_child(state, &sink, child).await; session.handled(); }
                 Ok(TurnUpdate::HandedOver(outcome)) if inherited => {
                     inherited = false;
                     unprompted = None;
@@ -3462,11 +3492,7 @@ async fn take_idle_unknown(
             end_own_turn(session_id, transcript, state, turns, outcome).await;
         }
         Some(_) => {}
-        None => {
-            let mut idle = TurnState::default();
-            let turn = unprompted.as_mut().unwrap_or(&mut idle);
-            fold_unknown(sink, turn, update).await;
-        }
+        None => fold_unknown_in(sink, unprompted.as_mut(), update).await,
     }
 }
 
@@ -3474,15 +3500,10 @@ async fn take_idle_unknown(
 /// turn, as does an agent that reports its state amending a call already held: background work.
 /// So does a late update to a compaction already held. A call first announced while idle is not
 /// recorded, since an entry would open a transcript turn.
-async fn fold_between_turns(
-    sink: &DaemonSink<'_>,
-    update: FoldUpdate,
-    settles_ended_task: bool,
-    own_turns: OwnTurns,
-) {
+async fn fold_between_turns(sink: &DaemonSink<'_>, update: FoldUpdate, settles_ended_task: bool) {
     let background_call = match update.tool_call_id() {
-        Some(id) if own_turns.reports_state() => uniji_server::fold::holds_call(sink, id).await,
-        _ => false,
+        Some(id) => uniji_server::fold::holds_call(sink, id).await,
+        None => false,
     };
     let held_compaction = match update.compaction_id() {
         Some(id) => uniji_server::fold::holds_compaction(sink, &id).await,
@@ -3546,27 +3567,6 @@ async fn opens_upkeep(sink: &DaemonSink<'_>, update: &FoldUpdate) -> bool {
         Some(id) => !uniji_server::fold::holds_compaction(sink, &id).await,
         None => false,
     }
-}
-
-/// How long a turn the agent started on its own may stay silent, with nothing
-/// pending for a person to answer, before it is taken as over.
-///
-/// A fallback, not the usual end: ACP ends a turn by answering `session/prompt`,
-/// and a turn nobody prompted has no request to answer. Without it, an adapter
-/// that never marks the end (see [`ends_unprompted_turn`]) would leave the
-/// session busy and a queued prompt waiting forever. Output arriving after the
-/// window is not lost — it opens another turn.
-pub(crate) const UNPROMPTED_QUIET: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Whether this update ends a turn the agent started on its own.
-///
-/// `claude-agent-acp` sends nothing named "turn over" for one, but it reports
-/// each cycle's result as a `usage_update` stamped `_meta["_claude/origin"]`,
-/// and stamps no other update of that cycle that way (`acp-agent.js`, read at
-/// 0.81.2; recorded at 0.95.0 in `tests/fixtures/acp/background-wake.tape.jsonl`).
-pub(crate) fn ends_unprompted_turn(update: &SessionUpdate) -> bool {
-    matches!(update, SessionUpdate::UsageUpdate(usage)
-        if usage.meta.as_ref().is_some_and(|meta| meta.contains_key("_claude/origin")))
 }
 
 /// The end of an unprompted turn the agent reports no stop reason for: `cancelled` once a
@@ -3724,7 +3724,7 @@ mod tests {
         ContentChunk, Diff as AcpDiff, PermissionOption as AcpPermissionOption,
         PermissionOptionKind as AcpPermissionOptionKind, Plan as AcpPlan,
         PlanEntry as AcpPlanEntry, PlanEntryPriority, PlanEntryStatus, SessionId as AcpSessionId,
-        SessionNotification, StopReason, ToolCall as AcpToolCall, ToolCallContent,
+        SessionNotification, SessionUpdate, StopReason, ToolCall as AcpToolCall, ToolCallContent,
         ToolCallLocation, ToolCallStatus as AcpToolCallStatus, ToolCallUpdate,
         ToolCallUpdateFields, ToolKind,
     };

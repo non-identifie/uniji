@@ -8,10 +8,10 @@ publish = false
 description = "The uniji binary: the daemon, the terminal client and the command line in one"
 repository = "https://github.com/non-identifie/uniji"
 homepage = "https://uniji.sh"
-readme = "README.md"
+readme = false
 keywords = ["uniji", "cli", "acp", "agent"]
 categories = ["command-line-utilities"]
-include = ["src/**/*.rs", "tests/**/*.rs", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["src/**/*.rs", "tests/**/*.rs", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [[bin]]
 name = "uniji"
@@ -35,7 +35,7 @@ rustix = { workspace = true, features = ["pty", "termios", "process"] }
 
 [lints.rust]
 unsafe_code = "forbid"
-missing_docs = "warn"
+missing_docs = "deny"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
 

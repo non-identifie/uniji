@@ -56,6 +56,7 @@ fn seed_session(instance: &Instance, session_id: &str) {
         scripted: false,
         unattended: false,
         parent: None,
+        subagent: false,
     });
     let sessions = instance.sessions_dir();
     std::fs::create_dir_all(&sessions).expect("a sessions directory");

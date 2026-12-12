@@ -7,6 +7,7 @@ use uniji_config::BackendKind;
 const SCHEME: &str = "uniji://";
 const ROUTE: &str = "uniji://server/add";
 const CROCKFORD: &str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const AHP: BackendKind = BackendKind::named("ahp");
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct BackendLink {
@@ -16,7 +17,8 @@ pub struct BackendLink {
     pub name: Option<String>,
     /// A `uniji` link's one-time pairing code, which outranks a token in the same link.
     pub code: Option<String>,
-    /// A `uniji` translator's listener token; no other kind's link carries a secret.
+    /// A `uniji` translator's listener token, or an `ahp` host's; no other kind's link carries
+    /// a secret.
     pub token: Option<String>,
 }
 
@@ -143,7 +145,8 @@ fn parse(mut items: HashMap<String, String>) -> Result<BackendLink, LinkError> {
     if code.as_deref().is_some_and(|code| !is_pairing_code(code)) {
         return Err(LinkError::Malformed);
     }
-    let token = present(items.remove("token")).filter(|_| uniji && code.is_none());
+    let carries_token = (uniji && code.is_none()) || kind == AHP;
+    let token = present(items.remove("token")).filter(|_| carries_token);
     if token
         .as_deref()
         .is_some_and(|token| !is_bearer_token(token))
@@ -195,6 +198,9 @@ mod tests {
             reads("uniji://server/add?kind=other&address=desk&token=abc").token,
             None
         );
+        let link = reads("uniji://server/add?kind=ahp&address=desk&code=abcd234567&token=abc");
+        assert_eq!(link.token.as_deref(), Some("abc"));
+        assert_eq!(link.code, None);
         assert_eq!(
             reads("uniji://server/add?kind=other&address=a%252Bb").address,
             "a%2Bb"

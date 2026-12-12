@@ -156,6 +156,13 @@
           "description": "A table sent unread as `_meta` on every `session/new` to this agent;\nthe agent's own docs say what it reads (claude-agent-acp:\n`claudeCode.options`).",
           "x-read-by": "daemon"
         },
+        "unattended": {
+          "description": "What differs for a session nobody watches until it needs a person.",
+          "$ref": "#/$defs/Unattended",
+          "default": {
+            "session-meta": null
+          }
+        },
         "force-prompt-suggestions": {
           "description": "Sets `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=true` in the agent's\nenvironment, so claude-agent-acp suggests a next prompt even while the\naccount nears its rate limit. Other agents ignore the variable.",
           "type": "boolean",
@@ -167,6 +174,17 @@
       "required": [
         "command"
       ]
+    },
+    "Unattended": {
+      "description": "`[agents.<id>.unattended]`: an agent's settings for its unattended sessions.\nUnlike the other tables, it refuses an unknown key.",
+      "type": "object",
+      "properties": {
+        "session-meta": {
+          "description": "A table merged key by key over the agent's `session-meta` for an\nunattended session: tables merge, anything else replaces.",
+          "x-read-by": "daemon"
+        }
+      },
+      "additionalProperties": false
     },
     "Files": {
       "description": "`[files]`: what the daemon lets a client browse and fetch.",

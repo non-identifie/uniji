@@ -9,7 +9,7 @@ use uniji_tui::sessions::Section;
 use uniji_tui::{Client, Shell};
 
 use crate::daemon::{PLAIN, start_daemon};
-use crate::support::settle;
+use crate::support::{loaded, session, settle};
 
 fn section_of(shell: &Shell, id: &SessionId) -> Option<Section> {
     shell
@@ -124,4 +124,21 @@ async fn rename_changes_its_title() {
             .any(|row| row.key.id == id && row.info.title == "Release plan")
     })
     .await;
+}
+
+#[test]
+fn an_archived_session_is_sent_no_cancel_whatever_its_state_reads() {
+    let archived = session(
+        "Filed",
+        &serde_json::json!({"state": "running", "capabilities": {"cancel": {}}, "archivedAt": 1}),
+    );
+    let mut shell = Shell::new();
+    shell.run(Action::Archive);
+    shell.read(loaded(vec![archived]));
+    shell.press(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(shell.open().is_some(), "the archived session is open");
+
+    assert!(!shell.offers(Action::CancelTurn));
+    shell.run(Action::CancelTurn);
+    assert!(shell.take_requests().is_empty(), "a cancel would resume it");
 }

@@ -133,6 +133,9 @@ pub(crate) enum AdapterHost {
         sessions: Vec<String>,
         /// The host's process tree; `null` when it could not be read.
         memory_kib: Option<u64>,
+        /// The agent's program was replaced after the host started, so the host
+        /// runs the agent as it was before.
+        agent_upgraded: bool,
     },
     Silent {
         name: String,

@@ -224,10 +224,12 @@ async fn a_file_written_across_the_upgrade_restores_both_halves() {
 #[tokio::test]
 async fn a_stop_reason_recorded_in_rusts_debug_spelling_reads_as_acps() {
     let mut contents = fixture();
-    let line = json!({"kind": "entry", "id": 14, "turn": 2, "recordedAt": 1_758_870_018_000_u64,
-                      "updatedAt": 0, "body": {"sessionUpdate": "_sh.uniji/turn_end", "stopReason": "MaxTokens"}});
-    contents.push_str(&line.to_string());
-    contents.push('\n');
+    for (id, recorded) in [(14, "MaxTokens"), (15, "MaxTurnRequests"), (16, "Refusal")] {
+        let line = json!({"kind": "entry", "id": id, "turn": 2, "recordedAt": 1_758_870_018_000_u64,
+                          "updatedAt": 0, "body": {"sessionUpdate": "_sh.uniji/turn_end", "stopReason": recorded}});
+        contents.push_str(&line.to_string());
+        contents.push('\n');
+    }
     let dir = stage(&contents);
     let state = boot(&dir).await;
     let restored = entries(&open(&state).await);
@@ -243,7 +245,13 @@ async fn a_stop_reason_recorded_in_rusts_debug_spelling_reads_as_acps() {
     };
     assert_eq!(
         stop_reasons(&restored),
-        ["end_turn", "cancelled", "max_tokens"]
+        [
+            "end_turn",
+            "cancelled",
+            "max_tokens",
+            "max_turn_requests",
+            "refusal"
+        ]
     );
     assert_eq!(fold(&replayed(&contents)), restored);
 }

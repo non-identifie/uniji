@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `_sh.uniji/self/attach`: a session hands the person a file, stored as the agent's own media
+  and linked in an `agent_message` of its turn, and refused with a message naming why for a
+  missing file, anything but a regular file, a file outside the browsable roots or one over
+  `media::MAX_FETCH`: `wire::AttachSelfRequest`, `wire::AttachSelfResponse`.
+- A claude-agent-acp sub-agent is a session of its own: listed with its `parent` and the
+  `subagent` mark while it is live, opened and paged live, ended and across a restart, named by a
+  `session` item on its parent's `think` call, and active wherever its root is. It takes no prompt,
+  mark or archive, is cancelled only under the agent's `cancel` grant, and a permission it asks
+  for is answerable on it and on its parent. The session file's header carries `subagent`.
 - `_sh.uniji/self/start` takes `agent` where it took `adapter`, as `session/new` does
   (**breaking**).
 - A pushed `_sh.uniji/session/changed` states `running`, `requires_action` or `idle`, read from
@@ -35,8 +44,7 @@
   at once; naming the caller arms as before.
 - `_sh.uniji/self/start`: a session starts a scripted session on any adapter under the
   daemon's configuration for it, and the new session keeps the caller as `parent` in its
-  header and on its row, under `_meta["sh.uniji/daemon"]`: `wire::StartSelfRequest`,
-  `wire::mark_parent`, `wire::parent_of`.
+  header and as the summary's `parent`: `wire::StartSelfRequest`.
 - `_sh.uniji/subscribe` replays nothing and reports no gap, and `sh.uniji/subscriptions` lists
   `topics` alone. `transcript::replay_from` is `transcript::replay_file`, which reads the whole
   file.

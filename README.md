@@ -67,6 +67,14 @@ Without Homebrew, the installer fetches the same release tarballs:
 curl -fsSL https://uniji.sh | sh
 ```
 
+Each release is immutable and attested by GitHub, which vouches for a download on any
+platform. With `gh` 2.93.0 or later, `gh release verify -R non-identifie/uniji` checks
+the release, and `gh release verify-asset <tag> <tarball> -R non-identifie/uniji` a
+tarball you downloaded. The Mac binary is also signed with a Developer ID and notarized:
+`codesign --verify --check-notarization -R=notarized -v "$(command -v uniji)"`. The
+installer runs both checks when it can, and [Check a
+download](https://uniji.sh/install#check-a-download) has the details.
+
 ## Quickstart
 
 List the registry, add an agent you have an account for, start the daemon under a

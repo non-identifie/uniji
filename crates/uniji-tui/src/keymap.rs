@@ -125,81 +125,52 @@ impl Action {
         Self::Quit,
     ];
 
+    const fn labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Palette => ("Palette", "palette"),
+            Self::NewSession => ("New session", "new"),
+            Self::Search => ("Search sessions", "search"),
+            Self::Archive => ("Archived sessions", "archive"),
+            Self::Sessions => ("Open session list", "sessions"),
+            Self::PinSessions => ("Pin session list", "pin"),
+            Self::NextWaiting => ("Next session that waits", "next waiting"),
+            Self::Level => ("Transcript level", "level"),
+            Self::Usage => ("Usage", "usage"),
+            Self::Background => ("Background work", "background"),
+            Self::EditDraft => ("Edit draft in $EDITOR", "editor"),
+            Self::RecoverStart => ("Recover start", "recover"),
+            Self::CancelTurn => ("Cancel turn", "cancel"),
+            Self::TakeBackQueued => ("Take back queued prompt", "take back"),
+            Self::RenameSession => ("Rename session", "rename"),
+            Self::ArchiveSession => ("Archive session", "archive it"),
+            Self::RestoreSession => ("Restore session", "restore"),
+            Self::DeleteSession => ("Delete session", "delete"),
+            Self::Mode => ("Agent mode", "mode"),
+            Self::NextMode => ("Cycle mode", "next mode"),
+            Self::Model => ("Model", "model"),
+            Self::ThinkingLevel => ("Thinking level", "thinking"),
+            Self::SearchTranscript => ("Search transcript", "find"),
+            Self::BlockAbove => ("Block above", "above"),
+            Self::BlockBelow => ("Block below", "below"),
+            Self::CopyBlock => ("Copy block", "copy"),
+            Self::Pager => ("Transcript in $PAGER", "pager"),
+            Self::Rewind => ("Rewind to prompt", "rewind"),
+            Self::Fork => ("Fork from prompt", "fork"),
+            Self::MouseCapture => ("Mouse capture", "mouse"),
+            Self::TerminalReport => ("Terminal report", "terminal"),
+            Self::Quit => ("Quit", "quit"),
+        }
+    }
+
     /// The name the palette lists it under. No name holds another, so typing
     /// one in full selects it.
     pub const fn name(self) -> &'static str {
-        match self {
-            Self::Palette => "Palette",
-            Self::NewSession => "New session",
-            Self::Search => "Search sessions",
-            Self::Archive => "Archived sessions",
-            Self::Sessions => "Open session list",
-            Self::PinSessions => "Pin session list",
-            Self::NextWaiting => "Next session that waits",
-            Self::Level => "Transcript level",
-            Self::Usage => "Usage",
-            Self::Background => "Background work",
-            Self::EditDraft => "Edit draft in $EDITOR",
-            Self::RecoverStart => "Recover start",
-            Self::CancelTurn => "Cancel turn",
-            Self::TakeBackQueued => "Take back queued prompt",
-            Self::RenameSession => "Rename session",
-            Self::ArchiveSession => "Archive session",
-            Self::RestoreSession => "Restore session",
-            Self::DeleteSession => "Delete session",
-            Self::Mode => "Agent mode",
-            Self::NextMode => "Cycle mode",
-            Self::Model => "Model",
-            Self::ThinkingLevel => "Thinking level",
-            Self::SearchTranscript => "Search transcript",
-            Self::BlockAbove => "Block above",
-            Self::BlockBelow => "Block below",
-            Self::CopyBlock => "Copy block",
-            Self::Pager => "Transcript in $PAGER",
-            Self::Rewind => "Rewind to prompt",
-            Self::Fork => "Fork from prompt",
-            Self::MouseCapture => "Mouse capture",
-            Self::TerminalReport => "Terminal report",
-            Self::Quit => "Quit",
-        }
+        self.labels().0
     }
 
     /// The word a footer hint gives it.
     pub const fn hint(self) -> &'static str {
-        match self {
-            Self::Palette => "palette",
-            Self::NewSession => "new",
-            Self::Search => "search",
-            Self::Archive => "archive",
-            Self::Sessions => "sessions",
-            Self::PinSessions => "pin",
-            Self::NextWaiting => "next waiting",
-            Self::Level => "level",
-            Self::Usage => "usage",
-            Self::Background => "background",
-            Self::EditDraft => "editor",
-            Self::RecoverStart => "recover",
-            Self::CancelTurn => "cancel",
-            Self::TakeBackQueued => "take back",
-            Self::RenameSession => "rename",
-            Self::ArchiveSession => "archive it",
-            Self::RestoreSession => "restore",
-            Self::DeleteSession => "delete",
-            Self::Mode => "mode",
-            Self::NextMode => "next mode",
-            Self::Model => "model",
-            Self::ThinkingLevel => "thinking",
-            Self::SearchTranscript => "find",
-            Self::BlockAbove => "above",
-            Self::BlockBelow => "below",
-            Self::CopyBlock => "copy",
-            Self::Pager => "pager",
-            Self::Rewind => "rewind",
-            Self::Fork => "fork",
-            Self::MouseCapture => "mouse",
-            Self::TerminalReport => "terminal",
-            Self::Quit => "quit",
-        }
+        self.labels().1
     }
 
     /// The pane it acts on, where it acts on one: the footer hints it only

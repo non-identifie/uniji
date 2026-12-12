@@ -260,6 +260,13 @@ pub struct SessionInfoMeta {
     /// Started unattended: nobody watches it until it needs a person. Absent when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unattended: bool,
+    /// The session whose agent started this one; absent when none did, as for a fork.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<SessionId>,
+    /// An agent's own sub-agent: listed while it runs or needs its reader, and taking no prompt,
+    /// mark or archive. Absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subagent: bool,
 }
 
 /// The schema of a member that is always sent, as `null` when it has no value.
@@ -795,10 +802,9 @@ pub struct SessionNewMeta {
     /// make a second session: ACP's `idempotencyKey` form, keyed to a start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_key: Option<IdempotencyKey>,
-    /// The session's first prompt, accepted before `session/new` is answered,
-    /// so a client gone by then still has it sent.
+    /// The session this one is started from; refused when the daemon holds no such session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt: Option<Vec<ContentBlock>>,
+    pub parent: Option<String>,
 }
 
 impl SessionNewMeta {
@@ -859,12 +865,6 @@ impl NewSessionRequest {
     #[must_use]
     pub fn with_start_key(self, start_key: IdempotencyKey) -> Self {
         self.change(|held| held.start_key = Some(start_key))
-    }
-
-    /// Sets `prompt`, keeping every other member.
-    #[must_use]
-    pub fn with_prompt(self, prompt: Vec<ContentBlock>) -> Self {
-        self.change(|held| held.prompt = Some(prompt))
     }
 }
 
@@ -1258,14 +1258,12 @@ pub struct OpenSessionResponse {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ServerStoppingNotification {}
 
-/// The refusal of a rewind in `mode`, which session `session_id` does not serve.
+/// `-32602`, reason `rewindUnsupported`: session `session_id` does not serve a rewind in `mode`.
 #[must_use]
 pub fn rewind_unsupported(session_id: &str, mode: &RewindMode) -> RpcError {
     let mode = serde_json::to_value(mode).unwrap_or_default();
-    RpcError::new(
-        crate::error_code::REWIND_UNSUPPORTED,
-        format!("session {session_id} cannot rewind in mode {mode}"),
-    )
+    RpcError::invalid_params(format!("session {session_id} cannot rewind in mode {mode}"))
+        .with_reason(crate::envelope::capability_reason::REWIND)
 }
 
 /// `_sh.uniji/session/rewind`'s params: return a session to before one of its
@@ -2447,6 +2445,8 @@ mod requests_and_results {
                 mark: crate::session::SessionMark::Unmarked,
                 needs_user: None,
                 unattended: false,
+                parent: None,
+                subagent: false,
             },
             extensions: serde_json::Map::new(),
         }

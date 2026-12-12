@@ -482,7 +482,7 @@ async fn an_adapter_not_read_for_the_cut_point_is_granted_no_fork() {
         .expect_err("refused");
 
     assert_eq!(granted, None);
-    assert_eq!(error.code, error_code::FORK_UNSUPPORTED);
+    assert!(error.is_fork_unsupported(), "{error:?}");
     assert_eq!(log.forks(), Vec::new());
 }
 

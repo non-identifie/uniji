@@ -42,3 +42,4 @@
 {"kind":"worktree_source","owner":"stub:1:a","worktree":{"path":"/w","branch":"feat/a","mainCheckout":"/r"},"lastSeenBranch":"feat/b"}
 {"kind":"background","tasks":[{"id":"t","state":"paused","toolCallId":"c-1","canStop":true,"outputFile":"/o","stopAsked":true},{"id":"u","state":"running","canStop":false}]}
 {"kind":"archive_armed","armed":true}
+{"kind":"child_report","child":"child-1","messageId":"m-1","text":"Found it","seq":7}

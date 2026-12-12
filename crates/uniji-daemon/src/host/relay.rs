@@ -3,8 +3,9 @@
 //! daemons until an idle timeout.
 
 use std::future::Future;
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::ExitStatusExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::time::Duration;
 
@@ -26,10 +27,13 @@ pub(crate) const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a daemon told of the adapter's exit has to close its connection.
 const LINGER_TIMEOUT: Duration = Duration::from_secs(8);
 const LINES_BUFFERED: usize = 256;
+/// How often a host with no daemon attached checks that one could still reach it.
+pub(crate) const SOCKET_CHECK: Duration = Duration::from_secs(5);
 
 pub(crate) struct RelayTiming {
     pub(crate) first_attach: Duration,
     pub(crate) idle: Duration,
+    pub(crate) socket_check: Duration,
     pub(crate) replay_cap: usize,
 }
 
@@ -37,6 +41,33 @@ pub(crate) struct RelayTiming {
 pub(crate) struct HostListeners {
     pub(crate) daemon: UnixListener,
     pub(crate) status: UnixListener,
+    pub(crate) socket: SocketFile,
+}
+
+/// The file the daemon's socket was bound at. Once it is removed or replaced,
+/// no daemon can attach to this host again.
+pub(crate) struct SocketFile {
+    path: PathBuf,
+    bound: Option<(u64, u64)>,
+}
+
+impl SocketFile {
+    pub(crate) fn of(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            bound: file_id(path),
+        }
+    }
+
+    fn is_current(&self) -> bool {
+        self.bound.is_some() && file_id(&self.path) == self.bound
+    }
+}
+
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()))
 }
 
 impl HostListeners {
@@ -48,6 +79,7 @@ impl HostListeners {
         Ok(Self {
             daemon: UnixListener::bind(socket)?,
             status: UnixListener::bind(status)?,
+            socket: SocketFile::of(socket),
         })
     }
 }
@@ -57,6 +89,7 @@ pub(crate) enum HostEnd {
     AdapterExited,
     Orphaned,
     NeverAttached,
+    Unreachable,
     Stopped,
 }
 
@@ -124,8 +157,9 @@ async fn next_daemon_line(daemon: &mut Option<Attachment>) -> Option<Vec<u8>> {
 }
 
 /// Relays between the adapter and the attached daemon until `adapter_exit`
-/// resolves, nobody attaches in time, or the host has been an orphan for
-/// `timing.idle` with nothing left unanswered.
+/// resolves, nobody attaches in time, the host has been an orphan for
+/// `timing.idle` with nothing left unanswered, or its socket file is gone
+/// while no daemon is attached, unanswered or not.
 pub(crate) async fn relay<R, W, E>(
     listeners: &HostListeners,
     from_adapter: R,
@@ -149,6 +183,8 @@ where
     let mut ever_attached = false;
     let mut adapter_exit = std::pin::pin!(adapter_exit);
     let listener = &listeners.daemon;
+    let mut socket_check = tokio::time::interval(timing.socket_check);
+    socket_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let status = loop {
         let orphan_deadline = deadline;
@@ -224,19 +260,33 @@ where
                 }
                 break status;
             }
+            _ = socket_check.tick(), if daemon.is_none() => {
+                if !listeners.socket.is_current() {
+                    return Ok(HostEnd::Unreachable);
+                }
+            }
             () = sleep_until(orphan_deadline) => {
                 return Ok(if ever_attached { HostEnd::Orphaned } else { HostEnd::NeverAttached });
             }
         }
     };
+    drain_and_tell_exit(&mut adapter_rx, &mut daemon, &mut ledger, status).await;
+    Ok(HostEnd::AdapterExited)
+}
+
+async fn drain_and_tell_exit(
+    adapter_rx: &mut mpsc::Receiver<Vec<u8>>,
+    daemon: &mut Option<Attachment>,
+    ledger: &mut Ledger,
+    status: Option<ExitStatus>,
+) {
     let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
         while let Some(line) = adapter_rx.recv().await {
-            deliver(&mut daemon, ledger.take_adapter_line(&line)).await;
+            deliver(daemon, ledger.take_adapter_line(&line)).await;
         }
     })
     .await;
-    tell_exit(&mut daemon, &ledger, status).await;
-    Ok(HostEnd::AdapterExited)
+    tell_exit(daemon, ledger, status).await;
 }
 
 /// An exit that shows first as a closed pipe is waited for.
@@ -461,6 +511,7 @@ mod tests {
             replay_cap: crate::host::replay::REPLAY_CAP_BYTES,
             first_attach: SOON,
             idle,
+            socket_check: Duration::from_millis(50),
         }
     }
 
@@ -757,6 +808,59 @@ mod tests {
         assert_eq!(ended(fixture).await, HostEnd::Orphaned);
     }
 
+    /// Leaves the relay an orphan holding an unanswered prompt, past an idle
+    /// timeout that would have ended it with nothing unanswered.
+    async fn orphaned_mid_turn() -> Fixture {
+        let fixture = start(timing(Duration::from_millis(100)));
+        let mut daemon = Daemon::connect(&fixture.socket).await;
+        daemon
+            .send(b"{\"id\":1,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"a\"}}\n")
+            .await;
+        tokio::time::timeout(SOON, async {
+            while !fixture
+                .adapter_saw
+                .lock()
+                .is_ok_and(|saw| saw.iter().any(|line| line.contains("session/prompt")))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the prompt never reached the adapter"));
+        drop(daemon);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!fixture.relay.is_finished(), "the turn is still in flight");
+        fixture
+    }
+
+    #[tokio::test]
+    async fn an_orphan_whose_socket_is_removed_ends_mid_turn() {
+        let fixture = orphaned_mid_turn().await;
+        std::fs::remove_file(&fixture.socket).unwrap_or_else(|err| panic!("remove: {err}"));
+        assert_eq!(ended(fixture).await, HostEnd::Unreachable);
+    }
+
+    #[tokio::test]
+    async fn an_orphan_whose_socket_is_replaced_ends_mid_turn() {
+        let fixture = orphaned_mid_turn().await;
+        std::fs::remove_file(&fixture.socket).unwrap_or_else(|err| panic!("remove: {err}"));
+        let _replacement = std::os::unix::net::UnixListener::bind(&fixture.socket)
+            .unwrap_or_else(|err| panic!("bind: {err}"));
+        assert_eq!(ended(fixture).await, HostEnd::Unreachable);
+    }
+
+    #[tokio::test]
+    async fn an_attached_host_outlives_its_removed_socket() {
+        let fixture = start(timing(Duration::from_millis(100)));
+        let mut daemon = Daemon::connect(&fixture.socket).await;
+        assert_eq!(daemon.round_trip("attached").await, "attached");
+        std::fs::remove_file(&fixture.socket).unwrap_or_else(|err| panic!("remove: {err}"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(daemon.round_trip("x").await, "x");
+        drop(daemon);
+        assert_eq!(ended(fixture).await, HostEnd::Unreachable);
+    }
+
     #[tokio::test]
     async fn adapter_output_while_detached_does_not_stall_the_host() {
         let fixture = start(timing(SOON));
@@ -882,6 +986,7 @@ mod tests {
             replay_cap: crate::host::replay::REPLAY_CAP_BYTES,
             first_attach: Duration::from_millis(100),
             idle: SOON,
+            socket_check: SOON,
         });
         assert_eq!(ended(fixture).await, HostEnd::NeverAttached);
     }

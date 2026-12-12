@@ -36,13 +36,13 @@ own; there, the position is a cursor the agent announces, where Uniji's is the
 The result is `{}` once the agent has rewound. A server checks, in this order:
 
 1. An unknown session is refused with `RESOURCE_NOT_FOUND` (-32002).
-2. A `mode` the session does not list is refused with `REWIND_UNSUPPORTED`
-   (-31018). An unbound session lists none
+2. A `mode` the session does not list is refused with `INVALID_PARAMS`
+   (-32602), reason `rewindUnsupported`. An unbound session lists none
    ([Which sessions can rewind](#which-sessions-can-rewind)).
 3. On a session whose `capabilities.rewind.duringTurn` is `refuse`, a turn
    running or a prompt accepted refuses the rewind with `TURN_RUNNING`
    (-31020). So does work of the agent's own it cannot cut under, such as a
-   compaction. It means *try again when that ends*, where `REWIND_UNSUPPORTED`
+   compaction. It means *try again when that ends*, where `rewindUnsupported`
    means *never on this session as it is bound now*. On a session whose
    `duringTurn` is `stop`, the rewind stops the turn instead
    ([A running turn](#a-running-turn)).

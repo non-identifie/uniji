@@ -79,7 +79,13 @@ async fn serve(
     let socket_path = instance.socket();
     let wanted = uniji_client::daemon::Wanted {
         client: uniji_protocol::initialize::Implementation::new("test-client", "0"),
-        adapters: specs,
+        adapters: specs
+            .into_iter()
+            .map(|spec| uniji_config::DeclaredAdapter {
+                label: spec.label,
+                ..uniji_config::DeclaredAdapter::new(spec.name, spec.command)
+            })
+            .collect(),
         settings: Vec::new(),
     };
 

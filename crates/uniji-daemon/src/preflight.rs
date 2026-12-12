@@ -18,8 +18,17 @@ pub fn resolve_program(program: &str) -> Option<PathBuf> {
         return is_executable(&candidate).then_some(candidate);
     }
 
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
+    resolve_program_on(program, &std::env::var_os("PATH")?)
+}
+
+/// [`resolve_program`], searching `path` rather than the daemon's `PATH`.
+#[must_use]
+pub fn resolve_program_on(program: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+    if program.contains('/') {
+        let candidate = PathBuf::from(program);
+        return is_executable(&candidate).then_some(candidate);
+    }
+    std::env::split_paths(path)
         .map(|dir| dir.join(program))
         .find(|candidate| is_executable(candidate))
 }

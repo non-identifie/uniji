@@ -13,19 +13,14 @@ use uniji_protocol::session_options::{
 const SWITCH_OFF: &str = "off";
 const SWITCH_ON: &str = "on";
 
-/// ACP's unstable category for how fast a model answers, which its SDK reads as
-/// a variant only under a feature this crate leaves off.
-const SPEED: &str = "speed";
-
 /// Whether `category` is a model's own setting. claude-agent-acp before 0.109.0
 /// and codex-acp before 2.8.0 file fast mode under `model_config`, later ones
 /// under `speed`.
 fn is_model_setting(category: Option<&SessionConfigOptionCategory>) -> bool {
-    match category {
-        Some(SessionConfigOptionCategory::ModelConfig) => true,
-        Some(SessionConfigOptionCategory::Other(other)) => other == SPEED,
-        _ => false,
-    }
+    matches!(
+        category,
+        Some(SessionConfigOptionCategory::ModelConfig | SessionConfigOptionCategory::Speed)
+    )
 }
 
 /// A model setting declared as an `off`/`on` or `false`/`true` select, or a

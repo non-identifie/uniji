@@ -235,7 +235,7 @@ async fn resolve(params: &RewindRequest, state: &Arc<SharedState>) -> Result<Tar
     };
     let transcript = entry.transcript.lock().await;
     let cut = match cut(&transcript, Some(&params.message_id))? {
-        Cut::BeforeFirstPrompt => None,
+        Cut::BeforeAnyPrompt => None,
         Cut::AfterAgentMessage { message_id, .. } => Some(message_id),
     };
     let from = transcript[prompt_position(&transcript, &params.message_id)?].id;

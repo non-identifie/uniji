@@ -182,9 +182,6 @@ pub(crate) struct Stalls {
     /// Holds a session's open or page between reading its snapshot and answering, the window
     /// in which a record can land above the reply's `seq`.
     pub(crate) snapshot: Registry,
-    /// Holds a connection's push task with an event in hand, where an answer that keeps its
-    /// place among the events waits for it.
-    pub(crate) forward: Slot,
     /// Holds a permission request between applying its call and registering it.
     pub(crate) ask: Registry,
 }
@@ -200,7 +197,6 @@ impl Default for Stalls {
             send: Registry::new("send"),
             replay: Registry::new("replay"),
             snapshot: Registry::new("snapshot"),
-            forward: Slot::new("forward"),
         }
     }
 }

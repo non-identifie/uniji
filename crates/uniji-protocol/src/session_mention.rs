@@ -115,6 +115,7 @@ mod tests {
             start: 0,
             end: 3,
             uri: "uniji://file/a.b".to_string(),
+            mime_type: None,
             line: None,
             heading: None,
         };

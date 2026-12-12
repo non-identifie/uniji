@@ -20,6 +20,7 @@ use uniji_server::fold::amend_held_call;
 use uniji_server::sink::TranscriptSink;
 
 use crate::acp::DaemonSink;
+use crate::air_subagents::SubagentEnd;
 use crate::ipc::publish_session_changed;
 use crate::state::SharedState;
 use crate::transcript::Transcript;
@@ -152,6 +153,93 @@ struct Task {
     stop_asked: bool,
     output_file: Option<String>,
     tail_end: Option<Arc<watch::Sender<bool>>>,
+    subagent: Option<Subagent>,
+}
+
+/// What a sub-agent's task holds beyond a task's.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Subagent {
+    /// The child's last message so far, which its call ends with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<Report>,
+    /// The child sessions this child started, whose updates fold into its call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nested: Vec<String>,
+}
+
+/// A sub-agent's last message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Report {
+    /// The message's id, when the adapter names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// The message's text.
+    pub text: String,
+    /// The adapter host's sequence number of the last chunk added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+}
+
+/// A chunk of a sub-agent's last message, as the session file keeps it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ReportChunk {
+    /// The sub-agent's child session, its task's id.
+    pub child: String,
+    /// The message's id, when the adapter names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// The chunk's text.
+    pub text: String,
+    /// The adapter host's sequence number of the update that carried it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+}
+
+impl ReportChunk {
+    /// Adds the chunk to the report of its task among `tasks`, when that is a sub-agent's.
+    pub(crate) fn add_to(self, tasks: &mut [KeptTask]) {
+        let task = tasks.iter_mut().find(|task| task.id == self.child);
+        if let Some(subagent) = task.and_then(|task| task.subagent.as_mut()) {
+            subagent.append_report(self.message_id, &self.text, self.seq);
+        }
+    }
+}
+
+impl Subagent {
+    /// Adds a chunk of the child's message to its report; a new message starts it
+    /// over, so the report is the child's last message. A chunk the adapter host
+    /// replays after it was added is not added again, and answers `false`.
+    pub(crate) fn append_report(
+        &mut self,
+        message_id: Option<String>,
+        text: &str,
+        seq: Option<u64>,
+    ) -> bool {
+        let last = self.report.as_ref().and_then(|report| report.seq);
+        if seq.zip(last).is_some_and(|(seq, last)| seq <= last) {
+            return false;
+        }
+        match &mut self.report {
+            Some(report) if report.message_id == message_id => {
+                report.text.push_str(text);
+                report.seq = seq.or(report.seq);
+            }
+            report => {
+                *report = Some(Report {
+                    message_id,
+                    text: text.to_string(),
+                    seq,
+                });
+            }
+        }
+        true
+    }
 }
 
 impl Task {
@@ -211,6 +299,9 @@ pub struct KeptTask {
     /// restart still reads as a cancel.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_asked: bool,
+    /// A sub-agent's, whose child session's id is the task's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<Subagent>,
 }
 
 /// What the call that started a task should read.
@@ -222,7 +313,7 @@ pub(crate) struct CallReading {
 }
 
 impl CallReading {
-    fn applied_to(&self, call: v2::ToolCallUpdate) -> v2::ToolCallUpdate {
+    pub(crate) fn applied_to(&self, call: v2::ToolCallUpdate) -> v2::ToolCallUpdate {
         uniji_server::fold::cancellable(call.status(self.status.clone()), self.cancellable)
     }
 }
@@ -280,6 +371,7 @@ impl AsyncTasks {
                     stop_asked: false,
                     output_file: None,
                     tail_end: None,
+                    subagent: None,
                 });
                 task.can_stop = can_stop;
                 task.bind(tool_call_id);
@@ -405,8 +497,8 @@ impl AsyncTasks {
         u32::try_from(live).unwrap_or(u32::MAX)
     }
 
-    /// Absent at zero: the daemon counts no sub-agents, so a `0` would claim
-    /// more than it knows.
+    /// Absent at zero: an adapter without native sub-agent sessions reports no
+    /// sub-agent, so a `0` would claim more than the daemon knows.
     #[must_use]
     pub fn background(&self) -> Option<u32> {
         Some(self.live()).filter(|live| *live > 0)
@@ -426,6 +518,7 @@ impl AsyncTasks {
                 can_stop: task.can_stop,
                 output_file: task.output_file.clone(),
                 stop_asked: task.stop_asked,
+                subagent: task.subagent.clone(),
             })
             .collect();
         kept.sort_by(|a, b| a.id.cmp(&b.id));
@@ -450,6 +543,7 @@ impl AsyncTasks {
                     stop_asked: kept.stop_asked,
                     output_file: kept.output_file,
                     tail_end: followed.then(|| Arc::new(watch::channel(false).0)),
+                    subagent: kept.subagent,
                 };
                 (kept.id, task)
             })
@@ -491,6 +585,90 @@ impl AsyncTasks {
         self.tasks
             .values()
             .any(|task| !task.state.is_live() && task.tool_call_id.as_deref() == Some(tool_call_id))
+    }
+
+    /// A sub-agent's child session starts, shown on `tool_call_id`. A second spawn of
+    /// a known child changes nothing.
+    pub(crate) fn spawn_subagent(&mut self, child: &str, tool_call_id: String) -> Applied {
+        if self.tasks.contains_key(child) {
+            return Applied::default();
+        }
+        self.tasks.insert(
+            child.to_string(),
+            Task {
+                state: TaskState::Running,
+                tool_call_id: Some(tool_call_id),
+                can_stop: false,
+                stop_asked: false,
+                output_file: None,
+                tail_end: None,
+                subagent: Some(Subagent::default()),
+            },
+        );
+        Applied {
+            count_changed: true,
+            ..Applied::default()
+        }
+    }
+
+    /// A sub-agent's child session ends. `cancelled` reads as a cancel, as a stop
+    /// this daemon asked for does.
+    pub(crate) fn end_subagent(&mut self, child: &str, end: SubagentEnd) -> Applied {
+        let state = match end {
+            SubagentEnd::Completed => TaskState::Completed,
+            SubagentEnd::Failed | SubagentEnd::Disconnected => TaskState::Failed,
+            SubagentEnd::Cancelled => {
+                if let Some(task) = self.tasks.get_mut(child) {
+                    task.stop_asked = true;
+                }
+                TaskState::Stopped
+            }
+        };
+        self.apply(AsyncTaskUpdate::State {
+            id: child.to_string(),
+            state,
+            tool_call_id: None,
+            output_file: None,
+        })
+    }
+
+    /// The live sub-agents' child session ids, each with the children it started.
+    pub(crate) fn subagents(&self) -> impl Iterator<Item = (&str, &[String])> {
+        self.tasks.iter().filter_map(|(id, task)| {
+            let subagent = task.subagent.as_ref().filter(|_| task.state.is_live())?;
+            Some((id.as_str(), subagent.nested.as_slice()))
+        })
+    }
+
+    fn subagent_mut(&mut self, child: &str) -> Option<&mut Subagent> {
+        self.tasks.get_mut(child)?.subagent.as_mut()
+    }
+
+    /// Whether the chunk was added to a live sub-agent's report, and so is to be kept.
+    pub(crate) fn note_report(&mut self, chunk: &ReportChunk) -> bool {
+        let Some(subagent) = self.subagent_mut(&chunk.child) else {
+            return false;
+        };
+        subagent.append_report(chunk.message_id.clone(), &chunk.text, chunk.seq)
+    }
+
+    /// Whether `nested`, started by `top`'s child, is new to it.
+    pub(crate) fn note_nested(&mut self, top: &str, nested: &str) -> bool {
+        let Some(subagent) = self.subagent_mut(top) else {
+            return false;
+        };
+        let new = !subagent.nested.iter().any(|known| known == nested);
+        if new {
+            subagent.nested.push(nested.to_string());
+        }
+        new
+    }
+
+    /// The report a sub-agent wrote, if any.
+    #[must_use]
+    pub(crate) fn report(&self, child: &str) -> Option<&str> {
+        let report = self.tasks.get(child)?.subagent.as_ref()?.report.as_ref()?;
+        Some(report.text.as_str()).filter(|text| !text.trim().is_empty())
     }
 
     /// Forgets every task, for when nothing can report their end any more,
@@ -568,7 +746,7 @@ pub(crate) async fn fold<S: TranscriptSink>(
 
 /// Records the session's live tasks as they stand now, so concurrent folds
 /// leave the last state on disk whatever order they finish in.
-async fn keep_tasks(state: &Arc<SharedState>, session_id: &str) {
+pub(crate) async fn keep_tasks(state: &Arc<SharedState>, session_id: &str) {
     let sessions = state.sessions.lock().await;
     if let Some(entry) = sessions.get(session_id) {
         crate::transcript::record_background(state, session_id, entry.async_tasks.kept()).await;
@@ -648,6 +826,7 @@ pub(crate) async fn settle_abandoned(
         return;
     };
     cancel_calls(state, session_id, transcript, calls).await;
+    crate::subagent_sessions::end_abandoned(state, session_id).await;
     crate::transcript::record_background(state, session_id, Vec::new()).await;
 }
 
@@ -987,6 +1166,20 @@ mod tests {
         tasks.apply(state("ended", "completed"));
 
         assert_eq!(tasks.abandon(), None);
+    }
+
+    #[test]
+    fn a_report_chunk_replayed_after_it_was_added_is_not_added_again() {
+        let mut subagent = Subagent::default();
+        let message = || Some("m-1".to_string());
+        assert!(subagent.append_report(message(), "Found ", Some(4)));
+        assert!(subagent.append_report(message(), "it", Some(5)));
+        assert!(!subagent.append_report(message(), "it", Some(5)));
+        assert!(!subagent.append_report(message(), "Found ", Some(4)));
+        assert_eq!(
+            subagent.report.map(|report| report.text).as_deref(),
+            Some("Found it")
+        );
     }
 
     #[test]

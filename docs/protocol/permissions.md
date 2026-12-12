@@ -254,8 +254,9 @@ The transcript is the server's, so the server does it:
   Describing a pending request, it SHOULD read what the subject leaves out off the call the
   subject names.
 - A `command` subject carries no `toolCall` and changes no call.
-- Where the agent names no call, the server mints the `toolCallId`. Nothing else reports on
-  that call, so the server MUST give it a final status when the request resolves:
+- Where the agent names no call, the server mints the `toolCallId`, and names it after the
+  request's `permissionId`. Nothing else reports on that call, so the server MUST give it a
+  final status when the request resolves:
   `completed` when an `allow_once` or `allow_always` option was selected, `cancelled`
   otherwise.
 

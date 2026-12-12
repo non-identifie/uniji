@@ -31,7 +31,6 @@ pub fn admit(params: &ForkSessionRequest, grant: Option<&ForkCapability>) -> Res
 
 #[cfg(test)]
 mod tests {
-    use uniji_protocol::envelope::error_code;
     use uniji_protocol::prompt::ContentBlock;
 
     use super::*;
@@ -51,7 +50,7 @@ mod tests {
     }
 
     fn refused(result: Result<(), RpcError>) -> bool {
-        result.is_err_and(|error| error.code == error_code::FORK_UNSUPPORTED)
+        result.is_err_and(|error| error.is_fork_unsupported())
     }
 
     #[test]

@@ -6,6 +6,7 @@
 
 use serde_json::{Value, json};
 use uniji_protocol::elicitation::{ElicitationSchema, Unfit, validate};
+use uniji_protocol::session::{RewindMode, rewind_unsupported};
 use uniji_protocol::{NoDefault, RpcError, TooLarge, TooLargeOf};
 
 fn wire(error: &RpcError) -> (Value, Value) {
@@ -53,6 +54,10 @@ fn every_unavailable_reason_has_its_wire_shape() {
         (
             RpcError::cannot_run("omp", "m", Some("d")),
             json!({"reason": "cannotRun", "name": "omp", "detail": "d"}),
+        ),
+        (
+            RpcError::not_configured("omp", "m"),
+            json!({"reason": "notConfigured", "name": "omp"}),
         ),
         (RpcError::no_provider("m"), json!({"reason": "noProvider"})),
     ];
@@ -238,4 +243,20 @@ fn a_session_setup_refusal_has_its_wire_shape() {
     ] {
         assert_eq!(wire(&error), (json!(-32602), data));
     }
+}
+
+#[test]
+fn a_missing_rewind_or_fork_capability_is_refused_by_reason() {
+    let rewind = rewind_unsupported("s", &RewindMode::Files);
+    let fork = RpcError::fork_unsupported("s", "it grants no fork");
+    assert_eq!(
+        wire(&rewind),
+        (json!(-32602), json!({"reason": "rewindUnsupported"}))
+    );
+    assert_eq!(
+        wire(&fork),
+        (json!(-32602), json!({"reason": "forkUnsupported"}))
+    );
+    assert!(rewind.is_rewind_unsupported() && !rewind.is_fork_unsupported());
+    assert!(fork.is_fork_unsupported() && !fork.is_rewind_unsupported());
 }

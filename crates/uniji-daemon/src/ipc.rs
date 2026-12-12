@@ -6,33 +6,25 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use uniji_protocol::{
-    initialize::{
-        CapabilitiesExt, ClientCapabilitiesExt, InitializeRequestExt, InitializeResponseExt,
-        SessionCapabilitiesExt,
-    },
+    initialize::{CapabilitiesExt, SessionCapabilitiesExt},
     session::ListSessionsRequestExt,
 };
 
 use anyhow::{Context, Result};
-use futures::StreamExt;
-use futures::future::BoxFuture;
-use futures::stream::FuturesUnordered;
 use serde_json::Value;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::oneshot;
 
-use crate::extension::{Notice, Peer};
 use crate::lifecycle::{CloseReason, Lifecycle};
-use crate::wire::{self, DaemonRequest, Profile};
+use crate::wire::{self, DaemonRequest};
 use uniji_protocol::entry::v2;
 use uniji_protocol::meta::key;
 use uniji_protocol::prompt::ContentBlock;
 use uniji_protocol::{
-    Envelope, RequestId, RpcError,
+    RpcError,
     elicitation::{RespondElicitationRequest, RespondElicitationResponse},
     event::Event,
-    initialize::{InitializeResponse, read_request},
-    method, notification,
+    method,
     permission::{PermissionAnswer, RespondPermissionRequest, RespondPermissionResponse},
     prompt::{
         CancelSessionNotification, CancelTerminalRequest, CancelTerminalResponse,
@@ -41,19 +33,17 @@ use uniji_protocol::{
     },
     push::PushRegisterResponse,
     request::ClientRequest,
-    sequence::{Seq, SubscribeRequest, SubscribeResponse, Topic},
     session::{
         ArchiveSessionRequest, ArchiveSessionResponse, Checkout, CloseSessionRequest,
         CloseSessionResponse, DeleteSessionRequest, DeleteSessionResponse, ForkCapability,
         ForkHistory, ForkSessionRequest, ListSessionsRequest, ListSessionsResponse, McpServer,
         NewSessionRequest, NewSessionResponse, OpenSessionRequest, OpenSessionResponse,
         PageRequest, PageResponse, ResumeSessionRequest, ResumeSessionResponse, RewindCapability,
-        RewindMode, RewindRequest, ServerStoppingNotification, SessionChangedNotification,
-        SessionDeletedNotification, SessionId, SessionInfo, SessionInfoCapabilities,
-        SessionInfoMeta, SessionMark, SessionNewMeta, SessionState,
-        SessionSystemPromptCapabilities, SetMarkRequest, SetMarkResponse, SetSessionTitleRequest,
-        SetSessionTitleResponse, SetupOffer, SystemPrompt, UnarchiveSessionRequest,
-        UnarchiveSessionResponse, check_system_prompt,
+        RewindMode, RewindRequest, SessionChangedNotification, SessionDeletedNotification,
+        SessionId, SessionInfo, SessionInfoCapabilities, SessionInfoMeta, SessionMark,
+        SessionNewMeta, SessionState, SessionSystemPromptCapabilities, SetMarkRequest,
+        SetMarkResponse, SetSessionTitleRequest, SetSessionTitleResponse, SetupOffer, SystemPrompt,
+        UnarchiveSessionRequest, UnarchiveSessionResponse, check_system_prompt,
     },
     session_options::{
         InitialSessionConfigOption, SessionOptionsMeta, SessionOptionsRequest,
@@ -63,265 +53,25 @@ use uniji_protocol::{
 use uniji_server::rfc3339_from_millis;
 
 use crate::adapter::adapter_sender;
+use crate::archive_tool::token_session;
 use crate::browse::Refusal;
 use crate::client_setup::ClientSetup;
 use crate::config;
 use crate::permission::AnswerError;
 use crate::preview::PreviewKey;
-use crate::sequence::{NumberedEvent, SequencedEvent};
 use crate::state::{
-    ConnectionLease, DaemonCommand, HandedPrompt, LabelOrigin, PromptTx, QueuedReply, SessionEntry,
-    SharedState, TurnControl, Withdrawal,
+    DaemonCommand, HandedPrompt, LabelOrigin, PromptTx, QueuedReply, SessionEntry, SharedState,
+    TurnControl, Withdrawal,
 };
 use crate::transcript::{Transcript, record_config, record_rename};
-use crate::transport::{ByteLines, ByteSink, LineSink, LineStream, encode_message};
-use uniji_protocol::active::ActiveSessions;
-use uniji_protocol::question::Answer;
+use crate::transport::{ByteLines, ByteSink, LineSink, LineStream};
 use uniji_server::accept::accept_surviving;
-use uniji_server::delivery::{Delivery, Held, SetUpVerb, Verdict};
-use uniji_server::effect_order::{EffectOrder, Lane};
-use uniji_server::questions;
-use uniji_server::replay::Replaying;
-use uniji_server::reply_order::{Pace, Question, ReplyOrder};
-use uniji_server::serve::{BATCH_REFUSED, INBOUND_DEPTH};
-use uniji_server::snapshot::{Holds, SnapshotHold};
-use uniji_server::submissions::Submitting;
+use uniji_server::snapshot::SnapshotHold;
 
 /// How long a session label may be. Long enough for a sentence naming what the
 /// session is about, bounded so a client that keeps renaming cannot grow every
 /// `list_sessions` response without limit.
 pub(crate) const LABEL_LIMIT: usize = 200;
-
-/// What a connection gains by completing the handshake. Its presence *is* the
-/// promotion: before it, no verb is served and no notification is streamed.
-#[derive(Clone)]
-struct Promoted {
-    profile: Profile,
-    protocol_version: uniji_protocol::initialize::UnijiVersion,
-    /// What this connection receives: [`uniji_server::delivery`].
-    ///
-    /// Each topic carries the sequence number its subscription began at, and an event at or
-    /// below it is dropped: the reply promises the events above it alone.
-    delivery: Delivery,
-    /// Where this connection's `accounts` subscription began, `None` until it subscribes.
-    /// Beside [`Promoted::delivery`] because naming it narrows nothing.
-    accounts: Option<Seq>,
-    /// Declared ACP's `session.promptSuggestions`, so suggestions reach it.
-    prompt_suggestions: bool,
-    /// No other request has arrived, so another `initialize` may replace this one.
-    repeatable: bool,
-    /// Declared ACP's `elicitation.form`, so it is asked elicitations.
-    shows_forms: bool,
-}
-
-/// What a connection is, before and independently of the handshake.
-///
-/// Separate from [`Promoted`] because it exists from the moment the socket is
-/// accepted: the lease has to outlive every path out of the loop, including one
-/// where `initialize` never arrived.
-struct Connection {
-    presence: crate::push::ConnectionPresence,
-    /// The paired device on the other end; `None` for a local connection.
-    device: Option<uniji_server::devices::DeviceId>,
-    lease: ConnectionLease,
-    /// Held for the connection's whole life, which is what keeps the receiving
-    /// end from ever closing under the loop.
-    notices_tx: mpsc::UnboundedSender<Notice>,
-    replays_tx: mpsc::UnboundedSender<ReplayRequest>,
-    pauses_tx: mpsc::UnboundedSender<Pause>,
-    snapshot_hold: SnapshotHold,
-    reply_order: ReplyOrder,
-    queued: QueuedPrompts,
-    /// The sessions the push task asks the questions of: those active on the connection once
-    /// the reply that made them so is queued.
-    activity_tx: tokio::sync::watch::Sender<ActiveSessions>,
-    asked: AskedQuestions,
-}
-
-/// The questions the connection has been sent as requests, shared by the push task, which asks
-/// and withdraws them, and the request half, which takes their answers.
-type AskedQuestions = Arc<std::sync::Mutex<questions::Asked>>;
-
-/// The push task's half of what a [`Connection`] asks of it.
-type AskedOfPushes = (
-    mpsc::UnboundedReceiver<Notice>,
-    mpsc::UnboundedReceiver<ReplayRequest>,
-    mpsc::UnboundedReceiver<Pause>,
-    Holds,
-    Pace,
-    (tokio::sync::watch::Receiver<ActiveSessions>, AskedQuestions),
-);
-
-impl Connection {
-    fn opened(
-        state: &Arc<SharedState>,
-        device: Option<uniji_server::devices::DeviceId>,
-    ) -> (Self, AskedOfPushes) {
-        let (notices_tx, notices) = mpsc::unbounded_channel();
-        let (replays_tx, replays) = mpsc::unbounded_channel();
-        let (pauses_tx, pauses) = mpsc::unbounded_channel();
-        let (snapshot_hold, holds) = SnapshotHold::new();
-        let (reply_order, pace) = ReplyOrder::new();
-        let (activity_tx, activity) = tokio::sync::watch::channel(ActiveSessions::default());
-        let asked = AskedQuestions::default();
-        let connection = Self {
-            presence: state.push.connection(),
-            device,
-            lease: ConnectionLease::new(state.clone()),
-            notices_tx,
-            replays_tx,
-            pauses_tx,
-            snapshot_hold,
-            reply_order,
-            queued: QueuedPrompts::default(),
-            activity_tx,
-            asked: Arc::clone(&asked),
-        };
-        let questioning = (activity, asked);
-        (
-            connection,
-            (notices, replays, pauses, holds, pace, questioning),
-        )
-    }
-}
-
-/// This connection's prompts still waiting on their hand-over, by request id.
-#[derive(Clone, Default)]
-struct QueuedPrompts(Arc<std::sync::Mutex<HashMap<RequestId, Withdrawal>>>);
-
-impl QueuedPrompts {
-    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<RequestId, Withdrawal>> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Holds `withdrawal` until `answer` resolves, however it resolves.
-    fn track(&self, id: RequestId, withdrawal: Withdrawal, answer: HeldAnswer) -> HeldAnswer {
-        self.held().insert(id.clone(), withdrawal);
-        let queued = self.clone();
-        Box::pin(async move {
-            let answered = answer.await;
-            queued.held().remove(&id);
-            answered
-        })
-    }
-
-    fn take(&self, id: &RequestId) -> Option<Withdrawal> {
-        self.held().remove(id)
-    }
-}
-
-/// Holds the push task between two events until `resume` fires or drops.
-///
-/// Taken around a request that changes what the connection is delivered: every event the
-/// push task has not yet consumed is then judged by the new state, and none reaches the
-/// socket ahead of the reply.
-struct Pause {
-    held: tokio::sync::oneshot::Sender<()>,
-    resume: tokio::sync::oneshot::Receiver<()>,
-}
-
-/// Pauses the push task when `line` is a `_sh.uniji/subscribe` or a repeated `initialize`,
-/// returning what resumes it once dropped. A push task
-/// that has ended holds nothing, and the connection is closing anyway.
-/// A request that ends a session's activity changes them too: no event of the session may
-/// follow its reply.
-async fn pause_if_changing_topics(
-    line: &str,
-    connection: &Connection,
-    promoted: Option<&Promoted>,
-) -> Option<tokio::sync::oneshot::Sender<()>> {
-    let ends = || matches!(set_up_verb(line), Some(SetUpVerb::Ended(_)));
-    let repeats = || {
-        promoted.is_some_and(|promoted| promoted.repeatable)
-            && asks(line, "initialize", method::INITIALIZE)
-    };
-    let changes = changes_topics(line) || repeats() || (promoted.is_some() && ends());
-    if !changes {
-        return None;
-    }
-    let (held, paused) = tokio::sync::oneshot::channel();
-    let (resume, resumed) = tokio::sync::oneshot::channel();
-    if connection
-        .pauses_tx
-        .send(Pause {
-            held,
-            resume: resumed,
-        })
-        .is_ok()
-    {
-        let _ = paused.await;
-    }
-    Some(resume)
-}
-
-/// The set-up or close `line` asks for, so an ACP client's delivery follows it.
-fn set_up_verb(line: &str) -> Option<SetUpVerb> {
-    // A slash-free probe, as in `changes_topics`; any `\u` escape may spell a method too.
-    if !["new", "resume", "fork", "close", "archive", "delete", "\\u"]
-        .iter()
-        .any(|verb| line.contains(verb))
-    {
-        return None;
-    }
-    match serde_json::from_str(line) {
-        Ok(Envelope::Request { method, params, .. }) => {
-            SetUpVerb::of(&method, &Envelope::params_or_null(params.as_ref()))
-        }
-        _ => None,
-    }
-}
-
-fn answered_result(handled: &Handled) -> Option<&Value> {
-    match &handled.response {
-        Some(Envelope::Response {
-            payload: uniji_protocol::ResponsePayload::Result(result),
-            ..
-        }) => Some(result),
-        _ => None,
-    }
-}
-
-fn changes_topics(line: &str) -> bool {
-    asks(line, "subscribe", method::SUBSCRIBE)
-}
-
-/// Whether `line` is a request for `wanted`, parsed only once it may spell `probe`.
-fn asks(line: &str, probe: &str, wanted: &str) -> bool {
-    // A slash-free probe: JSON may escape the method's `/` as `\/`, and any `\u` escape may
-    // spell it too.
-    [probe, "\\u"].iter().any(|probe| line.contains(probe))
-        && matches!(
-            serde_json::from_str(line),
-            Ok(Envelope::Request { method, .. }) if method == wanted
-        )
-}
-
-fn question_answered(line: &str) -> Option<Question> {
-    if !line.contains("respond") {
-        return None;
-    }
-    match serde_json::from_str(line) {
-        Ok(Envelope::Request { method, params, .. }) => {
-            Question::answered_by(&method, params.as_ref()?)
-        }
-        _ => None,
-    }
-}
-
-/// A `session/resume`'s `replayFrom` history, written by the push task so
-/// no live update can overtake the history it continues. Sent before the resume
-/// is dispatched: the push task holds every event from `held` until `go` says
-/// whether to replay, so none lands between the request and `replay_complete`.
-struct ReplayRequest {
-    session_id: SessionId,
-    replaying: Replaying,
-    held: tokio::sync::oneshot::Sender<()>,
-    go: tokio::sync::oneshot::Receiver<bool>,
-    /// The error the resume is answered with when the replay could not be read.
-    done: tokio::sync::oneshot::Sender<Result<(), RpcError>>,
-}
 
 /// Binds the daemon's socket.
 ///
@@ -378,96 +128,15 @@ pub async fn serve_on(listener: UnixListener, state: Arc<SharedState>) -> Result
 }
 
 /// Returns once every connection has closed, or [`LEAVE_WITHIN`] has passed.
+///
+/// [`LEAVE_WITHIN`]: uniji_server::serve::LEAVE_WITHIN
 pub(crate) async fn until_left(mut connections: tokio::task::JoinSet<()>, state: &SharedState) {
     tokio::select! {
         () = async { while connections.join_next().await.is_some() {} } => {}
-        () = state.shutdown.wait_past(LEAVE_WITHIN) => {
+        () = state.shutdown.wait_past(uniji_server::serve::LEAVE_WITHIN) => {
             tracing::debug!(open = connections.len(), "leaving connections that did not close");
         }
     }
-}
-
-/// Returns once every held answer is queued, or [`ANSWER_WITHIN`] has passed.
-async fn finish_held(held: &mut tokio::task::JoinSet<()>, state: &SharedState) {
-    tokio::select! {
-        () = async { while held.join_next().await.is_some() {} } => {}
-        () = state.shutdown.wait_past(ANSWER_WITHIN) => {}
-    }
-}
-
-/// Returns once `task` runs no more. It may have been awaited already, which its handle
-/// admits once only.
-async fn end(task: tokio::task::JoinHandle<()>) {
-    if !task.is_finished() {
-        task.abort();
-        let _ = task.await;
-    }
-}
-
-/// What the delivery task does with `event` under `snapshot`, a replayed one dropped.
-fn judged(
-    snapshot: &Delivering,
-    replayed_through: &HashMap<SessionId, ReplayCoverage>,
-    NumberedEvent { source, number }: &NumberedEvent,
-) -> Verdict {
-    if already_replayed(replayed_through, &source.event, *number) {
-        Verdict::Drop
-    } else {
-        snapshot.verdict(source, *number)
-    }
-}
-
-/// Writes what `snapshot` now claims of the held events, ahead of any later event. `false`
-/// once the writer is gone.
-async fn release_held(
-    (held, behind): (&mut Held<NumberedEvent>, &mut questions::Behind),
-    snapshot: &Delivering,
-    replayed_through: &HashMap<SessionId, ReplayCoverage>,
-    outbound: &mpsc::Sender<Outbound>,
-) -> bool {
-    let mut envelopes: Vec<Envelope> = held
-        .release(|event| judged(snapshot, replayed_through, event))
-        .into_iter()
-        .filter_map(|NumberedEvent { source, .. }| {
-            source.event.into_sequenced_envelope(source.seq).ok()
-        })
-        .collect();
-    envelopes.extend(behind.released(!held.is_empty()));
-    let bounded = snapshot.profile == Some(Profile::Trusted);
-    envelopes.is_empty()
-        || outbound
-            .send(Outbound::Peer { envelopes, bounded })
-            .await
-            .is_ok()
-}
-
-/// Given up on at the cut, since a peer that stopped reading leaves no room in the queue.
-async fn say_stopping(
-    outbound: &mpsc::Sender<Outbound>,
-    bounded: bool,
-    cut: &mut tokio::sync::watch::Receiver<bool>,
-) {
-    let envelope = match Event::ServerStopping(ServerStoppingNotification {}).into_envelope() {
-        Ok(envelope) => envelope,
-        Err(err) => {
-            tracing::warn!(?err, "dropping an unserializable event");
-            return;
-        }
-    };
-    tokio::select! {
-        biased;
-        _ = cut.wait_for(|cut| *cut) => {}
-        _ = queue_one(envelope, bounded, outbound) => {}
-    }
-}
-
-/// `false` once the writer is gone.
-async fn queue_one(envelope: Envelope, bounded: bool, outbound: &mpsc::Sender<Outbound>) -> bool {
-    let envelopes = vec![envelope];
-    outbound
-        .send(Outbound::Peer { envelopes, bounded })
-        .await
-        .is_ok()
 }
 
 async fn handle_client(stream: UnixStream, state: Arc<SharedState>) -> Result<()> {
@@ -479,141 +148,12 @@ async fn handle_client(stream: UnixStream, state: Arc<SharedState>) -> Result<()
 /// so only this says which one stalled.
 static NEXT_PEER: AtomicU64 = AtomicU64::new(1);
 
-/// Separates a stall from a healthy write: an order of magnitude under the ten-plus seconds
-/// observed, and orders above a loopback write.
-const SLOW_PEER_WRITE: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// How long a stopping daemon waits for its connections to finish and close.
-const LEAVE_WITHIN: std::time::Duration = std::time::Duration::from_millis(250);
-
-/// How much of [`LEAVE_WITHIN`] an answer in flight may take; the rest is the close's.
-const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_millis(200);
-
-/// How many outbound items may sit between a producer and the socket.
-///
-/// Bounded so a peer that stopped reading back-pressures this connection's own producers
-/// rather than growing a queue without limit.
-const OUTBOUND_DEPTH: usize = 256;
-
-/// Whether this peer is written to under a bound.
-fn is_trusted(promoted: Option<&Promoted>) -> bool {
-    promoted.is_some_and(|connection| connection.profile == Profile::Trusted)
-}
-
-/// What this connection owes its peer, in the order it was queued.
-///
-/// One queue for four producers — replies, replayed records, events, notices —
-/// because the socket is one stream and the order it is written in is the
-/// order the client applies. One item is written with nothing interleaved,
-/// which is what keeps a `subscribe` reply immediately followed by its own
-/// replay now that the two no longer share a task with everything else.
-enum Outbound {
-    /// Written under the peer's own policy, which the sender knows and the
-    /// writer does not: a trusted peer is bounded, a client is not. See
-    /// [`write_to_peer`].
-    Peer {
-        envelopes: Vec<Envelope>,
-        bounded: bool,
-    },
-    /// Answered once everything queued before it has reached the socket.
-    Flush(tokio::sync::oneshot::Sender<()>),
-}
-
-/// The subscription state the delivery task reads, republished by the request
-/// task whenever a verb changes it.
-///
-/// A snapshot rather than a shared lock: the delivery task consults it once
-/// per event, and a lock there would hand the starvation back — a request
-/// holding it for the length of an adapter spawn is exactly what this split
-/// exists to prevent.
-#[derive(Clone, Default)]
-struct Delivering {
-    profile: Option<Profile>,
-    delivery: Delivery,
-    accounts: Option<Seq>,
-    prompt_suggestions: bool,
-}
-
-impl Delivering {
-    fn of(promoted: Option<&Promoted>) -> Self {
-        promoted.map_or_else(Self::default, |connection| Self {
-            profile: Some(connection.profile),
-            delivery: connection.delivery.clone(),
-            accounts: connection.accounts,
-            prompt_suggestions: connection.prompt_suggestions,
-        })
-    }
-
-    /// What the delivery task does with `event`. `accounts` and the un-handshaken are
-    /// decided here; every other topic by [`Delivery::judge`].
-    fn verdict(&self, event: &SequencedEvent, number: u64) -> Verdict {
-        if self.profile.is_none() {
-            return Verdict::Drop;
-        }
-        if matches!(event.event, Event::SessionPromptSuggestionsUpdate(_))
-            && !self.prompt_suggestions
-        {
-            return Verdict::Drop;
-        }
-        let topic = event.topic();
-        if topic == Some(Topic::Accounts) {
-            let heard = self
-                .accounts
-                .is_some_and(|through| event.seq.is_none_or(|seq| seq > through));
-            return if heard {
-                Verdict::Deliver
-            } else {
-                Verdict::Drop
-            };
-        }
-        self.delivery.judge(&event.event, event.seq, number)
-    }
-
-    #[cfg(test)]
-    fn wants(&self, event: &SequencedEvent) -> bool {
-        self.verdict(event, u64::MAX) == Verdict::Deliver
-    }
-}
-
-/// The Uniji protocol's connection state machine, over whichever wire the caller
-/// framed. Every transport reaches the protocol through here — see
-/// [`crate::transport`] for why that is the whole of "identical framing on
-/// both".
-///
-/// **Four tasks, not one.** Reading requests, answering them, and pushing
-/// notifications in one `select!` loop would leave a connection unable to
-/// receive while it is asking: `handle_line` is awaited inside the request arm,
-/// so for as long as a verb is unanswered the loop is never re-entered and the
-/// events arm never fires. A `new_session` on a cold adapter can take tens of
-/// seconds, and every push to that client would wait behind it — which reads, to a person
-/// with two clients open, as one of them running minutes behind the other. Nothing is
-/// dropped, so none of the delivery instrumentation below can see it; the
-/// `request_starves_events` integration tests are what do.
-///
-/// Splitting the writer out is the same change's other half: with the socket
-/// write in a task of its own, a peer that stops reading parks the writer, and
-/// the push task keeps draining its `broadcast::Receiver` until the outbound
-/// queue is full too. Past both, the receiver lags — and **a lagged connection
-/// ends**, because no client can repair a hole in the event stream and every
-/// client can repair a closed socket. The `stalled_client` integration tests
-/// drive it.
-///
-/// Reading is a task of its own because polling the socket is what answers a
-/// ping. A client ends a connection whose pong is late, so one read only between
-/// requests ended under any verb slower than the client's heartbeat deadline,
-/// while the verb went on to finish: `new_session` left a session its client
-/// was never told of.
-///
-/// Requests take effect **in the order received**, and each is answered when it
-/// finishes. A prompt or a config set waits only on the requests before it on its
-/// own session; every other request waits on all before it, and all after it wait
-/// on it ([`uniji_server::effect_order`]). A client that sends `prompt` then
-/// `cancel` still has them applied in that order.
+/// Serves one connection, over whichever wire the caller framed, through
+/// [`uniji_server::serve`] with the daemon as its backend.
 ///
 /// # Errors
 ///
-/// When reading from the peer fails, or a notification owed after a reply cannot be
-/// encoded.
+/// None: a connection that fails ends alone.
 #[tracing::instrument(
     skip_all,
     fields(peer = NEXT_PEER.fetch_add(1, Ordering::Relaxed))
@@ -627,72 +167,12 @@ where
     serve_connection_until(lines, write_half, state, None, None, std::future::pending()).await
 }
 
-/// Cuts like `ended` does, so a peer that stopped reading cannot hold the writer open.
-async fn ended_or_uninitialized(
-    ended: impl Future<Output = ()>,
-    within: Option<std::time::Duration>,
-    promoted: tokio::sync::watch::Receiver<bool>,
-) {
-    let missed = async {
-        let Some(within) = within else {
-            return std::future::pending().await;
-        };
-        tokio::time::sleep(within).await;
-        if *promoted.borrow() {
-            std::future::pending::<()>().await;
-        }
-        tracing::debug!("no initialize within {within:?}; closing");
-    };
-    tokio::select! {
-        () = ended => {}
-        () = missed => {}
-    }
-}
-
-async fn ended_or_left(ended: impl Future<Output = ()>, state: Arc<SharedState>) {
-    tokio::select! {
-        () = ended => {}
-        () = state.shutdown.wait_past(LEAVE_WITHIN) => {}
-    }
-}
-
-/// Aborts `stops` once `ended` resolves, and reads `true` from then on.
-fn cut_once(
-    ended: impl Future<Output = ()> + Send + 'static,
-    stops: [tokio::task::AbortHandle; 3],
-) -> (
-    tokio::task::JoinHandle<()>,
-    tokio::sync::watch::Receiver<bool>,
-) {
-    let (cut_tx, cut) = tokio::sync::watch::channel(false);
-    let cutting = tokio::spawn(async move {
-        ended.await;
-        for stop in stops {
-            stop.abort();
-        }
-        let _ = cut_tx.send(true);
-    });
-    (cutting, cut)
-}
-
-/// A stopping daemon drops what it has not written by [`LEAVE_WITHIN`], so triggering while
-/// the reply is still queued could lose the answer to the request that asked for the shutdown.
-async fn flush_then_shut_down(outbound_tx: &mpsc::Sender<Outbound>, state: &SharedState) {
-    let (ack, answered) = tokio::sync::oneshot::channel();
-    if outbound_tx.send(Outbound::Flush(ack)).await.is_ok() {
-        let _ = answered.await;
-    }
-    state.shutdown.trigger();
-}
-
-/// [`serve_connection`], cut off once `ended` resolves: nothing more is
-/// delivered, a request still being answered goes unanswered, and requests
-/// already queued are dropped. A connection that has not been promoted by
-/// `initialize` within `initialize_within` is ended the same way.
+/// [`serve_connection`] for a peer paired as `device`, cut off once `ended` resolves or when
+/// it has not initialized within `initialize_within`.
 ///
 /// # Errors
 ///
-/// What [`serve_connection`] fails with.
+/// None, as [`serve_connection`].
 pub(crate) async fn serve_connection_until<R, W>(
     lines: R,
     write_half: W,
@@ -705,1400 +185,66 @@ where
     R: LineStream + 'static,
     W: LineSink + 'static,
 {
-    let (outbound_tx, outbound_rx) = mpsc::channel::<Outbound>(OUTBOUND_DEPTH);
-    // Seeded un-promoted, which `Delivering::wants` reads as "nothing": an
-    // un-handshaken connection must receive nothing at all.
-    let (delivering_tx, delivering_rx) = tokio::sync::watch::channel(Delivering::default());
-
-    let writer = tokio::spawn(write_loop(write_half, state.clone(), outbound_rx));
-
-    let (received_tx, mut received) = mpsc::channel(INBOUND_DEPTH);
-    let reader = tokio::spawn(read_loop(lines, received_tx));
-
-    let (connection, asked) = Connection::opened(&state, device);
-    let mut pushes = tokio::spawn(push_loop(
-        state.clone(),
-        delivering_rx,
-        asked,
-        outbound_tx.clone(),
-    ));
-
-    let (promoted_tx, promoted_rx) = tokio::sync::watch::channel(false);
-    let ended = ended_or_uninitialized(ended, initialize_within, promoted_rx);
-    let stops = [
-        writer.abort_handle(),
-        pushes.abort_handle(),
-        reader.abort_handle(),
-    ];
-    let (cutting, mut cut) = cut_once(ended_or_left(ended, Arc::clone(&state)), stops);
-
-    let mut promoted: Option<Promoted> = None;
-    let mut held_answers = tokio::task::JoinSet::new();
-
-    // The request half. Ending it drops the senders, which is what stops the other two tasks.
-    let outcome: Result<()> = async {
-        let stopping = state.shutdown.wait();
-        tokio::pin!(stopping);
-        let mut in_lanes = Lanes::new(&state, &outbound_tx);
-        loop {
-            let next = tokio::select! {
-                biased;
-                _ = cut.wait_for(|cut| *cut) => break,
-                () = &mut stopping => break,
-                answered = in_lanes.next() => Err(answered),
-                line = received.recv() => Ok(line.transpose()?),
-                // The push task returns only once this connection can no longer be delivered to,
-                // and such a connection must not stay open reading as live.
-                _ = &mut pushes => break,
-            };
-            let line = match next {
-                Ok(line) => line,
-                Err(answered) => {
-                    let bounded = is_trusted(promoted.as_ref());
-                    if !queue_lane_answer(answered, bounded, &outbound_tx, &mut held_answers).await
-                    {
-                        break;
-                    }
-                    continue;
-                }
-            };
-            let Some(line) = line else { break };
-            let line = match line_text(line) {
-                Ok(Some(line)) => line,
-                Ok(None) => continue,
-                Err(refused) => {
-                    let envelope = Envelope::error_without_id(refused);
-                    if !queue_one(envelope, is_trusted(promoted.as_ref()), &outbound_tx).await {
-                        break;
-                    }
-                    continue;
-                }
-            };
-
-            let Some(line) = in_lanes.admit(line, promoted.as_mut(), &connection, &state) else {
-                continue;
-            };
-
-            let alone = Alone {
-                connection: &connection,
-                state: &state,
-                delivering_tx: &delivering_tx,
-                promoted_tx: &promoted_tx,
-                outbound_tx: &outbound_tx,
-            };
-            let answering = (&mut promoted, &mut held_answers, &mut in_lanes);
-            if !alone.answer(&line, answering).await? {
-                break;
-            }
-        }
-        in_lanes.finish(promoted.as_ref(), &mut held_answers).await;
-        Ok(())
-    }
+    uniji_server::serve::session_until(
+        lines,
+        write_half,
+        Arc::new(crate::backend::DaemonBackend::new(state)),
+        uniji_server::serve::Origin { device },
+        uniji_server::serve::Lifetime {
+            ended,
+            initialize_within,
+        },
+    )
     .await;
-
-    let leaving = state.shutdown.is_triggered();
-    if leaving {
-        finish_held(&mut held_answers, &state).await;
-    } else {
-        cutting.abort();
-    }
-    // Each held answer owns an outbound sender, which would keep the writer open.
-    held_answers.shutdown().await;
-    end(pushes).await;
-    if leaving
-        && promoted
-            .as_ref()
-            .is_some_and(|promoted| promoted.delivery.wants(None, None))
-    {
-        say_stopping(&outbound_tx, is_trusted(promoted.as_ref()), &mut cut).await;
-    }
-    drop((outbound_tx, connection));
-    reader.abort();
-    // The writer owns the sink, so the close it owes the peer is its to make.
-    let _ = writer.await;
-    cutting.abort();
-    outcome
-}
-
-/// Hands each line on as it arrives; the channel closing is the end of the stream.
-async fn read_loop<R: LineStream>(mut lines: R, received: mpsc::Sender<Result<Vec<u8>>>) {
-    loop {
-        let line = match lines.next_line().await {
-            Ok(Some(line)) => Ok(line),
-            Ok(None) => return,
-            Err(error) => Err(error),
-        };
-        let failed = line.is_err();
-        if received.send(line).await.is_err() || failed {
-            return;
-        }
-    }
-}
-
-/// `bounded` is the connection's policy when the prompt was accepted.
-async fn write_held_answer(
-    id: RequestId,
-    held: HeldAnswer,
-    outbound: mpsc::Sender<Outbound>,
-    bounded: bool,
-) {
-    let envelope = resolve(id, held).await;
-    let _ = outbound
-        .send(Outbound::Peer {
-            envelopes: vec![envelope],
-            bounded,
-        })
-        .await;
-}
-
-async fn resolve(id: RequestId, held: HeldAnswer) -> Envelope {
-    match held.await {
-        Ok(result) => Envelope::result(id, result),
-        Err(error) => Envelope::error(id, error),
-    }
-}
-
-/// `None` for a blank line.
-fn line_text(line: Vec<u8>) -> Result<Option<String>, RpcError> {
-    let line = String::from_utf8(line)
-        .map_err(|_| RpcError::parse_error("the line is not valid UTF-8"))?;
-    Ok((!line.trim().is_empty()).then_some(line))
-}
-
-/// The reply and whatever must immediately follow it reach the socket with
-/// nothing interleaved between them. `false` once the writer is gone.
-async fn queue_answered(
-    answered: Answered,
-    bounded: bool,
-    outbound_tx: &mpsc::Sender<Outbound>,
-    held_answers: &mut tokio::task::JoinSet<()>,
-) -> bool {
-    if let Some((id, answer)) = answered.held {
-        held_answers.spawn(write_held_answer(id, answer, outbound_tx.clone(), bounded));
-    }
-    let envelopes: Vec<Envelope> = answered
-        .response
-        .into_iter()
-        .chain(answered.follow_ups)
-        .collect();
-    envelopes.is_empty()
-        || outbound_tx
-            .send(Outbound::Peer { envelopes, bounded })
-            .await
-            .is_ok()
-}
-
-struct Answered {
-    response: Option<Envelope>,
-    held: Option<(RequestId, HeldAnswer)>,
-    follow_ups: Vec<Envelope>,
-    flush_for_shutdown: bool,
-    newly_promoted: bool,
-}
-
-async fn answer_line(
-    line: &str,
-    promoted: &mut Option<Promoted>,
-    connection: &Connection,
-    state: &Arc<SharedState>,
-    delivering_tx: &tokio::sync::watch::Sender<Delivering>,
-) -> Result<Answered> {
-    let was_promoted = promoted.is_some();
-    let set_up = promoted.as_mut().and_then(|promoted| {
-        let verb = set_up_verb(line)?;
-        promoted.delivery.setting_up(&verb);
-        Some(verb)
-    });
-    if set_up.is_some() {
-        let _ = delivering_tx.send(Delivering::of(promoted.as_ref()));
-    }
-    let handled = handle_line(line, promoted, connection, state).await;
-    if let (Some(verb), Some(promoted)) = (&set_up, promoted.as_mut()) {
-        let result = answered_result(&handled);
-        promoted.delivery.answered(verb, result);
-        if let Some(session_id) = result.and_then(|result| Delivery::set_up_session(verb, result))
-            && let Some(through) = state.take_answered_config(&session_id)
-        {
-            promoted.delivery.settle_config(&session_id, through);
-        }
-    }
-    let newly_promoted = promoted.is_some() && !was_promoted;
-
-    // Republished before the reply, so an accepted subscription cannot miss an event in the gap.
-    // A promotion waits instead: nothing may precede the `initialize` result.
-    if !newly_promoted && handled.response.is_some() {
-        let _ = delivering_tx.send(Delivering::of(promoted.as_ref()));
-    }
-
-    let flush_for_shutdown = matches!(handled.after_reply, AfterReply::Shutdown);
-    Ok(Answered {
-        response: handled.response,
-        held: handled.deferred,
-        follow_ups: follow_ups(handled.after_reply),
-        flush_for_shutdown,
-        newly_promoted,
-    })
-}
-
-/// What answering a line outside any session's lane needs of its connection.
-struct Alone<'a> {
-    connection: &'a Connection,
-    state: &'a Arc<SharedState>,
-    delivering_tx: &'a tokio::sync::watch::Sender<Delivering>,
-    promoted_tx: &'a tokio::sync::watch::Sender<bool>,
-    outbound_tx: &'a mpsc::Sender<Outbound>,
-}
-
-impl Alone<'_> {
-    /// Answers `line` once every lane request before it is answered, and queues its reply.
-    /// `false` once the connection should end.
-    async fn answer(
-        &self,
-        line: &str,
-        (promoted, held_answers, in_lanes): (
-            &mut Option<Promoted>,
-            &mut tokio::task::JoinSet<()>,
-            &mut Lanes<'_>,
-        ),
-    ) -> Result<bool> {
-        let Self {
-            connection,
-            state,
-            delivering_tx,
-            promoted_tx,
-            outbound_tx,
-        } = *self;
-        let bounded = is_trusted(promoted.as_ref());
-        let drained = tokio::select! {
-            biased;
-            drained = in_lanes.drain(bounded, outbound_tx, held_answers) => drained,
-            () = state.shutdown.wait_past(ANSWER_WITHIN) => false,
-        };
-        if !drained {
-            return Ok(false);
-        }
-        // Held to the end of the call, past the reply's queueing.
-        let _paused = pause_if_changing_topics(line, connection, promoted.as_ref()).await;
-        let ordered = connection.reply_order.behind(question_answered(line));
-        let answering = async {
-            let answered = answer_line(line, promoted, connection, state, delivering_tx).await?;
-            ordered.caught_up().await;
-            Ok::<_, anyhow::Error>(answered)
-        };
-        let answered = tokio::select! {
-            biased;
-            answered = answering => answered?,
-            () = state.shutdown.wait_past(ANSWER_WITHIN) => return Ok(false),
-        };
-        let (flush_for_shutdown, newly_promoted) =
-            (answered.flush_for_shutdown, answered.newly_promoted);
-
-        let bounded = is_trusted(promoted.as_ref());
-        if !queue_lane_answer(answered, bounded, outbound_tx, held_answers).await {
-            return Ok(false);
-        }
-        publish_activity(connection, promoted.as_ref());
-        connection.snapshot_hold.release();
-        drop(ordered);
-        if newly_promoted {
-            let _ = delivering_tx.send(Delivering::of(promoted.as_ref()));
-            let _ = promoted_tx.send(true);
-        }
-
-        if flush_for_shutdown {
-            flush_then_shut_down(outbound_tx, state).await;
-        }
-        Ok(true)
-    }
-}
-
-/// Hands the push task the sessions it asks the questions of, once a reply is queued: a
-/// connection that cannot answer a question is asked none.
-fn publish_activity(connection: &Connection, promoted: Option<&Promoted>) {
-    let may = |method| promoted.is_some_and(|peer| wire::granted(peer.profile, method));
-    let mut asked = lock_asked(&connection.asked);
-    asked.shows_forms(
-        promoted.is_some_and(|peer| peer.shows_forms) && may(method::ELICITATION_RESPOND),
-    );
-    asked.withhold_permissions(!may(method::PERMISSION_RESPOND));
-    drop(asked);
-    let active = promoted
-        .map(|peer| peer.delivery.active().clone())
-        .unwrap_or_default();
-    connection.activity_tx.send_if_modified(|asked_of| {
-        let changed = *asked_of != active;
-        *asked_of = active;
-        changed
-    });
-}
-
-/// A connection's requests in a session's lane, answered while the requests after them are
-/// read: [`uniji_server::effect_order`].
-struct Lanes<'a> {
-    order: EffectOrder,
-    answering: FuturesUnordered<BoxFuture<'a, Answered>>,
-    state: &'a SharedState,
-    outbound_tx: &'a mpsc::Sender<Outbound>,
-}
-
-impl<'a> Lanes<'a> {
-    fn new(state: &'a SharedState, outbound_tx: &'a mpsc::Sender<Outbound>) -> Self {
-        Self {
-            order: EffectOrder::default(),
-            answering: FuturesUnordered::new(),
-            state,
-            outbound_tx,
-        }
-    }
-
-    /// Takes `line` into its session's lane, or hands it back when it runs alone. A request
-    /// answers as the connection stood when it was read, which a lane request does not change.
-    fn admit(
-        &mut self,
-        line: String,
-        mut promoted: Option<&mut Promoted>,
-        connection: &'a Connection,
-        state: &'a Arc<SharedState>,
-    ) -> Option<String> {
-        let runs_in = match promoted {
-            Some(_) if self.answering.len() < INBOUND_DEPTH => lane_of(&line),
-            _ => Lane::Exclusive,
-        };
-        let (admitted, Some(effected)) = self.order.admit(&runs_in) else {
-            return Some(line);
-        };
-        if let Some(promoted) = promoted.as_deref_mut() {
-            promoted.repeatable = false;
-        }
-        let mut answering_as = promoted.map(|promoted| promoted.clone());
-        self.answering.push(Box::pin(async move {
-            admitted.await;
-            let handled = handle_line(&line, &mut answering_as, connection, state).await;
-            drop(effected);
-            answered_in_lane(handled)
-        }));
-        None
-    }
-
-    /// The next lane request answered; never resolves while none is in flight.
-    async fn next(&mut self) -> Answered {
-        match self.answering.next().await {
-            Some(answered) => answered,
-            None => std::future::pending().await,
-        }
-    }
-
-    /// A stopping daemon gives the lane requests still running the window it gives an answer.
-    async fn finish(
-        &mut self,
-        promoted: Option<&Promoted>,
-        held_answers: &mut tokio::task::JoinSet<()>,
-    ) {
-        let (state, outbound_tx) = (self.state, self.outbound_tx);
-        if !state.shutdown.is_triggered() {
-            return;
-        }
-        let bounded = is_trusted(promoted);
-        tokio::select! {
-            _ = self.drain(bounded, outbound_tx, held_answers) => {}
-            () = state.shutdown.wait_past(ANSWER_WITHIN) => {}
-        }
-    }
-
-    /// Queues every lane request's answer as it lands. `false` once the writer is gone.
-    async fn drain(
-        &mut self,
-        bounded: bool,
-        outbound_tx: &mpsc::Sender<Outbound>,
-        held_answers: &mut tokio::task::JoinSet<()>,
-    ) -> bool {
-        while let Some(answered) = self.answering.next().await {
-            if !queue_lane_answer(answered, bounded, outbound_tx, held_answers).await {
-                return false;
-            }
-        }
-        true
-    }
-}
-
-async fn queue_lane_answer(
-    answered: Answered,
-    bounded: bool,
-    outbound_tx: &mpsc::Sender<Outbound>,
-    held_answers: &mut tokio::task::JoinSet<()>,
-) -> bool {
-    while held_answers.try_join_next().is_some() {}
-    queue_answered(answered, bounded, outbound_tx, held_answers).await
-}
-
-/// The lane `line` runs in, when it is a request.
-fn lane_of(line: &str) -> Lane {
-    // A slash-free probe, as in `changes_topics`.
-    if !["prompt", "set_config_option"]
-        .iter()
-        .any(|verb| line.contains(verb))
-    {
-        return Lane::Exclusive;
-    }
-    match serde_json::from_str(line) {
-        Ok(Envelope::Request { method, params, .. }) => {
-            Lane::of(&method, &Envelope::params_or_null(params.as_ref()))
-        }
-        _ => Lane::Exclusive,
-    }
-}
-
-/// A lane request changes nothing of the connection's own, so it neither promotes nor shuts down.
-fn answered_in_lane(handled: Handled) -> Answered {
-    Answered {
-        response: handled.response,
-        held: handled.deferred,
-        follow_ups: follow_ups(handled.after_reply),
-        flush_for_shutdown: false,
-        newly_promoted: false,
-    }
-}
-
-fn follow_ups(after_reply: AfterReply) -> Vec<Envelope> {
-    let mut envelopes = Vec::new();
-    match after_reply {
-        AfterReply::Nothing | AfterReply::Shutdown => {}
-        AfterReply::Notify(notifications) => envelopes.extend(notifications),
-    }
-    envelopes
-}
-
-/// Drains this connection's queue onto the socket, and owns the sink for as
-/// long as the connection lives.
-///
-/// Its own task so that a peer which has stopped reading parks *this* and
-/// nothing else. The loop that feeds it keeps draining the broadcast channel
-/// meanwhile, which is what turns an unbounded silent loss into a bounded
-/// backlog — and, past the channel's depth, into a closed connection.
-async fn write_loop<W>(
-    mut write_half: W,
-    state: Arc<SharedState>,
-    mut outbound: mpsc::Receiver<Outbound>,
-) -> Result<()>
-where
-    W: LineSink + 'static,
-{
-    while let Some(item) = outbound.recv().await {
-        match item {
-            Outbound::Peer { envelopes, bounded } => {
-                for envelope in &envelopes {
-                    write_to_peer(&mut write_half, &state, bounded, envelope).await?;
-                }
-            }
-            Outbound::Flush(ack) => {
-                let _ = ack.send(());
-            }
-        }
-    }
-
-    // On WebSocket a client's `Close` only queues the closing reply, so dropping the sink here
-    // would turn a clean goodbye into an abnormal disconnect. A failure means the peer is gone.
-    if let Err(err) = write_half.close().await {
-        tracing::debug!(?err, "closing a connection that was already gone");
-    }
     Ok(())
-}
-
-/// Forwards everything this connection is owed that it did not ask for:
-/// events, and what an extension notifies it of.
-///
-/// Subscribes to no broadcast until the handshake lands. A receiver held
-/// open before then buffers for a connection that must receive nothing at
-/// all — see [`Promoted::delivery`].
-async fn push_loop(
-    state: Arc<SharedState>,
-    mut delivering: tokio::sync::watch::Receiver<Delivering>,
-    (mut notices, mut replays, mut pauses, mut holds, mut pace, (mut activity, asked)): AskedOfPushes,
-    outbound: mpsc::Sender<Outbound>,
-) {
-    let mut replayed_through: HashMap<SessionId, ReplayCoverage> = HashMap::new();
-    let mut known_active = ActiveSessions::default();
-    let mut following_activity = true;
-    let mut behind = questions::Behind::default();
-    let mut events_rx: Option<broadcast::Receiver<NumberedEvent>> = None;
-    let mut held: Held<NumberedEvent> = Held::default();
-
-    loop {
-        {
-            let snapshot = delivering.borrow_and_update();
-            if snapshot.profile.is_some() && events_rx.is_none() {
-                events_rx = Some(state.numbered.tx.subscribe());
-            }
-        }
-        let snapshot = delivering.borrow().clone();
-        if !release_held(
-            (&mut held, &mut behind),
-            &snapshot,
-            &replayed_through,
-            &outbound,
-        )
-        .await
-        {
-            break;
-        }
-
-        tokio::select! {
-            changed = delivering.changed() => {
-                if changed.is_err() { break }
-            }
-            pause = pauses.recv() => {
-                let Some(Pause { held, resume }) = pause else { break };
-                let _ = held.send(());
-                let _ = resume.await;
-            }
-            request = replays.recv() => {
-                let Some(request) = request else { break };
-                let bounded = delivering.borrow().profile == Some(Profile::Trusted);
-                if !serve_replay(request, &state, bounded, &outbound, &mut replayed_through).await {
-                    break;
-                }
-            }
-            changed = activity.changed(), if following_activity => {
-                following_activity = changed.is_ok();
-                let now = activity.borrow_and_update().clone();
-                let bounded = delivering.borrow().profile == Some(Profile::Trusted);
-                let asking = asked_on_activity(&state, &asked, &mut known_active, now);
-                let asking = behind.after(asking, !held.is_empty());
-                if !ask(&outbound, asking, bounded).await {
-                    break;
-                }
-            }
-            step = pace.next() => {
-                pace.take(step, events_rx.as_ref().map_or(0, broadcast::Receiver::len));
-            }
-            event = next_event(events_rx.as_mut()), if !pace.is_paused() => {
-                match event {
-                    Ok(NumberedEvent { source, number }) => {
-                        pace.take_asked(events_rx.as_ref().map_or(0, broadcast::Receiver::len));
-                        holds.wait_out().await;
-                        #[cfg(test)]
-                        state.stalls.forward.wait().await;
-                        let snapshot = delivering.borrow().clone();
-                        if !release_held((&mut held, &mut behind), &snapshot, &replayed_through, &outbound).await {
-                            break;
-                        }
-                        let resolved = Question::resolved_by(&source.event);
-                        let bounded = snapshot.profile == Some(Profile::Trusted);
-                        let asking = lock_asked(&asked).follow(&source.event, &activity.borrow());
-                        let event = NumberedEvent { source, number };
-                        let Some(mut envelopes) = sent_now(event, &snapshot, &replayed_through, &mut held) else {
-                            break;
-                        };
-                        let holding = !held.is_empty();
-                        envelopes.extend(behind.released(holding));
-                        envelopes.extend(behind.after(asking, holding));
-                        if !ask(&outbound, envelopes, bounded).await {
-                            break;
-                        }
-                        pace.forwarded(resolved.as_ref());
-                    }
-                    // Ended, not continued: `Lagged` names a count, not which topics lost what,
-                    // so every client resyncs from a snapshot on reconnect.
-                    Err(broadcast::error::RecvError::Lagged(missed)) => {
-                        tracing::warn!(missed, "a client lagged; closing its connection so it resyncs");
-                        break;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
-            }
-            notice = notices.recv() => {
-                let Some(Notice { envelope, taken }) = notice else { break };
-                let bounded = delivering.borrow().profile == Some(Profile::Trusted);
-                if outbound.send(Outbound::Peer { envelopes: vec![envelope], bounded }).await.is_err() {
-                    break;
-                }
-                if let Some(taken) = taken {
-                    let _ = taken.send(());
-                }
-            }
-        }
-    }
-}
-
-/// What of `event` the push task sends now: nothing for one it drops or holds, and `None` once
-/// holding it overflows what a connection may fall behind by.
-fn sent_now(
-    event: NumberedEvent,
-    snapshot: &Delivering,
-    replayed_through: &HashMap<SessionId, ReplayCoverage>,
-    held: &mut Held<NumberedEvent>,
-) -> Option<Vec<Envelope>> {
-    match judged(snapshot, replayed_through, &event) {
-        Verdict::Deliver => match event.source.event.into_sequenced_envelope(event.source.seq) {
-            Ok(envelope) => Some(vec![envelope]),
-            Err(err) => {
-                tracing::warn!(?err, "dropping an unserializable event");
-                Some(Vec::new())
-            }
-        },
-        Verdict::Hold => {
-            if held.hold(event).is_err() {
-                tracing::warn!(
-                    "a set-up held more than a connection may fall behind by; closing it"
-                );
-                return None;
-            }
-            Some(Vec::new())
-        }
-        _ => Some(Vec::new()),
-    }
-}
-
-fn lock_asked(asked: &AskedQuestions) -> std::sync::MutexGuard<'_, questions::Asked> {
-    asked
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// The requests and withdrawals the sessions active on the connection moving to `now` owe it.
-fn asked_on_activity(
-    state: &SharedState,
-    asked: &AskedQuestions,
-    known: &mut ActiveSessions,
-    now: ActiveSessions,
-) -> Vec<Envelope> {
-    let (gained, lost) = questions::Asked::changes(known, &now);
-    *known = now;
-    let mut asked = lock_asked(asked);
-    let mut asking = Vec::new();
-    for session_id in lost {
-        asking.extend(asked.deactivated(&session_id));
-    }
-    for session_id in gained {
-        let pending = questions::Pending {
-            permissions: state.permissions.pending_for(&session_id),
-            elicitations: state.elicitations.pending_for(&session_id),
-        };
-        asking.extend(asked.activated(&pending));
-    }
-    asking
-}
-
-/// Queues the questions and withdrawals the push task owes the peer. `false` once the outbound
-/// queue has closed.
-async fn ask(outbound: &mpsc::Sender<Outbound>, envelopes: Vec<Envelope>, bounded: bool) -> bool {
-    envelopes.is_empty()
-        || outbound
-            .send(Outbound::Peer { envelopes, bounded })
-            .await
-            .is_ok()
-}
-
-/// Holds the push task until the resume says whether to replay, then writes what
-/// the resume sends. `false` once the connection's outbound queue has closed.
-async fn serve_replay(
-    ReplayRequest {
-        session_id,
-        replaying,
-        held,
-        go,
-        done,
-    }: ReplayRequest,
-    state: &Arc<SharedState>,
-    bounded: bool,
-    outbound: &mpsc::Sender<Outbound>,
-    replayed_through: &mut HashMap<SessionId, ReplayCoverage>,
-) -> bool {
-    let _ = held.send(());
-    if go.await != Ok(true) {
-        return true;
-    }
-    let (envelopes, through) = match replay(&session_id, replaying, state).await {
-        Ok(replayed) => replayed,
-        Err(refused) => {
-            let _ = done.send(Err(refused));
-            return true;
-        }
-    };
-    if outbound
-        .send(Outbound::Peer { envelopes, bounded })
-        .await
-        .is_err()
-    {
-        return false;
-    }
-    let covered = replayed_through.entry(session_id).or_default();
-    covered.state = covered.state.max(through.state);
-    covered.transcript = covered.transcript.max(through.transcript);
-    let _ = done.send(Ok(()));
-    true
-}
-
-/// Writes one envelope to a connection, under that connection's policy.
-///
-/// A **trusted** connection is written to under a bound: one that has stopped
-/// reading is not going to start, and the alternative is a task and a socket held
-/// open for a process that is never coming back.
-///
-/// A **client** is written to without a bound, deliberately. Dropping a client
-/// for reading slowly would be a new failure mode invented for a peer nobody
-/// asked to police.
-async fn write_to_peer(
-    write_half: &mut impl LineSink,
-    state: &Arc<SharedState>,
-    bounded: bool,
-    message: &Envelope,
-) -> Result<()> {
-    if bounded {
-        return write_bounded(write_half, state.trusted_write_timeout, message).await;
-    }
-
-    let started = std::time::Instant::now();
-    let write = write_line(write_half, message);
-    tokio::pin!(write);
-    // Warned on the threshold and on release, so a park is visible while it lasts; the wait
-    // itself stays unbounded, since this reports the stall rather than policing the peer.
-    let Ok(written) = tokio::time::timeout(SLOW_PEER_WRITE, &mut write).await else {
-        tracing::warn!(
-            after_ms = SLOW_PEER_WRITE.as_millis(),
-            "a client has not accepted a write; its connection is parked and will close if it lags"
-        );
-        let written = write.await;
-        tracing::warn!(
-            parked_ms = started.elapsed().as_millis(),
-            "a parked client accepted its write"
-        );
-        return written;
-    };
-    written
-}
-
-async fn write_bounded(
-    write_half: &mut impl LineSink,
-    bound: std::time::Duration,
-    message: &Envelope,
-) -> Result<()> {
-    let Ok(written) = tokio::time::timeout(bound, write_line(write_half, message)).await else {
-        tracing::warn!(
-            "a trusted connection did not accept a write in time; dropping the connection"
-        );
-        return Err(anyhow::anyhow!("timed out writing to a trusted connection"));
-    };
-    written
-}
-
-/// Yields forever while the connection is un-promoted, so the `select!` arm
-/// simply never fires until the handshake lands.
-async fn next_event(
-    events_rx: Option<&mut broadcast::Receiver<NumberedEvent>>,
-) -> Result<NumberedEvent, broadcast::error::RecvError> {
-    match events_rx {
-        Some(rx) => rx.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn write_line(write_half: &mut impl LineSink, message: &Envelope) -> Result<()> {
-    write_half.write_line(encode_message(message)?).await
-}
-
-/// What the connection must do once the reply to a request has actually
-/// reached the socket. Shutdown is the member the concept exists for: an action
-/// whose effect — the process stopping — would destroy the reply if taken any
-/// sooner. `Notify` joins it for the milder version of the same ordering
-/// problem: what an extension sends on account of a request must not overtake
-/// that request's reply.
-#[derive(Debug, Clone, Default, PartialEq)]
-enum AfterReply {
-    #[default]
-    Nothing,
-    Shutdown,
-    Notify(Vec<Envelope>),
-}
-
-/// One handled line: what to write back, and what to do once it is written.
-struct Handled {
-    response: Option<Envelope>,
-    after_reply: AfterReply,
-    /// An answer held until a later moment, written when it resolves.
-    deferred: Option<(RequestId, HeldAnswer)>,
-}
-
-impl Handled {
-    fn answered(response: Envelope) -> Self {
-        Self {
-            response: Some(response),
-            after_reply: AfterReply::Nothing,
-            deferred: None,
-        }
-    }
-
-    fn ignored() -> Self {
-        Self {
-            response: None,
-            after_reply: AfterReply::Nothing,
-            deferred: None,
-        }
-    }
-
-    /// The envelope this line is answered with, panicking with `message` if it
-    /// was one of the shapes the daemon deliberately does not answer.
-    #[cfg(test)]
-    fn expect(self, message: &str) -> Envelope {
-        self.response.expect(message)
-    }
-}
-
-/// Handles one line, returning the envelope to write back (if any). A
-/// malformed line is answered rather than dropped: a silent drop is how a
-/// client ends up waiting forever on a reply that was never coming.
-/// Only a person's client speaks for a person, so a trusted peer's presence is ignored.
-fn receive_notification(
-    method: &str,
-    params: Option<&Value>,
-    promoted: Option<&Promoted>,
-    connection: &Connection,
-    state: &Arc<SharedState>,
-) {
-    if method == notification::CANCEL {
-        cancel_unanswered(params, promoted, state);
-        return;
-    }
-    if method == uniji_server::serve::CANCEL_REQUEST {
-        withdraw_queued(params, connection, state);
-        return;
-    }
-    if method != notification::CLIENT_PRESENCE {
-        tracing::debug!(%method, "ignoring a client notification");
-        return;
-    }
-    if !promoted.is_some_and(|peer| peer.profile == Profile::Client) {
-        return;
-    }
-    match serde_json::from_value(Envelope::params_or_null(params)) {
-        Ok(presence) => connection.presence.report(presence),
-        Err(err) => tracing::debug!(%err, "ignoring an undecodable _sh.uniji/client/presence"),
-    }
-}
-
-/// Serves a client's response to a question it was asked as the respond method it stands for.
-/// The client is told nothing of the outcome: a response has no response.
-fn answer_question(
-    id: &RequestId,
-    payload: uniji_protocol::ResponsePayload,
-    promoted: Option<&Promoted>,
-    connection: &Connection,
-    state: &Arc<SharedState>,
-) {
-    let answer = connection
-        .asked
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .answered(id, payload);
-    let Some(answer) = answer else { return };
-    let respond = match &answer {
-        Ok(Answer::Elicitation(_)) => method::ELICITATION_RESPOND,
-        _ => method::PERMISSION_RESPOND,
-    };
-    if !promoted.is_some_and(|peer| wire::granted(peer.profile, respond)) {
-        return;
-    }
-    let state = Arc::clone(state);
-    tokio::spawn(async move {
-        let served = match answer {
-            Ok(Answer::Permission(answer)) => respond_permission(answer, &state).await,
-            Ok(Answer::Elicitation(answer)) => respond_elicitation(answer, &state).await,
-            Ok(_) => return,
-            Err(refused) => Err(refused),
-        };
-        if let Err(refused) = served {
-            tracing::debug!(code = refused.code, "a question's answer was refused");
-        }
-    });
-}
-
-/// ACP's `$/cancel_request`, which withdraws a prompt still queued and ignores anything else.
-fn withdraw_queued(params: Option<&Value>, connection: &Connection, state: &Arc<SharedState>) {
-    let Some(withdrawal) = uniji_server::serve::cancel_request_id(params)
-        .and_then(|request_id| connection.queued.take(&request_id))
-    else {
-        return;
-    };
-    if withdrawal.withdraw() {
-        let state = Arc::clone(state);
-        tokio::spawn(async move {
-            publish_session_changed(&state, &withdrawal.session_id).await;
-        });
-    }
-}
-
-/// ACP's `session/cancel` notification: a request's checks and effect, with nothing answered.
-fn cancel_unanswered(
-    params: Option<&Value>,
-    promoted: Option<&Promoted>,
-    state: &Arc<SharedState>,
-) {
-    let Some(peer) = promoted.filter(|peer| wire::granted(peer.profile, notification::CANCEL))
-    else {
-        return;
-    };
-    if peer
-        .delivery
-        .active()
-        .ignores(notification::CANCEL, &Envelope::params_or_null(params))
-    {
-        return;
-    }
-    let params: CancelSessionNotification =
-        match serde_json::from_value(Envelope::params_or_null(params)) {
-            Ok(params) => params,
-            Err(err) => {
-                tracing::debug!(%err, "ignoring an undecodable session/cancel notification");
-                return;
-            }
-        };
-    let state = Arc::clone(state);
-    tokio::spawn(async move {
-        if let Err(refused) = cancel_session(params, &state).await {
-            tracing::debug!(%refused, "a session/cancel notification changed nothing");
-        }
-    });
-}
-
-async fn handle_line(
-    line: &str,
-    promoted: &mut Option<Promoted>,
-    connection: &Connection,
-    state: &Arc<SharedState>,
-) -> Handled {
-    // Not JSON is `-32700`, JSON that is not a valid envelope is `-32600`: decoding straight
-    // to `Envelope` would collapse both into a parse error.
-    let envelope = match serde_json::from_str::<Value>(line) {
-        Err(err) => {
-            tracing::warn!(%line, %err, "answering a malformed line with a parse error");
-            return Handled::answered(Envelope::error_without_id(RpcError::parse_error(
-                err.to_string(),
-            )));
-        }
-        Ok(Value::Array(_)) => {
-            return Handled::answered(Envelope::error_without_id(RpcError::invalid_request(
-                BATCH_REFUSED,
-            )));
-        }
-        Ok(value) => match serde_json::from_value::<Envelope>(value) {
-            Ok(envelope) => envelope,
-            Err(err) => {
-                tracing::warn!(%line, %err, "answering json that is not a valid envelope");
-                return Handled::answered(Envelope::error_without_id(RpcError::invalid_request(
-                    err.to_string(),
-                )));
-            }
-        },
-    };
-
-    let (id, method_name, params) = match envelope {
-        Envelope::Request { id, method, params } => (id, method, params),
-        Envelope::Notification { method, params } => {
-            receive_notification(
-                &method,
-                params.as_ref(),
-                promoted.as_ref(),
-                connection,
-                state,
-            );
-            return Handled::ignored();
-        }
-        Envelope::Response {
-            id: Some(id),
-            payload,
-        } => {
-            answer_question(&id, payload, promoted.as_ref(), connection, state);
-            return Handled::ignored();
-        }
-        _ => {
-            tracing::debug!("ignoring a response from a client");
-            return Handled::ignored();
-        }
-    };
-
-    if method_name != method::INITIALIZE
-        && let Some(promoted) = promoted.as_mut()
-    {
-        promoted.repeatable = false;
-    }
-
-    let params = Envelope::params_or_null(params.as_ref());
-    let replaying = match replaying_from(promoted.as_ref(), &method_name, &params) {
-        Ok(replaying) => replaying,
-        Err(refused) => return Handled::answered(Envelope::error(id, refused)),
-    };
-    let held_replay = match replaying {
-        Some((session_id, replaying)) => hold_for_replay(connection, session_id, replaying).await,
-        None => None,
-    };
-    let result = match dispatch(&method_name, params, promoted, connection, state).await {
-        Ok(Dispatched::Deferred { held, withdrawal }) => {
-            let held = match withdrawal {
-                Some(withdrawal) => connection.queued.track(id.clone(), withdrawal, held),
-                None => held,
-            };
-            return Handled {
-                deferred: Some((id, held)),
-                ..Handled::ignored()
-            };
-        }
-        Ok(Dispatched::Answered(result)) => Ok((result, Vec::new())),
-        Ok(Dispatched::Followed(reply)) => Ok((reply.result, reply.follow_ups)),
-        Err(refused) => Err(refused),
-    };
-    let (result, notifications) = match result {
-        Ok((result, notifications)) => (Ok(result), notifications),
-        Err(refused) => (Err(refused), Vec::new()),
-    };
-    // Stopping the daemon is the connection loop's, once it has written the answer;
-    // a refused `shutdown` stops nothing.
-    let after_reply = match method_name.as_str() {
-        wire::method::SHUTDOWN if result.is_ok() => AfterReply::Shutdown,
-        _ if !notifications.is_empty() => AfterReply::Notify(notifications),
-        _ => AfterReply::Nothing,
-    };
-    let result = match (held_replay, result) {
-        (Some(held), Ok(answer)) => held.write().await.map(|()| answer),
-        (_, result) => result,
-    };
-    Handled {
-        response: Some(match result {
-            Ok(result) => Envelope::result(id, result),
-            Err(error) => Envelope::error(id, error),
-        }),
-        after_reply,
-        deferred: None,
-    }
-}
-
-/// A replay the push task holds for, from before the resume is dispatched.
-struct HeldReplay {
-    go: tokio::sync::oneshot::Sender<bool>,
-    written: tokio::sync::oneshot::Receiver<Result<(), RpcError>>,
-}
-
-impl HeldReplay {
-    /// Has the push task replay, once the resume succeeded. Dropping it instead
-    /// releases the push task with nothing replayed.
-    async fn write(self) -> Result<(), RpcError> {
-        let _ = self.go.send(true);
-        self.written.await.unwrap_or(Ok(()))
-    }
-}
-
-/// `None` once the push task has ended, when the connection is closing anyway.
-async fn hold_for_replay(
-    connection: &Connection,
-    session_id: SessionId,
-    replaying: Replaying,
-) -> Option<HeldReplay> {
-    let (held, holding) = tokio::sync::oneshot::channel();
-    let (go, going) = tokio::sync::oneshot::channel();
-    let (done, written) = tokio::sync::oneshot::channel();
-    connection
-        .replays_tx
-        .send(ReplayRequest {
-            session_id: session_id.clone(),
-            replaying,
-            held,
-            go: going,
-            done,
-        })
-        .ok()?;
-    holding.await.ok()?;
-    Some(HeldReplay { go, written })
-}
-
-/// The session a `session/resume` replays, and what of it.
-fn replaying_from(
-    promoted: Option<&Promoted>,
-    method_name: &str,
-    params: &Value,
-) -> Result<Option<(SessionId, Replaying)>, RpcError> {
-    if method_name != method::RESUME || promoted.is_none() {
-        return Ok(None);
-    }
-    let Ok(resume) = serde_json::from_value::<ResumeSessionRequest>(params.clone()) else {
-        return Ok(None);
-    };
-    let replaying = Replaying::of(&resume)?;
-    Ok(Some((resume.session_id, replaying)))
-}
-
-/// The last [`NumberedEvent`]s a replay reflects: its state and usage, read
-/// before the summary they come from, and its transcript, read under the lock every
-/// transcript publish holds.
-#[derive(Debug, Clone, Copy, Default)]
-struct ReplayCoverage {
-    state: u64,
-    transcript: u64,
 }
 
 /// What the resume sends, and what of the live stream it reflects: a state-only
 /// replay reflects no transcript. `RESOURCE_NOT_FOUND` for a session gone by the time it is read.
-async fn replay(
-    session_id: &SessionId,
-    replaying: Replaying,
+/// `session_id`'s transcript from the start and its row. The row is read first, so the state
+/// may reflect fewer events than the transcript, read under its lock.
+pub(crate) async fn history(
+    session_id: &str,
     state: &Arc<SharedState>,
-) -> Result<(Vec<Envelope>, ReplayCoverage), RpcError> {
+) -> Result<uniji_server::backend::Replayed, RpcError> {
+    let session_id = &session_id.to_owned();
     let state_through = state.numbered.last();
     let (transcript, summary) = {
         let sessions = state.sessions.lock().await;
         let entry = sessions
             .get(session_id)
             .ok_or_else(|| RpcError::unknown_session(session_id))?;
-        (
-            Arc::clone(&entry.transcript),
-            summary_of(state, session_id, entry).await,
-        )
+        let summary = summary_of(state, session_id, entry).await;
+        (Arc::clone(&entry.transcript), summary)
     };
     #[cfg(test)]
     state.stalls.replay.wait(session_id).await;
-    let (events, through) = match replaying {
-        Replaying::History => {
-            let entries = transcript.lock().await;
-            let through = ReplayCoverage {
-                state: state_through,
-                transcript: state.numbered.last(),
-            };
-            let events = uniji_server::replay::history(session_id, &entries, Some(&summary));
-            (events, through)
-        }
-        _ => (
-            uniji_server::replay::current(session_id, &summary),
-            ReplayCoverage {
-                state: state_through,
-                transcript: 0,
-            },
-        ),
-    };
-    let envelopes = events
-        .into_iter()
-        .filter_map(|event| event.into_envelope().ok())
-        .collect();
-    Ok((envelopes, through))
-}
-
-fn already_replayed(
-    replayed_through: &HashMap<SessionId, ReplayCoverage>,
-    event: &Event,
-    number: u64,
-) -> bool {
-    let Some(through) = uniji_server::replay::reflected(event)
-        .and_then(|session_id| replayed_through.get(session_id))
-    else {
-        return false;
-    };
-    let reflected_through = if uniji_server::replay::is_reading(event) {
-        through.state
-    } else {
-        through.transcript
-    };
-    number <= reflected_through
-}
-
-type HeldAnswer = BoxFuture<'static, Result<Value, RpcError>>;
-
-/// A verb's answer, or — for a prompt queued behind a turn — the wait for it,
-/// which the connection serves later requests alongside.
-enum Dispatched {
-    Answered(Value),
-    /// An extension's answer, with what it owes the connection after it.
-    Followed(crate::extension::Reply),
-    Deferred {
-        held: HeldAnswer,
-        /// Set for a queued prompt, which `$/cancel_request` can withdraw.
-        withdrawal: Option<Withdrawal>,
-    },
-}
-
-async fn dispatch(
-    method_name: &str,
-    params: Value,
-    promoted: &mut Option<Promoted>,
-    connection: &Connection,
-    state: &Arc<SharedState>,
-) -> Result<Dispatched, RpcError> {
-    if method_name == method::INITIALIZE {
-        if promoted.as_ref().is_some_and(|peer| !peer.repeatable) {
-            return Err(RpcError::already_initialized());
-        }
-        let (connection, result) = handle_initialize(params, state)?;
-        *promoted = Some(connection);
-        return Ok(Dispatched::Answered(result));
-    }
-
-    // Unknown methods are gated too, so an un-handshaken caller learns it skipped the
-    // handshake rather than that it guessed a verb name wrong.
-    let Some(promoted_connection) = promoted.as_mut() else {
-        return Err(RpcError::initialize_required(method_name));
-    };
-
-    if state.extensions.owner(method_name).is_some() {
-        let peer = Peer {
-            id: connection.lease.id(),
-            profile: promoted_connection.profile,
-            protocol_version: promoted_connection.protocol_version,
-            notices: connection.notices_tx.clone(),
-        };
-        return crate::extension::route(state, method_name, params, Some(peer))
-            .await
-            .map(Dispatched::Followed);
-    }
-    if !wire::granted(promoted_connection.profile, method_name) {
-        return Err(wire::withheld(method_name));
-    }
-    if let Some(refused) = promoted_connection
-        .delivery
-        .active()
-        .refusal(method_name, &params)
-    {
-        return Err(refused);
-    }
-    if wire::owns(method_name) {
-        return handle_daemon_request(DaemonRequest::decode(method_name, params)?, state)
-            .await
-            .map(Dispatched::Answered);
-    }
-    // Not through [`ClientRequest`]: like `initialize`, it acts on the
-    // *connection* — a subscription belongs to one socket, not to the daemon.
-    if method_name == method::SUBSCRIBE {
-        return subscribe(params, promoted_connection, state).map(Dispatched::Answered);
-    }
-    match decode_request(method_name, params)? {
-        ClientRequest::Prompt(params) => {
-            let (held, withdrawal) = submit(params, state).await?;
-            Ok(Dispatched::Deferred { held, withdrawal })
-        }
-        ClientRequest::PushRegister(params) => {
-            let events = state
-                .push
-                .register(params, connection.device.clone())
-                .await?;
-            encode_result(&PushRegisterResponse { events }).map(Dispatched::Answered)
-        }
-        ClientRequest::OpenSession(params) => {
-            open_session(params, state, &connection.snapshot_hold)
-                .await
-                .map(Dispatched::Answered)
-        }
-        ClientRequest::Page(params) => page_session(params, state, &connection.snapshot_hold)
-            .await
-            .map(Dispatched::Answered),
-        ClientRequest::ListAccounts => {
-            list_accounts(state, &connection.snapshot_hold).map(Dispatched::Answered)
-        }
-        request => handle_request(request, state)
-            .await
-            .map(Dispatched::Answered),
-    }
-}
-
-/// Records a stream this connection wants, joining whatever it already named.
-fn subscribe(
-    params: Value,
-    connection: &mut Promoted,
-    state: &Arc<SharedState>,
-) -> Result<Value, RpcError> {
-    let params: SubscribeRequest = decode_params(params)?;
-
-    if params.topic == Topic::Accounts {
-        return subscribe_accounts(&params, connection, state);
-    }
-
-    if params.topic.session_id().is_some() {
-        return Err(RpcError::invalid_params(format!(
-            "`{}` is not a topic this server serves: a session's events follow its activity on the connection",
-            params.topic
-        )));
-    }
-    let current = state.session_list_seq();
-    let result = SubscribeResponse {
-        topic: params.topic.clone(),
-        seq: current,
-    };
-    // An event at or below `current` is a snapshot's to carry, not the live
-    // stream's: its queued broadcast is dropped.
-    connection.delivery.subscribe(params.topic, current);
-    encode_result(&result)
-}
-
-/// Names the one topic a connection hears nothing of until it does, and which narrows
-/// none of the others. `docs/protocol/accounts.md` § The `accounts` topic
-fn subscribe_accounts(
-    params: &SubscribeRequest,
-    connection: &mut Promoted,
-    state: &SharedState,
-) -> Result<Value, RpcError> {
-    if !state.usage.advertised() {
-        return Err(RpcError::invalid_params(format!(
-            "`{}` is not served: this daemon does not advertise `{}`",
-            params.topic,
-            key::ACCOUNTS
-        )));
-    }
-    if connection.profile != Profile::Client {
-        return Err(wire::refused_to(connection.profile, method::SUBSCRIBE));
-    }
-    let seq = state.usage.list(&SnapshotHold::none()).seq;
-    connection.accounts = Some(seq);
-    encode_result(&SubscribeResponse {
-        topic: params.topic.clone(),
-        seq,
+    let entries = transcript.lock().await;
+    let transcript_through = state.numbered.last();
+    Ok(uniji_server::backend::Replayed {
+        events: uniji_server::replay::history(session_id, &entries, Some(&summary)),
+        state_through,
+        transcript_through,
     })
 }
 
-fn list_accounts(state: &SharedState, hold: &SnapshotHold) -> Result<Value, RpcError> {
-    if !state.usage.advertised() {
-        return Err(RpcError::method_not_found(method::LIST_ACCOUNTS));
-    }
-    encode_result(&state.usage.list(hold))
-}
-
-/// Turns a method name and its params into a typed verb. Splitting this from
-/// [`handle_request`] is what lets the daemon's own tests drive verbs directly
-/// without hand-rolling envelopes, while the socket still gets its
-/// `-32601` / `-32602` distinction.
-fn decode_request(method_name: &str, params: Value) -> Result<ClientRequest, RpcError> {
-    Ok(match method_name {
-        method::LIST_SESSIONS => ClientRequest::ListSessions(
-            uniji_protocol::session::decode_list_sessions(params)
-                .map_err(|err| RpcError::invalid_params(err.to_string()))?,
-        ),
-        // `params` may be absent: a bare `new_session` means the default adapter.
-        method::NEW_SESSION => ClientRequest::NewSession(decode_optional_params(params)?),
-        method::SESSION_OPTIONS => ClientRequest::SessionOptions(decode_optional_params(params)?),
-        method::OPEN_SESSION => ClientRequest::OpenSession(decode_params(params)?),
-        method::PAGE => ClientRequest::Page(decode_params(params)?),
-        method::PROMPT => ClientRequest::Prompt(decode_params(params)?),
-        method::TOOL_CALL_CANCEL => ClientRequest::CancelToolCall(decode_params(params)?),
-        method::TERMINAL_CANCEL => ClientRequest::CancelTerminal(decode_params(params)?),
-        method::REWIND => ClientRequest::Rewind(decode_params(params)?),
-        method::FORK => ClientRequest::Fork(
-            uniji_protocol::session::decode_fork_session(params)
-                .map_err(|err| RpcError::invalid_params(err.to_string()))?,
-        ),
-        method::CLOSE => ClientRequest::Close(decode_params(params)?),
-        method::RESUME => ClientRequest::Resume(decode_params(params)?),
-        method::DELETE => ClientRequest::Delete(decode_params(params)?),
-        method::ARCHIVE => ClientRequest::Archive(decode_params(params)?),
-        method::UNARCHIVE => ClientRequest::Unarchive(decode_params(params)?),
-        method::MARK_READ => ClientRequest::MarkRead(decode_params(params)?),
-        method::SET_MARK => ClientRequest::SetMark(decode_params(params)?),
-        method::PUSH_REGISTER => ClientRequest::PushRegister(decode_params(params)?),
-        method::SET_TITLE => ClientRequest::SetTitle(decode_params(params)?),
-        method::SET_CONFIG_OPTION => ClientRequest::SetConfigOption(decode_params(params)?),
-        method::PERMISSION_RESPOND => ClientRequest::RespondPermission(decode_params(params)?),
-        method::ELICITATION_RESPOND => ClientRequest::RespondElicitation(decode_params(params)?),
-        // `params` may be absent: a bare `_sh.uniji/directory/list` answers with the browsable
-        // roots, the only thing a client can ask for before it knows any path.
-        method::LIST_DIRECTORY => ClientRequest::ListDirectory(decode_optional_params(params)?),
-        method::LIST_AGENTS => ClientRequest::ListAgents,
-        method::LIST_ACCOUNTS => ClientRequest::ListAccounts,
-        method::FILE_UPLOAD => ClientRequest::UploadFile(decode_params(params)?),
-        method::FILE_FETCH => ClientRequest::FetchFile(decode_params(params)?),
-        unknown => return Err(RpcError::method_not_found(unknown)),
-    })
+/// `session_id`'s row as it is now, and the number of the last event it reflects.
+pub(crate) async fn current_state(
+    session_id: &str,
+    state: &Arc<SharedState>,
+) -> Result<uniji_server::backend::History, RpcError> {
+    let session_id = &session_id.to_owned();
+    let through = state.numbered.last();
+    let summary = {
+        let sessions = state.sessions.lock().await;
+        let entry = sessions
+            .get(session_id)
+            .ok_or_else(|| RpcError::unknown_session(session_id))?;
+        summary_of(state, session_id, entry).await
+    };
+    #[cfg(test)]
+    state.stalls.replay.wait(session_id).await;
+    Ok((uniji_server::replay::current(session_id, &summary), through))
 }
 
 /// Serves one verb. Public because the daemon's adapter tests drive the client
@@ -2113,27 +259,26 @@ pub async fn handle_request(
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {
     match request {
-        // Owned by the connection state machine, which holds the promotion
-        // this function has no access to.
+        // Both are `uniji_server::serve`'s, which answers them before a verb reaches here.
         ClientRequest::Initialize(_) => Err(RpcError::already_initialized()),
-        // Owned by the connection too, which `dispatch` routes it to before decoding reaches here,
-        // so this arm is unreachable in the served path.
         ClientRequest::Subscribe(_) => Err(RpcError::internal_error(
             "a topic is named by the connection, not the session list",
         )),
         ClientRequest::ListSessions(params) => list_sessions(params, state).await,
-        ClientRequest::ListAccounts => list_accounts(state, &SnapshotHold::none()),
+        ClientRequest::ListAccounts if state.usage.advertised() => {
+            encode_result(&state.usage.list(&SnapshotHold::none()))
+        }
+        ClientRequest::ListAccounts => Err(RpcError::method_not_found(method::LIST_ACCOUNTS)),
         ClientRequest::NewSession(params) => {
             uniji_server::starting_values::check(&params.config_options)?;
-            new_session(params, state).await
+            crate::new_session::new_session(params, state).await
         }
         ClientRequest::OpenSession(params) => {
             open_session(params, state, &SnapshotHold::none()).await
         }
         ClientRequest::Page(params) => page_session(params, state, &SnapshotHold::none()).await,
         ClientRequest::Prompt(params) => {
-            let (held, _) = submit(params, state).await?;
-            held.await
+            served_prompt(params, uniji_server::backend::Withdrawal::never(), state).await
         }
         ClientRequest::SessionOptions(params) => session_options(params, state).await,
         ClientRequest::UploadFile(params) if serves_upload(state) => {
@@ -2209,6 +354,7 @@ pub async fn handle_daemon_request(
             close(CloseSessionRequest::new(params.session_id), state).await
         }
         DaemonRequest::SendSelf(params) => send_self(params, state).await,
+        DaemonRequest::AttachSelf(params) => crate::attach_tool::attach(params, state).await,
         // Answered here, but never *signalled* here: the connection loop stops the daemon once
         // this reply has reached the socket ([`AfterReply::Shutdown`]), so the answer is written.
         DaemonRequest::Shutdown => encode_result(&wire::ShutdownResponse {}),
@@ -2286,24 +432,6 @@ async fn respond_permission(
     encode_result(&RespondPermissionResponse {})
 }
 
-fn handle_initialize(
-    params: Value,
-    state: &Arc<SharedState>,
-) -> Result<(Promoted, Value), RpcError> {
-    let params = read_request(params)?;
-    let info = uniji_protocol::initialize::Implementation::new(
-        "uniji-daemon",
-        state.product_version.to_string(),
-    );
-    let profile = Profile::declared(&params);
-    state.extensions.admit(&params)?;
-    let (mut connection, result) = promote(profile, params.version_or_ours(), info, state)?;
-    connection.prompt_suggestions = params.capabilities.declares_prompt_suggestions();
-    connection.shows_forms = params.capabilities.declares_forms();
-    connection.delivery = Delivery::promoted(params.declares_uniji());
-    Ok((connection, encode_result(&result)?))
-}
-
 #[cfg(any(test, feature = "testing"))]
 fn serves_worktree(state: &SharedState) -> bool {
     !state.fixture_withheld.worktree()
@@ -2345,7 +473,6 @@ fn session_capabilities(
     declared
         .with(key::SESSION_OPTIONS)
         .with(key::START_KEY)
-        .with(key::FIRST_PROMPT)
         .with(key::PAGE)
         .with_marks(&[
             uniji_protocol::initialize::MarkKind::Pinned,
@@ -2353,50 +480,11 @@ fn session_capabilities(
         ])
 }
 
-fn promote(
-    profile: Profile,
-    caller: uniji_protocol::initialize::UnijiVersion,
-    info: uniji_protocol::initialize::Implementation,
+/// What `initialize` declares of the daemon's own, beside what every server declares.
+pub(crate) fn capabilities(
     state: &Arc<SharedState>,
-) -> Result<(Promoted, InitializeResponse), RpcError> {
-    let agreed = uniji_protocol::initialize::negotiate(
-        caller,
-        uniji_protocol::initialize::protocol_version(),
-    )?;
-    tracing::info!(
-        profile = ?profile,
-        caller = %caller,
-        agreed = %agreed,
-        "connection promoted",
-    );
-    // What this daemon is running, so a client can decide whether reusing it
-    // is the right move before it hands a user to it.
+) -> uniji_protocol::initialize::AgentCapabilities {
     let mut capabilities = uniji_protocol::initialize::AgentCapabilities::new();
-    if let Ok(value) = serde_json::to_value(&state.adapter_specs) {
-        capabilities.declare(key::AGENTS, value);
-    }
-    // Canonicalized, because every path a client compares it against is (`/tmp` is a symlink
-    // on a Mac). Omitted when unresolvable, and a client then shows the whole path.
-    if let Some(home) = dirs::home_dir()
-        .and_then(|home| std::fs::canonicalize(home).ok())
-        .and_then(|home| home.to_str().map(ToString::to_string))
-    {
-        capabilities.declare(key::HOME, serde_json::Value::String(home));
-    }
-    if let Some(cwd) = std::env::current_dir()
-        .ok()
-        .and_then(|cwd| std::fs::canonicalize(cwd).ok())
-        .and_then(|cwd| cwd.to_str().map(ToString::to_string))
-    {
-        capabilities.declare(key::DEFAULT_CWD, serde_json::Value::String(cwd));
-    }
-    // A capability rather than a `protocol_version()` bump: it also names the topics resume
-    // works on, which a version could not.
-    if let Ok(value) = serde_json::to_value(crate::sequence::declared_subscriptions(
-        state.usage.advertised(),
-    )) {
-        capabilities.declare(key::SUBSCRIPTIONS, value);
-    }
     // Adapters spawn on their first session, so none has declared its prompt
     // capabilities yet; `{}` is the baseline every adapter accepts.
     capabilities.session = Some(session_capabilities(state));
@@ -2412,8 +500,6 @@ fn promote(
     if let Ok(value) = serde_json::to_value(fetch.with_paths()) {
         capabilities.declare(key::FETCH, value);
     }
-    capabilities.declare(key::AGENT_LIST, serde_json::json!({}));
-    capabilities.declare(key::PUSH, serde_json::json!(crate::push::capability()));
     capabilities.declare(wire::key::SHUTDOWN, serde_json::json!({}));
     if state.extensions.offers(crate::extension::SESSION_SERVER) {
         capabilities.declare(wire::key::SESSION_TOOLS, serde_json::json!({}));
@@ -2421,27 +507,7 @@ fn promote(
     for (name, value) in state.extensions.capabilities() {
         capabilities.declare(name, value);
     }
-    if state.usage.advertised() {
-        capabilities.declare(
-            key::ACCOUNTS,
-            serde_json::json!(uniji_protocol::initialize::AccountsCapability::usage()),
-        );
-    }
-    let result = InitializeResponse::uniji_server(
-        info,
-        capabilities,
-        &uniji_protocol::initialize::InitializeResponseMeta { version: agreed },
-    );
-    let connection = Promoted {
-        profile,
-        protocol_version: agreed,
-        delivery: Delivery::promoted(true),
-        accounts: None,
-        prompt_suggestions: false,
-        repeatable: true,
-        shows_forms: false,
-    };
-    Ok((connection, result))
+    capabilities
 }
 
 /// A session's status, derived from live daemon state on every read.
@@ -2573,14 +639,13 @@ pub(crate) async fn summary_of(
                 state.has_background_ask(id),
             ),
             unattended: entry.unattended,
+            parent: entry.parent.clone(),
+            subagent: false,
         },
         extensions: serde_json::Map::new(),
     };
     if entry.scripted {
         crate::wire::mark_scripted(&mut row);
-    }
-    if let Some(parent) = &entry.parent {
-        crate::wire::mark_parent(&mut row, parent.clone());
     }
     row
 }
@@ -2602,6 +667,11 @@ async fn list_sessions(
     let admits = params.admits();
     for (id, entry) in sessions.iter() {
         let summary = summary_of(state, id, entry).await;
+        if admits(&summary) {
+            list.push(summary);
+        }
+    }
+    for summary in crate::subagent_sessions::listed(state, &sessions).await {
         if admits(&summary) {
             list.push(summary);
         }
@@ -2657,6 +727,7 @@ pub(crate) async fn publish_session_changed(state: &Arc<SharedState>, id: &Sessi
     state.publish(Event::SessionChanged(SessionChangedNotification {
         session: summary,
     }));
+    crate::subagent_sessions::publish_children_locked(state, &sessions, id).await;
 }
 
 /// What a phone was already told is not told again by a bind or a re-attach after
@@ -2914,61 +985,6 @@ async fn current_options(
     )
 }
 
-async fn new_session(
-    params: NewSessionRequest,
-    state: &Arc<SharedState>,
-) -> Result<Value, RpcError> {
-    let mut uniji = params.uniji();
-    let key = uniji.start_key.take();
-    let prompt = uniji.prompt.take();
-    let state = Arc::clone(state);
-    // A task of its own, so a client that hangs up mid-bind leaves no session unprompted.
-    let starting = tokio::spawn(async move {
-        let making = {
-            let state = Arc::clone(&state);
-            async move {
-                let starting = params.config_options.clone();
-                let started = make_session(params, uniji, None, Arc::clone(&state)).await?;
-                match prompt {
-                    Some(prompt) => prompt_first(started, &starting, prompt, &state).await,
-                    None => Ok(started),
-                }
-            }
-        };
-        match key {
-            Some(key) => state.start_keys.once(key.to_string(), making).await,
-            None => making.await,
-        }
-    });
-    starting
-        .await
-        .map_err(|error| RpcError::internal_error(format!("starting the session: {error}")))?
-}
-
-/// Answers once the prompt is accepted, not inserted; a refused one deletes the
-/// session, so none is left that never got it.
-async fn prompt_first(
-    started: Value,
-    starting: &[InitialSessionConfigOption],
-    prompt: Vec<ContentBlock>,
-    state: &Arc<SharedState>,
-) -> Result<Value, RpcError> {
-    let created = serde_json::from_value::<NewSessionResponse>(started.clone())
-        .map_err(|error| RpcError::internal_error(error.to_string()))?;
-    let session_id = created.session_id;
-    let admitted = match untaken(&created.config_options, starting) {
-        Some(refusal) => Err(refusal),
-        None => submit(PromptRequest::new(session_id.clone(), prompt), state)
-            .await
-            .map(drop),
-    };
-    match admitted {
-        Ok(()) => Ok(started),
-        Err(refusal) if abandon(&session_id.to_string(), state).await => Err(refusal),
-        Err(refusal) => Err(refusal.with_member("sessionId", session_id.to_string())),
-    }
-}
-
 /// The first starting value the session does not hold, as a refusal.
 fn untaken(
     options: &[uniji_protocol::session_options::SessionConfigOption],
@@ -3001,37 +1017,7 @@ fn untaken(
         })
 }
 
-/// Deletes a start whose first prompt was refused, with the worktree made for
-/// it, unless another client has prompted it since it was listed.
-async fn abandon(session_id: &str, state: &Arc<SharedState>) -> bool {
-    let (prompted, worktree) = {
-        let sessions = state.sessions.lock().await;
-        let Some(entry) = sessions.get(session_id) else {
-            return true;
-        };
-        let prompted = entry.turn.as_ref().is_some_and(TurnControl::is_running)
-            || entry
-                .transcript
-                .lock()
-                .await
-                .iter()
-                .any(|entry| entry.body.is_prompt());
-        (prompted, entry.worktree.clone())
-    };
-    if prompted {
-        return false;
-    }
-    if let Err(error) = delete(DeleteSessionRequest::new(session_id.to_string()), state).await {
-        tracing::warn!(%session_id, ?error, "an unprompted session was not deleted");
-        return false;
-    }
-    if let Some(worktree) = worktree {
-        crate::worktree::remove(&worktree).await;
-    }
-    true
-}
-
-async fn make_session(
+pub(crate) async fn make_session(
     params: NewSessionRequest,
     uniji: SessionNewMeta,
     parent: Option<SessionId>,
@@ -3202,7 +1188,7 @@ async fn start_session(
     }
 }
 
-async fn open_session(
+pub(crate) async fn open_session(
     params: OpenSessionRequest,
     state: &Arc<SharedState>,
     hold: &SnapshotHold,
@@ -3210,7 +1196,9 @@ async fn open_session(
     uniji_server::page::refuse_empty(params.limit)?;
     let sessions = state.sessions.lock().await;
     let Some(entry) = sessions.get(&params.session_id) else {
-        return Err(RpcError::unknown_session(&params.session_id));
+        return encode_result(
+            &crate::subagent_sessions::open(params, state, hold, sessions).await?,
+        );
     };
     // Bound, not a temporary: the sequence below must be read while the guard is held.
     let transcript = entry.transcript.lock().await;
@@ -3253,17 +1241,22 @@ async fn open_session(
 }
 
 /// Answers `_sh.uniji/session/page` with one page of a session's transcript.
-async fn page_session(
+pub(crate) async fn page_session(
     params: PageRequest,
     state: &Arc<SharedState>,
     hold: &SnapshotHold,
 ) -> Result<Value, RpcError> {
     uniji_server::page::refuse_empty(Some(params.limit))?;
     let sessions = state.sessions.lock().await;
-    let Some(entry) = sessions.get(&params.session_id) else {
-        return Err(RpcError::unknown_session(&params.session_id));
+    let transcript = match sessions.get(&params.session_id) {
+        Some(entry) => entry.transcript.clone(),
+        None => state
+            .subagents
+            .get(&params.session_id)
+            .map(|child| child.transcript().clone())
+            .ok_or_else(|| RpcError::unknown_session(&params.session_id))?,
     };
-    let transcript = entry.transcript.lock().await;
+    let transcript = transcript.lock().await;
     hold.begin();
     let page = uniji_server::page::before(&transcript, params.before, params.limit);
     // Under the transcript lock, for the reason `open_session` reads its own there.
@@ -3323,39 +1316,55 @@ impl std::fmt::Debug for Insertion {
 /// Accepts a `session/prompt`, answering its held answer and how to withdraw it. A keyed
 /// one is accepted once, whichever of its attempts asks first.
 /// <https://agentclientprotocol.com/protocol/v2/prompt-lifecycle#retrying-a-prompt>
-async fn submit(
+/// A prompt `uniji_server::serve` hands over, answered once its turn takes it. A prompt
+/// queued behind a running turn says so through `withdrawal`, and is withdrawn on request
+/// until it is handed over. A retried key already recorded is answered with its message.
+pub(crate) async fn served_prompt(
     params: PromptRequest,
+    mut withdrawal: uniji_server::backend::Withdrawal,
     state: &Arc<SharedState>,
-) -> Result<(HeldAnswer, Option<Withdrawal>), RpcError> {
-    let Some(key) = params.idempotency_key.clone() else {
-        let sender = prompt_sender(&params, state).await?;
-        let mut insertion = accept_prompt(params, sender, serde_json::Map::new(), state).await?;
-        let withdrawal = insertion.withdrawal.take();
-        return Ok((Box::pin(answer(insertion)), withdrawal));
-    };
-    let (submitting, mut attempt) = state.submissions.attempt(&params.session_id.0, &key);
-    if let Some(submitting) = submitting {
-        // A task of its own, so a client that hangs up leaves its retry an answer.
-        tokio::spawn(submit_keyed(params, key, submitting, Arc::clone(state)));
+) -> Result<Value, RpcError> {
+    if let Some(key) = &params.idempotency_key
+        && let Some(message_id) = recorded(&params.session_id.0, key, state).await
+    {
+        return encode_result(&PromptResponse::new(message_id));
     }
-    let withdrawal = attempt.admitted().await?.flatten();
-    Ok((
-        Box::pin(async move { attempt.answered().await }),
-        withdrawal,
-    ))
+    let session_id = params.session_id.to_string();
+    let sender = prompt_sender(&params, state).await?;
+    let mut insertion = accept_prompt(params, sender, serde_json::Map::new(), state).await?;
+    let queued = insertion.withdrawal.take().filter(|_| insertion.queued);
+    if queued.is_some()
+        && let Some(signal) = withdrawal.queued()
+    {
+        let _ = signal.send(());
+    }
+    let answering = answer(insertion);
+    tokio::pin!(answering);
+    tokio::select! {
+        answered = &mut answering => return answered,
+        () = withdrawal.requested() => {}
+    }
+    if queued.is_some_and(|queued| queued.withdraw()) {
+        publish_session_changed(state, &session_id).await;
+    }
+    answering.await
 }
 
-async fn submit_keyed(
-    params: PromptRequest,
-    key: IdempotencyKey,
-    submitting: Submitting<Option<Withdrawal>>,
-    state: Arc<SharedState>,
-) {
-    let reply = match recorded(&params.session_id.0, &key, &state).await {
-        Some(message_id) => encode_result(&PromptResponse::new(message_id)),
-        None => insert_keyed(params, &submitting, &state).await,
-    };
-    submitting.answer(reply);
+/// What a fork of `session_id` is granted, as its row declares.
+pub(crate) async fn fork_capability(
+    session_id: &str,
+    state: &Arc<SharedState>,
+) -> Result<Option<ForkCapability>, RpcError> {
+    let session_id = session_id.to_owned();
+    let sessions = state.sessions.lock().await;
+    let entry = sessions
+        .get(&session_id)
+        .ok_or_else(|| RpcError::unknown_session(&session_id))?;
+    Ok(summary_of(state, &session_id, entry)
+        .await
+        .uniji
+        .capabilities
+        .fork)
 }
 
 async fn recorded(
@@ -3371,17 +1380,6 @@ async fn recorded(
         .transcript
         .clone();
     transcript.lock().await.recorded(key)
-}
-
-async fn insert_keyed(
-    params: PromptRequest,
-    submitting: &Submitting<Option<Withdrawal>>,
-    state: &Arc<SharedState>,
-) -> Result<Value, RpcError> {
-    let sender = prompt_sender(&params, state).await?;
-    let insertion = accept_prompt(params, sender, serde_json::Map::new(), state).await?;
-    submitting.admit(insertion.withdrawal.clone());
-    answer(insertion).await
 }
 
 async fn answer(insertion: Insertion) -> Result<Value, RpcError> {
@@ -3453,6 +1451,7 @@ async fn accept_uploaded_prompt(
     revive: Revive,
     state: &Arc<SharedState>,
 ) -> Result<Insertion, RpcError> {
+    crate::subagent_sessions::refuse(state, &params.session_id.0, "prompt")?;
     let delivery = params.delivery()?;
     let _in_flight = state.shutdown.admitting();
     if state.shutdown.is_draining() {
@@ -3537,9 +1536,7 @@ async fn accept_uploaded_prompt(
     let insertion = Insertion {
         answered,
         queued,
-        withdrawal: turn
-            .as_ref()
-            .map(|turn| reply.withdrawal(params.session_id.clone().to_string(), turn.clone())),
+        withdrawal: turn.as_ref().map(|turn| reply.withdrawal(turn.clone())),
     };
     if turn.is_some() && !steering {
         // The row just moved to `Working`, which a client offering a stop control needs now.
@@ -3575,14 +1572,6 @@ async fn rewind(params: RewindRequest, state: &Arc<SharedState>) -> Result<Value
         return crate::rewind_fixture::serve(params, state, outcome).await;
     }
     Box::pin(crate::rewind::serve(params, state)).await
-}
-
-fn token_session(state: &SharedState, token: &str) -> Result<SessionId, RpcError> {
-    state
-        .extensions
-        .session_tokens()
-        .session(token)
-        .ok_or_else(crate::archive_tool::session_gone)
 }
 
 /// The session a token is bound to naming itself. The agent acts for the person, who has no
@@ -3755,6 +1744,9 @@ pub async fn cancel_session(
     state: &Arc<SharedState>,
 ) -> Result<(), RpcError> {
     let session_id = params.session_id.to_string();
+    if let Some(cancelled) = crate::subagent_sessions::cancel(state, &session_id).await {
+        return cancelled;
+    }
     // Read out and release: the notification is sent without the session-list
     // lock, which nothing on the turn's own path may find held.
     let turn = {
@@ -3939,6 +1931,7 @@ async fn set_mark(params: SetMarkRequest, state: &Arc<SharedState>) -> Result<Va
             "`{unknown}` is not a session mark"
         )));
     }
+    crate::subagent_sessions::refuse(state, &params.session_id, "mark")?;
     let changed = {
         let mut sessions = state.sessions.lock().await;
         let Some(entry) = sessions.get_mut(&params.session_id) else {
@@ -3974,6 +1967,7 @@ pub(crate) async fn archive(
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {
     let session_id = params.session_id.to_string();
+    crate::subagent_sessions::refuse(state, &session_id, "archive")?;
     let (adapter, generation, acp_session_id) = adapter_session(&session_id, state).await?;
     if !release(&session_id, state, Release::Archive).await {
         return Err(RpcError::unknown_session(&session_id));
@@ -4805,22 +2799,6 @@ fn keeps_bound_system_prompt(
     ))
 }
 
-fn decode_params<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, RpcError> {
-    serde_json::from_value(params).map_err(|err| RpcError::invalid_params(err.to_string()))
-}
-
-/// Like [`decode_params`], but an absent `params` decodes as the default. Only
-/// for verbs whose every field is optional — otherwise a caller omitting
-/// required params would get a confusing default instead of `-32602`.
-fn decode_optional_params<T: serde::de::DeserializeOwned + Default>(
-    params: Value,
-) -> Result<T, RpcError> {
-    if params.is_null() {
-        return Ok(T::default());
-    }
-    decode_params(params)
-}
-
 pub(crate) fn encode_result<T: serde::Serialize>(result: &T) -> Result<Value, RpcError> {
     serde_json::to_value(result).map_err(|err| RpcError::internal_error(err.to_string()))
 }
@@ -4844,11 +2822,20 @@ mod tests {
     use crate::permission::{AskScope, RequestedPermission};
     use crate::pre_acp::text_chunk;
     use crate::proxy::TraceLog;
+    use crate::sequence::SequencedEvent;
+    use crate::state::ConnectionLease;
     use crate::testing::{
         PermissionLog, StubProposal, agent_text, asking_stub_runner, erroring_stub_runner, harness,
         harness_at, named_failing_runner, said, stub_runner, user_text,
     };
-    use uniji_protocol::{RequestId, ResponsePayload, error_code, prompt::PromptRequestExt};
+    use crate::wire::Profile;
+    use tokio::sync::broadcast;
+    use uniji_protocol::initialize::{
+        InitializeRequestExt as _, InitializeResponse, InitializeResponseExt as _,
+    };
+    use uniji_protocol::{
+        Envelope, RequestId, ResponsePayload, error_code, notification, prompt::PromptRequestExt,
+    };
 
     fn test_state() -> Arc<SharedState> {
         let (state, _events) = harness(vec![(
@@ -4863,87 +2850,62 @@ mod tests {
         state
     }
 
-    /// What the delivery task would make of this connection's state.
-    ///
-    /// Asked of the snapshot rather than of `Promoted`, because the snapshot
-    /// is what production consults — a convenience wrapper on `Promoted`
-    /// would be a second reading of the filter, testable and unused.
-    fn delivered_to(connection: &Promoted, event: &SequencedEvent) -> bool {
-        Delivering::of(Some(connection)).wants(event)
-    }
-
-    fn activate(connection: &mut Promoted, session_id: &str) {
-        connection
-            .delivery
-            .answered(&SetUpVerb::Resumed(session_id.to_owned()), Some(&json!({})));
-    }
-
     fn request(id: i64, method: &str, params: Value) -> String {
         serde_json::to_string(&Envelope::request(id, method, params)).expect("serializes")
     }
 
-    /// These tests drive the dispatcher without a socket, and every one of them
-    /// is about a *session* verb — so they get a detached connection rather than
-    /// each minting one.
-    ///
-    /// Shadows [`super::handle_line`] deliberately: an item beats a glob import,
-    /// so the calls below read as they did before the connection existed.
+    /// A connection to the daemon, opened by the first line sent on it.
+    type Promoted = Wire;
+
+    /// Sends `line` on the connection and returns its reply, or `None` for a notification.
     async fn handle_line(
         line: &str,
         promoted: &mut Option<Promoted>,
         state: &Arc<SharedState>,
-    ) -> Handled {
-        let (notices_tx, _notices_rx) = mpsc::unbounded_channel();
-        let connection = Connection {
-            presence: state.push.connection(),
-            device: None,
-            lease: ConnectionLease::new(state.clone()),
-            notices_tx,
-            replays_tx: mpsc::unbounded_channel().0,
-            pauses_tx: mpsc::unbounded_channel().0,
-            snapshot_hold: SnapshotHold::none(),
-            reply_order: ReplyOrder::new().0,
-            queued: QueuedPrompts::default(),
-            activity_tx: tokio::sync::watch::channel(ActiveSessions::default()).0,
-            asked: AskedQuestions::default(),
+    ) -> Option<Envelope> {
+        let wire = match promoted {
+            Some(wire) => wire,
+            None => promoted.insert(Wire::raw(state)),
         };
-        super::handle_line(line, promoted, &connection, state).await
+        wire.send_raw(line).await;
+        let id = match serde_json::from_str::<Envelope>(line) {
+            Ok(Envelope::Request { id, .. }) => serde_json::to_value(id).expect("encodes"),
+            Ok(_) => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                return None;
+            }
+            Err(_) => Value::Null,
+        };
+        let is_reply = |frame: &Value| frame.get("method").is_none() && frame["id"] == id;
+        let frames = wire
+            .read_until("the reply", |frames| frames.iter().any(is_reply))
+            .await;
+        let reply = frames.into_iter().find(is_reply)?;
+        Some(serde_json::from_value(reply).expect("an envelope"))
     }
 
-    /// The same shadowing, one layer down, for the tests that skip the envelope; it settles the
-    /// sessions active on the connection as `answer_line` does.
+    /// [`handle_line`] for a request built from `method_name` and `params`, answered as a
+    /// result or an error.
     async fn dispatch(
         method_name: &str,
         params: Value,
         promoted: &mut Option<Promoted>,
         state: &Arc<SharedState>,
     ) -> Result<Value, RpcError> {
-        let (notices_tx, _notices_rx) = mpsc::unbounded_channel();
-        let connection = Connection {
-            presence: state.push.connection(),
-            device: None,
-            lease: ConnectionLease::new(state.clone()),
-            notices_tx,
-            replays_tx: mpsc::unbounded_channel().0,
-            pauses_tx: mpsc::unbounded_channel().0,
-            snapshot_hold: SnapshotHold::none(),
-            reply_order: ReplyOrder::new().0,
-            queued: QueuedPrompts::default(),
-            activity_tx: tokio::sync::watch::channel(ActiveSessions::default()).0,
-            asked: AskedQuestions::default(),
-        };
-        let verb = SetUpVerb::of(method_name, &params);
-        let answered =
-            match super::dispatch(method_name, params, promoted, &connection, state).await {
-                Ok(Dispatched::Answered(result)) => Ok(result),
-                Ok(Dispatched::Followed(reply)) => Ok(reply.result),
-                Ok(Dispatched::Deferred { held, .. }) => held.await,
-                Err(refused) => Err(refused),
-            };
-        if let (Some(promoted), Some(verb)) = (promoted.as_mut(), &verb) {
-            promoted.delivery.answered(verb, answered.as_ref().ok());
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1000);
+        let id = i64::try_from(NEXT_ID.fetch_add(1, Ordering::Relaxed)).expect("fits");
+        let line = request(id, method_name, params);
+        match handle_line(&line, promoted, state).await {
+            Some(Envelope::Response {
+                payload: ResponsePayload::Result(result),
+                ..
+            }) => Ok(result),
+            Some(Envelope::Response {
+                payload: ResponsePayload::Error(error),
+                ..
+            }) => Err(error),
+            other => panic!("expected a response, got {other:?}"),
         }
-        answered
     }
 
     fn error_of(envelope: &Envelope) -> &RpcError {
@@ -5065,27 +3027,12 @@ mod tests {
     async fn presence_from(profile: Profile, state: &Arc<SharedState>) -> bool {
         let mut promoted = None;
         initialize_as(profile, &mut promoted, state).await;
-        let (notices_tx, _notices_rx) = mpsc::unbounded_channel();
-        let connection = Connection {
-            presence: state.push.connection(),
-            device: None,
-            lease: ConnectionLease::new(state.clone()),
-            notices_tx,
-            replays_tx: mpsc::unbounded_channel().0,
-            pauses_tx: mpsc::unbounded_channel().0,
-            snapshot_hold: SnapshotHold::none(),
-            reply_order: ReplyOrder::new().0,
-            queued: QueuedPrompts::default(),
-            activity_tx: tokio::sync::watch::channel(ActiveSessions::default()).0,
-            asked: AskedQuestions::default(),
-        };
-        super::receive_notification(
+        let presence = Envelope::notification(
             notification::CLIENT_PRESENCE,
-            Some(&json!({"visible": true, "sinceActivity": 0})),
-            promoted.as_ref(),
-            &connection,
-            state,
+            json!({"visible": true, "sinceActivity": 0}),
         );
+        let line = serde_json::to_string(&presence).expect("serializes");
+        handle_line(&line, &mut promoted, state).await;
         state.push.anyone_present()
     }
 
@@ -5207,10 +3154,10 @@ mod tests {
             error_of(&response),
             &RpcError::initialize_required(method::LIST_SESSIONS)
         );
-        assert!(
-            promoted.is_none(),
-            "a rejected verb must not promote the connection"
-        );
+        let again = dispatch(method::LIST_SESSIONS, Value::Null, &mut promoted, &state)
+            .await
+            .expect_err("a rejected verb must not promote the connection");
+        assert_eq!(again, RpcError::initialize_required(method::LIST_SESSIONS));
     }
 
     #[tokio::test]
@@ -5255,10 +3202,6 @@ mod tests {
         );
         assert_eq!(result.info.name, "uniji-daemon");
         assert!(result.capabilities.session.is_some());
-        assert_eq!(
-            promoted.as_ref().map(|connection| connection.profile),
-            Some(Profile::Client)
-        );
         let listed = handle_line(
             &request(2, method::LIST_SESSIONS, Value::Null),
             &mut promoted,
@@ -5340,7 +3283,9 @@ mod tests {
             error_of(&response).code,
             error_code::UNSUPPORTED_PROTOCOL_VERSION
         );
-        assert!(promoted.is_none(), "a refused initialize must not promote");
+        dispatch(method::LIST_SESSIONS, Value::Null, &mut promoted, &state)
+            .await
+            .expect_err("a refused initialize must not promote");
     }
 
     #[tokio::test]
@@ -5359,8 +3304,15 @@ mod tests {
         .expect("initialize is answered");
 
         assert_eq!(error_of(&refused).code, error_code::UNSUPPORTED_ACP_VERSION);
-        let profile = promoted.as_ref().map(|peer| peer.profile);
-        assert_eq!(profile, Some(Profile::Trusted));
+        let closed = dispatch(
+            method::CLOSE,
+            json!({"sessionId": "abc"}),
+            &mut promoted,
+            &state,
+        )
+        .await
+        .expect_err("the trusted profile holds");
+        assert_eq!(closed.code, error_code::METHOD_NOT_GRANTED);
 
         handle_line(&request(4, "hello", json!({})), &mut promoted, &state).await;
         let late = handle_line(
@@ -5695,7 +3647,6 @@ mod tests {
                 .with(key::WORKTREE)
                 .with(key::SESSION_OPTIONS)
                 .with(key::START_KEY)
-                .with(key::FIRST_PROMPT)
                 .with(key::PAGE)
                 .with_marks(&[
                     uniji_protocol::initialize::MarkKind::Pinned,
@@ -5708,7 +3659,6 @@ mod tests {
                 "sh.uniji/worktree": {},
                 "sh.uniji/sessionOptions": {},
                 "sh.uniji/startKey": {},
-                "sh.uniji/firstPrompt": {},
                 "sh.uniji/page": {},
                 "sh.uniji/mark": {"marks": ["pinned", "parked"]},
             }})
@@ -5754,13 +3704,7 @@ mod tests {
         let account = uniji_usage::source::fake::account("claude:openusage", "claude");
         crate::usage::serving(&state, vec![account.clone()]);
         let mut promoted = None;
-
-        let handled = handle_line(
-            &request(1, method::INITIALIZE, initialize_params(Profile::Client)),
-            &mut promoted,
-            &state,
-        )
-        .await;
+        initialize(&mut promoted, &state).await;
         let result = initialize_result_from(&state).await;
         assert_eq!(
             serde_json::to_value(&result.capabilities).unwrap_or_default()["_meta"]
@@ -5768,11 +3712,6 @@ mod tests {
             json!({"role": "usage"})
         );
         assert_eq!(subscribed_topics(&result), ["sessions", "accounts"]);
-        assert_eq!(
-            handled.after_reply,
-            AfterReply::Nothing,
-            "nothing is sent to a connection that did not ask"
-        );
         let listed = dispatch(method::LIST_ACCOUNTS, json!(null), &mut promoted, &state)
             .await
             .expect("listed");
@@ -6134,27 +4073,18 @@ mod tests {
         let mut promoted = None;
         initialize(&mut promoted, &state).await;
 
-        let handled = handle_line(
+        let response = handle_line(
             &request(2, crate::wire::method::SHUTDOWN, Value::Null),
             &mut promoted,
             &state,
         )
-        .await;
+        .await
+        .expect("shutdown is answered");
 
-        assert!(
-            is_result(handled.response.as_ref().expect("shutdown is answered")),
-            "shutdown answers, got {:?}",
-            handled.response
-        );
-        assert!(
-            !state.shutdown.is_triggered(),
-            "the daemon must not be told to stop while its reply is still unwritten"
-        );
-        assert_eq!(
-            handled.after_reply,
-            AfterReply::Shutdown,
-            "...but the connection loop must be told to stop it once it has written"
-        );
+        assert!(is_result(&response), "shutdown answers, got {response:?}");
+        tokio::time::timeout(std::time::Duration::from_secs(5), state.shutdown.wait())
+            .await
+            .expect("the written reply stops the daemon");
     }
 
     /// The companion refusal: a `shutdown` the daemon rejects stops nothing.
@@ -6166,14 +4096,16 @@ mod tests {
         )]);
         let mut promoted = None;
 
-        let handled = handle_line(
+        let response = handle_line(
             &request(1, crate::wire::method::SHUTDOWN, Value::Null),
             &mut promoted,
             &state,
         )
-        .await;
+        .await
+        .expect("shutdown is answered");
 
-        assert_eq!(handled.after_reply, AfterReply::Nothing);
+        assert!(!is_result(&response), "got {response:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(!state.shutdown.is_triggered());
     }
 
@@ -6187,16 +4119,16 @@ mod tests {
         let mut promoted = None;
         initialize_as(Profile::Trusted, &mut promoted, &state).await;
 
-        let handled = handle_line(
+        let response = handle_line(
             &request(2, crate::wire::method::SHUTDOWN, Value::Null),
             &mut promoted,
             &state,
         )
-        .await;
+        .await
+        .expect("shutdown is answered");
 
-        let response = handled.response.as_ref().expect("shutdown is answered");
-        assert_eq!(error_of(response).code, error_code::METHOD_NOT_GRANTED);
-        assert_eq!(handled.after_reply, AfterReply::Nothing);
+        assert_eq!(error_of(&response).code, error_code::METHOD_NOT_GRANTED);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(!state.shutdown.is_triggered());
     }
 
@@ -6311,23 +4243,39 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_fork_cursor_is_invalid_params() {
+    #[tokio::test]
+    async fn a_fork_cursor_is_invalid_params() {
+        let state = test_state();
+        let mut promoted = None;
+        initialize(&mut promoted, &state).await;
         for cursor in [json!("c"), json!(1), json!(true), json!("")] {
             let params = json!({"sessionId": "s", "cursorId": cursor});
-            let refused = decode_request(method::FORK, params).expect_err("refused");
+            let refused = dispatch(method::FORK, params, &mut promoted, &state)
+                .await
+                .expect_err("refused");
             assert_eq!(refused.code, error_code::INVALID_PARAMS, "{cursor}");
         }
-        decode_request(method::FORK, json!({"sessionId": "s"})).expect("unchanged");
-        decode_request(method::FORK, json!({"sessionId": "s", "cursorId": null}))
-            .expect("a null cursor is absent");
+        for params in [
+            json!({"sessionId": "s"}),
+            json!({"sessionId": "s", "cursorId": null}),
+        ] {
+            let refused = dispatch(method::FORK, params, &mut promoted, &state)
+                .await
+                .expect_err("no session s");
+            assert_ne!(refused.code, error_code::INVALID_PARAMS, "decoded");
+        }
     }
 
-    #[test]
-    fn a_list_whose_archived_filter_is_not_one_of_acps_three_answers_invalid_params() {
+    #[tokio::test]
+    async fn a_list_whose_archived_filter_is_not_one_of_acps_three_answers_invalid_params() {
+        let state = test_state();
+        let mut promoted = None;
+        initialize(&mut promoted, &state).await;
         for filter in [json!(3), json!("all"), json!("_recent")] {
             let params = json!({"archived": filter});
-            let refused = decode_request(method::LIST_SESSIONS, params).expect_err("refused");
+            let refused = dispatch(method::LIST_SESSIONS, params, &mut promoted, &state)
+                .await
+                .expect_err("refused");
             assert_eq!(refused.code, error_code::INVALID_PARAMS, "{filter}");
         }
     }
@@ -7443,6 +5391,7 @@ mod tests {
                 scripted: false,
                 unattended: false,
                 parent: None,
+                subagent: false,
             },
         )
         .await;
@@ -7460,86 +5409,6 @@ mod tests {
         // Header + three entries: four lines, and the counter says four.
         assert_eq!(contents.lines().count(), 4);
         assert_eq!(state.sequences.session(session_id).await.current().await, 4);
-    }
-
-    #[tokio::test]
-    async fn prompt_suggestions_reach_only_a_connection_that_declares_them() {
-        let state = test_state();
-        let suggestions = SequencedEvent::unsequenced(Event::SessionPromptSuggestionsUpdate(
-            uniji_protocol::prompt::SessionPromptSuggestionsUpdateNotification {
-                session_id: "a".to_string(),
-                suggestions: Vec::new(),
-            },
-        ));
-        let mut declaring = None;
-        initialize(&mut declaring, &state).await;
-        let mut declaring = declaring.expect("promoted");
-        activate(&mut declaring, "a");
-        assert!(delivered_to(&declaring, &suggestions));
-
-        let mut params = initialize_params(Profile::Client);
-        if let Some(capabilities) = params["capabilities"].as_object_mut() {
-            capabilities.remove("session");
-        }
-        let mut silent = None;
-        handle_line(&request(1, method::INITIALIZE, params), &mut silent, &state).await;
-        let mut silent = silent.expect("promoted");
-        activate(&mut silent, "a");
-        assert!(!delivered_to(&silent, &suggestions));
-    }
-
-    /// `docs/protocol/subscriptions.md` § What a connection receives
-    #[tokio::test]
-    async fn a_connection_receives_the_session_list_and_the_sessions_active_on_it() {
-        let state = test_state();
-        let mut promoted = None;
-        initialize(&mut promoted, &state).await;
-        let mut connection = promoted.expect("promoted");
-        let heard = |connection: &Promoted, event| {
-            delivered_to(connection, &SequencedEvent::unsequenced(event))
-        };
-
-        assert!(connection.delivery.topics().is_none(), "nothing was named");
-        assert!(heard(&connection, session_list_event()));
-        assert!(heard(&connection, stub::changed()));
-        assert!(!heard(&connection, session_event("a")));
-
-        activate(&mut connection, "a");
-        assert!(heard(&connection, session_event("a")));
-        assert!(!heard(&connection, session_event("b")));
-    }
-
-    /// A session's events follow its activity, so its topic is not one a connection names.
-    #[tokio::test]
-    async fn a_session_topic_is_refused() {
-        let state = test_state();
-        let mut promoted = None;
-        initialize(&mut promoted, &state).await;
-        state.sessions.lock().await.insert(
-            "a".to_string(),
-            entry_for("a", Arc::new(Transcript::held(Vec::new()))),
-        );
-
-        for topic in ["session:a", "session:never-existed"] {
-            let error = dispatch(
-                method::SUBSCRIBE,
-                json!({"topic": topic}),
-                &mut promoted,
-                &state,
-            )
-            .await
-            .expect_err("a session topic is refused");
-            assert_eq!(error.code, error_code::INVALID_PARAMS, "{topic}");
-        }
-        let connection = promoted.expect("promoted");
-        assert!(
-            connection.delivery.topics().is_none(),
-            "nothing was recorded"
-        );
-        assert!(!delivered_to(
-            &connection,
-            &SequencedEvent::unsequenced(session_event("a"))
-        ));
     }
 
     #[tokio::test]
@@ -7679,35 +5548,6 @@ mod tests {
         );
     }
 
-    /// A subscription begins at the sequence it was answered with, so the
-    /// broadcast of a record at or below it, already queued in this
-    /// connection's receiver since promotion, is dropped: a snapshot carries it.
-    #[tokio::test]
-    async fn a_subscription_drops_events_at_or_below_its_replys_seq() {
-        let state = test_state();
-        state.publish(session_event_on_the_list(1));
-        state.publish(session_event_on_the_list(2));
-        let mut promoted = None;
-        initialize(&mut promoted, &state).await;
-        let result = dispatch(
-            method::SUBSCRIBE,
-            json!({"topic": "sessions"}),
-            &mut promoted,
-            &state,
-        )
-        .await
-        .expect("subscribed");
-        let through = result["seq"].as_u64().expect("a seq");
-        let connection = promoted.expect("promoted");
-
-        let listed = |seq| SequencedEvent::at(session_event_on_the_list(seq), seq);
-        assert!(!delivered_to(&connection, &listed(through)));
-        assert!(
-            delivered_to(&connection, &listed(through + 1)),
-            "past the reply's seq, live"
-        );
-    }
-
     /// A client end of a served connection, reading one JSON frame per line.
     struct Wire {
         lines: tokio::io::Lines<tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
@@ -7729,7 +5569,7 @@ mod tests {
             Self::open_with(state, params).await
         }
 
-        async fn open_with(state: &Arc<SharedState>, params: Value) -> Self {
+        fn raw(state: &Arc<SharedState>) -> Self {
             use tokio::io::AsyncBufReadExt as _;
             let (client, server) = tokio::io::duplex(1 << 20);
             let (server_read, server_write) = tokio::io::split(server);
@@ -7739,10 +5579,14 @@ mod tests {
                 Arc::clone(state),
             ));
             let (read, write) = tokio::io::split(client);
-            let mut wire = Self {
+            Self {
                 lines: tokio::io::BufReader::new(read).lines(),
                 write,
-            };
+            }
+        }
+
+        async fn open_with(state: &Arc<SharedState>, params: Value) -> Self {
+            let mut wire = Self::raw(state);
             wire.send(
                 json!({"jsonrpc": "2.0", "id": 1, "method": method::INITIALIZE, "params": params}),
             )
@@ -7803,41 +5647,6 @@ mod tests {
             self.read_settled(&format!("{count} frame(s)"), |frames| frames.len() >= count)
                 .await
         }
-    }
-
-    #[tokio::test]
-    async fn an_event_being_forwarded_precedes_a_repeated_initialize_result() {
-        let state = test_state();
-        let mut wire = Wire::open(&state).await;
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let stall = state.stalls.forward.arm();
-        state.publish(Event::SessionDeleted(
-            uniji_protocol::session::SessionDeletedNotification {
-                session_id: "s1".to_string(),
-            },
-        ));
-        stall.reached().await;
-
-        wire.send(
-            json!({"jsonrpc": "2.0", "id": 2, "method": method::INITIALIZE,
-            "params": {"protocolVersion": 2, "info": {"name": "acp", "version": "0"}}}),
-        )
-        .await;
-        let early = wire
-            .next_within(std::time::Duration::from_millis(200))
-            .await;
-        assert_eq!(
-            early, None,
-            "the result waits for the event being forwarded"
-        );
-        stall.release();
-
-        let frames = wire.expect_frames(2).await;
-        assert_eq!(
-            frames[0]["method"], "_sh.uniji/session/deleted",
-            "{frames:?}"
-        );
-        assert_eq!(answers(&frames, 2), Some(1), "{frames:?}");
     }
 
     fn answers(frames: &[Value], id: u64) -> Option<usize> {
@@ -8098,16 +5907,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_subscribe_spelled_with_an_escaped_letter_still_changes_topics() {
-        assert!(changes_topics(
-            r#"{"jsonrpc":"2.0","id":3,"method":"_sh.uniji/\u0073ubscribe","params":{"topic":"sessions"}}"#
-        ));
-        assert!(changes_topics(
-            r#"{"jsonrpc":"2.0","id":3,"method":"_sh.uniji\/subscribe","params":{"topic":"sessions"}}"#
-        ));
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_acp_client_hears_the_session_it_created_and_no_other() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -8160,105 +5959,6 @@ mod tests {
                 .all(|frame| frame["method"] != "session/update"),
             "{listed:#?}"
         );
-    }
-
-    #[tokio::test]
-    async fn an_event_landing_while_an_acp_client_sets_up_its_session_is_held_then_delivered() {
-        let dir = tempfile::tempdir().expect("a temp dir");
-        let (state, _events) = harness_at(dir.path().to_path_buf(), stub_adapter());
-        let (_connection, asked) = Connection::opened(&state, None);
-        let verb = SetUpVerb::Resumed("s1".into());
-        let mut delivery = Delivery::promoted(false);
-        delivery.setting_up(&verb);
-        let delivering = |delivery: &Delivery| Delivering {
-            profile: Some(Profile::Client),
-            delivery: delivery.clone(),
-            accounts: None,
-            prompt_suggestions: false,
-        };
-        let (delivering_tx, delivering_rx) = tokio::sync::watch::channel(delivering(&delivery));
-        let (outbound_tx, mut outbound_rx) = mpsc::channel(16);
-        let listening = state.numbered.tx.receiver_count();
-        tokio::spawn(push_loop(
-            Arc::clone(&state),
-            delivering_rx,
-            asked,
-            outbound_tx,
-        ));
-        while state.numbered.tx.receiver_count() == listening {
-            tokio::task::yield_now().await;
-        }
-        let running = |session_id: &str| {
-            Event::StateUpdate(uniji_protocol::prompt::StateUpdateNotification {
-                session_id: session_id.to_string(),
-                state: uniji_protocol::prompt::TurnState::Running,
-                stop_reason: None,
-                error: None,
-            })
-        };
-        state.publish(running("s1"));
-        state.publish(running("s2"));
-        let early = tokio::time::timeout(std::time::Duration::from_millis(200), outbound_rx.recv());
-        assert!(
-            early.await.is_err(),
-            "nothing leaves while the set-up is in flight"
-        );
-
-        delivery.answered(&verb, Some(&json!({})));
-        delivering_tx
-            .send(delivering(&delivery))
-            .expect("the push task listens");
-        state.publish(Event::StateUpdate(
-            uniji_protocol::prompt::StateUpdateNotification::turn_ended(
-                "s1".into(),
-                "end_turn".into(),
-                None,
-            ),
-        ));
-        let mut states = Vec::new();
-        while states.len() < 2 {
-            let next = tokio::time::timeout(std::time::Duration::from_secs(5), outbound_rx.recv());
-            let Ok(Some(Outbound::Peer { envelopes, .. })) = next.await else {
-                panic!("no held event arrived: {states:?}");
-            };
-            for envelope in envelopes {
-                let frame = serde_json::to_value(&envelope).expect("encodes");
-                assert_eq!(frame["params"]["sessionId"], "s1", "{frame}");
-                states.push(frame["params"]["update"]["state"].clone());
-            }
-        }
-        assert_eq!(
-            states,
-            [json!("running"), json!("idle")],
-            "held first, in order"
-        );
-    }
-
-    #[test]
-    fn a_replay_drops_the_live_transcript_it_reflects_and_keeps_a_permission() {
-        let replayed_through = HashMap::from([(
-            "s1".to_string(),
-            ReplayCoverage {
-                state: 5,
-                transcript: 5,
-            },
-        )]);
-        let turn_end =
-            Event::StateUpdate(uniji_protocol::prompt::StateUpdateNotification::turn_ended(
-                "s1".into(),
-                "end_turn".into(),
-                None,
-            ));
-        let permission = Event::from_notification(
-            notification::PERMISSION_RESOLVED,
-            json!({"sessionId": "s1", "permissionId": "p", "outcome": {"outcome": "cancelled"}}),
-        )
-        .expect("known")
-        .expect("decodes");
-
-        assert!(already_replayed(&replayed_through, &turn_end, 5));
-        assert!(!already_replayed(&replayed_through, &turn_end, 6));
-        assert!(!already_replayed(&replayed_through, &permission, 3));
     }
 
     fn seq_of(frame: &Value) -> Option<u64> {
@@ -8417,20 +6117,6 @@ mod tests {
             at("replay_complete") < at("notice"),
             "the notice overtook the marker: {frames:#?}"
         );
-    }
-
-    #[tokio::test]
-    async fn a_session_gone_before_its_replay_fails_the_resume() {
-        let (go, _going) = tokio::sync::oneshot::channel();
-        let (done, written) = tokio::sync::oneshot::channel();
-        let gone = replay(&"s".to_string(), Replaying::History, &test_state())
-            .await
-            .expect_err("an unknown session replays nothing, not an empty history");
-        assert_eq!(gone.code, uniji_protocol::error_code::RESOURCE_NOT_FOUND);
-        done.send(Err(gone)).expect("unread");
-        let held = HeldReplay { go, written };
-        let refused = held.write().await.expect_err("refused");
-        assert_eq!(refused.code, uniji_protocol::error_code::RESOURCE_NOT_FOUND);
     }
 
     /// `docs/protocol/session-state.md` § Turn state in a list
@@ -8686,18 +6372,12 @@ mod tests {
                     mark: uniji_protocol::session::SessionMark::Unmarked,
                     needs_user: None,
                     unattended: false,
+                    parent: None,
+                    subagent: false,
                 },
                 extensions: serde_json::Map::new(),
             },
         })
-    }
-
-    fn session_event(session_id: &str) -> Event {
-        Event::StateUpdate(uniji_protocol::prompt::StateUpdateNotification::turn_ended(
-            session_id.to_string(),
-            "end_turn".to_string(),
-            None,
-        ))
     }
 
     /// Drains whatever a broadcast receiver already holds, in arrival order.
@@ -9471,18 +7151,22 @@ mod tests {
         let mut promoted = None;
         initialize_as(Profile::Client, &mut promoted, &state).await;
 
-        let handled = handle_line(
-            &request(2, stub::FOLLOWED, json!({})),
-            &mut promoted,
-            &state,
-        )
-        .await;
+        let wire = promoted.as_mut().expect("opened");
+        wire.send(json!({"jsonrpc": "2.0", "id": 2, "method": stub::FOLLOWED, "params": {}}))
+            .await;
+        let frames = wire
+            .read_until("the reply and what follows it", |frames| {
+                frames.iter().any(|frame| frame["method"] == stub::FOLLOWED)
+            })
+            .await;
 
-        assert!(is_result(handled.response.as_ref().expect("answered")));
-        assert_eq!(
-            handled.after_reply,
-            AfterReply::Notify(vec![Envelope::notification(stub::FOLLOWED, json!({}))])
-        );
+        let reply = answers(&frames, 2).expect("answered");
+        assert!(frames[reply].get("result").is_some(), "{frames:?}");
+        let followed = frames
+            .iter()
+            .position(|frame| frame["method"] == stub::FOLLOWED)
+            .expect("followed");
+        assert!(reply < followed, "{frames:?}");
     }
 
     #[tokio::test]
@@ -9497,7 +7181,9 @@ mod tests {
             .expect_err("refused");
 
         assert_eq!(refused.code, error_code::INVALID_PARAMS);
-        assert!(promoted.is_none());
+        dispatch(method::LIST_SESSIONS, Value::Null, &mut promoted, &state)
+            .await
+            .expect_err("the connection was not greeted");
     }
 
     #[tokio::test]
@@ -9627,10 +7313,9 @@ mod tests {
                     Stage::Client => initialize_as(Profile::Client, &mut promoted, &daemon).await,
                     Stage::Trusted => initialize_as(Profile::Trusted, &mut promoted, &daemon).await,
                 }
-                let handled = handle_line(line, &mut promoted, &daemon).await;
                 Answer {
-                    response: handled.response,
-                    deferred: handled.deferred.map(|(id, _)| id),
+                    response: handle_line(line, &mut promoted, &daemon).await,
+                    deferred: None,
                 }
             })
         }

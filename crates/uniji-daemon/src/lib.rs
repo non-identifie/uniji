@@ -1,11 +1,19 @@
 //! A daemon that runs ACP agents and serves the Uniji protocol to clients.
 //!
-//! It starts each agent through its ACP adapter, under an adapter host that outlives the
-//! daemon, keeps each session's transcript on disk, and serves clients over a Unix socket,
-//! and over WebSocket when it is given an address. [`run`] is the whole daemon, and a
-//! binary is a thin wrapper over it, so the socket surface can be driven by integration
-//! tests without an ACP adapter. The `testing` feature exposes the in-process stub agents
-//! and daemon harnesses those tests use.
+//! It owns what only a daemon running the agents itself can do: it starts each agent
+//! through its ACP adapter, under an adapter host that outlives the daemon so a restart
+//! hands a running turn on, keeps each session's transcript on disk and restores it on
+//! the next start, and answers every client verb as the backend `uniji-server`'s connection
+//! loop serves ([`ipc`]), over a Unix socket and, given an address, WebSocket ([`ws`]). Background
+//! work, push, worktrees, file upload and fetch, fork and rewind live here too.
+//!
+//! It does not own the wire types, which are `uniji-protocol`'s, nor what every server
+//! shares whatever backs it (transports and framing, pairing, the WebSocket upgrade),
+//! which is `uniji-server`'s, nor the configuration file, which `uniji-config` reads.
+//!
+//! [`run`] is the whole daemon, and a binary is a thin wrapper over it, so the socket
+//! surface can be driven by integration tests without an ACP adapter. The `testing`
+//! feature exposes the in-process stub agents and daemon harnesses those tests use.
 //!
 //! The wire is the contract. This crate's Rust API carries no stability promise: a release
 //! may change a type's fields, constructors or module while the bytes a client reads and
@@ -23,12 +31,16 @@ pub mod acp;
 pub mod adapter;
 pub mod adapter_env;
 mod adapter_exit;
+pub mod adapter_upgrade;
 pub(crate) mod air_failure;
 pub(crate) mod air_output;
 pub(crate) mod air_skill;
+pub(crate) mod air_subagents;
 pub mod air_suggestions;
 pub mod air_tasks;
 pub(crate) mod archive_tool;
+pub(crate) mod attach_tool;
+mod backend;
 pub mod browse;
 pub(crate) mod chain;
 pub mod channel;
@@ -56,6 +68,7 @@ pub mod mcp_http;
 pub mod media;
 pub mod message_hops;
 pub(crate) mod needs_user_tool;
+mod new_session;
 mod pending_steers;
 pub mod permission;
 pub mod pre_acp;
@@ -82,6 +95,7 @@ pub mod start_keys;
 pub mod state;
 pub mod steer;
 pub mod stored;
+pub mod subagent_sessions;
 mod system_prompt;
 pub mod terminal_cancel;
 #[cfg(any(test, feature = "testing"))]
@@ -93,8 +107,6 @@ pub(crate) mod turn_end_fixture;
 pub mod unread;
 pub mod usage;
 pub mod vault;
-pub(crate) mod vault_link;
-pub mod wikilink;
 pub mod wire;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) mod withheld_fixture;
@@ -114,7 +126,20 @@ use tokio::net::{TcpListener, UnixListener};
 use crate::adapter::AdapterRegistry;
 use crate::browse::Roots;
 use crate::state::SharedState;
+use uniji_config::DeclaredAdapter;
 use uniji_protocol::initialize::AdvertisedAgent;
+
+/// What the handshake advertises for each adapter the configuration declares, in order.
+#[must_use]
+pub fn advertised(declared: Vec<DeclaredAdapter>) -> Vec<AdvertisedAgent> {
+    declared
+        .into_iter()
+        .map(|adapter| AdvertisedAgent {
+            label: adapter.label,
+            ..AdvertisedAgent::new(adapter.name, adapter.command)
+        })
+        .collect()
+}
 
 /// Applies `redaction.agent-stderr`. The process keeps its first choice, so this must run
 /// before any adapter starts.
@@ -122,15 +147,21 @@ pub fn redact_adapter_stderr(redact: bool) {
     redact::install(redact::Redactor::configured(redact));
 }
 
+/// Warns with `config`'s hint, which names a renamed table, when `declared` is empty. The
+/// caller holds the configuration, so [`run`] does not.
+pub fn warn_if_none_declared(declared: &[DeclaredAdapter], config: &uniji_config::UserConfig) {
+    if declared.is_empty() {
+        tracing::warn!("{}", config.no_agent_hint());
+    }
+}
+
 fn log_adapters(adapters: &AdapterRegistry) {
     if let Some(default) = adapters.default_name() {
         tracing::info!(
-            adapters = %adapters.names().join(", "),
+            agents = %adapters.names().join(", "),
             default = %default,
-            "adapters declared; each spawns on its first session"
+            "agents declared; each spawns on its first session"
         );
-    } else {
-        tracing::warn!("{}", uniji_config::NO_ADAPTER_HINT);
     }
 }
 
@@ -169,7 +200,7 @@ fn hosted_adapters(
 // Each argument is a value the binary resolves on its own; a struct would only rename them.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
-    specs: Vec<AdvertisedAgent>,
+    declared: Vec<DeclaredAdapter>,
     session_meta: session_meta::SessionMeta,
     adapter_env: adapter_env::AdapterEnv,
     roots: Roots,
@@ -181,6 +212,7 @@ pub async fn run(
     tools_off: std::collections::BTreeSet<String>,
     product_version: semver::Version,
 ) -> Result<()> {
+    let specs = advertised(declared);
     let claim = instance::claim(&instance)?;
     let sessions_dir = claim.sessions_dir.clone();
     let socket_path = instance.socket();
@@ -203,6 +235,7 @@ pub async fn run(
     let sequences = crate::sequence::Sequences::default();
     sequences.seed(restored.sequences).await;
 
+    let restored_subagents = restored.subagents;
     let state = SharedState::new(state::Parts {
         extensions: crate::extension::Extensions::beside_sessions(&sessions_dir),
         command_record: uniji_server::command_record::CommandRecord::open(instance.commands_file()),
@@ -227,6 +260,7 @@ pub async fn run(
             product_version,
         )
     });
+    state.subagents.seed(restored_subagents);
     state.extensions.turn_off(tools_off);
     state.extensions.link(
         extensions

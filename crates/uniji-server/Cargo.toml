@@ -7,10 +7,10 @@ license.workspace = true
 publish = false
 description = "The backend-independent half of a Uniji protocol server: connection loop, transports, pairing and request checks"
 repository = "https://github.com/non-identifie/uniji"
-readme = "README.md"
+readme = false
 keywords = ["acp", "json-rpc", "server", "agent", "websocket"]
 categories = ["network-programming", "asynchronous"]
-include = ["src/**/*.rs", "src/*.toml", "tests/fixtures/*.json", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["src/**/*.rs", "src/*.toml", "tests/fixtures/*.json", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [lib]
 name = "uniji_server"
@@ -19,13 +19,15 @@ path = "src/lib.rs"
 [dependencies]
 uniji-protocol = { workspace = true }
 agent-client-protocol = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-tungstenite = { workspace = true }
 futures = { workspace = true }
 semver = { workspace = true }
+shell-words = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 percent-encoding = { workspace = true }
+pulldown-cmark = { workspace = true }
 sha2 = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
@@ -37,16 +39,18 @@ data-encoding = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 getrandom = { workspace = true }
+infer = { version = "0.22", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "test-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time", "test-util"] }
 proptest = { workspace = true }
+tracing-subscriber = { workspace = true }
 tempfile = { workspace = true }
 
 [lints.rust]
 unsafe_code = "forbid"
-missing_docs = "warn"
+missing_docs = "deny"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
 

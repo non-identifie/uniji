@@ -7,10 +7,10 @@ license.workspace = true
 publish = false
 description = "Reach a Uniji daemon from a client: find or start it, check that it runs what the client asked for, and complete the handshake"
 repository = "https://github.com/non-identifie/uniji"
-readme = "README.md"
+readme = false
 keywords = ["uniji", "client", "daemon", "acp", "agent"]
 categories = ["api-bindings"]
-include = ["src/**/*.rs", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["src/**/*.rs", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -28,7 +28,7 @@ uniji-daemon = { workspace = true, features = ["testing"] }
 
 [lints.rust]
 unsafe_code = "forbid"
-missing_docs = "warn"
+missing_docs = "deny"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
 

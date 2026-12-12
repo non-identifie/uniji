@@ -9,6 +9,8 @@ use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
+/// The host's own interval between checks that its socket is still its own.
+const SOCKET_CHECK: Duration = Duration::from_secs(5);
 
 struct Host {
     dir: tempfile::TempDir,
@@ -62,6 +64,38 @@ impl Host {
             .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("read timeout");
         stream
+    }
+}
+
+/// Stops each host still serving a socket under the fixture's directory,
+/// signalling a pid only while `ps` shows it serving that socket.
+impl Drop for Host {
+    fn drop(&mut self) {
+        let hosted = std::fs::read_dir(self.path("hosts"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path());
+        for socket in std::iter::once(self.socket()).chain(hosted) {
+            if socket.extension().is_none_or(|ext| ext != "sock") {
+                continue;
+            }
+            let mut pid_file = socket.clone().into_os_string();
+            pid_file.push(".pid");
+            let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let command = ps_field(pid, "command");
+            if command.contains("agent-host serve") && command.contains(&*socket.to_string_lossy())
+            {
+                let _ = Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .status();
+            }
+        }
     }
 }
 
@@ -538,9 +572,26 @@ fn a_stopped_host_leaves_a_replacements_files_alone() {
     let host = Host::new();
     host.launch(&["cat"]);
     let pid = host.pid();
+    let mut daemon = host.connect();
+    daemon.write_all(b"attached\n").expect("write");
+    let mut echoed = String::new();
+    BufReader::new(&daemon)
+        .read_line(&mut echoed)
+        .expect("read");
+    assert_eq!(
+        echoed, "attached\n",
+        "an attached host outlives its replaced socket"
+    );
     std::fs::remove_file(host.socket()).expect("the old socket");
     let _replacement =
         std::os::unix::net::UnixListener::bind(host.socket()).expect("a replacement binds");
+    std::thread::sleep(SOCKET_CHECK + Duration::from_secs(1));
+    daemon.write_all(b"still\n").expect("write");
+    echoed.clear();
+    BufReader::new(&daemon)
+        .read_line(&mut echoed)
+        .expect("read");
+    assert_eq!(echoed, "still\n", "the host answers past a socket check");
     std::fs::write(host.path("h.sock.pid"), "999999").expect("the replacement's pid");
 
     let killed = Command::new("kill")
@@ -555,6 +606,41 @@ fn a_stopped_host_leaves_a_replacements_files_alone() {
         std::fs::read_to_string(host.path("h.sock.pid")).expect("the pid file"),
         "999999"
     );
+}
+
+#[test]
+fn a_replaced_orphan_leaves_its_successors_sockets() {
+    let host = Host::new();
+    host.launch(&["cat"]);
+    let pid = host.pid();
+    let status = host.path("h.sock.status");
+    std::fs::remove_file(host.socket()).expect("the old socket");
+    std::fs::remove_file(&status).expect("the old status socket");
+    let _successor =
+        std::os::unix::net::UnixListener::bind(host.socket()).expect("a successor binds");
+    let _successor_status =
+        std::os::unix::net::UnixListener::bind(&status).expect("its status binds");
+
+    wait_until("the replaced host to exit", || !alive(pid));
+
+    assert!(host.socket().exists(), "the successor's socket is kept");
+    assert!(status.exists(), "and its status socket");
+}
+
+#[test]
+fn an_orphan_whose_socket_is_removed_removes_its_other_files() {
+    let host = Host::new();
+    host.launch(&["cat"]);
+    let pid = host.pid();
+    std::fs::remove_file(host.socket()).expect("the socket");
+
+    wait_until("the unreachable host to exit", || !alive(pid));
+
+    assert!(
+        !host.path("h.sock.status").exists(),
+        "its status socket goes"
+    );
+    assert!(!host.path("h.sock.pid").exists(), "and its pid file");
 }
 
 /// Hosts launched under `home`'s data dir, where `uniji agent-host stop` looks.

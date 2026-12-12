@@ -1,6 +1,7 @@
 //! A listener gated by paired devices: the pairing-code trade before any
 //! upgrade, and an upgrade admitted by a device's own token.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -30,7 +31,8 @@ struct TradedBody<'a> {
 }
 
 /// `None` when the peer was answered over plain HTTP: a trade, a refusal, or a
-/// request that is not an upgrade.
+/// request that is not an upgrade. Refused trades are counted against `source`: the
+/// peer's address, or the visitor's address a tunnel reports for it.
 ///
 /// # Errors
 ///
@@ -39,11 +41,12 @@ struct TradedBody<'a> {
 pub async fn upgrade_device<S>(
     stream: S,
     devices: &DeviceStore,
+    source: IpAddr,
 ) -> Result<Option<(WebSocketStream<Replay<S>>, DeviceId)>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    upgrade_device_within(stream, devices, REQUEST_DEADLINE).await
+    upgrade_device_within(stream, devices, source, REQUEST_DEADLINE).await
 }
 
 /// The head and a trade's body share one deadline, so a peer that trickles
@@ -51,6 +54,7 @@ where
 async fn upgrade_device_within<S>(
     mut stream: S,
     devices: &DeviceStore,
+    source: IpAddr,
     deadline: Duration,
 ) -> Result<Option<(WebSocketStream<Replay<S>>, DeviceId)>>
 where
@@ -65,7 +69,7 @@ where
         return Ok(None);
     };
     if is_trade(&head) {
-        let answer = tokio::time::timeout_at(until, trade(&mut stream, &head, devices))
+        let answer = tokio::time::timeout_at(until, trade(&mut stream, &head, devices, source))
             .await
             .map_err(|_| stalled())??;
         stream.write_all(&answer).await?;
@@ -96,6 +100,7 @@ async fn trade<S: AsyncRead + Unpin>(
     stream: &mut S,
     head: &RequestHead,
     devices: &DeviceStore,
+    source: IpAddr,
 ) -> Result<Vec<u8>> {
     if head.header("origin").is_some() {
         return Ok(http::status_response(403, "Forbidden"));
@@ -127,7 +132,7 @@ async fn trade<S: AsyncRead + Unpin>(
     };
     let replacing = presented_token(head);
     let redeemed = off_thread(devices, move |devices| {
-        devices.trade(&code, &name, replacing.as_deref())
+        devices.trade(&code, &name, replacing.as_deref(), source)
     })
     .await?;
     Ok(match redeemed {
@@ -137,18 +142,25 @@ async fn trade<S: AsyncRead + Unpin>(
             "application/json",
             &serde_json::to_vec(&TradedBody { token: &token })?,
         ),
-        Redemption::Refused => http::response(
-            401,
-            "Unauthorized",
-            "text/plain; charset=utf-8",
-            b"pairing code refused\n",
-        ),
-        Redemption::Throttled => http::response(
-            429,
-            "Too Many Requests",
-            "text/plain; charset=utf-8",
-            b"too many refused pairing codes; try again in a few minutes\n",
-        ),
+        Redemption::Refused => {
+            tracing::warn!(%source, "pairing code refused");
+            http::response(
+                401,
+                "Unauthorized",
+                "text/plain; charset=utf-8",
+                b"pairing code refused\n",
+            )
+        }
+        Redemption::Throttled => {
+            // A throttled source can send these without limit, so they stay out of the warn log.
+            tracing::debug!(%source, "pairing trade throttled");
+            http::response(
+                429,
+                "Too Many Requests",
+                "text/plain; charset=utf-8",
+                b"too many refused pairing codes; try again in a few minutes\n",
+            )
+        }
     })
 }
 
@@ -180,10 +192,14 @@ mod tests {
     use tokio::io::DuplexStream;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
+    use std::net::Ipv4Addr;
     use std::time::Duration;
 
     use super::*;
-    use crate::devices::DEVICES_FILE;
+    use crate::devices::{DEVICES_FILE, PAIR_FAILURE_LIMIT};
+
+    const HERE: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    const STRANGER: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
 
     fn store() -> (tempfile::TempDir, DeviceStore) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -191,12 +207,20 @@ mod tests {
         (dir, store)
     }
 
-    /// Writes `request` to a fresh connection and returns the whole answer.
     async fn exchange(store: &DeviceStore, request: &[u8]) -> String {
+        exchange_from(store, HERE, request).await
+    }
+
+    /// Writes `request` to a fresh connection from `source` and returns the whole answer.
+    async fn exchange_from(store: &DeviceStore, source: IpAddr, request: &[u8]) -> String {
         let (server, mut client) = tokio::io::duplex(16 * 1024);
         let serving = tokio::spawn({
             let store = store.clone();
-            async move { upgrade_device(server, &store).await.map(|up| up.is_some()) }
+            async move {
+                upgrade_device(server, &store, source)
+                    .await
+                    .map(|up| up.is_some())
+            }
         });
         client.write_all(request).await.expect("writes");
         let mut answer = String::new();
@@ -232,7 +256,7 @@ mod tests {
         let serving = tokio::spawn({
             let store = store.clone();
             async move {
-                upgrade_device::<DuplexStream>(server, &store)
+                upgrade_device::<DuplexStream>(server, &store, HERE)
                     .await
                     .map(|up| up.map(|(_, id)| id))
             }
@@ -326,7 +350,7 @@ mod tests {
         let (_dir, store) = store();
         let (server, mut client) = tokio::io::duplex(16 * 1024);
         client.write_all(request).await.expect("writes");
-        let refused = upgrade_device_within(server, &store, Duration::from_millis(50)).await;
+        let refused = upgrade_device_within(server, &store, HERE, Duration::from_millis(50)).await;
         assert!(refused.is_err(), "a stalled peer was kept waiting");
         let mut rest = Vec::new();
         let closed =
@@ -349,16 +373,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trades_past_the_failure_limit_are_answered_429_even_with_a_good_code() {
+    async fn a_source_past_the_failure_limit_is_answered_429_while_another_still_pairs() {
         let (_dir, store) = store();
-        for _ in 0..crate::devices::PAIR_FAILURE_LIMIT {
-            let refused = exchange(&store, &trade(&code_body("NOTACODE00"), None)).await;
+        let wrong = trade(&code_body("NOTACODE00"), None);
+        for _ in 0..PAIR_FAILURE_LIMIT {
+            let refused = exchange_from(&store, STRANGER, &wrong).await;
             assert!(refused.starts_with("HTTP/1.1 401 "), "{refused}");
         }
-        let code = store.mint_code().expect("mints");
-        let throttled = exchange(&store, &trade(&code_body(&code), None)).await;
+        let good = trade(&code_body(&store.mint_code().expect("mints")), None);
+        let throttled = exchange_from(&store, STRANGER, &good).await;
         assert!(throttled.starts_with("HTTP/1.1 429 "), "{throttled}");
         assert!(store.list().expect("lists").is_empty());
+        let traded = exchange(&store, &good).await;
+        assert!(traded.starts_with("HTTP/1.1 200 "), "{traded}");
     }
 
     #[tokio::test]

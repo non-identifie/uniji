@@ -65,6 +65,7 @@ fn every_meta_member_the_wire_defines_has_a_stored_spelling() {
             start: 0,
             end: 1,
             uri: "u".into(),
+            mime_type: Some("image/png".into()),
             line: Some(1),
             heading: Some("h".into()),
         }])
@@ -157,7 +158,6 @@ const NEVER_STORED: &[&str] = &[
     crate::wire::key::SESSION_TOOLS,
     key::WORKTREE,
     key::START_KEY,
-    key::FIRST_PROMPT,
     key::PAGE,
     key::MARK,
     key::SESSION_OPTIONS,

@@ -45,6 +45,7 @@ fn state(sessions_dir: std::path::PathBuf, trusted_write_timeout: Duration) -> A
         lifecycle_tx,
         trusted_write_timeout,
         permissions: uniji_daemon::permission::PermissionRegistry::default(),
+        subagents: uniji_daemon::subagent_sessions::Subagents::default(),
         elicitations: uniji_daemon::elicitation_lease::ElicitationRegistry::default(),
         next_connection_id: AtomicU64::new(1),
         extensions: uniji_daemon::extension::Extensions::default(),

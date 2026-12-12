@@ -8,10 +8,10 @@ license.workspace = true
 publish = false
 description = "The Uniji terminal client: a full-screen shell over the Uniji protocol, with its keymap, palette and terminal probes"
 repository = "https://github.com/non-identifie/uniji"
-readme = "README.md"
+readme = false
 keywords = ["uniji", "tui", "terminal", "acp", "agent"]
 categories = ["command-line-interface"]
-include = ["src/**/*.rs", "tests/**/*.rs", "examples/**/*.rs", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["src/**/*.rs", "tests/**/*.rs", "examples/**/*.rs", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [[test]]
 name = "integration"
@@ -41,7 +41,7 @@ uniji-usage = { workspace = true, features = ["testing"] }
 
 [lints.rust]
 unsafe_code = "forbid"
-missing_docs = "warn"
+missing_docs = "deny"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
 

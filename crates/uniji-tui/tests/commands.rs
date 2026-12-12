@@ -17,7 +17,7 @@ use uniji_daemon::sequence::SequencedEvent;
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{CancelLog, PromptLog, Wake, harness, waking_stub_runner};
 use uniji_protocol::event::Event;
-use uniji_protocol::initialize::{AdvertisedAgent, Implementation};
+use uniji_protocol::initialize::Implementation;
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{NewSessionRequest, NewSessionResponse, SessionState};
 use uniji_tui::{Client, Shell};
@@ -70,7 +70,7 @@ async fn start_daemon() -> Daemon {
                 instance,
                 wanted: Wanted {
                     client: Implementation::new("test-client", "0"),
-                    adapters: vec![AdvertisedAgent::new(AGENT, "")],
+                    adapters: vec![uniji_config::DeclaredAdapter::new(AGENT, "")],
                     settings: Vec::new(),
                 },
                 state,

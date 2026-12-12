@@ -85,8 +85,9 @@ acted on from the members named for it.
   locations: a location is a file. The address read is in `_meta["sh.uniji/toolCall"].url`
   when its agent reports one.
 - **`think`**: work handed to a sub-agent. ACP's `think` is internal
-  reasoning, and ACP models a sub-agent as a child session; until Uniji
-  serves child sessions, `think` is Uniji's mapping for one. The `title` is the task it was
+  reasoning, and ACP models a sub-agent as a child session; `think` is
+  Uniji's mapping for the call that delegates to one, whether or not the
+  server also serves the sub-agent as a session (below). The `title` is the task it was
   given, else the kind of agent, else the tool's name. The steps the
   sub-agent has taken are in `_meta["sh.uniji/toolCall"].steps` when the server can read
   them (below), and the call then carries no text block of them. Otherwise
@@ -164,6 +165,20 @@ call's error text stays in its `content` beside its `steps`. A client
 MUST ignore a step it cannot decode and any field it does not know. A peer that
 stores or relays a call keeps both as received.
 
+A `think` call whose sub-agent the server serves as a session of its own
+([session-state.md](./session-state.md#sub-agent)) names it with ACP's
+`ToolCallContent::session`, first in its `content`, ahead of any report:
+
+```json
+{ "type": "session", "sessionId": "agent-a:1:child-7" }
+```
+
+A sub-agent's own sub-agent is named the same way, by a `think` call on the
+transcript of the sub-agent that started it. A client opens the sub-agent's transcript from it with
+`_sh.uniji/session/open`, while the sub-agent runs and after it ended. As in
+ACP, the item grants no control over the session it names. A client that does
+not know the item draws the call without it.
+
 ### A location's address
 
 A location a server resolved carries `_meta["sh.uniji/location"].uri`: the
@@ -174,6 +189,29 @@ ends, for a location that resolves, by the rules of
 [file-links.md](./file-links.md#resolving-a-candidate), to a readable text file inside a browsable
 root. A location outside every root, absent, a directory or not text carries
 none, and so does every location from a server that marks no file links.
+
+## A call as it moves
+
+A call's `title` is its current account of itself. A server that holds an
+account of what the call will do and another of what it did sends the first
+while the call runs and replaces it with the second once the call ends: the
+protocol carries one title, and a client draws that one. A title is plain
+text, so a server given one as Markdown sends it with each link read as its
+text, or as the name of the file an empty link names.
+
+`rawInput` is the input once whole. A server sends none while the input is
+still streaming, nor for input it holds only as a reference to a resource it
+does not read.
+
+A failed call is `failed`, and its error text sits where its kind above puts
+it: in its `content` after any output, or in its terminal for `execute`. No
+member carries the error on its own.
+
+A turn's duration is no member either: a client reads it from the
+`recordedAt` of the turn's first entry to that of its `_sh.uniji/turn_end`
+([Time](./transcript.md#time)). A server told when a turn started and how
+long it ran records the turn's prompt at that start and its end that long
+after.
 
 ## Where a call comes from
 

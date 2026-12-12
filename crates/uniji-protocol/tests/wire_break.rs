@@ -155,6 +155,30 @@ fn compare_variants(
     let none = Vec::new();
     let was = was.get(word).and_then(Value::as_array).unwrap_or(&none);
     let now = now.get(word).and_then(Value::as_array).unwrap_or(&none);
+    let constant = |variant: &Value| variant.get("const").cloned();
+    let (was_constants, was): (Vec<_>, Vec<_>) =
+        was.iter().partition(|each| constant(each).is_some());
+    let (now_constants, now): (Vec<_>, Vec<_>) =
+        now.iter().partition(|each| constant(each).is_some());
+    for was in &was_constants {
+        let value = constant(was).unwrap_or_default();
+        match now_constants
+            .iter()
+            .find(|now| constant(now).as_ref() == Some(&value))
+        {
+            Some(now) => compare_schema(was, now, &format!("{at}.{word}[{value}]"), changes),
+            None => changes.broke(at, format!("{word} {value} removed")),
+        }
+    }
+    for now in &now_constants {
+        let value = constant(now).unwrap_or_default();
+        if !was_constants
+            .iter()
+            .any(|was| constant(was).as_ref() == Some(&value))
+        {
+            changes.added(at, format!("{word} {value}"));
+        }
+    }
     for (index, was) in was.iter().enumerate() {
         match now.get(index) {
             Some(now) => compare_schema(was, now, &format!("{at}.{word}[{index}]"), changes),
@@ -313,6 +337,23 @@ fn refusal(was: UnijiVersion, now: UnijiVersion, changes: &Changes) -> Option<St
     ))
 }
 
+/// Breaks judged by hand to break no peer, each with why. An entry matching no
+/// break fails the check, so one is deleted once the snapshot moves past it.
+const NOT_BREAKS: &[(&str, &str)] = &[];
+
+/// Drops the breaks `overrides` names, and answers the overrides that named none.
+fn overridden<'a>(changes: &mut Changes, overrides: &[(&'a str, &str)]) -> Vec<&'a str> {
+    let stale = overrides
+        .iter()
+        .map(|(named, _)| *named)
+        .filter(|named| !changes.breaks.iter().any(|each| each == named))
+        .collect();
+    changes
+        .breaks
+        .retain(|each| !overrides.iter().any(|(named, _)| each == named));
+    stale
+}
+
 fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -334,9 +375,26 @@ fn a_break_since_the_exported_snapshot_moves_the_version() {
         protocol_version(),
         "meta.json is stale; regenerate the schema"
     );
-    if let Some(refusal) = refusal(was.version(), now.version(), &was.changes_to(&now)) {
+    let mut changes = was.changes_to(&now);
+    let stale = overridden(&mut changes, NOT_BREAKS);
+    assert!(
+        stale.is_empty(),
+        "NOT_BREAKS names no break here; delete: {stale:?}"
+    );
+    if let Some(refusal) = refusal(was.version(), now.version(), &changes) {
         panic!("{refusal}");
     }
+}
+
+#[test]
+fn an_override_drops_the_break_it_names_and_a_stale_one_is_answered() {
+    let mut changes = Changes {
+        breaks: vec!["a: x removed".to_string(), "b: y removed".to_string()],
+        additions: Vec::new(),
+    };
+    let stale = overridden(&mut changes, &[("a: x removed", "why"), ("c: gone", "why")]);
+    assert_eq!(changes.breaks, ["b: y removed"]);
+    assert_eq!(stale, ["c: gone"]);
 }
 
 fn schema_with(properties: &Value, required: &[&str]) -> Value {
@@ -427,6 +485,26 @@ fn what_a_peer_relies_on_changing_is_a_break() {
         &["id"],
     );
     assert_eq!(changes(&was, &widened).breaks, Vec::<String>::new());
+}
+
+#[test]
+fn a_constant_variant_is_matched_by_its_value_not_its_place() {
+    let kinds = |values: &[&str]| {
+        let mut variants: Vec<Value> = values
+            .iter()
+            .map(|value| json!({"const": value, "type": "string"}))
+            .collect();
+        variants.push(json!({"type": "string"}));
+        json!({"$defs": {"Kind": {"anyOf": variants}}})
+    };
+    let was = kinds(&["a", "c"]);
+    let inserted = changes(&was, &kinds(&["a", "b", "c"]));
+    assert_eq!(inserted.breaks, Vec::<String>::new());
+    assert_eq!(inserted.additions, ["schema/Kind: anyOf \"b\""]);
+    assert_eq!(
+        changes(&was, &kinds(&["a"])).breaks,
+        ["schema/Kind: anyOf \"c\" removed"]
+    );
 }
 
 #[test]

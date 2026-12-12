@@ -116,8 +116,8 @@ is `{"history": [...]}`, listing the kinds a fork of the session can carry. An
 absent or `null` member means the session cannot fork. A list is never empty.
 
 - A client MUST offer fork only on a session whose member is present.
-- A fork the session does not grant is refused with `FORK_UNSUPPORTED`
-  (-31019), with nothing sent to the agent. So is a fork without `prompt`
+- A fork the session does not grant is refused with `INVALID_PARAMS`
+  (-32602), reason `forkUnsupported`, with nothing sent to the agent. So is a fork without `prompt`
   from a session whose only kind is `context`.
 - The member is absent while the session is unbound, as `steer` is, so an
   asleep session is forked only after a bind.

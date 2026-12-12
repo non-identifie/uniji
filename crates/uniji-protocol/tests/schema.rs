@@ -148,7 +148,6 @@ fn meta_keys(g: &mut SchemaGenerator) -> Vec<Value> {
         meta_key::<PushCapability>(g, key::PUSH, RESULT, CAPS),
         empty_object(key::WORKTREE, RESULT, SESSION),
         empty_object(key::START_KEY, RESULT, SESSION),
-        empty_object(key::FIRST_PROMPT, RESULT, SESSION),
         empty_object(key::PAGE, RESULT, SESSION),
         meta_key::<MarkCapability>(g, key::MARK, RESULT, SESSION),
         empty_object(key::SESSION_OPTIONS, RESULT, SESSION),

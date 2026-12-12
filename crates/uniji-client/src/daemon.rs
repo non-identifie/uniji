@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::net::UnixStream;
 
-use uniji_config::Instance;
+use uniji_config::{DeclaredAdapter, Instance};
 use uniji_protocol::initialize::{
     AdvertisedAgent, AgentCapabilitiesExt as _, Implementation, InitializeResponse,
 };
@@ -41,7 +41,7 @@ pub struct Connection {
 /// Only name and command, in order, are this run's to ask for; availability,
 /// remedy, label and icons are the daemon's own reading and never in `wanted`.
 #[must_use]
-pub(crate) fn daemon_is_stale(running: &[AdvertisedAgent], wanted: &[AdvertisedAgent]) -> bool {
+pub(crate) fn daemon_is_stale(running: &[AdvertisedAgent], wanted: &[DeclaredAdapter]) -> bool {
     running.len() != wanted.len()
         || running
             .iter()
@@ -56,7 +56,7 @@ pub struct Wanted {
     /// What the handshake announces this client as.
     pub client: Implementation,
     /// The adapters this client resolved, in declaration order.
-    pub adapters: Vec<AdvertisedAgent>,
+    pub adapters: Vec<DeclaredAdapter>,
     /// The `--config` values handed to a daemon this client starts.
     pub settings: Vec<uniji_config::layers::Setting>,
 }
@@ -278,7 +278,7 @@ async fn probe(stream: UnixStream, wanted: &Wanted) -> Probe {
 fn mismatched(
     socket_path: &Path,
     running: &[AdvertisedAgent],
-    wanted: &[AdvertisedAgent],
+    wanted: &[DeclaredAdapter],
 ) -> anyhow::Error {
     if running.is_empty() && !wanted.is_empty() {
         return Refused(format!(
@@ -290,7 +290,7 @@ fn mismatched(
              values matching it, or run this one in another instance with \
              `--instance <name>`.",
             socket_path.display(),
-            adapter_list(wanted),
+            adapter_list(wanted.iter().map(|a| (&a.name, &a.command))),
         ))
         .into();
     }
@@ -303,16 +303,15 @@ fn mismatched(
          daemon, stop that daemon yourself, or run this one in another instance with \
          `--instance <name>`.",
         socket_path.display(),
-        adapter_list(running),
-        adapter_list(wanted),
+        adapter_list(running.iter().map(|a| (&a.name, &a.command))),
+        adapter_list(wanted.iter().map(|a| (&a.name, &a.command))),
     ))
     .into()
 }
 
-fn adapter_list(adapters: &[AdvertisedAgent]) -> String {
+fn adapter_list<'a>(adapters: impl Iterator<Item = (&'a String, &'a String)>) -> String {
     adapters
-        .iter()
-        .map(|adapter| format!("{}={}", adapter.name, adapter.command))
+        .map(|(name, command)| format!("{name}={command}"))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -822,10 +821,14 @@ mod tests {
         AdvertisedAgent::new(name, command)
     }
 
+    fn declared(name: &str, command: &str) -> DeclaredAdapter {
+        DeclaredAdapter::new(name, command)
+    }
+
     fn wanting(command: &str) -> Wanted {
         Wanted {
             client: Implementation::new("test-client", "0"),
-            adapters: vec![adapter("default", command)],
+            adapters: vec![declared("default", command)],
             settings: Vec::new(),
         }
     }
@@ -833,7 +836,8 @@ mod tests {
     #[test]
     fn a_daemon_running_what_we_asked_for_is_reused() {
         let running = vec![adapter("default", "npx -y adapter@1.0.0")];
-        assert!(!daemon_is_stale(&running, &running.clone()));
+        let wanted = vec![declared("default", "npx -y adapter@1.0.0")];
+        assert!(!daemon_is_stale(&running, &wanted));
     }
 
     /// The "installed Node and re-ran, still broken" path: the daemon is
@@ -841,27 +845,27 @@ mod tests {
     #[test]
     fn a_daemon_running_a_different_command_is_stale() {
         let running = vec![adapter("default", "definitely-broken-adapter")];
-        let wanted = vec![adapter("default", "npx -y adapter@1.0.0")];
+        let wanted = vec![declared("default", "npx -y adapter@1.0.0")];
         assert!(daemon_is_stale(&running, &wanted));
     }
 
     #[test]
     fn a_daemon_running_different_adapter_names_is_stale() {
         let running = vec![adapter("claude", "cmd")];
-        let wanted = vec![adapter("codex", "cmd")];
+        let wanted = vec![declared("codex", "cmd")];
         assert!(daemon_is_stale(&running, &wanted));
     }
 
     #[test]
     fn a_daemon_that_advertises_no_agents_is_stale() {
-        let wanted = vec![adapter("default", "npx -y adapter@1.0.0")];
+        let wanted = vec![declared("default", "npx -y adapter@1.0.0")];
         assert!(daemon_is_stale(&[], &wanted));
         assert!(!daemon_is_stale(&[], &[]));
     }
 
     #[test]
     fn a_daemon_that_advertises_no_agents_is_refused_with_both_causes() {
-        let wanted = vec![adapter("default", "npx -y adapter@1.0.0")];
+        let wanted = vec![declared("default", "npx -y adapter@1.0.0")];
         let refusal = mismatched(Path::new("/s"), &[], &wanted).to_string();
         assert!(refusal.contains("predates this client"), "{refusal}");
         assert!(refusal.contains("declares none"), "{refusal}");
@@ -878,7 +882,7 @@ mod tests {
             "npx -y adapter@1.0.0",
             Some("install Node".to_string()),
         )];
-        let wanted = vec![adapter("default", "npx -y adapter@1.0.0")];
+        let wanted = vec![declared("default", "npx -y adapter@1.0.0")];
         assert!(!daemon_is_stale(&running, &wanted));
     }
 
@@ -889,13 +893,13 @@ mod tests {
         labelled.icons = vec![uniji_protocol::initialize::Icon::new(
             "uniji://media/claude",
         )];
-        assert!(!daemon_is_stale(&[labelled], &[adapter("claude", "cmd")]));
+        assert!(!daemon_is_stale(&[labelled], &[declared("claude", "cmd")]));
     }
 
     #[test]
     fn a_daemon_running_more_adapters_is_stale() {
         let running = vec![adapter("claude", "a"), adapter("codex", "b")];
-        assert!(daemon_is_stale(&running, &[adapter("claude", "a")]));
+        assert!(daemon_is_stale(&running, &[declared("claude", "a")]));
     }
 
     /// Declaration order decides the default adapter, so it is part of the
@@ -903,7 +907,7 @@ mod tests {
     #[test]
     fn adapter_order_is_part_of_the_check() {
         let running = vec![adapter("claude", "a"), adapter("codex", "b")];
-        let wanted = vec![adapter("codex", "b"), adapter("claude", "a")];
+        let wanted = vec![declared("codex", "b"), declared("claude", "a")];
         assert!(daemon_is_stale(&running, &wanted));
     }
 }

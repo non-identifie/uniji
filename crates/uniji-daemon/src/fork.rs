@@ -45,7 +45,7 @@ pub fn cut_reader_packages() -> Vec<String> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Cut {
-    BeforeFirstPrompt,
+    BeforeAnyPrompt,
     AfterAgentMessage { message_id: String, kept: usize },
 }
 
@@ -59,7 +59,7 @@ pub(crate) fn cut(transcript: &[TranscriptEntry], before: Option<&str>) -> Resul
     };
     let preceding = &transcript[..at];
     if !preceding.iter().any(|entry| entry.body.is_prompt()) {
-        return Ok(Cut::BeforeFirstPrompt);
+        return Ok(Cut::BeforeAnyPrompt);
     }
     let Some(message_id) = finished_on_stamped_agent_message(preceding) else {
         let point = before.map_or_else(|| "now".to_string(), |id| format!("before prompt {id}"));
@@ -183,7 +183,7 @@ pub(crate) async fn serve(
 
     let source_id = params.session_id.clone();
     let session_id = match cut {
-        Cut::BeforeFirstPrompt => empty_fork(&source, cwd, title, state).await?,
+        Cut::BeforeAnyPrompt => empty_fork(&source, cwd, title, state).await?,
         Cut::AfterAgentMessage { message_id, kept } => {
             let first_dropped = source
                 .transcript

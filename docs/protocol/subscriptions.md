@@ -105,6 +105,9 @@ send ([session-setup.md](./session-setup.md#a-session-active-on-a-connection)):
   it again.
 - The session's deletion ends the delivery, since a deleted session sends
   nothing more.
+- A sub-agent's topic reaches every connection its root session is active on,
+  since a sub-agent is never resumed
+  ([session-state.md](./session-state.md#sub-agent)).
 
 A connection holds what is active on it until it closes, or until a repeated
 `initialize` restarts its stream ([initialization.md](./initialization.md)).
