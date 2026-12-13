@@ -27,6 +27,10 @@ test:
     cargo nextest run --workspace --all-features --locked
     cargo test --doc --workspace --all-features --locked
 
+# Run Clippy and rustdoc and build the nextest binaries, so the next check starts warm (doc-tests still compile there)
+warm: lint doc
+    cargo nextest run --workspace --all-features --locked --no-run
+
 # Check advisories, licences, bans and sources
 deny:
     cargo deny check
