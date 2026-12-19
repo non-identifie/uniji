@@ -258,6 +258,43 @@ impl Restore {
             }
         }
     }
+
+    /// Puts back the tree as it stood before an applied restore.
+    ///
+    /// # Errors
+    ///
+    /// Why the tree could not be put back.
+    pub(crate) async fn undo(&self) -> Result<(), String> {
+        restore(&self.worktree, &self.scratch, &self.backup).await
+    }
+}
+
+/// Why a rewind whose record did not land is refused, once its files are put back.
+pub(crate) async fn unrecorded_rewind(files: Option<&Restore>, session_id: &str) -> String {
+    let unrecorded = "the rewind could not be recorded in the session's file";
+    if let Some(files) = files
+        && let Err(undo) = files.undo().await
+    {
+        tracing::error!(%session_id, %undo, "an unrecorded rewind's files could not be put back");
+        return format!("{unrecorded}; its files could not be put back either ({undo})");
+    }
+    unrecorded.to_owned()
+}
+
+/// The prompts of the session with a checkpoint, by `messageId`; none when git cannot say.
+pub(crate) async fn kept(worktree: &Path, session_id: &str) -> HashSet<String> {
+    let namespace = namespace(session_id);
+    git(
+        worktree,
+        &["for-each-ref", "--format=%(refname)", &namespace],
+        None,
+    )
+    .await
+    .unwrap_or_default()
+    .lines()
+    .filter_map(|name| name.strip_prefix(&namespace))
+    .map(str::to_owned)
+    .collect()
 }
 
 /// Best-effort: a ref left behind only keeps its objects from `gc`.
@@ -349,7 +386,7 @@ async fn git_bytes(
         return Err(format!(
             "git {}: {}",
             args.first().copied().unwrap_or_default(),
-            String::from_utf8_lossy(&output.stderr).trim()
+            crate::redact::child_stderr(&output.stderr)
         ));
     }
     Ok(output.stdout)

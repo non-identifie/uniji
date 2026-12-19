@@ -1,0 +1,25 @@
+---
+source: crates/uniji-paseo/src/fold.rs
+---
+{
+  "sessionUpdate": "tool_call_update",
+  "toolCallId": "toolu_01CS",
+  "name": "Read",
+  "title": "Read /repo/notes.txt",
+  "kind": "read",
+  "status": "completed",
+  "content": [
+    {
+      "type": "content",
+      "content": {
+        "type": "text",
+        "text": "[image]"
+      }
+    }
+  ],
+  "locations": [
+    {
+      "path": "/repo/notes.txt"
+    }
+  ]
+}

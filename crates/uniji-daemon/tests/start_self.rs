@@ -9,7 +9,7 @@ use uniji_daemon::lifecycle::Lifecycle;
 use uniji_daemon::proxy::TraceLog;
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{boot_restored, harness, harness_at, said, stub_runner};
-use uniji_daemon::wire::{DaemonRequest, StartSelfRequest};
+use uniji_protocol::daemon::{DaemonRequest, StartSelfRequest};
 use uniji_protocol::{
     entry::EntryBody,
     request::ClientRequest,
@@ -101,7 +101,7 @@ async fn a_session_starts_another_agent_scripted_titled_and_prompted_as_its_pare
     let started = row(&state, &child).await;
     assert_eq!(started.uniji.adapter, "codex");
     assert_eq!(started.uniji.parent.as_deref(), Some(parent.as_str()));
-    assert!(uniji_daemon::wire::is_scripted(&started));
+    assert!(uniji_protocol::daemon::is_scripted(&started));
     assert_eq!(started.title, "Review the parser");
     assert_eq!(
         started.cwd.as_deref(),
@@ -207,7 +207,7 @@ async fn a_started_session_keeps_its_parent_across_a_restart() {
 
     let restored = row(&state, &child).await;
     assert_eq!(restored.uniji.parent.as_deref(), Some(parent.as_str()));
-    assert!(uniji_daemon::wire::is_scripted(&restored));
+    assert!(uniji_protocol::daemon::is_scripted(&restored));
     let listed = handle_request(
         ClientRequest::ListSessions(ListSessionsRequest::default()),
         &state,

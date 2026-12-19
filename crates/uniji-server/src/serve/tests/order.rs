@@ -133,6 +133,7 @@ async fn requests_behind_an_accepted_steer_are_served_before_it_is_delivered() {
         Opening::default(),
     ));
     let frame = |value: Value| value.to_string().into_bytes();
+    stub.config_held.notify_one();
     greeted(&received, &mut lines, &["a1"]).await;
     for line in [
         frame(
@@ -144,7 +145,7 @@ async fn requests_behind_an_accepted_steer_are_served_before_it_is_delivered() {
         ),
         frame(
             json!({"jsonrpc": "2.0", "id": 2, "method": "session/set_config_option",
-            "params": {"sessionId": "a1", "configId": "mode", "value": "plan"}}),
+            "params": {"sessionId": "a1", "configId": "mode", "type": "id", "value": "plan"}}),
         ),
     ] {
         received.send(line).await.expect("answering");
@@ -164,6 +165,7 @@ async fn requests_behind_an_accepted_steer_are_served_before_it_is_delivered() {
         .await
         .expect("the option is answered while the steer waits");
     answered.push(first["id"].clone());
+    assert_eq!(first["result"], json!({"configOptions": []}), "{first}");
     stub.delivered.notify_one();
     let second = tokio::time::timeout(Duration::from_secs(5), next())
         .await

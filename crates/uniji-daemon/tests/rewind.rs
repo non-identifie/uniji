@@ -9,14 +9,14 @@ use tokio::sync::broadcast::Receiver;
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::permission::{AskScope, RequestedPermission};
 use uniji_daemon::sequence::SequencedEvent;
+use uniji_daemon::session_file::transcript_file_name;
 use uniji_daemon::state::{SharedState, TurnControl};
 use uniji_daemon::testing::{ForkLog, cut_reader_packages, forking_stub_runner, said};
-use uniji_daemon::transcript::transcript_file_name;
 use uniji_protocol::entry::{EntryBody, TranscriptEntry, v2};
 use uniji_protocol::{
     RpcError, error_code,
     event::Event,
-    prompt::{PromptRequest, PromptRequestExt},
+    prompt::{CancelSessionNotification, PromptRequest, PromptRequestExt},
     request::ClientRequest,
     session::{
         ListSessionsRequest, ListSessionsResponse, NewSessionRequest, NewSessionResponse,
@@ -561,6 +561,34 @@ async fn a_torn_rewind_record_leaves_neither_half() {
 }
 
 #[tokio::test]
+async fn a_rewind_whose_record_does_not_land_is_refused_and_cuts_nothing() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (state, mut events) = uniji_daemon::testing::harness_at(
+        dir.path().to_path_buf(),
+        vec![(
+            "agent".to_string(),
+            forking_stub_runner("acp", cut_reader(), ForkLog::new()),
+        )],
+    );
+    let session = new_session(&state).await;
+    let ids = prompted(&state, &session, &["one", "two"]).await;
+    let source = acp_session_id(&state, &session).await;
+    let path = dir.path().join(transcript_file_name(&session));
+    let mode = std::fs::metadata(&path).expect("persisted").permissions();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).expect("chmod");
+
+    let refused = rewind(&state, &session, &ids[1], RewindMode::Conversation).await;
+
+    std::fs::set_permissions(&path, mode).expect("chmod back");
+    refused.expect_err("an unrecorded rewind would undo itself on the next start");
+    assert!(!replaced(&mut events, &session));
+    assert_eq!(prompts(&state, &session).await, ["one", "two"]);
+    assert_eq!(acp_session_id(&state, &session).await, source);
+}
+
+#[tokio::test]
 async fn a_rewind_drops_the_prompt_suggestion_of_the_turns_it_cut() {
     let (state, _events, _log) = daemon(cut_reader());
     let session = new_session(&state).await;
@@ -664,4 +692,117 @@ async fn a_rewind_that_stops_a_turn_leaves_background_works_asks_pending() {
         .map(|asked| asked.permission_id)
         .collect();
     assert_eq!(pending, [background.permission_id]);
+}
+
+#[tokio::test]
+async fn a_rewind_at_an_agent_cursor_keeps_the_agent_session() {
+    let (state, mut events, log) = daemon_with(cut_reader(), ForkLog::with_cursors());
+    let session = new_session(&state).await;
+    let ids = prompted(&state, &session, &["one", "two", "three"]).await;
+    let source = acp_session_id(&state, &session).await.expect("bound");
+    while events.try_recv().is_ok() {}
+
+    rewind(&state, &session, &ids[1], RewindMode::Conversation)
+        .await
+        .expect("rewinds");
+
+    assert!(replaced(&mut events, &session), "pushed before the reply");
+    assert_eq!(log.rewinds(), [(source.clone(), "c-1".to_string())]);
+    assert_eq!(log.forks(), Vec::new());
+    assert_eq!(acp_session_id(&state, &session).await, Some(source));
+    assert_eq!(prompts(&state, &session).await, ["one"]);
+    prompted(&state, &session, &["four"]).await;
+    assert_eq!(prompts(&state, &session).await, ["one", "four"]);
+    assert_eq!(log.closed(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_rewind_after_a_turn_stopped_mid_tool_lands_at_the_agents_cursor() {
+    let (state, _events, log) = daemon_with(cut_reader(), ForkLog::with_cursors());
+    let session = new_session(&state).await;
+    prompted(&state, &session, &["one"]).await;
+    send(&state, &session, "hold in a tool").await;
+    uniji_daemon::ipc::cancel_session(CancelSessionNotification::new(session.clone()), &state)
+        .await
+        .expect("cancels");
+    settled(&state, &session).await;
+    let ids = prompted(&state, &session, &["three"]).await;
+
+    rewind(&state, &session, &ids[2], RewindMode::Conversation)
+        .await
+        .expect("the agent can cut after its tool call");
+
+    assert_eq!(log.rewinds().len(), 1);
+    assert_eq!(prompts(&state, &session).await, ["one", "hold in a tool"]);
+}
+
+#[tokio::test]
+async fn an_agent_refusing_the_rewind_leaves_the_session_whole() {
+    let (state, mut events, log) = daemon_with(cut_reader(), ForkLog::refusing_rewinds());
+    let session = new_session(&state).await;
+    let ids = prompted(&state, &session, &["one", "two"]).await;
+    let entries = transcript(&state, &session).await;
+    while events.try_recv().is_ok() {}
+
+    let error = rewind(&state, &session, &ids[1], RewindMode::Conversation)
+        .await
+        .expect_err("the agent refused");
+
+    assert_eq!(error.reason(), Some("agentFailed"), "{}", error.message);
+    assert_eq!(log.rewinds().len(), 1);
+    assert_eq!(log.forks(), Vec::new());
+    assert!(!replaced(&mut events, &session));
+    assert_eq!(transcript(&state, &session).await, entries);
+}
+
+#[tokio::test]
+async fn a_rewind_in_place_survives_a_restart() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let log = ForkLog::with_cursors();
+    let (state, _events) = uniji_daemon::testing::harness_at(
+        dir.path().to_path_buf(),
+        vec![(
+            "agent".to_string(),
+            forking_stub_runner("acp", cut_reader(), log.clone()),
+        )],
+    );
+    let session = new_session(&state).await;
+    let ids = prompted(&state, &session, &["one", "two"]).await;
+    let source = acp_session_id(&state, &session).await;
+    rewind(&state, &session, &ids[1], RewindMode::Conversation)
+        .await
+        .expect("rewinds");
+
+    let restored = uniji_daemon::restore::restore(dir.path()).await;
+    let entry = restored.sessions.get(&session).expect("restores");
+    assert_eq!(log.rewinds().len(), 1);
+    assert_eq!(prompts_in(&entry.transcript.lock().await), ["one"]);
+    assert_eq!(entry.acp_session_id, source);
+}
+
+#[tokio::test]
+async fn a_rewind_in_place_the_file_cannot_record_is_answered_unanswered() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (state, mut events) = uniji_daemon::testing::harness_at(
+        dir.path().to_path_buf(),
+        vec![(
+            "agent".to_string(),
+            forking_stub_runner("acp", cut_reader(), ForkLog::with_cursors()),
+        )],
+    );
+    let session = new_session(&state).await;
+    let ids = prompted(&state, &session, &["one", "two"]).await;
+    let path = dir.path().join(transcript_file_name(&session));
+    let mode = std::fs::metadata(&path).expect("persisted").permissions();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).expect("chmod");
+
+    let answered = rewind(&state, &session, &ids[1], RewindMode::Conversation).await;
+
+    std::fs::set_permissions(&path, mode).expect("chmod back");
+    let error = answered.expect_err("the agent has cut, and the file does not say so");
+    assert_eq!(error.reason(), Some("unanswered"), "{}", error.message);
+    assert!(replaced(&mut events, &session));
+    assert_eq!(prompts(&state, &session).await, ["one"]);
 }

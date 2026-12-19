@@ -12,9 +12,9 @@
 //! # Versions
 //!
 //! This release holds wire version **0.1.1** of the Uniji protocol, the version a peer
-//! reads from `initialize` ([`initialize::protocol_version`]). The crate's version and
-//! the wire's move apart: a release that only changes the Rust API leaves the wire where
-//! it was. While both are 0.x, a break bumps the minor and anything else the patch.
+//! reads from `initialize` ([`initialize::protocol_version`]), and the crate's version is
+//! that wire version. While it is 0.1, a wire break moves only the patch, and a release
+//! that only changes the Rust API keeps the version it had.
 //!
 //! The wire is the contract. This crate's Rust API carries no stability promise: a
 //! release may change a type's fields, constructors or module while the bytes it reads
@@ -42,6 +42,9 @@
 
 pub mod account;
 pub mod active;
+pub mod auth;
+pub mod backend;
+pub mod daemon;
 pub mod directory;
 pub mod elicitation;
 pub mod entry;

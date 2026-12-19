@@ -34,8 +34,10 @@ directory is not on your `PATH`. `UNIJI_BIN_DIR` installs them elsewhere, and
 `UNIJI_VERSION` picks a release other than the latest.
 
 Two more checks run when they can. With [`gh`](https://cli.github.com) installed and
-signed in, the installer verifies the download against the release's attestation. On a
-Mac, it checks the binary's Developer ID signature with `codesign`. Either check failing
+signed in, the installer verifies the download against the release's attestation and,
+from 0.1.1 on, against the build's: that the public repository's release workflow built it
+from the release's tag. On a Mac, it checks the binary's Developer ID signature with
+`codesign`. Any check failing
 stops the install before anything is replaced. One that cannot run, because `gh` is
 missing, signed out or older than 2.93.0, or `codesign` is
 missing, is printed as *not verified* or *not checked* and the install goes on:
@@ -64,7 +66,22 @@ beside the tarballs. What vouches for a release:
   gh release verify-asset <tag> <tarball> -R non-identifie/uniji
   ```
 
-  On Linux, where the binaries are not signed, this is the only proof beyond the checksum.
+  That says GitHub published the file, not what it was built from.
+
+- **On any platform, from 0.1.1 on**, the build's attestation: the public repository's
+  release workflow built the tarball from the tagged commit, which anyone can read. To check
+  a tarball you downloaded:
+
+  ```sh
+  gh attestation verify <tarball> --repo non-identifie/uniji \
+    --signer-workflow non-identifie/uniji/.github/workflows/release.yml \
+    --source-ref refs/tags/<tag>
+  ```
+
+  It passes only for a build of that tag's commit, and `--format json` prints the commit.
+  Releases before 0.1.1 were built elsewhere and
+  carry no build attestation. On Linux, where the binaries are not signed, these two are the
+  only proofs beyond the checksum.
 
 - **On a Mac**, the binary's signature as well: it is signed with a Developer ID and
   notarized by Apple.
@@ -135,6 +152,15 @@ uniji agent outdated
 uniji agent upgrade
 ```
 
+`uniji agent upgrade` hands the new version to the running daemon, with no restart. Running
+turns and background work finish on the old version, with any prompt queued behind them. A
+session moves to the new one at its first prompt after that.
+
+`uniji agent upgrade` leaves an agent you installed yourself alone, and prints the command
+to run when it knows it. Otherwise, upgrade it the way you installed it.
+
+A reboot is not an upgrade: it ends every agent, and the turns that were running with it.
+
 ## Remove
 
 The agents keep running after the daemon stops, so that it can pick their sessions up
@@ -161,11 +187,26 @@ pairing: the socket belongs to your user, and any process you run is trusted wit
 daemon answers, `uniji` starts one itself, but that one is not supervised.
 
 Pairing is for another device. The daemon also listens on `127.0.0.1:8450`, and pairing
-gives a device, such as a phone or another computer reaching this one over a private
-network, a token for that listener. A paired device can run agents and read files on this
+gives a device, such as a phone or another computer, a token
+for that listener. A paired device can run agents and read files on this
 machine as you. `uniji pair` prints the link and QR code a device pairs from:
 [its reference](https://uniji.sh/docs/cli#uniji-pair) has the arguments.
 
-That listener stays on loopback, so the device needs a route to it over the private
-network. With Tailscale, `tailscale serve --bg 8450` gives one over TLS, and the address to
-pair with is `wss://` followed by this machine's tailnet DNS name.
+That listener stays on loopback, so the device needs a route to it. There are two, and
+`uniji pair` prints a code for the one that is set up:
+
+- **Tailscale** (recommended): a private network only your own devices join, with an account
+  on this machine and on the device. `tailscale serve --bg 8450` gives the listener an
+  address over TLS.
+- **OpenTunnel**: no account, and nothing to install on the device. opentunnel.xyz, a relay
+  Uniji does not run, carries traffic it cannot read: encryption ends on this machine. Anyone
+  on the internet can reach the pairing address, and only a code from `uniji pair` gets a
+  device in. It stays off until you agree: with no route yet, `uniji pair` asks on a
+  terminal, and `uniji pair --tunnel` turns it on without asking.
+
+To turn the tunnel off, set `on = false` under `[opentunnel]` in the file
+`uniji config path` prints. `server = "https://..."` in the same table uses another relay.
+Restart the daemon after either.
+
+OpenTunnel, and `uniji pair` with no address, need 0.1.2 or later: [upgrade](#upgrade) an
+older install first.

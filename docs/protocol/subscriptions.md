@@ -16,7 +16,7 @@ Every session's
 row reaches a Uniji client as `_sh.uniji/session/changed`, an extension,
 whether the session is active on its connection or not
 ([session-state.md](./session-state.md)). Subscription is opt-in, and optional
-for a server too: `_sh.uniji/subscribe` names the session list or the accounts,
+for a server too: `_sh.uniji/subscribe` names the session list, the accounts or agents' sign-ins,
 on a server that declares the
 [`sh.uniji/subscriptions` capability](#the-shunijisubscriptions-capability).
 
@@ -37,6 +37,7 @@ A topic is a string naming a stream.
 | `session:<id>` | One session's events: its transcript, its turns, its permissions, its configuration, its commands and its notices | While the session is active on it ([below](#a-session-active-on-a-connection)) |
 | `sessions` | The list of sessions: `_sh.uniji/session/changed` and `_sh.uniji/session/deleted` | A Uniji client always; an ACP client once it names it |
 | `accounts` | Account usage, on a server that advertises `sh.uniji/accounts` | A connection that named it ([accounts.md](./accounts.md)) |
+| `auth` | Agents' sign-ins, on a server that advertises `sh.uniji/auth` | A connection that named it ([accounts.md](./accounts.md#the-auth-topic)) |
 
 - `<id>` is the whole session id, colons included: a server strips the
   `session:` prefix once and does not split on colons.
@@ -67,8 +68,8 @@ absent ([initialization.md](./initialization.md#initialize)), is an **ACP client
 the `sessions` topic once it names it with `_sh.uniji/subscribe`, and nothing
 else. An event that belongs to no topic does not reach it.
 
-**`accounts` is apart from both**: a connection receives its events only
-while it is subscribed to it ([accounts.md](./accounts.md#the-accounts-topic)).
+**`accounts` and `auth` are apart from both**: a connection receives the events of
+either only while it is subscribed to it ([accounts.md](./accounts.md#the-accounts-topic)).
 
 A connection that has not completed `initialize` receives no event at all.
 
@@ -158,7 +159,7 @@ server for the events after a `seq`; a client that missed some re-reads.
 - On `sessions`, it counts list events since the server started, and starts
   again with the server.
 - On `accounts`, it counts account changes since the server started, and starts
-  again with the server.
+  again with the server. On `auth`, it counts agents' sign-in readings the same way.
 
 A `seq` is not an `EntryId`. An id names an entry, which keeps its id while it
 grows and is patched; a `seq` names a record, and a chunk or a patch takes a
@@ -170,11 +171,13 @@ new one without minting an id.
 | `session/update` `config_option_update` | `session:<id>` | yes, when the server records the change |
 | `session/update` `state_update`, `_sh.uniji/permission/requested`, `_sh.uniji/permission/resolved`, `_sh.uniji/elicitation/requested`, `_sh.uniji/elicitation/resolved` | `session:<id>` | no |
 | `session/update` `usage_update`, `available_commands_update` | `session:<id>` | no |
-| `session/update` `notice`, `plan_removed`, `prompt_suggestions_update` | `session:<id>` | no |
+| `session/update` `notice`, `plan_removed`, `prompt_suggestions_update`, `cursor_update`, `session_rewound` | `session:<id>` | no |
 | `session/update` `replay_complete`, to the connection whose `session/resume` asked for a replay | `session:<id>` | no |
 | `_sh.uniji/session/transcript_replaced` | `session:<id>` | no |
 | `_sh.uniji/session/changed`, `_sh.uniji/session/deleted` | `sessions` | yes |
 | `_sh.uniji/account/changed`, `_sh.uniji/account/removed` | `accounts` | yes |
+| `_sh.uniji/auth/changed` | `auth` | yes |
+| [`_sh.uniji/backend/changed`](./servers.md#when-a-link-changes) | none | no |
 | [`_sh.uniji/server/stopping`](./transports.md#a-server-that-stops) | none | no |
 
 `config_option_update` carries the session's whole option set
@@ -185,7 +188,7 @@ bound again, carries no `seq` and is live-only.
 `usage_update` is sent when a session's `used` or `size`
 changes, and never for an unchanged reading. It carries no `seq`:
 the reading is session state, and a client that comes back reads the current
-one from the summary's `usage` ([session-state.md](./session-state.md)).
+one from the row's `usage` ([session-state.md](./session-state.md)).
 ACP's
 [`available_commands_update`](https://agentclientprotocol.com/protocol/v2/slash-commands#notifications)
 carries none either: ACP says such an update describes a past value and
@@ -204,16 +207,20 @@ plan's entry, and that patch is the record. A client that reads the session
 afterwards reads the entry empty and no `plan_removed`
 ([transcript.md](./transcript.md#plan_update)).
 
+`_sh.uniji/backend/changed` carries a listed server's whole state and none is missed: the
+`initialize` result lists them all as the connection's stream starts
+([servers.md](./servers.md#when-a-link-changes)).
+
 A server sends these updates for every session active on a connection, not
 only the one it prompted ([A session active on a connection](#a-session-active-on-a-connection)).
 
 A **sequenced** notification, whatever its method, carries `sh.uniji/seq` in its
 params' `_meta`, and a **live-only** one carries none:
 
-| Member | Type | Meaning |
-| --- | --- | --- |
-| `seq` | integer, required | The record's ordinal on the topic |
-| `topic` | string, required | The topic `seq` counts on |
+| `sh.uniji/seq` | Type | Default | Limit | |
+| --- | --- | --- | --- | --- |
+| `seq` | integer | required | 1 or more | The record's ordinal on the topic |
+| `topic` | string | required | `sessions`, `accounts`, `auth` or `session:<id>` | The topic `seq` counts on |
 
 A client MUST NOT compare a `seq` across topics: each topic has its own count.
 On a `session/update` it sits beside the entry's `sh.uniji/entry`
@@ -268,8 +275,8 @@ Whether or not it serves `_sh.uniji/subscribe`, a server:
 
 1. MUST return with `_sh.uniji/session/open` the `seq` its transcript reflects, with
    `session/list` the `sessions` `seq` its rows reflect, and with
-   `_sh.uniji/account/list`, where it serves it, the `accounts` `seq` its accounts
-   reflect, each read together with its snapshot
+   `_sh.uniji/account/list` and `_sh.uniji/auth/status`, where it serves them, the
+   `accounts` and `auth` `seq` they reflect, each read together with its snapshot
    ([Reconciling](#reconciling-a-snapshot-with-the-live-stream)).
 2. MUST deliver the sequenced events of one topic to one connection in
    ascending `seq` order. That holds when a server rebuilds a topic's stream
@@ -287,7 +294,7 @@ on every server. A client re-reads on every connection: connect,
 reconcile by the snapshots' `seq`.
 
 [`_sh.uniji/subscribe`](#_shunijisubscribe) is what a server serving it adds: a
-connection names the session list or the accounts.
+connection names the session list, the accounts or agents' sign-ins.
 
 ## `_sh.uniji/subscribe`
 
@@ -296,19 +303,16 @@ connection names the session list or the accounts.
  "params": {"topic": "sessions"}}
 ```
 
-| Param | Type | Meaning |
-| --- | --- | --- |
-| `topic` | string | The topic to receive |
-
 ```json
 {"jsonrpc": "2.0", "id": 7,
  "result": {"topic": "sessions", "seq": 60}}
 ```
 
-| Result | Type | Meaning |
-| --- | --- | --- |
-| `topic` | string | The topic subscribed |
-| `seq` | integer | The topic's current `seq`: the last one the server has assigned |
+| `_sh.uniji/subscribe` | In | Type | Default | Limit | |
+| --- | --- | --- | --- | --- | --- |
+| `topic` | params | string | required | `sessions`, `accounts`, `auth` or `session:<id>`, as `sh.uniji/subscriptions` lists | The topic to receive |
+| `topic` | result | string | required | | The topic subscribed |
+| `seq` | result | integer | required | 0 or more | The topic's current `seq`: the last one the server has assigned |
 
 A server:
 
@@ -321,7 +325,7 @@ A server:
 
 A subscription carries no history. A client reads what the topic holds from
 its snapshot (`session/list` for `sessions`, `_sh.uniji/account/list` for
-`accounts`) and reconciles it with the live stream as
+`accounts`, `_sh.uniji/auth/status` of each agent for `auth`) and reconciles it with the live stream as
 [below](#reconciling-a-snapshot-with-the-live-stream).
 
 A client MUST subscribe to a topic before it reads that topic's snapshot, on
@@ -348,6 +352,10 @@ server says so with a push instead:
 {"jsonrpc": "2.0", "method": "_sh.uniji/session/transcript_replaced",
  "params": {"sessionId": "s1"}}
 ```
+
+| `_sh.uniji/session/transcript_replaced` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | |
 
 - A server whose session's transcript stops extending what it last served
   MUST publish `_sh.uniji/session/transcript_replaced` on that session's topic.
@@ -396,7 +404,8 @@ watermark rule in
 
 **The accounts.** `_sh.uniji/account/list` returns the `accounts` `seq` its answer
 reflects, held and reconciled as
-[accounts.md](./accounts.md#applying-a-list-and-its-changes) has it.
+[accounts.md](./accounts.md#applying-a-list-and-its-changes) has it. An agent's
+`_sh.uniji/auth/status` does the same on `auth` ([accounts.md](./accounts.md#the-auth-topic)).
 
 ## A connection that falls behind is closed
 
@@ -429,9 +438,9 @@ A server that serves `_sh.uniji/subscribe` says so in its
 }
 ```
 
-| Field | Meaning |
-| --- | --- |
-| `topics` | The topics served. `accounts` is listed when the server advertises `sh.uniji/accounts`, and only then. A server may list it alone, and then serves no other topic |
+| `sh.uniji/subscriptions` | Type | Default | Limit | |
+| --- | --- | --- | --- | --- |
+| `topics` | array of strings | required | `sessions`, `accounts`, `auth` | The topics served. `accounts` is listed when the server advertises `sh.uniji/accounts`, `auth` when it advertises `sh.uniji/auth`, and only then. A server may list it alone, and then serves no other topic. A session's topic is never listed, since it follows the session's activity |
 
 A client that finds the key absent, or cannot decode it, SHOULD NOT call
 `_sh.uniji/subscribe`.

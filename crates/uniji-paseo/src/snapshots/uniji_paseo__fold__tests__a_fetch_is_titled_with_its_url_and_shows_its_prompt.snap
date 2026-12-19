@@ -1,0 +1,25 @@
+---
+source: crates/uniji-paseo/src/fold.rs
+---
+{
+  "sessionUpdate": "tool_call_update",
+  "toolCallId": "toolu_01Dk",
+  "name": "WebFetch",
+  "title": "Fetch https://cursor.com/docs/grok-bot/use-cases",
+  "kind": "fetch",
+  "status": "completed",
+  "content": [
+    {
+      "type": "content",
+      "content": {
+        "type": "text",
+        "text": "List the official use cases with a one-line description each."
+      }
+    }
+  ],
+  "_meta": {
+    "sh.uniji/toolCall": {
+      "url": "https://cursor.com/docs/grok-bot/use-cases"
+    }
+  }
+}

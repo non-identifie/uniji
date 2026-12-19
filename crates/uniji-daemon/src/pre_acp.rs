@@ -11,7 +11,7 @@ use uniji_protocol::entry::EntryId;
 use uniji_protocol::entry::{self, v2};
 
 use crate::diff;
-use crate::transcript::{LegacyEntry, LegacyRole};
+use crate::session_file::{LegacyEntry, LegacyRole};
 use old::{
     DiffBody, DiffHunk, DiffOp, EntryBody, MessageRole, PermissionBody, PermissionOptionKind,
     PermissionOutcome, PlanBody, PlanStepPriority, PlanStepStatus, ToolCallBody, ToolCallKind,

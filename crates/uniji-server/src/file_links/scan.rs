@@ -236,7 +236,7 @@ fn is_escaped(line: &str, at: usize) -> bool {
     line[..at].bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1
 }
 
-/// docs/protocol/file-links.md § Reading a token
+/// The protocol specification's *File links* page, § Reading a token.
 fn heading_of_fragment(fragment: &str) -> Option<String> {
     let decoded = percent_encoding::percent_decode_str(fragment)
         .decode_utf8()

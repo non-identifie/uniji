@@ -264,7 +264,7 @@ fn at_word(text: &str, cursor: usize) -> Option<AtWord<'_>> {
 enum Listing {
     Asked,
     Read(Vec<DirectoryEntry>),
-    Refused,
+    Refused(String),
 }
 
 /// The paths offered under the `@` word the cursor is in.
@@ -302,10 +302,14 @@ impl Completion {
         self.listing != Listing::Asked
     }
 
-    /// Whether the backend lists nothing there: a directory outside what it
-    /// lets a client browse, or one it cannot read.
-    pub fn refused(&self) -> bool {
-        self.listing == Listing::Refused
+    /// Why the backend lists nothing there: a directory outside what it
+    /// lets a client browse, one it cannot read, a link that did not carry the
+    /// request, or a reply that is not a listing.
+    pub fn refused(&self) -> Option<&str> {
+        match &self.listing {
+            Listing::Refused(reason) => Some(reason),
+            _ => None,
+        }
     }
 
     /// The match Tab takes.
@@ -322,8 +326,8 @@ impl Completion {
         };
     }
 
-    pub(crate) fn read(&mut self, answer: Option<Vec<DirectoryEntry>>) {
-        self.listing = answer.map_or(Listing::Refused, Listing::Read);
+    pub(crate) fn read(&mut self, answer: Result<Vec<DirectoryEntry>, String>) {
+        self.listing = answer.map_or_else(Listing::Refused, Listing::Read);
         self.selected = 0;
     }
 
@@ -484,8 +488,11 @@ pub(crate) fn draw(
         ));
     }
     let head = lines.len();
-    let first = (laid.cursor.0 + 1).saturating_sub(DRAFT_LINES);
-    for (at, line) in laid.lines.iter().enumerate().skip(first).take(DRAFT_LINES) {
+    let shown = DRAFT_LINES
+        .min(usize::from(area.height).saturating_sub(head))
+        .max(1);
+    let first = (laid.cursor.0 + 1).saturating_sub(shown);
+    for (at, line) in laid.lines.iter().enumerate().skip(first).take(shown) {
         let lead = if at == 0 { LEAD } else { "   " };
         let mut spans = vec![Span::styled(lead, Role::Accent.style(colour))];
         if draft.text.is_empty() {
@@ -520,9 +527,9 @@ pub(crate) fn draw_completion(
     let width = usize::from(above.width);
     let matches = completion.matches();
     let said = match &completion.listing {
-        Listing::Asked => Some("reading…"),
-        Listing::Refused => Some("no path can be read here"),
-        Listing::Read(_) if matches.is_empty() => Some("no path by that name"),
+        Listing::Asked => Some("reading…".to_string()),
+        Listing::Refused(reason) => Some(format!("no path can be read here: {reason}")),
+        Listing::Read(_) if matches.is_empty() => Some("no path by that name".to_string()),
         Listing::Read(_) => None,
     };
     let mut lines = Vec::new();
@@ -674,7 +681,7 @@ mod tests {
                 typed.left();
             }
             let mut held = completing(&typed, base, None, None, 1).expect("an @ word");
-            held.read(Some(vec![entry]));
+            held.read(Ok(vec![entry]));
             assert!(held.take(&mut typed));
             (typed.text().to_string(), typed.cursor())
         };
@@ -710,7 +717,7 @@ mod tests {
         let mut held = completing(&typed, base, None, None, 1).expect("an @ word");
         assert_eq!(held.directory(), base);
         assert_eq!(held.matches(), [] as [&DirectoryEntry; 0], "not read yet");
-        held.read(Some(vec![
+        held.read(Ok(vec![
             entry("src", true),
             entry("Shell.md", false),
             entry("notes.md", false),

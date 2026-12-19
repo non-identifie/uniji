@@ -1,0 +1,19 @@
+---
+source: crates/uniji-paseo/src/map.rs
+---
+{
+  "behavior": "allow",
+  "updatedInput": {
+    "questions": [
+      {
+        "question": "Commit message?",
+        "header": "Message",
+        "options": [],
+        "allowEmpty": true
+      }
+    ],
+    "answers": {
+      "Message": ""
+    }
+  }
+}

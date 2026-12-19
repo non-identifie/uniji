@@ -14,16 +14,16 @@ use agent_client_protocol::{JsonRpcRequest, JsonRpcResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::watch;
-use uniji_protocol::entry::v2;
+use uniji_protocol::entry::{EntryBody, EntryId, TranscriptEntry, v2};
 use uniji_server::air::AirName;
 use uniji_server::fold::amend_held_call;
 use uniji_server::sink::TranscriptSink;
 
 use crate::acp::DaemonSink;
 use crate::air_subagents::SubagentEnd;
-use crate::ipc::publish_session_changed;
+use crate::session_file::Transcript;
+use crate::session_view::publish_session_changed;
 use crate::state::SharedState;
-use crate::transcript::Transcript;
 
 /// Where an adapter says a background task stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,6 +330,7 @@ const ENDED_KEPT: usize = 64;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Applied {
+    /// The row's `background` or `backgroundPaused` moved.
     pub(crate) count_changed: bool,
     pub(crate) call: Option<CallReading>,
     pub(crate) follow: Option<Follow>,
@@ -351,7 +352,7 @@ impl AsyncTasks {
     /// guarantees a spawn before any state, so one without is a task from
     /// before this daemon bound the session.
     pub(crate) fn apply(&mut self, update: AsyncTaskUpdate) -> Applied {
-        let before = self.live();
+        let before = (self.live(), self.paused());
         let id = match &update {
             AsyncTaskUpdate::Spawned { id, .. }
             | AsyncTaskUpdate::Progress { id, .. }
@@ -414,7 +415,7 @@ impl AsyncTasks {
             }
         };
         Applied {
-            count_changed: self.live() != before,
+            count_changed: (self.live(), self.paused()) != before,
             call,
             follow: self.follow(&id),
         }
@@ -502,6 +503,17 @@ impl AsyncTasks {
     #[must_use]
     pub fn background(&self) -> Option<u32> {
         Some(self.live()).filter(|live| *live > 0)
+    }
+
+    /// How many of [`Self::background`] are paused, absent at zero.
+    #[must_use]
+    pub fn paused(&self) -> Option<u32> {
+        let paused = self
+            .tasks
+            .values()
+            .filter(|task| task.state == TaskState::Paused)
+            .count();
+        Some(u32::try_from(paused).unwrap_or(u32::MAX)).filter(|paused| *paused > 0)
     }
 
     /// The live tasks, in a stable order so an unchanged set compares equal.
@@ -749,7 +761,7 @@ pub(crate) async fn fold<S: TranscriptSink>(
 pub(crate) async fn keep_tasks(state: &Arc<SharedState>, session_id: &str) {
     let sessions = state.sessions.lock().await;
     if let Some(entry) = sessions.get(session_id) {
-        crate::transcript::record_background(state, session_id, entry.async_tasks.kept()).await;
+        crate::session_file::record_background(state, session_id, entry.async_tasks.kept()).await;
     }
 }
 
@@ -827,7 +839,33 @@ pub(crate) async fn settle_abandoned(
     };
     cancel_calls(state, session_id, transcript, calls).await;
     crate::subagent_sessions::end_abandoned(state, session_id).await;
-    crate::transcript::record_background(state, session_id, Vec::new()).await;
+    crate::session_file::record_background(state, session_id, Vec::new()).await;
+}
+
+/// Cancels the calls `open` picks out of the transcript, but for those a live task holds.
+// docs/protocol/prompt-turn.md § A turn a restart cut off
+pub(crate) async fn cancel_untasked(
+    state: &Arc<SharedState>,
+    session_id: &str,
+    transcript: &Arc<Transcript>,
+    open: fn(&[TranscriptEntry]) -> Vec<(EntryId, EntryBody)>,
+) {
+    let tasks = state
+        .sessions
+        .lock()
+        .await
+        .get(session_id)
+        .map(|entry| entry.async_tasks.clone())
+        .unwrap_or_default();
+    let untasked: Vec<String> = open(&transcript.lock().await)
+        .into_iter()
+        .filter_map(|(_, settled)| match settled {
+            EntryBody::ToolCallUpdate(call) => Some(call.tool_call_id.to_string()),
+            _ => None,
+        })
+        .filter(|tool_call_id| tasks.holding(tool_call_id).is_none())
+        .collect();
+    cancel_calls(state, session_id, transcript, untasked).await;
 }
 
 /// Ends `calls` cancelled and no longer cancellable.
@@ -1091,13 +1129,16 @@ mod tests {
         assert_eq!(
             applied,
             Applied {
-                count_changed: false,
+                count_changed: true,
                 call: Some(reads("call_1", v2::ToolCallStatus::Paused, true)),
                 follow: None,
             }
         );
         assert_eq!(tasks.background(), Some(1));
+        assert_eq!(tasks.paused(), Some(1));
         assert_eq!(tasks.holding("call_1"), Some(TaskState::Paused));
+        assert!(tasks.apply(state("t1", "running")).count_changed);
+        assert_eq!(tasks.paused(), None);
         assert!(!tasks.apply(state("t1", "running")).count_changed);
         assert!(tasks.apply(state("t1", "completed")).count_changed);
         assert_eq!(tasks.background(), None);

@@ -79,14 +79,14 @@ A client may be on another machine than the sessions, or not connected at all:
   ([files.md](./files.md)).
 - **Directories**: browsing the host to choose where a session runs
   ([directories.md](./directories.md)).
-- **Accounts**: the login a session runs under, and its plan's usage
-  ([accounts.md](./accounts.md)).
+- **Accounts**: the login a session runs under, and its plan's usage, and
+  signing an agent in and out ([accounts.md](./accounts.md)).
 - **Push**: reaching a client that is not connected ([push.md](./push.md)).
 
 ## The Uniji protocol and ACP
 
 The protocol is specified against ACP protocol version 2, as
-`agent-client-protocol-schema` `1.23.1` defines it. What ACP defines and what
+`agent-client-protocol-schema` `1.25.0` defines it. What ACP defines and what
 becomes of it here is in [superset.md](./superset.md#the-superset).
 
 Two defaults keep the protocol close to ACP:

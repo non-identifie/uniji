@@ -1,0 +1,30 @@
+{
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "s1",
+    "update": {
+      "sessionUpdate": "_sh.uniji/error",
+      "message": "The account has no available quota.",
+      "code": "session_failure",
+      "failure": {
+        "category": "limit",
+        "actions": [],
+        "resetsAt": 1797041400000
+      }
+    },
+    "_meta": {
+      "sh.uniji/seq": {
+        "seq": 15,
+        "topic": "session:s1"
+      },
+      "sh.uniji/entry": {
+        "id": 15,
+        "op": "add",
+        "turn": 1,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0
+      }
+    }
+  }
+}

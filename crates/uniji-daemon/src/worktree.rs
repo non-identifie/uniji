@@ -196,9 +196,9 @@ pub(crate) async fn create(
         .await
         .map_err(|error| CreateError::Git(error.to_string()))?;
     if !output.status.success() {
-        return Err(CreateError::Git(
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        ));
+        return Err(CreateError::Git(crate::redact::child_stderr(
+            &output.stderr,
+        )));
     }
     Ok(ManagedWorktree {
         path,
@@ -310,7 +310,7 @@ pub(crate) async fn git_lines(cwd: &Path, args: &[&str]) -> Option<Vec<String>> 
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Restored {
     AlreadyThere,
     Recreated,
@@ -320,6 +320,18 @@ pub(crate) enum Restored {
     Recut,
     /// The tree is there, but a person took it over: it was left unlocked.
     Released,
+    /// Rebuilt, but the archive snapshot was not applied.
+    Unrestored(Unapplied),
+}
+
+/// An archive snapshot a rebuild could not apply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Unapplied {
+    /// Why it was not applied.
+    pub why: String,
+    /// The ref its changes stay on.
+    pub kept_on: String,
 }
 
 /// An agent refuses to load a session whose `cwd` does not exist, so a session
@@ -385,9 +397,9 @@ async fn rebuild(
         .await
         .map_err(|error| CreateError::Git(error.to_string()))?;
     if !output.status.success() {
-        return Err(CreateError::Git(
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        ));
+        return Err(CreateError::Git(crate::redact::child_stderr(
+            &output.stderr,
+        )));
     }
     if snapshot.is_some() {
         match crate::worktree_removal::apply_snapshot(&worktree.path, scratch, session_id).await {
@@ -396,6 +408,10 @@ async fn rebuild(
             }
             Err(error) => {
                 tracing::warn!(%session_id, path = %worktree.path.display(), %error, "the archive snapshot was not applied; its ref stays");
+                return Ok(Restored::Unrestored(Unapplied {
+                    why: error,
+                    kept_on: crate::worktree_removal::archive_ref(session_id),
+                }));
             }
         }
     }
@@ -486,10 +502,10 @@ pub(crate) async fn observe_branch(state: &crate::state::SharedState, session_id
         }
     }
     if let Some(owner) = owner {
-        crate::transcript::record_worktree_branch(state, &owner, branch).await;
+        crate::session_file::record_worktree_branch(state, &owner, branch).await;
     }
     for (id, source) in references {
-        crate::transcript::record_worktree_source(state, &id, source).await;
+        crate::session_file::record_worktree_source(state, &id, source).await;
     }
 }
 
@@ -572,6 +588,11 @@ pub(crate) async fn restore_shared(
     let scratch = crate::checkpoint::scratch_dir(&state.sessions_dir);
     match rebuild(&worktree, &owner, &scratch).await {
         Ok(Restored::Released) => mark_released(state, &owner).await,
+        Ok(Restored::Unrestored(unapplied)) => {
+            if let Some(entry) = state.sessions.lock().await.get_mut(session_id) {
+                entry.pending_worktree_unrestored = Some(unapplied);
+            }
+        }
         Ok(restored) => {
             tracing::info!(%session_id, %owner, path = %worktree.path.display(), ?restored, "rebuilt the worktree a resuming session shares");
         }
@@ -662,7 +683,7 @@ pub(crate) async fn mark_released(state: &crate::state::SharedState, session_id:
     };
     worktree.released = true;
     tracing::info!(%session_id, path = %worktree.path.display(), "a person unlocked the session's worktree; it is no longer managed");
-    crate::transcript::record_worktree_released(state, session_id).await;
+    crate::session_file::record_worktree_released(state, session_id).await;
 }
 
 /// git lists a worktree by its canonical path, and a removed tree's own path no
@@ -810,7 +831,7 @@ pub(crate) fn failure_of(
 ) -> Option<String> {
     let said = match ran {
         Ok(output) if output.status.success() => return None,
-        Ok(output) => String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        Ok(output) => crate::redact::child_stderr(&output.stderr),
         Err(error) => error.to_string(),
     };
     Some(format!("git {step} at {}: {said}", path.display()))
@@ -1047,6 +1068,53 @@ mod removal_tests {
             lock_of(&worktree).await,
             Some(Lock::Locked(lock_reason("s")))
         );
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_the_rebuilt_tree_cannot_take_is_reported_with_the_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let made = create(&repository(tmp.path()), &tmp.path().join("trees"), false)
+            .await
+            .unwrap();
+        name_lock(&made, "s").await;
+        let main = &made.main_checkout;
+        let tree = git_lines(main, &["rev-parse", "HEAD^{tree}"])
+            .await
+            .and_then(|lines| lines.into_iter().next())
+            .unwrap();
+        let commit = |args: &[&str]| {
+            let mut full = vec!["commit-tree", tree.as_str(), "-m", "x"];
+            full.extend_from_slice(args);
+            let lines = crate::testing::fixture_git(main)
+                .args(full)
+                .output()
+                .unwrap()
+                .stdout;
+            String::from_utf8(lines).unwrap().trim().to_owned()
+        };
+        let unrelated_base = commit(&[]);
+        let snapshot = commit(&["-p", &unrelated_base]);
+        git(
+            main,
+            &[
+                "update-ref",
+                &crate::worktree_removal::archive_ref("s"),
+                &snapshot,
+            ],
+        );
+        let path = made.path.to_str().unwrap();
+        git(main, &["worktree", "unlock", path]);
+        git(main, &["worktree", "remove", path]);
+
+        let restored = recreate(&made, "s", &tmp.path().join("scratch"))
+            .await
+            .unwrap();
+
+        assert!(
+            matches!(&restored, Restored::Unrestored(unapplied) if unapplied.why.contains(&unrelated_base)),
+            "{restored:?}"
+        );
+        assert!(made.path.exists(), "the tree is rebuilt all the same");
     }
 
     #[tokio::test]

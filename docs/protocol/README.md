@@ -1,26 +1,38 @@
 # The Uniji protocol
 
 The Uniji protocol is spoken between a server that keeps coding-agent
-sessions and every client that connects to it. This directory is its
-normative specification.
+sessions and every client that connects to it. It is built on the
+[Agent Client Protocol](https://agentclientprotocol.com) (ACP), which
+standardizes communication between code editors and coding agents, local or
+remote: the Uniji protocol is ACP version 2 with extensions. ACP is its
+foundation for four reasons:
 
-**This specification is a draft.** Its version is 0.1.0, and while it is 0.x
-any surface may break when the minor moves
-([extensibility.md](./extensibility.md#capabilities-and-unijis-version)).
+- **One vocabulary for many agents.** ACP has done the deep work of describing
+  what different agents do in the same terms. A server that puts several agents
+  behind one wire needs exactly that.
+- **Agents already speak it.** What an agent reports can reach a client in the
+  terms it was reported in, with Uniji's additions beside it.
+- **Open to existing clients and readers.** A client that knows only ACP is
+  served, and a reader who knows ACP already knows most of these pages.
+- **Room to grow.** ACP sets aside names and `_meta` for extensions, so Uniji
+  adds what it needs inside ACP's own rules, and takes up ACP's new features as
+  they arrive.
+
+This directory is the protocol's normative specification. **It is a draft.**
+Its version is 0.1.0, and while it is 0.x any surface may break when the minor
+moves ([extensibility.md](./extensibility.md#capabilities-and-unijis-version)).
 [CHANGELOG.md](./CHANGELOG.md) lists each break and addition by version.
 
 ## Built on ACP
 
-The [Agent Client Protocol](https://agentclientprotocol.com) (ACP)
-standardizes communication between code editors and coding agents, local or
-remote. Its [introduction](https://agentclientprotocol.com/get-started/introduction)
+ACP's [introduction](https://agentclientprotocol.com/get-started/introduction)
 and [overview](https://agentclientprotocol.com/protocol/v2/overview) say what it
 covers, and these pages do not repeat them.
 
-The Uniji protocol is ACP version 2 with extensions. A server plays ACP's
-agent role towards every client. By default it keeps ACP's methods, types and
-names, and adds its own in the places ACP leaves for extensions:
-`_sh.uniji/<name>` methods and values, and `sh.uniji/<name>` keys in `_meta`.
+A server plays ACP's agent role towards every client. By default it keeps
+ACP's methods, types and names, and adds its own in the places ACP leaves for
+extensions: `_sh.uniji/<name>` methods and values, and `sh.uniji/<name>` keys in
+`_meta`.
 
 ```mermaid
 flowchart LR
@@ -40,19 +52,6 @@ An agent server keeps coding-agent sessions and serves them to clients. Towards
 its agents it is an ACP client, or speaks another protocol; towards
 its clients it speaks the Uniji protocol, which is all these pages specify. The
 parts behind the server are in [overview.md](./overview.md#topology).
-
-ACP is the foundation for four reasons:
-
-- **One vocabulary for many agents.** ACP has done the deep work of describing
-  what different agents do in the same terms. A server that puts several agents
-  behind one wire needs exactly that.
-- **Agents already speak it.** What an agent reports can reach a client in the
-  terms it was reported in, with Uniji's additions beside it.
-- **Open to existing clients and readers.** A client that knows only ACP is
-  served, and a reader who knows ACP already knows most of these pages.
-- **Room to grow.** ACP sets aside names and `_meta` for extensions, so Uniji
-  adds what it needs inside ACP's own rules, and takes up ACP's new features as
-  they arrive.
 
 ACP is specified for one client and one agent, and a Uniji server has several
 of each. [overview.md](./overview.md#what-uniji-adds) says what the protocol
@@ -95,8 +94,9 @@ What differs for such a client:
   `session/resume` names them again.
 - **A cancel stops one turn.** Prompts queued behind it still run
   ([D2](./departures.md#d2)).
-- **It cannot log in.** `auth/*` is not served: the server owns the logins its
-  agents run under ([accounts.md](./accounts.md)).
+- **It cannot log in.** ACP's `auth/*` is not served, since it names no agent and a
+  server runs several. A Uniji client signs an agent in through
+  `_sh.uniji/auth/login` ([accounts.md](./accounts.md#an-agents-sign-in)).
 - **ACP v1 is not served.** A server speaks v2 alone, as the schema version
   [overview.md](./overview.md#the-uniji-protocol-and-acp) pins, and answers an
   `initialize` below 2 with `-32022`
@@ -115,6 +115,31 @@ For the payloads, the list is complete: every canonical frame of a method ACP
 names is validated against ACP's schema, and a mismatch fails the checks unless
 it is that one ([schema.md](./schema.md#how-it-is-kept-current)). The
 envelope is outside that check.
+
+## Reading order
+
+A reader new to ACP reads the pages in this order:
+
+1. ACP's [introduction](https://agentclientprotocol.com/get-started/introduction)
+   and [overview](https://agentclientprotocol.com/protocol/v2/overview): what a
+   client, an agent and a session are, and how a JSON-RPC message travels.
+2. [Overview](./overview.md): the roles, and what Uniji adds to ACP for several
+   clients on one server.
+3. [Glossary](./glossary.md): the words the pages use in a sense of their own.
+4. [A worked session](./worked-session.md): one session's frames, from
+   `initialize` to the end of its first turn.
+5. [Transports](./transports.md) and [Initialization](./initialization.md): how
+   a connection opens and what it agrees.
+6. [Session setup](./session-setup.md) and [Session state](./session-state.md):
+   the sessions, and the row the list holds for each.
+7. [Prompt turn](./prompt-turn.md), [Transcript](./transcript.md) and
+   [Subscriptions](./subscriptions.md): a turn, what it records, and how a
+   client follows it.
+8. [Permissions](./permissions.md), then the remaining pages as a client needs
+   them, from the tables below.
+
+A reader who knows ACP starts at [If you know ACP](#if-you-know-acp) and
+[ACP, method by method](./superset.md).
 
 ## Two layers
 
@@ -135,6 +160,8 @@ behaviour, the page is.
 | Page | Concern |
 | --- | --- |
 | [Overview](./overview.md) | Roles, the topology, what Uniji adds to ACP and for what need |
+| [Glossary](./glossary.md) | The words the pages use in a sense of their own |
+| [A worked session](./worked-session.md) | One session's frames, from `initialize` to the end of its first turn |
 | [Conformance](./conformance.md) | What a server MUST serve, send and keep, what it may leave out, and whether a memory-only server conforms |
 | [Changelog](./CHANGELOG.md) | Each break and addition, by protocol version |
 
@@ -178,14 +205,15 @@ behaviour, the page is.
 | [Permissions](./permissions.md) | A permission raised to every connection, answered by the first |
 | [Elicitation](./elicitation.md) | An agent's form elicitation raised to every connection, answered by the first |
 | [Config options](./session-config-options.md) | The agent's own options, relayed |
-| [Accounts](./accounts.md) | The login a session runs under, and its plan's usage windows |
+| [Accounts](./accounts.md) | The login a session runs under, its plan's usage windows, and signing an agent in and out |
+| [Servers](./servers.md) | The servers whose sessions one serves beside its own, and whether it reaches each |
 | [Directories](./directories.md) | `_sh.uniji/directory/list` |
 
 ### Reference
 
 | Page | Concern |
 | --- | --- |
-| [ACP, method by method](./superset.md) | What becomes of each part of ACP v2, and every addition with its gate |
+| [ACP, method by method](./superset.md) | What becomes of each part of ACP v2, every method with its gate and what a client gets without it, and every addition |
 | [Schema](./schema.md) | The generated JSON Schema: what it covers and how it is kept current |
 | [Departures from ACP](./departures.md) | Every deliberate departure from ACP, and why each stands |
 
@@ -209,9 +237,5 @@ honours it yet. Where a server's shortfall is one a client meets, the page says
 so in a note, naming no server:
 
 > **Divergence.** What such a server does instead.
-
-**Words.** What a server starts sessions on is an **agent**: the program it
-speaks ACP to, or another protocol, with the coding agent and model behind it. What a session is doing is its **session state**; the list of sessions is
-**sessions**.
 
 **Examples.** JSON examples are illustrative and abbreviated.

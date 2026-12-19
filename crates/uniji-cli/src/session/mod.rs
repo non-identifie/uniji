@@ -3,6 +3,7 @@
 
 mod act;
 mod caller;
+pub(crate) mod later;
 mod start;
 mod tail;
 mod wait;
@@ -33,6 +34,27 @@ use crate::document;
 use crate::exit::{ExitKind, Failure, classify};
 use crate::print::{await_response, refusal};
 use crate::terminal::neutralize;
+
+/// What a `uniji session` verb reads from its process, passed in so a test can run the
+/// verb in-process against a daemon of its own.
+pub struct SessionContext<'a> {
+    /// The instance whose daemon the verb talks to.
+    pub instance: &'a uniji_config::Instance,
+    /// What `session start` asks of the daemon; `None` is what the configuration declares.
+    pub wanted: Option<&'a uniji_client::daemon::Wanted>,
+    /// The process environment, as the calling session is found in it.
+    pub env: Env<'a>,
+    /// The directory `session start` defaults `--cwd` to.
+    pub cwd: &'a Path,
+}
+
+impl std::fmt::Debug for SessionContext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionContext")
+            .field("cwd", &self.cwd)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Which session a verb acts on.
 #[derive(Debug, Clone, PartialEq, Eq)]

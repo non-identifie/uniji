@@ -11,6 +11,7 @@ mod support;
 use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::AtomicUsize;
@@ -134,17 +135,25 @@ impl Terminal {
     }
 
     fn uniji_tui(&self, home: &Path) -> Client {
-        let config = home.join("config").join("uniji");
-        std::fs::create_dir_all(&config).expect("a config dir");
-        std::fs::write(
-            config.join("config.toml"),
-            format!("[agents.default]\ncommand = \"{ADAPTER_COMMAND}\"\n"),
-        )
-        .expect("writes the config");
+        let config = format!("[agents.default]\ncommand = \"{ADAPTER_COMMAND}\"\n");
+        self.uniji_tui_with(home, &config, &[])
+    }
+
+    fn uniji_tui_with(&self, home: &Path, config: &str, args: &[&str]) -> Client {
+        let dir = home.join("config").join("uniji");
+        std::fs::create_dir_all(&dir).expect("a config dir");
+        std::fs::write(dir.join("config.toml"), config).expect("writes the config");
+        let path = format!(
+            "{}:{}",
+            home.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
         Command::new(env!("CARGO_BIN_EXE_uniji"))
             .arg("--data-dir")
             .arg(home.join("data"))
+            .args(args)
             .current_dir(home)
+            .env("PATH", path)
             .env("HOME", home)
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env_remove("UNIJI_INSTANCE")
@@ -281,6 +290,140 @@ async fn bare_uniji_lists_the_daemons_sessions() {
 
     assert_eq!(status.code(), Some(0), "{:?}", terminal.drawn());
     assert_restored(&terminal);
+}
+
+/// The daemon a client started, stopped when the test ends.
+struct Started(Pid);
+
+impl Started {
+    async fn on(home: &Path) -> Self {
+        let socket = uniji_config::Instance::at(home.join("data")).socket();
+        let daemon = UnixStream::connect(&socket).await.expect("a daemon runs");
+        let pid = daemon.peer_cred().expect("its peer").pid().expect("a pid");
+        Self(Pid::from_raw(pid).expect("a process"))
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        let _ = kill_process(self.0, Signal::TERM);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bare_uniji_starts_a_daemon_when_nothing_listens() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let mut terminal = Terminal::open();
+
+    let mut client = terminal.uniji_tui(home.path());
+    terminal.await_drawn("quit", &mut client);
+    let _started = Started::on(home.path()).await;
+    terminal.await_drawn("1 agent", &mut client);
+
+    terminal.press(b"\x03");
+    let status = exited(&mut client).await;
+    assert_eq!(status.code(), Some(0), "{:?}", terminal.drawn());
+}
+
+/// An executable `name` in `home`'s `bin`, which leads the client's `PATH`.
+fn program(home: &Path, name: &str, script: &str) {
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).expect("a bin dir");
+    let path = bin.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).expect("writes the program");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("executable");
+}
+
+/// Two other servers, dialling either of which would run `ssh` a second time.
+const DECLARED: &str = "[sessions]\nserver = \"attic\"\n\
+    [servers.attic]\nkind = \"ssh\"\naddress = \"attic\"\n\
+    [servers.cellar]\nkind = \"ssh\"\naddress = \"cellar\"\n";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_is_reached_over_ssh_alone_and_with_no_configuration() {
+    let remote = tempfile::tempdir().expect("tempdir");
+    start_daemon_holding(remote.path(), "Over SSH").await;
+
+    for host in ["ssh://user@host:2222", "user@host", "server"] {
+        let home = tempfile::tempdir().expect("tempdir");
+        let seen = home.path().join("ssh-argv");
+        program(
+            home.path(),
+            "ssh",
+            &format!(
+                "printf '%s\\n' \"$*\" >> '{}'\nshift 4\nexec sh -c \"$*\"",
+                seen.display()
+            ),
+        );
+        program(
+            home.path(),
+            "uniji",
+            &format!(
+                "exec '{}' --data-dir '{}' \"$@\"",
+                env!("CARGO_BIN_EXE_uniji"),
+                remote.path().join("data").display()
+            ),
+        );
+        let mut terminal = Terminal::open();
+
+        let mut client = terminal.uniji_tui_with(home.path(), DECLARED, &["--server", host]);
+        terminal.await_drawn("Over SSH", &mut client);
+        terminal.press(b"\x03");
+        let status = exited(&mut client).await;
+
+        assert_eq!(status.code(), Some(0), "{:?}", terminal.drawn());
+        assert_eq!(
+            std::fs::read_to_string(&seen).expect("the fake ssh ran"),
+            format!("-T -o BatchMode=yes {host} uniji connect\n"),
+            "no other server is dialled"
+        );
+        assert!(
+            !home.path().join("data").join("uniji.sock").exists(),
+            "no local daemon is started"
+        );
+        let config = home.path().join("config").join("uniji");
+        assert_eq!(
+            std::fs::read_to_string(config.join("config.toml")).expect("reads"),
+            DECLARED
+        );
+        let kept: Vec<_> = std::fs::read_dir(&config)
+            .expect("lists")
+            .map(|entry| entry.expect("an entry").file_name())
+            .collect();
+        assert_eq!(kept, ["config.toml"], "no credential is kept");
+        assert!(!home.path().join("data").join("credentials.json").exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_cannot_be_reached_says_why_and_leaves_the_terminal_alone() {
+    for why in [
+        "ssh: Could not resolve hostname nowhere: nodename nor servname provided",
+        "Host key verification failed.",
+        "zsh:1: command not found: uniji",
+        "uniji: no daemon is running here",
+    ] {
+        let home = tempfile::tempdir().expect("tempdir");
+        program(
+            home.path(),
+            "ssh",
+            &format!("echo 'a banner' >&2\necho '{why}' >&2\nexit 255"),
+        );
+        let terminal = Terminal::open();
+
+        let mut client = terminal.uniji_tui_with(home.path(), "", &["--server", "nowhere"]);
+        let status = exited(&mut client).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let drawn = terminal.drawn();
+        assert_eq!(status.code(), Some(3), "{drawn:?}");
+        assert!(drawn.contains(why), "{drawn:?}");
+        assert!(
+            drawn.contains("uniji server list"),
+            "it may be a mistyped id: {drawn:?}"
+        );
+        assert!(!drawn.contains(ENTER_ALTERNATE_SCREEN), "{drawn:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

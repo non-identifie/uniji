@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `wire` is removed: its types are `uniji_protocol::daemon`, so a client reaches the daemon's
+  own methods without depending on it (**breaking**).
+- `SharedState::relays`: servers set there are relayed on every later connection, through
+  `uniji_client::hub`, beside the daemon's own sessions; a daemon relaying none serves as
+  before.
 - `_sh.uniji/self/attach`: a session hands the person a file, stored as the agent's own media
   and linked in an `agent_message` of its turn, and refused with a message naming why for a
   missing file, anything but a regular file, a file outside the browsable roots or one over

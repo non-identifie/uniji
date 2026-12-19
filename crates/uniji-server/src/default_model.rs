@@ -43,7 +43,17 @@ mod tests {
     #[test]
     fn each_default_family_cites_its_source_and_read_date() {
         let ids: Vec<_> = default_families().iter().map(|f| f.id.as_str()).collect();
-        assert_eq!(ids, ["claude-opus", "gpt-sol"]);
+        assert_eq!(
+            ids,
+            [
+                "claude-opus",
+                "gpt-sol",
+                "gemini-neon",
+                "mistral-large",
+                "qwen-max",
+                "muse-spark",
+            ]
+        );
         for family in default_families() {
             assert!(!family.source.is_empty(), "{}", family.id);
             assert_eq!(family.read.len(), 10, "{}: {}", family.id, family.read);

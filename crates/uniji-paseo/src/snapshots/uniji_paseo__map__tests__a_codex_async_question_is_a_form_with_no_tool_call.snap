@@ -1,0 +1,42 @@
+---
+source: crates/uniji-paseo/src/map.rs
+---
+{
+  "type": "object",
+  "properties": {
+    "q1": {
+      "type": "string",
+      "title": "Question 1",
+      "description": "Probe color",
+      "oneOf": [
+        {
+          "const": "red",
+          "title": "red"
+        },
+        {
+          "const": "blue",
+          "title": "blue"
+        }
+      ]
+    },
+    "q1_other": {
+      "type": "string",
+      "_meta": {
+        "sh.uniji/property": {
+          "freeTextFor": "q1"
+        }
+      }
+    }
+  },
+  "required": [
+    "q1"
+  ],
+  "_meta": {
+    "sh.uniji/form": {
+      "order": [
+        "q1",
+        "q1_other"
+      ]
+    }
+  }
+}

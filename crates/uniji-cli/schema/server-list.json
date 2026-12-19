@@ -32,6 +32,10 @@
         "off": {
           "type": "boolean"
         },
+        "relay": {
+          "description": "The daemon connects to it and serves its sessions.",
+          "type": "boolean"
+        },
         "credential": {
           "description": "A credential is kept; the secret itself is never printed.",
           "type": "boolean"
@@ -43,6 +47,7 @@
         "name",
         "address",
         "off",
+        "relay",
         "credential"
       ]
     },

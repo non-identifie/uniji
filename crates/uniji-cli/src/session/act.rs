@@ -48,7 +48,7 @@ pub async fn show(
             ("directory", super::directory(&row)),
             (
                 "scripted",
-                if uniji_daemon::wire::is_scripted(&row) {
+                if uniji_protocol::daemon::is_scripted(&row) {
                     "yes"
                 } else {
                     "no"

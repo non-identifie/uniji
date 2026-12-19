@@ -2,7 +2,8 @@
 //! relays an ACP agent: from the agent's `state_update` when it reports one,
 //! from its output and silence when it does not.
 //!
-//! docs/protocol/prompt-turn.md § A turn the agent starts on its own
+//! The protocol specification's *Prompt turn* page, § A turn the agent starts on its
+//! own, states the rules.
 
 use std::time::Duration;
 

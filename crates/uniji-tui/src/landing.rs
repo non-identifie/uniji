@@ -7,8 +7,8 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use crate::keymap::{self, Action};
-use crate::sessions::Reading;
-use crate::text::{cells, fit};
+use crate::sessions::{Reading, unapplied_words};
+use crate::text::{cells, fit, wrapped};
 use crate::theme::{self, Role, Scheme};
 
 /// The wordmark's terminal cut: a cell is two square pixels.
@@ -35,17 +35,25 @@ pub(crate) fn lines(
     area: Rect,
     version: Option<&str>,
     sweep: Option<usize>,
+    said: Option<&str>,
 ) -> Vec<Line<'static>> {
     let (width, height) = (usize::from(area.width), usize::from(area.height));
     let backends = inventory(reading, colour);
     let widest = backends.iter().map(Line::width).max().unwrap_or(0);
-    let mut lines = vec![
-        centred(
-            vec![Span::styled("No sessions", Role::Dim.style(colour))],
-            width,
-        ),
-        Line::default(),
-    ];
+    let mut lines = vec![centred(
+        vec![Span::styled("No sessions", Role::Dim.style(colour))],
+        width,
+    )];
+    let unapplied = unapplied_words(reading.unapplied).map(|words| (words, Role::Attention));
+    let said = said.map(|said| (said.to_string(), Role::Failure));
+    for (words, role) in [unapplied, said].into_iter().flatten() {
+        lines.extend(
+            wrapped(&words, width)
+                .into_iter()
+                .map(|line| centred(vec![Span::styled(line, role.style(colour))], width)),
+        );
+    }
+    lines.push(Line::default());
     let backends_at = width.saturating_sub(widest) / 2;
     lines.extend(
         backends
@@ -81,9 +89,8 @@ pub(crate) fn lines(
 /// Each backend in declared order, then any whose link went down before it
 /// answered, with its link state.
 fn inventory(reading: &Reading, colour: Scheme) -> Vec<Line<'static>> {
-    let never_answered = reading
-        .down
-        .iter()
+    let backends_down = || reading.down.iter().filter(|down| down.relayed.is_none());
+    let never_answered = backends_down()
         .filter(|down| {
             reading
                 .backends
@@ -97,7 +104,7 @@ fn inventory(reading: &Reading, colour: Scheme) -> Vec<Line<'static>> {
         .map(|backend| (&backend.id, Some(backend.adapters.len())))
         .chain(never_answered)
         .map(|(id, agents)| {
-            let down = reading.down.iter().find(|down| &down.backend == id);
+            let down = backends_down().find(|down| &down.backend == id);
             let (state, role) = match down {
                 None => ("live", Role::Added),
                 Some(down) if down.reconnecting => ("reconnecting", Role::Dim),

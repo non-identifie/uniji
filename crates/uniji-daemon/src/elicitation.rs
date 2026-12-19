@@ -1,10 +1,21 @@
-use agent_client_protocol::v1::schema::Meta;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use agent_client_protocol::v1::schema::{
+    CreateElicitationRequest, CreateElicitationResponse, Meta,
+};
 use serde_json::Value;
 use uniji_protocol::elicitation::{
-    ElicitationPropertySchema, ElicitationSchema, MultiSelectItems, free_text_for,
+    ElicitationCompleteNotification, ElicitationId, ElicitationPropertySchema,
+    ElicitationRequestedNotification, ElicitationSchema, MultiSelectItems, free_text_for,
     mark_free_text_for,
 };
+use uniji_protocol::event::Event;
+use uniji_protocol::session::SessionId;
 use uniji_server::air::AirName;
+
+use crate::agent_auth::Logins;
+use crate::state::SharedState;
 
 /// A form property the daemon cannot show; carries the offending property key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +151,106 @@ pub(crate) fn normalize(
 pub(crate) fn deadline_from_meta(meta: Option<&Meta>, now_ms: u64) -> Option<u64> {
     let ms = codex_meta(meta)?.get("autoResolutionMs")?.as_u64()?;
     Some(now_ms.saturating_add(ms))
+}
+
+/// `elicitation/create` with the order its form asks in, which ACP v1's schema
+/// type does not keep.
+#[derive(Debug, Clone)]
+pub(crate) struct OrderedForm {
+    pub(crate) request: CreateElicitationRequest,
+    pub(crate) order: Vec<String>,
+}
+
+impl agent_client_protocol::JsonRpcMessage for OrderedForm {
+    fn matches_method(method: &str) -> bool {
+        CreateElicitationRequest::matches_method(method)
+    }
+
+    fn method(&self) -> &str {
+        self.request.method()
+    }
+
+    fn to_untyped_message(
+        &self,
+    ) -> Result<agent_client_protocol::UntypedMessage, agent_client_protocol::Error> {
+        self.request.to_untyped_message()
+    }
+
+    fn parse_message(
+        method: &str,
+        params: &serde_json::Value,
+    ) -> Result<Self, agent_client_protocol::Error> {
+        let order = params
+            .pointer("/requestedSchema/properties")
+            .and_then(serde_json::Value::as_object)
+            .map(|properties| properties.keys().cloned().collect())
+            .unwrap_or_default();
+        Ok(Self {
+            request: CreateElicitationRequest::parse_message(method, params)?,
+            order,
+        })
+    }
+}
+
+impl agent_client_protocol::JsonRpcRequest for OrderedForm {
+    type Response = CreateElicitationResponse;
+}
+
+/// The URL elicitations an adapter's connection raised, by the agent's own id, until the agent
+/// completes them: `elicitation/complete` names the agent's id, and a client knows the daemon's.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct UrlAsks(Arc<Mutex<HashMap<String, (SessionId, ElicitationId)>>>);
+
+impl UrlAsks {
+    fn held(&self) -> MutexGuard<'_, HashMap<String, (SessionId, ElicitationId)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn raised(&self, agents: String, params: &ElicitationRequestedNotification) {
+        self.held().insert(
+            agents,
+            (params.session_id.clone(), params.elicitation_id.clone()),
+        );
+    }
+
+    fn complete(&self, agents: &str) -> Option<ElicitationCompleteNotification> {
+        let (session_id, elicitation_id) = self.held().remove(agents)?;
+        Some(ElicitationCompleteNotification {
+            session_id,
+            elicitation_id,
+        })
+    }
+}
+
+/// What an adapter's connection raises its agent's elicitations with.
+#[derive(Clone)]
+pub(crate) struct Eliciting {
+    pub(crate) state: Arc<SharedState>,
+    pub(crate) adapter: String,
+    pub(crate) urls: UrlAsks,
+    pub(crate) logins: Logins,
+}
+
+impl Eliciting {
+    pub(crate) fn new(state: Arc<SharedState>, adapter: String) -> Self {
+        Self {
+            state,
+            adapter,
+            urls: UrlAsks::default(),
+            logins: Logins::default(),
+        }
+    }
+
+    /// The agent's `elicitation/complete`, told under the daemon's id; one it never raised, or
+    /// already completed, tells nothing.
+    pub(crate) fn complete(&self, agents: &str) {
+        if self.logins.complete(agents) {
+            return;
+        }
+        if let Some(completed) = self.urls.complete(agents) {
+            self.state.publish(Event::ElicitationComplete(completed));
+        }
+    }
 }
 
 #[cfg(test)]

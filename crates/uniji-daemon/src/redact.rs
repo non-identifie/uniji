@@ -1,5 +1,5 @@
-//! What the daemon blanks out of an adapter's own text before passing it on: tokens whose
-//! vendor prefix names them as credentials, and nothing else.
+//! What the daemon blanks out of a child process's own text before passing it on: tokens
+//! whose vendor prefix names them as credentials, and nothing else.
 
 use std::sync::OnceLock;
 
@@ -56,6 +56,11 @@ static INSTALLED: OnceLock<Redactor> = OnceLock::new();
 /// The process's redactor: the one [`install`] chose, or else the vendor tokens.
 pub(crate) fn redactor() -> &'static Redactor {
     INSTALLED.get_or_init(Redactor::vendor_tokens)
+}
+
+/// A child's stderr as text to hand on: lossy UTF-8, trimmed, through [`redactor`].
+pub(crate) fn child_stderr(stderr: &[u8]) -> String {
+    redactor().redact(String::from_utf8_lossy(stderr).trim())
 }
 
 /// Installs `redactor` for the process unless one is already in use; the one in use is kept.
@@ -117,6 +122,32 @@ mod tests {
         ] {
             assert_eq!(on().redact(clean), clean);
         }
+    }
+
+    #[test]
+    fn a_token_in_child_stderr_reads_redacted() {
+        let stderr =
+            b"fatal: unable to access 'https://x:ghp_0123456789abcdefghijABCDEF@github.com/o/r/'\n";
+        assert_eq!(
+            child_stderr(stderr),
+            "fatal: unable to access 'https://x:[redacted]@github.com/o/r/'"
+        );
+    }
+
+    #[test]
+    fn a_failed_git_step_reports_its_stderr_redacted() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let failed = std::process::Output {
+            status: std::process::ExitStatus::from_raw(128 << 8),
+            stdout: Vec::new(),
+            stderr: b"fatal: could not read from https://x:ghp_0123456789abcdefghijABCDEF@h/r"
+                .to_vec(),
+        };
+        let said = crate::worktree::failure_of("fetch", std::path::Path::new("/r"), Ok(failed));
+        assert_eq!(
+            said.as_deref(),
+            Some("git fetch at /r: fatal: could not read from https://x:[redacted]@h/r")
+        );
     }
 
     #[test]

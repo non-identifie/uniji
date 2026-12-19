@@ -110,6 +110,10 @@ impl<X> Transcript<X> {
         self.folded_through = None;
     }
 
+    fn entry_mut(&mut self, id: EntryId) -> Option<&mut TranscriptEntry> {
+        self.entries.iter_mut().rev().find(|entry| entry.id == id)
+    }
+
     fn mint(&mut self, origin: Origin) -> Seq {
         self.seq += 1;
         if let Some(upstream_seq) = origin.seq {
@@ -212,12 +216,7 @@ impl<X: Send> TranscriptSink for Sink<'_, X> {
     async fn append(&self, entry_id: EntryId, chunk: serde_json::Value) {
         let mut held = self.transcript.lock().await;
         let at = self.at();
-        let Some(target) = held
-            .entries
-            .iter_mut()
-            .rev()
-            .find(|entry| entry.id == entry_id)
-        else {
+        let Some(target) = held.entry_mut(entry_id) else {
             tracing::warn!(session_id = %self.session_id, entry_id, "dropping a continuation of no held entry");
             return;
         };
@@ -245,12 +244,7 @@ impl<X: Send> TranscriptSink for Sink<'_, X> {
     async fn update(&self, entry_id: EntryId, body: EntryBody) {
         let mut held = self.transcript.lock().await;
         let at = self.at();
-        let Some(target) = held
-            .entries
-            .iter_mut()
-            .rev()
-            .find(|entry| entry.id == entry_id)
-        else {
+        let Some(target) = held.entry_mut(entry_id) else {
             tracing::warn!(session_id = %self.session_id, entry_id, "dropping an update of no held entry");
             return;
         };

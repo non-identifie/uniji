@@ -34,6 +34,14 @@ fn adapter(id: &str) -> AdvertisedAgent {
     }
 }
 
+/// [`adapter`] as a client reads it, on the backend the translator is.
+fn served_adapter(id: &str) -> AdvertisedAgent {
+    AdvertisedAgent {
+        backend: Some("uniji-hydra".to_string()),
+        ..adapter(id)
+    }
+}
+
 async fn advertised(hydra: &FakeHydra) -> Vec<AdvertisedAgent> {
     let hub = Hub::connect(&hydra.url, TOKEN).await.expect("connects");
     let mut client = served(hub).await;
@@ -62,7 +70,7 @@ async fn only_an_installed_or_locally_declared_lazy_agent_is_an_adapter() {
 
     assert_eq!(
         advertised(&hydra).await,
-        vec![adapter("claude-acp"), adapter("my-uvx-agent")]
+        vec![served_adapter("claude-acp"), served_adapter("my-uvx-agent")]
     );
 }
 
@@ -110,7 +118,7 @@ async fn an_uninstalled_default_agent_is_advertised_since_hydra_installs_it_on_f
     hydra.put_agents(vec![agent("amp-acp", "no"), agent("claude-acp", "no")]);
     hydra.set_default_agent("claude-acp");
 
-    assert_eq!(advertised(&hydra).await, vec![adapter("claude-acp")]);
+    assert_eq!(advertised(&hydra).await, vec![served_adapter("claude-acp")]);
 }
 
 #[tokio::test]
@@ -124,7 +132,7 @@ async fn an_uninstalled_agent_a_session_runs_on_is_advertised() {
         "updatedAt": "2026-10-16T18:01:23.000Z",
     }));
 
-    assert_eq!(advertised(&hydra).await, vec![adapter("codex-acp")]);
+    assert_eq!(advertised(&hydra).await, vec![served_adapter("codex-acp")]);
 }
 
 #[tokio::test]
@@ -185,6 +193,6 @@ async fn adapter_list_reads_the_agents_again_on_an_open_connection() {
 
     assert_eq!(
         listed.agents,
-        vec![adapter("claude-acp"), adapter("codex-acp")]
+        vec![served_adapter("claude-acp"), served_adapter("codex-acp")]
     );
 }

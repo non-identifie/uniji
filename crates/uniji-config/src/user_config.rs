@@ -10,7 +10,7 @@
 //! defaults, because the operator asked for something specific and silently
 //! not doing it is worse than stopping.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -41,15 +41,33 @@ pub struct UserAdapter {
     /// What differs for a session nobody watches until it needs a person.
     #[serde(default)]
     pub unattended: Unattended,
-    /// Sets `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=true` in the agent's
-    /// environment, so claude-agent-acp suggests a next prompt even while the
-    /// account nears its rate limit. Other agents ignore the variable.
-    #[serde(default = "on")]
-    #[schemars(extend("x-read-by" = "daemon", "x-experimental" = true))]
-    pub force_prompt_suggestions: bool,
+    /// What only claude-agent-acp reads.
+    #[serde(default)]
+    pub claude_agent_acp: ClaudeAgentAcp,
     #[serde(flatten, skip_serializing)]
     #[schemars(skip)]
     unknown: BTreeMap<String, toml::Value>,
+}
+
+/// `[agents.<id>.claude-agent-acp]`: the keys only claude-agent-acp reads.
+/// Refuses an unknown key.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ClaudeAgentAcp {
+    /// Sets `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=true` in the agent's
+    /// environment, so it suggests a next prompt even while the account nears
+    /// its rate limit.
+    #[serde(default = "on")]
+    #[schemars(extend("x-read-by" = "daemon"))]
+    pub force_prompt_suggestions: bool,
+}
+
+impl Default for ClaudeAgentAcp {
+    fn default() -> Self {
+        Self {
+            force_prompt_suggestions: true,
+        }
+    }
 }
 
 /// `[agents.<id>.unattended]`: an agent's settings for its unattended sessions.
@@ -78,6 +96,12 @@ pub struct Sessions {
     #[serde(default, rename = "server")]
     #[schemars(extend("x-read-by" = "client"))]
     pub backend: Option<String>,
+    /// The absolute paths every session's agent may work in beyond its working
+    /// directory, before any a client names. An agent that takes no such roots
+    /// is not handed them.
+    #[serde(default)]
+    #[schemars(extend("x-read-by" = "daemon"))]
+    pub directories: Vec<PathBuf>,
     #[serde(flatten, skip_serializing)]
     #[schemars(skip)]
     unknown: BTreeMap<String, toml::Value>,
@@ -132,13 +156,13 @@ fn an_hour() -> u64 {
     60
 }
 
-/// `[redaction]`: what the daemon blanks out of an agent's own text.
+/// `[redaction]`: what the daemon blanks out of a child process's own text.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub struct Redaction {
     /// Whether the daemon blanks tokens a vendor prefix marks as credentials (`sk-`,
-    /// `ghp_`, `github_pat_`, `xoxb-`, `AKIA`, `AIza`, JWTs) out of agent stderr before
-    /// any client or log sees it. Nothing else is touched; `false` passes stderr through.
+    /// `ghp_`, `github_pat_`, `xoxb-`, `AKIA`, `AIza`, JWTs) out of agent and git stderr
+    /// before any client or log sees it. Nothing else is touched; `false` passes stderr through.
     #[serde(default = "on", rename = "agent-stderr")]
     #[schemars(extend("x-read-by" = "daemon"))]
     pub adapter_stderr: bool,
@@ -160,31 +184,35 @@ fn on() -> bool {
     true
 }
 
-/// One of the MCP servers the daemon hands a session, under `[tools.<server>]`,
-/// keyed by the server's name.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub struct UserTool {
-    /// Turns the server off: no session is handed it, and the daemon does not
-    /// advertise what it serves.
-    #[serde(default)]
-    #[schemars(extend("x-read-by" = "daemon"))]
-    pub off: bool,
-    #[serde(flatten, skip_serializing)]
-    #[schemars(skip)]
-    unknown: BTreeMap<String, toml::Value>,
-}
-
 /// `[listener]`: serving the Uniji protocol over WebSocket.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub struct Listener {
     /// Where the daemon serves the Uniji protocol over WebSocket, as `PORT` or
-    /// `HOST:PORT`; a bare port binds loopback only. Absent, there is no
-    /// listener. `--listen` wins over it.
+    /// `ADDR:PORT` with an IP address, not a hostname; a bare port binds
+    /// loopback only. Absent, there is no listener. `--listen` wins over it.
     #[serde(default)]
     #[schemars(extend("x-read-by" = "daemon"))]
     pub address: Option<String>,
+    #[serde(flatten, skip_serializing)]
+    #[schemars(skip)]
+    unknown: BTreeMap<String, toml::Value>,
+}
+
+/// `[opentunnel]`: reaching the daemon off the tailnet through a relay it does not run.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub struct OpenTunnel {
+    /// Serves the daemon through a tunnel relay at a `wss://` address, which `uniji
+    /// pair` with no address prints a code for. Off by default: turning it on puts the
+    /// pairing endpoint on the internet, behind its per-source throttle.
+    #[serde(default)]
+    #[schemars(extend("x-read-by" = "daemon"))]
+    pub on: bool,
+    /// The tunnel server's base URL, `https://opentunnel.xyz` when absent.
+    #[serde(default)]
+    #[schemars(extend("x-read-by" = "daemon"))]
+    pub server: Option<String>,
     #[serde(flatten, skip_serializing)]
     #[schemars(skip)]
     unknown: BTreeMap<String, toml::Value>,
@@ -213,6 +241,9 @@ pub struct UserConfig {
     /// Serving the Uniji protocol over WebSocket.
     #[serde(default)]
     pub listener: Listener,
+    /// Reaching the daemon off the tailnet through a relay.
+    #[serde(default)]
+    pub opentunnel: OpenTunnel,
     /// What the daemon blanks out of an agent's own text.
     #[serde(default)]
     pub redaction: Redaction,
@@ -223,14 +254,73 @@ pub struct UserConfig {
     /// How the terminal client draws.
     #[serde(default)]
     pub terminal: crate::Terminal,
-    /// The built-in MCP servers, one `[tools.<server>]` table each. Every
-    /// server is on unless its table turns it off.
+    /// The MCP servers the daemon hands every session, one `[tools.<server>]`
+    /// table each. Every server is on unless its table turns it off.
     #[serde(default)]
     #[schemars(extend("x-entry" = "server"))]
-    pub tools: BTreeMap<String, UserTool>,
+    pub tools: BTreeMap<String, crate::UserTool>,
     #[serde(flatten, skip_serializing)]
     #[schemars(skip)]
     unknown: BTreeMap<String, toml::Value>,
+}
+
+/// The keys only one kind of agent reads, with the sub-table each belongs in.
+const AGENT_KEYS: [(&str, &str); 1] = [("force-prompt-suggestions", "claude-agent-acp")];
+
+/// The keys only one kind of server reads, with the sub-table each belongs in.
+const SERVER_KEYS: [(&str, &str); 2] = [("command", "ssh"), ("instance", "ssh")];
+
+/// Refuses a kind-specific key left in `table` itself, where the parse kept it as unknown.
+fn refuse_kind_specific(
+    path: &Path,
+    table: &str,
+    unknown: &BTreeMap<String, toml::Value>,
+    keys: &[(&str, &str)],
+) -> Result<(), UserConfigError> {
+    match keys.iter().find(|(key, _)| unknown.contains_key(*key)) {
+        Some((key, kind)) => Err(UserConfigError::KindSpecificKey {
+            path: path.to_path_buf(),
+            key: format!("{table}.{key}"),
+            table: format!("{table}.{kind}"),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// The name every daemon lists itself under, so no relayed server may take it.
+const DAEMONS_OWN_ID: &str = "uniji-daemon";
+
+fn refuse_relay(
+    path: &Path,
+    id: &str,
+    backend: &crate::UserBackend,
+) -> Result<(), UserConfigError> {
+    if [crate::BackendKind::UNIJI, crate::BackendKind::SSH].contains(&backend.kind) {
+        return Err(UserConfigError::RelayOfKind {
+            path: path.to_path_buf(),
+            id: id.to_string(),
+            kind: backend.kind.clone(),
+        });
+    }
+    if id == DAEMONS_OWN_ID {
+        return Err(UserConfigError::RelayUnderDaemonsId {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+/// `id` as a dotted TOML path writes it: bare when it can be, else quoted.
+fn key_segment(id: &str) -> String {
+    let bare = !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if bare {
+        id.to_string()
+    } else {
+        toml::Value::String(id.to_string()).to_string()
+    }
 }
 
 /// How a key the configuration renamed is written now, or `None` for any other key.
@@ -318,7 +408,8 @@ pub enum UserConfigError {
         /// The declared ids.
         ids: Vec<String>,
     },
-    /// A browsable root that is not an absolute path.
+    /// A root under `files.roots` or `sessions.directories` that is not an
+    /// absolute path.
     ///
     /// Refused rather than resolved against the daemon's working directory: a
     /// relative root means something different depending on where the daemon
@@ -327,10 +418,12 @@ pub enum UserConfigError {
     RelativeRoot {
         /// The configuration file.
         path: PathBuf,
+        /// The key that lists the root.
+        key: &'static str,
         /// The root as written.
         root: PathBuf,
     },
-    /// `listener.address` is neither `PORT` nor `HOST:PORT`.
+    /// `listener.address` is neither `PORT` nor `ADDR:PORT`.
     ListenerAddress {
         /// The configuration file.
         path: PathBuf,
@@ -345,6 +438,57 @@ pub enum UserConfigError {
         id: String,
         /// The field that is empty.
         field: &'static str,
+    },
+    /// A server's id carries [`crate::SERVER_NAME_SEPARATOR`], which ends the prefix of a name
+    /// the hub relays.
+    BackendIdCarriesSeparator {
+        /// The configuration file.
+        path: PathBuf,
+        /// The backend's id.
+        id: String,
+    },
+    /// A key only one kind of agent or server reads, outside that kind's sub-table.
+    KindSpecificKey {
+        /// The configuration file.
+        path: PathBuf,
+        /// The key as written, by dotted path.
+        key: String,
+        /// The sub-table it belongs in, by dotted path.
+        table: String,
+    },
+    /// A server carries the sub-table of a kind it is not.
+    SubTableOfAnotherKind {
+        /// The configuration file.
+        path: PathBuf,
+        /// The server's id.
+        id: String,
+        /// The server's kind.
+        kind: crate::BackendKind,
+        /// The sub-table's kind.
+        table: crate::BackendKind,
+    },
+    /// `relay = true` on a server of a kind the daemon does not relay.
+    RelayOfKind {
+        /// The configuration file.
+        path: PathBuf,
+        /// The server's id.
+        id: String,
+        /// The server's kind.
+        kind: crate::BackendKind,
+    },
+    /// `relay = true` on a server declared under the id the daemon lists itself as.
+    RelayUnderDaemonsId {
+        /// The configuration file.
+        path: PathBuf,
+    },
+    /// A `[tools.<name>]` table declares no server an agent can be handed.
+    ToolServer {
+        /// The configuration file.
+        path: PathBuf,
+        /// The table's name.
+        name: String,
+        /// What is wrong with it.
+        problem: crate::ToolServerError,
     },
     /// The declared adapters fail a rule every adapter set obeys; see
     /// [`crate::CatalogError`].
@@ -378,9 +522,10 @@ impl fmt::Display for UserConfigError {
             }
             Self::IdCarriesSeparator { path, id } => write!(
                 f,
-                "{}: agent id {id:?} must not contain {:?}",
+                "{}: agent id {id:?} must not contain {:?} or {:?}",
                 path.display(),
-                crate::ADAPTER_ID_SEPARATOR
+                crate::ADAPTER_ID_SEPARATOR,
+                crate::SERVER_NAME_SEPARATOR
             ),
             Self::UnknownDefault { path, id } => write!(
                 f,
@@ -394,9 +539,9 @@ impl fmt::Display for UserConfigError {
                 ids.len(),
                 ids.join(", ")
             ),
-            Self::RelativeRoot { path, root } => write!(
+            Self::RelativeRoot { path, key, root } => write!(
                 f,
-                "{}: files.roots entry {:?} must be an absolute path",
+                "{}: {key} entry {:?} must be an absolute path",
                 path.display(),
                 root.display().to_string()
             ),
@@ -406,6 +551,44 @@ impl fmt::Display for UserConfigError {
             Self::EmptyBackendField { path, id, field } => {
                 write!(f, "{}: server {id:?} has an empty {field}", path.display())
             }
+            Self::BackendIdCarriesSeparator { path, id } => write!(
+                f,
+                "{}: server id {id:?} must not contain {:?}",
+                path.display(),
+                crate::SERVER_NAME_SEPARATOR
+            ),
+            Self::KindSpecificKey { path, key, table } => write!(
+                f,
+                "{}: {key} is read only under [{table}]: move it there",
+                path.display()
+            ),
+            Self::SubTableOfAnotherKind {
+                path,
+                id,
+                kind,
+                table,
+            } => write!(
+                f,
+                "{}: server {id:?} is of kind {kind}, and [servers.{}.{table}] is read only on kind {table}",
+                path.display(),
+                key_segment(id)
+            ),
+            Self::RelayOfKind { path, id, kind } => write!(
+                f,
+                "{}: the daemon does not relay a {kind} server: remove `relay` from [servers.{}]",
+                path.display(),
+                key_segment(id)
+            ),
+            Self::RelayUnderDaemonsId { path } => write!(
+                f,
+                "{}: [servers.{DAEMONS_OWN_ID}] takes the id the daemon lists itself under: relay it under another id",
+                path.display()
+            ),
+            Self::ToolServer {
+                path,
+                name,
+                problem,
+            } => write!(f, "{}: tool server {name:?} {problem}", path.display()),
             Self::Catalog(err) => write!(f, "{err}"),
             Self::Overridden(err) => write!(
                 f,
@@ -521,9 +704,15 @@ impl UserConfig {
         keys.extend(under("files", &self.files.unknown));
         keys.extend(under("worktrees", &self.worktrees.unknown));
         keys.extend(under("listener", &self.listener.unknown));
+        keys.extend(under("opentunnel", &self.opentunnel.unknown));
         keys.extend(under("redaction", &self.redaction.unknown));
         for (id, backend) in &self.backends {
-            keys.extend(under(&format!("servers.{id}"), &backend.unknown));
+            let own_table = format!("servers.{id}.{}", backend.kind);
+            keys.extend(
+                under(&format!("servers.{id}"), &backend.unknown)
+                    .into_iter()
+                    .filter(|key| *key != own_table),
+            );
         }
         keys.extend(under("terminal", &self.terminal.unknown));
         for (server, tool) in &self.tools {
@@ -569,18 +758,8 @@ impl UserConfig {
     pub fn forcing_prompt_suggestions(&self) -> Vec<String> {
         self.adapters
             .iter()
-            .filter(|(_, adapter)| adapter.force_prompt_suggestions)
+            .filter(|(_, adapter)| adapter.claude_agent_acp.force_prompt_suggestions)
             .map(|(id, _)| id.clone())
-            .collect()
-    }
-
-    /// The names of the built-in servers the file turns off.
-    #[must_use]
-    pub fn tools_off(&self) -> BTreeSet<String> {
-        self.tools
-            .iter()
-            .filter(|(_, tool)| tool.off)
-            .map(|(server, _)| server.clone())
             .collect()
     }
 
@@ -590,7 +769,9 @@ impl UserConfig {
         self.sessions.adapter.is_none()
             && self.adapters.is_empty()
             && self.files.roots.is_empty()
+            && self.sessions.directories.is_empty()
             && self.listener.address.is_none()
+            && self.opentunnel == OpenTunnel::default()
             && self.redaction.adapter_stderr
             && self.sessions.backend.is_none()
             && self.backends.is_empty()
@@ -603,7 +784,7 @@ impl UserConfig {
     ///
     /// # Errors
     ///
-    /// Fails when `listener.address` is neither a port nor `HOST:PORT`.
+    /// Fails when `listener.address` is neither a port nor `ADDR:PORT`.
     pub fn listener_address(&self, path: &Path) -> Result<Option<SocketAddr>, UserConfigError> {
         self.listener
             .address
@@ -636,32 +817,73 @@ impl UserConfig {
                     });
                 }
             }
-            if id.contains(crate::ADAPTER_ID_SEPARATOR) {
+            if id.contains(crate::AGENT_ID_RESERVED) {
                 return Err(UserConfigError::IdCarriesSeparator {
                     path: path.to_path_buf(),
                     id: id.clone(),
                 });
             }
+            refuse_kind_specific(
+                path,
+                &format!("agents.{}", key_segment(id)),
+                &adapter.unknown,
+                &AGENT_KEYS,
+            )?;
         }
-        for root in &self.files.roots {
-            if !root.is_absolute() {
+        for (key, roots) in [
+            ("files.roots", &self.files.roots),
+            ("sessions.directories", &self.sessions.directories),
+        ] {
+            if let Some(root) = roots.iter().find(|root| !root.is_absolute()) {
                 return Err(UserConfigError::RelativeRoot {
                     path: path.to_path_buf(),
+                    key,
                     root: root.clone(),
                 });
             }
         }
         self.listener_address(path)?;
+        self.validate_tools(path)?;
         self.validate_backends(path)
     }
 
     fn validate_backends(&self, path: &Path) -> Result<(), UserConfigError> {
         for (id, backend) in &self.backends {
-            let named: [(&'static str, Option<&String>); 4] = [
+            if id.contains(crate::SERVER_NAME_SEPARATOR) {
+                return Err(UserConfigError::BackendIdCarriesSeparator {
+                    path: path.to_path_buf(),
+                    id: id.clone(),
+                });
+            }
+            if let Some(table) = backend.unknown.get(backend.kind.as_str()) {
+                let login = table.as_table().map(|table| table.get("username"));
+                if !matches!(login, Some(None | Some(toml::Value::String(_)))) {
+                    return Err(UserConfigError::Malformed {
+                        path: path.to_path_buf(),
+                        detail: format!(
+                            "servers.{}.{} must be a table whose username is a string",
+                            key_segment(id),
+                            backend.kind
+                        ),
+                    });
+                }
+            }
+            if backend.unknown.contains_key("username") {
+                let table = format!("servers.{}", key_segment(id));
+                return Err(UserConfigError::KindSpecificKey {
+                    path: path.to_path_buf(),
+                    key: format!("{table}.username"),
+                    table: format!("{table}.{}", backend.kind),
+                });
+            }
+            if backend.relay {
+                refuse_relay(path, id, backend)?;
+            }
+            let named: [(&'static str, Option<&str>); 4] = [
                 ("id", Some(id)),
                 ("address", Some(&backend.address)),
-                ("name", backend.name.as_ref()),
-                ("username", backend.username.as_ref()),
+                ("name", backend.name.as_deref()),
+                ("username", backend.username()),
             ];
             for (field, value) in named {
                 if value.is_some_and(|value| value.trim().is_empty()) {
@@ -672,6 +894,24 @@ impl UserConfig {
                     });
                 }
             }
+            let declares_ssh = backend
+                .ssh
+                .as_ref()
+                .is_some_and(|ssh| *ssh != crate::SshServer::default());
+            if declares_ssh && backend.kind != crate::BackendKind::SSH {
+                return Err(UserConfigError::SubTableOfAnotherKind {
+                    path: path.to_path_buf(),
+                    id: id.clone(),
+                    kind: backend.kind.clone(),
+                    table: crate::BackendKind::SSH,
+                });
+            }
+            refuse_kind_specific(
+                path,
+                &format!("servers.{}", key_segment(id)),
+                &backend.unknown,
+                &SERVER_KEYS,
+            )?;
         }
         Ok(())
     }
@@ -745,26 +985,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tools_table_turns_off_only_the_servers_that_say_so() {
-        let config =
-            parse("[tools.uniji]\noff = true\n[tools.other]\noff = false\n[tools.third]\n")
-                .expect("parses");
-        assert_eq!(
-            config.tools_off().into_iter().collect::<Vec<_>>(),
-            ["uniji"]
-        );
-        assert!(!config.is_empty());
-        assert!(parse("").expect("parses").tools_off().is_empty());
-    }
-
-    #[test]
-    fn an_unknown_key_in_a_tools_table_is_reported() {
-        let config = parse("[tools.uniji]\nenabled = false\n").expect("parses");
-        assert!(config.tools_off().is_empty());
-        assert_eq!(config.unknown_keys(), ["tools.uniji.enabled"]);
-    }
-
-    #[test]
     fn adapter_stderr_is_redacted_unless_the_file_says_otherwise() {
         let default = parse("").unwrap();
         assert!(default.redaction.adapter_stderr);
@@ -833,6 +1053,10 @@ mod tests {
 
             [listener]
             address = "0.0.0.0:8420"
+
+            [opentunnel]
+            on = true
+            server = "https://tunnel.example"
             "#,
         )
         .expect("parses");
@@ -842,7 +1066,19 @@ mod tests {
         assert_eq!(config.files.roots, [PathBuf::from("/home/u/Code")]);
         assert!(config.worktrees.exclude_from_backups);
         assert_eq!(config.listener.address.as_deref(), Some("0.0.0.0:8420"));
+        assert!(config.opentunnel.on);
+        assert_eq!(
+            config.opentunnel.server.as_deref(),
+            Some("https://tunnel.example")
+        );
         assert_eq!(config.unknown_keys(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn opentunnel_is_off_until_the_file_turns_it_on() {
+        let config = parse("").expect("parses");
+        assert!(!config.opentunnel.on);
+        assert_eq!(config.opentunnel.server, None);
     }
 
     #[test]
@@ -857,6 +1093,8 @@ mod tests {
 
             [agents.codex]
             command = "codex-acp"
+
+            [agents.codex.claude-agent-acp]
             force-prompt-suggestions = false
             "#,
         )
@@ -866,6 +1104,137 @@ mod tests {
         assert_eq!(
             parse("").unwrap().forcing_prompt_suggestions(),
             Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_kind_specific_key_outside_its_sub_table_is_refused() {
+        let cases = [
+            (
+                "[agents.claude]\ncommand = \"c\"\nforce-prompt-suggestions = false\n",
+                "agents.claude.force-prompt-suggestions",
+                "agents.claude.claude-agent-acp",
+            ),
+            (
+                "[servers.box]\nkind = \"ssh\"\naddress = \"box\"\ncommand = \"uniji\"\n",
+                "servers.box.command",
+                "servers.box.ssh",
+            ),
+            (
+                "[servers.box]\nkind = \"ssh\"\naddress = \"box\"\ninstance = \"work\"\n",
+                "servers.box.instance",
+                "servers.box.ssh",
+            ),
+            (
+                "[servers.dash]\nkind = \"dashboard\"\naddress = \"dash\"\nusername = \"op\"\n",
+                "servers.dash.username",
+                "servers.dash.dashboard",
+            ),
+        ];
+        for (source, key, table) in cases {
+            let Err(UserConfigError::KindSpecificKey {
+                key: refused,
+                table: home,
+                ..
+            }) = parse(source)
+            else {
+                panic!("{source} was not refused for {key}");
+            };
+            assert_eq!((refused.as_str(), home.as_str()), (key, table));
+        }
+    }
+
+    #[test]
+    fn relay_is_refused_on_a_server_the_daemon_cannot_relay() {
+        for kind in ["uniji", "ssh"] {
+            let source =
+                format!("[servers.box]\nkind = \"{kind}\"\naddress = \"b\"\nrelay = true\n");
+            assert!(matches!(
+                parse(&source),
+                Err(UserConfigError::RelayOfKind { .. })
+            ));
+        }
+        assert!(matches!(
+            parse("[servers.uniji-daemon]\nkind = \"dashboard\"\naddress = \"b\"\nrelay = true\n"),
+            Err(UserConfigError::RelayUnderDaemonsId { .. })
+        ));
+    }
+
+    #[test]
+    fn a_username_that_is_no_string_is_refused() {
+        for table in ["username = 3", "username = [\"op\"]"] {
+            let source = format!(
+                "[servers.dash]\nkind = \"dashboard\"\naddress = \"d\"\n[servers.dash.dashboard]\n{table}\n"
+            );
+            assert!(matches!(
+                parse(&source),
+                Err(UserConfigError::Malformed { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn a_kind_specific_sub_table_reads_its_keys_and_refuses_any_other() {
+        let config = parse(
+            "[servers.box]\nkind = \"ssh\"\naddress = \"box\"\n\
+             [servers.box.ssh]\ncommand = \"/opt/uniji\"\ninstance = \"work\"\n",
+        )
+        .expect("parses");
+        let server = &config.backends["box"];
+        assert_eq!(server.ssh_command(), Some("/opt/uniji"));
+        assert_eq!(server.ssh_instance(), Some("work"));
+        for source in [
+            "[servers.box]\nkind = \"ssh\"\naddress = \"box\"\n[servers.box.ssh]\nname = \"x\"\n",
+            "[agents.c]\ncommand = \"c\"\n[agents.c.claude-agent-acp]\ncommand = \"x\"\n",
+        ] {
+            assert!(
+                matches!(parse(source), Err(UserConfigError::Malformed { .. })),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_a_dotted_id_as_a_header_that_can_be_pasted() {
+        let Err(refused) =
+            parse("[servers.\"work.box\"]\nkind = \"ssh\"\naddress = \"b\"\ncommand = \"uniji\"\n")
+        else {
+            panic!("not refused");
+        };
+        assert!(
+            refused.to_string().ends_with(
+                "servers.\"work.box\".command is read only under [servers.\"work.box\".ssh]: move it there"
+            ),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn an_emptied_ssh_sub_table_does_not_hold_a_server_to_ssh() {
+        parse("[servers.work]\nkind = \"uniji\"\naddress = \"wss://work\"\n[servers.work.ssh]\n")
+            .expect("an empty sub-table carries no key the kind ignores");
+    }
+
+    #[test]
+    fn a_server_of_another_kind_refuses_the_ssh_sub_table() {
+        let refused = parse(
+            "[servers.work]\nkind = \"uniji\"\naddress = \"wss://work\"\n\
+             [servers.work.ssh]\ninstance = \"work\"\n",
+        )
+        .expect_err("refused");
+        assert!(
+            matches!(
+                &refused,
+                UserConfigError::SubTableOfAnotherKind { id, kind, .. }
+                    if id == "work" && *kind == crate::BackendKind::UNIJI
+            ),
+            "{refused:?}"
+        );
+        assert!(
+            refused.to_string().ends_with(
+                "server \"work\" is of kind uniji, and [servers.work.ssh] is read only on kind ssh"
+            ),
+            "{refused}"
         );
     }
 
@@ -1052,9 +1421,22 @@ mod tests {
     /// session ids are `<adapter>:<generation>:<acp id>`.
     #[test]
     fn an_id_carrying_the_session_separator_is_refused() {
-        let err = parse("[agents.\"a:b\"]\ncommand = \"c\"\n").expect_err("refuses");
+        for id in ["a:b", "a/b"] {
+            let err = parse(&format!("[agents.\"{id}\"]\ncommand = \"c\"\n")).expect_err("refuses");
+            assert!(
+                matches!(err, UserConfigError::IdCarriesSeparator { .. }),
+                "{err:?}"
+            );
+        }
+    }
+
+    /// The hub names a relayed server's agents `<server>/<agent>`.
+    #[test]
+    fn a_server_id_carrying_the_name_separator_is_refused() {
+        let err =
+            parse("[servers.\"a/b\"]\nkind = \"other\"\naddress = \"x\"\n").expect_err("refuses");
         assert!(
-            matches!(err, UserConfigError::IdCarriesSeparator { .. }),
+            matches!(err, UserConfigError::BackendIdCarriesSeparator { .. }),
             "{err:?}"
         );
     }
@@ -1176,6 +1558,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn session_directories_are_read_in_order() {
+        let config =
+            parse("[sessions]\ndirectories = [\"/srv/notes\", \"/home/u/lib\"]\n").expect("parses");
+        assert_eq!(
+            config.sessions.directories,
+            [PathBuf::from("/srv/notes"), PathBuf::from("/home/u/lib")]
+        );
+        assert!(!config.is_empty());
+        assert_eq!(config.unknown_keys(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_relative_session_directory_is_refused_by_its_key() {
+        let err = parse("[sessions]\ndirectories = [\"/srv\", \"notes\"]\n").expect_err("refuses");
+        assert!(
+            matches!(
+                &err,
+                UserConfigError::RelativeRoot { key: "sessions.directories", root, .. }
+                    if root == Path::new("notes")
+            ),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("sessions.directories entry \"notes\""),
+            "{err}"
+        );
+    }
+
     /// Absence is the ordinary case, and it means the daemon's own directory —
     /// which is the *daemon's* rule, not this parser's. All this asserts is
     /// that no roots parses, so the daemon gets to apply it.
@@ -1227,8 +1639,11 @@ mod tests {
             kind = "dashboard"
             address = "https://dash.example.ts.net"
             name = "Dashboard"
-            username = "operator"
             off = true
+            relay = true
+
+            [servers.dash.dashboard]
+            username = "operator"
             "#,
         )
         .expect("parses");
@@ -1241,8 +1656,9 @@ mod tests {
         let dash = &config.backends["dash"];
         assert_eq!(dash.kind.as_str(), "dashboard");
         assert_eq!(dash.name_or("dash"), "Dashboard");
-        assert_eq!(dash.username.as_deref(), Some("operator"));
+        assert_eq!(dash.username(), Some("operator"));
         assert!(dash.off);
+        assert!(dash.relay && !dash.is_relayed());
         assert_eq!(config.unknown_keys(), Vec::<String>::new());
         assert!(!config.is_empty());
     }

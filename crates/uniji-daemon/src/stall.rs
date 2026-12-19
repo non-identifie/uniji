@@ -144,7 +144,7 @@ pub(crate) struct Stalls {
     /// sending it — the exact window the session-list lock has to span for the
     /// two to be one atomic step.
     ///
-    /// [`publish_session_changed`]: crate::ipc::publish_session_changed
+    /// [`publish_session_changed`]: crate::session_view::publish_session_changed
     pub(crate) publish: Registry,
     /// Holds [`list_sessions`] open between reading the session list sequence and
     /// dropping the session-list lock — the window that lock has to span for

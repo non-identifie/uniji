@@ -11,21 +11,47 @@ use uniji_protocol::account::Account;
 use uniji_protocol::initialize::AgentCapabilitiesExt as _;
 use uniji_protocol::session::{SessionInfo, SessionMark, SessionState};
 
+use crate::LOCAL;
 use crate::markdown;
 use crate::new_session::Backend;
 use crate::text::Ink;
 
-/// A backend whose link is down.
+/// A backend whose link is down, or a server it relays that is not live.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Down {
     /// The backend, as the merge names it.
     pub backend: BackendId,
+    /// The name of the server the backend relays, when it is that one that is down.
+    pub relayed: Option<String>,
+    /// The agents that relayed server runs; none for a backend.
+    pub agents: Vec<String>,
     /// Why, when the link did not end in order.
     pub reason: Option<String>,
     /// The merge is dialling it again.
     pub reconnecting: bool,
     /// It is being dialled again after it said it was stopping.
     pub restarting: bool,
+}
+
+impl Down {
+    /// What a person is shown for it.
+    pub fn name(&self) -> &str {
+        self.relayed.as_deref().unwrap_or(&self.backend.0)
+    }
+
+    fn holds(&self, row: &MergedSession) -> bool {
+        self.backend == row.key.backend
+            && (self.relayed.is_none() || self.agents.contains(&row.info.uniji.adapter))
+    }
+}
+
+/// What a prompt kept on a row drawn as last known says: the server it waits for.
+pub(crate) fn unreached_words(down: &[Down], row: &MergedSession) -> String {
+    let server = down
+        .iter()
+        .find(|down| down.holds(row))
+        .map_or(row.key.backend.0.as_str(), Down::name);
+    format!("{server} is not reached: send once it is")
 }
 
 /// What the merge reads at one instant.
@@ -43,11 +69,12 @@ pub struct Reading {
     pub archivable: HashSet<SessionKey>,
     /// The sessions whose backend deletes them.
     pub deletable: HashSet<SessionKey>,
-    /// Every backend's accounts, narrowed or not, or `None` while no backend
-    /// advertises them.
+    /// Every backend's accounts, or `None` while no backend advertises them.
     pub accounts: Option<Vec<Account>>,
     /// The backends that list a directory, which an `@` path completes from.
     pub browsable: HashSet<BackendId>,
+    /// The local daemon runs other agents than the configuration declares.
+    pub unapplied: bool,
 }
 
 impl Default for Reading {
@@ -61,6 +88,7 @@ impl Default for Reading {
             deletable: HashSet::new(),
             accounts: None,
             browsable: HashSet::new(),
+            unapplied: false,
         }
     }
 }
@@ -68,30 +96,20 @@ impl Default for Reading {
 impl Reading {
     /// Reads `merge` as it stands, on this machine's clock.
     pub fn of(merge: &Merge) -> Self {
-        Self::read(merge, None)
-    }
-
-    /// [`Self::of`] narrowed to `backend`: its rows, its link and what it
-    /// offers a new session, and loading or failed as it alone is.
-    pub fn narrowed(merge: &Merge, backend: &BackendId) -> Self {
-        Self::read(merge, Some(backend))
-    }
-
-    fn read(merge: &Merge, narrowed_to: Option<&BackendId>) -> Self {
-        let kept = |backend: &BackendId| narrowed_to.is_none_or(|kept| kept == backend);
         let down = merge
             .down()
             .into_iter()
-            .filter(kept)
-            .map(|backend| {
-                let (reason, reconnecting, restarting) = match merge.link(&backend) {
-                    Some(LinkState::Reconnecting { reason }) => (reason, true, false),
-                    Some(LinkState::Restarting { .. }) => (None, true, true),
-                    Some(LinkState::Down { reason }) => (reason, false, false),
+            .map(|missing| {
+                let (reason, reconnecting, restarting) = match missing.link {
+                    LinkState::Reconnecting { reason } => (reason, true, false),
+                    LinkState::Restarting { .. } => (None, true, true),
+                    LinkState::Down { reason } => (reason, false, false),
                     _ => (None, false, false),
                 };
                 Down {
-                    backend,
+                    backend: missing.backend,
+                    relayed: missing.relayed,
+                    agents: missing.agents,
                     reason,
                     reconnecting,
                     restarting,
@@ -103,10 +121,7 @@ impl Reading {
             .map_or(0, |since| {
                 u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
             });
-        let list = match narrowed_to {
-            Some(backend) => merge.list_on(backend),
-            None => merge.list(),
-        };
+        let list = merge.list();
         let offering = |capability| {
             let rows = match &list {
                 ListState::Loaded(rows) => rows.as_slice(),
@@ -122,7 +137,6 @@ impl Reading {
         let browsable = merge
             .backends()
             .into_iter()
-            .filter(|backend| kept(backend))
             .filter(|backend| {
                 merge
                     .initialized(backend)
@@ -133,14 +147,12 @@ impl Reading {
             list,
             down,
             now,
-            backends: Backend::of(merge)
-                .into_iter()
-                .filter(|backend| kept(&backend.id))
-                .collect(),
+            backends: Backend::of(merge),
             archivable,
             deletable,
             accounts: merge.accounts(),
             browsable,
+            unapplied: false,
         }
     }
 
@@ -415,11 +427,8 @@ pub(crate) fn span(info: &SessionInfo) -> Vec<String> {
     let meta = &info.uniji;
     let resting = matches!(info.status(), SessionState::Idle | SessionState::Asleep);
     let mut said = Vec::new();
-    if let Some(open) = meta.background
-        && open > 0
-        && *info.status() == SessionState::Idle
-    {
-        said.push(format!("{open} running"));
+    if *info.status() == SessionState::Idle {
+        said.extend(crate::background::Counts::of(meta).words());
     }
     let awaited = meta.needs_user.as_deref().filter(|_| resting);
     let headline = awaited
@@ -455,10 +464,17 @@ pub(crate) fn reconnecting_words(down: &[Down]) -> Option<String> {
     };
     match reconnecting.as_slice() {
         [] => None,
-        [one] => Some(format!("{doing} {}…", one.backend)),
-        [first, second] => Some(format!("{doing} {} and {}…", first.backend, second.backend)),
+        [one] => Some(format!("{doing} {}…", one.name())),
+        [first, second] => Some(format!("{doing} {} and {}…", first.name(), second.name())),
         several => Some(format!("{doing} {} servers…", several.len())),
     }
+}
+
+/// That the local daemon has not applied the configuration, and what would.
+pub(crate) fn unapplied_words(unapplied: bool) -> Option<String> {
+    unapplied.then(|| {
+        format!("{LOCAL}: agents differ from the configuration, restart the daemon to apply it")
+    })
 }
 
 /// The links not dialled again: one with its reason, two by name, more by count.
@@ -467,12 +483,13 @@ pub(crate) fn down_words(down: &[Down]) -> Option<String> {
     match down.as_slice() {
         [] => None,
         [one] => Some(match &one.reason {
-            Some(reason) => format!("{}: link down, {reason}", one.backend),
-            None => format!("{}: link down", one.backend),
+            Some(reason) => format!("{}: link down, {reason}", one.name()),
+            None => format!("{}: link down", one.name()),
         }),
         [first, second] => Some(format!(
             "{} and {}: links down",
-            first.backend, second.backend
+            first.name(),
+            second.name()
         )),
         several => Some(format!("{} servers: links down", several.len())),
     }
@@ -790,6 +807,14 @@ mod tests {
             (None, "2 running · drafted".to_string())
         );
         assert_eq!(
+            said(json!({"background": 3, "backgroundPaused": 1, "headline": "drafted"})),
+            (None, "2 running · 1 paused · drafted".to_string())
+        );
+        assert_eq!(
+            said(json!({"background": 1, "backgroundPaused": 1})),
+            (None, "1 paused".to_string())
+        );
+        assert_eq!(
             said(json!({"background": 2, "needsUser": "review it", "headline": "drafted"})),
             (None, "2 running · review it".to_string())
         );
@@ -902,6 +927,8 @@ mod tests {
     fn down_links_are_named_then_counted() {
         let down = |backend: &str, reason: Option<&str>| Down {
             backend: backend.into(),
+            relayed: None,
+            agents: Vec::new(),
             reason: reason.map(str::to_string),
             reconnecting: false,
             restarting: false,
@@ -931,9 +958,53 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_kept_on_a_relayed_servers_row_names_that_server() {
+        let lean = Down {
+            backend: LOCAL.into(),
+            relayed: Some("Lean".to_string()),
+            agents: vec!["lean/claude".to_string()],
+            reason: None,
+            reconnecting: true,
+            restarting: false,
+        };
+        let relayed = row("s", &json!({"agent": "lean/claude"}));
+        let own = row("t", &json!({}));
+        assert_eq!(
+            unreached_words(std::slice::from_ref(&lean), &relayed),
+            "Lean is not reached: send once it is"
+        );
+        assert_eq!(
+            unreached_words(&[lean], &own),
+            "local is not reached: send once it is"
+        );
+    }
+
+    #[test]
+    fn a_relayed_server_is_named_by_its_own_name() {
+        let relayed = |reconnecting| Down {
+            backend: LOCAL.into(),
+            relayed: Some("Build host".to_string()),
+            agents: Vec::new(),
+            reason: Some("the connection closed".to_string()),
+            reconnecting,
+            restarting: false,
+        };
+        assert_eq!(
+            down_words(&[relayed(false)]).as_deref(),
+            Some("Build host: link down, the connection closed")
+        );
+        assert_eq!(
+            reconnecting_words(&[relayed(true)]).as_deref(),
+            Some("Reconnecting to Build host…")
+        );
+    }
+
+    #[test]
     fn reconnecting_links_are_named_then_counted_apart_from_down_ones() {
         let link = |backend: &str, reconnecting: bool| Down {
             backend: backend.into(),
+            relayed: None,
+            agents: Vec::new(),
             reason: Some("connection refused".to_string()),
             reconnecting,
             restarting: false,
@@ -967,6 +1038,8 @@ mod tests {
     fn restarting_links_are_named_then_counted() {
         let link = |backend: &str| Down {
             backend: backend.into(),
+            relayed: None,
+            agents: Vec::new(),
             reason: None,
             reconnecting: true,
             restarting: true,
@@ -990,6 +1063,8 @@ mod tests {
     fn one_link_lost_unannounced_keeps_the_reconnecting_words() {
         let link = |backend: &str, restarting: bool| Down {
             backend: backend.into(),
+            relayed: None,
+            agents: Vec::new(),
             reason: None,
             reconnecting: true,
             restarting,

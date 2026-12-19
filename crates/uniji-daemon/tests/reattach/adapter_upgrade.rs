@@ -84,6 +84,91 @@ fn an_upgraded_adapter_starts_the_next_session_on_a_fresh_host() {
 }
 
 #[test]
+fn an_upgraded_adapter_takes_an_open_idle_session_at_its_next_prompt() {
+    let (restart, program) = upgradable();
+    restart.first_daemon(async |state| {
+        restart.open_gate();
+        let id = new_session(&state).await;
+        prompt(&state, &id).await;
+        let acp = acp_session_id(&state, &id).await;
+        let old = host_socket(&restart);
+
+        upgrade(&program);
+        assert_eq!(status(&state, &id).await, SessionState::Idle);
+        prompt(&state, &id).await;
+        assert_eq!(generation(&state, &id).await, 2);
+        assert_eq!(acp_session_id(&state, &id).await, acp);
+        assert_eq!(turn_ends(&state, &id).await, 2);
+        until("the upgraded host stops", async || !old.exists()).await;
+    });
+}
+
+#[test]
+fn a_prompt_queued_behind_a_running_turn_stays_on_the_upgraded_host() {
+    let (restart, program) = upgradable();
+    restart.first_daemon(async |state| {
+        let id = new_session(&state).await;
+        let old = host_socket(&restart);
+        prompt_unanswered(&state, &id).await;
+        until("the stub has the prompt", async || {
+            restart.kit.prompts.prompts().len() == 1
+        })
+        .await;
+
+        upgrade(&program);
+        let queued = tokio::spawn({
+            let (state, id) = (state.clone(), id.clone());
+            async move {
+                handle_request(
+                    ClientRequest::Prompt(PromptRequest::text(id, "again".to_string())),
+                    &state,
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(PAST_A_DRAIN_POLL).await;
+        assert_eq!(generation(&state, &id).await, 1);
+        assert!(old.exists(), "the running turn keeps its host");
+
+        restart.open_gate();
+        queued
+            .await
+            .expect("the prompt task")
+            .expect("the prompt is queued");
+        until("both turns end", async || turn_ends(&state, &id).await == 2).await;
+        assert_eq!(restart.kit.prompts.prompts().len(), 2);
+        assert_eq!(generation(&state, &id).await, 1);
+        until("the upgraded host stops", async || !old.exists()).await;
+        prompt(&state, &id).await;
+        assert_eq!(generation(&state, &id).await, 2);
+    });
+}
+
+#[test]
+fn a_prompt_beside_background_work_stays_on_the_upgraded_host() {
+    let (restart, program) = upgradable();
+    restart.first_daemon(async |state| {
+        let id = new_session(&state).await;
+        let old = host_socket(&restart);
+        let acp = leave_background_shell(&restart, &state, &id).await;
+        let old_agent = restart.wake().pinned();
+
+        upgrade(&program);
+        prompt(&state, &id).await;
+        assert_eq!(generation(&state, &id).await, 1);
+        assert_eq!(background(&state, &id).await, Some(1));
+        assert!(old.exists(), "the background work keeps its host");
+
+        old_agent
+            .raw(&acp, &background_task_state("completed"))
+            .expect("completes");
+        until("the upgraded host stops", async || !old.exists()).await;
+        prompt(&state, &id).await;
+        assert_eq!(generation(&state, &id).await, 2);
+    });
+}
+
+#[test]
 fn a_turn_in_flight_finishes_on_the_upgraded_host_and_the_next_runs_on_a_fresh_one() {
     let (restart, program) = upgradable();
     restart.first_daemon(async |state| {

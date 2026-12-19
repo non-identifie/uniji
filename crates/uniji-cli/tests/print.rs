@@ -20,12 +20,12 @@ use uniji_daemon::acp::run_agent_connection;
 use uniji_daemon::adapter::{AdapterCtx, AdapterRunner};
 use uniji_daemon::proxy::TraceLog;
 use uniji_daemon::sequence::SequencedEvent;
+use uniji_daemon::session_file;
 use uniji_daemon::testing::{
     CHUNKS, CancelLog, ElicitationLog, ElicitationShape, Gate, PermissionLog, agent_text,
     asking_stub_runner, cancellable_stub_runner, eliciting_stub_runner, named_failing_runner, said,
     stub_agent, writing_main,
 };
-use uniji_daemon::transcript;
 use uniji_protocol::event::Event;
 use uniji_protocol::prompt::StateUpdateNotification;
 
@@ -293,15 +293,15 @@ async fn another_sessions_traffic_never_reaches_this_runs_output() {
     // foreign events land.
     await_prompt(&mut events, "ours").await;
 
-    let elsewhere = Arc::new(uniji_daemon::transcript::Transcript::held(Vec::new()));
-    let foreign = transcript::record_entry(
+    let elsewhere = Arc::new(uniji_daemon::session_file::Transcript::held(Vec::new()));
+    let foreign = session_file::record_entry(
         &daemon.state,
         "some-other-session",
         &elsewhere,
         agent_text("not ours"),
     )
     .await;
-    transcript::append_entry(
+    session_file::append_entry(
         &daemon.state,
         "some-other-session",
         &elsewhere,

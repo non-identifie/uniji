@@ -1,0 +1,23 @@
+---
+source: crates/uniji-opencode/tests/turns.rs
+---
+{
+  "type": "question",
+  "questions": [
+    {
+      "question": "Which colour do you prefer?",
+      "header": "Colour preference",
+      "options": [
+        {
+          "label": "Red",
+          "description": "Warm and bold"
+        },
+        {
+          "label": "Blue",
+          "description": "Cool and steady"
+        }
+      ],
+      "answer": "Blue"
+    }
+  ]
+}

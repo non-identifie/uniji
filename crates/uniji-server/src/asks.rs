@@ -45,7 +45,7 @@ impl<R> Resolutions<R> {
 }
 
 /// Whose work a request holds up, read from whether a turn ran when it arrived: only
-/// the agent knows (docs/protocol/session-state.md § State).
+/// the agent knows (the protocol specification's *Session state* page, § State).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AskScope {

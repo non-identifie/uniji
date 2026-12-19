@@ -21,7 +21,7 @@ use uniji_daemon::adapter::{AdapterCtx, AdapterRegistry, AdapterRunner};
 use uniji_daemon::ipc;
 use uniji_daemon::state::{SharedState, TRUSTED_WRITE_TIMEOUT};
 use uniji_daemon::transport::{ByteLines, ByteSink};
-use uniji_daemon::wire::Profile;
+use uniji_protocol::daemon::Profile;
 use uniji_protocol::{Envelope, RequestId, initialize::Implementation, method};
 
 const CHANNEL_DEPTH: usize = 16;
@@ -49,7 +49,9 @@ fn state(sessions_dir: std::path::PathBuf, trusted_write_timeout: Duration) -> A
         elicitations: uniji_daemon::elicitation_lease::ElicitationRegistry::default(),
         next_connection_id: AtomicU64::new(1),
         extensions: uniji_daemon::extension::Extensions::default(),
+        relays: uniji_daemon::hub::Relayed::default(),
         sessions_dir,
+        persistence: uniji_daemon::state::Persistence::WhileTheDirectoryExists,
         push: uniji_daemon::push::Push::new(
             std::path::PathBuf::from("/nonexistent/push.json"),
             uniji_daemon::push::Timings::default(),
@@ -57,7 +59,8 @@ fn state(sessions_dir: std::path::PathBuf, trusted_write_timeout: Duration) -> A
         next_label: AtomicU64::new(1),
         adapters: AdapterRegistry::new(vec![("stub".to_string(), idle_runner())])
             .expect("registry builds"),
-        adapter_specs: Vec::new(),
+        adapter_specs: std::sync::RwLock::default(),
+        agent_source: uniji_daemon::agent_reload::Source::default(),
         session_meta: uniji_daemon::session_meta::SessionMeta::default(),
         drains: uniji_daemon::drain::Drains::default(),
         roots: uniji_daemon::browse::Roots::default(),
@@ -70,19 +73,7 @@ fn state(sessions_dir: std::path::PathBuf, trusted_write_timeout: Duration) -> A
         start_keys: uniji_daemon::start_keys::StartKeys::default(),
         submissions: uniji_server::submissions::Submissions::forgetful(),
         shutdown: uniji_daemon::state::Shutdown::default(),
-        fixture_rewind: uniji_daemon::testing::RewindFixture::default(),
-        #[cfg(feature = "testing")]
-        fixture_fork: uniji_daemon::testing::ForkFixture::default(),
-        #[cfg(feature = "testing")]
-        fixture_withheld: uniji_daemon::testing::Withheld::default(),
-        #[cfg(feature = "testing")]
-        fixture_turn_end: uniji_daemon::testing::HeldTurnEnd::default(),
-        #[cfg(feature = "testing")]
-        fixture_bind: uniji_daemon::testing::Held::default(),
-        #[cfg(feature = "testing")]
-        fixture_connection_end: uniji_daemon::testing::Held::default(),
-        fixture_removal_cut_short: std::sync::atomic::AtomicBool::new(false),
-        fixture_removal_held: uniji_daemon::testing::Held::default(),
+        fixtures: uniji_daemon::fixtures::Fixtures::default(),
         usage: uniji_daemon::usage::Usage::default(),
         product_version: semver::Version::new(0, 1, 0),
     })
@@ -117,7 +108,7 @@ async fn handshaken(
     let initialize = Envelope::request(
         RequestId::Number(1),
         method::INITIALIZE,
-        serde_json::to_value(uniji_daemon::wire::initialize_as(
+        serde_json::to_value(uniji_protocol::daemon::initialize_as(
             Implementation::new("uniji-test", "0.0.0"),
             profile,
         ))

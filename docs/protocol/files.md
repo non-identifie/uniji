@@ -14,10 +14,14 @@ Each is served only by a server that advertises its capability in
 `sh.uniji/upload` for the first, `sh.uniji/fetch` for the second. A server that
 does not answers the method `METHOD_NOT_FOUND` (-32601).
 
-| Member | In | Type | |
-| --- | --- | --- | --- |
-| `maxSize` | both | integer | REQUIRED. The largest file, in bytes before base64, the server stores or returns whole |
-| `paths` | `sh.uniji/fetch` | object | OPTIONAL. `{}` when `_sh.uniji/file/fetch` [reads a file in a browsable root](#reading-a-file-in-a-browsable-root) by its path. Absent, it resolves only the links the server issued |
+| `sh.uniji/upload` | Type | Default | Limit | |
+| --- | --- | --- | --- | --- |
+| `maxSize` | integer | required | below 48 MiB | The largest file, in bytes before base64, the server stores whole |
+
+| `sh.uniji/fetch` | Type | Default | Limit | |
+| --- | --- | --- | --- | --- |
+| `maxSize` | integer | required | below 48 MiB | The largest file, in bytes before base64, the server returns whole |
+| `paths` | `{}` | absent: only the links the server issued resolve | | `_sh.uniji/file/fetch` [reads a file in a browsable root](#reading-a-file-in-a-browsable-root) by its path |
 
 A file travels base64-encoded inside one message, four bytes for every three, so
 a server MUST advertise a `maxSize` whose file fits the
@@ -52,16 +56,21 @@ agent to accept a `resource_link`, so this reaches any agent the session runs.
 }
 ```
 
-| Param | Type | |
-| --- | --- | --- |
-| `sessionId` | string | REQUIRED. The session whose agent will be handed the file |
-| `name` | string | REQUIRED. The file's name, as a person would read it |
-| `mimeType` | string | REQUIRED. The file's media type |
-| `data` | string | REQUIRED. The file's bytes, base64-encoded |
-
 ```json
 { "jsonrpc": "2.0", "id": 21, "result": { "type": "resource_link", "name": "trace.log", "uri": "uniji://upload/u7", "mimeType": "text/plain", "size": 4211 } }
 ```
+
+| `_sh.uniji/file/upload` | In | Type | Default | Limit | |
+| --- | --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | | The session whose agent will be handed the file |
+| `name` | params | string | required | | The file's name, as a person would read it |
+| `mimeType` | params | string | required | a bare `type/subtype` | The file's media type |
+| `data` | params | string | required | base64; `maxSize` bytes once decoded | The file's bytes |
+| `type` | result | `"resource_link"` | required | | |
+| `name` | result | string | required | | As sent |
+| `uri` | result | string | required | a `uniji://upload/` address | The server's own |
+| `mimeType` | result | string | required | | As sent |
+| `size` | result | integer | required | | In bytes, decoded |
 
 The result is an ACP `resource_link` content block, ready to go into a prompt
 as it is.
@@ -114,16 +123,28 @@ browsable root the same way ([below](#reading-a-file-in-a-browsable-root)).
 { "jsonrpc": "2.0", "id": 22, "result": { "uri": "uniji://media/L3QvYS5wbmc", "mimeType": "image/png", "blob": "iVBORw0K…" } }
 ```
 
-| Param | Type | Meaning |
-| --- | --- | --- |
-| `uri` | string | A `uri` this server put in a transcript, one `_sh.uniji/file/upload` answered, or a [`uniji://file/` path](#reading-a-file-in-a-browsable-root) |
-| `preview` | `{width, height}`, optional | In pixels. With it, the server returns a still no larger than this; without it, the whole file |
-| `sessionId` | string, optional | The session whose transcript holds the link. A client sends it with every link it read in a transcript |
+| `_sh.uniji/file/fetch` | In | Type | Default | Limit | |
+| --- | --- | --- | --- | --- | --- |
+| `uri` | params | string | required | a scheme [the server issues](#the-addresses-a-server-issues) | A `uri` this server put in a transcript, one `_sh.uniji/file/upload` answered, or a [`uniji://file/` path](#reading-a-file-in-a-browsable-root) |
+| `preview` | params | `{width, height}` | absent: the whole file | in pixels | With it, the server returns a still no larger than this |
+| `sessionId` | params | string | absent: no session's links resolve | | The session whose transcript holds the link. A client sends it with every link it read in a transcript |
+| `agent` | params | string | absent: the server itself | a `name` the server advertises | Whose server is asked, for a file that belongs to no session. Not read when `sessionId` is sent |
+| `uri` | result | string | required | | The requested `uri` |
+| `blob` | result | string | required | base64; `maxSize` bytes once decoded | The bytes |
+| `mimeType` | result | string | absent | | Their media type |
+| `_meta["sh.uniji/resource"]` | result | object | absent | | [Below](#reading-a-file-in-a-browsable-root) |
 
 The result is an ACP
 [`BlobResourceContents`](https://agentclientprotocol.com/protocol/v2/content#embedded-resource):
 the requested `uri`, the bytes base64 in `blob`, and their `mimeType`.
 
+- A request naming no session says by `agent` which server holds the file: an
+  agent's [icon](./initialization.md#the-servers-capabilities), or a `uniji://file/`
+  path read from that agent's [listing](./directories.md#naming-an-agent). A client
+  MUST send it for an agent whose `backend` is another listed server, and the server
+  routes it as it does a listing's.
+- `sessionId` names a session and nothing else: a client MUST NOT send a value there
+  that the server did not give it as a session's id.
 - With `preview`, the still fits inside both bounds and keeps its aspect. An
   image that already fits is returned as it is. A file the server cannot draw
   a still of is refused with `INVALID_PARAMS` and reason `noPreview`, and a
@@ -191,3 +212,7 @@ in a file link, and it is the one a client MAY also build.
   filesystem does not answer promptly MAY send none.
 - A `uniji://media/` link to a host file is not widened: it still resolves only
   once the named session's transcript holds it, inside a root or not.
+
+| `sh.uniji/resource` | Type | Default | Limit |
+| --- | --- | --- | --- |
+| `links` | array of `FileLink` | absent: no links | a `text/markdown` file fetched whole |

@@ -1,0 +1,7 @@
+{
+  "source": "tweetnacl 1.0.3 under bun, as Paseo's packages/relay/src/crypto.ts seals (14e638451): shared = nacl.box.before(daemonPublicKey, clientSecretKey); bundle = nonce || nacl.box.after(plaintext, nonce, shared). Secret keys are bytes 1..=32 and 33..=64; the nonce is bytes 200..=223.",
+  "daemonPublicKey": "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9/AsrhtHHw=",
+  "clientPublicKey": "WGmv9FBUlzLLqu1eXfmzCm2jHLDldCutWtShp2jxpns=",
+  "plaintext": "{\"type\":\"hello\"}",
+  "bundle": "yMnKy8zNzs/Q0dLT1NXW19jZ2tvc3d7fXiro+GUFH0gx1UbIjAiGUo4IbLOLxgKyCUb9yU7Aj6U="
+}

@@ -93,7 +93,7 @@ async fn session_list_reaches_a_daemon_through_ssh_and_connect() {
     std::fs::write(
         config.join("config.toml"),
         format!(
-            "[servers.attic]\nkind = \"ssh\"\naddress = \"attic\"\ncommand = \"{uniji} --data-dir {}\"\n",
+            "[servers.attic]\nkind = \"ssh\"\naddress = \"attic\"\n[servers.attic.ssh]\ncommand = \"{uniji} --data-dir {}\"\n",
             remote_data.display()
         ),
     )

@@ -1,0 +1,11 @@
+---
+source: crates/uniji-hermes/src/gateway.rs
+---
+{
+  "jsonrpc": "2.0",
+  "id": "srq-1",
+  "result": {
+    "choice": "once",
+    "all": false
+  }
+}

@@ -1,5 +1,6 @@
 //! A new session: the backend, agent, directory and worktree it starts with.
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -11,7 +12,7 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use uniji_client::backends::{LeftOut, Why};
 use uniji_client::merge::{BackendId, Merge};
 use uniji_protocol::initialize::{
-    AdvertisedAgent, AgentCapabilitiesExt as _, SessionCapabilitiesExt as _,
+    AdvertisedAgent, AgentCapabilities, AgentCapabilitiesExt as _, SessionCapabilitiesExt as _,
 };
 use uniji_protocol::session::{NewSessionRequest, NewWorktree};
 
@@ -24,6 +25,27 @@ const WIDTH: u16 = 72;
 const MARK: usize = 3;
 const LABEL: usize = 11;
 
+/// What the server running an agent offers a new session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Served {
+    /// Whether `session/new` takes a worktree there.
+    pub worktree: bool,
+    /// The server host's home directory, which `~` names.
+    pub home: Option<String>,
+    /// Where a session naming no directory runs, which a bare name is resolved against.
+    pub default_cwd: Option<String>,
+}
+
+impl Served {
+    fn of(capabilities: &AgentCapabilities) -> Self {
+        Self {
+            worktree: capabilities.session_capabilities().worktree(),
+            home: capabilities.home(),
+            default_cwd: capabilities.default_cwd(),
+        }
+    }
+}
+
 /// What a backend offers a new session, read from its `initialize` answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Backend {
@@ -31,12 +53,11 @@ pub struct Backend {
     pub id: BackendId,
     /// The adapters it advertises, in its order.
     pub adapters: Vec<AdvertisedAgent>,
-    /// Whether `session/new` takes a worktree there.
-    pub worktree: bool,
-    /// The server host's home directory, which `~` names.
-    pub home: Option<String>,
-    /// Where a session naming no directory runs, which a bare name is resolved against.
-    pub default_cwd: Option<String>,
+    /// What it serves of the agents it runs itself.
+    pub served: Served,
+    /// What each server it relays serves, by the name of each agent that server runs:
+    /// `docs/protocol/servers.md` § `capabilities`.
+    pub relayed: BTreeMap<String, Served>,
 }
 
 impl Backend {
@@ -47,15 +68,34 @@ impl Backend {
             .into_iter()
             .filter_map(|id| {
                 let capabilities = merge.initialized(&id)?.capabilities;
+                let servers = capabilities.backends();
+                let relays = |server: &String| servers.iter().skip(1).any(|it| it.id == *server);
+                let adapters = capabilities.adapters();
+                let relayed = adapters
+                    .iter()
+                    .filter(|adapter| adapter.backend.as_ref().is_some_and(relays))
+                    .filter_map(|adapter| {
+                        let theirs = merge.served(&id, &adapter.name)?;
+                        Some((adapter.name.clone(), Served::of(&theirs)))
+                    })
+                    .collect();
                 Some(Self {
-                    adapters: capabilities.adapters(),
-                    worktree: capabilities.session_capabilities().worktree(),
-                    home: capabilities.home(),
-                    default_cwd: capabilities.default_cwd(),
+                    adapters,
+                    served: Served::of(&capabilities),
+                    relayed,
                     id,
                 })
             })
             .collect()
+    }
+
+    /// What the server running `agent` serves; the backend's own for no agent.
+    pub fn serving(&self, agent: Option<&str>) -> &Served {
+        self.relaying(agent).unwrap_or(&self.served)
+    }
+
+    fn relaying(&self, agent: Option<&str>) -> Option<&Served> {
+        self.relayed.get(agent?)
     }
 }
 
@@ -142,31 +182,52 @@ impl NewSession {
     }
 
     fn seed(&mut self) {
-        let (agent, directory) = match self.chosen_backend() {
-            Some(backend) => {
-                let agent = backend
-                    .adapters
-                    .iter()
-                    .find(|adapter| adapter.available)
-                    .map(|adapter| adapter.name.clone());
-                let directory = match &self.launched_in {
-                    Some(launched) if backend.id.0 == crate::LOCAL => {
-                        Some(launched.display().to_string())
-                    }
-                    _ => backend.default_cwd.clone(),
-                };
-                let directory = directory
-                    .map(|directory| abbreviated(&directory, backend.home.as_deref()))
-                    .unwrap_or_default();
-                (agent, directory)
-            }
-            None => (None, String::new()),
-        };
-        self.agent = agent;
-        self.directory = directory;
-        self.worktree = false;
+        self.agent = self.chosen_backend().and_then(|backend| {
+            backend
+                .adapters
+                .iter()
+                .find(|adapter| adapter.available)
+                .map(|adapter| adapter.name.clone())
+        });
+        self.seed_directory();
         self.field = self.fields().first().copied().unwrap_or(Field::Directory);
         self.phase = Phase::Picking;
+    }
+
+    /// The directory and worktree the chosen agent's server starts a session with.
+    fn seed_directory(&mut self) {
+        self.directory = match self.chosen_backend() {
+            Some(backend) => {
+                let served = backend.serving(self.agent.as_deref());
+                let directory = match &self.launched_in {
+                    Some(launched)
+                        if backend.id.0 == crate::LOCAL
+                            && backend.relaying(self.agent.as_deref()).is_none() =>
+                    {
+                        Some(launched.display().to_string())
+                    }
+                    _ => served.default_cwd.clone(),
+                };
+                directory
+                    .map(|directory| abbreviated(&directory, served.home.as_deref()))
+                    .unwrap_or_default()
+            }
+            None => String::new(),
+        };
+        self.worktree = false;
+    }
+
+    /// The id of the relayed server running the chosen agent; `None` for the backend's own.
+    fn server(&self) -> Option<String> {
+        let backend = self.chosen_backend()?;
+        backend.relaying(self.agent.as_deref())?;
+        self.agent()?.backend.clone()
+    }
+
+    /// What the server running the chosen agent serves.
+    fn served(&self) -> Option<&Served> {
+        self.chosen_backend()
+            .map(|backend| backend.serving(self.agent.as_deref()))
     }
 
     pub(crate) fn read(&mut self, backends: Vec<Backend>) {
@@ -223,10 +284,9 @@ impl NewSession {
         self.worktree
     }
 
-    /// Whether the chosen backend takes a worktree.
+    /// Whether the server running the chosen agent takes a worktree.
     pub fn offers_worktree(&self) -> bool {
-        self.chosen_backend()
-            .is_some_and(|backend| backend.worktree)
+        self.served().is_some_and(|served| served.worktree)
     }
 
     /// The line that has the keyboard.
@@ -308,7 +368,11 @@ impl NewSession {
     fn step_agent(&mut self, forward: bool) {
         let names: Vec<String> = self.agents().iter().map(|a| a.name.clone()).collect();
         if let Some(next) = stepped(&names, self.agent.as_ref(), forward) {
+            let was = self.server();
             self.agent = Some(next);
+            if self.server() != was {
+                self.seed_directory();
+            }
         }
     }
 
@@ -316,10 +380,11 @@ impl NewSession {
     /// directory resolves against nothing.
     pub(crate) fn choose(&mut self) -> Option<Chosen> {
         let backend = self.chosen_backend()?;
+        let served = backend.serving(self.agent.as_deref());
         let cwd = match resolve(
             &self.directory,
-            backend.home.as_deref(),
-            backend.default_cwd.as_deref(),
+            served.home.as_deref(),
+            served.default_cwd.as_deref(),
         ) {
             Ok(cwd) => cwd,
             Err(reason) => {
@@ -332,7 +397,7 @@ impl NewSession {
             ..NewSessionRequest::default()
         }
         .with_adapter(self.agent.clone());
-        let worktree = self.worktree && backend.worktree;
+        let worktree = self.worktree && served.worktree;
         if worktree {
             request = request.with_worktree(NewWorktree {});
         }
@@ -536,6 +601,7 @@ pub(crate) fn left_out_words(left_out: &LeftOut) -> String {
     let id = &left_out.id;
     match left_out.why {
         Why::Off => format!("Left out: {id}, off"),
+        Why::Relayed => format!("Left out: {id}, reached through the daemon"),
         Why::NoCredential => {
             format!("Left out: {id}, no credential (uniji server add {id})")
         }
@@ -656,5 +722,97 @@ mod tests {
         assert_eq!(abbreviated("/hx/a", Some("/h")), "/hx/a");
         assert_eq!(abbreviated("/h/a", None), "/h/a");
         assert_eq!(abbreviated("/h/a", Some("/")), "/h/a");
+    }
+
+    /// The local daemon, running one agent and relaying a server that serves a worktree and
+    /// its own home and one that serves nothing optional.
+    fn relaying() -> NewSession {
+        let served = |worktree, home: Option<&str>, default_cwd: Option<&str>| Served {
+            worktree,
+            home: home.map(str::to_string),
+            default_cwd: default_cwd.map(str::to_string),
+        };
+        let agents = ["claude", "full/claude", "lean/claude", "bare/claude"];
+        let backend = Backend {
+            id: crate::LOCAL.into(),
+            adapters: agents
+                .iter()
+                .map(|name| AdvertisedAgent {
+                    backend: name.split_once('/').map(|(server, _)| server.to_string()),
+                    ..AdvertisedAgent::new(*name, "acp")
+                })
+                .collect(),
+            served: served(false, Some("/hub"), Some("/hub/work")),
+            relayed: BTreeMap::from([
+                (
+                    "full/claude".to_string(),
+                    served(true, Some("/full"), Some("/full/work")),
+                ),
+                ("lean/claude".to_string(), Served::default()),
+                ("bare/claude".to_string(), Served::default()),
+            ]),
+        };
+        let opening = Opening {
+            launched_in: Some(PathBuf::from("/hub/src")),
+            ..Opening::default()
+        };
+        NewSession::open(vec![backend], opening)
+    }
+
+    fn next_agent(picker: &mut NewSession) {
+        picker.step_agent(true);
+    }
+
+    fn chosen_cwd(picker: &mut NewSession) -> Result<PathBuf, String> {
+        match picker.choose() {
+            Some(chosen) => Ok(chosen.request.cwd.expect("a directory is sent")),
+            None => Err(picker.refusal().unwrap_or_default().to_string()),
+        }
+    }
+
+    #[test]
+    fn the_picker_reads_the_server_running_the_chosen_agent() {
+        let mut picker = relaying();
+        assert_eq!(
+            picker.agent().map(|agent| agent.name.as_str()),
+            Some("claude")
+        );
+        assert_eq!(picker.directory(), "~/src");
+        assert!(!picker.offers_worktree());
+
+        next_agent(&mut picker);
+        assert_eq!(
+            picker.directory(),
+            "~/work",
+            "the relayed server's default, under its home"
+        );
+        assert!(picker.offers_worktree());
+        assert!(picker.fields().contains(&Field::Worktree));
+        picker.worktree = true;
+        picker.directory = "~/a".to_string();
+        assert_eq!(chosen_cwd(&mut picker), Ok(PathBuf::from("/full/a")));
+
+        next_agent(&mut picker);
+        assert_eq!(
+            picker.directory(),
+            "",
+            "a server with no default directory seeds none"
+        );
+        assert!(
+            !picker.worktree(),
+            "the worktree is not carried to a server without one"
+        );
+        assert!(!picker.fields().contains(&Field::Worktree));
+        picker.directory = "~/a".to_string();
+        let refused = chosen_cwd(&mut picker).expect_err("the lean server has no home");
+        assert!(refused.contains("full path"), "{refused}");
+
+        picker.directory = "/somewhere".to_string();
+        next_agent(&mut picker);
+        assert_eq!(
+            picker.directory(),
+            "",
+            "another server seeds again, though it serves the same"
+        );
     }
 }

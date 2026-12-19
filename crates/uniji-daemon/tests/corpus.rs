@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use uniji_daemon::ipc::handle_request;
+use uniji_daemon::session_file::transcript_file_name;
 use uniji_daemon::stored::FORMAT_VERSION;
 use uniji_daemon::testing::{failing_runner, harness_at};
-use uniji_daemon::transcript::transcript_file_name;
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{ListSessionsRequest, OpenSessionRequest, SessionArchiveFilter};
 
@@ -113,7 +113,7 @@ impl Frozen {
 /// What of a session's row its file holds, and no reading of the daemon's own.
 fn kept(row: &Value) -> Value {
     let session = &row["_meta"]["sh.uniji/session"];
-    let daemon = &row["_meta"][uniji_daemon::wire::SESSION_KEY];
+    let daemon = &row["_meta"][uniji_protocol::daemon::SESSION_KEY];
     let mut held = serde_json::Map::new();
     for (from, name) in [
         (row, "title"),

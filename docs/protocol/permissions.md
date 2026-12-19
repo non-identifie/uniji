@@ -34,9 +34,23 @@ request ([Cancelling](#cancelling)).
 { "jsonrpc": "2.0", "id": "question-4", "method": "session/request_permission", "params": {
   "sessionId": "sess_123", "title": "Write src/main.rs",
   "options": [{ "optionId": "allow", "name": "Allow", "kind": "allow_once" }],
-  "_meta": { "sh.uniji/permission": { "permissionId": "perm-7" } }
+  "_meta": { "sh.uniji/permission": { "permissionId": "sess_123/perm-7" } }
 } }
 ```
+
+| `session/request_permission` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | |
+| `title` | params | string | required | |
+| `description` | params | string | absent | |
+| `subject` | params | `RequestPermissionSubject` | absent | |
+| `options` | params | array of `PermissionOption` | required | at least one |
+| `_meta["sh.uniji/permission"]` | params | object | required | |
+| `outcome` | result | `RequestPermissionOutcome` | required | `selected` naming an offered option, or `cancelled` |
+
+| `sh.uniji/permission` | Type | Default | Limit |
+| --- | --- | --- | --- |
+| `permissionId` | string | required | [A question's id](#a-questions-id) |
 
 - The params are ACP's `RequestPermissionRequest`, carrying what
   [`_sh.uniji/permission/requested`](#_shunijipermissionrequested) carries, with
@@ -96,19 +110,19 @@ sequenceDiagram
     S-->>C2: session/update {tool_call_update, the subject's call}
     S-->>C1: session/update {_sh.uniji/permission, no outcome}
     S-->>C2: session/update {_sh.uniji/permission, no outcome}
-    S-->>C1: _sh.uniji/permission/requested {permissionId: perm-7}
-    S-->>C2: _sh.uniji/permission/requested {permissionId: perm-7}
-    S->>C1: session/request_permission {id: q1, perm-7}
-    S->>C2: session/request_permission {id: q2, perm-7}
+    S-->>C1: _sh.uniji/permission/requested {permissionId: sess_123/perm-7}
+    S-->>C2: _sh.uniji/permission/requested {permissionId: sess_123/perm-7}
+    S->>C1: session/request_permission {id: q1, sess_123/perm-7}
+    S->>C2: session/request_permission {id: q2, sess_123/perm-7}
     S-->>C1: session/update {state_update, state: requires_action}
     S-->>C2: session/update {state_update, state: requires_action}
     Note over S: turn held open, no timer
-    C1->>S: _sh.uniji/permission/respond {perm-7, selected: allow}
-    C2->>S: _sh.uniji/permission/respond {perm-7, selected: reject}
+    C1->>S: _sh.uniji/permission/respond {sess_123/perm-7, selected: allow}
+    C2->>S: _sh.uniji/permission/respond {sess_123/perm-7, selected: reject}
     S->>A: selected: allow
     Note over A: accepts
-    S-->>C1: _sh.uniji/permission/resolved {perm-7, selected: allow}
-    S-->>C2: _sh.uniji/permission/resolved {perm-7, selected: allow}
+    S-->>C1: _sh.uniji/permission/resolved {sess_123/perm-7, selected: allow}
+    S-->>C2: _sh.uniji/permission/resolved {sess_123/perm-7, selected: allow}
     S-->>C1: $/cancel_request {q1}
     S-->>C2: $/cancel_request {q2}
     S-->>C1: {}
@@ -173,7 +187,7 @@ patches the entry.
   "method": "_sh.uniji/permission/requested",
   "params": {
     "sessionId": "sess_123",
-    "permissionId": "perm-7",
+    "permissionId": "sess_123/perm-7",
     "title": "Write src/main.rs",
     "subject": {
       "type": "tool_call",
@@ -203,10 +217,14 @@ holds the changes it proposes ([transcript.md](./transcript.md#diffs)). A `comma
 subject, a shell command with its `cwd`, is relayed and recorded whole, as ACP
 defines it.
 
-| Field | Type | |
-| --- | --- | --- |
-| `sessionId` | string | The Uniji session whose turn is blocked |
-| `permissionId` | string | The server's id for this request |
+| `_sh.uniji/permission/requested` | In | Type | Default | Limit | |
+| --- | --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | | The Uniji session whose turn is blocked |
+| `permissionId` | params | string | required | | The server's id for this request |
+| `title` | params | string | required | | The agent's, relayed |
+| `description` | params | string | absent | | The agent's, relayed |
+| `subject` | params | `RequestPermissionSubject` | absent | | The agent's, relayed |
+| `options` | params | array of `PermissionOption` | required | at least one | The agent's, relayed |
 
 - The server issues `permissionId` ([A question's id](#a-questions-id)).
 - `options` holds at least one option, as ACP requires. The server MUST NOT
@@ -269,6 +287,9 @@ One rule governs `permissionId` and an elicitation's `elicitationId` alike:
 
 - The server mints it, or, where the agent's side already names its requests,
   takes that name when it keeps the rules below.
+- It carries its session's id: the session's `sessionId`, then `/`, then the part
+  the server minted or took. Two servers mint their own parts alike, so a relay
+  serving both tells their questions apart, and routes `*/respond` by the id alone.
 - It MUST NOT be the agent's tool call id, which is unique only within its
   agent.
 - It MUST NOT be reused while the server runs, across sessions and agents alike,
@@ -293,7 +314,7 @@ and Uniji adds two rules to it:
 
 ```json
 { "jsonrpc": "2.0", "id": 12, "method": "_sh.uniji/permission/respond", "params": {
-  "permissionId": "perm-7", "outcome": { "outcome": "selected", "optionId": "allow" }
+  "permissionId": "sess_123/perm-7", "outcome": { "outcome": "selected", "optionId": "allow" }
 } }
 ```
 
@@ -301,10 +322,11 @@ and Uniji adds two rules to it:
 { "jsonrpc": "2.0", "id": 12, "result": {} }
 ```
 
-| Param | Type | |
-| --- | --- | --- |
-| `permissionId` | string | REQUIRED. The request to answer |
-| `outcome` | ACP `RequestPermissionOutcome` | REQUIRED. `selected`, naming one of the request's options, or `cancelled` ([Cancelling](#cancelling)) |
+| `_sh.uniji/permission/respond` | In | Type | Default | Limit | |
+| --- | --- | --- | --- | --- | --- |
+| `permissionId` | params | string | required | | The request to answer |
+| `outcome` | params | ACP `RequestPermissionOutcome` | required | `selected` naming one of the request's options, or `cancelled` | ([Cancelling](#cancelling)) |
+| (none) | result | `{}` | | | |
 
 The params carry no `sessionId`: the permission id alone names the request.
 
@@ -373,11 +395,17 @@ which resolves every pending request of the session.
   "jsonrpc": "2.0",
   "method": "_sh.uniji/permission/resolved",
   "params": {
-    "sessionId": "sess_123", "permissionId": "perm-7",
+    "sessionId": "sess_123", "permissionId": "sess_123/perm-7",
     "outcome": { "outcome": "selected", "optionId": "allow" }
   }
 }
 ```
+
+| `_sh.uniji/permission/resolved` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | |
+| `permissionId` | params | string | required | |
+| `outcome` | params | `RequestPermissionOutcome` | required | |
 
 `outcome` is the ACP `RequestPermissionOutcome` the request resolved with:
 
@@ -430,7 +458,7 @@ what was decided ([transcript.md](./transcript.md)).
 {
   "id": 14, "turn": 3, "recordedAt": 1758870001000, "updatedAt": 1758870004000,
   "body": {
-    "sessionUpdate": "_sh.uniji/permission", "permissionId": "perm-7",
+    "sessionUpdate": "_sh.uniji/permission", "permissionId": "sess_123/perm-7",
     "title": "Write src/main.rs",
     "subject": {
       "type": "tool_call",

@@ -42,6 +42,19 @@ answers ACP's
 { "jsonrpc": "2.0", "id": 1, "result": { "messageId": "msg_7" } }
 ```
 
+| `session/prompt` | In | Type | Default | Limit | |
+| --- | --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | a session active on the connection | |
+| `prompt` | params | array of `ContentBlock` | required | at least one block; blocks the session's `promptCapabilities` grant; the [message size](./transports.md#message-size) | |
+| `idempotencyKey` | params | string | absent: no retry is recognised | 1 to 255 characters | [Retrying a prompt](#retrying-a-prompt) |
+| `_meta["sh.uniji/prompt"]` | params | object | every member absent | | Below |
+| `messageId` | result | string | required | | The inserted `user_message` entry's |
+
+| `sh.uniji/prompt` | Type | Default | Limit | |
+| --- | --- | --- | --- | --- |
+| `delivery` | `"steer"` | absent: queued behind a running turn | a value the server knows | [steering.md](./steering.md) |
+| `sender` | `{sessionId}` | absent: a person's prompt | a session the server lists | [Taking a prompt](#taking-a-prompt) |
+
 ### Accepted, queued and inserted
 
 A prompt a server does not refuse is in one of three states, in this order:
@@ -58,11 +71,43 @@ to the agent, which is also the moment it records the prompt's
 `messageId` is that entry's. A prompt that leaves before it is inserted is
 answered `REQUEST_CANCELLED` (-32800), and no turn begins or ends for it.
 
+### Queueing
+
+A session runs one turn at a time, and a server holds the prompts that wait.
+
+- A prompt accepted while a turn is running, including a turn the agent
+  [started on its own](#a-turn-the-agent-starts-on-its-own), MUST be queued and
+  handed to the agent after that turn ends, in the order the prompts were
+  accepted. A [steer](./steering.md#delivery) is not queued: it joins the turn,
+  or passes the queue when it misses it.
+- A queued prompt is not inserted, so its `session/prompt` stays unanswered
+  until it is handed over, and is then answered with its `messageId`.
+- A prompt discarded before it is inserted is answered `REQUEST_CANCELLED`
+  (-32800) and records nothing. A client withdraws one with
+  [`$/cancel_request`](./cancellation.md#withdrawing-a-queued-prompt), and a
+  [`session/cancel`](./cancellation.md#which-turn-a-cancel-stops) sent while no
+  turn runs withdraws the one accepted first. A
+  [rewind that stops a turn](./rewind.md#a-running-turn), a
+  [close](./session-setup.md) and the agent
+  [going away](#an-agent-that-exits) each discard every
+  one. A cancel that stops a turn discards none ([D2](./departures.md#d2)).
+- A server does not limit how many prompts wait. A client that wants at most
+  one follow-up holds it itself.
+
+ACP v2 lets a prompt "start or contribute to" foreground work, leaving to the
+agent whether a prompt sent while it runs joins that work. A Uniji server
+lets one join only when the client asks for it, with
+`_meta["sh.uniji/prompt"].delivery` set to `steer` ([steering.md](./steering.md)).
+Any other mid-turn prompt waits for its own turn.
+
 ### Taking a prompt
 
 - A server MUST refuse a prompt with `INVALID_PARAMS` (-32602), recording
   nothing, when `prompt` is empty, or when it carries a block the session's
-  [`promptCapabilities`](./session-state.md#the-summary) do not grant. Which
+  [`promptCapabilities`](./session-state.md#the-row) do not grant, reason
+  `unsupportedContent`. A prompt over the server's size bound is refused with
+  reason `tooLarge` (`what: "prompt"`), and a `resource_link` to an upload the
+  server no longer holds with reason `uploadGone`. Which
   block needs which capability is ACP's rule; a session's own
   `promptCapabilities` is Uniji's member, typed as ACP v2's, because the
   agents behind one server accept different content.
@@ -93,8 +138,12 @@ answered `REQUEST_CANCELLED` (-32800), and no turn begins or ends for it.
   that is the state it last sent.
 - A failure before insertion is an error answer, as in ACP. An unknown
   session is refused with `RESOURCE_NOT_FOUND` (-32002). A session whose agent
-  cannot be reached is refused with `AGENT_UNAVAILABLE` (-31004), and nothing
-  is recorded ([errors.md](./errors.md)).
+  cannot be reached is refused with `AGENT_UNAVAILABLE` (-31004), reason
+  `unreachable`, or `agentFailed` when it answered with a failure, and nothing
+  is recorded ([errors.md](./errors.md)). A session the agent will not let
+  this connection drive is refused with `INVALID_PARAMS`, reason
+  `sessionReadOnly`. A steer to a turn that takes no message is refused with
+  reason `steeringUnsupported` ([steering.md](./steering.md#which-sessions-can-be-steered)).
 
 ### Skills
 
@@ -141,43 +190,20 @@ is bound to an agent before its prompt is inserted.
   session's next turn records an `_sh.uniji/error` with `code` `worktree_recut` right
   after its `user_message` (and after any `context_lost`), naming the branch:
   commits made on the old branch are not on the new one.
-- A bind that fails is refused with `AGENT_UNAVAILABLE` (-31004). The prompt
-  is not inserted and nothing is recorded.
+- When the bind rebuilt a working directory but could not put back the
+  changes it was archived with, the session's next turn records an
+  `_sh.uniji/error` with `code` `worktree_unrestored` after any
+  `worktree_recut`, naming why and where the changes are kept.
+- A bind that fails is refused with `AGENT_UNAVAILABLE` (-31004): reason
+  `notConfigured` when the server no longer declares the session's agent, and
+  `cannotRun` when it cannot start. The prompt is not inserted and nothing is
+  recorded.
 - The prompt is checked against `promptCapabilities` after the bind, since an
   unbound session grants none until an agent is behind it.
 - Two prompts racing to bind the same session MUST produce one binding.
 - The bind publishes its own `_sh.uniji/session/changed` (and
   `config_option_update` when the agent declares options) ahead of the
   prompt's events.
-
-### Queueing
-
-A session runs one turn at a time, and a server holds the prompts that wait.
-
-- A prompt accepted while a turn is running, including a turn the agent
-  [started on its own](#a-turn-the-agent-starts-on-its-own), MUST be queued and
-  handed to the agent after that turn ends, in the order the prompts were
-  accepted. A [steer](./steering.md#delivery) is not queued: it joins the turn,
-  or passes the queue when it misses it.
-- A queued prompt is not inserted, so its `session/prompt` stays unanswered
-  until it is handed over, and is then answered with its `messageId`.
-- A prompt discarded before it is inserted is answered `REQUEST_CANCELLED`
-  (-32800) and records nothing. A client withdraws one with
-  [`$/cancel_request`](./cancellation.md#withdrawing-a-queued-prompt), and a
-  [`session/cancel`](./cancellation.md#which-turn-a-cancel-stops) sent while no
-  turn runs withdraws the one accepted first. A
-  [rewind that stops a turn](./rewind.md#a-running-turn), a
-  [close](./session-setup.md) and the agent
-  [going away](#an-agent-that-exits) each discard every
-  one. A cancel that stops a turn discards none ([D2](./departures.md#d2)).
-- A server does not limit how many prompts wait. A client that wants at most
-  one follow-up holds it itself.
-
-ACP v2 lets a prompt "start or contribute to" foreground work, leaving to the
-agent whether a prompt sent while it runs joins that work. A Uniji server
-lets one join only when the client asks for it, with
-`_meta["sh.uniji/prompt"].delivery` set to `steer` ([steering.md](./steering.md)).
-Any other mid-turn prompt waits for its own turn.
 
 ### Retrying a prompt
 
@@ -228,10 +254,6 @@ returned id; a server records it itself, since an agent may not echo it.
 > its server retains, a reopened transcript records the user message the
 > agent keeps, which can carry a line per linked file beside the prompt's
 > text and drops its images.
-
-## Uploading a file
-
-`_sh.uniji/file/upload` is specified in [files.md](./files.md#uploading-a-file).
 
 ## The notifications of a turn
 
@@ -461,7 +483,7 @@ after insertion, and its error ends the turn rather than the
 - The session MUST stay bound: its state returns to `idle`, and
   `SessionInfo.lastError` carries the `error` object's message until a later
   turn ends with another stop reason
-  ([session-state.md](./session-state.md#the-summary)). Prompts
+  ([session-state.md](./session-state.md#the-row)). Prompts
   queued behind the turn run as usual.
 
 ### An agent that exits

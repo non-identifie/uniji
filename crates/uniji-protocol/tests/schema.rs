@@ -21,6 +21,8 @@ use schema_doc::{
 use schemars::SchemaGenerator;
 use serde_json::{Map, Value, json};
 use uniji_protocol::account::*;
+use uniji_protocol::auth::*;
+use uniji_protocol::backend::*;
 use uniji_protocol::directory::*;
 use uniji_protocol::elicitation::*;
 use uniji_protocol::entry::*;
@@ -70,6 +72,7 @@ fn methods(g: &mut SchemaGenerator) -> Vec<Shape> {
         request::<CancelToolCallRequest, CancelToolCallResponse>(g, verbs::TOOL_CALL_CANCEL),
         request::<CancelTerminalRequest, CancelTerminalResponse>(g, verbs::TERMINAL_CANCEL),
         request::<RewindRequest, RewindResponse>(g, verbs::REWIND),
+        request::<RewindSessionRequest, RewindSessionResponse>(g, verbs::SESSION_REWIND),
         request::<ForkSessionRequest, ForkSessionResponse>(g, verbs::FORK),
         request::<RespondPermissionRequest, RespondPermissionResponse>(
             g,
@@ -96,6 +99,9 @@ fn methods(g: &mut SchemaGenerator) -> Vec<Shape> {
         request::<ListDirectoryRequest, DirectoryListing>(g, verbs::LIST_DIRECTORY),
         paramless_request::<AgentList>(g, verbs::LIST_AGENTS),
         paramless_request::<AccountListResponse>(g, verbs::LIST_ACCOUNTS),
+        request::<AgentAuthStatusRequest, AgentAuthStatusResponse>(g, verbs::AUTH_STATUS),
+        request::<AgentLoginRequest, AgentLoginResponse>(g, verbs::AUTH_LOGIN),
+        request::<AgentLogoutRequest, AgentLogoutResponse>(g, verbs::AUTH_LOGOUT),
     ]
 }
 
@@ -109,11 +115,27 @@ fn notifications(g: &mut SchemaGenerator) -> Vec<Shape> {
         push::<TranscriptReplacedNotification>(g, pushes::SESSION_TRANSCRIPT_REPLACED),
         push::<Sequenced<AccountChangedNotification>>(g, pushes::ACCOUNT_CHANGED),
         push::<Sequenced<AccountRemovedNotification>>(g, pushes::ACCOUNT_REMOVED),
+        push::<Sequenced<AgentAuthChangedNotification>>(g, pushes::AUTH_CHANGED),
+        push::<BackendChangedNotification>(g, pushes::BACKEND_CHANGED),
         push::<ServerStoppingNotification>(g, pushes::SERVER_STOPPING),
         push::<PermissionRequestedNotification>(g, pushes::PERMISSION_REQUESTED),
         push::<PermissionResolvedNotification>(g, pushes::PERMISSION_RESOLVED),
         push::<ElicitationRequestedNotification>(g, pushes::ELICITATION_REQUESTED),
         push::<ElicitationResolvedNotification>(g, pushes::ELICITATION_RESOLVED),
+        push::<v2::CompleteElicitationNotification>(g, question::COMPLETE_ELICITATION),
+    ]
+}
+
+fn rewind_keys(g: &mut SchemaGenerator) -> [Value; 2] {
+    use uniji_protocol::meta::key;
+    [
+        meta_key::<SessionRewindMeta>(g, key::SESSION_REWIND, &["RewindSessionRequest"], "_meta"),
+        meta_key::<CursorRewindMeta>(
+            g,
+            key::SESSION_REWIND,
+            &["CursorRewindCapabilities"],
+            "_meta",
+        ),
     ]
 }
 
@@ -137,6 +159,7 @@ fn meta_keys(g: &mut SchemaGenerator) -> Vec<Value> {
         meta_key::<UsageMeta>(g, key::USAGE, UPDATE, "update._meta"),
         meta_key::<Vec<AdvertisedAgent>>(g, key::AGENTS, RESULT, CAPS),
         empty_object(key::AGENT_LIST, RESULT, CAPS),
+        meta_key::<Vec<AdvertisedBackend>>(g, key::BACKENDS, RESULT, CAPS),
         meta_key::<String>(g, key::HOME, RESULT, CAPS),
         meta_key::<String>(g, key::DEFAULT_CWD, RESULT, CAPS),
         meta_key::<SubscriptionsCapability>(g, key::SUBSCRIPTIONS, RESULT, CAPS),
@@ -144,6 +167,7 @@ fn meta_keys(g: &mut SchemaGenerator) -> Vec<Value> {
         meta_key::<FetchCapability>(g, key::FETCH, RESULT, CAPS),
         meta_key::<UpstreamCapability>(g, key::UPSTREAM, RESULT, CAPS),
         meta_key::<AccountsCapability>(g, key::ACCOUNTS, RESULT, CAPS),
+        empty_object(key::AUTH, RESULT, CAPS),
         empty_object(key::DIRECTORIES, RESULT, CAPS),
         meta_key::<PushCapability>(g, key::PUSH, RESULT, CAPS),
         empty_object(key::WORKTREE, RESULT, SESSION),
@@ -213,6 +237,7 @@ fn meta_keys(g: &mut SchemaGenerator) -> Vec<Value> {
             "_meta",
         ),
     ];
+    keys.extend(rewind_keys(g));
     sort_meta_keys(&mut keys);
     keys
 }
@@ -761,6 +786,7 @@ const ACP_SESSION_PARAMS: &[(&str, &str)] = &[
     ("session/new", "NewSessionRequest"),
     ("session/fork", "ForkSessionRequest"),
     ("session/list", "ListSessionsRequest"),
+    ("session/rewind", "RewindSessionRequest"),
     ("session/resume", "ResumeSessionRequest"),
     ("session/prompt", "PromptRequest"),
     ("session/request_permission", "RequestPermissionRequest"),

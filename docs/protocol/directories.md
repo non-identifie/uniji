@@ -28,6 +28,10 @@ A client that finds `sh.uniji/directories` absent MUST NOT call
 the `cwd` of a listed session, or send none, so the session runs in the
 server's default directory.
 
+A server that lists others under `sh.uniji/backends` says on each one's entry
+whether that one serves this method ([servers.md](./servers.md#capabilities)), and a
+client asks it by naming one of its agents ([below](#naming-an-agent)).
+
 ## Browsable roots
 
 A server's operator declares its roots. At least one is always declared, every
@@ -53,22 +57,18 @@ empty ([The entry screen](#the-entry-screen)).
 
 ## `_sh.uniji/directory/list`
 
-| Param | Type | Required | Meaning |
-| --- | --- | --- | --- |
-| `path` | string | no | The directory to list. If absent, the server returns the [entry screen](#the-entry-screen). |
-
 `params` MAY be omitted entirely. A request with no `params` means the same as
-one with no `path`.
+one with no `path`. The result is a `DirectoryListing`.
 
-The result is a `DirectoryListing`:
-
-| Field | Type | Meaning |
-| --- | --- | --- |
-| `path` | string, optional | The canonical path of the directory listed. Absent when the listing is the set of roots. |
-| `parent` | string, optional | Where "up" leads. Absent at the top of a root and for the set of roots. |
-| `entries` | array | Rows, [ordered](#ordering) by the server. |
-| `isGit` | boolean, optional | Whether `path` is inside a git repository. Absent when the server does not say, and for the set of roots. A server that advertises `capabilities.session._meta["sh.uniji/worktree"]` SHOULD send it, and a client MUST NOT offer a new worktree for a directory listed with `isGit: false`, since `session/new` refuses one there. |
-| `truncated` | boolean, optional | `true` when the directory holds entries the server left out to bound the listing. Absent means none was left out for its size. A client MUST NOT read a name's absence from a truncated listing as its absence from the directory. |
+| `_sh.uniji/directory/list` | In | Type | Default | Limit | |
+| --- | --- | --- | --- | --- | --- |
+| `path` | params | string | absent: the [entry screen](#the-entry-screen) | an absolute path ([Containment](#containment)) | The directory to list |
+| `agent` | params | string | absent: the server itself | a `name` the server advertises | Whose server is asked. See [Naming an agent](#naming-an-agent) |
+| `path` | result | string | absent: the set of roots | | The canonical path of the directory listed |
+| `parent` | result | string | absent: the top of a root, or the set of roots | | Where "up" leads |
+| `entries` | result | array of entries | `[]` | | Rows, [ordered](#ordering) by the server |
+| `isGit` | result | boolean | absent: not said | | Whether `path` is inside a git repository. Absent when the server does not say, and for the set of roots. A server that advertises `capabilities.session._meta["sh.uniji/worktree"]` SHOULD send it, and a client MUST NOT offer a new worktree for a directory listed with `isGit: false`, since `session/new` refuses one there. |
+| `truncated` | result | boolean | `false` | | `true` when the directory holds entries the server left out to bound the listing. Absent means none was left out for its size. A client MUST NOT read a name's absence from a truncated listing as its absence from the directory. |
 
 Each entry is `{name, path, browsable}`, with an optional `isRepoRoot`:
 
@@ -99,6 +99,21 @@ Each entry is `{name, path, browsable}`, with an optional `isRepoRoot`:
 
 There is no `parent` in this result because `/home/u/Code` is a root, and the
 directory above it is outside every root.
+
+## Naming an agent
+
+A path means nothing without its machine, and no session exists yet to say which
+one. `agent` is the `name` of an agent under
+[`sh.uniji/agents`](./initialization.md#the-servers-capabilities), and the request is
+answered by the server that runs it, from that server's own roots.
+
+- A client choosing a directory for an agent whose `backend` is another listed
+  server MUST send `agent`. It MAY send it for any agent.
+- A server that lists no other MUST answer from its own roots whatever `agent`
+  names.
+- A server that lists others MUST pass the request to the one that runs the agent
+  named, and answers from its own roots when `agent` is absent or names none it
+  advertises.
 
 ## Containment
 

@@ -338,11 +338,11 @@ async fn an_at_path_completes_from_the_session_directory() {
     listed(&mut client).await;
     let outside = client.shell().completion().expect("an @ word");
     assert_eq!(outside.directory(), Path::new("/"));
-    assert!(
-        outside.refused(),
-        "a directory the backend does not let a client browse"
-    );
-    assert_eq!(drawn(client.shell(), "no path can be read here"), 1);
+    let reason = outside
+        .refused()
+        .expect("a directory the backend does not let a client browse");
+    assert!(reason.contains("not a browsable directory"), "{reason}");
+    assert_eq!(drawn(client.shell(), "no path can be read here: "), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

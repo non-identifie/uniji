@@ -10,12 +10,11 @@ use uniji_daemon::file_links::link_turn;
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::media::path_media_id;
 use uniji_daemon::restore::restore;
+use uniji_daemon::session_file::{amend_entry, append_entry, record_entry, update_entry};
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{
     PromptLog, agent_text, end_session_turn, harness_rooted_at, prompt_stub_runner,
 };
-use uniji_daemon::transcript::{amend_entry, append_entry, record_entry, update_entry};
-use uniji_daemon::turn_end::Ending;
 use uniji_protocol::entry::{EntryBody, v2};
 use uniji_protocol::{
     entry::EntryId,
@@ -27,7 +26,7 @@ use uniji_protocol::{
     session::{NewSessionRequest, NewSessionResponse},
 };
 
-type Transcript = Arc<uniji_daemon::transcript::Transcript>;
+type Transcript = Arc<uniji_daemon::session_file::Transcript>;
 
 struct Session {
     id: String,
@@ -140,12 +139,7 @@ impl Daemon {
     }
 
     async fn settle(&self, session: &Session) {
-        end_session_turn(
-            &self.state,
-            &session.id,
-            Ending::Stopped(StopReason::EndTurn),
-        )
-        .await;
+        end_session_turn(&self.state, &session.id, Ok(StopReason::EndTurn)).await;
     }
 
     async fn body(&self, session: &Session, id: EntryId) -> EntryBody {
@@ -165,6 +159,7 @@ impl Daemon {
     async fn fetched_links(&self, file: &Path) -> (String, Vec<FileLink>) {
         let fetched = handle_request(
             ClientRequest::FetchFile(FetchFileRequest {
+                agent: None,
                 uri: file_uri(file),
                 session_id: None,
                 preview: None,
@@ -302,6 +297,7 @@ async fn a_file_that_is_not_text_links_as_media_and_fetches_only_in_its_session(
     let fetch = |session_id: Option<String>| {
         handle_request(
             ClientRequest::FetchFile(FetchFileRequest {
+                agent: None,
                 uri: uri.clone(),
                 session_id,
                 preview: None,
@@ -319,6 +315,72 @@ async fn a_file_that_is_not_text_links_as_media_and_fetches_only_in_its_session(
     assert_eq!(BASE64.decode(blob.blob.as_bytes()).expect("base64"), PNG);
     let refused = fetch(None).await.expect_err("no session holds it");
     assert_eq!(refused.code, error_code::RESOURCE_NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_reply_naming_a_video_an_image_a_sound_a_pdf_and_a_text_line_links_each() {
+    let daemon = Daemon::new();
+    let media: [(&str, &[u8], &str); 4] = [
+        (
+            "clip.mp4",
+            b"\0\0\0\x18ftypisom\0\0\x02\0isomiso2",
+            "video/mp4",
+        ),
+        ("shot.png", PNG, "image/png"),
+        (
+            "memo.m4a",
+            b"\0\0\0\x1cftypM4A \0\0\0\0M4A isom",
+            "audio/mp4",
+        ),
+        (
+            "spec.pdf",
+            b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n",
+            "application/pdf",
+        ),
+    ];
+    let paths = media.map(|(name, bytes, _)| daemon.file(name, bytes));
+    let notes = daemon.file("notes.md", b"# a\nb\n");
+    let session = daemon.session().await;
+    let named: Vec<String> = paths
+        .iter()
+        .map(|path| format!("`{}`", path.display()))
+        .chain([format!("`{}:2`", notes.display())])
+        .collect();
+
+    let text = named.join(" ");
+
+    let links = daemon.linked_by(&session, &text).await;
+
+    let read: Vec<_> = links
+        .iter()
+        .map(|link| {
+            (
+                marked(&text, link),
+                link.uri.clone(),
+                link.mime_type.as_deref(),
+                link.line,
+            )
+        })
+        .collect();
+    let spans: Vec<String> = named
+        .iter()
+        .map(|token| token.trim_matches('`').to_string())
+        .collect();
+    let mut expected: Vec<_> = paths
+        .iter()
+        .zip(media)
+        .zip(&spans)
+        .map(|((path, (_, _, mime)), span)| {
+            (
+                span.as_bytes(),
+                media_uri(&path_media_id(path)),
+                Some(mime),
+                None,
+            )
+        })
+        .collect();
+    expected.push((spans[4].as_bytes(), file_uri(&notes), None, Some(2)));
+    assert_eq!(read, expected);
 }
 
 #[tokio::test]
@@ -451,7 +513,7 @@ async fn a_failed_turn_links_too() {
     end_session_turn(
         &daemon.state,
         &session.id,
-        Ending::Failed(agent_client_protocol::Error::internal_error().data("the agent failed")),
+        Err(agent_client_protocol::Error::internal_error().data("the agent failed")),
     )
     .await;
 

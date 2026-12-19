@@ -1,0 +1,11 @@
+---
+source: crates/uniji-hermes/src/clarify.rs
+---
+{
+  "answers": {
+    "q0": null,
+    "q1": null,
+    "q2": null
+  },
+  "outcome": "submitted"
+}

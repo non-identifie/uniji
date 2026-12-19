@@ -35,9 +35,9 @@ What is Uniji's on this page, and everything else is ACP's:
 { "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": "sess_123" } }
 ```
 
-| Param | Type | |
-| --- | --- | --- |
-| `sessionId` | string | REQUIRED. The session whose turn to stop |
+| `session/cancel` | In | Type | Default | Limit | |
+| --- | --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | | The session whose turn to stop |
 
 - A server MUST stop the turn, sending ACP's `session/cancel` to an ACP agent,
   or withdraw the prompt

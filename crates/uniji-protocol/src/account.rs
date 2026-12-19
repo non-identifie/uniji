@@ -90,7 +90,7 @@ pub struct UsageWindow {
     /// alone*.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_label: Option<String>,
-    /// Whether a client shows this window unfolded.
+    /// Whether this is one of the account's main limits.
     pub primary: bool,
     /// How much of the allowance is used, from 0 to 100.
     #[serde(default, skip_serializing_if = "Option::is_none")]

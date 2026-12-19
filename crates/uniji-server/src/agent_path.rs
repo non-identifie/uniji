@@ -4,7 +4,7 @@
 //! to the directory it runs in. That directory resolves it; without one, the
 //! diff or location is dropped rather than sent relative or made up.
 //!
-//! docs/protocol/transcript.md § Diffs
+//! The protocol specification's *Transcript* page, § Diffs, states the rules.
 
 use std::path::{Path, PathBuf};
 

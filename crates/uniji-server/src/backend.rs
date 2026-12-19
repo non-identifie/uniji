@@ -3,9 +3,12 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::upstream_link::UpstreamLink;
 use serde_json::Value;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use uniji_protocol::account::AccountListResponse;
+use uniji_protocol::auth::{AgentAuthStatusRequest, AgentLoginRequest, AgentLogoutRequest};
+use uniji_protocol::backend::AdvertisedBackend;
 use uniji_protocol::directory::ListDirectoryRequest;
 use uniji_protocol::elicitation::RespondElicitationRequest;
 use uniji_protocol::envelope::{Envelope, RpcError};
@@ -15,6 +18,7 @@ use uniji_protocol::initialize::{
     AccountsCapability, AdvertisedAgent, AgentCapabilities, Implementation, InitializeRequest,
     PushCapability, UpstreamCapability,
 };
+use uniji_protocol::method;
 use uniji_protocol::permission::RespondPermissionRequest;
 use uniji_protocol::prompt::{
     CancelSessionNotification, CancelTerminalRequest, CancelToolCallRequest, PromptDelivery,
@@ -31,7 +35,7 @@ use uniji_protocol::session::{
 use uniji_protocol::session_options::{SessionOptionsRequest, SetSessionConfigOptionRequest};
 
 use crate::questions::Pending;
-use crate::serve::Origin;
+use crate::serve::{Origin, RequestAsks};
 use crate::snapshot::SnapshotHold;
 use crate::submissions::Submissions;
 
@@ -238,11 +242,20 @@ impl From<History> for Replayed {
 /// Whatever backs a server: it answers each verb, and [`serve`](crate::serve::serve) reads the
 /// connection, frames the answers and keeps their order. A verb with a default is optional.
 pub trait Backend: Send + Sync + 'static {
+    /// What a person is shown for it.
+    const NAME: &'static str;
+    /// What it is, as `sh.uniji/backends` spells it.
+    const KIND: &'static str;
+
     /// Held for as long as one connection is greeted.
     type Client: Send + Sync + 'static;
 
     /// The server's name and version, as `initialize` reports them.
     fn implementation(&self) -> Implementation;
+    /// The one entry under `sh.uniji/backends`, which every agent names: the backend itself.
+    fn identity(&self) -> AdvertisedBackend {
+        AdvertisedBackend::new(self.implementation().name, Self::NAME, Self::KIND)
+    }
     /// Inserted before `adapters`, in the order given.
     fn capabilities(&self) -> AgentCapabilities;
     /// The transcript entry kinds the backend emits. Not on the wire: the backends table
@@ -252,8 +265,10 @@ pub trait Backend: Send + Sync + 'static {
     }
     /// The adapters `initialize` advertises, which a new session may run on.
     fn adapters(&self) -> impl Future<Output = Vec<AdvertisedAgent>> + Send;
-    /// Whether `initialize` advertises `sh.uniji/accounts`.
-    fn advertises_accounts(&self) -> bool;
+    /// Whether `initialize` advertises `sh.uniji/accounts`; not by default.
+    fn advertises_accounts(&self) -> bool {
+        false
+    }
     /// What `_sh.uniji/account/list` answers, beginning `hold` under the lock it is read in.
     /// Asked only of a backend that advertises accounts; none by default.
     fn accounts(&self, _hold: &SnapshotHold) -> impl Future<Output = AccountListResponse> + Send {
@@ -283,8 +298,10 @@ pub trait Backend: Send + Sync + 'static {
     fn options_through(&self, _session_id: &str) -> Option<u64> {
         None
     }
-    /// The home directory `initialize` declares, when known.
-    fn home(&self) -> Option<&str>;
+    /// The home directory `initialize` declares, when known; none by default.
+    fn home(&self) -> Option<&str> {
+        None
+    }
     /// Where a `session/new` naming no `cwd` runs, when known.
     fn default_cwd(&self) -> Option<String>;
     /// What `initialize` declares of the upstream server a translator speaks to, if any.
@@ -311,6 +328,13 @@ pub trait Backend: Send + Sync + 'static {
         _succeeded: bool,
     ) -> Option<impl Future<Output = ()> + Send> {
         None::<std::future::Ready<()>>
+    }
+
+    /// The link to the server a translator speaks to, as it moves after the handshake. Each
+    /// greeted connection that hears it is told `_sh.uniji/backend/changed` for this backend's
+    /// own entry; none by default, which reads as always live.
+    fn upstream_link(&self) -> Option<watch::Receiver<UpstreamLink>> {
+        None
     }
 
     /// Resolves when the server is stopping. Each greeted connection is then told
@@ -396,18 +420,33 @@ pub trait Backend: Send + Sync + 'static {
     /// The live events a newly greeted connection hears.
     fn greet(&self) -> impl Future<Output = LiveEvents> + Send;
     /// Makes `session_id`'s history ready for [`Backend::replay`], before the live stream is
-    /// held back for it.
+    /// held back for it. By default opens the session, outside any snapshot.
     ///
     /// # Errors
     ///
     /// The error the `session/resume` is answered with, such as an unknown session.
-    fn seed_known(&self, session_id: &str) -> impl Future<Output = Result<(), RpcError>> + Send;
-    /// What a `session/resume` replaying from the start sends for `session_id`.
+    fn seed_known(&self, session_id: &str) -> impl Future<Output = Result<(), RpcError>> + Send {
+        let open = OpenSessionRequest {
+            session_id: session_id.to_string(),
+            limit: None,
+        };
+        async move {
+            self.open_session(open, &SnapshotHold::none())
+                .await
+                .map(|_| ())
+        }
+    }
+    /// What a `session/resume` replaying from the start sends for `session_id`. By default the
+    /// backend replays no history, and the resume is refused.
     ///
     /// # Errors
     ///
     /// The error the `session/resume` is answered with, such as an unknown session.
-    fn replay(&self, session_id: &str) -> impl Future<Output = Result<Replayed, RpcError>> + Send;
+    fn replay(&self, _session_id: &str) -> impl Future<Output = Result<Replayed, RpcError>> + Send {
+        std::future::ready(Err(RpcError::invalid_params(
+            "this server replays no history",
+        )))
+    }
     /// What a `session/resume` with no `replayFrom` sends for `session_id`, its state and usage
     /// ([`crate::replay::current`]), and the number of the last [`Numbered`] it reflects: 0 for a
     /// backend whose events are numbered as each connection hears them, whose connection counts
@@ -545,7 +584,9 @@ pub trait Backend: Send + Sync + 'static {
     fn list_directory(&self, params: ListDirectoryRequest) -> impl Future<Output = Reply> + Send;
     /// Answers `session/close`. ACP's close stops the running turn and leaves the session
     /// listed. A backend that can free an agent only by filing it, as every translator's can,
-    /// serves no more than that. A session that does not exist is answered too.
+    /// serves no more than that. A session that does not exist is answered too, and a cancel
+    /// that fails does not fail the close (the protocol specification's *Session setup* page,
+    /// § Closing a session).
     fn close(&self, params: CloseSessionRequest) -> impl Future<Output = Reply> + Send {
         async move {
             let cancel = CancelSessionNotification::new(params.session_id);
@@ -565,6 +606,24 @@ pub trait Backend: Send + Sync + 'static {
         not_served(uniji_protocol::method::SET_MARK)
     }
 
+    /// Whether an agent is signed in, and how it can be. Served with the two below where
+    /// `sh.uniji/auth` is declared.
+    fn auth_status(&self, _params: AgentAuthStatusRequest) -> impl Future<Output = Reply> + Send {
+        not_served(method::AUTH_STATUS)
+    }
+    /// Signs an agent in, asking the calling client alone through `asks`. Served beside the
+    /// connection's other requests, and dropped when the client cancels it or is gone.
+    fn auth_login(
+        &self,
+        _params: AgentLoginRequest,
+        _asks: RequestAsks,
+    ) -> impl Future<Output = Reply> + Send {
+        not_served(method::AUTH_LOGIN)
+    }
+    /// Signs an agent out.
+    fn auth_logout(&self, _params: AgentLogoutRequest) -> impl Future<Output = Reply> + Send {
+        not_served(method::AUTH_LOGOUT)
+    }
     /// Answers `session/archive`.
     fn archive(&self, params: ArchiveSessionRequest) -> impl Future<Output = Reply> + Send;
 
@@ -584,6 +643,132 @@ pub trait Backend: Send + Sync + 'static {
             acknowledged(&UnarchiveSessionResponse::new())
         }
     }
+}
+
+/// The client of a [`Backend`] that tells no connection apart: `()`, which every `initialize`
+/// is greeted with. Used inside `impl Backend`.
+#[macro_export]
+macro_rules! anonymous_clients {
+    () => {
+        type Client = ();
+
+        fn connected(
+            &self,
+            _: &$crate::serve::Origin,
+            _: &::uniji_protocol::initialize::InitializeRequest,
+        ) -> ::std::result::Result<(), ::uniji_protocol::envelope::RpcError> {
+            Ok(())
+        }
+    };
+}
+
+/// Answers each named [`Backend`] verb with the inherent method of the same name on `$hub`, which
+/// takes what the verb takes and answers what it answers. Used inside `impl Backend for $hub`.
+/// `pending_questions` reads a synchronous method, and `prompt` hands a steer to `$hub::steer`
+/// and anything else to `$hub::prompt`, each taking the request and its withdrawal.
+#[macro_export]
+macro_rules! answer_with {
+    ($hub:ident: $($verb:ident),+ $(,)?) => {
+        $($crate::answer_with!(@verb $hub $verb);)+
+    };
+    (@verb $hub:ident current_state) => {
+        fn current_state(
+            &self,
+            session_id: &str,
+        ) -> impl ::std::future::Future<
+            Output = ::std::result::Result<$crate::backend::History, ::uniji_protocol::envelope::RpcError>,
+        > + Send {
+            $hub::current_state(self, session_id)
+        }
+    };
+    (@verb $hub:ident seed_known) => {
+        fn seed_known(
+            &self,
+            session_id: &str,
+        ) -> impl ::std::future::Future<
+            Output = ::std::result::Result<(), ::uniji_protocol::envelope::RpcError>,
+        > + Send {
+            $hub::seed_known(self, session_id)
+        }
+    };
+    (@verb $hub:ident known_session) => {
+        fn known_session(
+            &self,
+            session_id: &str,
+        ) -> impl ::std::future::Future<
+            Output = ::std::result::Result<(), ::uniji_protocol::envelope::RpcError>,
+        > + Send {
+            $hub::known_session(self, session_id)
+        }
+    };
+    (@verb $hub:ident pending_questions) => {
+        fn pending_questions(
+            &self,
+            session_id: &str,
+        ) -> impl ::std::future::Future<Output = $crate::questions::Pending> + Send {
+            ::std::future::ready($hub::pending_questions(self, session_id))
+        }
+    };
+    (@verb $hub:ident prompt) => {
+        async fn prompt(
+            &self,
+            params: ::uniji_protocol::prompt::PromptRequest,
+            delivery: ::std::option::Option<::uniji_protocol::prompt::PromptDelivery>,
+            withdrawal: $crate::backend::Withdrawal,
+        ) -> $crate::backend::Reply {
+            match delivery {
+                Some(::uniji_protocol::prompt::PromptDelivery::Steer) => {
+                    $hub::steer(self, params, withdrawal).await
+                }
+                _ => $hub::prompt(self, params, withdrawal).await,
+            }
+        }
+    };
+    (@verb $hub:ident open_session) => {
+        $crate::answer_with!(@held $hub open_session session::OpenSessionRequest);
+    };
+    (@verb $hub:ident page) => {
+        $crate::answer_with!(@held $hub page session::PageRequest);
+    };
+    (@verb $hub:ident list_sessions) => { $crate::answer_with!(@fn $hub list_sessions session::ListSessionsRequest); };
+    (@verb $hub:ident upload) => { $crate::answer_with!(@fn $hub upload file::UploadFileRequest); };
+    (@verb $hub:ident fetch) => { $crate::answer_with!(@fn $hub fetch file::FetchFileRequest); };
+    (@verb $hub:ident rewind) => { $crate::answer_with!(@fn $hub rewind session::RewindRequest); };
+    (@verb $hub:ident fork) => { $crate::answer_with!(@fn $hub fork session::ForkSessionRequest); };
+    (@verb $hub:ident cancel) => { $crate::answer_with!(@fn $hub cancel prompt::CancelSessionNotification); };
+    (@verb $hub:ident cancel_tool_call) => { $crate::answer_with!(@fn $hub cancel_tool_call prompt::CancelToolCallRequest); };
+    (@verb $hub:ident cancel_terminal) => { $crate::answer_with!(@fn $hub cancel_terminal prompt::CancelTerminalRequest); };
+    (@verb $hub:ident rename) => { $crate::answer_with!(@fn $hub rename session::SetSessionTitleRequest); };
+    (@verb $hub:ident respond_permission) => { $crate::answer_with!(@fn $hub respond_permission permission::RespondPermissionRequest); };
+    (@verb $hub:ident respond_elicitation) => { $crate::answer_with!(@fn $hub respond_elicitation elicitation::RespondElicitationRequest); };
+    (@verb $hub:ident set_config_option) => { $crate::answer_with!(@fn $hub set_config_option session_options::SetSessionConfigOptionRequest); };
+    (@verb $hub:ident new_session) => { $crate::answer_with!(@fn $hub new_session session::NewSessionRequest); };
+    (@verb $hub:ident session_options) => { $crate::answer_with!(@fn $hub session_options session_options::SessionOptionsRequest); };
+    (@verb $hub:ident list_directory) => { $crate::answer_with!(@fn $hub list_directory directory::ListDirectoryRequest); };
+    (@verb $hub:ident close) => { $crate::answer_with!(@fn $hub close session::CloseSessionRequest); };
+    (@verb $hub:ident resume) => { $crate::answer_with!(@fn $hub resume session::ResumeSessionRequest); };
+    (@verb $hub:ident delete) => { $crate::answer_with!(@fn $hub delete session::DeleteSessionRequest); };
+    (@verb $hub:ident mark_read) => { $crate::answer_with!(@fn $hub mark_read session::MarkReadRequest); };
+    (@verb $hub:ident set_mark) => { $crate::answer_with!(@fn $hub set_mark session::SetMarkRequest); };
+    (@verb $hub:ident archive) => { $crate::answer_with!(@fn $hub archive session::ArchiveSessionRequest); };
+    (@verb $hub:ident unarchive) => { $crate::answer_with!(@fn $hub unarchive session::UnarchiveSessionRequest); };
+    (@fn $hub:ident $verb:ident $module:ident :: $request:ident) => {
+        fn $verb(
+            &self,
+            params: ::uniji_protocol::$module::$request,
+        ) -> impl ::std::future::Future<Output = $crate::backend::Reply> + Send {
+            $hub::$verb(self, params)
+        }
+    };
+    (@held $hub:ident $verb:ident $module:ident :: $request:ident) => {
+        fn $verb(
+            &self,
+            params: ::uniji_protocol::$module::$request,
+            hold: &$crate::snapshot::SnapshotHold,
+        ) -> impl ::std::future::Future<Output = $crate::backend::Reply> + Send {
+            $hub::$verb(self, params, hold)
+        }
+    };
 }
 
 fn acknowledged(result: &impl serde::Serialize) -> Reply {

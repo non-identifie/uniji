@@ -39,22 +39,28 @@ impl ClientSetup {
     }
 
     /// Whether an agent offering `offered`, already handed `own`, can take this.
-    pub(crate) fn check(&self, offered: SetupOffer, own: &[v1::McpServer]) -> Result<(), RpcError> {
-        let taken: Vec<&str> = own.iter().filter_map(v1_name).collect();
+    /// `declared` is every declared server, as one left out still holds its name.
+    pub(crate) fn check(
+        &self,
+        offered: SetupOffer,
+        own: &[v1::McpServer],
+        declared: &[v1::McpServer],
+    ) -> Result<(), RpcError> {
+        let taken: Vec<&str> = own.iter().chain(declared).filter_map(v1_name).collect();
         check_mcp_servers(&self.mcp_servers, offered, &taken)?;
         check_additional_directories(&self.additional_directories, offered)
     }
 
-    /// `own` first, then the client's, as the agent's `session/new`, `load`,
-    /// `resume` and `fork` carry them.
-    pub(crate) fn handed(&self, own: Vec<v1::McpServer>) -> Handed {
+    /// `own` and the `declared` roots first, then the client's, as the agent's
+    /// `session/new`, `load`, `resume` and `fork` carry them.
+    pub(crate) fn handed(&self, own: Vec<v1::McpServer>, declared: &[PathBuf]) -> Handed {
         let servers = own
             .into_iter()
             .chain(self.mcp_servers.iter().filter_map(for_agent))
             .collect();
         Handed {
             servers,
-            roots: self.additional_directories.clone(),
+            roots: [declared, &self.additional_directories].concat(),
         }
     }
 }
@@ -89,7 +95,7 @@ pub(crate) fn offered(declared: &v1::AgentCapabilities) -> SetupOffer {
     }
 }
 
-fn v1_name(server: &v1::McpServer) -> Option<&str> {
+pub(crate) fn v1_name(server: &v1::McpServer) -> Option<&str> {
     match server {
         v1::McpServer::Http(server) => Some(&server.name),
         v1::McpServer::Sse(server) => Some(&server.name),
@@ -139,7 +145,7 @@ mod tests {
             {"type": "stdio", "name": "fs", "command": "/bin/fs"}
         ]));
 
-        let handed = client.handed(own);
+        let handed = client.handed(own, &[PathBuf::from("/declared")]);
 
         let names: Vec<_> = handed.servers.iter().filter_map(v1_name).collect();
         assert_eq!(names, ["uniji", "docs", "fs"]);
@@ -147,7 +153,10 @@ mod tests {
             serde_json::to_value(&handed.servers[1]).unwrap_or_default(),
             json!({"type": "http", "name": "docs", "url": "https://x", "headers": [{"name": "a", "value": "b"}]})
         );
-        assert_eq!(handed.roots, [PathBuf::from("/elsewhere")]);
+        assert_eq!(
+            handed.roots,
+            [PathBuf::from("/declared"), PathBuf::from("/elsewhere")]
+        );
     }
 
     #[test]
@@ -165,7 +174,10 @@ mod tests {
             additional_directories: true,
         };
         assert_eq!(
-            client.check(offered, &own).expect_err("refused").reason(),
+            client
+                .check(offered, &own, &[])
+                .expect_err("refused")
+                .reason(),
             Some("mcpServerNameTaken")
         );
     }

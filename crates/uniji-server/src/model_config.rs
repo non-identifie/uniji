@@ -6,8 +6,8 @@ use crate::model_name::ModelName;
 
 use uniji_protocol::session_options::{
     SessionConfigBoolean, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
-    SessionConfigOptionValue, SessionConfigSelect, SessionConfigSelectGroup,
-    SessionConfigSelectOption, SessionConfigSelectOptions,
+    SessionConfigOptionValue, SessionConfigSelect, SessionConfigSelectOption,
+    SessionConfigSelectOptions,
 };
 
 const SWITCH_OFF: &str = "off";
@@ -51,62 +51,38 @@ fn boolean_pair(option: &SessionConfigOption) -> Option<([&str; 2], bool)> {
 
 const LEVEL_IDS: &[&str] = &["effort", "reasoning", "reasoning_effort"];
 
-/// The first word of a model id, which names its vendor.
-/// Auto (`default`) and Composer are Cursor's own models.
-fn vendor_slug(id: &str) -> &str {
-    match id.split('-').next().filter(|slug| !slug.is_empty()) {
-        Some("default" | "composer") => "cursor",
-        Some(slug) => slug,
-        None => id,
-    }
-}
-
-fn vendor_name(slug: &str) -> String {
-    match slug {
-        "cursor" => "Cursor".to_string(),
-        "gpt" => "OpenAI".to_string(),
-        "glm" => "GLM".to_string(),
-        "deepseek" => "DeepSeek".to_string(),
-        other => {
-            let mut letters = other.chars();
-            match letters.next() {
-                Some(first) => first.to_uppercase().to_string() + letters.as_str(),
-                None => String::new(),
-            }
-        }
-    }
-}
-
-/// Groups an ungrouped model select by vendor, in the order the models arrived.
+/// Groups an ungrouped model select by vendor, one vendor included.
 fn group_by_vendor(select: &mut SessionConfigSelect) {
-    let SessionConfigSelectOptions::Ungrouped(rows) = &select.options else {
-        return;
-    };
-    let mut groups: Vec<(String, Vec<SessionConfigSelectOption>)> = Vec::new();
-    for choice in rows.clone() {
-        let slug = vendor_slug(&choice.value.0).to_string();
-        if let Some((_, choices)) = groups.iter_mut().find(|(id, _)| *id == slug) {
-            choices.push(choice);
-        } else {
-            groups.push((slug, vec![choice]));
-        }
+    if let SessionConfigSelectOptions::Ungrouped(rows) = &mut select.options {
+        let groups = crate::model_ladder::vendor_groups(std::mem::take(rows));
+        select.options = SessionConfigSelectOptions::Grouped(groups);
     }
-    select.options = SessionConfigSelectOptions::Grouped(
-        groups
-            .into_iter()
-            .map(|(id, choices)| {
-                SessionConfigSelectGroup::new(id.clone(), vendor_name(&id), choices)
-            })
-            .collect(),
-    );
 }
 
-fn write_default_efforts(select: &mut SessionConfigSelect, listed: &[ListedModel]) {
-    let SessionConfigSelectOptions::Ungrouped(rows) = &mut select.options else {
-        return;
-    };
-    for choice in rows {
-        let Some(word) = effort_word(&choice.value.0, listed) else {
+/// Writes each model's default effort beside its row, unless the backend already did: a held
+/// catalogue's entry for the model, else the level the agent marks default for the model in use,
+/// else the vendor's level from `recommended_levels.toml`.
+fn write_default_efforts(
+    select: &mut SessionConfigSelect,
+    level: Option<&SessionConfigSelect>,
+    listed: &[ListedModel],
+) {
+    let current = select.current_value.clone();
+    for choice in choices_mut(&mut select.options) {
+        if uniji_protocol::session_options::default_effort(choice).is_some() {
+            continue;
+        }
+        let word = match listed.iter().find(|model| *model.id == *choice.value.0) {
+            Some(model) => listed_effort(model),
+            None if choice.value == current => match level {
+                Some(level) => {
+                    declared_default(level).or_else(|| table_effort(choice, Some(level)))
+                }
+                None => table_effort(choice, None),
+            },
+            None => table_effort(choice, None),
+        };
+        let Some(word) = word else {
             continue;
         };
         uniji_protocol::meta::update(
@@ -119,18 +95,58 @@ fn write_default_efforts(select: &mut SessionConfigSelect, listed: &[ListedModel
     }
 }
 
-fn effort_word(model_id: &str, listed: &[ListedModel]) -> Option<String> {
-    let model = listed.iter().find(|model| model.id == model_id)?;
+fn listed_effort(model: &ListedModel) -> Option<String> {
     let level = model.parameters.iter().find(|parameter| {
         LEVEL_IDS.contains(&&*parameter.config_id.0) && boolean_pair(parameter).is_none()
     })?;
     let SessionConfigKind::Select(select) = &level.kind else {
         return None;
     };
-    choices(&select.options)
+    level_name(select, &select.current_value.0)
+}
+
+fn declared_default(level: &SessionConfigSelect) -> Option<String> {
+    choices(&level.options)
         .into_iter()
-        .find(|choice| choice.value == select.current_value)
+        .find(|choice| uniji_protocol::session_options::is_default(choice))
         .map(|choice| choice.name.clone())
+}
+
+/// The vendor's level for `choice`. For the model in use, only a level its select offers.
+fn table_effort(
+    choice: &SessionConfigSelectOption,
+    offered: Option<&SessionConfigSelect>,
+) -> Option<String> {
+    let entry = crate::recommended::choice_level(&choice.value.0, &choice.name)?;
+    match offered {
+        Some(level) => level_name(level, &entry.level),
+        None => Some(capitalised(&entry.level)),
+    }
+}
+
+fn level_name(level: &SessionConfigSelect, id: &str) -> Option<String> {
+    choices(&level.options)
+        .into_iter()
+        .find(|choice| *choice.value.0 == *id)
+        .map(|choice| choice.name.clone())
+}
+
+fn capitalised(id: &str) -> String {
+    let mut letters = id.chars();
+    letters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().collect::<String>() + letters.as_str()
+    })
+}
+
+fn choices_mut(options: &mut SessionConfigSelectOptions) -> Vec<&mut SessionConfigSelectOption> {
+    match options {
+        SessionConfigSelectOptions::Ungrouped(choices) => choices.iter_mut().collect(),
+        SessionConfigSelectOptions::Grouped(groups) => groups
+            .iter_mut()
+            .flat_map(|group| &mut group.options)
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn choices(options: &SessionConfigSelectOptions) -> Vec<&SessionConfigSelectOption> {
@@ -197,7 +213,7 @@ pub fn readings(raw: &[SessionConfigOption]) -> Vec<uniji_protocol::session::Set
     uniji_protocol::session_options::readings(&present(raw))
 }
 
-/// One model from `cursor/list_available_models`, with the parameters that
+/// One model of a catalogue an agent lists apart from the session, with the parameters that
 /// model declares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedModel {
@@ -222,6 +238,7 @@ pub fn present_with(
     listed: &[ListedModel],
 ) -> Vec<SessionConfigOption> {
     let combined = combined(raw);
+    let level = selector(raw, &SessionConfigOptionCategory::ThoughtLevel).cloned();
     let mut shown = labels(raw);
     for option in &mut shown {
         if let Some((pair, on)) = boolean_pair(option) {
@@ -239,7 +256,7 @@ pub fn present_with(
             continue;
         };
         if !listed.is_empty() {
-            write_default_efforts(select, listed);
+            write_default_efforts(select, level.as_ref(), listed);
             group_by_vendor(select);
             // Ranked families use the ladder the sheet already draws.
             crate::model_ladder::mark_ladders(select);
@@ -270,6 +287,7 @@ pub fn present_with(
             select.options = crate::models::tiered(unique);
         }
         name_choices_by_id(&mut select.options);
+        write_default_efforts(select, level.as_ref(), listed);
         crate::model_ladder::arrange(select);
     }
     // A catalogue's level is read as sent, so the vendor's advice is marked here.
@@ -450,6 +468,7 @@ mod tests {
     fn captured(agent: &str) -> Vec<SessionConfigOption> {
         let text = match agent {
             "codex" => include_str!("../tests/fixtures/codex-acp-config.json"),
+            "claude" => include_str!("../tests/fixtures/claude-acp-config.json"),
             _ => include_str!("../tests/fixtures/routed-model-config.json"),
         };
         let values: Vec<serde_json::Value> = serde_json::from_str(text).unwrap();
@@ -692,6 +711,133 @@ mod tests {
             value: "llama-local/qwen3.8-27b".into(),
         };
         assert_eq!(upstream_value(&raw, "model", &pick), pick);
+    }
+
+    fn efforts(select: &SessionConfigSelect) -> Vec<(&str, &str)> {
+        choices(&select.options)
+            .into_iter()
+            .filter_map(|choice| {
+                uniji_protocol::session_options::default_effort(choice)
+                    .map(|word| (&*choice.value.0, word))
+            })
+            .collect()
+    }
+
+    fn ungrouped_models(current: &str, ids: &[&str]) -> Vec<SessionConfigOption> {
+        vec![
+            SessionConfigOption::select(
+                "model",
+                "Model",
+                current,
+                ids.iter()
+                    .map(|id| SessionConfigSelectOption::new(*id, *id))
+                    .collect::<Vec<_>>(),
+            )
+            .category(SessionConfigOptionCategory::Model),
+        ]
+    }
+
+    #[test]
+    fn a_long_list_of_several_vendors_is_grouped_by_vendor_without_a_catalogue() {
+        let raw = ungrouped_models(
+            "grok-4-7",
+            &[
+                "grok-4-7",
+                "grok-4-5",
+                "kimi-k3",
+                "kimi-k2-7-code",
+                "deepseek-v4",
+                "glm-5p3",
+            ],
+        );
+        let shown = present(&raw);
+        let SessionConfigSelectOptions::Grouped(groups) = &model(&shown).options else {
+            panic!("vendors are groups");
+        };
+        let named: Vec<_> = groups
+            .iter()
+            .map(|group| (&*group.group_id.0, &*group.name))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("grok", "Grok"),
+                ("kimi", "Kimi"),
+                ("deepseek", "DeepSeek"),
+                ("glm", "GLM"),
+            ]
+        );
+        assert_eq!(&*model(&shown).current_value.0, "grok-4-7");
+    }
+
+    #[test]
+    fn a_short_list_without_a_ladder_stays_a_list() {
+        let raw = ungrouped_models("grok-4-7", &["grok-4-7", "kimi-k3", "deepseek-v4"]);
+        assert!(matches!(
+            model(&present(&raw)).options,
+            SessionConfigSelectOptions::Ungrouped(_)
+        ));
+    }
+
+    #[test]
+    fn claude_acps_models_carry_the_tables_effort_and_stay_one_vendor() {
+        let shown = present(&captured("claude"));
+        let select = model(&shown);
+        assert_eq!(groups_of(select), ["current", "older"]);
+        let mut marked = efforts(select);
+        marked.sort_unstable();
+        assert_eq!(
+            marked,
+            [("fable", "High"), ("opus", "Medium"), ("sonnet", "Medium")]
+        );
+    }
+
+    #[test]
+    fn a_routed_model_finds_its_effort_by_id() {
+        let raw = vec![
+            SessionConfigOption::select(
+                "model",
+                "Model",
+                "anthropic:claude-opus-5-5",
+                vec![SessionConfigSelectOption::new(
+                    "anthropic:claude-opus-5-5",
+                    "Anthropic · Claude Opus (latest)",
+                )],
+            )
+            .category(SessionConfigOptionCategory::Model),
+        ];
+        assert_eq!(
+            efforts(model(&present(&raw))),
+            [("anthropic:claude-opus-5-5", "Medium")]
+        );
+    }
+
+    #[test]
+    fn the_agents_declared_default_wins_over_the_table() {
+        let mut raw = captured("claude");
+        if let SessionConfigKind::Select(level) = &mut raw[1].kind
+            && let SessionConfigSelectOptions::Ungrouped(levels) = &mut level.options
+        {
+            for choice in levels
+                .iter_mut()
+                .filter(|choice| &*choice.value.0 == "high")
+            {
+                *choice = uniji_protocol::session_options::marked_default(choice.clone());
+            }
+        }
+        let shown = present(&raw);
+        let marked = efforts(model(&shown));
+        assert!(marked.contains(&("opus", "High")), "{marked:?}");
+        assert!(marked.contains(&("sonnet", "Medium")), "{marked:?}");
+    }
+
+    fn groups_of(select: &SessionConfigSelect) -> Vec<&str> {
+        match &select.options {
+            SessionConfigSelectOptions::Grouped(groups) => {
+                groups.iter().map(|group| &*group.group_id.0).collect()
+            }
+            _ => Vec::new(),
+        }
     }
 
     fn cursor_select(
@@ -1117,6 +1263,19 @@ mod tests {
                 ("gpt-5.6-sol", "GPT-5.6 Sol"),
                 ("gpt-5.6-terra", "GPT-5.6 Terra"),
                 ("gpt-5.6-luna", "GPT-5.6 Luna"),
+                ("gemini-4-neon", "Gemini 4 Neon"),
+                ("gemini-4-carbon", "Gemini 4 Carbon"),
+                ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+                ("gemini-4-argon", "Gemini 4 Argon"),
+                ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+                ("muse-wonder-1.0", "Muse Wonder 1.0"),
+                ("muse-spark-1.3", "Muse Spark 1.3"),
+                ("qwen3.8-flash", "Qwen 3.8 Flash"),
+                ("qwen3.7-plus", "Qwen 3.7 Plus"),
+                ("qwen4-max", "Qwen 4 Max"),
+                ("mistral-small-4-0-26-03", "Mistral Small 4"),
+                ("mistral-medium-3-5", "Mistral Medium 3.5"),
+                ("mistral-large-4-0", "Mistral Large 4"),
             ],
         )];
         let shown = present_with(
@@ -1149,8 +1308,26 @@ mod tests {
                 ("cursor", vec![]),
                 ("claude", vec!["claude-opus-5-5"]),
                 ("gpt", vec!["gpt-5.6-sol"]),
+                ("gemini", vec!["gemini-4-neon"]),
+                ("muse", vec!["muse-spark-1.3"]),
+                ("qwen", vec!["qwen4-max"]),
+                ("mistral", vec!["mistral-large-4-0"]),
             ]
         );
+        let stops_of = |vendor: &str| {
+            groups
+                .iter()
+                .find(|group| &*group.group_id.0 == vendor)
+                .unwrap()
+                .options
+                .iter()
+                .filter_map(uniji_protocol::session_options::ladder_stop)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(stops_of("gemini"), ["Hydrogen", "Neon", "Carbon"]);
+        assert_eq!(stops_of("muse"), ["Spark", "Wonder"]);
+        assert_eq!(stops_of("qwen"), ["Flash", "Plus", "Max"]);
+        assert_eq!(stops_of("mistral"), ["Small", "Medium", "Large"]);
     }
 
     #[test]

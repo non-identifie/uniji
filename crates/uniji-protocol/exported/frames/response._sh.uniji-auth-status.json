@@ -1,0 +1,32 @@
+{
+  "jsonrpc": "2.0",
+  "id": 28,
+  "result": {
+    "state": "authenticated",
+    "accounts": [
+      {
+        "label": "Example Pro",
+        "description": "Signed in with a browser",
+        "active": true,
+        "name": "Sam Doe",
+        "email": "sam@example.com",
+        "organization": "Example Org"
+      }
+    ],
+    "methods": [
+      {
+        "methodId": "browser",
+        "name": "Browser",
+        "description": "Opens a sign-in page",
+        "kind": "agent"
+      },
+      {
+        "methodId": "cli",
+        "name": "Terminal",
+        "kind": "terminal"
+      }
+    ],
+    "signOut": true,
+    "seq": 31
+  }
+}

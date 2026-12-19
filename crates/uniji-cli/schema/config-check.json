@@ -16,7 +16,8 @@
       "$ref": "#/$defs/Sessions",
       "default": {
         "agent": null,
-        "server": null
+        "server": null,
+        "directories": []
       }
     },
     "agents": {
@@ -49,6 +50,14 @@
         "address": null
       }
     },
+    "opentunnel": {
+      "description": "Reaching the daemon off the tailnet through a relay.",
+      "$ref": "#/$defs/OpenTunnel",
+      "default": {
+        "on": false,
+        "server": null
+      }
+    },
     "redaction": {
       "description": "What the daemon blanks out of an agent's own text.",
       "$ref": "#/$defs/Redaction",
@@ -74,7 +83,7 @@
       }
     },
     "tools": {
-      "description": "The built-in MCP servers, one `[tools.<server>]` table each. Every\nserver is on unless its table turns it off.",
+      "description": "The MCP servers the daemon hands every session, one `[tools.<server>]`\ntable each. Every server is on unless its table turns it off.",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/UserTool"
@@ -124,6 +133,15 @@
           ],
           "default": null,
           "x-read-by": "client"
+        },
+        "directories": {
+          "description": "The absolute paths every session's agent may work in beyond its working\ndirectory, before any a client names. An agent that takes no such roots\nis not handed them.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "x-read-by": "daemon"
         }
       }
     },
@@ -163,12 +181,12 @@
             "session-meta": null
           }
         },
-        "force-prompt-suggestions": {
-          "description": "Sets `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=true` in the agent's\nenvironment, so claude-agent-acp suggests a next prompt even while the\naccount nears its rate limit. Other agents ignore the variable.",
-          "type": "boolean",
-          "default": true,
-          "x-read-by": "daemon",
-          "x-experimental": true
+        "claude-agent-acp": {
+          "description": "What only claude-agent-acp reads.",
+          "$ref": "#/$defs/ClaudeAgentAcp",
+          "default": {
+            "force-prompt-suggestions": true
+          }
         }
       },
       "required": [
@@ -181,6 +199,19 @@
       "properties": {
         "session-meta": {
           "description": "A table merged key by key over the agent's `session-meta` for an\nunattended session: tables merge, anything else replaces.",
+          "x-read-by": "daemon"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ClaudeAgentAcp": {
+      "description": "`[agents.<id>.claude-agent-acp]`: the keys only claude-agent-acp reads.\nRefuses an unknown key.",
+      "type": "object",
+      "properties": {
+        "force-prompt-suggestions": {
+          "description": "Sets `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=true` in the agent's\nenvironment, so it suggests a next prompt even while the account nears\nits rate limit.",
+          "type": "boolean",
+          "default": true,
           "x-read-by": "daemon"
         }
       },
@@ -227,7 +258,28 @@
       "type": "object",
       "properties": {
         "address": {
-          "description": "Where the daemon serves the Uniji protocol over WebSocket, as `PORT` or\n`HOST:PORT`; a bare port binds loopback only. Absent, there is no\nlistener. `--listen` wins over it.",
+          "description": "Where the daemon serves the Uniji protocol over WebSocket, as `PORT` or\n`ADDR:PORT` with an IP address, not a hostname; a bare port binds\nloopback only. Absent, there is no listener. `--listen` wins over it.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "x-read-by": "daemon"
+        }
+      }
+    },
+    "OpenTunnel": {
+      "description": "`[opentunnel]`: reaching the daemon off the tailnet through a relay it does not run.",
+      "type": "object",
+      "properties": {
+        "on": {
+          "description": "Serves the daemon through a tunnel relay at a `wss://` address, which `uniji\npair` with no address prints a code for. Off by default: turning it on puts the\npairing endpoint on the internet, behind its per-source throttle.",
+          "type": "boolean",
+          "default": false,
+          "x-read-by": "daemon"
+        },
+        "server": {
+          "description": "The tunnel server's base URL, `https://opentunnel.xyz` when absent.",
           "type": [
             "string",
             "null"
@@ -238,11 +290,11 @@
       }
     },
     "Redaction": {
-      "description": "`[redaction]`: what the daemon blanks out of an agent's own text.",
+      "description": "`[redaction]`: what the daemon blanks out of a child process's own text.",
       "type": "object",
       "properties": {
         "agent-stderr": {
-          "description": "Whether the daemon blanks tokens a vendor prefix marks as credentials (`sk-`,\n`ghp_`, `github_pat_`, `xoxb-`, `AKIA`, `AIza`, JWTs) out of agent stderr before\nany client or log sees it. Nothing else is touched; `false` passes stderr through.",
+          "description": "Whether the daemon blanks tokens a vendor prefix marks as credentials (`sk-`,\n`ghp_`, `github_pat_`, `xoxb-`, `AKIA`, `AIza`, JWTs) out of agent and git stderr\nbefore any client or log sees it. Nothing else is touched; `false` passes stderr through.",
           "type": "boolean",
           "default": true,
           "x-read-by": "daemon"
@@ -250,18 +302,18 @@
       }
     },
     "UserServer": {
-      "description": "The servers this machine's clients connect to, not what its own daemon\nruns: that is `[agents]`.",
+      "description": "The servers this machine's clients connect to, and the daemon for one marked `relay`,\nnot what its own daemon runs: that is `[agents]`.",
       "type": "object",
       "properties": {
         "kind": {
           "description": "What answers at the address.",
           "$ref": "#/$defs/ServerKind",
-          "x-read-by": "client"
+          "x-read-by": "daemon, client"
         },
         "address": {
           "description": "Where it answers: `ws://` or `wss://` for `uniji`, anything `ssh` takes\nas a destination for `ssh` (a `Host` alias, `user@host` or\n`ssh://user@host:2222`), and the server's host for any other kind.",
           "type": "string",
-          "x-read-by": "client"
+          "x-read-by": "daemon, client"
         },
         "name": {
           "description": "The name a client lists it under. Falls back to the id.",
@@ -269,37 +321,30 @@
             "string",
             "null"
           ],
-          "x-read-by": "client"
+          "x-read-by": "daemon, client"
         },
-        "username": {
-          "description": "The login, for a server that signs in with a password.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "x-read-by": "client"
-        },
-        "command": {
-          "description": "The `uniji` binary on the host, for `ssh`: a non-interactive login's\n`PATH` often leaves out `~/.local/bin`. Defaults to `uniji`.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "x-read-by": "client"
-        },
-        "instance": {
-          "description": "The instance to reach on the host, for `ssh`. Absent reaches its\ndefault instance.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "x-read-by": "client"
+        "ssh": {
+          "description": "What only an `ssh` server reads; refused on a server of any other kind.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SshServer"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "off": {
           "description": "Kept in the file but not connected to.",
           "type": "boolean",
           "default": false,
-          "x-read-by": "client"
+          "x-read-by": "daemon, client"
+        },
+        "relay": {
+          "description": "Whether the daemon connects to it and serves its sessions beside its own, with the\ncredential in the daemon's `secrets.json`. A client on this machine then reaches it\nthrough the daemon alone. Refused on a `uniji` or `ssh` server.",
+          "type": "boolean",
+          "default": false,
+          "x-read-by": "daemon, client"
         }
       },
       "required": [
@@ -311,6 +356,29 @@
       "description": "What answers at a server's address; a build lists the kinds it connects to.",
       "type": "string",
       "pattern": "^[a-z0-9-]+$"
+    },
+    "SshServer": {
+      "description": "`[servers.<id>.ssh]`: the keys only an `ssh` server reads. Refuses an unknown key.",
+      "type": "object",
+      "properties": {
+        "command": {
+          "description": "The `uniji` binary on the host: a non-interactive login's `PATH` often\nleaves out `~/.local/bin`. Defaults to `uniji`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-read-by": "client"
+        },
+        "instance": {
+          "description": "The instance to reach on the host. Absent reaches its default instance.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-read-by": "client"
+        }
+      },
+      "additionalProperties": false
     },
     "Terminal": {
       "description": "`[terminal]`: how the terminal client draws.",
@@ -392,9 +460,83 @@
       ]
     },
     "UserTool": {
-      "description": "One of the MCP servers the daemon hands a session, under `[tools.<server>]`,\nkeyed by the server's name.",
+      "description": "One of the MCP servers the daemon hands a session, under `[tools.<server>]`,\nkeyed by the server's name: `uniji` and `uniji-review` are built in, and any\nother name declares one, with `command` or `url`.",
       "type": "object",
       "properties": {
+        "command": {
+          "description": "The full command line that starts the server over stdio, split as a POSIX\nshell splits words. The program is an absolute path. Refused beside `url`\nand under a built-in server's name.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-read-by": "daemon"
+        },
+        "url": {
+          "description": "The `http://` or `https://` address of a server reached over HTTP. An\nagent that takes no HTTP server is not handed it. Refused beside `command`\nand under a built-in server's name.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-read-by": "daemon"
+        },
+        "env": {
+          "description": "The environment variables `command` is started with, by name. A value is a\nstring, or `{ secret = \"<name>\" }` for one `uniji tool secret set <name>`\nkeeps. A server naming a secret that is not kept is left out.",
+          "type": "object",
+          "additionalProperties": {
+            "description": "What an `env` or `headers` entry holds.",
+            "anyOf": [
+              {
+                "description": "The value itself.",
+                "type": "string"
+              },
+              {
+                "description": "A value kept in the instance's `secrets.json`.",
+                "type": "object",
+                "properties": {
+                  "secret": {
+                    "description": "The name it is kept under.",
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "secret"
+                ]
+              }
+            ]
+          },
+          "default": {},
+          "x-read-by": "daemon"
+        },
+        "headers": {
+          "description": "The HTTP headers sent to `url`, by name. A value is a string or\n`{ secret = \"<name>\" }`, as in `env`; the secret is the whole header value.",
+          "type": "object",
+          "additionalProperties": {
+            "description": "What an `env` or `headers` entry holds.",
+            "anyOf": [
+              {
+                "description": "The value itself.",
+                "type": "string"
+              },
+              {
+                "description": "A value kept in the instance's `secrets.json`.",
+                "type": "object",
+                "properties": {
+                  "secret": {
+                    "description": "The name it is kept under.",
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "secret"
+                ]
+              }
+            ]
+          },
+          "default": {},
+          "x-read-by": "daemon"
+        },
         "off": {
           "description": "Turns the server off: no session is handed it, and the daemon does not\nadvertise what it serves.",
           "type": "boolean",

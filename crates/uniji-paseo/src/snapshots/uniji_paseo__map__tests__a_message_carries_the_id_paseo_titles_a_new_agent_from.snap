@@ -1,0 +1,8 @@
+---
+source: crates/uniji-paseo/src/map.rs
+---
+{
+  "agentId": "a1",
+  "text": "hi",
+  "messageId": "uniji-1-1"
+}

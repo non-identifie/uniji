@@ -1,0 +1,8 @@
+---
+source: crates/uniji-paseo/src/hub.rs
+---
+{
+  "sessionUpdate": "_sh.uniji/error",
+  "message": "Rate limit reached",
+  "code": "429"
+}

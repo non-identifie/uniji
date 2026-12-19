@@ -57,20 +57,24 @@ pub(crate) fn cut(transcript: &[TranscriptEntry], before: Option<&str>) -> Resul
         None => transcript.len(),
         Some(before) => prompt_position(transcript, before)?,
     };
-    let preceding = &transcript[..at];
-    if !preceding.iter().any(|entry| entry.body.is_prompt()) {
-        return Ok(Cut::BeforeAnyPrompt);
-    }
-    let Some(message_id) = finished_on_stamped_agent_message(preceding) else {
+    cut_at(transcript, at).ok_or_else(|| {
         let point = before.map_or_else(|| "now".to_string(), |id| format!("before prompt {id}"));
-        return Err(RpcError::no_fork_point(
+        RpcError::no_fork_point(
             format!(
                 "a fork {point} needs the turn before it to have ended on an agent message the agent can cut after"
             ),
             None,
-        ));
-    };
-    Ok(Cut::AfterAgentMessage {
+        )
+    })
+}
+
+/// How to cut before the entry at `at`, or `None` where no agent can.
+pub(crate) fn cut_at(transcript: &[TranscriptEntry], at: usize) -> Option<Cut> {
+    let preceding = &transcript[..at];
+    if !preceding.iter().any(|entry| entry.body.is_prompt()) {
+        return Some(Cut::BeforeAnyPrompt);
+    }
+    finished_on_stamped_agent_message(preceding).map(|message_id| Cut::AfterAgentMessage {
         message_id,
         kept: at,
     })
@@ -88,11 +92,7 @@ pub(crate) fn prompt_position(
     }) else {
         return Err(RpcError::no_fork_point(format!("no prompt {before}"), None));
     };
-    let turn = transcript[at].turn;
-    if transcript[..at]
-        .iter()
-        .any(|entry| entry.turn == turn && entry.body.is_prompt())
-    {
+    if steered(transcript, at) {
         return Err(RpcError::no_fork_point(
             format!(
                 "prompt {before} was steered into a running turn, which no agent can cut before"
@@ -101,6 +101,16 @@ pub(crate) fn prompt_position(
         ));
     }
     Ok(at)
+}
+
+/// Whether the prompt at `at` joined a turn another prompt had opened.
+pub(crate) fn steered(transcript: &[TranscriptEntry], at: usize) -> bool {
+    let turn = transcript[at].turn;
+    transcript[..at]
+        .iter()
+        .rev()
+        .take_while(|entry| entry.turn == turn)
+        .any(|entry| entry.body.is_prompt())
 }
 
 fn finished_on_stamped_agent_message(entries: &[TranscriptEntry]) -> Option<String> {
@@ -148,7 +158,7 @@ pub(crate) async fn serve(
         let Some(entry) = sessions.get(&params.session_id) else {
             return Err(RpcError::unknown_session(&params.session_id));
         };
-        let summary = crate::ipc::summary_of(state, &params.session_id, entry).await;
+        let summary = crate::session_view::summary_of(state, &params.session_id, entry).await;
         let transcript = entry.transcript.lock().await.clone();
         (
             summary.uniji.capabilities.fork,
@@ -255,7 +265,7 @@ async fn record_source_worktree(state: &SharedState, source_id: &str, fork_id: &
     };
     if let Some(fork) = sessions.get_mut(fork_id) {
         fork.source_worktree = Some(source.clone());
-        crate::transcript::record_worktree_source(state, fork_id, source).await;
+        crate::session_file::record_worktree_source(state, fork_id, source).await;
     }
 }
 
@@ -266,7 +276,7 @@ async fn empty_fork(
     state: &Arc<SharedState>,
 ) -> Result<SessionId, RpcError> {
     let created = Box::pin(crate::ipc::handle_request(
-        ClientRequest::NewSession(crate::wire::titled(
+        ClientRequest::NewSession(uniji_protocol::daemon::titled(
             NewSessionRequest {
                 cwd,
                 config_options: source.options.iter().filter_map(starting_value).collect(),

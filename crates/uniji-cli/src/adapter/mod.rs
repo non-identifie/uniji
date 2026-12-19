@@ -6,6 +6,7 @@ pub(crate) mod http;
 pub mod install;
 pub mod latest;
 pub mod registry;
+pub(crate) mod reload;
 pub mod upgrade;
 
 use std::io::Write;
@@ -27,6 +28,10 @@ pub const REGISTRY_URL: &str =
 /// Starts an adapter command and reports what it answered to `initialize`.
 pub type Check<'a> = &'a (dyn Fn(&str) -> Result<Answer> + Sync);
 
+/// Asks the running daemon to reread its agents' commands, answering the ones that changed;
+/// `None` when no daemon runs.
+pub type Reload<'a> = &'a (dyn Fn() -> Result<Option<Vec<String>>> + Sync);
+
 /// What the commands that install reach: the network, the configuration file, the
 /// instance, this machine's platform and `PATH`, and the adapter check.
 pub struct AdapterContext<'a> {
@@ -42,6 +47,8 @@ pub struct AdapterContext<'a> {
     pub on_path: &'a dyn Fn(&str) -> Option<std::path::PathBuf>,
     /// Starts a command and reads its answer to `initialize`.
     pub check: Check<'a>,
+    /// Hands the running daemon a command written to the configuration file.
+    pub reload: Reload<'a>,
 }
 
 impl std::fmt::Debug for AdapterContext<'_> {

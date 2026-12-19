@@ -1,0 +1,7 @@
+---
+source: crates/uniji-paseo/src/map.rs
+---
+{
+  "behavior": "deny",
+  "message": "Dismissed by user"
+}

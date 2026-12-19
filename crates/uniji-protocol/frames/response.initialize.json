@@ -41,18 +41,21 @@
         "sh.uniji/agents": [
           {
             "name": "agent-a",
-            "command": "agent-a-acp"
+            "command": "agent-a-acp",
+            "backend": "example-server"
           },
           {
             "name": "agent-b",
             "command": "relay:agent-b",
             "available": false,
-            "remedy": "Install agent-b on the relay host"
+            "remedy": "Install agent-b on the relay host",
+            "backend": "example-server"
           },
           {
             "name": "agent-a",
             "command": "relay:agent-a",
-            "label": "Agent A"
+            "label": "Agent A",
+            "backend": "example-server"
           },
           {
             "name": "bots:yuzu",
@@ -62,16 +65,53 @@
               {
                 "src": "uniji://media/bot-avatar/yuzu"
               }
-            ]
+            ],
+            "backend": "example-server"
           }
         ],
         "sh.uniji/agentList": {},
+        "sh.uniji/backends": [
+          {
+            "id": "example-server",
+            "name": "Example",
+            "kind": "example",
+            "link": "live"
+          },
+          {
+            "id": "build-host",
+            "name": "Build host",
+            "kind": "example",
+            "link": "reconnecting",
+            "since": 1758870200000
+          },
+          {
+            "id": "build-host/relay",
+            "name": "Relay",
+            "kind": "example",
+            "link": "reconnecting",
+            "since": 1758870200000,
+            "reason": "the connection closed",
+            "via": "build-host",
+            "capabilities": {
+              "session": {
+                "delete": {}
+              },
+              "_meta": {
+                "sh.uniji/home": "/home/u",
+                "sh.uniji/upload": {
+                  "maxSize": 8388608
+                }
+              }
+            }
+          }
+        ],
         "sh.uniji/home": "/home/u",
         "sh.uniji/defaultCwd": "/home/u/Code",
         "sh.uniji/subscriptions": {
           "topics": [
             "sessions",
-            "accounts"
+            "accounts",
+            "auth"
           ]
         },
         "sh.uniji/upload": {
@@ -93,6 +133,7 @@
           "maxPushUrl": 2048,
           "maxSendToken": 512
         },
+        "sh.uniji/auth": {},
         "sh.uniji/directories": {}
       }
     },

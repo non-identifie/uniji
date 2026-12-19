@@ -46,25 +46,39 @@ pub(crate) fn insert_backend(
     let shown = path.display().to_string();
     let mut document = document(source, path)?;
     let (backends, inline) = table_at(document.as_table_mut(), false, "servers", &shown)?;
-    let (table, _) = table_at(backends, inline, backend.id, &shown)?;
+    let (table, inline) = table_at(backends, inline, backend.id, &shown)?;
     table.insert("kind", value(backend.kind.as_str()));
     table.insert("address", value(backend.address));
-    for (key, text) in [
-        ("name", backend.name),
-        ("username", backend.username),
-        ("command", backend.command),
+    if let Some(name) = backend.name {
+        table.insert("name", value(name));
+    }
+    for (kind, key, text) in [
+        (backend.kind, "username", backend.username),
+        (&BackendKind::SSH, "command", backend.command),
     ] {
         if let Some(text) = text {
-            table.insert(key, value(text));
+            let (own, _) = table_at(table, inline, kind.as_str(), &shown)?;
+            own.insert(key, value(text));
         }
     }
     checked(document.to_string(), path)
 }
 
-/// Sets `key` of a backend the file already declares: its `username` or `command`.
-pub(crate) fn set_key(
+/// Sets `relay = true` on a backend the file already declares.
+pub(crate) fn set_relay(source: &str, id: &str, path: &Path) -> Result<String> {
+    let shown = path.display().to_string();
+    let mut document = document(source, path)?;
+    let (backends, inline) = table_at(document.as_table_mut(), false, "servers", &shown)?;
+    let (table, _) = table_at(backends, inline, id, &shown)?;
+    table.insert("relay", value(true));
+    checked(document.to_string(), path)
+}
+
+/// Sets `key` in `[servers.<id>.<kind>]` of a backend the file already declares.
+pub(crate) fn set_kind_key(
     source: &str,
     id: &str,
+    kind: &BackendKind,
     key: &str,
     text: &str,
     path: &Path,
@@ -72,8 +86,9 @@ pub(crate) fn set_key(
     let shown = path.display().to_string();
     let mut document = document(source, path)?;
     let (backends, inline) = table_at(document.as_table_mut(), false, "servers", &shown)?;
-    let (table, _) = table_at(backends, inline, id, &shown)?;
-    table.insert(key, value(text));
+    let (table, inline) = table_at(backends, inline, id, &shown)?;
+    let (own, _) = table_at(table, inline, kind.as_str(), &shown)?;
+    own.insert(key, value(text));
     checked(document.to_string(), path)
 }
 
@@ -158,22 +173,21 @@ mod tests {
         .expect("inserts");
         let config = UserConfig::parse(&written, path()).expect("parses");
         assert_eq!(config.backends["dash"].name.as_deref(), Some("Dashboard"));
-        assert_eq!(
-            config.backends["dash"].username.as_deref(),
-            Some("operator")
-        );
+        assert_eq!(config.backends["dash"].username(), Some("operator"));
         assert!(!written.contains("[servers]\n"), "{written}");
     }
 
     #[test]
     fn a_username_joins_a_declared_table_in_place() {
         let source = "# mine\n[servers.dash]\nkind = \"dashboard\"\naddress = \"dash\"\n\n[servers.work]\nkind = \"uniji\"\naddress = \"wss://t\"\n";
-        let written = set_key(source, "dash", "username", "op", path()).expect("sets");
+        let kind = BackendKind::named("dashboard");
+        let set_username = |text| set_kind_key(source, "dash", &kind, "username", text, path());
+        let written = set_username("op").expect("sets");
         assert!(written.starts_with("# mine\n[servers.dash]\n"), "{written}");
         let config = UserConfig::parse(&written, path()).expect("parses");
-        assert_eq!(config.backends["dash"].username.as_deref(), Some("op"));
-        assert_eq!(config.backends["work"].username, None);
-        assert!(set_key(source, "dash", "username", " ", path()).is_err());
+        assert_eq!(config.backends["dash"].username(), Some("op"));
+        assert_eq!(config.backends["work"].username(), None);
+        assert!(set_username(" ").is_err());
     }
 
     #[test]

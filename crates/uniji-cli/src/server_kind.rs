@@ -33,6 +33,9 @@ pub struct ServerKind {
     /// The directory under the instance's data directory where its translator keeps its
     /// listener token, for its pairing and token rotation commands.
     pub translator_dir: Option<&'static str>,
+    /// The keys its `[servers.<id>.<name>]` sub-table reads, each with its doc: a string each,
+    /// which `uniji config docs` lists.
+    pub keys: &'static [(&'static str, &'static str)],
 }
 
 /// An address [`ServerKind::read_address`] read.
@@ -100,6 +103,7 @@ impl ServerKind {
             read_address: None,
             login: None,
             translator_dir: None,
+            keys: &[],
         }
     }
 
@@ -112,6 +116,7 @@ impl ServerKind {
             read_address: None,
             login: None,
             translator_dir: None,
+            keys: &[],
         }
     }
 

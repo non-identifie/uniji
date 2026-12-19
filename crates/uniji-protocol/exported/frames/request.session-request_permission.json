@@ -18,7 +18,7 @@
         "trace": "t-1"
       },
       "sh.uniji/permission": {
-        "permissionId": "p1"
+        "permissionId": "s1/p1"
       }
     }
   }

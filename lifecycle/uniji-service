@@ -107,22 +107,25 @@ else
   tailscale_bin="${TAILSCALE_BIN:-tailscale}"
 fi
 
-# Every session an agent opens is rooted at the daemon's own working directory
-# — the daemon's `spawn_session` reads it straight off the process. So
-# this is not cosmetic: it decides what a session can reach. $HOME is the safe
-# default; a directory holding checkouts is the reason to override.
+# The working directory of a session that names none, read off the daemon's process.
 workdir="${UNIJI_WORKDIR:-$HOME}"
 
 serves="${UNIJI_SERVES:-daemon}"
 
 # Homebrew puts `uniji` beside this script, the release tarball one directory above it; a checkout has neither.
-bin="${UNIJI_BIN:-$script_dir/uniji}"
-[ -f "$bin" ] && [ -x "$bin" ] || bin="$(cd "$script_dir/.." && pwd)/uniji"
-[ -f "$bin" ] && [ -x "$bin" ] || bin="${CARGO_HOME:-$HOME/.cargo}/bin/uniji"
+if [ -n "${UNIJI_BIN:-}" ]; then
+  bin="$UNIJI_BIN"
+else
+  bin="$script_dir/uniji"
+  [ -f "$bin" ] && [ -x "$bin" ] || bin="$(cd "$script_dir/.." && pwd)/uniji"
+  [ -f "$bin" ] && [ -x "$bin" ] || bin="${CARGO_HOME:-$HOME/.cargo}/bin/uniji"
+fi
 state="$HOME/.local/state/$stem"
 # Names the daemon's instance, its data directory `~/.uniji-<slug>`.
 instance="${stem#uniji}"
 instance="${instance#-}"
+# Forwarded to both jobs, so the expose job's own run of this script resolves the same instance.
+UNIJI_INSTANCE="$instance"
 # The default instance's whatever the instance, so one file answers for the host.
 restart_pending="$HOME/.local/state/uniji/restart-pending"
 if [ "$supervisor" = launchd ]; then
@@ -300,25 +303,34 @@ wait_gone() {
 
 boot_out_loaded() {
   [ "$(job_state "$1")" != "not-loaded" ] || return 0
+  local error
   if [ "$supervisor" = systemd ]; then
-    systemctl --user stop "$1.service" 2>/dev/null || true
+    error="$(systemctl --user stop "$1.service" 2>&1)" || {
+      echo "stopping $1 failed — ${error:-$(job_report "$1")}" >&2
+      return 1
+    }
   else
-    launchctl bootout "$(target "$1")" 2>/dev/null || true
+    # A bootout that raced the job's own exit fails with nothing left to stop.
+    if ! error="$(launchctl bootout "$(target "$1")" 2>&1)" && [ "$(job_state "$1")" != not-loaded ]; then
+      echo "bootout $1 failed — ${error:-$(job_report "$1")}" >&2
+      return 1
+    fi
     wait_gone "$1"
   fi
 }
 
 bootout_all() {
   # Reverse order: the route first, then the daemon it points at.
-  local label
+  local label failed=0
   for label in ${expose_label:+"$expose_label"} "$daemon_label"; do
-    boot_out_loaded "$label"
+    boot_out_loaded "$label" || failed=1
   done
+  return "$failed"
 }
 
 # Only the variables the jobs actually read are forwarded. Both supervisors
 # start jobs with almost nothing inherited, so anything absent here is absent at runtime.
-forwarded_env="UNIJI_PORT UNIJI_TAILNET_SERVICE UNIJI_TAILNET_HOST TAILSCALE_BIN RUST_LOG"
+forwarded_env="UNIJI_INSTANCE UNIJI_PORT UNIJI_TAILNET_SERVICE UNIJI_TAILNET_HOST TAILSCALE_BIN RUST_LOG"
 
 plist_env() {
   local out=""
@@ -337,9 +349,107 @@ job_path() {
     path_of "$(dirname "$bin")" "$HOME/.local/bin" "$HOME/.local/share/mise/shims" /opt/homebrew/bin /usr/bin /bin /usr/sbin /sbin
     return
   fi
+  path_of "$(npx_dir)" "$(dirname "$bin")" "$HOME/.local/bin" "$HOME/.local/share/mise/shims" /usr/local/bin /usr/bin /bin
+}
+
+npx_dir() {
   local npx
   npx="$(command -v npx 2>/dev/null || true)"
-  path_of "${npx:+$(dirname "$npx")}" "$(dirname "$bin")" "$HOME/.local/bin" "$HOME/.local/share/mise/shims" /usr/local/bin /usr/bin /bin
+  [ -n "$npx" ] || return 0
+  stable_node_dir "$(dirname "$npx")"
+}
+
+# A folder holding one Node version, gone after that version is uninstalled.
+versioned_node_dir() {
+  case "$1" in
+    */versions/node/*/bin | */node-versions/*/installation/bin | */fnm_multishells/*/bin | */mise/installs/node/*/bin) return 0 ;;
+  esac
+  return 1
+}
+
+# A Node folder the job's PATH may name: a versioned one, or a version manager's link to one.
+node_dir() {
+  versioned_node_dir "$1" && return 0
+  case "$1" in
+    */current/bin | */aliases/default/bin) return 0 ;;
+  esac
+  return 1
+}
+
+real_dir() { (cd -P "$1" 2>/dev/null && pwd); }
+
+# The version manager's link to its current Node, so a Node upgrade leaves the job's PATH valid,
+# taken only when it gives the same npx. A link that cannot is passed over for the version's folder.
+stable_node_dir() {
+  local dir="$1" root candidate
+  case "$dir" in
+    */versions/node/*/bin)
+      root="${dir%/versions/node/*}"
+      candidate="$root/current/bin"
+      if [ -f "$root/nvm.sh" ] && [ -x "$candidate/npx" ] && [ "$(real_dir "$candidate")" = "$(real_dir "$dir")" ]; then
+        dir="$candidate"
+      fi
+      ;;
+    */node-versions/*/installation/bin | */fnm_multishells/*/bin)
+      for root in "${dir%/node-versions/*}" "${FNM_DIR:-}" "${XDG_DATA_HOME:-$HOME/.local/share}/fnm" "$HOME/.fnm"; do
+        candidate="$root/aliases/default/bin"
+        if [ -n "$root" ] && [ "$root" != "$dir" ] && [ -x "$candidate/npx" ]; then
+          echo "$candidate"
+          return
+        fi
+      done
+      # A multishell link lives as long as its shell, so the job names the version it points at.
+      case "$dir" in */fnm_multishells/*) dir="$(real_dir "$dir" || echo "$dir")" ;; esac
+      ;;
+    */mise/installs/node/*/bin)
+      candidate="${dir%/installs/node/*}/shims"
+      [ -x "$candidate/npx" ] && dir="$candidate"
+      ;;
+  esac
+  echo "$dir"
+}
+
+warn_pinned_node() {
+  local dir version
+  dir="$(npx_dir)"
+  versioned_node_dir "$dir" || return 0
+  case "$dir" in
+    */versions/node/*/bin)
+      version="${dir#*/versions/node/}"
+      version="${version%%/*}"
+      echo "npx is nvm's, and the unit's PATH pins Node $version at $dir — after a Node upgrade, run \`uniji-service install\` again, or set NVM_SYMLINK_CURRENT=true where nvm loads, run \`nvm use default\`, then install again" >&2
+      ;;
+    *)
+      echo "the unit's PATH pins Node at $dir — after a Node upgrade, run \`uniji-service install\` again" >&2
+      ;;
+  esac
+}
+
+job_file_path_dirs() {
+  local file value
+  file="$(job_file "$1")"
+  [ -r "$file" ] || return 0
+  if [ "$supervisor" = systemd ]; then
+    value="$(sed -n 's/^Environment="PATH=\(.*\)"$/\1/p' "$file")"
+    value="${value//%%/%}"
+    value="${value//\\\"/\"}"
+    value="${value//\\\\/\\}"
+  else
+    value="$(awk -F'<string>|</string>' '/<key>PATH<\/key>/ { print $2; exit }' "$file")"
+    value="${value//&lt;/<}"
+    value="${value//&gt;/>}"
+    value="${value//&amp;/&}"
+  fi
+  [ -n "$value" ] && tr ':' '\n' <<<"$value"
+}
+
+report_gone_node() {
+  local dir
+  while IFS= read -r dir; do
+    node_dir "$dir" && [ ! -d "$dir" ] &&
+      echo "  PATH names $dir, which is gone — run \`uniji-service install\` again from a shell where npx is the Node to use"
+  done < <(job_file_path_dirs "$1")
+  return 0
 }
 
 adapters_use_npx() {
@@ -385,6 +495,9 @@ write_plist() {
   shift 3
   local keepalive="$keepalive_on_failure"
   [ "$mode" = always ] && keepalive="$keepalive_always"
+  # launchd throttles the CPU and I/O of a job that names no type, and every build an agent runs inherits it.
+  local process_type=""
+  [ "$label" = "$daemon_label" ] && process_type=$'\n    <key>ProcessType</key><string>Interactive</string>'
   local arg args=""
   for arg in "$@"; do
     args+="        <string>$(xml_escape "$arg")</string>"$'\n'
@@ -404,7 +517,7 @@ $args    </array>
         <key>HOME</key><string>$(xml_escape "$HOME")</string>
         <key>PATH</key><string>$(xml_escape "$(job_path)")</string>
 $(plist_env)    </dict>
-    <key>RunAtLoad</key><true/>
+    <key>RunAtLoad</key><true/>$process_type
 $keepalive
     <key>ThrottleInterval</key><integer>10</integer>
     <key>WorkingDirectory</key><string>$(xml_escape "$workdir")</string>
@@ -517,13 +630,16 @@ owe_restart() {
 # Other labels stay: each instance's job settles only its own.
 settle_restart() {
   [ -e "$restart_pending" ] || return 0
-  local remaining
-  remaining="$(grep -vxF "$(active_daemon_label)" "$restart_pending" || true)"
-  if [ -n "$remaining" ]; then
-    printf '%s\n' "$remaining" >"$restart_pending"
-  else
-    rm -f "$restart_pending"
-  fi
+  local remaining status=0
+  remaining="$(grep -vxF "$(active_daemon_label)" "$restart_pending")" || status=$?
+  case "$status" in
+    0) printf '%s\n' "$remaining" >"$restart_pending" ;;
+    1) rm -f "$restart_pending" ;;
+    *)
+      echo "could not read $restart_pending — leaving it, and the restarts it owes, as they are" >&2
+      return 1
+      ;;
+  esac
 }
 
 # ── verbs ────────────────────────────────────────────────────
@@ -538,7 +654,7 @@ cmd_install() {
     [ -n "$expose_label" ] || return 1
     registered=("$expose_label")
   fi
-  [ -x "$bin" ] || {
+  [ -f "$bin" ] && [ -x "$bin" ] || {
     echo "no uniji binary at $bin — install uniji with Homebrew or https://uniji.sh, or set UNIJI_BIN" >&2
     return 1
   }
@@ -548,7 +664,7 @@ cmd_install() {
     echo "UNIJI_WORKDIR=$workdir is not a directory" >&2
     return 1
   }
-  mkdir -p "$state" "$job_dir"
+  mkdir -p "$state" "$job_dir" || return 1
 
   local daemon_args
   case "$serves" in
@@ -572,13 +688,19 @@ cmd_install() {
   if [ "$supervisor" = systemd ] && ! command -v npx >/dev/null 2>&1 && adapters_use_npx; then
     echo "no npx on PATH — the unit's PATH cannot name it, and adapters launched through npx will not start" >&2
   fi
+  [ "$supervisor" = systemd ] && warn_pinned_node
 
   # Every job keeps its data, a translator's listener token included, in its instance's.
   [ -n "$instance" ] && daemon_args+=("--instance" "$instance")
-  [ "$brewed" = 1 ] || write_job "$daemon_label" "$state/daemon.log" always "${daemon_args[@]}"
-  [ -n "$expose_label" ] && write_job "$expose_label" "$state/expose.log" on-failure "$self" "expose"
+  # `cmd_up` calls this on the left of `||`, which turns errexit off in here.
+  if [ "$brewed" = 0 ]; then
+    write_job "$daemon_label" "$state/daemon.log" always "${daemon_args[@]}" || return 1
+  fi
+  if [ -n "$expose_label" ]; then
+    write_job "$expose_label" "$state/expose.log" on-failure "$self" "expose" || return 1
+  fi
 
-  bootout_all
+  bootout_all || return 1
   local label
   for label in "${registered[@]}"; do
     if ! job_load "$label"; then
@@ -591,12 +713,17 @@ cmd_install() {
 }
 
 cmd_uninstall() {
-  bootout_all
-  cmd_unexpose
+  local failed=0
+  if ! bootout_all; then
+    echo "kept the $supervisor jobs and the adapter hosts, since a job is still loaded" >&2
+    return 1
+  fi
+  cmd_unexpose || failed=1
   local label
   for label in "${labels[@]}"; do job_remove "$label"; done
   echo "removed the $supervisor jobs"
-  stop_adapter_hosts
+  stop_adapter_hosts || failed=1
+  return "$failed"
 }
 
 # Hosts outlive the daemon by design, and a
@@ -647,8 +774,10 @@ cmd_up() {
 }
 
 cmd_down() {
-  bootout_all
-  cmd_unexpose
+  local failed=0
+  bootout_all || failed=1
+  cmd_unexpose || failed=1
+  [ "$failed" = 0 ] || return 1
   echo "stopped uniji (all jobs booted out)"
 }
 
@@ -665,7 +794,7 @@ reregister_daemon() {
   local previous
   previous="$(job_pid "$active")"
   # An unloaded job is bootstrapped too: that is how a failed bootstrap is retried.
-  boot_out_loaded "$active"
+  boot_out_loaded "$active" || return 1
   reload_until_running "$active" "$previous"
 }
 
@@ -707,12 +836,17 @@ cmd_restart() {
     owe_restart
     return 1
   fi
-  settle_restart
+  local failed=0
+  settle_restart || failed=1
   wait_healthy 20 || true
   # Re-asserted after the daemon, not with it: `tailscale serve` against a port
   # nothing is listening on is a route to a closed door.
-  [ -n "$expose_label" ] && { job_restart "$expose_label" >/dev/null 2>&1 || true; }
-  cmd_status
+  if [ -n "$expose_label" ] && ! job_restart "$expose_label" >/dev/null 2>&1; then
+    echo "restarting $expose_label failed — $(job_report "$expose_label")" >&2
+    failed=1
+  fi
+  cmd_status || failed=1
+  return "$failed"
 }
 
 cmd_expose() {
@@ -739,7 +873,11 @@ cmd_expose() {
 cmd_unexpose() {
   [ "$host_routed" = 0 ] || return 0
   [ -n "$service" ] || return 0
-  "$tailscale_bin" serve --service="$service" --https=443 off >/dev/null 2>&1 || true
+  local error
+  error="$("$tailscale_bin" serve --service="$service" --https=443 off 2>&1)" || {
+    echo "tailscale serve off for $service failed — ${error:-no output}" >&2
+    return 1
+  }
 }
 
 # Whether the route is actually asserted, which is the question worth asking —
@@ -800,6 +938,7 @@ cmd_status() {
 
   echo "$stem: $verdict"
   echo "  $active  $daemon_state ($serves)"
+  report_gone_node "$active"
   if [ -n "$expose_label" ]; then
     # `loaded` is the healthy resting state here: the job asserted the route and
     # exited, and KeepAlive brings it back only if that failed.

@@ -9,12 +9,13 @@ use ratatui::Frame;
 use ratatui::layout::{Rect, Size};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use uniji_protocol::account::{
     Account, AccountReport, BalanceUnit, UnavailableReason, UsageBalance, UsageLevel, UsageWindow,
 };
 
 use crate::capabilities::Capabilities;
+use crate::draw::overlay;
 use crate::text::{cells, fit};
 use crate::theme::Role;
 use crate::theme::Scheme;
@@ -25,8 +26,6 @@ const DAY: u64 = 24 * HOUR;
 /// Three missed five-minute refreshes, which is what a throttled source looks like.
 const STALE_AFTER: u64 = 15 * MINUTE;
 const WIDTH: u16 = 76;
-/// The least of the panes worth leaving beside the view on each side.
-const LEDGE: u16 = 6;
 const INDENT: &str = "   ";
 const SEPARATOR: &str = " · ";
 /// How far over its pace tick a window fills hot, in points of the window.
@@ -126,21 +125,7 @@ impl View {
         now: u64,
         capabilities: Capabilities,
     ) {
-        let width = if body.width < WIDTH + 2 * LEDGE {
-            body.width
-        } else {
-            WIDTH
-        };
-        let area = Rect {
-            x: body.x + (body.width - width) / 2,
-            y: body.y,
-            width,
-            height: body.height,
-        };
-        let block = Block::bordered().title(" Usage ");
-        let inner = block.inner(area);
-        frame.render_widget(Clear, area);
-        frame.render_widget(block, area);
+        let inner = overlay(frame, body, WIDTH, " Usage ");
         self.drew_in.set(inner.as_size());
 
         let card = Card {
@@ -414,6 +399,13 @@ fn pace(window: &UsageWindow, now: u64) -> Option<(f64, String)> {
     Some((gap, format!("{span} {side}")))
 }
 
+/// Usage over an even pace, 1 being even. The floor keeps a window that just
+/// started from reading as fast.
+fn burn_rate(window: &UsageWindow, now: u64) -> Option<f64> {
+    let used = window.used_pct.filter(|used| used.is_finite())?;
+    Some(used / expected_pct(window, now)?.max(10.0))
+}
+
 /// Under an hour in minutes, never zero; under a day in hours; else in days.
 #[expect(
     clippy::cast_possible_truncation,
@@ -460,15 +452,16 @@ fn reset_words(window: &UsageWindow, now: u64) -> Option<String> {
     if left == 0 {
         return Some("resets now".to_string());
     }
+    Some(format!("resets in {}", time_left(left)))
+}
+
+pub(crate) fn time_left(left: u64) -> String {
     let units: &[(u64, char)] = if left < DAY {
         &[(60, 'h'), (1, 'm')]
     } else {
         &[(1_440, 'd'), (60, 'h')]
     };
-    Some(format!(
-        "resets in {}",
-        compact(left.div_ceil(MINUTE), units, 2)
-    ))
+    compact(left.div_ceil(MINUTE), units, 2)
 }
 
 /// The reading's age, and whether it is stale.
@@ -599,13 +592,13 @@ fn full_window(account: &Account) -> Option<&UsageWindow> {
         .max_by_key(|window| window.resets_at.unwrap_or(u64::MAX))
 }
 
-/// The source's highest level first, then the least spare against the pace
-/// tick, then the highest share where no pace can be read.
+/// The source's highest level first, then the fastest rate against an even
+/// pace, then the highest share where no pace can be read.
 fn tighter(a: &UsageWindow, b: &UsageWindow, now: u64) -> Ordering {
     let key = |window: &UsageWindow| {
         let rank = level_rank(window.level);
-        match pace(window, now) {
-            Some((gap, _)) => (rank, 1, -gap),
+        match burn_rate(window, now) {
+            Some(rate) => (rank, 1, rate),
             None => (rank, 0, window.used_pct.unwrap_or(-1.0)),
         }
     };
@@ -613,24 +606,39 @@ fn tighter(a: &UsageWindow, b: &UsageWindow, now: u64) -> Ordering {
     b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.total_cmp(&a.2))
 }
 
-/// The windows a card shows, tightest first, and those it folds: a full
-/// account shows its full window alone; otherwise the primary windows, a raised
-/// one and the tightest show.
+fn shortest_first(windows: &[UsageWindow]) -> Vec<&UsageWindow> {
+    let mut ordered: Vec<&UsageWindow> = windows.iter().collect();
+    ordered.sort_by_key(|window| {
+        window
+            .duration
+            .filter(|duration| *duration > 0)
+            .unwrap_or(u64::MAX)
+    });
+    ordered
+}
+
+fn is_unused(window: &UsageWindow, now: u64) -> bool {
+    window.used_pct == Some(0.0) && window.resets_at.is_none_or(|resets| resets <= now)
+}
+
+/// The windows a card shows and those it folds, each shortest first. The tightest never folds,
+/// and with nothing used the shortest stands for the rest.
 fn partitioned(account: &Account, now: u64) -> (Vec<&UsageWindow>, Vec<&UsageWindow>) {
-    let mut sorted: Vec<&UsageWindow> = windows(account).iter().collect();
-    sorted.sort_by(|a, b| tighter(a, b, now));
+    let ordered = shortest_first(windows(account));
     if let Some(full) = full_window(account) {
-        let folded = sorted.into_iter().filter(|window| window.id != full.id);
-        return (vec![full], folded.collect());
+        return ordered.into_iter().partition(|window| window.id == full.id);
     }
-    let any_primary = sorted.iter().any(|window| window.primary);
-    let tightest = sorted
-        .first()
-        .filter(|_| any_primary)
-        .map(|window| &window.id);
-    sorted.into_iter().partition(|window| {
-        window.primary || level_rank(window.level) > 0 || Some(&window.id) == tightest
-    })
+    let kept = if ordered.iter().all(|window| is_unused(window, now)) {
+        ordered.first().copied()
+    } else if ordered.iter().any(|window| window.primary) {
+        ordered.iter().copied().min_by(|a, b| tighter(a, b, now))
+    } else {
+        None
+    }
+    .map(|window| &window.id);
+    ordered
+        .into_iter()
+        .partition(|window| !is_unused(window, now) || Some(&window.id) == kept)
 }
 
 fn wrapped(text: &str, room: usize) -> Vec<String> {
@@ -788,6 +796,156 @@ mod tests {
             balance_words(&left(40.0, Some(50.0))),
             "40 of 50 credits left"
         );
+    }
+
+    const NOW: u64 = 1_000 * DAY;
+
+    fn named(id: &str, used: Option<f64>, hours: u64, left: u64) -> UsageWindow {
+        UsageWindow {
+            id: id.into(),
+            primary: false,
+            ..window(
+                used,
+                (hours > 0).then_some(hours * HOUR),
+                (left > 0).then(|| NOW + left * HOUR),
+            )
+        }
+    }
+
+    /// The ids `partitioned` shows, then those it folds.
+    fn split(windows: Vec<UsageWindow>) -> (Vec<String>, Vec<String>) {
+        let account = Account {
+            report: AccountReport::Available {
+                windows,
+                balances: Vec::new(),
+            },
+            ..serde_json::from_value(serde_json::json!({
+                "accountId": "a", "provider": "example", "providerName": "Example",
+                "agents": ["example"], "login": null, "plan": null, "observedAt": NOW,
+                "report": {"status": "available", "windows": [], "balances": []},
+            }))
+            .expect("an account decodes")
+        };
+        let (shown, folded) = partitioned(&account, NOW);
+        let ids = |windows: Vec<&UsageWindow>| {
+            windows
+                .iter()
+                .map(|window| window.id.clone())
+                .collect::<Vec<_>>()
+        };
+        (ids(shown), ids(folded))
+    }
+
+    #[test]
+    fn windows_run_shortest_first_whatever_their_usage() {
+        for (session, weekly) in [(1.0, 99.0), (99.0, 1.0)] {
+            let (shown, folded) = split(vec![
+                named("none", Some(50.0), 0, 0),
+                named("weekly", Some(weekly), 168, 48),
+                named("opus", Some(50.0), 168, 48),
+                named("five", Some(session), 5, 2),
+            ]);
+            assert_eq!(shown, ["five", "weekly", "opus", "none"]);
+            assert!(folded.is_empty(), "{folded:?}");
+        }
+        let zero = UsageWindow {
+            duration: Some(0),
+            ..named("zero", Some(5.0), 0, 0)
+        };
+        let (shown, _) = split(vec![zero, named("weekly", Some(5.0), 168, 48)]);
+        assert_eq!(shown, ["weekly", "zero"]);
+    }
+
+    #[test]
+    fn only_an_unused_window_folds() {
+        let primary = |window: UsageWindow| UsageWindow {
+            primary: true,
+            ..window
+        };
+        let past = UsageWindow {
+            resets_at: Some(NOW - 1),
+            ..named("past", Some(0.0), 168, 0)
+        };
+        let (shown, folded) = split(vec![
+            primary(named("idle_week", Some(0.0), 168, 0)),
+            primary(named("idle_session", Some(0.0), 5, 0)),
+            named("used", Some(3.0), 168, 0),
+            named("running", Some(0.0), 168, 48),
+            named("unknown", None, 168, 0),
+            past,
+            primary(named("main", Some(90.0), 168, 48)),
+        ]);
+        assert_eq!(shown, ["used", "running", "unknown", "main"]);
+        assert_eq!(folded, ["idle_session", "idle_week", "past"]);
+
+        let raised = UsageWindow {
+            level: UsageLevel::Warning,
+            ..primary(named("raised", Some(0.0), 168, 0))
+        };
+        let (shown, _) = split(vec![raised, named("five", Some(20.0), 5, 2)]);
+        assert_eq!(shown, ["five", "raised"], "the tightest never folds");
+    }
+
+    #[test]
+    fn the_tightest_window_is_the_fastest_judged_from_a_tenth_passed() {
+        let passed = |id, used, length: u64, percent: u64| UsageWindow {
+            resets_at: Some(NOW + length * HOUR / 100 * (100 - percent)),
+            ..named(id, Some(used), length, 0)
+        };
+        let weekly = passed("weekly", 17.0, 168, 30);
+        for (used, percent, first) in [
+            (1.2, 14, Ordering::Greater),
+            (2.0, 1, Ordering::Greater),
+            (15.0, 5, Ordering::Less),
+            (60.0, 50, Ordering::Less),
+        ] {
+            let session = passed("session", used, 5, percent);
+            assert_eq!(
+                tighter(&session, &weekly, NOW),
+                first,
+                "{used}% at {percent}%"
+            );
+        }
+    }
+
+    #[test]
+    fn an_account_with_nothing_used_shows_its_shortest_window() {
+        for primary in [true, false] {
+            let idle = |id, hours| UsageWindow {
+                primary,
+                ..named(id, Some(0.0), hours, 0)
+            };
+            let (shown, folded) = split(vec![idle("weekly", 168), idle("five", 5)]);
+            assert_eq!(shown, ["five"], "primary {primary}");
+            assert_eq!(folded, ["weekly"], "primary {primary}");
+        }
+
+        let past = UsageWindow {
+            primary: true,
+            resets_at: Some(NOW - 1),
+            ..named("weekly", Some(0.0), 168, 0)
+        };
+        let (shown, _) = split(vec![past, named("five", Some(0.0), 5, 0)]);
+        assert_eq!(
+            shown,
+            ["five"],
+            "a reset already past gives no pace to lead by"
+        );
+    }
+
+    #[test]
+    fn a_full_account_shows_its_full_window_alone() {
+        let full = UsageWindow {
+            primary: true,
+            ..named("five", Some(100.0), 5, 2)
+        };
+        let (shown, folded) = split(vec![
+            named("opus", Some(40.0), 168, 48),
+            named("day", Some(92.0), 24, 3),
+            full,
+        ]);
+        assert_eq!(shown, ["five"]);
+        assert_eq!(folded, ["day", "opus"]);
     }
 
     #[test]

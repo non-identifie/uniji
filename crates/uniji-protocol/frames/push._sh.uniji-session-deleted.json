@@ -5,7 +5,7 @@
     "sessionId": "s1",
     "_meta": {
       "sh.uniji/seq": {
-        "seq": 18,
+        "seq": 19,
         "topic": "sessions"
       }
     }

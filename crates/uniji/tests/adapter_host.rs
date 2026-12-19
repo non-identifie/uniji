@@ -271,10 +271,10 @@ fn attach_reports_the_generation_the_host_was_launched_with() {
     let mut stream = host.connect();
     let reply = round_trip(
         &mut stream,
-        &String::from_utf8(uniji_daemon::host::attach::attach_request()).expect("utf-8"),
+        &String::from_utf8(uniji_adapter_host::attach::attach_request()).expect("utf-8"),
     );
     let reply: serde_json::Value = serde_json::from_str(&reply).expect("a JSON reply");
-    let attached: uniji_daemon::host::attach::Attached =
+    let attached: uniji_adapter_host::attach::Attached =
         serde_json::from_value(reply["result"].clone()).expect("an attach reply");
     assert_eq!(attached.adapter, "claude");
     assert_eq!(attached.generation, 4);
@@ -348,8 +348,8 @@ fn adapter_stderr_reaches_the_log() {
     assert!(log.contains("boom"), "{log}");
 }
 
-fn hosted(dir: &Path) -> uniji_daemon::hosted::AdapterSpawn {
-    uniji_daemon::hosted::AdapterSpawn::Hosted {
+fn hosted(dir: &Path) -> uniji_adapter_host::hosted::AdapterSpawn {
+    uniji_adapter_host::hosted::AdapterSpawn::Hosted {
         program: PathBuf::from(env!("CARGO_BIN_EXE_uniji")),
         hosts_dir: dir.join("hosts"),
         idle_timeout: Duration::from_secs(1),
@@ -520,7 +520,7 @@ async fn attach_reads_a_launched_hosts_identity() {
         .expect("the binary runs");
     assert!(output.status.success());
 
-    let (_stream, attached) = uniji_daemon::hosted::attach(&host.socket())
+    let (_stream, attached) = uniji_adapter_host::hosted::attach(&host.socket())
         .await
         .expect("the host answers");
     assert_eq!(attached.adapter, "echoer");
@@ -531,9 +531,12 @@ async fn attach_reads_a_launched_hosts_identity() {
 async fn attach_to_a_socket_nobody_listens_on_is_no_listener() {
     let host = Host::new();
     std::fs::write(host.socket(), "stale").expect("stale file");
-    let attached = uniji_daemon::hosted::attach(&host.socket()).await;
+    let attached = uniji_adapter_host::hosted::attach(&host.socket()).await;
     assert!(
-        matches!(attached, Err(uniji_daemon::hosted::Unreachable::NoListener)),
+        matches!(
+            attached,
+            Err(uniji_adapter_host::hosted::Unreachable::NoListener)
+        ),
         "{:?}",
         attached.map(|(_, attached)| attached)
     );
@@ -544,16 +547,18 @@ async fn attach_to_a_listener_that_never_answers_is_no_answer() {
     let host = Host::new();
     let _listener = std::os::unix::net::UnixListener::bind(host.socket()).expect("bind");
     let started = Instant::now();
-    let attached = uniji_daemon::hosted::attach(&host.socket()).await;
+    let attached = uniji_adapter_host::hosted::attach(&host.socket()).await;
     assert!(
         matches!(
             attached,
-            Err(uniji_daemon::hosted::Unreachable::NoAnswer(_))
+            Err(uniji_adapter_host::hosted::Unreachable::NoAnswer(_))
         ),
         "{:?}",
         attached.map(|(_, attached)| attached)
     );
-    assert!(started.elapsed() < uniji_daemon::hosted::ATTACH_TIMEOUT + Duration::from_secs(1));
+    assert!(
+        started.elapsed() < uniji_adapter_host::hosted::ATTACH_TIMEOUT + Duration::from_secs(1)
+    );
 }
 
 #[test]
@@ -561,7 +566,7 @@ fn stop_host_ends_a_launched_host() {
     let host = Host::new();
     host.launch(&["cat"]);
     let pid = host.pid();
-    uniji_daemon::hosted::stop_host(&host.socket());
+    uniji_adapter_host::hosted::stop_host(&host.socket());
     wait_until("the host to exit", || !alive(pid));
     assert!(!host.socket().exists());
     assert!(!host.path("h.sock.pid").exists());
@@ -678,7 +683,8 @@ fn stop(home: &Path, name: Option<&str>) -> Output {
 }
 
 fn sockets_left(home: &Path) -> Vec<PathBuf> {
-    uniji_daemon::hosted::host_sockets(&home.join(".uniji").join("hosts"))
+    uniji_adapter_host::hosted::host_sockets(&home.join(".uniji").join("hosts"))
+        .expect("the hosts directory reads")
 }
 
 #[test]
@@ -726,7 +732,8 @@ async fn stopping_a_silent_socket_removes_it() {
     let socket = dir.path().join("wedged.1.sock");
     let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
     let stopped =
-        uniji_daemon::hosted::stop_and_wait(&socket, uniji_daemon::hosted::STOP_GRACE).await;
+        uniji_adapter_host::hosted::stop_and_wait(&socket, uniji_adapter_host::hosted::STOP_GRACE)
+            .await;
     assert!(stopped);
     assert!(!socket.exists());
 }
@@ -753,11 +760,14 @@ fn a_host_on_another_wire_version_is_stopped_too() {
     let mut process = Command::new("sleep").arg("60").spawn().expect("sleep runs");
     let pid = process.id();
     let reaper = std::thread::spawn(move || process.wait());
-    std::fs::write(uniji_daemon::host::pid_path(host.socket()), pid.to_string())
+    std::fs::write(uniji_adapter_host::pid_path(host.socket()), pid.to_string())
         .expect("the pid file");
 
     let stopped = tokio::runtime::Runtime::new().expect("a runtime").block_on(
-        uniji_daemon::hosted::stop_and_wait(host.socket(), uniji_daemon::hosted::STOP_GRACE),
+        uniji_adapter_host::hosted::stop_and_wait(
+            host.socket(),
+            uniji_adapter_host::hosted::STOP_GRACE,
+        ),
     );
     assert!(stopped);
     let _ = reaper.join();
@@ -782,4 +792,152 @@ fn killing_a_frozen_host_reaches_its_adapters_group() {
     wait_until("the adapter's backgrounded child to die", || {
         !alive(sleeper)
     });
+}
+
+/// How long a host waits for its path's previous host before refusing to start.
+const PATH_LOCK_WAIT: Duration = Duration::from_secs(8);
+
+#[test]
+fn a_launch_at_a_live_hosts_path_is_refused_and_the_host_keeps_its_files() {
+    let host = Host::new();
+    host.launch(&["cat"]);
+    let mut daemon = host.connect();
+    let pid = host.pid();
+
+    let started = Instant::now();
+    let refused = host.launch_at(&host.socket(), &["cat"]);
+
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("another agent host holds"), "{stderr}");
+    assert!(
+        started.elapsed() >= PATH_LOCK_WAIT,
+        "it waited for the path"
+    );
+    assert!(started.elapsed() < READY_TIMEOUT + Duration::from_secs(2));
+    assert_eq!(host.pid(), pid, "the pid file is still the live host's");
+    assert!(host.path("h.sock.status").exists());
+    assert_eq!(
+        round_trip(&mut daemon, "x\n"),
+        "x\n",
+        "the live host still serves"
+    );
+}
+
+fn serving_pids(socket: &Path) -> Vec<u32> {
+    let output = Command::new("pgrep")
+        .args([
+            "-f",
+            &format!("agent-host serve --socket {}", socket.display()),
+        ])
+        .output()
+        .expect("pgrep runs");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect()
+}
+
+/// Launches a successor while the predecessor still runs, ends the
+/// predecessor with `end`, and checks every file the successor wrote is kept.
+fn a_successor_outlives_its_predecessors_exit(command: &[&str], end: impl FnOnce(UnixStream, u32)) {
+    let host = Host::new();
+    host.launch(command);
+    let daemon = host.connect();
+    let predecessor = host.pid();
+
+    let successor = Command::new(env!("CARGO_BIN_EXE_uniji"))
+        .args(["agent-host", "launch", "--socket"])
+        .arg(host.socket())
+        .arg("--log")
+        .arg(host.path("successor.log"))
+        .args(["--idle-timeout", "30", "--", "cat"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the binary runs");
+    wait_until("the successor to contend for the path", || {
+        serving_pids(&host.socket())
+            .iter()
+            .any(|&pid| pid != predecessor)
+    });
+    // Its first lock attempt is its first step once serving; this outlasts it.
+    std::thread::sleep(Duration::from_millis(200));
+    end(daemon, predecessor);
+    let launched = successor.wait_with_output().expect("the launch ends");
+    assert!(
+        launched.status.success(),
+        "the successor starts once the path is free: {}",
+        String::from_utf8_lossy(&launched.stderr)
+    );
+    wait_until("the predecessor to exit", || !alive(predecessor));
+
+    let pid = host.pid();
+    assert_ne!(pid, predecessor);
+    assert!(alive(pid));
+    assert!(host.socket().exists(), "the successor's socket is kept");
+    assert!(host.path("h.sock.status").exists(), "and its status socket");
+    let mut stream = host.connect();
+    assert_eq!(round_trip(&mut stream, "x\n"), "x\n");
+}
+
+#[test]
+fn a_successor_outlives_a_predecessor_ending_on_its_idle_timeout() {
+    a_successor_outlives_its_predecessors_exit(&["cat"], |daemon, _| drop(daemon));
+}
+
+#[test]
+fn a_successor_outlives_a_predecessor_ending_on_sigterm() {
+    a_successor_outlives_its_predecessors_exit(&["cat"], |_daemon, pid| {
+        let killed = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .expect("kill runs");
+        assert!(killed.success());
+    });
+}
+
+#[test]
+fn a_successor_outlives_a_predecessor_ending_on_its_adapters_exit() {
+    a_successor_outlives_its_predecessors_exit(
+        &["sh", "-c", "read line; exit 3"],
+        |mut daemon, _| {
+            daemon
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .expect("read timeout");
+            daemon.write_all(b"x\n").expect("write");
+            let told = BufReader::new(daemon)
+                .lines()
+                .map_while(Result::ok)
+                .any(|line| line.contains("_sh.uniji/adapter_exited"));
+            assert!(told, "the host tells its daemon the adapter exited");
+        },
+    );
+}
+
+#[test]
+fn a_lock_file_left_by_a_killed_host_does_not_block_the_next() {
+    let host = Host::new();
+    host.launch(&["cat"]);
+    let pid = host.pid();
+    let killed = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(killed.success());
+    wait_until("the killed host to exit", || !alive(pid));
+    assert!(
+        host.path("h.sock.lock").exists(),
+        "the killed host left its lock file"
+    );
+
+    let started = Instant::now();
+    host.launch(&["cat"]);
+
+    assert!(
+        started.elapsed() < PATH_LOCK_WAIT,
+        "nothing waited on the stale lock"
+    );
+    let mut stream = host.connect();
+    assert_eq!(round_trip(&mut stream, "x\n"), "x\n");
 }

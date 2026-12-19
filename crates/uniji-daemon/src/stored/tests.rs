@@ -17,7 +17,7 @@ use uniji_server::features::REVIEW_KEY;
 use super::names::{META, Name, PATCHED};
 use super::shapes::Shaped;
 use super::{Acp, FORMAT_VERSION, StoredBody, StoredChunk, StoredPatch};
-use crate::transcript::bytes::bodies;
+use crate::session_file::bytes::bodies;
 
 fn body(value: Value) -> EntryBody {
     serde_json::from_value(value).expect("a body decodes")
@@ -145,6 +145,7 @@ const NEVER_STORED: &[&str] = &[
     key::USAGE,
     key::AGENTS,
     key::AGENT_LIST,
+    key::BACKENDS,
     key::HOME,
     key::DEFAULT_CWD,
     key::SUBSCRIPTIONS,
@@ -152,10 +153,11 @@ const NEVER_STORED: &[&str] = &[
     key::FETCH,
     key::UPSTREAM,
     key::ACCOUNTS,
+    key::AUTH,
     key::DIRECTORIES,
     key::PUSH,
-    crate::wire::key::SHUTDOWN,
-    crate::wire::key::SESSION_TOOLS,
+    uniji_protocol::daemon::key::SHUTDOWN,
+    uniji_protocol::daemon::key::SESSION_TOOLS,
     key::WORKTREE,
     key::START_KEY,
     key::PAGE,
@@ -164,6 +166,7 @@ const NEVER_STORED: &[&str] = &[
     key::SESSION,
     key::SESSION_NEW,
     key::SESSION_FORK,
+    key::SESSION_REWIND,
     key::SESSION_LIST,
     key::SESSION_SET_TITLE,
     key::FORM,

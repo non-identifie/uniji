@@ -3,19 +3,22 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, anyhow, bail};
 use tokio::process::Command;
 use toml_edit::{DocumentMut, value};
 
-use uniji_client::ChildLink;
 use uniji_client::backends::{Connectors, Declarations, Declared};
 use uniji_client::link::Link;
-use uniji_config::{CredentialStore, SessionList, UserConfig};
-use uniji_tui::Backends;
+use uniji_client::{ChildLink, HANDSHAKE_TIMEOUT, InitializeRefused, Refused, Unanswered};
+use uniji_config::{
+    BackendKind, Credential, CredentialStore, SessionList, UserBackend, UserConfig,
+};
+use uniji_protocol::initialize::Implementation;
+use uniji_tui::{Backends, Client};
 
 use crate::adapter::config_edit::{lock_config, table_at, write_config};
 use crate::backend;
-use crate::exit::ExitKind;
+use crate::exit::{ExitKind, classify, usage};
 use crate::server_kind::ServerKind;
 
 /// The program a translator backend is reached through, started as a child
@@ -110,12 +113,11 @@ fn ssh_command(declared: &Declared) -> Command {
         .arg(&backend.address)
         .arg(
             backend
-                .command
-                .as_deref()
+                .ssh_command()
                 .unwrap_or(crate::backend::DEFAULT_SSH_COMMAND),
         )
         .arg("connect");
-    if let Some(instance) = &backend.instance {
+    if let Some(instance) = backend.ssh_instance() {
         command.args(["--instance", instance]);
     }
     command
@@ -128,39 +130,137 @@ pub(crate) fn ssh(declared: &Declared) -> Result<Box<dyn Link>> {
 }
 
 /// The declared backends the terminal client connects to and leaves out,
-/// narrowed to `--server` and starting new sessions on `sessions.server`.
+/// starting new sessions on `sessions.server`.
 ///
 /// # Errors
 ///
-/// When `--server` or `sessions.server` names a backend that is not
-/// declared, is off or has no credential, or the credentials cannot be read.
+/// When `sessions.server` names a backend that is not declared, is off or has
+/// no credential, or the credentials cannot be read.
 pub fn backends(
     config: &UserConfig,
-    flag: Option<&str>,
     credentials: &CredentialStore,
     translator: &Translator,
     kinds: &[ServerKind],
 ) -> Result<Backends> {
     let start_on = config.sessions.backend.as_deref();
-    for named in [flag, start_on].into_iter().flatten() {
+    if let Some(named) = start_on {
         backend::declared(config, named, credentials)?;
     }
     Ok(Backends {
         declared: Declarations::read(&config.backends, credentials)?,
         connectors: connectors(translator, kinds),
-        narrowed_to: flag.map(Into::into),
         start_on: start_on.map(Into::into),
     })
+}
+
+/// The one server `--server` names: the declared one of that id, else a host
+/// `ssh` logs in to, which needs nothing declared.
+///
+/// # Errors
+///
+/// When the server declared is off or has no credential, or when `named` is
+/// neither declared nor something `ssh` takes as a host.
+pub fn named_server(
+    config: &UserConfig,
+    named: &str,
+    credentials: &CredentialStore,
+) -> Result<Declared> {
+    if config.backends.contains_key(named) {
+        if named == uniji_tui::LOCAL {
+            bail!(
+                "a server is declared as `{named}`, the name of this instance's own daemon: \
+                 declare it under another id"
+            );
+        }
+        let remote = backend::declared(config, named, credentials)?;
+        return Ok(Declared {
+            id: remote.id.as_str().into(),
+            backend: remote.backend,
+            credential: remote.credential,
+        });
+    }
+    refuse_no_host(named)?;
+    Ok(Declared {
+        id: named.into(),
+        backend: UserBackend::ssh(named),
+        credential: Credential::default(),
+    })
+}
+
+fn refuse_no_host(named: &str) -> Result<()> {
+    if named == uniji_tui::LOCAL {
+        return Err(usage(format!(
+            "`{named}` is this instance's own daemon: run `uniji` without --server, or name a \
+             host called that as ssh://{named}"
+        )));
+    }
+    // `ssh` would read a leading dash as an option, and some options run a command.
+    if named.trim().is_empty() || named.starts_with('-') {
+        return Err(usage(format!("--server {named:?} names no host")));
+    }
+    match named.split_once("://") {
+        Some((scheme, _)) if scheme != "ssh" => Err(usage(format!(
+            "no server is declared as {named}, and only a host is reached undeclared: name it as \
+             ssh://user@host, or pair with its listener through `uniji server add`"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Connects to `server` alone.
+///
+/// # Errors
+///
+/// When it is not reached, saying why: [`crate::exit::report`] then exits as
+/// refused, or as having no server to talk to.
+pub async fn reach(
+    server: Declared,
+    connectors: Connectors,
+    client: &Implementation,
+    declared: bool,
+) -> Result<Client> {
+    let named = server.clone();
+    Client::reaching_only(server, connectors, client)
+        .await
+        .map_err(|error| unreached(&named, declared, error))
+}
+
+fn unreached(server: &Declared, declared: bool, error: anyhow::Error) -> anyhow::Error {
+    let kind = if Refused::within(&error) || error.is::<InitializeRefused>() {
+        ExitKind::Refused
+    } else {
+        ExitKind::NoDaemon
+    };
+    let error = match error.downcast_ref::<Unanswered>() {
+        Some(unanswered) if server.backend.kind == BackendKind::SSH => {
+            let (waited, address) = (HANDSHAKE_TIMEOUT.as_secs(), &server.backend.address);
+            match &unanswered.last_said {
+                Some(said) => anyhow!(
+                    "ssh did not connect within {waited}s: try `ssh {address}`. It last said: {said}"
+                ),
+                None => anyhow!(
+                    "ssh said nothing within {waited}s, so the host may not resolve or answer: \
+                     try `ssh {address}`"
+                ),
+            }
+        }
+        _ => error,
+    };
+    let id = &server.id;
+    let reaching = if declared {
+        format!("reaching server {id}")
+    } else {
+        format!("reaching {id} over SSH, as `uniji server list` shows no server by that name")
+    };
+    classify(kind, error.context(reaching))
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use uniji_client::merge::BackendId;
-    use uniji_config::Credential;
-
     use super::*;
+    use uniji_client::merge::BackendId;
 
     #[tokio::test]
     async fn connectors_serve_the_kinds_that_connect_and_leave_out_the_rest() {
@@ -194,6 +294,49 @@ mod tests {
             refused.to_string(),
             "this build leaves out declared-only servers"
         );
+    }
+
+    #[test]
+    fn a_silent_ssh_is_not_blamed_on_the_daemon() {
+        let said = |server: &Declared, declared| {
+            let silent = Unanswered { last_said: None };
+            format!("{:#}", unreached(server, declared, silent.into()))
+        };
+        let host = Declared {
+            id: "server".into(),
+            backend: UserBackend::ssh("me@server"),
+            credential: Credential::default(),
+        };
+        assert_eq!(
+            said(&host, true),
+            "reaching server server: ssh said nothing within 10s, so the host may not resolve or \
+             answer: try `ssh me@server`"
+        );
+        assert!(said(&host, false).contains("uniji server list"));
+        let talked = Unanswered {
+            last_said: Some("Warning: Permanently added 'server'".to_string()),
+        };
+        assert_eq!(
+            format!("{:#}", unreached(&host, true, talked.into())),
+            "reaching server server: ssh did not connect within 10s: try `ssh me@server`. It last \
+             said: Warning: Permanently added 'server'"
+        );
+        let mut listener = host;
+        listener.backend.kind = BackendKind::UNIJI;
+        assert!(said(&listener, true).contains("did not answer `initialize`"));
+    }
+
+    #[test]
+    fn a_server_that_refuses_exits_apart_from_one_not_reached() {
+        let server = Declared {
+            id: "server".into(),
+            backend: UserBackend::ssh("server"),
+            credential: Credential::default(),
+        };
+        let code = |error| crate::exit::code_of(&unreached(&server, true, error));
+        assert_eq!(code(InitializeRefused("not you".to_string()).into()), 9);
+        assert_eq!(code(Refused("a revoked token".to_string()).into()), 9);
+        assert_eq!(code(anyhow!("connection refused")), 3);
     }
 
     #[test]
@@ -235,7 +378,7 @@ mod tests {
         );
         assert_eq!(
             argv(&declared(
-                "address = \"ssh://me@server:2222\"\ncommand = \"~/.local/bin/uniji\"\ninstance = \"work\"\n"
+                "address = \"ssh://me@server:2222\"\n[servers.server.ssh]\ncommand = \"~/.local/bin/uniji\"\ninstance = \"work\"\n"
             )),
             [
                 "ssh",

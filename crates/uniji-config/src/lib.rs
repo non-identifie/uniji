@@ -6,7 +6,7 @@
 //! from ([`layers`]), the keys the file accepts, read back from its schema
 //! ([`config_keys`]), the paths of one Uniji instance ([`Instance`]) and the
 //! credentials a client keeps for the backends it connects to
-//! ([`CredentialStore`]). It reads and checks; it starts nothing and connects to
+//! ([`CredentialStore`]), and the secrets a daemon keeps by name ([`SecretStore`]). It reads and checks; it starts nothing and connects to
 //! nothing, and what a daemon announces from it in `initialize` is the daemon's
 //! to choose.
 //!
@@ -32,20 +32,26 @@ mod credentials;
 mod instance;
 pub mod layers;
 mod paths;
+mod secrets;
+mod store;
 mod terminal;
+mod tools;
 mod user_config;
 
 pub use adapters::{
-    ADAPTER_ID_SEPARATOR, AdapterConfigError, DeclaredAdapter, NO_ADAPTER_HINT, resolve_adapters,
-    resolve_adapters_with,
+    ADAPTER_ID_SEPARATOR, AGENT_ID_RESERVED, AdapterConfigError, DeclaredAdapter, NO_ADAPTER_HINT,
+    SERVER_NAME_SEPARATOR, resolve_adapters, resolve_adapters_with,
 };
-pub use backends::{BackendKind, UnknownKind, UserBackend};
+pub use backends::{BackendKind, SshServer, UnknownKind, UserBackend};
 pub use catalog::{AdapterCatalog, CatalogAdapter, CatalogError};
-pub use credentials::{Credential, CredentialStore, CredentialsError};
+pub use credentials::{Credential, CredentialStore};
 pub use instance::{Instance, InstanceError, instances_parent, is_instance_dir_name};
 pub use paths::{NoDataDir, PRIVATE_DIR_MODE, config_dir, config_path, create_private_dir};
+pub use secrets::SecretStore;
+pub use store::StoreError;
 pub use terminal::{Glyphs, Notifications, SessionList, Terminal};
+pub use tools::{ToolServer, ToolServerError, ToolValue, UserTool};
 pub use user_config::{
-    Files, Listener, Sessions, UserAdapter, UserConfig, UserConfigError, UserTool, Worktrees,
-    parse_listener_address, renamed_key,
+    ClaudeAgentAcp, Files, Listener, OpenTunnel, Sessions, UserAdapter, UserConfig,
+    UserConfigError, Worktrees, parse_listener_address, renamed_key,
 };

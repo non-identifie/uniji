@@ -78,18 +78,30 @@ pub fn selected_model(options: &[SessionConfigOption]) -> Option<String> {
     Some(labelled.map_or_else(|| current.to_string(), |entry| entry.id.clone()))
 }
 
+/// The entry for a model choice, by its id past any `provider:` route or, for an alias, the
+/// model its label names.
+#[must_use]
+pub(crate) fn choice_level(value: &str, label: &str) -> Option<&'static RecommendedLevel> {
+    let unrouted = value.rsplit_once(':').map_or(value, |(_, model)| model);
+    recommended_level(unrouted).or_else(|| labelled_level(label))
+}
+
 fn labelled_level(label: &str) -> Option<&'static RecommendedLevel> {
-    let (family, version) = label.trim().rsplit_once(' ')?;
-    let named = format!(
-        "{}-{}",
-        family.trim().to_ascii_lowercase(),
-        version.replace('.', "-")
-    );
+    let normalized = label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_ascii_lowercase()
+        .replace('.', "-");
+    if normalized.is_empty() {
+        return None;
+    }
     TABLE.iter().find(|entry| {
-        entry
-            .id
-            .split_once('-')
-            .is_some_and(|(_, unprefixed)| unprefixed == named)
+        let id = entry.id.replace('.', "-");
+        id == normalized
+            || id
+                .split_once('-')
+                .is_some_and(|(_, unprefixed)| unprefixed == normalized)
     })
 }
 
@@ -195,7 +207,20 @@ mod tests {
 
     #[test]
     fn the_table_lists_each_model_with_its_source_and_read_date() {
-        for id in ["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"] {
+        for id in [
+            "claude-fable-5-2",
+            "claude-fable-5-1",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-argon",
+            "mistral-large-4-0",
+            "mistral-large-4",
+            "mistral-medium-3-5",
+            "mistral-medium-3-5-26-04",
+        ] {
             let entry = recommended_level(id).unwrap_or_else(|| panic!("{id} is not listed"));
             assert!(
                 entry.source.starts_with("https://"),
@@ -206,6 +231,29 @@ mod tests {
             assert!(read.year() >= 2026, "{id}: {read}");
             assert!(!entry.level.is_empty(), "{id}");
         }
+    }
+
+    #[test]
+    fn gemini_models_get_their_recommended_levels_by_id_or_label() {
+        for (id, expected) in [
+            ("gemini-4-hydrogen", "high"),
+            ("google/gemini-4-neon", "high"),
+            ("gemini-4-carbon", "medium"),
+            ("gemini-4-argon", "medium"),
+        ] {
+            let mut options = vec![thinking(levels())];
+            mark_recommended(&mut options, id);
+            assert_eq!(marked(&options), [expected], "{id}");
+        }
+        let choices = [("m-neon", "Gemini 4 Neon"), ("m-carbon", "Gemini 4 Carbon")];
+        assert_eq!(
+            selected_model(&[model("m-neon", &choices)]).as_deref(),
+            Some("gemini-4-neon")
+        );
+        assert_eq!(
+            selected_model(&[model("m-carbon", &choices)]).as_deref(),
+            Some("gemini-4-carbon")
+        );
     }
 
     #[test]
@@ -320,6 +368,14 @@ mod tests {
         let mut offered = levels();
         offered[1] = marked_recommended(offered[1].clone());
         let mut options = vec![model("fable", &choices), thinking(offered)];
+        remark_recommended(&mut options);
+        assert_eq!(marked(&options), ["high"]);
+    }
+
+    #[test]
+    fn a_dated_mistral_id_named_by_itself_gets_its_level_marked() {
+        let dated = "mistral-medium-3-5-26-04";
+        let mut options = vec![model(dated, &[(dated, dated)]), thinking(levels())];
         remark_recommended(&mut options);
         assert_eq!(marked(&options), ["high"]);
     }

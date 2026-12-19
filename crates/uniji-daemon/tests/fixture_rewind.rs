@@ -147,7 +147,7 @@ fn replaced(events: &mut Receiver<SequencedEvent>, session_id: &str) -> bool {
 #[tokio::test]
 async fn a_fixture_rewind_cuts_before_the_prompt_and_pushes_first() {
     let (state, mut events) = daemon();
-    state.fixture_rewind.serve();
+    state.fixtures.rewind.serve();
     let session_id = new_session(&state).await;
     let ids = prompt_message_ids_after_two_turns(&state, &session_id).await;
     while events.try_recv().is_ok() {}
@@ -166,8 +166,8 @@ async fn a_fixture_rewind_cuts_before_the_prompt_and_pushes_first() {
 #[tokio::test]
 async fn a_refused_fixture_rewind_changes_nothing() {
     let (state, mut events) = daemon();
-    state.fixture_rewind.serve();
-    state.fixture_rewind.next_once(FixtureRewind::Refuse);
+    state.fixtures.rewind.serve();
+    state.fixtures.rewind.next_once(FixtureRewind::Refuse);
     let session_id = new_session(&state).await;
     let ids = prompt_message_ids_after_two_turns(&state, &session_id).await;
     while events.try_recv().is_ok() {}
@@ -187,8 +187,8 @@ async fn a_refused_fixture_rewind_changes_nothing() {
 #[tokio::test]
 async fn an_unanswered_fixture_rewind_pushes_and_errors() {
     let (state, mut events) = daemon();
-    state.fixture_rewind.serve();
-    state.fixture_rewind.next_once(FixtureRewind::Unanswered);
+    state.fixtures.rewind.serve();
+    state.fixtures.rewind.next_once(FixtureRewind::Unanswered);
     let session_id = new_session(&state).await;
     let ids = prompt_message_ids_after_two_turns(&state, &session_id).await;
     while events.try_recv().is_ok() {}
@@ -204,7 +204,7 @@ async fn an_unanswered_fixture_rewind_pushes_and_errors() {
 #[tokio::test]
 async fn a_fixture_rewind_to_an_unknown_prompt_is_refused() {
     let (state, mut events) = daemon();
-    state.fixture_rewind.serve();
+    state.fixtures.rewind.serve();
     let session_id = new_session(&state).await;
     prompt_message_ids_after_two_turns(&state, &session_id).await;
     while events.try_recv().is_ok() {}
@@ -238,7 +238,7 @@ async fn a_fixture_session_advertises_every_rewind_mode() {
     };
 
     assert_eq!(modes().await, None, "unarmed, the daemon serves none");
-    state.fixture_rewind.serve();
+    state.fixtures.rewind.serve();
     assert_eq!(
         modes().await,
         Some(vec![

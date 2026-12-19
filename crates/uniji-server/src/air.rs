@@ -5,6 +5,7 @@
 //! Specified in the ACP backend page, § claude-agent-acp's AIR extension.
 
 use agent_client_protocol::v1::schema::Meta;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 const JETBRAINS: &str = "jetbrains";
@@ -152,6 +153,27 @@ impl AirName {
     pub fn meta(self, payload: &Value) -> Meta {
         wrapped(&json!({ self.as_str(): payload }))
     }
+}
+
+/// The texts of the prompts an adapter predicts, read from an
+/// [`AirName::PromptSuggestions`] payload, or `None` when the payload is not that list.
+#[must_use]
+pub fn prompt_suggestions(payload: &Value) -> Option<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Suggestions {
+        suggestions: Vec<Suggestion>,
+    }
+    #[derive(Deserialize)]
+    struct Suggestion {
+        text: String,
+    }
+    let read = Suggestions::deserialize(payload).ok()?;
+    Some(
+        read.suggestions
+            .into_iter()
+            .map(|suggestion| suggestion.text)
+            .collect(),
+    )
 }
 
 const ADAPTERS: [&str; 2] = [CLAUDE, CODEX];

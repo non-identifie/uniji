@@ -163,6 +163,8 @@ pub(crate) struct Backend {
     pub(crate) name: String,
     pub(crate) address: String,
     pub(crate) off: bool,
+    /// The daemon connects to it and serves its sessions.
+    pub(crate) relay: bool,
     /// A credential is kept; the secret itself is never printed.
     pub(crate) credential: bool,
 }
@@ -235,6 +237,22 @@ pub(crate) struct Started {
 }
 
 #[derive(Serialize, JsonSchema)]
+pub(crate) struct StartedLater {
+    pub(crate) scheduled: Scheduled,
+}
+
+/// The croniji job that starts the session; there is no session until then.
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Scheduled {
+    /// The job, as `croniji show` takes it.
+    #[serde(rename = "ref")]
+    pub(crate) reference: String,
+    /// RFC 3339.
+    pub(crate) run_at: String,
+}
+
+#[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Forked {
     pub(crate) session_id: String,
@@ -277,6 +295,7 @@ mod tests {
             one::<Run>("run"),
             one::<Detached>("run-detach"),
             one::<Started>("session-start"),
+            one::<StartedLater>("session-start-at"),
             one::<Forked>("session-fork"),
         ]
     }

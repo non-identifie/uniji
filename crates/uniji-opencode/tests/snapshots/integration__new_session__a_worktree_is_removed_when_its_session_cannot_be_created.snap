@@ -1,0 +1,10 @@
+---
+source: crates/uniji-opencode/tests/new_session.rs
+---
+[
+  {
+    "projectID": "prj_1",
+    "directory": "/data/worktree/prj_1/wt_1",
+    "force": true
+  }
+]

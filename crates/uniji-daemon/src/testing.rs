@@ -18,21 +18,24 @@ use agent_client_protocol::v1::schema::{
     AgentCapabilities, ArchiveSessionRequest, ArchiveSessionResponse, AuthState,
     AuthStatusUpdateNotification, AvailableCommand, AvailableCommandsUpdate, BooleanPropertySchema,
     CancelNotification, ClientCapabilities, CloseSessionRequest, CloseSessionResponse,
-    ContentBlock, ContentChunk, CreateElicitationRequest, CreateElicitationResponse,
-    CurrentModeUpdate, DeleteSessionRequest, DeleteSessionResponse, Diff, ElicitationFormMode,
-    ElicitationPropertySchema, ElicitationRequestScope, ElicitationSchema, ElicitationSessionScope,
-    ElicitationUrlMode, EnumOption, ForkSessionRequest, ForkSessionResponse, Implementation,
-    InitializeRequest, InitializeResponse, IntegerPropertySchema, LoadSessionRequest,
-    LoadSessionResponse, McpCapabilities, McpServer, MessageId, Meta, MultiSelectPropertySchema,
-    NewSessionRequest, NewSessionResponse, NumberPropertySchema, OtherElicitationPropertySchema,
-    PermissionOption, PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus,
-    PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse,
-    SessionArchiveCapabilities, SessionCapabilities, SessionCloseCapabilities, SessionConfigOption,
+    CompleteElicitationNotification, ContentBlock, ContentChunk, CreateElicitationRequest,
+    CreateElicitationResponse, CurrentModeUpdate, CursorAnchor, CursorAnchorPosition,
+    CursorCapabilities, CursorForkCapabilities, CursorMessageAnchor, CursorRewindCapabilities,
+    CursorToolCallAnchor, CursorUpdate, DeleteSessionRequest, DeleteSessionResponse, Diff,
+    ElicitationFormMode, ElicitationPropertySchema, ElicitationRequestScope, ElicitationSchema,
+    ElicitationSessionScope, ElicitationUrlMode, EnumOption, ForkSessionRequest,
+    ForkSessionResponse, Implementation, InitializeRequest, InitializeResponse,
+    IntegerPropertySchema, LoadSessionRequest, LoadSessionResponse, McpCapabilities, McpServer,
+    MessageId, Meta, MultiSelectPropertySchema, NewSessionRequest, NewSessionResponse,
+    NumberPropertySchema, OtherElicitationPropertySchema, PermissionOption, PermissionOptionKind,
+    Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, PromptCapabilities, PromptRequest,
+    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, ResumeSessionRequest,
+    ResumeSessionResponse, RewindSessionRequest, RewindSessionResponse, SessionArchiveCapabilities,
+    SessionCapabilities, SessionCloseCapabilities, SessionConfigOption,
     SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOption,
     SessionDeleteCapabilities, SessionForkCapabilities, SessionId, SessionMode, SessionModeState,
     SessionNotification, SessionOptionsCapabilities, SessionOptionsRequest, SessionOptionsResponse,
-    SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
+    SessionResumeCapabilities, SessionRewound, SessionUpdate, SetSessionConfigOptionRequest,
     SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
     StringPropertySchema, ToolCall, ToolCallContent, ToolCallId, ToolCallLocation, ToolCallStatus,
     ToolCallUpdate, ToolCallUpdateFields, ToolKind, UnarchiveSessionRequest,
@@ -50,8 +53,14 @@ pub use crate::held_fixture::Held;
 pub use crate::rewind_fixture::{FixtureRewind, RewindFixture};
 pub use crate::turn_end_fixture::HeldTurnEnd;
 pub use crate::withheld_fixture::Withheld;
+pub use forking::{ForkLog, Forked, forking_stub_runner};
+pub use session_failure::{FailureDelivery, session_failure_stub_runner};
+pub use setup_log::{SentSetup, SetupLog};
 pub use websocket::WebSocketDaemon;
 
+mod forking;
+mod session_failure;
+mod setup_log;
 mod websocket;
 
 use crate::acp::run_agent_connection;
@@ -76,7 +85,7 @@ pub(crate) const IDENTITY_VARS: [&str; 6] = [
 /// The capabilities the daemon declares at `initialize` to an adapter its command does not name.
 #[must_use]
 pub fn client_capabilities() -> agent_client_protocol::v1::schema::ClientCapabilities {
-    crate::acp::client_capabilities(None)
+    crate::client_capabilities::client_capabilities(None)
 }
 
 /// The only way a test spawns `git`: an inherited `GIT_DIR` outranks `-C`, so an
@@ -740,6 +749,7 @@ pub struct ConfigOptionsStub {
     catalogue: Option<ModelList>,
     /// A set to this value is applied and answered only once the gate opens.
     held_set: Option<(String, Gate)>,
+    setups: SetupLog,
     /// Each prompt's session and the options its turn ran under.
     turns: Arc<std::sync::Mutex<Vec<Turn>>>,
 }
@@ -818,6 +828,7 @@ impl ConfigOptionsStub {
             fixed: None,
             catalogue: None,
             held_set: None,
+            setups: SetupLog::default(),
             turns: Arc::default(),
         }
     }
@@ -1366,11 +1377,7 @@ impl NewSessionLog {
     fn record(&self, request: &NewSessionRequest) -> Option<agent_client_protocol::Error> {
         self.system_prompts
             .record("session/new", request.system_prompt.as_ref());
-        self.setups.record(
-            "session/new",
-            &request.mcp_servers,
-            &request.additional_directories,
-        );
+        self.setups.record_new(request);
         self.cwds
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1383,69 +1390,6 @@ impl NewSessionLog {
             return Some(agent_client_protocol::Error::invalid_params());
         }
         self.refusal.clone()
-    }
-}
-
-/// What a stub agent takes of a client's servers and roots, and each bind's.
-#[derive(Clone, Debug, Default)]
-pub struct SetupLog {
-    takes_http: bool,
-    takes_roots: bool,
-    sent: Arc<std::sync::Mutex<Vec<SentSetup>>>,
-}
-
-/// The method a bind went out on, the names of its servers and its roots.
-pub type SentSetup = (&'static str, Vec<String>, Vec<PathBuf>);
-
-impl SetupLog {
-    /// A log whose stub takes HTTP servers and roots, beside stdio.
-    #[must_use]
-    pub fn taking_all() -> Self {
-        Self {
-            takes_http: true,
-            takes_roots: true,
-            ..Self::default()
-        }
-    }
-
-    /// A log whose stub takes stdio servers alone, and no roots.
-    #[must_use]
-    pub fn stdio_only() -> Self {
-        Self::default()
-    }
-
-    /// Each `session/new`, `load` and `resume` the stub answered, in arrival order.
-    #[must_use]
-    pub fn sent(&self) -> Vec<SentSetup> {
-        self.sent
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    fn record(&self, method: &'static str, servers: &[McpServer], roots: &[PathBuf]) {
-        let names = servers
-            .iter()
-            .map(|server| match server {
-                McpServer::Http(server) => server.name.clone(),
-                McpServer::Sse(server) => server.name.clone(),
-                McpServer::Stdio(server) => server.name.clone(),
-                _ => String::new(),
-            })
-            .collect();
-        self.sent
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((method, names, roots.to_vec()));
-    }
-
-    fn offering(&self, sessions: SessionCapabilities) -> SessionCapabilities {
-        if self.takes_roots {
-            sessions
-                .additional_directories(v1::schema::SessionAdditionalDirectoriesCapabilities::new())
-        } else {
-            sessions
-        }
     }
 }
 
@@ -1516,6 +1460,7 @@ pub struct LoadLog {
     /// Session ids the stub refuses to load, standing in for an agent that has
     /// forgotten a session it once had.
     forget: Arc<std::sync::Mutex<Vec<String>>>,
+    overloaded: Arc<std::sync::atomic::AtomicBool>,
     /// What the stub replays as `session/update`s while answering
     /// `session/load` — a real agent hands back the conversation it is
     /// resuming.
@@ -1601,6 +1546,19 @@ impl LoadLog {
             .push(session_id.to_string());
     }
 
+    /// Make the stub refuse every `session/load` with ACP's `-32004`.
+    pub fn overload(&self) {
+        self.overloaded
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn refusal(&self) -> agent_client_protocol::Error {
+        if self.overloaded.load(std::sync::atomic::Ordering::SeqCst) {
+            return agent_client_protocol::Error::new(-32004, "Overloaded");
+        }
+        agent_client_protocol::Error::invalid_params().data("no such session")
+    }
+
     /// Session ids the stub was asked to load, in arrival order.
     #[must_use]
     pub fn ids(&self) -> Vec<String> {
@@ -1648,6 +1606,7 @@ impl LoadLog {
             .unwrap_or_else(PoisonError::into_inner)
             .push(cwd);
         !cwd_missing
+            && !self.overloaded.load(std::sync::atomic::Ordering::SeqCst)
             && !self
                 .forget
                 .lock()
@@ -1809,7 +1768,7 @@ pub(crate) fn cancellable_stub_agent(
 /// an expired credential or a provider 429 actually has.
 pub(crate) fn erroring_stub_agent(
     id_prefix: &'static str,
-    message: &'static str,
+    refusal: agent_client_protocol::Error,
 ) -> impl ConnectTo<Client> + use<> {
     build_stub_agent(
         id_prefix,
@@ -1821,13 +1780,17 @@ pub(crate) fn erroring_stub_agent(
         Pace::ONCE,
         false,
         None,
-        Some(message),
+        Some(refusal),
         TOOL_CALL_OUTPUT,
         None,
         None,
         PromptLog::new(),
         None,
     )
+}
+
+fn prompt_refusal(message: &'static str) -> agent_client_protocol::Error {
+    agent_client_protocol::Error::internal_error().data(message)
 }
 
 /// [`erroring_stub_runner`], whose turns fail only once `gate` opens: a turn
@@ -1853,7 +1816,7 @@ pub fn gated_erroring_stub_runner(
                     Pace::ONCE,
                     false,
                     None,
-                    Some(message),
+                    Some(prompt_refusal(message)),
                     TOOL_CALL_OUTPUT,
                     None,
                     None,
@@ -2027,7 +1990,7 @@ fn build_stub_agent(
     pace: Pace,
     changes: bool,
     declares: Option<Declares>,
-    prompt_error: Option<&'static str>,
+    prompt_error: Option<agent_client_protocol::Error>,
     tool_output: &'static str,
     steers: Option<SteerLog>,
     wake: Option<Wake>,
@@ -2194,6 +2157,7 @@ fn build_stub_agent(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push(request.cwd.clone());
+                    setups.record("session/options", &[], &request.additional_directories);
                     let choices = config.as_ref().map_or(&CONFIG_MODELS[..], |stub| stub.models);
                     let declares_a_mode = config.as_ref().is_some_and(|stub| stub.declares_a_mode);
                     responder.respond(SessionOptionsResponse::new().config_options(
@@ -2283,9 +2247,7 @@ fn build_stub_agent(
                         };
                         responder.respond(response)
                     } else {
-                        responder.respond_with_result(Err(
-                            agent_client_protocol::Error::invalid_params().data("no such session"),
-                        ))
+                        responder.respond_with_result(Err(loads.refusal()))
                     }
                 })
                 .await
@@ -2325,8 +2287,8 @@ fn build_stub_agent(
                     prompts.record(request.prompt.clone());
                     // An agent refusing the turn outright (expired credential, 429, exhausted
                     // quota).
-                    if let Some(message) = prompt_error {
-                        let refusal = Err(agent_client_protocol::Error::internal_error().data(message));
+                    if let Some(error) = prompt_error.clone() {
+                        let refusal = Err(error);
                         return match gate {
                             Some(gate) => connection.spawn(async move {
                                 gate.wait().await;
@@ -2940,248 +2902,18 @@ pub fn signing_out_stub_runner() -> AdapterRunner {
     })
 }
 
-/// The session a `session/fork` named, and its `_meta`.
-pub type Forked = (String, Option<Meta>);
-
-/// Every `session/fork` a [`forking_stub_runner`] answered: the session it
-/// forked and the `_meta` it carried. Also what it was asked to close, how
-/// many sessions it created, and the gate a `hold` prompt waits on.
-#[derive(Clone, Debug)]
-pub struct ForkLog {
-    forks: Arc<std::sync::Mutex<Vec<Forked>>>,
-    closed: Arc<std::sync::Mutex<Vec<String>>>,
-    created: Arc<AtomicU64>,
-    cancelled: Gate,
-    released: Gate,
-    refuses: bool,
-    servers: Arc<std::sync::Mutex<Vec<Vec<McpServer>>>>,
-    system_prompts: SystemPromptLog,
-}
-
-impl Default for ForkLog {
-    fn default() -> Self {
-        Self {
-            system_prompts: SystemPromptLog::default(),
-            servers: Arc::default(),
-            forks: Arc::default(),
-            closed: Arc::default(),
-            created: Arc::default(),
-            cancelled: Gate::closed(),
-            released: Gate::closed(),
-            refuses: false,
-        }
-    }
-}
-
-impl ForkLog {
-    /// A log whose agent forks every session it is asked to.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// A log whose agent offers and records `systemPrompt` through `system_prompts`.
-    #[must_use]
-    pub fn with_system_prompts(system_prompts: SystemPromptLog) -> Self {
-        Self {
-            system_prompts,
-            ..Self::default()
-        }
-    }
-
-    /// Each fork asked for: the source's ACP session id and the request's `_meta`.
-    #[must_use]
-    pub fn forks(&self) -> Vec<Forked> {
-        self.forks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    /// The ACP sessions closed, in arrival order.
-    #[must_use]
-    pub fn closed(&self) -> Vec<String> {
-        self.closed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    /// A log whose agent refuses every `session/fork`.
-    #[must_use]
-    pub fn refusing() -> Self {
-        Self {
-            refuses: true,
-            ..Self::default()
-        }
-    }
-
-    /// Lets a `hold until released` turn end once it has been cancelled.
-    pub fn release_held(&self) {
-        self.released.open();
-    }
-
-    /// The `mcpServers` each `session/new` and `session/fork` carried, in
-    /// arrival order.
-    #[must_use]
-    pub fn servers(&self) -> Vec<Vec<McpServer>> {
-        self.servers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    fn record_servers(&self, servers: &[McpServer]) {
-        self.servers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(servers.to_vec());
-    }
-
-    /// `session/new` requests answered.
-    #[must_use]
-    pub fn created(&self) -> u64 {
-        self.created.load(Ordering::SeqCst)
-    }
-
-    fn record_close(&self, session_id: String) {
-        self.closed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(session_id);
-    }
-
-    fn record(&self, session_id: String, meta: Option<Meta>) {
-        self.forks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((session_id, meta));
-    }
-}
-
-/// An agent named `name` advertising `sessionCapabilities.fork` and `close`,
-/// answering each prompt with one agent message stamped `am-<n>`, except a
-/// `hold` prompt, which runs until `session/cancel`, and a
-/// `hold until released` one, which also waits for [`ForkLog::release_held`].
-pub(crate) fn forking_stub_agent(
-    id_prefix: &'static str,
-    name: String,
-    log: ForkLog,
-) -> impl ConnectTo<Client> + use<> {
-    let next_session = Arc::new(AtomicU64::new(1));
-    let next_message = Arc::new(AtomicU64::new(1));
-    Agent.v1().name("forking-stub-agent").on_receive_dispatch(
-        async move |dispatch: v1::Dispatch, connection: v1::ConnectionTo<Client>| {
-            let connection = connection.into_raw();
-            let log = log.clone();
-            let name = name.clone();
-            let next_session = next_session.clone();
-            let next_message = next_message.clone();
-            MatchDispatch::new(dispatch.into_raw())
-                .if_request(async |request: InitializeRequest, responder| {
-                    responder.respond(
-                        InitializeResponse::new(request.protocol_version)
-                            .agent_info(Implementation::new(name, "0.0.0"))
-                            .agent_capabilities(
-                                AgentCapabilities::new().session_capabilities(
-                                    log.system_prompts.offering(
-                                        SessionCapabilities::new()
-                                            .fork(SessionForkCapabilities::new())
-                                            .close(SessionCloseCapabilities::new()),
-                                    ),
-                                ),
-                            ),
-                    )
-                })
-                .await
-                .if_request(async |request: NewSessionRequest, responder| {
-                    log.record_servers(&request.mcp_servers);
-                    log.system_prompts
-                        .record("session/new", request.system_prompt.as_ref());
-                    log.created.fetch_add(1, Ordering::SeqCst);
-                    let n = next_session.fetch_add(1, Ordering::SeqCst);
-                    responder.respond(NewSessionResponse::new(format!("{id_prefix}-{n}")))
-                })
-                .await
-                .if_request(async |request: CloseSessionRequest, responder| {
-                    log.record_close(request.session_id.to_string());
-                    responder.respond(CloseSessionResponse::new())
-                })
-                .await
-                .if_notification(async |_notification: CancelNotification| {
-                    log.cancelled.open();
-                    Ok(())
-                })
-                .await
-                .if_request(async |request: ForkSessionRequest, responder| {
-                    log.record_servers(&request.mcp_servers);
-                    log.system_prompts
-                        .record("session/fork", request.system_prompt.as_ref());
-                    log.record(request.session_id.to_string(), request.meta);
-                    if log.refuses {
-                        return responder.respond_with_result(Err(
-                            agent_client_protocol::Error::internal_error(),
-                        ));
-                    }
-                    let n = next_session.fetch_add(1, Ordering::SeqCst);
-                    responder.respond(ForkSessionResponse::new(format!("{id_prefix}-{n}")))
-                })
-                .await
-                .if_request(async |request: PromptRequest, responder| {
-                    let held = match request.prompt.as_slice() {
-                        [ContentBlock::Text(block)] if block.text == "hold" => Some(None),
-                        [ContentBlock::Text(block)] if block.text == "hold until released" => {
-                            Some(Some(log.released.clone()))
-                        }
-                        _ => None,
-                    };
-                    if let Some(released) = held {
-                        let cancelled = log.cancelled.clone();
-                        connection.spawn(async move {
-                            cancelled.wait().await;
-                            if let Some(released) = released {
-                                released.wait().await;
-                            }
-                            responder.respond(PromptResponse::new(StopReason::Cancelled))
-                        })?;
-                        return Ok(());
-                    }
-                    let n = next_message.fetch_add(1, Ordering::SeqCst);
-                    connection.send_notification(SessionNotification::new(
-                        request.session_id,
-                        SessionUpdate::AgentMessageChunk(
-                            ContentChunk::new("answered".into())
-                                .message_id(MessageId::new(format!("am-{n}"))),
-                        ),
-                    ))?;
-                    responder.respond(PromptResponse::new(StopReason::EndTurn))
-                })
-                .await
-                .otherwise_ignore()
-        },
-        agent_client_protocol::on_receive_dispatch!(),
-    )
-}
-
-/// A runner whose agent advertises `session/fork` and reports itself as `name`,
-/// recording each fork in `log`.
-pub fn forking_stub_runner(id_prefix: &'static str, name: String, log: ForkLog) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        let log = log.clone();
-        let name = name.clone();
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                forking_stub_agent(id_prefix, name, log),
-                TraceLog::new(),
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
-    })
+/// What a `session/resume` from the start replays of `session_id`.
+///
+/// # Errors
+///
+/// When the session is unknown.
+pub async fn replayed(
+    state: &Arc<SharedState>,
+    session_id: &str,
+) -> Result<Vec<uniji_protocol::event::Event>, uniji_protocol::RpcError> {
+    crate::resume_replay::history(session_id, state)
+        .await
+        .map(|replayed| replayed.events)
 }
 
 /// The client capabilities an agent was initialized with.
@@ -3298,109 +3030,6 @@ pub enum ElicitationShape {
 
 /// The tool call an eliciting stub scopes its elicitation to.
 pub const ELICITATION_CALL_ID: &str = "tool-ask";
-/// How a stub reports a typed failure: as a `session_info_update` before an
-/// ordinary end, or as the `_meta` of the prompt response that ends the turn.
-#[derive(Clone, Copy, Debug)]
-#[non_exhaustive]
-pub enum FailureDelivery {
-    /// A `session_info_update`, then an ordinary end.
-    Update,
-    /// The `_meta` of the prompt response.
-    Response,
-    /// An update between two idless text chunks of the same turn.
-    BetweenChunks,
-}
-
-/// The `rate_limited` payload claude-agent-acp attaches, as it words it.
-#[must_use]
-pub(crate) fn rate_limited_failure() -> serde_json::Value {
-    serde_json::json!({"jetbrains": {"air": {"version": 1, "sessionFailure": {
-        "id": "turn-1:error", "revision": 1, "category": "limit", "severity": "error",
-        "title": "Claude is temporarily rate limited.", "reason": "rate_limit",
-        "actions": ["retry"]
-    }}}})
-}
-
-/// A stub whose every turn reports [`rate_limited_failure`].
-pub(crate) fn session_failure_stub_agent(
-    delivery: FailureDelivery,
-) -> impl ConnectTo<Client> + use<> {
-    Agent
-        .v1()
-        .name("session-failure-stub-agent")
-        .on_receive_dispatch(
-            async move |dispatch: v1::Dispatch, cx: v1::ConnectionTo<Client>| {
-                MatchDispatch::new(dispatch.into_raw())
-                    .if_request(async |request: InitializeRequest, responder| {
-                        responder.respond(InitializeResponse::new(request.protocol_version))
-                    })
-                    .await
-                    .if_request(async |_request: NewSessionRequest, responder| {
-                        responder.respond(NewSessionResponse::new("failing-1"))
-                    })
-                    .await
-                    .if_request(async |request: PromptRequest, responder| {
-                        let meta = stub_meta(rate_limited_failure());
-                        match delivery {
-                            FailureDelivery::Update => {
-                                cx.send_notification(SessionNotification::new(
-                                    request.session_id,
-                                    SessionUpdate::SessionInfoUpdate(
-                                        agent_client_protocol::v1::schema::SessionInfoUpdate::new()
-                                            .meta(meta),
-                                    ),
-                                ))?;
-                                responder.respond(PromptResponse::new(StopReason::EndTurn))
-                            }
-                            FailureDelivery::Response => responder
-                                .respond(PromptResponse::new(StopReason::EndTurn).meta(meta)),
-                            FailureDelivery::BetweenChunks => {
-                                let chunk = |text: &str| {
-                                    SessionNotification::new(
-                                        request.session_id.clone(),
-                                        SessionUpdate::AgentMessageChunk(ContentChunk::new(
-                                            ContentBlock::from(text),
-                                        )),
-                                    )
-                                };
-                                cx.send_notification(chunk("before"))?;
-                                cx.send_notification(SessionNotification::new(
-                                    request.session_id.clone(),
-                                    SessionUpdate::SessionInfoUpdate(
-                                        agent_client_protocol::v1::schema::SessionInfoUpdate::new()
-                                            .meta(meta),
-                                    ),
-                                ))?;
-                                cx.send_notification(chunk("after"))?;
-                                responder.respond(PromptResponse::new(StopReason::EndTurn))
-                            }
-                        }
-                    })
-                    .await
-                    .otherwise_ignore()
-            },
-            agent_client_protocol::on_receive_dispatch!(),
-        )
-}
-
-/// A runner whose agent ends each turn with a rate-limit failure, delivered as
-/// `delivery` says.
-pub fn session_failure_stub_runner(delivery: FailureDelivery) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                session_failure_stub_agent(delivery),
-                TraceLog::new(),
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
-    })
-}
 
 /// claude-agent-acp's title for an `AskUserQuestion` call asking several questions.
 pub const ELICITATION_CALL_TITLE: &str = "Asking for your input";
@@ -3698,6 +3327,9 @@ fn eliciting_agent(
                         } else {
                             asked.note(sent.block_task().await)
                         };
+                        if shape == ElicitationShape::Url {
+                            peer.send_notification(CompleteElicitationNotification::new("url-1"))?;
+                        }
                         peer.send_notification(SessionNotification::new(
                             session.clone(),
                             SessionUpdate::AgentMessageChunk(ContentChunk::new(text.into())),
@@ -4140,13 +3772,13 @@ pub fn tape_runner(tape: &Path, pace: TapePace, player: &str) -> Result<AdapterR
 
 /// `UNIJI_TAPE_HOST` names a built `uniji` binary to play tapes through an
 /// adapter host instead of as the daemon's own child.
-pub fn tape_spawn() -> crate::hosted::AdapterSpawn {
+pub fn tape_spawn() -> uniji_adapter_host::hosted::AdapterSpawn {
     use std::sync::atomic::{AtomicU64, Ordering};
     // Every harness starts its generations at 1, so two runners sharing a
     // hosts dir would bind the same socket path.
     static RUNNERS: AtomicU64 = AtomicU64::new(0);
     match std::env::var_os("UNIJI_TAPE_HOST") {
-        Some(program) => crate::hosted::AdapterSpawn::Hosted {
+        Some(program) => uniji_adapter_host::hosted::AdapterSpawn::Hosted {
             program: program.into(),
             hosts_dir: std::env::temp_dir().join(format!(
                 "uniji-tape-hosts-{}-{}",
@@ -4155,7 +3787,7 @@ pub fn tape_spawn() -> crate::hosted::AdapterSpawn {
             )),
             idle_timeout: std::time::Duration::from_secs(1),
         },
-        None => crate::hosted::AdapterSpawn::Direct,
+        None => uniji_adapter_host::hosted::AdapterSpawn::Direct,
     }
 }
 
@@ -4195,44 +3827,21 @@ impl HostedStub {
         use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
 
         std::fs::create_dir_all(hosts_dir).expect("the hosts dir");
-        let socket = crate::hosted::host_paths(hosts_dir, adapter, generation).socket;
-        let _ = std::fs::remove_file(&socket);
-        let _ = std::fs::remove_file(crate::host_ack::ack_path(&socket));
-        let status = crate::host::status_path(&socket);
-        let _ = std::fs::remove_file(&status);
-        let listeners = [&socket, &status].map(|path| {
-            let listener = std::os::unix::net::UnixListener::bind(path).expect("the host binds");
-            listener
-                .set_nonblocking(true)
-                .expect("a nonblocking listener");
-            listener
-        });
-        let socket_file = crate::host::relay::SocketFile::of(&socket);
+        let socket = uniji_adapter_host::hosted::host_paths(hosts_dir, adapter, generation).socket;
+        let bound = uniji_adapter_host::testing::BoundHost::bind(&socket).expect("the host binds");
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
             .expect("the host's runtime");
         let agents = Arc::new(AtomicUsize::new(0));
-        let identity = crate::host::attach::HostIdentity {
+        let identity = uniji_adapter_host::attach::HostIdentity {
             adapter: adapter.to_string(),
             generation,
             command: kit.command.clone(),
         };
         let started = agents.clone();
         runtime.spawn(async move {
-            let [daemon, status] = listeners;
-            let (Ok(daemon), Ok(status)) = (
-                tokio::net::UnixListener::from_std(daemon),
-                tokio::net::UnixListener::from_std(status),
-            ) else {
-                return;
-            };
-            let listeners = crate::host::relay::HostListeners {
-                daemon,
-                status,
-                socket: socket_file,
-            };
             let (to_adapter, agent_in) = tokio::io::duplex(1 << 16);
             let (agent_out, from_adapter) = tokio::io::duplex(1 << 16);
             started.fetch_add(1, Ordering::SeqCst);
@@ -4246,7 +3855,7 @@ impl HostedStub {
                 Pace::ONCE,
                 false,
                 None,
-                kit.prompt_error,
+                kit.prompt_error.map(prompt_refusal),
                 TOOL_CALL_OUTPUT,
                 None,
                 kit.wake,
@@ -4257,23 +3866,9 @@ impl HostedStub {
                 agent_out.compat_write(),
                 agent_in.compat(),
             )));
-            let timing = crate::host::relay::RelayTiming {
-                first_attach: std::time::Duration::from_secs(60),
-                idle: std::time::Duration::from_secs(60),
-                socket_check: crate::host::relay::SOCKET_CHECK,
-                replay_cap: kit
-                    .replay_cap
-                    .unwrap_or(crate::host::replay::REPLAY_CAP_BYTES),
-            };
-            let _ = crate::host::relay::relay(
-                &listeners,
-                from_adapter,
-                to_adapter,
-                std::future::pending(),
-                identity,
-                timing,
-            )
-            .await;
+            bound
+                .relay(from_adapter, to_adapter, identity, kit.replay_cap)
+                .await;
         });
         Self {
             socket,
@@ -4311,7 +3906,7 @@ pub struct HostedKit {
     pub replay_cap: Option<usize>,
     /// Refuses every prompt with this error's data, once the gate opens.
     pub prompt_error: Option<&'static str>,
-    /// The adapter command the host reports on attach.
+    /// The adapter command the host reports on attach, when the daemon declares none.
     pub command: Vec<String>,
     /// Records every `session/cancel` the stub is sent.
     pub cancels: CancelLog,
@@ -4327,7 +3922,13 @@ pub fn kit_hosted_stub_runner(
     Arc::new(move |ctx: AdapterCtx| {
         let hosts_dir = hosts_dir.clone();
         let hosts = hosts.clone();
-        let kit = kit.clone();
+        let mut kit = kit.clone();
+        if let Some(declared) = shell_words::split(&ctx.command)
+            .ok()
+            .filter(|words| !words.is_empty())
+        {
+            kit.command = declared;
+        }
         Box::pin(async move {
             let host = HostedStub::with_kit(&hosts_dir, &ctx.name, ctx.generation, kit);
             let socket = host.socket().to_path_buf();
@@ -4530,7 +4131,7 @@ pub fn session_options_stub_runner(
                     id_prefix,
                     None,
                     None,
-                    NewSessionLog::new(),
+                    NewSessionLog::with_setups(config.setups.clone()),
                     CancelLog::new(),
                     &CHUNKS,
                     Pace::ONCE,
@@ -4699,12 +4300,21 @@ pub fn dies_once_runner(id_prefix: &'static str, stop: Gate) -> AdapterRunner {
 /// that is bound, failing every turn. Distinct from [`failing_runner`], which
 /// never gets a session at all.
 pub fn erroring_stub_runner(id_prefix: &'static str, message: &'static str) -> AdapterRunner {
+    refusing_stub_runner(id_prefix, prompt_refusal(message))
+}
+
+/// [`erroring_stub_runner`], refusing every turn with `refusal` as the agent sent it.
+pub fn refusing_stub_runner(
+    id_prefix: &'static str,
+    refusal: agent_client_protocol::Error,
+) -> AdapterRunner {
     Arc::new(move |ctx: AdapterCtx| {
+        let refusal = refusal.clone();
         Box::pin(async move {
             run_agent_connection(
                 ctx.name,
                 ctx.generation,
-                erroring_stub_agent(id_prefix, message),
+                erroring_stub_agent(id_prefix, refusal),
                 TraceLog::new(),
                 ctx.cmd_rx,
                 ctx.state,
@@ -4758,8 +4368,8 @@ pub fn said(entry: &entry::TranscriptEntry) -> Option<(&'static str, String)> {
     }
 }
 
-/// Ends `session_id`'s turn as the agent ending it would, for a test that records the turn's
-/// entries itself.
+/// Ends `session_id`'s turn as the agent answering it with `answer` would, for a test that
+/// records the turn's entries itself.
 ///
 /// # Panics
 ///
@@ -4767,7 +4377,7 @@ pub fn said(entry: &entry::TranscriptEntry) -> Option<(&'static str, String)> {
 pub async fn end_session_turn(
     state: &Arc<SharedState>,
     session_id: &str,
-    ending: crate::turn_end::Ending,
+    answer: Result<agent_client_protocol::v1::schema::StopReason, agent_client_protocol::Error>,
 ) {
     let held = state
         .sessions
@@ -4778,12 +4388,12 @@ pub async fn end_session_turn(
     let Some((transcript, turns)) = held else {
         panic!("{session_id} is not held with an agent bound");
     };
-    crate::turn_end::end(
+    crate::turn_signal::end(
         state,
         &session_id.to_string(),
         &transcript,
         &turns,
-        ending,
+        crate::turn_signal::Signal::Answered(answer),
         || {},
     )
     .await;

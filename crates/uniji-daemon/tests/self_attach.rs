@@ -10,7 +10,7 @@ use uniji_daemon::media::MAX_FETCH;
 use uniji_daemon::restore::restore;
 use uniji_daemon::state::{SharedState, TurnControl};
 use uniji_daemon::testing::{Gate, PromptLog, harness_rooted_at, prompt_stub_runner};
-use uniji_daemon::wire::{AttachSelfRequest, AttachSelfResponse, DaemonRequest};
+use uniji_protocol::daemon::{AttachSelfRequest, AttachSelfResponse, DaemonRequest};
 use uniji_protocol::entry::{EntryBody, TranscriptEntry, v2};
 use uniji_protocol::{
     RpcError, error_code,
@@ -151,6 +151,7 @@ impl Daemon {
     async fn fetched(&self, uri: &str) -> Vec<u8> {
         let fetched = handle_request(
             ClientRequest::FetchFile(FetchFileRequest {
+                agent: None,
                 uri: uri.to_string(),
                 session_id: Some(self.session_id.clone()),
                 preview: None,
@@ -358,11 +359,16 @@ async fn a_file_attached_once_its_turn_end_is_recorded_is_refused() {
             .expect("held")
             .transcript,
     );
-    uniji_daemon::transcript::record_entry(&daemon.state, &daemon.session_id, &transcript, |_| {
-        EntryBody::TurnEnd(uniji_protocol::entry::TurnEndBody {
-            stop_reason: "end_turn".to_string(),
-        })
-    })
+    uniji_daemon::session_file::record_entry(
+        &daemon.state,
+        &daemon.session_id,
+        &transcript,
+        |_| {
+            EntryBody::TurnEnd(uniji_protocol::entry::TurnEndBody {
+                stop_reason: "end_turn".to_string(),
+            })
+        },
+    )
     .await;
     assert!(daemon.running().await, "the turn still reads as running");
 

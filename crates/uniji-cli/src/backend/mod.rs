@@ -1,6 +1,7 @@
 //! `uniji server`: the servers this machine's clients connect to, declared in
 //! `config.toml` with their secrets in `credentials.json`.
 
+pub(crate) mod command;
 pub(crate) mod config_edit;
 #[doc(hidden)]
 pub mod link;
@@ -11,12 +12,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use uniji_config::{BackendKind, Credential, CredentialStore, UserBackend, UserConfig};
+use uniji_config::{
+    BackendKind, Credential, CredentialStore, SecretStore, UserBackend, UserConfig,
+};
 
 use crate::adapter::config_edit::{ConfigLock, lock_config, write_config};
 use crate::server_kind::{Asking, ServerKind};
 use crate::tui::Translator;
-use config_edit::{NewBackend, insert_backend, remove_backend, set_key};
+use config_edit::{NewBackend, insert_backend, remove_backend, set_kind_key, set_relay};
 use link::BackendLink;
 
 /// The backend kind a `uniji://server/add` link declares, or why it cannot be read;
@@ -147,6 +150,10 @@ pub struct AddRequest {
     pub username: Option<String>,
     /// `--command`: the `uniji` binary on an `ssh` backend's host.
     pub command: Option<String>,
+    /// `--relay`: the daemon connects to it and serves its sessions.
+    pub relay: bool,
+    /// `--password-stdin`: a secret was handed over, so none held is moved in its place.
+    pub secret_given: bool,
 }
 
 /// What [`add`] reaches outside the request: the files, the daemon a code is traded
@@ -156,6 +163,8 @@ pub struct AddContext<'a> {
     pub config_path: &'a Path,
     /// Where the backend's secret is kept.
     pub credentials: &'a CredentialStore,
+    /// Where the secret of a backend the daemon relays is kept.
+    pub secrets: &'a SecretStore,
     /// Trades a pairing code for a device token.
     pub pairing: &'a dyn Pairing,
     /// What a kind's address reader starts.
@@ -189,6 +198,8 @@ struct Draft {
     fields: BTreeMap<String, String>,
     host_names_it: bool,
     command: Option<String>,
+    relay: bool,
+    secret_given: bool,
 }
 
 /// The program an `ssh` backend runs on its host when its table names none.
@@ -272,14 +283,18 @@ pub fn add(request: AddRequest, context: &AddContext<'_>, out: &mut impl Write) 
     let (id, mut draft, registered) = draft(request, &config, path, context)?;
     let declared = config.backends.get(&id);
     if draft.username.is_none() {
-        draft.username = declared.and_then(|declared| declared.username.clone());
+        draft.username = declared.and_then(|declared| declared.username().map(str::to_string));
     }
+    draft.relay |= declared.is_some_and(|declared| declared.relay);
     plan(&config, &id, &draft)?.apply(&source, &id, &draft, path)?;
     if !draft.kind.needs_credential() {
         let said = probed(&draft, context)?;
         let _lock = lock(path)?;
         let added = prepare(&id, &draft, path)?.write(path)?;
         return added_line(out, added, &id, &draft, Some(said));
+    }
+    if draft.relay {
+        return add_relayed(&id, &draft, declared.is_some(), registered, context, out);
     }
     let held = context.credentials.get(&id)?;
     let (credential, said, traded) = secret(&draft, held, registered, context)?;
@@ -311,6 +326,51 @@ pub fn add(request: AddRequest, context: &AddContext<'_>, out: &mut impl Write) 
     };
     let added = prepared.write(path).map_err(kept)?;
     added_line(out, added, &id, &draft, said)
+}
+
+/// Declares a backend the daemon relays. A credential a client held for it moves to the
+/// daemon's secrets as it is, so it is asked for only when neither store has one to move.
+fn add_relayed(
+    id: &str,
+    draft: &Draft,
+    declared: bool,
+    registered: &ServerKind,
+    context: &AddContext<'_>,
+    out: &mut impl Write,
+) -> Result<()> {
+    let secrets = context.secrets;
+    let kept = secrets.servers()?.remove(id);
+    let clients = context.credentials.get(id)?;
+    let credential = match &clients {
+        Some(held)
+            if declared && kept.is_none() && draft.fields.is_empty() && !draft.secret_given =>
+        {
+            held.clone()
+        }
+        _ => secret(draft, kept.or_else(|| clients.clone()), registered, context)?.0,
+    };
+    let _lock = lock(context.config_path)?;
+    let prepared = prepare(id, draft, context.config_path)?;
+    secrets.set_server(id, credential)?;
+    let added = prepared.write(context.config_path).with_context(|| {
+        format!(
+            "the credential is kept in {} under {id}; once the file is fixed, run this again",
+            secrets.path().display()
+        )
+    })?;
+    if clients.is_some() {
+        context.credentials.remove(id)?;
+    }
+    added_line(
+        out,
+        added,
+        id,
+        draft,
+        Some(format!(
+            "relayed by the daemon once it restarts, with the credential in {}",
+            secrets.path().display()
+        )),
+    )
 }
 
 fn added_line(
@@ -377,10 +437,10 @@ fn plan(config: &UserConfig, id: &str, draft: &Draft) -> Result<Edit> {
             declared.address,
         );
     }
-    if draft.command.is_some() && declared.command != draft.command {
+    if draft.command.is_some() && declared.ssh_command() != draft.command.as_deref() {
         return Ok(Edit::SetCommand);
     }
-    match (&declared.username, &draft.username) {
+    match (declared.username(), draft.username.as_deref()) {
         (None, Some(_)) => Ok(Edit::SetUsername),
         (Some(kept), Some(given)) if kept != given => bail!(
             "servers.{id} logs in as {kept}: `uniji server remove {id}` first to add it as {given}"
@@ -393,7 +453,7 @@ impl Edit {
     /// The file with the edit made and checked; `None` when nothing changes.
     fn apply(&self, source: &str, id: &str, draft: &Draft, path: &Path) -> Result<Option<String>> {
         let username = draft.username.as_deref();
-        Ok(match self {
+        let edited = match self {
             Self::Insert => Some(insert_backend(
                 source,
                 &NewBackend {
@@ -406,22 +466,29 @@ impl Edit {
                 },
                 path,
             )?),
-            Self::SetUsername => Some(set_key(
+            Self::SetUsername => Some(set_kind_key(
                 source,
                 id,
+                &draft.kind,
                 "username",
                 username.unwrap_or_default(),
                 path,
             )?),
-            Self::SetCommand => Some(set_key(
+            Self::SetCommand => Some(set_kind_key(
                 source,
                 id,
+                &BackendKind::SSH,
                 "command",
                 draft.command.as_deref().unwrap_or_default(),
                 path,
             )?),
             Self::Keep => None,
-        })
+        };
+        if !draft.relay {
+            return Ok(edited);
+        }
+        let relayed = set_relay(edited.as_deref().unwrap_or(source), id, path)?;
+        Ok((relayed != source).then_some(relayed))
     }
 }
 
@@ -474,6 +541,8 @@ fn draft<'a>(
         }
     };
     let registered = crate::kinds::registered(&draft.kind, context.kinds)?;
+    draft.relay = request.relay;
+    draft.secret_given = request.secret_given;
     if let Some(name) = request.name {
         draft.name = Some(name);
     }
@@ -505,6 +574,8 @@ fn blank(kind: BackendKind, address: String) -> Draft {
         fields: BTreeMap::new(),
         host_names_it: true,
         command: None,
+        relay: false,
+        secret_given: false,
     }
 }
 
@@ -526,8 +597,8 @@ fn from_link(link: BackendLink) -> Draft {
 fn from_declared(backend: &UserBackend) -> Draft {
     Draft {
         name: backend.name.clone(),
-        username: backend.username.clone(),
-        command: backend.command.clone(),
+        username: backend.username().map(str::to_string),
+        command: backend.ssh_command().map(str::to_string),
         ..blank(backend.kind.clone(), backend.address.clone())
     }
 }
@@ -620,6 +691,7 @@ struct Listed<'a> {
     name: &'a str,
     address: &'a str,
     off: bool,
+    relay: bool,
     credential: bool,
 }
 
@@ -627,14 +699,20 @@ struct Listed<'a> {
 ///
 /// # Errors
 ///
-/// When the credentials file cannot be read or `out` cannot be written.
+/// When a credentials or secrets file cannot be read or `out` cannot be written.
 pub fn list(
     config: &UserConfig,
     credentials: &CredentialStore,
+    secrets: &SecretStore,
     json: bool,
     out: &mut impl Write,
 ) -> Result<()> {
     let held = credentials.all()?;
+    let relayed = if config.backends.values().any(|backend| backend.relay) {
+        secrets.servers()?
+    } else {
+        BTreeMap::new()
+    };
     let listed: Vec<_> = config
         .backends
         .iter()
@@ -644,7 +722,8 @@ pub fn list(
             name: backend.name_or(id),
             address: &backend.address,
             off: backend.off,
-            credential: held.contains_key(id),
+            relay: backend.relay,
+            credential: if backend.relay { &relayed } else { &held }.contains_key(id),
         })
         .collect();
     if json {
@@ -658,6 +737,7 @@ pub fn list(
                         name: row.name.to_string(),
                         address: row.address.to_string(),
                         off: row.off,
+                        relay: row.relay,
                         credential: row.credential,
                     })
                     .collect(),
@@ -678,19 +758,20 @@ pub fn list(
     let address = width("ADDRESS", &|row| row.address.chars().count());
     writeln!(
         out,
-        "{:<id$}  {:<kind$}  {:<name$}  {:<address$}  {:<3}  CREDENTIAL",
-        "ID", "KIND", "NAME", "ADDRESS", "OFF"
+        "{:<id$}  {:<kind$}  {:<name$}  {:<address$}  {:<3}  {:<5}  CREDENTIAL",
+        "ID", "KIND", "NAME", "ADDRESS", "OFF", "RELAY"
     )?;
     let yes = |flag: bool| if flag { "yes" } else { "no" };
     for row in &listed {
         writeln!(
             out,
-            "{:<id$}  {:<kind$}  {:<name$}  {:<address$}  {:<3}  {}",
+            "{:<id$}  {:<kind$}  {:<name$}  {:<address$}  {:<3}  {:<5}  {}",
             row.id,
             row.kind.as_str(),
             row.name,
             row.address,
             yes(row.off),
+            yes(row.relay),
             yes(row.credential)
         )?;
     }
@@ -706,6 +787,7 @@ pub fn remove(
     id: &str,
     config_path: &Path,
     credentials: &CredentialStore,
+    secrets: &SecretStore,
     out: &mut impl Write,
 ) -> Result<()> {
     let lock = lock(config_path)?;
@@ -713,13 +795,13 @@ pub fn remove(
     let kind = UserConfig::parse(&source, config_path)?
         .backends
         .get(id)
-        .map(|backend| backend.kind.clone());
+        .map(|backend| (backend.kind.clone(), backend.relay));
     let (written, removed) = remove_backend(&source, id, config_path)?;
     if written != source {
         write_config(config_path, &written)
             .with_context(|| format!("writing {}", config_path.display()))?;
     }
-    let credential = credentials.remove(id)?;
+    let credential = credentials.remove(id)? | secrets.remove_server(id)?;
     drop(lock);
     if !removed.table && !credential {
         bail!("no server {id}: `uniji server list` shows the declared ones");
@@ -727,6 +809,10 @@ pub fn remove(
     writeln!(out, "removed {id}")?;
     if removed.default {
         writeln!(out, "sessions.server named it, so it is removed too")?;
+    }
+    let (kind, relayed) = kind.unzip();
+    if relayed == Some(true) {
+        writeln!(out, "the daemon relays it until it restarts")?;
     }
     if kind == Some(BackendKind::UNIJI) {
         writeln!(
@@ -786,6 +872,11 @@ pub(crate) fn declared(
         .ok_or_else(|| anyhow!("no server {id}: `uniji server list` shows the declared ones"))?;
     if backend.off {
         bail!("server {id} is off: set `off = false` under [servers.{id}] to connect to it");
+    }
+    if backend.relay {
+        bail!(
+            "server {id} is relayed by the daemon: its sessions are in this instance's own list, so leave out --server and sessions.server"
+        );
     }
     let credential = match credentials.get(id)? {
         Some(credential) => credential,

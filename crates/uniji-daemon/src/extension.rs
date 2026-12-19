@@ -12,15 +12,17 @@ use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use uniji_protocol::entry::EntryBody;
 use uniji_protocol::initialize::InitializeRequest;
-use uniji_protocol::{Envelope, RpcError, event::Event, prompt::PromptRequest, session::SessionId};
+use uniji_protocol::session::{SessionId, SetupOffer};
+use uniji_protocol::{Envelope, RpcError, event::Event, prompt::PromptRequest};
 use uniji_server::sender::Sender;
 
+use crate::declared_setup::DeclaredSetup;
 use crate::ipc::Insertion;
 use crate::lifecycle::Lifecycle;
 use crate::mcp_http::{HttpMount, Mount};
 use crate::session_token::SessionTokens;
 use crate::state::SharedState;
-use crate::wire::Profile;
+use uniji_protocol::daemon::Profile;
 
 /// Builds an extension once the daemon knows its sessions directory.
 pub type Factory = Box<dyn FnOnce(&Path) -> Arc<dyn DaemonExtension> + Send>;
@@ -299,6 +301,7 @@ pub struct Extensions {
     mounts: OnceLock<Arc<[Mount]>>,
     http_base: OnceLock<String>,
     off: OnceLock<BTreeSet<String>>,
+    declared: OnceLock<DeclaredSetup>,
 }
 
 impl std::fmt::Debug for Extensions {
@@ -326,6 +329,25 @@ impl Extensions {
     /// and it must precede [`Self::link`] and [`Self::mount`].
     pub fn turn_off(&self, servers: BTreeSet<String>) {
         let _ = self.off.set(servers);
+    }
+
+    /// What configuration declares for every session. Only the first call takes effect.
+    pub fn declare(&self, setup: DeclaredSetup) {
+        let _ = self.declared.set(setup);
+    }
+
+    /// Every declared server, those an agent cannot take included.
+    pub(crate) fn declared_servers(&self) -> &[McpServer] {
+        self.declared.get().map_or(&[], DeclaredSetup::servers)
+    }
+
+    /// The declared roots, or none for an agent whose offer takes none: the
+    /// configuration asked for them, not a client, so nothing is refused.
+    pub(crate) fn declared_directories(&self, offered: SetupOffer) -> &[PathBuf] {
+        self.declared
+            .get()
+            .filter(|_| offered.additional_directories)
+            .map_or(&[], DeclaredSetup::directories)
     }
 
     /// With the session tools off, drops the tokens agents still hold for them. Call
@@ -441,8 +463,22 @@ impl Extensions {
         self.all().iter().map(|extension| extension.capability())
     }
 
-    /// `http` is whether the agent advertised `mcpCapabilities.http`.
-    pub(crate) fn session_servers(&self, http: bool) -> (Vec<McpServer>, PendingServers) {
+    /// What a session of `agent` is handed before its client's servers: the
+    /// daemon's own, then the declared ones. `http` is whether the agent
+    /// advertised `mcpCapabilities.http`.
+    pub(crate) fn session_servers(
+        &self,
+        agent: &str,
+        http: bool,
+    ) -> (Vec<McpServer>, PendingServers) {
+        let (mut servers, pending) = self.own_servers(http);
+        if let Some(declared) = self.declared.get() {
+            servers.extend(declared.servers_for(agent, http));
+        }
+        (servers, pending)
+    }
+
+    fn own_servers(&self, http: bool) -> (Vec<McpServer>, PendingServers) {
         let Some(socket) = self.socket.get() else {
             return (Vec::new(), PendingServers(Vec::new()));
         };
@@ -502,9 +538,10 @@ impl Extensions {
     pub(crate) fn bound_session_servers(
         &self,
         session_id: &SessionId,
+        agent: &str,
         http: bool,
     ) -> Vec<McpServer> {
-        let (servers, pending) = self.session_servers(http);
+        let (servers, pending) = self.session_servers(agent, http);
         pending.bind(session_id);
         servers
     }
@@ -568,7 +605,7 @@ pub async fn route(
     if let Some(peer) = &peer
         && !extension.grants(peer.profile, method)
     {
-        return Err(crate::wire::refused_to(peer.profile, method));
+        return Err(uniji_protocol::daemon::refused_to(peer.profile, method));
     }
     extension
         .handle(method, params, Host::of(extension, state, peer))
@@ -710,10 +747,10 @@ pub mod stub {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
-    use crate::wire::Profile;
     use agent_client_protocol::v1::schema::{McpServer, McpServerStdio};
     use futures::future::BoxFuture;
     use serde_json::{Value, json};
+    use uniji_protocol::daemon::Profile;
     use uniji_protocol::entry::EntryBody;
     use uniji_protocol::event::{Event, ExtensionEvent};
     use uniji_protocol::initialize::InitializeRequest;

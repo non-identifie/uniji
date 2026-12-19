@@ -12,8 +12,9 @@ The request takes the shape of ACP's
 Uniji's `messageId`, `prompt` and `history` in one object under
 `_meta["sh.uniji/sessionFork"]`. ACP forks at an earlier position
 through an unstable [session cursor](https://agentclientprotocol.com/protocol/v2/draft/prompt-lifecycle#session-cursors-unstable)
-the agent announces; Uniji names the position by a prompt's `messageId`
-instead, and does not serve a cursor. Should ACP stabilise either, ACP's logic wins.
+the server announces ([rewind.md](./rewind.md#cursors)); Uniji takes one, and
+still takes a prompt's `messageId` until every server announces cursors. Should
+ACP stabilise either, ACP's logic wins.
 
 ## `session/fork`
 
@@ -42,44 +43,54 @@ instead, and does not serve a cursor. Should ACP stabilise either, ACP's logic w
 } }
 ```
 
-| Param | Type | |
-| --- | --- | --- |
-| `sessionId` | string | REQUIRED. The source session. ACP's |
-| `cursorId` | any | ACP's draft. A non-null value is refused `INVALID_PARAMS` (-32602): the server announces no session cursor, so it serves none. Absent and `null` are the same as leaving it out |
-| `cwd` | string | OPTIONAL. Where the fork runs, checked as `session/new` checks one ([session-setup.md](./session-setup.md#creating-a-session)). ACP's, which ACP requires as `session/load` does; absent, the fork runs where the source does ([D1](./departures.md#d1)) |
-| `configOptions` | array | OPTIONAL. ACP's [starting values](./session-config-options.md#starting-values): the values the fork starts with, over those it takes from its source, in effect before its first prompt. Refused as ACP refuses them, with nothing forked; a value the agent does not take leaves its option as it was, and the fork is made all the same |
-| `additionalDirectories` | array | ACP's. Replaces the source's roots; absent or `null` keeps them, where ACP's omitted list activates none ([session-setup.md](./session-setup.md#mcp-servers-and-directories)) |
-| `mcpServers` | array | ACP's. Replaces the source's servers; absent or `null` keeps them |
-| `systemPrompt` | object | OPTIONAL. ACP's: instructions for the fork's agent, refused `INVALID_PARAMS` when it cannot apply them. Absent, the fork starts with its source's ([session-setup.md](./session-setup.md#a-system-prompt)) |
-| `_meta["sh.uniji/sessionFork"].messageId` | string | OPTIONAL. The `messageId` of a `user_message` entry in the source's transcript. The fork holds the session up to before that prompt, as [`_sh.uniji/session/rewind`](./rewind.md) means it. Absent, the fork holds everything up to now |
-| `_meta["sh.uniji/sessionFork"].prompt` | array | OPTIONAL. The fork's first prompt, as `session/prompt` carries it. A `context` fork requires it. An empty array reads as absent, where `session/prompt` refuses one |
-| `_meta["sh.uniji/sessionFork"].history` | string | OPTIONAL. The [kind of history](#history-kinds) the client prefers |
+| `session/fork` | In | Type | Default | Limit | |
+| --- | --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | | The source session. ACP's |
+| `cursorId` | params | string | `null`: the fork holds everything up to now | a cursor whose `capabilities.fork` is set | ACP's draft: the fork holds the session up to this [cursor](./rewind.md#cursors) |
+| `cwd` | params | string | where the source runs | as on `session/new` | Where the fork runs, checked as `session/new` checks one ([session-setup.md](./session-setup.md#creating-a-session)). ACP's, which ACP requires as `session/load` does ([D1](./departures.md#d1)) |
+| `configOptions` | params | array of `InitialSessionConfigOption` | the source's values | only with `capabilities.session.options` | ACP's [starting values](./session-config-options.md#starting-values): the values the fork starts with, over those it takes from its source, in effect before its first prompt. Refused as ACP refuses them, with nothing forked; a value the agent does not take leaves its option as it was, and the fork is made all the same |
+| `additionalDirectories` | params | array of strings | the source's roots | as on `session/new` | ACP's. Replaces the source's roots, where ACP's omitted list activates none ([session-setup.md](./session-setup.md#mcp-servers-and-directories)) |
+| `mcpServers` | params | array of `McpServer` | the source's servers | as on `session/new` | ACP's. Replaces the source's servers |
+| `systemPrompt` | params | `SystemPrompt` | the source's | as on `session/new` | ACP's: instructions for the fork's agent ([session-setup.md](./session-setup.md#a-system-prompt)) |
+| `_meta["sh.uniji/sessionFork"]` | params | object | every member absent | | Below |
+| `sessionId` | result | string | required | | The new session's id, once it exists |
+| `configOptions` | result | array of `SessionConfigOption` | `[]` | | ACP's: the options the fork declares and their values |
+| `availableCommands` | result | array of `AvailableCommand` | `[]` | | ACP's: the commands the fork offers |
+| `_meta["sh.uniji/sessionFork"]` | result | object | required | | Below |
 
-| Result | Type | |
-| --- | --- | --- |
-| `sessionId` | string | REQUIRED. The new session's id, once it exists |
-| `configOptions` | array | ACP's: the options the fork declares and their values, absent when it declares none |
-| `availableCommands` | array | ACP's: the commands the fork offers, absent when there are none |
-| `_meta["sh.uniji/sessionFork"].history` | string | REQUIRED. The kind of history the fork carries |
+| `sh.uniji/sessionFork` | In | Type | Default | Limit | |
+| --- | --- | --- | --- | --- | --- |
+| `messageId` | params | string | absent: the fork holds everything up to now | the `messageId` of a `user_message` entry in the source's transcript | The fork holds the session up to before that prompt, as [`_sh.uniji/session/rewind`](./rewind.md) means it |
+| `prompt` | params | array of `ContentBlock` | absent: no first turn | as on `session/prompt`; an empty array reads as absent | The fork's first prompt. A `context` fork requires it |
+| `history` | params | `"verbatim"`, `"summary"`, `"context"` | the server's choice | | The [kind of history](#history-kinds) the client prefers |
+| `history` | result | `"verbatim"`, `"summary"`, `"context"` | required | | The kind of history the fork carries |
 
 - The fork is a session like any other. Creating it publishes what a
   `session/new` publishes, `_sh.uniji/session/changed` on the `sessions` topic,
   and it appears in `session/list`.
-- The source session's transcript and summary are unchanged by the fork.
+- The source session's transcript and row are unchanged by the fork.
 - A fork starts with no background work, as ACP has it: calls and terminals
   copied into its history are not live.
 - With `prompt`, the fork's first turn starts on it, as a `session/prompt`
   would. Its `messageId` is not in the result; a client reads it off the
   fork's transcript.
 - An unknown source session is refused with `RESOURCE_NOT_FOUND` (-32002).
-- A non-null `cursorId` is refused with `INVALID_PARAMS` (-32602), and no
-  session is made. The server announces no session cursor, so any value there
-  is a cursor it did not issue. Absent and `null` fork as if it were not sent.
+- A `cwd`, a `systemPrompt`, servers or roots `session/new` would refuse are
+  refused as it refuses them, with the same reason: `cwdUnavailable`,
+  `systemPromptUnsupported`, `mcpServerUnsupported`, `mcpServerNameTaken` or
+  `additionalDirectoriesUnsupported`. A `prompt` `session/prompt` would refuse
+  is refused as it refuses it, a link to an upload the server no longer holds
+  with reason `uploadGone`.
+- A `cursorId` the server did not issue is refused with `INVALID_PARAMS`
+  (-32602), and no session is made. So is a request naming both a `cursorId` and
+  a `messageId`. Absent and `null` fork as if it were not sent.
 - A `messageId` that names no prompt in the source's transcript, or a point
   the agent cannot cut at, is refused with `INVALID_PARAMS` (-32602), reason
   `noForkPoint`, and no session is made.
 - An agent that fails to fork is `AGENT_UNAVAILABLE` (-31004), and no session
-  is made.
+  is made: reason `notConfigured` when the server no longer declares the
+  source's agent, `cannotRun` when it cannot start, `unreachable` when it did
+  not answer, and `agentFailed` when it refused.
 - A refused fork makes no session and publishes nothing.
 
 ### History kinds

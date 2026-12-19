@@ -7,7 +7,7 @@ use std::ops::RangeInclusive;
 
 const SOURCE: &str = include_str!("../src/envelope.rs");
 
-const JSON_RPC_AND_ACP: [&str; 9] = [
+const JSON_RPC_AND_ACP: [&str; 10] = [
     "PARSE_ERROR",
     "INVALID_REQUEST",
     "METHOD_NOT_FOUND",
@@ -16,6 +16,7 @@ const JSON_RPC_AND_ACP: [&str; 9] = [
     "REQUEST_CANCELLED",
     "AUTH_REQUIRED",
     "RESOURCE_NOT_FOUND",
+    "OVERLOADED",
     "UNSUPPORTED_ACP_VERSION",
 ];
 

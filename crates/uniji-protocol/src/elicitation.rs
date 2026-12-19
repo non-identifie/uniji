@@ -41,7 +41,7 @@ pub struct PropertyMeta {
     pub free_text_for: Option<String>,
 }
 
-/// ACP's `mode` on a raised elicitation. Form mode is the only one a server raises.
+/// ACP's `mode` on a raised elicitation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -49,6 +49,14 @@ pub enum RaisedMode {
     /// A form the person fills in.
     #[default]
     Form,
+    /// A page the person opens, outside the client.
+    Url,
+}
+
+/// Whether a raised elicitation's form is absent, as a URL elicitation's is.
+#[must_use]
+pub fn asks_no_form(schema: &ElicitationSchema) -> bool {
+    *schema == ElicitationSchema::default()
 }
 
 fn named_order(schema: &ElicitationSchema) -> impl Iterator<Item = &str> {
@@ -208,6 +216,21 @@ pub fn validate(
     Ok(())
 }
 
+/// Checks an answer to a page to open: an `accept` agrees to open it, and carries no `content`,
+/// not even an empty one.
+///
+/// # Errors
+/// An `accept` with `content`, under the key `content`.
+pub fn validate_page(response: &CreateElicitationResponse) -> Result<(), Unfit> {
+    match &response.action {
+        ElicitationAction::Accept(accepted) if accepted.content.is_some() => Err(Unfit::at(
+            "content",
+            "a page to open takes no content".to_string(),
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn check_value(
     key: &str,
     property: &ElicitationPropertySchema,
@@ -263,7 +286,7 @@ fn items_of(items: &MultiSelectItems) -> Option<Vec<&str>> {
     }
 }
 
-/// An agent asking a person to fill in a form. The turn behind it is blocked
+/// An agent asking a person to fill in a form or open a page. The turn behind it is blocked
 /// until a client answers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -275,13 +298,17 @@ pub struct ElicitationRequestedNotification {
     /// The tool call the form belongs to, when the agent scoped it to one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
-    /// How the agent asks; always form.
+    /// How the agent asks.
     #[serde(default)]
     pub mode: RaisedMode,
     /// What the agent asks, as it worded it.
     pub message: String,
-    /// The form to fill in.
+    /// The form to fill in; absent in URL mode.
+    #[serde(default, skip_serializing_if = "asks_no_form")]
     pub requested_schema: ElicitationSchema,
+    /// The page to open, in URL mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     /// Advisory: when the agent stops waiting. No server enforces it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_at: Option<u64>,
@@ -315,6 +342,17 @@ pub struct ElicitationResolvedNotification {
     pub elicitation_id: ElicitationId,
     /// The answer that ended it; `cancel` when it was withdrawn.
     pub response: CreateElicitationResponse,
+}
+
+/// The agent says the page a URL elicitation opened is done with. It reaches only the connections
+/// asked the elicitation, as ACP's `elicitation/complete` under the server's id
+/// ([`crate::question::elicitation_complete`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElicitationCompleteNotification {
+    /// The session the elicitation was raised in.
+    pub session_id: SessionId,
+    /// The elicitation whose page is done with.
+    pub elicitation_id: ElicitationId,
 }
 
 #[cfg(test)]
@@ -545,6 +583,7 @@ mod requests_and_responses {
             mode: RaisedMode::Form,
             message: "Which?".to_string(),
             requested_schema: ElicitationSchema::new(),
+            url: None,
             deadline_at: None,
             meta: meta.as_object().cloned(),
         };

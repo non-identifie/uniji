@@ -11,19 +11,19 @@ use uniji_daemon::ipc::handle_request;
 use uniji_daemon::permission::AskScope;
 use uniji_daemon::restore::restore;
 use uniji_daemon::sequence::SequencedEvent;
+use uniji_daemon::session_file::record_entry;
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{
     ELICITATION_CALL_ID, ELICITATION_CALL_TITLE, ELICITATION_MESSAGE, ElicitationLog,
     ElicitationShape, eliciting_stub_runner, exiting_eliciting_runner, harness, harness_at,
 };
-use uniji_daemon::transcript::record_entry;
 use uniji_protocol::entry::EntryBody;
 use uniji_protocol::{
     RpcError,
     elicitation::{
-        CreateElicitationResponse, ElicitationAction, ElicitationId, ElicitationPropertySchema,
-        ElicitationRequestedNotification, ElicitationResolvedNotification,
-        RespondElicitationRequest, free_text_for,
+        CreateElicitationResponse, ElicitationAction, ElicitationCompleteNotification,
+        ElicitationId, ElicitationPropertySchema, ElicitationRequestedNotification,
+        ElicitationResolvedNotification, RaisedMode, RespondElicitationRequest, free_text_for,
     },
     entry::ElicitationBody,
     error_code,
@@ -258,7 +258,8 @@ async fn the_call_an_elicitation_is_scoped_to_is_recorded() {
 }
 
 #[tokio::test]
-async fn initialize_advertises_form_elicitation_compaction_notices_plans_and_air_recommendations() {
+async fn initialize_advertises_form_and_url_elicitation_compaction_notices_plans_and_air_recommendations()
+ {
     let (state, _events, asked) = eliciting_daemon(ElicitationShape::Claude);
     new_session(&state).await;
 
@@ -268,7 +269,7 @@ async fn initialize_advertises_form_elicitation_compaction_notices_plans_and_air
         .expect("the stub was initialized");
     let elicitation = capabilities.elicitation.expect("elicitation is advertised");
     assert!(elicitation.form.is_some());
-    assert!(elicitation.url.is_none());
+    assert!(elicitation.url.is_some());
     assert!(
         capabilities
             .session
@@ -756,23 +757,69 @@ async fn a_dangling_companion_is_refused_invalid_params_unraised() {
     );
 }
 
+/// The elicitation protocol page, § URL mode: raised as a form is, answered with no content, and
+/// the agent's `elicitation/complete` goes out under the daemon's id.
 #[tokio::test]
-async fn a_url_mode_request_is_refused_invalid_params_unraised() {
+async fn a_url_elicitation_is_raised_answered_and_completed_under_the_daemons_id() {
     let (state, mut events, asked) = eliciting_daemon(ElicitationShape::Url);
     let session_id = new_session(&state).await;
     prompt(&state, &session_id).await;
 
-    assert_eq!(raised_before_turn_end(&mut events, &session_id).await, None);
-    assert_eq!(responses(&asked), [] as [Value; 0]);
-    assert_eq!(
-        refusals(&asked),
-        [(
-            error_code::INVALID_PARAMS,
-            Some(json!(
-                "elicitation mode `url` is not supported; only `form` is"
-            ))
-        )]
+    let raised = next_elicitation(&mut events).await;
+    assert_eq!(raised.mode, RaisedMode::Url);
+    assert_eq!(raised.url.as_deref(), Some("https://example.com/sign-in"));
+    assert_ne!(
+        raised.elicitation_id.to_string(),
+        "url-1",
+        "the daemon's id, not the agent's"
     );
+    let wire = serde_json::to_value(&raised).expect("serializes");
+    assert!(
+        wire.get("requestedSchema").is_none(),
+        "a page asks no form: {wire}"
+    );
+
+    assert_eq!(
+        respond(&state, &raised.elicitation_id, accept(json!({"code": "x"})))
+            .await
+            .map_err(|error| error.code),
+        Err(error_code::INVALID_PARAMS),
+        "a page takes no content"
+    );
+    assert_eq!(
+        respond(&state, &raised.elicitation_id, accept(json!({})))
+            .await
+            .map_err(|error| error.code),
+        Err(error_code::INVALID_PARAMS),
+        "not even an empty content"
+    );
+    respond(
+        &state,
+        &raised.elicitation_id,
+        response(json!({"action": "accept"})),
+    )
+    .await
+    .expect("accepted");
+
+    let completed = next_event(&mut events, |event| match event {
+        Event::ElicitationComplete(completed) => Some(completed),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        completed,
+        ElicitationCompleteNotification {
+            session_id: session_id.clone(),
+            elicitation_id: raised.elicitation_id.clone(),
+        }
+    );
+    assert_eq!(responses(&asked), [json!({"action": "accept"})]);
+    let [entry] = elicitation_entries(&state, &session_id)
+        .await
+        .try_into()
+        .expect("one entry");
+    assert_eq!(entry.mode, RaisedMode::Url);
+    assert_eq!(entry.url.as_deref(), Some("https://example.com/sign-in"));
 }
 
 #[tokio::test]
@@ -1039,6 +1086,7 @@ async fn a_lease_dropped_after_an_answer_records_that_answer() {
             tool_call_id: None,
             message: "Which?".to_string(),
             requested_schema: uniji_protocol::elicitation::ElicitationSchema::new(),
+            url: None,
             deadline_at: None,
             meta: None,
         },
@@ -1050,6 +1098,7 @@ async fn a_lease_dropped_after_an_answer_records_that_answer() {
         tool_call_id: None,
         message: "Which?".to_string(),
         requested_schema: uniji_protocol::elicitation::ElicitationSchema::new(),
+        url: None,
         response: None,
         requested_at: 1,
         decided_at: None,

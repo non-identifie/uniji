@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 
-use uniji_config::{BackendKind, Credential, CredentialStore, CredentialsError, UserBackend};
+use uniji_config::{BackendKind, Credential, CredentialStore, StoreError, UserBackend};
 use uniji_protocol::initialize::Implementation;
 
 use crate::link::Link;
@@ -41,6 +41,8 @@ pub struct Declared {
 pub enum Why {
     /// Its table says `off = true`.
     Off,
+    /// The daemon on this machine relays it, so its sessions come over that link.
+    Relayed,
     /// No secret is kept for it, and its kind needs one.
     NoCredential,
 }
@@ -74,7 +76,7 @@ impl Declarations {
     pub fn read(
         declared: &BTreeMap<String, UserBackend>,
         credentials: &CredentialStore,
-    ) -> Result<Self, CredentialsError> {
+    ) -> Result<Self, StoreError> {
         let mut kept = credentials.all()?;
         let mut sorted = Self::default();
         for (id, backend) in declared {
@@ -84,6 +86,8 @@ impl Declarations {
             };
             if backend.off {
                 sorted.left_out.push(left_out(Why::Off));
+            } else if backend.relay {
+                sorted.left_out.push(left_out(Why::Relayed));
             } else if let Some(credential) = kept
                 .remove(id)
                 .or_else(|| (!backend.kind.needs_credential()).then(Credential::default))
@@ -240,14 +244,15 @@ mod tests {
     }
 
     #[test]
-    fn an_off_backend_and_one_missing_its_credential_are_left_out() {
+    fn an_off_backend_a_relayed_one_and_one_missing_its_credential_are_left_out() {
         let backends = declared(
             "[servers.desk]\nkind = \"uniji\"\naddress = \"ws://desk\"\n\
              [servers.attic]\nkind = \"uniji\"\naddress = \"ws://attic\"\noff = true\n\
              [servers.cellar]\nkind = \"other\"\naddress = \"cellar\"\n\
+             [servers.relayed]\nkind = \"other\"\naddress = \"r\"\nrelay = true\n\
              [servers.server]\nkind = \"ssh\"\naddress = \"server\"\n",
         );
-        let (_dir, store) = credentials(&[("desk", "t"), ("attic", "t")]);
+        let (_dir, store) = credentials(&[("desk", "t"), ("attic", "t"), ("relayed", "t")]);
 
         let sorted = Declarations::read(&backends, &store).expect("reads");
 
@@ -267,6 +272,10 @@ mod tests {
                 LeftOut {
                     id: "cellar".into(),
                     why: Why::NoCredential
+                },
+                LeftOut {
+                    id: "relayed".into(),
+                    why: Why::Relayed
                 },
             ]
         );

@@ -26,7 +26,7 @@ pub fn cancelled() -> CreateElicitationResponse {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Unraisable {
-    /// A mode other than form, which is all a server advertises.
+    /// A mode the server does not advertise.
     Mode(String),
     /// A form no client can be shown, and why.
     Form(String),
@@ -40,7 +40,7 @@ impl Unraisable {
     pub fn reason(&self) -> String {
         match self {
             Self::Mode(mode) => {
-                format!("elicitation mode `{mode}` is not supported; only `form` is")
+                format!("elicitation mode `{mode}` is not supported")
             }
             Self::Form(why) => format!("the form cannot be shown: {why}"),
             Self::RequestScope => {
@@ -76,6 +76,7 @@ pub(crate) fn asked(params: &ElicitationRequestedNotification, at: u64) -> Entry
         mode: params.mode,
         message: params.message.clone(),
         requested_schema: params.requested_schema.clone(),
+        url: params.url.clone(),
         meta: params.meta.clone(),
         response: None,
         requested_at: at,
@@ -167,6 +168,7 @@ mod tests {
             mode: RaisedMode::Form,
             message: "Which colour?".into(),
             requested_schema: ElicitationSchema::new(),
+            url: None,
             deadline_at: None,
             meta: None,
         }
@@ -199,9 +201,7 @@ mod tests {
         );
         assert_eq!(
             refusal.data,
-            Some(serde_json::json!(
-                "elicitation mode `url` is not supported; only `form` is"
-            ))
+            Some(serde_json::json!("elicitation mode `url` is not supported"))
         );
     }
 

@@ -636,10 +636,10 @@ async fn an_adapter_exiting_after_its_answer_ends_no_turn() {
         stoppable_runner("stub-session", None, stop.clone()),
     )]);
     let session = created(new_session(&state, Some("flaky")).await);
-    state.fixture_turn_end.arm();
+    state.fixtures.turn_end.arm();
     assert!(prompt(&state, &session).await.is_ok());
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !state.fixture_turn_end.reached() {
+        while !state.fixtures.turn_end.reached() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -705,13 +705,13 @@ async fn a_bind_finishing_after_its_connection_ended_reads_lost_and_is_then_forg
         "late".to_string(),
         stoppable_runner("stub-session", None, stop.clone()),
     )]);
-    state.fixture_bind.arm();
+    state.fixtures.bind.arm();
     let binding = tokio::spawn({
         let state = state.clone();
         async move { new_session(&state, Some("late")).await }
     });
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !state.fixture_bind.reached() {
+        while !state.fixtures.bind.reached() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -732,7 +732,7 @@ async fn a_bind_finishing_after_its_connection_ended_reads_lost_and_is_then_forg
         "the unfinished bind keeps how its connection ended"
     );
 
-    state.fixture_bind.release();
+    state.fixtures.bind.release();
     let session = created(binding.await.expect("the bind finishes"));
     let row = session_list(&state)
         .await
@@ -1064,6 +1064,22 @@ async fn an_agents_auth_required_is_relayed_unchanged() {
 
     assert_eq!(error.code, -32000);
     assert_eq!(error.message, message);
+}
+
+#[tokio::test]
+async fn an_agents_overload_is_relayed_unchanged() {
+    let refusal = agent_client_protocol::Error::new(-32004, "Overloaded");
+    let (state, _events) = harness(vec![(
+        "claude".to_string(),
+        logging_stub_runner("s", None, NewSessionLog::refusing(refusal)),
+    )]);
+
+    let error = new_session(&state, Some("claude"))
+        .await
+        .expect_err("the agent refused session/new");
+
+    assert_eq!(error.code, uniji_protocol::error_code::OVERLOADED);
+    assert_eq!(error.message, "Overloaded");
 }
 
 #[tokio::test]

@@ -34,6 +34,10 @@ pub struct FetchFileRequest {
     /// resolves only in it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
+    /// The agent whose server is asked, named as it is advertised, when no session is named;
+    /// absent asks the server the client is connected to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// In pixels. The still fits inside both, keeps its aspect, and is never

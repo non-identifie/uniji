@@ -33,13 +33,13 @@ impl ForeignHost {
         asking: Vec<String>,
     ) -> Self {
         std::fs::create_dir_all(hosts_dir).expect("the hosts dir");
-        let socket = crate::hosted::host_paths(hosts_dir, adapter, generation).socket;
+        let socket = uniji_adapter_host::hosted::host_paths(hosts_dir, adapter, generation).socket;
         let _ = std::fs::remove_file(&socket);
         let listener = std::os::unix::net::UnixListener::bind(&socket).expect("the host binds");
         listener
             .set_nonblocking(true)
             .expect("a nonblocking listener");
-        let attached = crate::host::attach::Attached {
+        let attached = uniji_adapter_host::attach::Attached {
             wire_version,
             adapter: adapter.to_string(),
             generation,
@@ -119,7 +119,7 @@ impl ForeignHost {
 
 fn turn_ended(acp_session_id: &str) -> String {
     let frame = serde_json::json!({
-        "jsonrpc": "2.0", "method": crate::host::attach::TURN_ENDED_METHOD,
+        "jsonrpc": "2.0", "method": uniji_adapter_host::attach::TURN_ENDED_METHOD,
         "params": {"sessionId": acp_session_id, "stopReason": "end_turn"},
     });
     format!(
@@ -130,7 +130,7 @@ fn turn_ended(acp_session_id: &str) -> String {
 
 #[derive(Clone)]
 struct ForeignPeer {
-    attached: crate::host::attach::Attached,
+    attached: uniji_adapter_host::attach::Attached,
     ended: Arc<std::sync::Mutex<Vec<String>>>,
     live: tokio::sync::broadcast::Sender<String>,
     other_frames: Arc<AtomicUsize>,
@@ -162,7 +162,7 @@ impl ForeignPeer {
 
     fn answer(&self, line: &str) -> String {
         let frame: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
-        if frame["method"] == crate::host::attach::ATTACH_METHOD {
+        if frame["method"] == uniji_adapter_host::attach::ATTACH_METHOD {
             let result = serde_json::to_value(&self.attached).unwrap_or_default();
             let answer = serde_json::json!({"jsonrpc": "2.0", "id": frame["id"], "result": result});
             return format!(
@@ -170,7 +170,7 @@ impl ForeignPeer {
 "
             );
         }
-        if frame["method"] == crate::host::attach::RESUME_METHOD {
+        if frame["method"] == uniji_adapter_host::attach::RESUME_METHOD {
             return self
                 .ended
                 .lock()

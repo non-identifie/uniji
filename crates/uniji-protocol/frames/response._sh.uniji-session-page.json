@@ -86,6 +86,29 @@
       }
     ],
     "earlier": 12,
+    "cursors": [
+      {
+        "cursorId": "before:m1",
+        "capabilities": {
+          "fork": {},
+          "rewind": {
+            "_meta": {
+              "sh.uniji/sessionRewind": {
+                "modes": [
+                  "conversation",
+                  "both"
+                ]
+              }
+            }
+          }
+        },
+        "anchor": {
+          "type": "user_message",
+          "messageId": "m1",
+          "position": "before"
+        }
+      }
+    ],
     "seq": 1
   }
 }

@@ -26,11 +26,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::backend::AdvertisedBackend;
 use crate::envelope::RpcError;
 use crate::meta::{self, key};
 pub use crate::version::UnijiVersion;
 
-/// The Uniji protocol version this build speaks; under 0.x a break moves the minor.
+/// The Uniji protocol version this build speaks; while it is 0.1, a break moves only the patch.
 #[must_use]
 pub const fn protocol_version() -> UnijiVersion {
     UnijiVersion::new(0, 1, 1)
@@ -244,6 +245,9 @@ pub struct AdvertisedAgent {
     /// The agent's own pictures, ACP's `Icon`s, each `src` a `uniji://media/` uri a client fetches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub icons: Vec<Icon>,
+    /// The id of the backend it runs on, one of those under [`key::BACKENDS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
 }
 
 impl AdvertisedAgent {
@@ -256,6 +260,7 @@ impl AdvertisedAgent {
             remedy: None,
             label: None,
             icons: Vec::new(),
+            backend: None,
         }
     }
 
@@ -287,7 +292,7 @@ fn is_true(value: &bool) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SubscriptionsCapability {
     /// The topic shapes served, as prefixes a client matches on: `session:`, `sessions`,
-    /// `accounts`.
+    /// `accounts`, `auth`.
     pub topics: Vec<String>,
 }
 
@@ -478,10 +483,20 @@ pub trait ClientCapabilitiesExt: CapabilitiesExt {
     #[must_use]
     fn declares_prompt_suggestions(&self) -> bool;
 
+    /// Whether the caller applies a rewind, as ACP's draft client capability says: only such a
+    /// caller is sent `session_rewound`, or a cursor carrying `capabilities.rewind`.
+    #[must_use]
+    fn declares_rewind(&self) -> bool;
+
     /// Whether the caller shows form elicitations, ACP's `elicitation.form`: only such a caller
     /// is sent `elicitation/create`.
     #[must_use]
     fn declares_forms(&self) -> bool;
+
+    /// Whether the caller shows URL elicitations, ACP's `elicitation.url`: only such a caller is
+    /// sent a URL `elicitation/create`.
+    #[must_use]
+    fn declares_urls(&self) -> bool;
 }
 
 impl ClientCapabilitiesExt for ClientCapabilities {
@@ -491,10 +506,22 @@ impl ClientCapabilitiesExt for ClientCapabilities {
             .is_some_and(|session| session.prompt_suggestions.is_some())
     }
 
+    fn declares_rewind(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.rewind.is_some())
+    }
+
     fn declares_forms(&self) -> bool {
         self.elicitation
             .as_ref()
             .is_some_and(|elicitation| elicitation.form.is_some())
+    }
+
+    fn declares_urls(&self) -> bool {
+        self.elicitation
+            .as_ref()
+            .is_some_and(|elicitation| elicitation.url.is_some())
     }
 }
 
@@ -508,6 +535,10 @@ pub trait AgentCapabilitiesExt: CapabilitiesExt {
     /// The adapters under [`key::AGENTS`]; absent or undecodable reads as none.
     #[must_use]
     fn adapters(&self) -> Vec<AdvertisedAgent>;
+
+    /// The backends under [`key::BACKENDS`]; absent or undecodable reads as none.
+    #[must_use]
+    fn backends(&self) -> Vec<AdvertisedBackend>;
 
     /// The server host's home, under [`key::HOME`].
     #[must_use]
@@ -574,6 +605,10 @@ impl AgentCapabilitiesExt for AgentCapabilities {
 
     fn adapters(&self) -> Vec<AdvertisedAgent> {
         self.capability(key::AGENTS).unwrap_or_default()
+    }
+
+    fn backends(&self) -> Vec<AdvertisedBackend> {
+        self.capability(key::BACKENDS).unwrap_or_default()
     }
 
     fn home(&self) -> Option<String> {
@@ -765,6 +800,18 @@ mod tests {
         assert!(
             !client(json!({"session": {"promptSuggestions": null}})).declares_prompt_suggestions()
         );
+    }
+
+    #[test]
+    fn only_a_client_declaring_session_rewind_hears_one() {
+        assert!(client(json!({"session": {"rewind": {}}})).declares_rewind());
+        for silent in [
+            json!({"session": {"rewind": null}}),
+            json!({"session": {}}),
+            json!({}),
+        ] {
+            assert!(!client(silent.clone()).declares_rewind(), "{silent}");
+        }
     }
 
     const fn v(major: u16, minor: u16, patch: u16) -> UnijiVersion {
@@ -1109,6 +1156,7 @@ mod tests {
     fn undecodable_capabilities_read_as_absent() {
         let wrong = caps(json!({"_meta": {
             "sh.uniji/agents": "nonsense",
+            "sh.uniji/backends": [{"id": "relay"}],
             "sh.uniji/upload": true,
             "sh.uniji/fetch": true,
             "sh.uniji/upstream": true,
@@ -1117,6 +1165,7 @@ mod tests {
             "sh.uniji/push": true,
         }}));
         assert_eq!(wrong.adapters(), []);
+        assert_eq!(wrong.backends(), []);
         assert_eq!(wrong.upload(), None);
         assert_eq!(wrong.fetch(), None);
         assert_eq!(wrong.upstream(), None);

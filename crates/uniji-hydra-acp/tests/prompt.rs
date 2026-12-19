@@ -600,6 +600,7 @@ fn fetch(
     preview: Option<PreviewSize>,
 ) -> Result<BlobResourceContents, RpcError> {
     let fetched = hub.fetch(&FetchFileRequest {
+        agent: None,
         uri: uri.to_string(),
         session_id: None,
         preview,
@@ -872,6 +873,28 @@ async fn a_replayed_tool_call_image_is_linked_again() {
         "status": "completed",
         "content": [{"type": "content", "content": {"type": "image", "data": base64, "mimeType": "image/png"}}],
     }));
+    let hub = Hub::connect(&hydra.url, TOKEN).await.expect("connects");
+
+    let links = upload_links(&open(&hub).await);
+
+    assert_eq!(links.len(), 1, "{links:?}");
+    let fetched = fetch(&hub, links[0]["uri"].as_str().expect("a uri"), None).expect("held");
+    assert_eq!(fetched.blob, base64);
+}
+
+#[tokio::test]
+async fn a_replayed_message_chunk_image_is_linked_again() {
+    let base64 = png(4, 4);
+    let hydra = FakeHydra::start(TOKEN).await;
+    hydra.add_session(SESSION);
+    hydra.record(
+        SESSION,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "a-1",
+            "content": {"type": "image", "data": base64, "mimeType": "image/png"},
+        }),
+    );
     let hub = Hub::connect(&hydra.url, TOKEN).await.expect("connects");
 
     let links = upload_links(&open(&hub).await);

@@ -5,8 +5,8 @@
 <h1 align="center">Uniji</h1>
 
 <p align="center">
-  An agent server: a daemon that keeps ACP agent sessions and serves them to a TUI, a CLI
-  and other clients.
+  Run Claude Code, Codex and other agents in one place. They keep going when you leave,
+  and can work together.
 </p>
 
 <p align="center">
@@ -21,35 +21,53 @@
   </picture>
 </p>
 
-The Uniji daemon is a server for agent sessions. It keeps every session it runs and
-serves them to any number of clients at once over the Uniji protocol, an extension of the
+Like tmux, for AI agents: a daemon holds the sessions, and any number of clients attach to
+them at once. They speak the Uniji protocol, an extension of the
 [Agent Client Protocol](https://agentclientprotocol.com) (ACP). Towards the agents it
 starts, the daemon is an ACP client, so it runs any agent that speaks ACP, whether the
 agent writes code or does something else entirely. The terminal client (TUI) and the command
 line are two clients of the daemon, and closing either one leaves the sessions running.
 
-This repository holds the daemon, both clients and the protocol's specification.
+This repository holds the daemon, both clients and the protocol's specification. The app
+for iPhone, iPad and Mac is on [uniji.app](https://uniji.app).
 
 ## What it does
 
-- `uniji agent add` adds any agent from the
-  [ACP registry](https://agentclientprotocol.com/get-started/registry). Signing in stays
-  the agent's own step, and Uniji never sees the credentials.
-- A turn survives a daemon restart or upgrade. Each agent runs under a host process that
-  outlives the daemon, and the next daemon takes its sessions back.
+- **Reach it from anywhere.** The terminal client, `uniji run` and the app for iPhone, iPad
+  and Mac attach to a daemon on this machine or on a server, over its Unix socket, `ssh` or a
+  paired WebSocket that Tailscale or OpenTunnel carries. One terminal client follows several
+  servers at once. [Where clients reach it](docs/install.md#where-clients-reach-it).
+- **A hub, if you want one.** Marked `relay = true`, another agent server you added is
+  served by the daemon through its translator, beside the daemon's own sessions, so every
+  client reaches it at the one address it already has. Off by default:
+  [`uniji server add --relay`](https://uniji.sh/docs/cli#uniji-server-add).
+- **Agents that work together.** Every session gets a small set of
+  [tools](docs/agent-tools.md) to start, message, wait on and read other sessions, across
+  agents, and to hand you a file or say it is waiting on you. They are on by default, and
+  one setting turns them off.
+- **Upgrade without stopping your agents.** Upgrade Uniji mid-turn and the turn carries on.
+  Upgrade an agent and its running work finishes on the old version, then the session's next
+  prompt uses the new one. The [install page](docs/install.md#upgrade) has the exceptions.
+- **Any agent from the [ACP registry](https://agentclientprotocol.com/get-started/registry)**,
+  added with `uniji agent add`. Signing in stays the agent's own step, and Uniji never sees
+  the credentials.
+- **Steer, queue, fork and rewind.** While a turn runs, a prompt steers it or queues behind
+  it. Where the agent supports it, a session forks or rewinds from an earlier prompt.
+- **Script it.** `uniji run` sends one prompt and prints the reply, so it pipes. The
+  `uniji session` verbs split that into steps: start a session, optionally in a new git
+  worktree, send a prompt, wait until the turn ends or needs a person, read the reply. With
+  `--json`, a command prints one object per run. [The command line](https://uniji.sh/docs/cli).
+
+How it is wired:
+
 - The terminal client, bare `uniji`, lists every session, streams replies as they arrive
   and holds each permission request until you answer it.
-- `uniji run` sends one prompt and prints the reply, so it pipes. The `uniji session`
-  verbs split that into steps for longer scripts: start a session, optionally in a new
-  git worktree, send a prompt, wait until the turn ends or needs a person, read the
-  reply. With `--json`, a command prints one object per run.
 - The daemon listens on a Unix socket, and on `127.0.0.1:8450` when supervised (or
   wherever `--listen` or `listener.address` puts it). A client on another machine
   reaches the socket over `ssh` through `uniji connect`, or pairs with `uniji pair` and
-  dials the listener at a `ws://` or `wss://` address, over whichever route you put in
-  front of it.
-- One terminal client follows several servers at once, each declared with
-  `uniji server add`.
+  dials the listener at a `ws://` or `wss://` address.
+- Each agent runs under an agent host of its own, outside the daemon's process tree, which
+  is why a restart or an upgrade of the daemon leaves its turn running.
 - The protocol is specified in [docs/protocol/](docs/protocol/), with a JSON Schema
   generated from the wire types, so other clients can be written against it.
 
@@ -115,6 +133,8 @@ walks through the first prompt.
 
 - [Install and run the daemon](docs/install.md): Homebrew or the installer, on a Mac or Linux.
 - [Your first session](docs/quickstart.md): from a running daemon to a first prompt.
+- [The tools an agent gets](docs/agent-tools.md): what they do, reach and cost, and how to
+  turn them off.
 - [The protocol](docs/protocol/): the normative specification.
 - `uniji docs` prints every command, and `uniji config docs` every configuration key.
 - [Release notes](https://github.com/non-identifie/uniji/releases), one entry per

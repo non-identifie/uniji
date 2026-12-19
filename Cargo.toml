@@ -1,28 +1,29 @@
 [workspace]
 resolver = "3"
-members = ["crates/uniji-protocol", "crates/uniji-config", "crates/uniji-server", "crates/uniji-usage", "crates/uniji-hydra-acp", "crates/uniji-client", "crates/uniji-daemon", "crates/uniji-tui", "crates/uniji-cli", "crates/uniji"]
+members = ["crates/uniji-protocol", "crates/uniji-config", "crates/uniji-server", "crates/uniji-usage", "crates/uniji-hydra-acp", "crates/uniji-paseo", "crates/uniji-hermes", "crates/uniji-opencode", "crates/uniji-client", "crates/uniji-adapter-host", "crates/uniji-daemon", "crates/uniji-tui", "crates/uniji-cli", "crates/uniji"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-uniji-protocol = { path = "crates/uniji-protocol", version = "0.2.0" }
+uniji-protocol = { path = "crates/uniji-protocol", version = "0.1.1" }
 uniji-config = { path = "crates/uniji-config", version = "0.1.0" }
 uniji-server = { path = "crates/uniji-server", version = "0.1.0" }
 uniji-usage = { path = "crates/uniji-usage", version = "0.1.0" }
 uniji-client = { path = "crates/uniji-client", version = "0.1.0" }
+uniji-adapter-host = { path = "crates/uniji-adapter-host", version = "0.1.0" }
 uniji-daemon = { path = "crates/uniji-daemon", version = "0.1.0" }
 uniji-tui = { path = "crates/uniji-tui", version = "0.1.0" }
 uniji-cli = { path = "crates/uniji-cli", version = "0.1.0" }
 # Exact while ACP v2 is a draft.
-agent-client-protocol = "=5.7.0"
+agent-client-protocol = "=5.9.0"
 # Exact while ACP v2 is a draft.
-agent-client-protocol-conductor = "=5.7.0"
+agent-client-protocol-conductor = "=5.9.0"
 # Exact while ACP v2 is a draft: uniji-protocol re-exports it.
-agent-client-protocol-schema = "=1.23.1"
+agent-client-protocol-schema = "=1.25.0"
 anyhow = "1"
 base64 = "0.23"
 clap = "4"

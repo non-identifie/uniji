@@ -122,6 +122,7 @@ anyway. Uniji's own:
 | `AccountReport` (`status`) | the provider | a status this build does not know, decoded and never sent | open |
 | `UnavailableReason`, `BalanceUnit` | the provider | a string | open |
 | `UsageLevel` | the provider | `unknown` | open |
+| `BackendLink` | Uniji | `down` | open |
 | `SessionState` | ACP v2, plus Uniji's own | the value as received, read as unbound | open |
 | `EntryOp` | Uniji | the value as received, its update ignored | open |
 | `SessionMark` | Uniji | the value as received, read as `default`; refused by `_sh.uniji/session/set_mark` | open |
@@ -145,10 +146,13 @@ specifies. Beside it, the Uniji protocol carries its own version, a
 `major.minor.patch` string ([initialization.md](./initialization.md#the-uniji-protocols-version)).
 
 This specification is a **draft** while its version is 0.x. Under 0.x, any
-surface MAY break when the minor moves, and a name is never served twice: a
-renamed or removed name is gone in the same minor that changes it. Peers agree
-only on the same major.minor. A feature is announced by capability, never
-inferred from the version.
+surface MAY break, and a name is never served twice: a renamed or removed name
+is gone in the version that changes it. While the version is 0.1, a break moves
+only the patch; a minor bump is a deliberate cut. Peers agree only on the same
+major.minor, so every 0.1 peer agrees with every other, and an agreed 0.1
+version names no surface both serve
+([initialization.md](./initialization.md#the-uniji-protocols-version)). A
+feature is announced by capability, never inferred from the version.
 
 1.0.0 is cut by decision, not by a count of releases. From it:
 
@@ -159,7 +163,8 @@ inferred from the version.
 
 Renaming or reshaping an ACP name Uniji serves is a break, and is versioned as
 one: when an ACP release renames a method, member or value the protocol
-carries, taking it moves the minor under 0.x and the major from 1.0.0. Each
+carries, taking it is a break like any other: the patch while the version is 0.1,
+and the major from 1.0.0. Each
 break and addition is listed by version in the protocol changelog
 ([CHANGELOG.md](./CHANGELOG.md)).
 

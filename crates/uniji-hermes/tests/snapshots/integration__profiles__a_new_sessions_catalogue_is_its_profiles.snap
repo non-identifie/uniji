@@ -1,0 +1,7 @@
+---
+source: crates/uniji-hermes/tests/profiles.rs
+---
+{
+  "profile": "ops",
+  "explicit_only": true
+}

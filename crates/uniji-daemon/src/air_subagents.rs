@@ -21,9 +21,9 @@ use uniji_server::sink::TranscriptSink;
 use uniji_server::source::named_call_source;
 
 use crate::air_tasks::ReportChunk;
-use crate::host_ack::{HostAcks, Route};
-use crate::ipc::publish_session_changed;
+use crate::session_view::publish_session_changed;
 use crate::state::{SharedState, TurnControl};
+use uniji_adapter_host::host_ack::{HostAcks, Route};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SubagentUpdate {
@@ -346,7 +346,7 @@ pub(crate) async fn fold_child<S: TranscriptSink>(
                 };
                 if entry.async_tasks.note_nested(top, nested) {
                     let kept = entry.async_tasks.kept();
-                    crate::transcript::record_background(state, root, kept).await;
+                    crate::session_file::record_background(state, root, kept).await;
                 }
                 crate::subagent_sessions::publish_children_locked(state, &sessions, root).await;
             }
@@ -390,7 +390,7 @@ pub(crate) async fn fold_child<S: TranscriptSink>(
                 return;
             };
             if entry.async_tasks.note_report(&chunk) {
-                crate::transcript::record_child_report(state, sink.session_id(), chunk).await;
+                crate::session_file::record_child_report(state, sink.session_id(), chunk).await;
             }
         }
         _ => {}

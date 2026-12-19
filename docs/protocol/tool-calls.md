@@ -28,6 +28,19 @@ a valid call. A server unsure how to read a call sends no annotation rather
 than a guess. [Background work](#background-work) adds nothing: it is
 how Uniji serves what ACP defines.
 
+| `sh.uniji/toolCall` | Type | Default | Limit | |
+| --- | --- | --- | --- | --- |
+| `source` | tagged object | absent: not known | | [Where a call comes from](#where-a-call-comes-from) |
+| `role` | tagged object | absent: an ordinary call | | [What a call is](#what-a-call-is) |
+| `lastLine` | integer | absent | 1 or more; a `read` call only | [What each kind carries](#what-each-kind-carries) |
+| `query` | string | absent | a `search` call only | [What each kind carries](#what-each-kind-carries) |
+| `url` | string | absent | a `fetch` call only | [What each kind carries](#what-each-kind-carries) |
+| `steps` | array of steps | absent | a `think` call only; never empty | [What each kind carries](#what-each-kind-carries) |
+
+| `sh.uniji/location` | Type | Default | Limit | |
+| --- | --- | --- | --- | --- |
+| `uri` | string | absent: not a readable text file in a browsable root | a `uniji://file/` address | [A location's address](#a-locations-address) |
+
 ## What each kind carries
 
 Every call carries `name`, the tool's own name (`run_command`, `edit_file`),
@@ -45,7 +58,9 @@ acted on from the members named for it.
   [`terminal_update`](./transcript.md#terminal_update) entry holds the command, its working
   directory, its output and its exit status. The output is in the terminal,
   never in the call's own content, including the error text of a call that
-  failed. A client shows the terminal's output as the call's.
+  failed. A client shows the terminal's output as the call's. A server relaying
+  an ACP agent's call keeps the content the agent sent, so a call can instead
+  hold its output as text and name no terminal; a client then shows that text.
 - **`read`**: a file read. The call's one location is the file, with `line`
   the first line read when the read started at an offset, and absent for a
   read from the top. Its `content` is one text block holding the text read,
@@ -204,8 +219,10 @@ still streaming, nor for input it holds only as a reference to a resource it
 does not read.
 
 A failed call is `failed`, and its error text sits where its kind above puts
-it: in its `content` after any output, or in its terminal for `execute`. No
-member carries the error on its own.
+it: in its `content` after any output, or in its terminal for an `execute`
+call that names one. A relayed `execute` call that names no terminal carries
+it in its `content`, as any other kind does. No member carries the error on its
+own.
 
 A turn's duration is no member either: a client reads it from the
 `recordedAt` of the turn's first entry to that of its `_sh.uniji/turn_end`
@@ -409,9 +426,14 @@ them, so a client MUST NOT expect them on a call.
   `null` means it may not. A `null` `capabilities` clears what was advertised,
   and a server sends one when the call reaches a final status. A call's
   `paused` status says nothing about whether it can be stopped.
-- **`tool_call/cancel`**: the method that stops the call, with params
-  `sessionId` and `toolCallId`. A client MUST NOT send it unless the call
-  currently advertises `capabilities.cancel`.
+- **`tool_call/cancel`**: the method that stops the call. A client MUST NOT
+  send it unless the call currently advertises `capabilities.cancel`.
+
+| `tool_call/cancel` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | a session active on the connection |
+| `toolCallId` | params | string | required | a call advertising `capabilities.cancel` |
+| (none) | result | `{}` | | |
 
 ```json
 {
@@ -446,8 +468,13 @@ own host.
 
 A terminal the agent owns, served as a `terminal_update` entry, is stopped on
 its own the same way: ACP v2's
-[`terminal/cancel`](https://agentclientprotocol.com/protocol/v2/tool-calls#cancelling-terminals),
-with params `sessionId` and `terminalId`.
+[`terminal/cancel`](https://agentclientprotocol.com/protocol/v2/tool-calls#cancelling-terminals).
+
+| `terminal/cancel` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | a session active on the connection |
+| `terminalId` | params | string | required | a terminal advertising `capabilities.cancel`, with no `exitStatus` |
+| (none) | result | `{}` | | |
 
 - **`capabilities.cancel`** on a `terminal_update`: `{}` means a client may
   stop this terminal. Absent or `null` means it may not, and a server stops

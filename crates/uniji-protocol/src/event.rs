@@ -7,7 +7,12 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::account::{AccountChangedNotification, AccountRemovedNotification};
-use crate::elicitation::{ElicitationRequestedNotification, ElicitationResolvedNotification};
+use crate::auth::AgentAuthChangedNotification;
+use crate::backend::BackendChangedNotification;
+use crate::elicitation::{
+    ElicitationCompleteNotification, ElicitationRequestedNotification,
+    ElicitationResolvedNotification,
+};
 use crate::entry::{self, PlanRemovedNotification, TranscriptReplacedNotification};
 use crate::envelope::Envelope;
 use crate::meta::key;
@@ -19,9 +24,9 @@ use crate::prompt::{
 };
 use crate::sequence::{Seq, SeqMeta, Sequenced, Topic};
 use crate::session::{
-    ReplayCompleteNotification, ServerStoppingNotification, SessionChangedNotification,
-    SessionCommandsChangedNotification, SessionDeletedNotification, SessionId, SessionUsage,
-    SessionUsageChangedNotification,
+    CursorUpdateNotification, ReplayCompleteNotification, ServerStoppingNotification,
+    SessionChangedNotification, SessionCommandsChangedNotification, SessionDeletedNotification,
+    SessionId, SessionRewoundNotification, SessionUsage, SessionUsageChangedNotification,
 };
 use crate::session_options::SessionConfigChangedNotification;
 use crate::update::{EntryMeta, EntryOp, SessionUpdateMeta, SessionUpdateNotification, UsageMeta};
@@ -67,6 +72,10 @@ pub enum Event {
     PlanRemoved(PlanRemovedNotification),
     /// The prompts the agent suggests sending next.
     SessionPromptSuggestionsUpdate(SessionPromptSuggestionsUpdateNotification),
+    /// A position `session/fork` or `session/rewind` takes.
+    CursorUpdate(CursorUpdateNotification),
+    /// A session was rewound to a cursor.
+    SessionRewound(SessionRewoundNotification),
     /// A session started a turn, waits on a person, or went idle.
     StateUpdate(StateUpdateNotification),
     /// A reading of how full a session's context window is.
@@ -79,6 +88,10 @@ pub enum Event {
     AccountChanged(AccountChangedNotification),
     /// An account is gone.
     AccountRemoved(AccountRemovedNotification),
+    /// An agent read its sign-in again.
+    AuthChanged(AgentAuthChangedNotification),
+    /// The server's link to a backend moved.
+    BackendChanged(BackendChangedNotification),
     /// The server is about to close every connection and stop.
     ServerStopping(ServerStoppingNotification),
     /// An agent asks a person to allow something.
@@ -89,6 +102,9 @@ pub enum Event {
     ElicitationRequested(ElicitationRequestedNotification),
     /// An elicitation was answered or withdrawn.
     ElicitationResolved(ElicitationResolvedNotification),
+    /// The page a URL elicitation opened is done with. Never pushed to every client: only the
+    /// connections asked the elicitation are sent ACP's `elicitation/complete`.
+    ElicitationComplete(ElicitationCompleteNotification),
     /// A notification under a method this enum does not model.
     Extension(ExtensionEvent),
 }
@@ -106,6 +122,8 @@ impl Event {
             | Self::SessionNotice(_)
             | Self::PlanRemoved(_)
             | Self::SessionPromptSuggestionsUpdate(_)
+            | Self::CursorUpdate(_)
+            | Self::SessionRewound(_)
             | Self::StateUpdate(_)
             | Self::SessionUsageChanged(_)
             | Self::ReplayComplete(_) => notification::SESSION_UPDATE,
@@ -114,11 +132,14 @@ impl Event {
             Self::TranscriptReplaced(_) => notification::SESSION_TRANSCRIPT_REPLACED,
             Self::AccountChanged(_) => notification::ACCOUNT_CHANGED,
             Self::AccountRemoved(_) => notification::ACCOUNT_REMOVED,
+            Self::AuthChanged(_) => notification::AUTH_CHANGED,
+            Self::BackendChanged(_) => notification::BACKEND_CHANGED,
             Self::ServerStopping(_) => notification::SERVER_STOPPING,
             Self::PermissionRequested(_) => notification::PERMISSION_REQUESTED,
             Self::PermissionResolved(_) => notification::PERMISSION_RESOLVED,
             Self::ElicitationRequested(_) => notification::ELICITATION_REQUESTED,
             Self::ElicitationResolved(_) => notification::ELICITATION_RESOLVED,
+            Self::ElicitationComplete(_) => crate::question::COMPLETE_ELICITATION,
             Self::Extension(event) => event.method,
         }
     }
@@ -138,11 +159,16 @@ impl Event {
             Self::TranscriptReplaced(params) => serde_json::to_value(params),
             Self::AccountChanged(params) => serde_json::to_value(params),
             Self::AccountRemoved(params) => serde_json::to_value(params),
+            Self::AuthChanged(params) => serde_json::to_value(params),
+            Self::BackendChanged(params) => serde_json::to_value(params),
             Self::ServerStopping(params) => serde_json::to_value(params),
             Self::PermissionRequested(params) => serde_json::to_value(params),
             Self::PermissionResolved(params) => serde_json::to_value(params),
             Self::ElicitationRequested(params) => serde_json::to_value(params),
             Self::ElicitationResolved(params) => serde_json::to_value(params),
+            Self::ElicitationComplete(params) => {
+                serde_json::to_value(crate::question::elicitation_complete(params))
+            }
             Self::Extension(event) => Ok(event.params.clone()),
             _ => Ok(Value::Null),
         }
@@ -198,6 +224,12 @@ impl Event {
                 tagged(params, PROMPT_SUGGESTIONS_UPDATE)?,
                 None,
             ),
+            Self::CursorUpdate(params) => {
+                (&params.session_id, tagged(params, CURSOR_UPDATE)?, None)
+            }
+            Self::SessionRewound(params) => {
+                (&params.session_id, tagged(params, SESSION_REWOUND)?, None)
+            }
             _ => return Ok(None),
         };
         Ok(Some(SessionUpdateNotification {
@@ -219,8 +251,8 @@ impl Event {
         self.into_sequenced_envelope(None)
     }
 
-    /// The topic this event belongs to; `None` for a [`Self::ServerStopping`], and for an
-    /// [`ExtensionEvent`] that names no session.
+    /// The topic this event belongs to; `None` for a [`Self::BackendChanged`], a
+    /// [`Self::ServerStopping`], and an [`ExtensionEvent`] that names no session.
     #[must_use]
     pub fn topic(&self) -> Option<Topic> {
         let session = |id: &str| Some(Topic::Session(id.to_string()));
@@ -232,19 +264,23 @@ impl Event {
             Self::PermissionResolved(params) => session(&params.session_id),
             Self::ElicitationRequested(params) => session(&params.session_id),
             Self::ElicitationResolved(params) => session(&params.session_id),
+            Self::ElicitationComplete(params) => session(&params.session_id),
             Self::Extension(event) => event.session_id.as_deref().and_then(session),
             Self::SessionConfigChanged(params) => session(&params.session_id),
             Self::SessionCommandsChanged(params) => session(&params.session_id),
             Self::SessionNotice(params) => session(&params.session_id),
             Self::PlanRemoved(params) => session(&params.session_id),
             Self::SessionPromptSuggestionsUpdate(params) => session(&params.session_id),
+            Self::CursorUpdate(params) => session(&params.session_id),
+            Self::SessionRewound(params) => session(&params.session_id),
             Self::StateUpdate(params) => session(&params.session_id),
             Self::SessionUsageChanged(params) => session(&params.session_id),
             Self::ReplayComplete(params) => session(&params.session_id),
             Self::TranscriptReplaced(params) => session(&params.session_id),
             Self::SessionChanged(_) | Self::SessionDeleted(_) => Some(Topic::Sessions),
             Self::AccountChanged(_) | Self::AccountRemoved(_) => Some(Topic::Accounts),
-            Self::ServerStopping(_) => None,
+            Self::AuthChanged(_) => Some(Topic::Auth),
+            Self::BackendChanged(_) | Self::ServerStopping(_) => None,
         }
     }
 
@@ -306,6 +342,7 @@ impl Event {
                 Self::AccountRemoved(params) => {
                     serde_json::to_value(Sequenced::new(params, stamp))?
                 }
+                Self::AuthChanged(params) => serde_json::to_value(Sequenced::new(params, stamp))?,
                 live_only => live_only.params()?,
             }
         };
@@ -339,6 +376,10 @@ impl Event {
             }
             notification::ACCOUNT_REMOVED => {
                 serde_json::from_value(params).map(Self::AccountRemoved)
+            }
+            notification::AUTH_CHANGED => serde_json::from_value(params).map(Self::AuthChanged),
+            notification::BACKEND_CHANGED => {
+                serde_json::from_value(params).map(Self::BackendChanged)
             }
             notification::SERVER_STOPPING => {
                 serde_json::from_value(params).map(Self::ServerStopping)
@@ -386,6 +427,8 @@ impl Event {
             PROMPT_SUGGESTIONS_UPDATE => {
                 untagged(session_id, update).map(Self::SessionPromptSuggestionsUpdate)
             }
+            CURSOR_UPDATE => untagged(session_id, update).map(Self::CursorUpdate),
+            SESSION_REWOUND => untagged(session_id, update).map(Self::SessionRewound),
             USAGE_UPDATE => read_usage(update).map(|usage| {
                 Self::SessionUsageChanged(SessionUsageChangedNotification { session_id, usage })
             }),
@@ -404,6 +447,8 @@ const AVAILABLE_COMMANDS_UPDATE: &str = "available_commands_update";
 const NOTICE: &str = "notice";
 const PLAN_REMOVED: &str = "plan_removed";
 const PROMPT_SUGGESTIONS_UPDATE: &str = "prompt_suggestions_update";
+const CURSOR_UPDATE: &str = "cursor_update";
+const SESSION_REWOUND: &str = "session_rewound";
 
 /// A session-level push as ACP's update: its own members, with the tag in
 /// place of `sessionId`.
@@ -478,7 +523,10 @@ fn transcript_event(
         }),
         EntryOp::Append => {
             let target = entry::ChunkTarget::of_update(&update)?;
-            let content = update.get(target.member()).cloned().unwrap_or(Value::Null);
+            let Some(content) = update.get(target.member()).filter(|held| !held.is_null()) else {
+                return Some(Err(serde::de::Error::missing_field(target.member())));
+            };
+            let content = content.clone();
             Ok(Event::TranscriptAppend(
                 entry::TranscriptAppendNotification {
                     session_id,
@@ -505,6 +553,7 @@ fn transcript_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::AdvertisedBackend;
     use crate::elicitation::{
         CreateElicitationResponse, ElicitationId, ElicitationSchema, RaisedMode,
     };
@@ -762,6 +811,27 @@ mod tests {
     }
 
     #[test]
+    fn a_known_chunk_without_its_content_is_refused() {
+        for update in [
+            json!({"sessionUpdate": "agent_message_chunk", "messageId": "msg_3"}),
+            json!({"sessionUpdate": "agent_message_chunk", "messageId": "msg_3", "content": null}),
+        ] {
+            let params = json!({
+                "sessionId": "s1",
+                "update": update,
+                "_meta": {"sh.uniji/entry": {"id": 8, "op": "append", "at": 1}}
+            });
+            assert!(
+                matches!(
+                    Event::from_notification("session/update", params),
+                    Some(Err(_))
+                ),
+                "{update}"
+            );
+        }
+    }
+
+    #[test]
     fn a_sequenced_list_event_carries_seq_in_meta_not_at_the_root() {
         let deleted = Event::SessionDeleted(SessionDeletedNotification {
             session_id: "s1".into(),
@@ -849,6 +919,7 @@ mod tests {
                 turn_started_at: None,
                 agent_session_id: None,
                 background: None,
+                background_paused: None,
                 unread_since: None,
                 mark: crate::session::SessionMark::Unmarked,
                 needs_user: None,
@@ -903,6 +974,39 @@ mod tests {
             );
             assert_eq!(round_trip(&event), event);
         }
+    }
+
+    #[test]
+    fn a_sign_in_change_is_sequenced_on_its_own_topic_and_does_not_replay() {
+        let event = Event::AuthChanged(AgentAuthChangedNotification {
+            agent: "agent-a".to_string(),
+            state: crate::entry::v2::AuthState::Authenticated,
+            accounts: None,
+        });
+
+        assert_eq!(event.method(), "_sh.uniji/auth/changed");
+        assert_eq!(event.topic(), Some(Topic::Auth));
+        assert!(!event.is_recorded(), "a reading is retained, not replayed");
+        assert_eq!(round_trip(&event), event);
+        let sent = serde_json::to_value(event.into_sequenced_envelope(Some(3)).expect("encodes"))
+            .expect("encodes");
+        assert_eq!(
+            sent["params"],
+            json!({"agent": "agent-a", "state": "authenticated",
+                   "_meta": {"sh.uniji/seq": {"seq": 3, "topic": "auth"}}})
+        );
+    }
+
+    #[test]
+    fn a_backend_change_is_on_no_topic_and_does_not_replay() {
+        let event = Event::BackendChanged(BackendChangedNotification {
+            backend: AdvertisedBackend::new("relay", "Relay", "example"),
+        });
+
+        assert_eq!(event.method(), "_sh.uniji/backend/changed");
+        assert_eq!(event.topic(), None, "every Uniji client gets it");
+        assert!(!event.is_recorded());
+        assert_eq!(round_trip(&event), event);
     }
 
     #[test]
@@ -980,6 +1084,18 @@ mod tests {
                 mode: RaisedMode::Form,
                 message: "Which?".to_string(),
                 requested_schema: ElicitationSchema::new(),
+                url: None,
+                deadline_at: None,
+                meta: None,
+            }),
+            Event::ElicitationRequested(ElicitationRequestedNotification {
+                session_id: "abc".to_string(),
+                elicitation_id: ElicitationId::new("elicitation-2"),
+                tool_call_id: None,
+                mode: RaisedMode::Url,
+                message: "Sign in".to_string(),
+                requested_schema: ElicitationSchema::default(),
+                url: Some("https://example.com/device".to_string()),
                 deadline_at: None,
                 meta: None,
             }),
@@ -1185,6 +1301,39 @@ mod tests {
             .expect("method is known")
             .expect("params decode");
         assert_eq!(decoded, event);
+    }
+
+    #[test]
+    fn a_cursor_update_and_a_rewound_round_trip() {
+        for (update, wire) in [
+            (
+                Event::CursorUpdate(CursorUpdateNotification {
+                    session_id: "s".to_string(),
+                    cursor: crate::session::prompt_cursor("m1", true, &[]),
+                }),
+                json!({
+                    "sessionUpdate": "cursor_update", "cursorId": "before:m1",
+                    "capabilities": {"fork": {}},
+                    "anchor": {"type": "user_message", "messageId": "m1", "position": "before"},
+                }),
+            ),
+            (
+                Event::SessionRewound(SessionRewoundNotification {
+                    session_id: "s".to_string(),
+                    rewound: v2::SessionRewound::new("before:m1"),
+                }),
+                json!({"sessionUpdate": "session_rewound", "cursorId": "before:m1"}),
+            ),
+        ] {
+            let params = update.params().expect("serializes");
+            assert_eq!(params, json!({"sessionId": "s", "update": wire}));
+            assert_eq!(update.topic(), Some(Topic::Session("s".to_string())));
+            assert!(!update.is_recorded());
+            let decoded = Event::from_notification(update.method(), params)
+                .expect("known")
+                .expect("decodes");
+            assert_eq!(decoded, update);
+        }
     }
 
     #[test]

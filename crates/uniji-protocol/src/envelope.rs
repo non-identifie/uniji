@@ -40,6 +40,9 @@ pub mod error_code {
     /// ACP's code: the named resource, such as a file or a session, does not
     /// exist. `data.sessionId` is there for a session and for nothing else.
     pub const RESOURCE_NOT_FOUND: i64 = -32002;
+    /// ACP's code, unstable: the agent, or a service it depends on, is at capacity, and a
+    /// later attempt can succeed. Only ever an agent's own, relayed.
+    pub const OVERLOADED: i64 = -32004;
     /// ACP's code: the server supports no ACP version at or below the one
     /// `initialize` requested.
     pub const UNSUPPORTED_ACP_VERSION: i64 = -32022;
@@ -760,6 +763,9 @@ impl Serialize for Envelope {
                 params.clone()
             }
             Self::Response { id, payload } => {
+                if id.is_none() && matches!(payload, ResponsePayload::Result(_)) {
+                    return Err(serde::ser::Error::custom(RESULT_WITHOUT_ID));
+                }
                 // Always written, null included: a response without an `id`
                 // key is not a response at all.
                 map.insert(
@@ -787,6 +793,9 @@ impl Serialize for Envelope {
         map.serialize(serializer)
     }
 }
+
+const RESULT_WITHOUT_ID: &str =
+    "a response carrying `result` needs an `id`; only an error may have none";
 
 impl<'de> Deserialize<'de> for Envelope {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -830,6 +839,9 @@ impl<'de> Deserialize<'de> for Envelope {
                 ));
             }
             let payload = if has_result {
+                if id.is_none() {
+                    return Err(D::Error::custom(RESULT_WITHOUT_ID));
+                }
                 ResponsePayload::Result(map.remove("result").unwrap_or(Value::Null))
             } else {
                 let raw = map.remove("error").unwrap_or(Value::Null);
@@ -1065,6 +1077,26 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":null,"method":"session/list","params":{}}"#,
             r#"{"jsonrpc":"2.0","id":null,"method":"session/list","result":{}}"#,
             r#"{"jsonrpc":"2.0","id":null,"method":"session/list","error":{"code":1,"message":"x"}}"#,
+        ] {
+            assert!(serde_json::from_str::<Envelope>(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_result_without_an_id_does_not_encode() {
+        let envelope = Envelope::Response {
+            id: None,
+            payload: ResponsePayload::Result(serde_json::json!({})),
+        };
+        assert!(serde_json::to_string(&envelope).is_err());
+    }
+
+    #[test]
+    fn a_result_without_an_id_does_not_decode() {
+        for line in [
+            r#"{"jsonrpc":"2.0","id":null,"result":{}}"#,
+            r#"{"jsonrpc":"2.0","result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":null,"result":null}"#,
         ] {
             assert!(serde_json::from_str::<Envelope>(line).is_err(), "{line}");
         }

@@ -1,0 +1,16 @@
+---
+source: crates/uniji-paseo/src/fold.rs
+---
+{
+  "sessionUpdate": "tool_call_update",
+  "toolCallId": "toolu_01CS",
+  "name": "Read",
+  "title": "Read /tmp/lc-shots/stop-s.png",
+  "kind": "read",
+  "status": "completed",
+  "locations": [
+    {
+      "path": "/tmp/lc-shots/stop-s.png"
+    }
+  ]
+}

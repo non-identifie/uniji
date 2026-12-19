@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `uniji --server` connects to that server alone, and takes an SSH host nothing declares
+  (`ssh://user@host:2222`, `user@host` or `host`); it no longer narrows a list of every server
+  (**breaking**).
+- Bare `uniji` opens on a running daemon whose agents differ from the configuration's.
 - A session's state is named as the wire names it, with no alias (**breaking**): `session list
   --state` replaces `--status` and takes `_sh.uniji/asleep` and `_sh.uniji/lost`; `session wait
   --until requires_action` and `wait_session` replace `needs-user`; the `STATE` column, `session

@@ -213,6 +213,14 @@ pub(crate) fn fit_runs(runs: &[Run], room: usize) -> Vec<Run> {
     grouped(&kept)
 }
 
+/// `words` in lines of at most `width` cells, broken as [`wrap`] breaks them.
+pub(crate) fn wrapped(words: &str, width: usize) -> Vec<String> {
+    wrap(&[Run::of(Role::Faint, words)], width)
+        .into_iter()
+        .map(|line| line.iter().map(|run| run.text.as_str()).collect())
+        .collect()
+}
+
 /// `runs` broken into lines of at most `width` cells: at a space where the line
 /// has one, and anywhere in a token longer than the line. A newline in a run
 /// always ends its line.

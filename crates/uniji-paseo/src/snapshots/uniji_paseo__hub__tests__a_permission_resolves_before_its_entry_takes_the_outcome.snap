@@ -1,0 +1,7 @@
+---
+source: crates/uniji-paseo/src/hub.rs
+---
+{
+  "outcome": "selected",
+  "optionId": "allow"
+}

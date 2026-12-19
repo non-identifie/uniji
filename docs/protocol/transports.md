@@ -205,6 +205,9 @@ addresses that:
   sent before a `session/prompt` on the same session applies to the turn that
   prompt runs in, and a request sent behind a prompt that waits for a turn does
   not wait for that turn.
+- The `_sh.uniji/auth/*` methods wait on an agent, and a login on a person, so the
+  server serves each alongside every other request on the connection, and no later
+  one waits for it ([accounts.md](./accounts.md#an-agents-sign-in)).
 - The server writes each response when its request finishes, in whatever order
   they finish. A client matches responses by `id`.
 - A notification a peer sends is acted on when it is read, ahead of requests
@@ -273,6 +276,10 @@ call `initialize` again.
 ```json
 {"jsonrpc": "2.0", "method": "_sh.uniji/server/stopping", "params": {}}
 ```
+
+| `_sh.uniji/server/stopping` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| (none) | params | `{}` | | |
 
 A server that is about to stop, for whatever reason, SHOULD tell its clients
 before it closes their connections, so that a client can tell a restart from an

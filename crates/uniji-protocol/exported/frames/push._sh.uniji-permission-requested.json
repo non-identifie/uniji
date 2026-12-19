@@ -3,7 +3,7 @@
   "method": "_sh.uniji/permission/requested",
   "params": {
     "sessionId": "s1",
-    "permissionId": "p1",
+    "permissionId": "s1/p1",
     "title": "Write file",
     "description": "a",
     "options": [

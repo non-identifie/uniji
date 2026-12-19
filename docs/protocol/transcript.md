@@ -183,6 +183,7 @@ active on ([subscriptions.md](./subscriptions.md#a-session-active-on-a-connectio
 | `notice` | ACP's, live and never recorded, since ACP says it is not history ([prompt-turn.md](./prompt-turn.md#notices)) |
 | `plan_removed` | ACP's, live and never recorded, after the plan's entry is patched empty ([`plan_update`](#plan_update)) |
 | `prompt_suggestions_update` | ACP's draft update ([prompt-turn.md](./prompt-turn.md#prompt-suggestions)) |
+| `cursor_update`, `session_rewound` | ACP's draft updates, live and never recorded ([rewind.md](./rewind.md)) |
 
 **Every enumeration a peer can widen ends in a catch-all.** Nearly all of ACP's do
 ([Enum and Tagged-Union Variants](https://agentclientprotocol.com/protocol/v2/extensibility#enum-and-tagged-union-variants)),
@@ -219,6 +220,17 @@ steer ([steering.md](./steering.md)), and for a user message the agent relays
 after it has produced output in the turn. A user message the agent echoes
 before producing anything is the prompt coming back, and a server MUST NOT
 record it a second time.
+
+Uniji's members of a message sit under `_meta["sh.uniji/message"]`, on a
+`user_message`, an `agent_message` or an `agent_thought`, and on a
+`session/prompt` whose message it records:
+
+| `sh.uniji/message` | Type | Default | Limit | |
+| --- | --- | --- | --- | --- |
+| `links` | array of file links | absent: none | an `agent_message` only | [File links](#file-links) |
+| `sessionLinks` | array of session mentions | absent: none | an `agent_message` only | [Session mentions](#session-mentions) |
+| `progressUpdate` | boolean | absent: reasoning | an `agent_thought` only | [Progress updates](#progress-updates) |
+| `delivery` | `{name}` | absent: a person's prompt | a `user_message` only | [Deliveries](#deliveries) |
 
 ### File links
 
@@ -414,7 +426,11 @@ Uniji adds what it means by them:
 | `uri` | What [`_sh.uniji/file/fetch`](./files.md#fetching-a-file) resolves, under one of [the schemes the server issues](./files.md#the-addresses-a-server-issues), or, for a link a person sent to somewhere else, that address as they sent it |
 | `mimeType` | An image or a sound is a `resource_link` with an `image/*` or `audio/*` type, because ACP's `image` and `audio` blocks require their bytes |
 | `size` | Absent when the server could not read the file. A server that reads it later gives it, and the dimensions below, in a patch of the entry |
-| `_meta["sh.uniji/media"].width`, `_meta["sh.uniji/media"].height` | integer, optional. An image's size in pixels |
+
+| `sh.uniji/media` | Type | Default | Limit |
+| --- | --- | --- | --- |
+| `width` | integer | absent: not known | in pixels; an image only |
+| `height` | integer | absent: not known | in pixels; an image only |
 
 **What becomes a link.** A server MUST turn media an agent produces into
 `resource_link` blocks, whatever shape its agent delivers it in, storing the
@@ -516,6 +532,10 @@ Uniji narrows it:
   still real. Absent, a change's hunk starts locate it: the marker is the
   exception, so the common case carries nothing.
 
+| `sh.uniji/diffChange` | Type | Default | Limit |
+| --- | --- | --- | --- |
+| `unplaced` | boolean | `false`: the hunk starts locate the change | |
+
 > **Divergence.** A server that diffs an ACP v1
 > `Diff`'s two texts never marks a change unplaced.
 
@@ -600,7 +620,7 @@ ACP places it.
 ```json
 {
   "sessionUpdate": "_sh.uniji/permission",
-  "permissionId": "perm-1",
+  "permissionId": "sess_1/perm-1",
   "title": "Write src/lib.rs",
   "subject": {
     "type": "tool_call",
@@ -654,11 +674,11 @@ specified in [permissions.md](./permissions.md).
 ```json
 {
   "sessionUpdate": "_sh.uniji/elicitation",
-  "elicitationId": "elicitation-3",
+  "elicitationId": "sess_1/elicitation-3",
   "toolCallId": "call_4",
   "mode": "form",
   "message": "A few questions before I continue",
-  "requestedSchema": { "type": "object", "properties": {} },
+  "requestedSchema": { "type": "object", "properties": { "pace": { "type": "string", "enum": ["steady", "fast"] } }, "_meta": { "sh.uniji/form": { "order": ["pace"] } } },
   "response": { "action": "decline" },
   "requestedAt": 1758870001000,
   "decidedAt": 1758870004000
@@ -669,9 +689,10 @@ specified in [permissions.md](./permissions.md).
 | --- | --- | --- | --- |
 | `elicitationId` | string | required | The server's id for the elicitation, the one `_sh.uniji/elicitation/respond` names |
 | `toolCallId` | string | absent | The id of the call the elicitation belongs to |
-| `mode` | string | `form` | ACP's mode; only `form` is raised |
-| `message` | string | required | The agent's framing of the form |
-| `requestedSchema` | ACP `ElicitationSchema` | empty form | What was asked |
+| `mode` | string | `form` | ACP's mode, `form` or `url` |
+| `message` | string | required | The agent's framing of the form or the page |
+| `requestedSchema` | ACP `ElicitationSchema` | empty form | What was asked; absent in URL mode |
+| `url` | string | absent | The page the person was asked to open, in URL mode |
 | `_meta` | object | absent | As the agent sent it |
 | `response` | ACP `CreateElicitationResponse` | absent | How it ended. Absent while pending |
 | `requestedAt` | integer | `0` | When the agent asked |
@@ -703,10 +724,12 @@ record an error as a message.
 
 A server also records one with `code` `context_lost` when a resumed
 session's agent refused to load it, so the agent behind the turn has none of
-the earlier conversation, and one with `code` `worktree_recut` when a resume
-recut a managed worktree's deleted branch
+the earlier conversation, one with `code` `worktree_recut` when a resume
+recut a managed worktree's deleted branch, and one with `code`
+`worktree_unrestored` when a resume rebuilt a managed worktree without the
+changes it was archived with
 ([prompt-turn.md](./prompt-turn.md#prompting-an-asleep-or-lost-session)).
-Neither fails the turn.
+None of them fails the turn.
 
 #### Typed failures
 
@@ -722,6 +745,7 @@ Neither fails the turn.
 | `reason` | string | absent | The agent's refinement of the category, such as `rate_limit` |
 | `details` | string | absent | More of the agent's words than `message` carries |
 | `actions` | array of string | `[]` | What the agent offers a person: `login`, `new_session` and `retry`. An open vocabulary |
+| `resetsAt` | integer | absent | When the limit that refused the turn resets, in Unix epoch milliseconds |
 
 An agent can send its failures typed, through an extension of ACP the server
 declares to it. A server records one as an `_sh.uniji/error` with `code`
@@ -730,8 +754,9 @@ carries the rest. A failure the agent ends a prompt with fails the turn, as
 any `error` does, with the same `failure` in its `error.data.sessionFailure`;
 one it sends during a turn or between turns records without ending anything.
 A failure that is only a warning, such as a retry in progress, is not
-recorded. An agent that sends none leaves `failure` absent, and `message` and
-`code` read as above.
+recorded. A server MUST leave `resetsAt` absent when the agent gives no reset or
+one it cannot read, and keep the rest of the failure. An agent that sends no typed
+failure leaves `failure` absent, and `message` and `code` read as above.
 
 A client MUST NOT drop `message` when it draws a typed failure, and MUST ignore a
 `category` or an action it does not know, drawing the failure as an error with
@@ -828,6 +853,22 @@ Delivery, sequence numbers (`sh.uniji/seq`) and replay are
   its continuation. It also carries the item's ACP id, as ACP's chunk does.
 - A `session/update` with no `sh.uniji/entry` is a session-state update
   ([Entry kinds](#entry-kinds)), never part of the transcript.
+
+| `session/update` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | |
+| `update` | params | ACP's `SessionUpdate`, or a Uniji kind | required | |
+| `_meta["sh.uniji/entry"]` | params | object | absent: a session-state update | |
+| `_meta["sh.uniji/seq"]` | params | object | absent: live-only | [subscriptions.md](./subscriptions.md#sequence-numbers) |
+
+| `sh.uniji/entry` | Type | Default | Limit | |
+| --- | --- | --- | --- | --- |
+| `op` | `"add"`, `"append"`, `"patch"` | required | | What the update does |
+| `id` | integer | required | 1 or more | The entry the update makes or names |
+| `turn` | integer | `0` | `add` only | As an [entry](#entries)'s |
+| `recordedAt` | integer | `0` | `add` only; epoch milliseconds | As an [entry](#entries)'s |
+| `updatedAt` | integer | `0` | `add` only; epoch milliseconds | As an [entry](#entries)'s |
+| `at` | integer | `0`: unknown | `append` and `patch` only; epoch milliseconds | When the chunk or the patch was recorded |
 
 ### A whole entry
 
@@ -995,8 +1036,8 @@ it branches on `op`:
    the event: a server mints an id once, so it is a repeat. Otherwise add the
    entry, `update` as its body, at the end.
 2. **`append`.** Find the entry by `id`. If there is none, if its kind does
-   not grow, or if the chunk's tag or ACP id is not the entry's, ignore the
-   event. Otherwise append the chunk by the rule in [A chunk](#a-chunk) and set
+   not grow, if the chunk's tag or ACP id is not the entry's, or if the chunk
+   carries no `content` (no `data` for a terminal's), ignore the event. Otherwise append the chunk by the rule in [A chunk](#a-chunk) and set
    the entry's `updatedAt` to `at`.
 3. **`patch`.** Find the entry by `id`. If there is none, or the patch's
    `sessionUpdate` or item id is not the entry's, ignore the event. Otherwise

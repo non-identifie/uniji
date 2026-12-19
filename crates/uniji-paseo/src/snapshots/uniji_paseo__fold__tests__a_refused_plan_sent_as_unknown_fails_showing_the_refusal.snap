@@ -1,0 +1,27 @@
+---
+source: crates/uniji-paseo/src/fold.rs
+---
+{
+  "sessionUpdate": "tool_call_update",
+  "toolCallId": "toolu_01AU88HTcAJGGHgeSVW2kBYA",
+  "name": "ExitPlanMode",
+  "title": "Approve Plan",
+  "kind": "switch_mode",
+  "status": "failed",
+  "content": [
+    {
+      "type": "content",
+      "content": {
+        "type": "text",
+        "text": "Refused for the test."
+      }
+    }
+  ],
+  "_meta": {
+    "sh.uniji/toolCall": {
+      "source": {
+        "type": "builtin"
+      }
+    }
+  }
+}

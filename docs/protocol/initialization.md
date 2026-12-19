@@ -9,8 +9,8 @@ and `InitializeResponse`. The Uniji protocol's own
 [version](#the-uniji-protocols-version) is under `_meta["sh.uniji/initialize"]`, and Uniji's [capabilities](#capabilities) under
 `capabilities._meta`. A peer that sends none of them is served as an ACP
 client. Until `initialize` succeeds the connection is not promoted, and the
-server serves nothing else on it (see
-[transports.md](./transports.md#connection-lifecycle)).
+server serves nothing else on it, refusing every other request with reason
+`initializeRequired` ([transports.md](./transports.md#connection-lifecycle)).
 
 ```mermaid
 sequenceDiagram
@@ -40,19 +40,6 @@ has it.
 }}
 ```
 
-| Param | Type | |
-| --- | --- | --- |
-| `protocolVersion` | integer | REQUIRED. ACP's: the latest ACP protocol version the caller speaks. See [Protocol version](#protocol-version) |
-| `info` | `Implementation` | REQUIRED. ACP's: the caller's name and version |
-| `capabilities` | `ClientCapabilities` | OPTIONAL. ACP's client capabilities, with Uniji's in their `_meta`. See [Capabilities](#capabilities) |
-| `_meta` | object | OPTIONAL. ACP's, holding `sh.uniji/initialize` |
-
-`_meta["sh.uniji/initialize"]` holds:
-
-| Member | Type | |
-| --- | --- | --- |
-| `version` | string | OPTIONAL. The version of the Uniji protocol the caller speaks, `major.minor.patch`; absent means the caller speaks none. See [The Uniji protocol's version](#the-uniji-protocols-version) |
-
 The server MUST answer with ACP's `InitializeResponse`:
 
 ```json
@@ -63,8 +50,10 @@ The server MUST answer with ACP's `InitializeResponse`:
     "session": {"prompt": {"image": {}}, "delete": {},
                 "_meta": {"sh.uniji/mark": {"marks": ["pinned"]}}},
     "_meta": {
-      "sh.uniji/agents": [{"name": "agent-a", "command": "agent-a-acp"},
-                         {"name": "agent-b", "command": "agent-b-acp"}],
+      "sh.uniji/backends": [{"id": "example-server", "name": "Example", "kind": "example",
+                             "link": "live"}],
+      "sh.uniji/agents": [{"name": "agent-a", "command": "agent-a-acp", "backend": "example-server"},
+                         {"name": "agent-b", "command": "agent-b-acp", "backend": "example-server"}],
       "sh.uniji/home": "/home/someone",
       "sh.uniji/defaultCwd": "/home/someone/work",
       "sh.uniji/subscriptions": {"topics": ["sessions"]}
@@ -74,19 +63,24 @@ The server MUST answer with ACP's `InitializeResponse`:
 }}
 ```
 
-| Result | Type | |
-| --- | --- | --- |
-| `protocolVersion` | integer | ACP's: the agreed ACP version |
-| `info` | `Implementation` | ACP's: the server's name and version. `version` is the semver release of the server's product, not the protocol's. A caller that cannot read it as semver treats the release as unknown, never as incompatible |
-| `capabilities` | `AgentCapabilities` | ACP's agent capabilities, with Uniji's in their `_meta` |
-| `authMethods` | array | ACP's. Never sent: the server owns the logins its agents run under, and serves no `auth/*` ([accounts.md](./accounts.md)) |
-| `_meta` | object | ACP's, holding `sh.uniji/initialize` |
+| `initialize` | In | Type | Default | Limit | |
+| --- | --- | --- | --- | --- | --- |
+| `protocolVersion` | params | integer | required | 0 to 65535 | ACP's: the latest ACP protocol version the caller speaks. See [Protocol version](#protocol-version) |
+| `info` | params | `Implementation` | required | | ACP's: the caller's name and version |
+| `capabilities` | params | `ClientCapabilities` | `{}` | | ACP's client capabilities, with Uniji's in their `_meta`. See [Capabilities](#capabilities) |
+| `_meta["sh.uniji/initialize"]` | params | object | absent: the caller speaks no Uniji protocol version | | [Below](#shunijiinitialize) |
+| `protocolVersion` | result | integer | required | 0 to 65535 | ACP's: the agreed ACP version |
+| `info` | result | `Implementation` | required | | ACP's: the server's name and version. `version` is the semver release of the server's product, not the protocol's. A caller that cannot read it as semver treats the release as unknown, never as incompatible |
+| `capabilities` | result | `AgentCapabilities` | `{}` | | ACP's agent capabilities, with Uniji's in their `_meta` |
+| `authMethods` | result | array of `AuthMethod` | absent | | ACP's. Never sent: it would name one agent's, and a server runs several. `_sh.uniji/auth/status` lists each agent's ([accounts.md](./accounts.md#an-agents-sign-in)) |
+| `_meta["sh.uniji/initialize"]` | result | object | required | | [Below](#shunijiinitialize) |
 
-`_meta["sh.uniji/initialize"]` in the result holds:
+### `sh.uniji/initialize`
 
-| Member | Type | |
-| --- | --- | --- |
-| `version` | string | The agreed Uniji protocol version, or the server's own when the caller sent none |
+| `sh.uniji/initialize` | In | Type | Default | Limit | |
+| --- | --- | --- | --- | --- | --- |
+| `version` | params | string | absent: the caller speaks none | `major.minor.patch`, each part 0 to 65535 | The version of the Uniji protocol the caller speaks. See [The Uniji protocol's version](#the-uniji-protocols-version) |
+| `version` | result | string | required | `major.minor.patch`, each part 0 to 65535 | The agreed Uniji protocol version, or the server's own when the caller sent none |
 
 A caller MUST read a reply whose `sh.uniji/initialize` is absent or does not
 decode as a server that speaks no Uniji protocol version it knows.
@@ -176,7 +170,10 @@ A caller MUST read the agreed version by the same rule, and close the connection
 on one it cannot agree with.
 
 Both peers MUST act according to the agreed version, and a caller MUST NOT use
-a method, member or value introduced after it. A caller that sends no
+a method, member or value introduced after it. While the version is 0.1, a
+patch may break, so the agreed version does not promise a name the other peer
+has since removed: that peer refuses it as it refuses any name it does not
+serve, and a caller reads a feature from capabilities, not from the version. A caller that sends no
 `version` agrees to none: the server answers its own, and the caller uses only
 what its capabilities gate.
 
@@ -208,7 +205,7 @@ is not a capability and MUST NOT be read as one.
 
 | Key | Shape | |
 | --- | --- | --- |
-| ACP's | `ClientCapabilities` | `elicitation.form` decides whether a connection is sent `elicitation/create` ([elicitation.md](./elicitation.md#asking-every-connection)); `session.promptSuggestions` whether it hears prompt suggestions. No server reads the rest |
+| ACP's | `ClientCapabilities` | `elicitation.form` decides whether a connection is sent `elicitation/create` ([elicitation.md](./elicitation.md#asking-every-connection)); `session.promptSuggestions` whether it hears prompt suggestions; `session.rewind` whether it hears `session_rewound` and which cursors a rewind takes ([rewind.md](./rewind.md#cursors)). No server reads the rest |
 
 Uniji defines no caller capability of its own: every connection receives the
 same `session/update`s, and a caller that knows Uniji's members reads them from
@@ -220,47 +217,54 @@ In `capabilities.session`, ACP's
 [session capabilities](https://agentclientprotocol.com/protocol/v2/initialization#session-capabilities),
 always present:
 
-| Key | Shape | |
-| --- | --- | --- |
-| `prompt` | ACP's `PromptCapabilities` | What content every agent accepts in `session/prompt`; a session's own is on its row |
-| `delete` | `{}` | ACP's. `session/delete` is served |
-| `archive` | `{}` | ACP's, unstable. `session/archive` and `session/unarchive` are served |
-| `title` | `{}` | ACP's, unstable. `session/set_title` is served |
-| `options` | `{}` | ACP's, unstable. `session/options` is served and `session/new` takes `configOptions` ([session-config-options.md](./session-config-options.md#before-a-session-exists)) |
-| `fork` | `{}` | ACP's, unstable. The server implements `session/fork`. Which sessions fork is each one's `capabilities.fork` ([fork.md](./fork.md#which-sessions-can-fork)) |
-| `systemPrompt` | `{mode?: {override?}}` | ACP's. The server passes a `systemPrompt` to each session's agent that takes it, in the modes listed, and refuses the rest ([session-setup.md](./session-setup.md#a-system-prompt)) |
-| `_meta["sh.uniji/sessionOptions"]` | `{}` | `session/options` takes an agent and starting values ([session-config-options.md](./session-config-options.md#before-a-session-exists)) |
-| `_meta["sh.uniji/worktree"]` | `{}` | `session/new` takes a worktree ([session-setup.md](./session-setup.md#capabilities)) |
-| `_meta["sh.uniji/mark"]` | `{marks}` | The marks `_sh.uniji/session/set_mark` takes, each held as a session's [`mark`](./session-state.md#mark) |
-| `_meta["sh.uniji/startKey"]` | `{}` | `session/new` [reclaims a start](./session-setup.md#reclaiming-a-start) |
-| `_meta["sh.uniji/page"]` | `{}` | The server [pages a transcript](./session-setup.md#paging-a-transcript) |
+| Key | Type | Default | Limit | |
+| --- | --- | --- | --- | --- |
+| `prompt` | ACP's `PromptCapabilities` | required | | What content every agent accepts in `session/prompt`; a session's own is on its row |
+| `delete` | `{}` | absent: not served | | ACP's. `session/delete` is served ([session-setup.md](./session-setup.md#deleting-a-session)) |
+| `archive` | `{}` | absent: not served | | ACP's, unstable. `session/archive` and `session/unarchive` are served, `session/list` takes `archived`, and each listed session carries `archived` ([session-setup.md](./session-setup.md#archiving-a-session)) |
+| `title` | `{}` | absent: not served | | ACP's. `session/set_title` is served ([session-setup.md](./session-setup.md#setting-a-sessions-title)) |
+| `options` | `{}` | absent: not served | | ACP's, unstable. `session/options` is served and `session/new` takes `configOptions` ([session-config-options.md](./session-config-options.md#before-a-session-exists)) |
+| `fork` | `{}` | absent: not served | | ACP's, unstable. The server implements `session/fork`. Which sessions fork is each one's `capabilities.fork` ([fork.md](./fork.md#which-sessions-can-fork)) |
+| `mcp` | `{stdio?, http?}` | absent: no transport | | ACP's. `session/new`, `session/resume` and `session/fork` take `mcpServers` of each transport named ([session-setup.md](./session-setup.md#mcp-servers-and-directories)) |
+| `additionalDirectories` | `{}` | absent: not taken | | ACP's. The same for `additionalDirectories`, which `session/options` takes too |
+| `systemPrompt` | `{mode?: {override?}}` | absent: not taken | | ACP's. The server passes a `systemPrompt` to each session's agent that takes it, in the modes listed, and refuses the rest ([session-setup.md](./session-setup.md#a-system-prompt)) |
+| `sh.uniji/sessionOptions` | `{}`, under `_meta` | absent: not taken | | `session/options` takes an agent and starting values ([session-config-options.md](./session-config-options.md#before-a-session-exists)) |
+| `sh.uniji/worktree` | `{}`, under `_meta` | absent: not taken | | `session/new` takes a worktree ([session-setup.md](./session-setup.md#creating-a-session)) |
+| `sh.uniji/mark` | `{marks}`, under `_meta` | absent: not served | | The marks `_sh.uniji/session/set_mark` takes, each held as a session's [`mark`](./session-state.md#mark) |
+| `sh.uniji/startKey` | `{}`, under `_meta` | absent: a `startKey` is ignored | | `session/new` [reclaims a start](./session-setup.md#reclaiming-a-start) |
+| `sh.uniji/page` | `{}`, under `_meta` | absent: not served | | The server [pages a transcript](./session-setup.md#paging-a-transcript) |
 
 `session/list`, `session/resume` and `session/close` are baseline in v2, and
-every server serves them. `mcp` and `additionalDirectories` are ACP's, advertised
-by a server that passes a client's MCP servers or roots on to its agents
-([session-setup.md](./session-setup.md#mcp-servers-and-directories)); a
-translator advertises neither.
+every server serves them. `mcp` and `additionalDirectories` are advertised by a
+server that passes a client's MCP servers or roots on to its agents, and by no
+other.
 
-**`sh.uniji/mark`**: `marks` lists each mark `_sh.uniji/session/set_mark` takes, `pinned`
-or `parked`; a server serves only the ones it lists. A client MUST NOT offer a
-mark that is not listed, and MUST ignore one it does not know, offering the
-rest.
+#### `sh.uniji/mark`
+
+| `sh.uniji/mark` | Type | Default | Limit | |
+| --- | --- | --- | --- | --- |
+| `marks` | array of strings | required | `pinned`, `parked` | Each mark `_sh.uniji/session/set_mark` takes; a server serves only the ones it lists |
+
+A client MUST NOT offer a mark that is not listed, and MUST ignore one it does
+not know, offering the rest.
 
 In `capabilities._meta`:
 
-| Key | Shape | Present |
-| --- | --- | --- |
-| `sh.uniji/agents` | array of `{name, command, available?, remedy?, label?, icons?}` | Always |
-| `sh.uniji/agentList` | `{}` | When the server serves `_sh.uniji/agent/list` |
-| `sh.uniji/subscriptions` | `{topics}` | When the server serves `_sh.uniji/subscribe` |
-| `sh.uniji/home` | string | When the server can resolve its home directory |
-| `sh.uniji/defaultCwd` | string | When the server knows where a `session/new` with no `cwd` runs |
-| `sh.uniji/upstream` | `{name, version?, hostname?}` | When the server reaches its agents through another server, and that one says what it is |
-| `sh.uniji/upload` | `{maxSize}` | When the server serves `_sh.uniji/file/upload` |
-| `sh.uniji/fetch` | `{maxSize, paths?}` | When the server serves `_sh.uniji/file/fetch` |
-| `sh.uniji/accounts` | `{role?}` | When the server reports account usage ([accounts.md](./accounts.md)) |
-| `sh.uniji/directories` | `{}` | When the server serves `_sh.uniji/directory/list` |
-| `sh.uniji/push` | `{version?, maxBindings?, maxPushUrl?, maxSendToken?}` | When the server serves `_sh.uniji/push/register` and `_sh.uniji/client/presence` |
+| Key | Type | Default | Limit | Present |
+| --- | --- | --- | --- | --- |
+| `sh.uniji/agents` | array of `{name, command, available?, remedy?, label?, icons?, backend?}` | required | | Always |
+| `sh.uniji/backends` | array of `{id, name, kind, link, since?, reason?, via?, capabilities?}` | required | | Always ([servers.md](./servers.md)) |
+| `sh.uniji/agentList` | `{}` | absent: not served | | When the server serves `_sh.uniji/agent/list` |
+| `sh.uniji/subscriptions` | `{topics}` | absent: not served | | When the server serves `_sh.uniji/subscribe` |
+| `sh.uniji/home` | string | absent: paths are shown whole | absolute, canonical path | When the server can resolve its home directory |
+| `sh.uniji/defaultCwd` | string | absent: only absolute or `~` paths are taken | absolute, canonical path | When the server knows where a `session/new` with no `cwd` runs |
+| `sh.uniji/upstream` | `{name, version?, hostname?}` | absent | | When the server reaches its agents through another server, and that one says what it is |
+| `sh.uniji/upload` | `{maxSize}` | absent: not served | | When the server serves `_sh.uniji/file/upload` ([files.md](./files.md)) |
+| `sh.uniji/fetch` | `{maxSize, paths?}` | absent: not served | | When the server serves `_sh.uniji/file/fetch` ([files.md](./files.md)) |
+| `sh.uniji/accounts` | `{role?}` | absent: not served | | When the server reports account usage ([accounts.md](./accounts.md)) |
+| `sh.uniji/auth` | `{}` | absent: not served | | When the server signs its agents in and out ([accounts.md](./accounts.md#an-agents-sign-in)) |
+| `sh.uniji/directories` | `{}` | absent: not served | | When the server serves `_sh.uniji/directory/list` |
+| `sh.uniji/push` | `{version?, maxBindings?, maxPushUrl?, maxSendToken?}` | absent: not served | | When the server serves `_sh.uniji/push/register` and `_sh.uniji/client/presence` ([push.md](./push.md#capability)) |
 
 **`sh.uniji/agents`**: every agent this server was started with, as its name
 and the command line that starts it. The server MUST list them in declaration
@@ -289,16 +293,30 @@ the pictures a person knows the agent by. Each `src` is a `uniji://media/` uri,
 where ACP's `Icon` admits only `https:` and `data:`: the picture is the
 server's, and reaches a client on the connection it already holds. A client
 fetches the first icon's `src` with
-[`_sh.uniji/file/fetch`](./files.md#fetching-a-file) on the same connection and draws it
+[`_sh.uniji/file/fetch`](./files.md#fetching-a-file) on the same connection, naming the agent in `agent`, and draws it
 where it would draw the agent's mark, keeping the mark until it loads and when
 the fetch fails. Like the label it is display only, and a server omits `icons`
 when the agent has none.
+
+An agent names the server that runs it in `backend`, the `id` of one listed under
+`sh.uniji/backends`. A server MUST send it on every agent. What an absent one
+reads as: [servers.md](./servers.md#capability).
+
+**`sh.uniji/backends`**: the servers whose sessions this one serves, itself first,
+whether it reaches each, and what it serves of each. The capabilities on this page
+are the server's own; another listed server's are on its entry. Specified in
+[servers.md](./servers.md#capabilities).
 
 ### `sh.uniji/agentList`
 
 The server serves `_sh.uniji/agent/list`, which takes no params and answers
 `{agents}`: the list `sh.uniji/agents` holds, read again now, under the same
-rules. A server whose set can change while a connection stays open answers
+rules.
+
+| `_sh.uniji/agent/list` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `agents` | result | array of `{name, command, available?, remedy?, label?, icons?, backend?}` | required | |
+ A server whose set can change while a connection stays open answers
 with the current set. A client SHOULD re-read it before offering a choice of
 agent on a connection opened earlier, and keeps the `initialize` list when
 the capability is absent.
@@ -316,25 +334,19 @@ a client accepts only an absolute path or one under `~`.
 **`sh.uniji/upstream`** says which server this one reaches its agents through, its
 **upstream**, since its `info` names itself:
 
-| Member | Type | |
-| --- | --- | --- |
-| `name` | string | The protocol the upstream speaks, such as `relay` |
-| `version` | string | OPTIONAL. The upstream server's own version |
-| `hostname` | string | OPTIONAL. The name of the machine the upstream runs on |
+| `sh.uniji/upstream` | Type | Default | Limit | |
+| --- | --- | --- | --- | --- |
+| `name` | string | required | | The protocol the upstream speaks, such as `relay` |
+| `version` | string | absent | | The upstream server's own version |
+| `hostname` | string | absent | | The name of the machine the upstream runs on |
 
 A server sends only what its upstream reported, and omits `sh.uniji/upstream`
 when that is neither member. A client offers `hostname` as the server's name
 when one is first added; without it, it derives a name from the address.
 
-**`sh.uniji/subscriptions`** says what `_sh.uniji/subscribe` serves:
-
-| Member | Type | |
-| --- | --- | --- |
-| `topics` | array of strings | The topics `_sh.uniji/subscribe` accepts: `sessions` for the session list, `accounts` for account usage, listed where `sh.uniji/accounts` is, and alone on a server that serves no other. A session's topic is never listed, since it follows the session's activity |
-
-A server that does not advertise it does not serve the method. Its Uniji
-clients still receive the `sessions` topic, and every connection the events of
-the sessions active on it. So do those of a server that lists `accounts` alone. See [subscriptions.md](./subscriptions.md).
+**`sh.uniji/subscriptions`** lists the topics `_sh.uniji/subscribe` accepts;
+its member table, and what a server that does not advertise it delivers, are in
+[subscriptions.md](./subscriptions.md#the-shunijisubscriptions-capability).
 
 **`sh.uniji/upload`** and **`sh.uniji/fetch`**: that the server serves
 [`_sh.uniji/file/upload`](./files.md#uploading-a-file) and
@@ -347,6 +359,11 @@ and what a client offers without each: [files.md](./files.md).
 **`sh.uniji/accounts`**: that the server reports the logins its sessions run
 under, and their usage: it serves `_sh.uniji/account/list` and the `accounts` topic.
 Specified in [accounts.md](./accounts.md).
+
+**`sh.uniji/auth`**: that the server says whether each agent is signed in, and signs
+it in and out: it serves `_sh.uniji/auth/status`, `_sh.uniji/auth/login`,
+`_sh.uniji/auth/logout` and the `auth` topic. Specified in
+[accounts.md](./accounts.md#an-agents-sign-in).
 
 **`sh.uniji/directories`**: that the server serves `_sh.uniji/directory/list`, so a client
 can browse the host for a new session's `cwd`. What a client offers without

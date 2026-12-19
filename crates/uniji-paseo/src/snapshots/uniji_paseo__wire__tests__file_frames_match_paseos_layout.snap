@@ -1,0 +1,10 @@
+---
+source: crates/uniji-paseo/src/wire.rs
+---
+{
+  "mime": "text/plain",
+  "size": 3,
+  "encoding": "binary",
+  "modifiedAt": "2026-10-03T00:00:00Z",
+  "fileName": "a.txt"
+}

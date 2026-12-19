@@ -49,6 +49,8 @@ pub enum FoldUpdate {
         /// The piece, or `None` when the lift could not read it.
         block: Option<v2::ContentBlock>,
     },
+    /// A session cursor, or a rewind to one, which its server reads before the fold.
+    Cursor,
     /// A kind with no transcript entry, named by its wire tag.
     Unmapped {
         /// The wire tag.

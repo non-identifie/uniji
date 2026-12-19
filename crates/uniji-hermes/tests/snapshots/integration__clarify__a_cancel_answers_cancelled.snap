@@ -1,0 +1,7 @@
+---
+source: crates/uniji-hermes/tests/clarify.rs
+---
+{
+  "answers": {},
+  "outcome": "cancelled"
+}

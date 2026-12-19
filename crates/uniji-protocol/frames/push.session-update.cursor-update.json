@@ -1,0 +1,29 @@
+{
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "s1",
+    "update": {
+      "anchor": {
+        "type": "user_message",
+        "messageId": "m1",
+        "position": "before"
+      },
+      "cursorId": "before:m1",
+      "capabilities": {
+        "fork": {},
+        "rewind": {
+          "_meta": {
+            "sh.uniji/sessionRewind": {
+              "modes": [
+                "conversation",
+                "both"
+              ]
+            }
+          }
+        }
+      },
+      "sessionUpdate": "cursor_update"
+    }
+  }
+}

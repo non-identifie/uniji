@@ -1,0 +1,34 @@
+---
+source: crates/uniji-paseo/src/fold.rs
+---
+{
+  "sessionUpdate": "tool_call_update",
+  "toolCallId": "toolu_01ESQZzLkvcR1zv5xXMR1aGM",
+  "name": "mcp__context7__resolve-library-id",
+  "title": "mcp__context7__resolve-library-id",
+  "kind": "other",
+  "status": "completed",
+  "content": [
+    {
+      "type": "content",
+      "content": {
+        "type": "text",
+        "text": "Available Libraries:\n\n- Title: Croner"
+      }
+    }
+  ],
+  "rawInput": {
+    "libraryName": "croner",
+    "query": "croner nicknames"
+  },
+  "rawOutput": "Available Libraries:\n\n- Title: Croner",
+  "_meta": {
+    "sh.uniji/toolCall": {
+      "source": {
+        "type": "mcp",
+        "server": "context7",
+        "tool": "resolve-library-id"
+      }
+    }
+  }
+}

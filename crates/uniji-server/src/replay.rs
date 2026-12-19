@@ -6,8 +6,9 @@ use uniji_protocol::envelope::RpcError;
 use uniji_protocol::event::Event;
 use uniji_protocol::prompt::{StateUpdateNotification, TurnState};
 use uniji_protocol::session::{
-    Replay, ReplayCompleteNotification, ResumeSessionRequest, SessionId, SessionInfo, SessionState,
-    SessionUsage, SessionUsageChangedNotification,
+    CursorUpdate, CursorUpdateNotification, Replay, ReplayCompleteNotification,
+    ResumeSessionRequest, SessionId, SessionInfo, SessionState, SessionUsage,
+    SessionUsageChangedNotification,
 };
 
 /// What a `session/resume` sends before it answers: the session's current
@@ -38,13 +39,14 @@ impl Replaying {
     }
 }
 
-/// Each entry whole, then `replay_complete`, then the session's state and its
+/// Each entry whole, the cursors before its prompts, then `replay_complete`, then the session's state and its
 /// usage when it has a reading: ACP has the current state follow the marker.
 /// <https://agentclientprotocol.com/protocol/v2/session-setup#replay-complete>
 #[must_use]
 pub fn history(
     session_id: &SessionId,
     entries: &[TranscriptEntry],
+    cursors: Vec<CursorUpdate>,
     summary: Option<&SessionInfo>,
 ) -> Vec<Event> {
     let mut events: Vec<Event> = entries
@@ -56,6 +58,12 @@ pub fn history(
             })
         })
         .collect();
+    events.extend(cursors.into_iter().map(|cursor| {
+        Event::CursorUpdate(CursorUpdateNotification {
+            session_id: session_id.clone(),
+            cursor,
+        })
+    }));
     events.push(Event::ReplayComplete(ReplayCompleteNotification {
         session_id: session_id.clone(),
     }));
@@ -107,14 +115,16 @@ pub fn is_reading(event: &Event) -> bool {
     }
 }
 
-/// The session whose replay already holds `event`: true of its transcript,
-/// its state and its usage, and of nothing a replay leaves out.
+/// The session whose replay already holds `event`: true of its transcript and
+/// the cursors in it, its state and its usage, and of nothing a replay leaves out.
 #[must_use]
 pub fn reflected(event: &Event) -> Option<&SessionId> {
     match event {
         Event::TranscriptEntry(params) => Some(&params.session_id),
         Event::TranscriptAppend(params) => Some(&params.session_id),
         Event::TranscriptUpdate(params) => Some(&params.session_id),
+        Event::CursorUpdate(params) => Some(&params.session_id),
+        Event::SessionRewound(params) => Some(&params.session_id),
         Event::StateUpdate(params) => Some(&params.session_id),
         Event::SessionUsageChanged(params) => Some(&params.session_id),
         _ => None,
@@ -162,7 +172,7 @@ mod tests {
     fn a_history_is_each_entry_whole_then_the_marker_then_state_then_usage() {
         let id: SessionId = "s1".into();
         let summary = row(Some(json!({"used": 1, "size": 2, "measuredAt": 3})));
-        let events = history(&id, &[entry(1), entry(2)], Some(&summary));
+        let events = history(&id, &[entry(1), entry(2)], Vec::new(), Some(&summary));
         let shape: Vec<_> = events
             .iter()
             .map(|event| match event {
@@ -186,10 +196,10 @@ mod tests {
             ]
         );
 
-        let without_usage = history(&id, &[entry(1)], Some(&row(None)));
+        let without_usage = history(&id, &[entry(1)], Vec::new(), Some(&row(None)));
         assert!(matches!(without_usage.last(), Some(Event::StateUpdate(_))));
 
-        let empty = history(&id, &[], None);
+        let empty = history(&id, &[], Vec::new(), None);
         assert!(matches!(empty.as_slice(), [Event::ReplayComplete(_)]));
     }
 
@@ -222,6 +232,25 @@ mod tests {
             current(&id, &row(None)).as_slice(),
             [Event::StateUpdate(_)]
         ));
+    }
+
+    #[test]
+    fn a_replay_reflects_the_cursors_and_the_rewinds_before_it() {
+        use uniji_protocol::entry::v2;
+        use uniji_protocol::session::{SessionRewoundNotification, prompt_cursor};
+        for event in [
+            Event::CursorUpdate(CursorUpdateNotification {
+                session_id: "s1".into(),
+                cursor: prompt_cursor("m1", true, &[]),
+            }),
+            Event::SessionRewound(SessionRewoundNotification {
+                session_id: "s1".into(),
+                rewound: v2::SessionRewound::new("before:m1"),
+            }),
+        ] {
+            assert_eq!(reflected(&event).map(String::as_str), Some("s1"));
+            assert!(!is_reading(&event), "covered with the transcript");
+        }
     }
 
     #[test]

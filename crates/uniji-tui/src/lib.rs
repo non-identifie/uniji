@@ -5,7 +5,7 @@
 //! leaves. The parts under it stand alone: a [`Shell`] is the
 //! state a key changes and a frame draws, [`sessions`] files what the merge
 //! reads into the sections of the session list, [`new_session`] is the picker a
-//! session's choices are made in, [`transcript::Level`] is how much of each
+//! session's choices are made in, [`rows::Level`] is how much of each
 //! turn the open session's transcript shows, a [`Draft`] is the prompt the
 //! composer holds, a [`Reply`] is how a question on the ask card is answered,
 //! [`keymap::KEYMAP`] is the one table of chords,
@@ -64,6 +64,8 @@ mod pager;
 mod palette;
 mod panes;
 mod reading;
+mod refused;
+pub mod rows;
 pub mod sessions;
 mod shell;
 mod stage;
@@ -71,7 +73,6 @@ mod terminal;
 mod text;
 mod theme;
 mod told;
-pub mod transcript;
 mod usage;
 
 use std::sync::Arc;
@@ -83,12 +84,13 @@ use futures::StreamExt as _;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc;
 
-use uniji_client::backends::{Connectors, Declarations};
+use uniji_client::backends::{Connectors, Declarations, Declared};
 use uniji_client::daemon::{Connection, LocalDaemon, Wanted};
 use uniji_client::merge::{BackendId, ListState, Merge, Opened, Reach, Refusal, SessionKey};
 use uniji_config::{Instance, Notifications};
 use uniji_protocol::directory::{DirectoryEntry, DirectoryListing, ListDirectoryRequest};
 use uniji_protocol::elicitation::RespondElicitationRequest;
+use uniji_protocol::initialize::Implementation;
 use uniji_protocol::permission::RespondPermissionRequest;
 use uniji_protocol::prompt::{
     CancelSessionNotification, ContentBlock, PromptRequest, PromptRequestExt as _,
@@ -129,11 +131,46 @@ enum Answer {
     Sent(SessionKey, Result<(), String>),
     Steered(SessionKey, Result<(), NotSteered>),
     Cancelled(SessionKey, Result<(), String>),
-    Listed(u64, Option<Vec<DirectoryEntry>>),
+    Listed(u64, Result<Vec<DirectoryEntry>, String>),
     Replied(String, Result<(), String>),
     OptionSet(SessionKey, Result<(), String>),
     Rewound(SessionKey, Result<(), String>),
     Forked(SessionKey, Result<String, String>),
+    Acted(&'static str, Result<(), String>),
+    MarkedRead((SessionKey, u64), Result<(), String>),
+}
+
+/// The unread stamp the read mark was sent for. It is told once, and told again
+/// only after a refusal, once the person has left the transcript and reads it anew.
+#[derive(Debug, Default)]
+struct ReadMark {
+    told: Option<(SessionKey, u64)>,
+    refused: bool,
+}
+
+impl ReadMark {
+    /// The stamp to tell its backend about, given the one the person reads now.
+    fn telling(&mut self, seen: Option<(SessionKey, u64)>) -> Option<(SessionKey, u64)> {
+        let Some(seen) = seen else {
+            if self.refused {
+                *self = Self::default();
+            }
+            return None;
+        };
+        if self.told.as_ref() == Some(&seen) {
+            return None;
+        }
+        self.told = Some(seen.clone());
+        self.refused = false;
+        Some(seen)
+    }
+
+    /// Takes whether the backend took the mark for `stamp`.
+    fn answered(&mut self, stamp: &(SessionKey, u64), taken: bool) {
+        if !taken && self.told.as_ref() == Some(stamp) {
+            self.refused = true;
+        }
+    }
 }
 
 /// How often it is read while a turn of the open session runs, whose clocks
@@ -150,8 +187,6 @@ pub struct Backends {
     pub declared: Declarations,
     /// The connectors the binary was built with.
     pub connectors: Connectors,
-    /// Narrows the session list, and nothing about what is connected to.
-    pub narrowed_to: Option<BackendId>,
     /// Where a new session starts when the person picks no backend.
     pub start_on: Option<BackendId>,
 }
@@ -159,19 +194,30 @@ pub struct Backends {
 /// A [`Shell`] and the merge of the backends it reads.
 #[derive(Debug)]
 pub struct Client {
-    shell: Shell,
+    /// Boxed: a `Client` lives in the futures that drive it, and an inline `Shell` makes those
+    /// futures trip clippy's `large_futures`.
+    shell: Box<Shell>,
     merge: Merge,
-    narrowed_to: Option<BackendId>,
+    /// What the local daemon is compared with, where the client reaches it.
+    wanted: Option<Wanted>,
     answers: mpsc::UnboundedReceiver<Answer>,
     answering: mpsc::UnboundedSender<Answer>,
     /// The session the merge was last asked to open.
     following: Option<SessionKey>,
-    /// The unread stamp the read mark was last sent for.
-    marked_read: Option<(SessionKey, u64)>,
+    marked_read: ReadMark,
     told: Told,
     focus: Focus,
     notifications: Notifications,
     rings: Vec<Ring>,
+}
+
+/// A shell in the directory the client was run from.
+fn launched(client: &Implementation) -> Shell {
+    let shell = match std::env::current_dir() {
+        Ok(directory) => Shell::launched_in(directory),
+        Err(_) => Shell::new(),
+    };
+    shell.with_version(client.version.clone())
 }
 
 impl Client {
@@ -195,9 +241,8 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// When a listening daemon runs other adapters than `wanted` or does not
-    /// answer the handshake, when a daemon this call starts does not come up,
-    /// or when a backend is declared under the name [`LOCAL`].
+    /// When the daemon is not reached, as [`LocalDaemon::reach`] says, or when
+    /// a backend is declared under the name [`LOCAL`].
     pub async fn reaching(
         instance: &Instance,
         wanted: &Wanted,
@@ -206,7 +251,6 @@ impl Client {
         let Backends {
             declared,
             connectors,
-            narrowed_to,
             start_on,
         } = backends;
         let taken = |id: &BackendId| id.0 == LOCAL;
@@ -239,15 +283,35 @@ impl Client {
             ));
         }
 
-        let shell = match std::env::current_dir() {
-            Ok(directory) => Shell::launched_in(directory),
-            Err(_) => Shell::new(),
-        };
-        let shell = shell
+        let shell = launched(&wanted.client)
             .starting_on(start_on)
-            .leaving_out(declared.left_out)
-            .with_version(wanted.client.version.clone());
-        Ok(Self::holding(shell, reached, narrowed_to))
+            .leaving_out(declared.left_out);
+        let mut client = Self::holding(shell, reached);
+        client.wanted = Some(wanted.clone());
+        client.refresh();
+        Ok(client)
+    }
+
+    /// Reaches `server` alone, through its kind's connector: this instance's
+    /// daemon is neither reached nor started. Once lost, the link is dialled
+    /// again as [`Self::reaching`] says.
+    ///
+    /// # Errors
+    ///
+    /// When `server` is not reached, with what its link closed on, as
+    /// [`Connectors::dial`] says.
+    pub async fn reaching_only(
+        server: Declared,
+        connectors: Connectors,
+        client: &Implementation,
+    ) -> Result<Self> {
+        let id = server.id.clone();
+        let redial = Arc::new(connectors).redial(server, client.clone());
+        let reach = Reach::Redialled {
+            connected: Some(Box::new(redial().await?)),
+            redial,
+        };
+        Ok(Self::holding(launched(client), vec![(id, reach)]))
     }
 
     /// A client of backends already reached, in declared order, each over a
@@ -259,23 +323,19 @@ impl Client {
             .into_iter()
             .map(|(id, connection)| (id, Reach::Connected(Box::new(connection))))
             .collect();
-        Self::holding(Shell::new(), reached, None)
+        Self::holding(Shell::new(), reached)
     }
 
-    fn holding(
-        shell: Shell,
-        reached: Vec<(BackendId, Reach)>,
-        narrowed_to: Option<BackendId>,
-    ) -> Self {
+    fn holding(shell: Shell, reached: Vec<(BackendId, Reach)>) -> Self {
         let (answering, answers) = mpsc::unbounded_channel();
         let mut client = Self {
-            shell,
+            shell: Box::new(shell),
             merge: Merge::reaching(reached),
-            narrowed_to,
+            wanted: None,
             answers,
             answering,
             following: None,
-            marked_read: None,
+            marked_read: ReadMark::default(),
             told: Told::default(),
             focus: Focus::default(),
             notifications: Notifications::default(),
@@ -375,18 +435,21 @@ impl Client {
             Answer::OptionSet(session, answer) => self.shell.option_set(&session, answer),
             Answer::Rewound(session, answer) => self.shell.rewound(&session, answer),
             Answer::Forked(session, answer) => self.shell.forked(&session, answer),
+            Answer::Acted(not_done, answer) => self.shell.acted(not_done, answer),
+            Answer::MarkedRead(stamp, answer) => {
+                self.marked_read.answered(&stamp, answer.is_ok());
+                self.shell.marked_read(&stamp.0, answer);
+            }
         }
         self.read_open();
         self.send_requested();
     }
 
-    /// Hands the shell what the merge reads now, narrowed to one backend when
-    /// the client was asked to, and sends a prompt held for a turn that ended.
+    /// Hands the shell what the merge reads now, and sends a prompt held for a
+    /// turn that ended.
     pub fn refresh(&mut self) {
-        let reading = match &self.narrowed_to {
-            Some(backend) => Reading::narrowed(&self.merge, backend),
-            None => Reading::of(&self.merge),
-        };
+        let mut reading = Reading::of(&self.merge);
+        reading.unapplied = self.unapplied();
         let answered: Vec<BackendId> = self
             .merge
             .backends()
@@ -399,6 +462,15 @@ impl Client {
         self.shell.read(reading);
         self.read_open();
         self.send_requested();
+    }
+
+    fn unapplied(&self) -> bool {
+        let Some(wanted) = &self.wanted else {
+            return false;
+        };
+        self.merge
+            .initialized(&LOCAL.into())
+            .is_some_and(|running| wanted.differs_from(&running.capabilities))
     }
 
     fn read_open(&mut self) {
@@ -425,45 +497,38 @@ impl Client {
             .open()
             .filter(|_| read)
             .and_then(|row| Some((row.key.clone(), row.info.uniji.unread_since?)));
-        if let Some(seen) = seen
-            && self.marked_read.as_ref() != Some(&seen)
-        {
+        if let Some(stamp) = self.marked_read.telling(seen) {
+            let session = &stamp.0;
             let read = ClientRequest::MarkRead(MarkReadRequest {
-                session_id: seen.0.id.clone(),
+                session_id: session.id.clone(),
             });
-            // The answer is not waited for: the row comes back without its stamp.
-            tokio::spawn(self.merge.request(&seen.0.backend, read));
-            self.marked_read = Some(seen);
+            let answered = self.merge.request(&session.backend, read);
+            let answering = self.answering.clone();
+            tokio::spawn(async move {
+                let answer = answered
+                    .await
+                    .map(drop)
+                    .map_err(|error| format!("{error:#}"));
+                let _ = answering.send(Answer::MarkedRead(stamp, answer));
+            });
         }
     }
 
     /// Sends what the shell asked since the last call to each session's
-    /// backend. A row's action shows no answer: the change arrives as the
-    /// backend's push, and a down link is named under the list's header. A
-    /// prompt's and a listing's answers go back to the shell.
+    /// backend, and hands each answer to the shell. A row's action moves its
+    /// row on the backend's push, not on the answer, which says only a refusal.
     fn send_requested(&mut self) {
         for request in self.shell.take_requests() {
-            let (backend, request) = match request {
-                Request::Prompt { session, text } => {
-                    self.prompt(session, text);
-                    continue;
-                }
-                Request::Steer { session, text } => {
-                    self.steer(session, text);
-                    continue;
-                }
-                Request::Cancel(session) => {
-                    self.cancel(session);
-                    continue;
-                }
+            match request {
+                Request::Prompt { session, text } => self.prompt(session, text),
+                Request::Steer { session, text } => self.steer(session, text),
+                Request::Cancel(session) => self.cancel(session),
                 Request::List {
                     backend,
+                    agent,
                     path,
                     token,
-                } => {
-                    self.list(&backend, path, token);
-                    continue;
-                }
+                } => self.list(&backend, agent, path, token),
                 Request::AnswerPermission {
                     session,
                     permission,
@@ -479,7 +544,6 @@ impl Client {
                         permission,
                         respond.map(ClientRequest::RespondPermission),
                     );
-                    continue;
                 }
                 Request::AnswerQuestion {
                     session,
@@ -494,55 +558,62 @@ impl Client {
                         question,
                         respond.map(ClientRequest::RespondElicitation),
                     );
-                    continue;
                 }
                 Request::SetOption {
                     session,
                     option,
                     value,
-                } => {
-                    self.set_option(session, &option, &value);
-                    continue;
-                }
+                } => self.set_option(session, &option, &value),
                 Request::Rewind {
                     session,
                     message,
                     mode,
-                } => {
-                    self.rewind(session, message, mode);
-                    continue;
-                }
+                } => self.rewind(session, message, mode),
                 Request::Fork {
                     session,
                     message,
                     prompt,
-                } => {
-                    self.fork(session, &message, prompt);
-                    continue;
-                }
-                Request::Rename { session, title } => (
-                    session.backend,
+                } => self.fork(session, &message, prompt),
+                Request::Rename { session, title } => self.act(
+                    &session.backend,
+                    "Not renamed",
                     ClientRequest::SetTitle(SetSessionTitleRequest::new(session.id, title)),
                 ),
-                Request::Archive(session) => (
-                    session.backend,
+                Request::Archive(session) => self.act(
+                    &session.backend,
+                    "Not archived",
                     ClientRequest::Archive(ArchiveSessionRequest::new(session.id)),
                 ),
-                Request::Restore(session) => (
-                    session.backend,
+                Request::Restore(session) => self.act(
+                    &session.backend,
+                    "Not restored",
                     ClientRequest::Unarchive(UnarchiveSessionRequest::new(session.id)),
                 ),
-                Request::Delete(session) => (
-                    session.backend,
+                Request::Delete(session) => self.act(
+                    &session.backend,
+                    "Not deleted",
                     ClientRequest::Delete(DeleteSessionRequest::new(session.id)),
                 ),
-            };
-            tokio::spawn(self.merge.request(&backend, request));
+            }
         }
     }
 }
 
 impl Client {
+    /// Sends a row's action to its backend, and hands a refusal to the shell
+    /// after `not_done`.
+    fn act(&self, backend: &BackendId, not_done: &'static str, request: ClientRequest) {
+        let answered = self.merge.request(backend, request);
+        let answering = self.answering.clone();
+        tokio::spawn(async move {
+            let answer = answered
+                .await
+                .map(drop)
+                .map_err(|error| format!("{error:#}"));
+            let _ = answering.send(Answer::Acted(not_done, answer));
+        });
+    }
+
     /// Sends `text` to `session` as a prompt, and hands a refusal to the shell.
     fn prompt(&self, session: SessionKey, text: String) {
         let prompt = PromptRequest::text(session.id.clone(), text);
@@ -589,18 +660,28 @@ impl Client {
 
     /// Lists the directory an `@` path completes from, and hands its entries
     /// to the shell.
-    fn list(&self, backend: &BackendId, path: std::path::PathBuf, token: u64) {
-        let list = ListDirectoryRequest { path: Some(path) };
+    fn list(
+        &self,
+        backend: &BackendId,
+        agent: Option<String>,
+        path: std::path::PathBuf,
+        token: u64,
+    ) {
+        let list = ListDirectoryRequest {
+            path: Some(path),
+            agent,
+        };
         let answered = self
             .merge
             .request(backend, ClientRequest::ListDirectory(list));
         let answering = self.answering.clone();
         tokio::spawn(async move {
-            let entries = answered
-                .await
-                .ok()
-                .and_then(|listed| serde_json::from_value::<DirectoryListing>(listed).ok())
-                .map(|listing| listing.entries);
+            let entries = match answered.await {
+                Ok(listed) => serde_json::from_value::<DirectoryListing>(listed)
+                    .map(|listing| listing.entries)
+                    .map_err(|error| format!("the reply is not a listing: {error}")),
+                Err(error) => Err(format!("{error:#}")),
+            };
             let _ = answering.send(Answer::Listed(token, entries));
         });
     }
@@ -729,24 +810,22 @@ impl EndSignals {
 /// telling as `settings` asks. `keep_pin` keeps where the person places the
 /// session list for the next run.
 ///
-/// The daemon is reached before the terminal is taken, so a refusal reads as a
-/// plain error. The terminal is given back on return, on an error, on a panic
+/// `reaching` connects it, once standard input and output are known to be a
+/// terminal and before that terminal is taken, so a refusal reads as a plain
+/// error. The terminal is given back on return, on an error, on a panic
 /// and on a signal that ends the process.
 ///
 /// # Errors
 ///
-/// When standard input or output is not a terminal, when the daemon cannot be
-/// reached as [`Client::reaching`] says, or when the terminal refuses a read or
-/// a write.
+/// When standard input or output is not a terminal, when `reaching` fails, or
+/// when the terminal refuses a read or a write.
 pub async fn run(
-    instance: &Instance,
-    wanted: &Wanted,
-    backends: Backends,
+    reaching: impl Future<Output = Result<Client>>,
     settings: &uniji_config::Terminal,
     keep_pin: &mut dyn FnMut(uniji_config::SessionList) -> Result<()>,
 ) -> Result<()> {
     terminal::require()?;
-    let mut client = Client::reaching(instance, wanted, backends).await?;
+    let mut client = reaching.await?;
     client.notifying(settings.notifications);
     client.shell_mut().pinning(settings.session_list);
     let mut ended = EndSignals::listen().context("listening for signals")?;
@@ -827,4 +906,47 @@ pub async fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stamp_is_told_once_and_again_only_after_a_refusal() {
+        let session = SessionKey {
+            backend: LOCAL.into(),
+            id: "s1".to_string(),
+        };
+        let stamp = (session.clone(), 7);
+        let seen = Some(stamp.clone());
+        let mut mark = ReadMark::default();
+        assert_eq!(mark.telling(seen.clone()), seen, "told on the first read");
+        assert_eq!(
+            mark.telling(seen.clone()),
+            None,
+            "not again while still read"
+        );
+        assert_eq!(mark.telling(None), None, "the transcript left");
+        assert_eq!(mark.telling(seen.clone()), None, "not again while it waits");
+
+        mark.answered(&stamp, false);
+        assert_eq!(
+            mark.telling(seen.clone()),
+            None,
+            "not retried while still read"
+        );
+        assert_eq!(mark.telling(None), None, "the transcript left");
+        assert_eq!(
+            mark.telling(seen.clone()),
+            seen,
+            "told again once read anew"
+        );
+
+        mark.answered(&stamp, true);
+        assert_eq!(mark.telling(None), None);
+        assert_eq!(mark.telling(seen), None, "a taken mark is not told again");
+        let later = Some((session, 8));
+        assert_eq!(mark.telling(later.clone()), later, "a new turn end is told");
+    }
 }

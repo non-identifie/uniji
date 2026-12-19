@@ -528,7 +528,9 @@ async fn a_preview_answers_what_the_last_matching_session_declared() {
 async fn a_scripted_session_records_no_preview() {
     let (state, _events, _modes) = daemon();
     handle_request(
-        ClientRequest::NewSession(uniji_daemon::wire::scripted(NewSessionRequest::default())),
+        ClientRequest::NewSession(uniji_protocol::daemon::scripted(
+            NewSessionRequest::default(),
+        )),
         &state,
     )
     .await

@@ -1,0 +1,7 @@
+---
+source: crates/uniji-paseo/src/map.rs
+---
+{
+  "featureId": "web_search",
+  "value": true
+}

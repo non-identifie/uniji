@@ -95,6 +95,7 @@ fn assert_rate_limited(errors: &[ErrorBody]) {
     assert_eq!(failure.category, "limit");
     assert_eq!(failure.reason.as_deref(), Some("rate_limit"));
     assert_eq!(failure.actions, ["retry"]);
+    assert_eq!(failure.resets_at, None);
 }
 
 #[tokio::test]
@@ -110,6 +111,19 @@ async fn a_failure_ending_the_prompt_fails_the_turn_and_is_recorded_with_its_act
     let turn = turn_of(FailureDelivery::Response).await;
 
     assert_rate_limited(&turn.errors);
+    assert_eq!(turn.stop_reason.as_deref(), Some(STOP_ERROR));
+}
+
+#[tokio::test]
+async fn a_refused_quota_is_recorded_with_when_it_resets() {
+    let turn = turn_of(FailureDelivery::QuotaResponse).await;
+
+    let [error] = turn.errors.as_slice() else {
+        panic!("one error is recorded, got {:?}", turn.errors);
+    };
+    let failure = error.failure.as_ref().expect("the failure is kept");
+    assert_eq!(failure.category, "limit");
+    assert_eq!(failure.resets_at, Some(1_797_041_400_000));
     assert_eq!(turn.stop_reason.as_deref(), Some(STOP_ERROR));
 }
 

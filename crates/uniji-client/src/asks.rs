@@ -8,7 +8,7 @@
 
 use serde_json::Value;
 
-use uniji_protocol::elicitation::ElicitationRequestedNotification;
+use uniji_protocol::elicitation::{ElicitationRequestedNotification, RaisedMode};
 use uniji_protocol::entry::EntryBody;
 use uniji_protocol::event::Event;
 use uniji_protocol::permission::PermissionRequestedNotification;
@@ -56,6 +56,11 @@ impl Ask {
     }
 }
 
+/// Whether a terminal client can answer it: a page to open is left to a client that opens one.
+fn asks_a_form(asked: &ElicitationRequestedNotification) -> bool {
+    asked.mode != RaisedMode::Url
+}
+
 /// A session's pending asks, oldest first.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Asks {
@@ -85,6 +90,7 @@ impl Asks {
             .filter_map(|sent| {
                 serde_json::from_value::<ElicitationRequestedNotification>(sent)
                     .ok()
+                    .filter(asks_a_form)
                     .map(Ask::Question)
             });
         let mut pending: Vec<Ask> = permissions
@@ -112,7 +118,7 @@ impl Asks {
     pub fn fold(&mut self, session: &str, event: Event) -> bool {
         let raised = match event {
             Event::PermissionRequested(asked) => Ask::Permission(asked),
-            Event::ElicitationRequested(asked) => Ask::Question(asked),
+            Event::ElicitationRequested(asked) if asks_a_form(&asked) => Ask::Question(asked),
             Event::PermissionResolved(resolved) if resolved.session_id == session => {
                 return self.resolve(&resolved.permission_id);
             }
@@ -194,6 +200,22 @@ mod tests {
 
         let asks = Asks::opened("s", &result, &transcript);
         assert_eq!(ids(&asks), ["q-1", "p-1", "p-2"]);
+    }
+
+    #[test]
+    fn a_page_to_open_is_not_an_ask_here() {
+        let page = json!({
+            "sessionId": "s", "elicitationId": "q-2", "mode": "url",
+            "message": "Sign in", "url": "https://example.com/device",
+        });
+        let mut asks = Asks::default();
+        assert!(!asks.fold("s", event("_sh.uniji/elicitation/requested", page.clone())));
+        let opened = Asks::opened(
+            "s",
+            &json!({"pendingElicitations": [page, question("s", "q-1")]}),
+            &Transcript::default(),
+        );
+        assert_eq!(ids(&opened), ["q-1"]);
     }
 
     #[test]

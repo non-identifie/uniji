@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use tokio::io::AsyncWrite;
 
-use uniji_client::daemon::{Connection, Wanted};
+use uniji_client::daemon::{Connection, LocalDaemon, Wanted};
 use uniji_protocol::meta::{self, key};
 use uniji_protocol::prompt::{ContentBlock, IdempotencyKey, PromptRequest, name_sender};
 use uniji_protocol::request::ClientRequest;
@@ -23,8 +23,8 @@ use uniji_protocol::session_options::{
 use super::caller::{self, Env};
 use super::{answered, call, write};
 use crate::document;
-use crate::exit::{ExitKind, Failure};
-use crate::print::{await_response, connect};
+use crate::exit::{ExitKind, Failure, classify};
+use crate::print::await_response;
 
 /// What `uniji session start` asks for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -121,21 +121,8 @@ pub async fn start(
         (settled, _) => settled,
     };
     if let Err(error) = settled {
-        let made = if request.worktree {
-            super::row(&mut connection, &session_id).await?.cwd
-        } else {
-            None
-        };
-        let delete = DeleteSessionRequest::new(session_id.clone());
-        call(&mut connection, "start", ClientRequest::Delete(delete)).await?;
-        let deleted = format!("session {session_id} was deleted");
-        return Err(match made {
-            Some(tree) => match uniji_daemon::worktree::remove_unused(&tree).await {
-                Ok(()) => error.context(format!("{deleted} with its worktree")),
-                Err(left) => error.context(format!("{deleted}; its worktree was left: {left}")),
-            },
-            None => error.context(deleted),
-        });
+        let discarded = discard(&mut connection, &session_id, request.worktree).await;
+        return Err(after_discard(error, &session_id, discarded));
     }
 
     let row = super::row(&mut connection, &session_id).await?;
@@ -150,14 +137,59 @@ pub async fn start(
     write(out, &text).await
 }
 
+/// The instance's daemon, started when none runs; a running one declares its own agents.
+async fn connect(instance: &uniji_config::Instance, wanted: &Wanted) -> Result<Connection> {
+    LocalDaemon::reach(instance, wanted)
+        .await
+        .map(|(_, connection)| connection)
+        .map_err(|error| classify(ExitKind::NoDaemon, error))
+}
+
+/// Deletes the session a failed start made, and the worktree it cut, saying what became of them.
+async fn discard(connection: &mut Connection, session_id: &str, worktree: bool) -> Result<String> {
+    let made = if worktree {
+        super::row(connection, session_id)
+            .await
+            .map(|row| row.cwd)
+            .map_err(|error| format!("{error:#}"))
+    } else {
+        Ok(None)
+    };
+    let delete = DeleteSessionRequest::new(session_id.to_string());
+    call(connection, "start", ClientRequest::Delete(delete)).await?;
+    let deleted = format!("session {session_id} was deleted");
+    Ok(match made {
+        Ok(Some(tree)) => match uniji_daemon::worktree::remove_unused(&tree).await {
+            Ok(()) => format!("{deleted} with its worktree"),
+            Err(left) => format!("{deleted}; its worktree was left: {left}"),
+        },
+        Ok(None) => deleted,
+        Err(unread) => format!("{deleted}; its worktree, unread, may be left: {unread}"),
+    })
+}
+
+/// The start's own failure, with what became of the session after it.
+fn after_discard(
+    error: anyhow::Error,
+    session_id: &str,
+    discarded: Result<String>,
+) -> anyhow::Error {
+    match discarded {
+        Ok(note) => error.context(note),
+        Err(cleanup) => error.context(format!(
+            "session {session_id} was left: deleting it failed: {cleanup:#}"
+        )),
+    }
+}
+
 /// The `session/new` a start sends: scripted, under `parent` when it runs inside a session.
 fn new_session(
     request: &StartRequest,
     chosen: &[Chosen],
     parent: Option<&str>,
 ) -> NewSessionRequest {
-    let mut new = uniji_daemon::wire::titled(
-        uniji_daemon::wire::scripted(
+    let mut new = uniji_protocol::daemon::titled(
+        uniji_protocol::daemon::scripted(
             NewSessionRequest {
                 cwd: Some(request.cwd.clone()),
                 config_options: initial(chosen),
@@ -484,6 +516,17 @@ mod tests {
     use uniji_protocol::session_options::SessionConfigSelectGroup;
 
     use super::*;
+
+    #[test]
+    fn a_failed_cleanup_keeps_the_start_failure_and_its_kind() {
+        let failure = Failure::error(ExitKind::Refused, "the model is not offered");
+        let error = after_discard(failure, "s1", Err(anyhow::anyhow!("the daemon went away")));
+        let printed = format!("{error:#}");
+        assert!(printed.contains("the model is not offered"), "{printed}");
+        assert!(printed.contains("the daemon went away"), "{printed}");
+        assert!(printed.contains("session s1 was left"), "{printed}");
+        assert_eq!(crate::exit::exit_kind(&error), ExitKind::Refused);
+    }
 
     fn models() -> Vec<SessionConfigOption> {
         let group = |id: &str, name: &str, choices: &[(&str, &str)]| {

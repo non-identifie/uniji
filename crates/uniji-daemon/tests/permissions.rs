@@ -21,12 +21,12 @@ use uniji_daemon::permission::{
 };
 use uniji_daemon::restore::restore;
 use uniji_daemon::sequence::SequencedEvent;
+use uniji_daemon::session_file::record_entry;
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{
     PROPOSED_CALL_ID, PermissionLog, StubProposal, asking_stub_runner, harness, harness_at,
     writing_main,
 };
-use uniji_daemon::transcript::record_entry;
 use uniji_daemon::transport::{ByteLines, ByteSink};
 use uniji_protocol::entry::{EntryBody, PermissionBody, v2};
 use uniji_protocol::{

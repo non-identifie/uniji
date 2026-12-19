@@ -6,8 +6,8 @@
 
 use uniji_daemon::pre_acp::text_chunk;
 use uniji_daemon::restore::restore;
+use uniji_daemon::session_file::{Record, SessionHeader, transcript_file_name};
 use uniji_daemon::testing::{Speaker, agent_text, said, user_text};
-use uniji_daemon::transcript::{Record, SessionHeader, transcript_file_name};
 use uniji_protocol::entry::EntryId;
 use uniji_protocol::entry::TranscriptEntry;
 

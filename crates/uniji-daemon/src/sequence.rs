@@ -67,7 +67,7 @@ impl SequencedEvent {
 ///
 /// The mutex guards the counter *and* the append it belongs to. Holding it
 /// across file I/O is deliberate — see the module docs — and is the same trade
-/// `transcript::record_entry` already makes with the transcript lock, for the
+/// `session_file::record_entry` already makes with the transcript lock, for the
 /// same reason: the file must end up in the order the daemon handed out.
 #[derive(Debug, Default)]
 pub(crate) struct SessionLog {
@@ -174,6 +174,8 @@ pub struct Sequences {
     /// snapshot, and it is complete and cheap, so such a log has not been worth
     /// minting.
     session_list: AtomicU64,
+    /// Counts agents' sign-in readings since boot.
+    auth: AtomicU64,
 }
 
 impl Sequences {
@@ -208,6 +210,14 @@ impl Sequences {
     /// The session list's current sequence number.
     pub(crate) fn session_list(&self) -> Seq {
         self.session_list.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn next_auth(&self) -> Seq {
+        self.auth.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub(crate) fn auth(&self) -> Seq {
+        self.auth.load(Ordering::SeqCst)
     }
 }
 

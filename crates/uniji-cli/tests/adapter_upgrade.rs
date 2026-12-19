@@ -32,10 +32,23 @@ impl Fetch for Net {
     }
 }
 
+/// What the instance's daemon answers a reload with.
+#[derive(Clone, Copy)]
+enum Daemon {
+    /// Changes every agent the file declares.
+    Running,
+    /// Changes none, as one started with `--agent` would.
+    Overridden,
+    Stopped,
+    Refusing(&'static str),
+}
+
 struct Setup {
     dir: tempfile::TempDir,
     net: Net,
     checked: Mutex<Vec<String>>,
+    daemon: Daemon,
+    reloads: Mutex<usize>,
     /// What each command that starts answers as its version.
     answers: BTreeMap<String, Option<String>>,
     own: PathBuf,
@@ -57,6 +70,8 @@ impl Setup {
                 asked: Mutex::new(Vec::new()),
             },
             checked: Mutex::new(Vec::new()),
+            daemon: Daemon::Running,
+            reloads: Mutex::new(0),
             answers: BTreeMap::new(),
             own,
         }
@@ -135,6 +150,21 @@ impl Setup {
                 None => Err(anyhow!("the agent did not answer initialize")),
             }
         };
+        let reload = || {
+            *self.reloads.lock().expect("lock") += 1;
+            match self.daemon {
+                Daemon::Running => Ok(Some(
+                    UserConfig::load_from(&self.config())
+                        .expect("loads")
+                        .adapters
+                        .into_keys()
+                        .collect(),
+                )),
+                Daemon::Overridden => Ok(Some(Vec::new())),
+                Daemon::Stopped => Ok(None),
+                Daemon::Refusing(message) => Err(anyhow!(message)),
+            }
+        };
         run(&AdapterContext {
             fetch: &self.net,
             config_path: &self.config(),
@@ -142,6 +172,7 @@ impl Setup {
             platform: &["linux-x86_64".to_string()],
             on_path: &|program| Some(PathBuf::from(program)),
             check: &check,
+            reload: &reload,
         })
     }
 
@@ -175,6 +206,10 @@ impl Setup {
 
     fn checked(&self) -> Vec<String> {
         self.checked.lock().expect("lock").clone()
+    }
+
+    fn reloads(&self) -> usize {
+        *self.reloads.lock().expect("lock")
     }
 }
 
@@ -316,7 +351,72 @@ fn upgrade_changes_only_the_pinned_version() {
     );
     assert_eq!(setup.checked(), [command]);
     assert!(printed.contains("x: 1.0.0 -> 1.2.0"), "{printed}");
-    assert!(printed.contains("restart the daemon"), "{printed}");
+    assert!(
+        printed.contains("the running daemon starts the new version"),
+        "{printed}"
+    );
+    assert!(!printed.contains("restart"), "{printed}");
+    assert_eq!(setup.reloads(), 1);
+}
+
+fn pinned_upgrade(daemon: Daemon) -> (Setup, String, Option<String>) {
+    let mut setup = Setup::new();
+    setup.daemon = daemon;
+    setup.write("[agents.a]\ncommand = \"npx a@1.0.0\"\n");
+    setup.npm("a", "2.0.0");
+    setup.answers("npx a@2.0.0", "2.0.0");
+    let (printed, error) = setup.upgrade(&[]);
+    (setup, printed, error)
+}
+
+#[test]
+fn with_no_daemon_running_the_upgrade_waits_for_its_start() {
+    let (setup, printed, error) = pinned_upgrade(Daemon::Stopped);
+    assert_eq!(error, None);
+    assert!(
+        printed.contains("the daemon reads it when it starts"),
+        "{printed}"
+    );
+    assert_eq!(setup.reloads(), 1);
+}
+
+#[test]
+fn a_daemon_that_refuses_the_reload_is_restarted_to_apply_it() {
+    let (setup, _, error) = pinned_upgrade(Daemon::Refusing("config.toml does not parse"));
+    let error = error.expect("fails");
+    assert!(error.contains("config.toml does not parse"), "{error}");
+    assert!(error.contains("restart the daemon to apply it"), "{error}");
+    assert_eq!(setup.written(), "[agents.a]\ncommand = \"npx a@2.0.0\"\n");
+}
+
+#[test]
+fn a_daemon_that_does_not_change_the_upgraded_agent_is_restarted_to_apply_it() {
+    let (_, _, error) = pinned_upgrade(Daemon::Overridden);
+    let error = error.expect("fails");
+    assert!(error.contains("did not change a"), "{error}");
+    assert!(error.contains("restart the daemon to apply it"), "{error}");
+}
+
+#[test]
+fn a_refused_reload_still_names_the_agents_not_upgraded() {
+    let mut setup = Setup::new();
+    setup.daemon = Daemon::Refusing("config.toml does not parse");
+    setup.write("[agents.a]\ncommand = \"npx a@1.0.0\"\n[agents.b]\ncommand = \"npx b@1.0.0\"\n");
+    setup.npm("a", "2.0.0");
+    setup.npm("b", "2.0.0");
+    setup.answers("npx a@2.0.0", "2.0.0");
+    let error = setup.upgrade(&[]).1.expect("fails");
+    assert!(error.contains("config.toml does not parse"), "{error}");
+    assert!(error.contains("not upgraded: b"), "{error}");
+}
+
+#[test]
+fn an_upgrade_that_writes_nothing_asks_no_reload() {
+    let mut setup = Setup::new();
+    setup.write("[agents.a]\ncommand = \"npx a@1.0.0\"\n");
+    setup.npm("a", "1.0.0");
+    assert_eq!(setup.upgrade(&[]).1, None);
+    assert_eq!(setup.reloads(), 0);
 }
 
 #[test]

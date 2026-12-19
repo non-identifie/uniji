@@ -17,11 +17,33 @@ use crate::usage;
 
 /// The smallest window the client draws in.
 pub const FLOOR: Size = Size {
-    width: 60,
-    height: 16,
+    width: 40,
+    height: 12,
 };
 
 const PALETTE_WIDTH: u16 = 60;
+/// The least of the panes worth leaving beside a view on each side.
+const LEDGE: u16 = 6;
+
+/// Clears a titled box over `body`, `width` wide where the ledges leave room, and gives its inside.
+pub(crate) fn overlay(frame: &mut Frame, body: Rect, width: u16, title: &str) -> Rect {
+    let width = if body.width < width + 2 * LEDGE {
+        body.width
+    } else {
+        width
+    };
+    let area = Rect {
+        x: body.x + (body.width - width) / 2,
+        y: body.y,
+        width,
+        height: body.height,
+    };
+    let block = Block::bordered().title(title);
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    inner
+}
 
 /// Where a window's parts are drawn.
 pub(crate) struct Areas {
@@ -291,10 +313,17 @@ fn draw_palette(
             Role::Dim.style(capabilities.scheme()),
         ));
     }
-    for action in matches {
+    let room = usize::from(inner.height).saturating_sub(lines.len()).max(1);
+    let selected = palette.selected(offered);
+    let at = matches
+        .iter()
+        .position(|action| Some(*action) == selected)
+        .unwrap_or(0);
+    let first = (at + 1).saturating_sub(room);
+    for action in matches.into_iter().skip(first).take(room) {
         lines.push(palette_row(
             action,
-            palette.selected(offered) == Some(action),
+            selected == Some(action),
             usize::from(inner.width),
             capabilities,
         ));

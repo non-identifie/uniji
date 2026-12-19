@@ -270,8 +270,7 @@ async fn remove(
             .map_err(Kept::SnapshotFailed)?;
         (None, Some(taken))
     };
-    #[cfg(any(test, feature = "testing"))]
-    state.fixture_removal_held.hold().await;
+    state.fixtures.hold_removal().await;
     {
         let _no_reopen = REMOVING.lock().await;
         if let Some(taken) = &taken {
@@ -295,11 +294,7 @@ async fn remove(
                 .await
                 .map_err(Kept::SnapshotFailed)?;
         }
-        #[cfg(any(test, feature = "testing"))]
-        if state
-            .fixture_removal_cut_short
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
+        if state.fixtures.removal_cut_short() {
             return Err(Kept::RemovalFailed(
                 "a test fixture cut it short".to_owned(),
             ));
@@ -768,9 +763,9 @@ async fn set_kept(state: &Arc<SharedState>, session_id: &str, kept: Option<Strin
             return;
         }
         worktree.kept.clone_from(&kept);
-        crate::transcript::record_worktree_kept(state, session_id, kept).await;
+        crate::session_file::record_worktree_kept(state, session_id, kept).await;
     }
-    crate::ipc::publish_session_changed(state, &session_id.to_owned()).await;
+    crate::session_view::publish_session_changed(state, &session_id.to_owned()).await;
 }
 
 /// The ignored files the snapshot carries, or why the tree cannot be snapshotted.
@@ -784,7 +779,10 @@ async fn survey(worktree: &ManagedWorktree) -> Result<Vec<String>, Kept> {
         let path = gitlink.split_once('\t').map_or(gitlink, |(_, path)| path);
         return Err(Kept::Submodule(path.to_owned()));
     }
-    if let Some(nested) = nested_worktree(worktree).await {
+    if let Some(nested) = nested_worktree(worktree)
+        .await
+        .ok_or_else(|| fail("the worktrees"))?
+    {
         return Err(Kept::NestedWorktree(nested));
     }
     let per_worktree = nul_list(
@@ -900,15 +898,16 @@ fn expand(tree: &Path, ignored: &[String], rebuildable: &Rebuildable) -> Result<
     Ok(files)
 }
 
-/// A linked worktree of the same repository registered inside this one.
-async fn nested_worktree(worktree: &ManagedWorktree) -> Option<String> {
+/// A linked worktree of the same repository registered inside this one, or `None`
+/// when the worktrees could not be listed.
+async fn nested_worktree(worktree: &ManagedWorktree) -> Option<Option<String>> {
     let tree = tokio::fs::canonicalize(&worktree.path).await.ok()?;
     let listed = git_lines(
         &worktree.main_checkout,
         &["worktree", "list", "--porcelain"],
     )
     .await?;
-    listed
+    let nested = listed
         .iter()
         .filter_map(|line| line.strip_prefix("worktree "))
         .map(PathBuf::from)
@@ -917,7 +916,8 @@ async fn nested_worktree(worktree: &ManagedWorktree) -> Option<String> {
             path.strip_prefix(&tree)
                 .ok()
                 .map(|inner| inner.to_string_lossy().into_owned())
-        })
+        });
+    Some(nested)
 }
 
 /// The ignored files `.worktreeinclude` lists: a rebuild copies them from the main
@@ -1043,7 +1043,7 @@ fn agent_above(table: &[Process], pid: u32, hosts: &HashMap<u32, String>) -> Opt
 }
 
 /// Each host's serving pid and its adapter, read off `<adapter>.<generation>.sock.pid`
-/// ([`crate::host::pid_path`], [`crate::hosted::host_paths`]).
+/// ([`uniji_adapter_host::pid_path`], [`uniji_adapter_host::hosted::host_paths`]).
 async fn host_adapters(hosts_dir: &Path) -> HashMap<u32, String> {
     let Ok(mut entries) = tokio::fs::read_dir(hosts_dir).await else {
         return HashMap::new();
@@ -1067,7 +1067,7 @@ async fn host_adapters(hosts_dir: &Path) -> HashMap<u32, String> {
     hosts
 }
 
-/// Reverses [`crate::hosted::host_paths`], which writes a byte outside `[A-Za-z0-9-]`
+/// Reverses [`uniji_adapter_host::hosted::host_paths`], which writes a byte outside `[A-Za-z0-9-]`
 /// as `_` and two hex digits.
 fn unescape_host_name(escaped: &str) -> String {
     let mut bytes = Vec::with_capacity(escaped.len());
@@ -1350,6 +1350,33 @@ mod tests {
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::Path;
 
+    #[tokio::test]
+    async fn worktrees_that_cannot_be_listed_keep_the_tree() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tree = dir.path().join("tree");
+        std::fs::create_dir(&tree).expect("the tree");
+        let status = crate::testing::fixture_git(&tree)
+            .args(["init", "-q"])
+            .status()
+            .expect("git runs");
+        assert!(status.success());
+        let worktree = crate::worktree::ManagedWorktree {
+            path: tree,
+            branch: "main".to_owned(),
+            main_checkout: dir.path().join("gone"),
+            released: false,
+            last_seen_branch: None,
+            kept: None,
+        };
+
+        let surveyed = super::survey(&worktree).await;
+
+        assert!(
+            matches!(&surveyed, Err(super::Kept::SnapshotFailed(why)) if why.contains("the worktrees")),
+            "{surveyed:?}"
+        );
+    }
+
     #[test]
     fn a_stat_line_gives_its_parent_whatever_the_command_holds() {
         assert_eq!(
@@ -1378,7 +1405,9 @@ mod tests {
 
     #[test]
     fn a_host_name_reads_back_as_the_adapter_it_escaped() {
-        let socket = crate::hosted::host_paths(std::path::Path::new("/h"), "claude.dev", 4).socket;
+        let socket =
+            uniji_adapter_host::hosted::host_paths(std::path::Path::new("/h"), "claude.dev", 4)
+                .socket;
         let stem = socket
             .file_name()
             .and_then(|name| name.to_str())

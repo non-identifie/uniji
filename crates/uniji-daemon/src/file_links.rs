@@ -15,8 +15,8 @@ use uniji_protocol::{
     session_mention::{SessionMention, message_mentions, set_message_mentions},
 };
 
+use crate::session_file::{Transcript, amend_entry};
 use crate::state::SharedState;
-use crate::transcript::{Transcript, amend_entry};
 pub(crate) use uniji_server::file_links::DEADLINE;
 use uniji_server::file_links::{
     FileLookup, Found, candidates, links_among, markdown_file_links, sniff::media_type_of,
@@ -359,8 +359,8 @@ mod tests {
         use super::super::*;
         use crate::ipc::handle_request;
         use crate::restore::restore;
+        use crate::session_file::record_entry;
         use crate::testing::{PromptLog, agent_text, harness_rooted_at, prompt_stub_runner};
-        use crate::transcript::record_entry;
 
         #[tokio::test]
         async fn a_deadline_does_not_cancel_a_link_being_persisted() {

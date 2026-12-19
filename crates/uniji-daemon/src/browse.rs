@@ -366,10 +366,12 @@ impl Roots {
     async fn root_set(&self) -> DirectoryListing {
         let mut entries = Vec::with_capacity(self.roots.len());
         for root in &self.roots {
-            if !tokio::fs::metadata(root)
-                .await
-                .is_ok_and(|meta| meta.is_dir())
-            {
+            // Contained before opened, since a root replaced by a symlink would lead outside.
+            let Ok(canonical) = self.browsable(root).await else {
+                continue;
+            };
+            // Listed, not stat'd: a directory without read permission stats fine and lists nothing.
+            if tokio::fs::read_dir(&canonical).await.is_err() {
                 continue;
             }
             // The full path, since two roots often share a last component (`~/src/app`,
@@ -379,10 +381,7 @@ impl Roots {
                 name,
                 path: root.clone(),
                 browsable: true,
-                is_repo_root: match self.browsable(root).await {
-                    Ok(canonical) => repo_root(&canonical).await,
-                    Err(_) => None,
-                },
+                is_repo_root: repo_root(&canonical).await,
             });
         }
         DirectoryListing {
@@ -804,6 +803,33 @@ mod tests {
         assert!(
             listing.entries.is_empty(),
             "a root that will not list is dropped, leaving nothing to browse"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_only_root_it_may_not_read_leaves_an_empty_root_set() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_tmp, root) = fixture();
+        let roots = Roots::resolve_visible(std::slice::from_ref(&root)).expect("resolves");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        if std::fs::read_dir(&root).is_ok() {
+            // A process that bypasses permissions, root among them, still reads it.
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod back");
+            return;
+        }
+
+        let listing = roots.list(None).await;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod back");
+
+        let listing = listing.expect("the entry screen never refuses");
+        assert_eq!(listing.path, None);
+        assert!(
+            listing.entries.is_empty(),
+            "a root whose listing failed is not offered as browsable"
         );
     }
 

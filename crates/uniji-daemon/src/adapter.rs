@@ -32,8 +32,8 @@ use uniji_protocol::RpcError;
 
 #[cfg(test)]
 use crate::sequence::SequencedEvent;
+use crate::session_file::Transcript;
 use crate::state::{DaemonCommand, SharedState};
-use crate::transcript::Transcript;
 
 /// The outcome of one bring-up: `Ok(())` once the connection is serving,
 /// `Err(reason)` if it never got there.
@@ -96,6 +96,8 @@ pub struct AdapterCtx {
     /// that dies and is respawned gets a fresh generation, so a late cleanup
     /// cannot fail the replacement's sessions.
     pub generation: u64,
+    /// The command the adapter is declared with as this connection starts.
+    pub command: String,
     /// The commands the daemon routes to this connection.
     pub cmd_rx: mpsc::UnboundedReceiver<DaemonCommand>,
     /// The daemon's state, which the connection reads and publishes into.
@@ -110,6 +112,7 @@ impl fmt::Debug for AdapterCtx {
         f.debug_struct("AdapterCtx")
             .field("name", &self.name)
             .field("generation", &self.generation)
+            .field("command", &self.command)
             .finish_non_exhaustive()
     }
 }
@@ -193,6 +196,8 @@ impl AdapterError {
 /// reach it.
 struct LiveConnection {
     generation: u64,
+    /// The adapter's declared command when this connection started.
+    command: String,
     cmd_tx: mpsc::UnboundedSender<DaemonCommand>,
     /// Finishing what it has in flight; new work goes to a fresh connection.
     retiring: bool,
@@ -230,7 +235,7 @@ pub struct AdapterRegistry {
     order: Vec<String>,
     default_name: Option<String>,
     handles: HashMap<String, AdapterHandle>,
-    pub(crate) host_acks: crate::host_ack::HostAckRegistry,
+    pub(crate) host_acks: uniji_adapter_host::host_ack::HostAckRegistry,
     /// By adapter and generation, kept only while a [`GenerationHold`] can
     /// still read how that connection ended.
     generations: Arc<Generations>,
@@ -324,7 +329,7 @@ impl AdapterRegistry {
             order,
             default_name,
             handles,
-            host_acks: crate::host_ack::HostAckRegistry::default(),
+            host_acks: uniji_adapter_host::host_ack::HostAckRegistry::default(),
             generations: Arc::default(),
         })
     }
@@ -509,6 +514,20 @@ pub async fn sender_for(
         .cloned()
 }
 
+/// # Errors
+///
+/// No adapter is declared as `name`.
+pub(crate) fn declared(state: &SharedState, name: &str) -> Result<(), AdapterError> {
+    let registry = &state.adapters;
+    if registry.handles.contains_key(name) {
+        return Ok(());
+    }
+    Err(AdapterError::Unknown {
+        name: name.to_string(),
+        available: registry.order.clone(),
+    })
+}
+
 /// The command channel of an adapter that is already connected, never starting one.
 pub(crate) async fn running_sender(
     state: &Arc<SharedState>,
@@ -550,35 +569,82 @@ pub async fn adapter_sender(
     if let Some(existing) = slot.as_mut()
         && !existing.cmd_tx.is_closed()
         && !existing.retiring
+        && !retire_upgraded(state, handle, &resolved, existing)
     {
-        let upgraded = (!existing.adopting)
-            .then(|| upgraded_host(state, &resolved, existing.generation))
-            .flatten();
-        let Some(socket) = upgraded else {
-            return Ok(existing.cmd_tx.clone());
-        };
-        tracing::info!(adapter = %resolved, generation = existing.generation, "retiring an adapter host whose adapter was upgraded");
-        existing.retiring = true;
-        lock_retiring(&handle.retiring).insert(existing.generation, existing.cmd_tx.clone());
-        crate::drain::retire(state, resolved.clone(), existing.generation, socket);
+        return Ok(existing.cmd_tx.clone());
     }
 
     let generation = handle.next_generation.fetch_add(1, Ordering::SeqCst);
     let runner = handle.runner.clone();
+    let command = state.adapter_command(&resolved).unwrap_or_default();
     tracing::info!(adapter = %resolved, generation, "spawning adapter connection on first use");
-    bring_up(state, &mut slot, resolved, generation, move |ctx| {
-        runner(ctx)
-    })
+    bring_up(
+        state,
+        &mut slot,
+        resolved,
+        generation,
+        command,
+        move |ctx| runner(ctx),
+    )
     .await
 }
 
-/// The socket of `name`'s host at `generation`, when the program its declared
-/// command starts was replaced after that host started.
-fn upgraded_host(state: &SharedState, name: &str, generation: u64) -> Option<PathBuf> {
-    let acks = state.adapters.host_acks.get(name, generation)?;
-    let command = shell_words::split(&state.adapter_command(name)?).ok()?;
-    crate::adapter_upgrade::runs_an_older_adapter(&command, acks.socket())
-        .then(|| acks.socket().to_path_buf())
+/// Whether `name`'s connection `generation` is retiring, retiring it first when
+/// the adapter its host runs was upgraded since.
+pub(crate) async fn retire_if_upgraded(
+    state: &Arc<SharedState>,
+    name: &str,
+    generation: u64,
+) -> bool {
+    let Some(handle) = state.adapters.handles.get(name) else {
+        return false;
+    };
+    // The slot's lock is held across a fresh connection's bring-up.
+    if lock_retiring(&handle.retiring).contains_key(&generation) {
+        return true;
+    }
+    let mut slot = handle.connection.lock().await;
+    match slot.as_mut() {
+        Some(live) if live.generation == generation => retire_upgraded(state, handle, name, live),
+        _ => lock_retiring(&handle.retiring).contains_key(&generation),
+    }
+}
+
+/// Whether `live` is retiring, retiring it first when its adapter was upgraded or
+/// its command changed. An adopted connection is left to the re-attach, which
+/// decides that itself.
+fn retire_upgraded(
+    state: &Arc<SharedState>,
+    handle: &AdapterHandle,
+    name: &str,
+    live: &mut LiveConnection,
+) -> bool {
+    if live.retiring {
+        return true;
+    }
+    if live.adopting || live.cmd_tx.is_closed() {
+        return false;
+    }
+    let Some(socket) = outdated_host(state, name, live) else {
+        return false;
+    };
+    tracing::info!(adapter = %name, generation = live.generation, "retiring an adapter host whose adapter was upgraded or redeclared");
+    live.retiring = true;
+    lock_retiring(&handle.retiring).insert(live.generation, live.cmd_tx.clone());
+    crate::drain::retire(state, name.to_string(), live.generation, socket);
+    true
+}
+
+/// The socket of the host behind `live`, when `name` is now declared with another
+/// command, or the program its command starts was replaced after that host started.
+fn outdated_host(state: &SharedState, name: &str, live: &LiveConnection) -> Option<PathBuf> {
+    let acks = state.adapters.host_acks.get(name, live.generation)?;
+    let declared = state.adapter_command(name)?;
+    let outdated = declared != live.command
+        || shell_words::split(&declared).is_ok_and(|command| {
+            crate::adapter_upgrade::runs_an_older_adapter(&command, acks.socket())
+        });
+    outdated.then(|| acks.socket().to_path_buf())
 }
 
 /// Puts a connection to an adapter host that outlived the previous daemon
@@ -607,7 +673,8 @@ pub(crate) async fn adopt(
         sessions: held.into_iter().collect(),
     });
     tracing::info!(adapter = %name, generation, "adopting a running adapter host");
-    let adopted = bring_up(state, &mut slot, name.to_string(), generation, run).await;
+    let command = state.adapter_command(name).unwrap_or_default();
+    let adopted = bring_up(state, &mut slot, name.to_string(), generation, command, run).await;
     if adopted.is_err() {
         *lock_held(&handle.held) = None;
     } else if let Some(live) = slot.as_mut() {
@@ -623,6 +690,7 @@ async fn bring_up(
     slot: &mut Option<LiveConnection>,
     resolved: String,
     generation: u64,
+    command: String,
     run: impl FnOnce(AdapterCtx) -> BoxFuture<'static, Result<()>> + Send + 'static,
 ) -> Result<mpsc::UnboundedSender<DaemonCommand>, AdapterError> {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -630,6 +698,7 @@ async fn bring_up(
     let ctx = AdapterCtx {
         name: resolved.clone(),
         generation,
+        command: command.clone(),
         cmd_rx,
         state: state.clone(),
         ready: ready.clone(),
@@ -654,8 +723,7 @@ async fn bring_up(
         // Before the cleanup: a bring-up waiter holds the connection lock that
         // `clear_connection` needs. A no-op once the connection came up.
         ready.fail(exit.to_string());
-        #[cfg(any(test, feature = "testing"))]
-        state_for_task.fixture_connection_end.hold().await;
+        state_for_task.fixtures.hold_connection_end().await;
 
         // Only this generation's sessions: a replacement connection may already have taken over.
         let ending = state_for_task.adapters.hold(&name, generation);
@@ -679,6 +747,7 @@ async fn bring_up(
     // this bring-up rather than starting a second one.
     *slot = Some(LiveConnection {
         generation,
+        command,
         cmd_tx: cmd_tx.clone(),
         retiring: false,
         adopting: false,
@@ -765,7 +834,7 @@ async fn end_adapter_sessions(
                 entry.errored = true;
                 // The task driving the turn is parked on the dead connection and never
                 // reaches its own ending, so this one lowers the count.
-                let settled = crate::turn_end::settle_locked(state, id, entry, &message);
+                let settled = crate::turn_signal::lost_locked(state, id, entry, &message);
                 // The turn task outlives its ACP session, so the open sender would route every
                 // later prompt into the dead one; dropping it lets the next prompt rebind.
                 entry.prompt_tx = None;
@@ -791,7 +860,7 @@ async fn end_adapter_sessions(
     } in affected
     {
         crate::air_tasks::settle_abandoned(state, &session_id, &transcript, abandoned_calls).await;
-        crate::turn_end::finish(state, &session_id, &transcript, settled, headline, stderr).await;
+        crate::turn_signal::lost(state, &session_id, &transcript, settled, headline, stderr).await;
         // The daemon session survives with its transcript and id; the reason says it was not
         // deleted.
         state.emit_lifecycle(Lifecycle::SessionClosed {

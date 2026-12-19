@@ -1,0 +1,17 @@
+---
+source: crates/uniji-opencode/tests/media.rs
+---
+[
+  [
+    "ses_1",
+    {
+      "text": "look",
+      "files": [
+        {
+          "uri": "data:image/png;base64,iVBORw0K",
+          "name": "image-1.png"
+        }
+      ]
+    }
+  ]
+]

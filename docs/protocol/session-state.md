@@ -8,9 +8,9 @@ list current.
 The methods that create, read and change sessions are in
 [session-setup.md](./session-setup.md).
 
-## The summary
+## The row
 
-A `SessionInfo` is ACP's
+A session's **row** is ACP's
 [`SessionInfo`](https://agentclientprotocol.com/protocol/v2/session-list), the
 entry of a `session/list` result. ACP's members sit at its root, and Uniji's in
 one object under `_meta["sh.uniji/session"]`. Another key under `_meta` is a
@@ -74,43 +74,40 @@ Uniji's own members, in the object under `_meta["sh.uniji/session"]`
 ([extensibility.md](./extensibility.md)). A client reads that key and ignores
 any other key of `_meta`:
 
-| Field | Type | Meaning |
-| --- | --- | --- |
-| `agent` | string | The name of the agent the session runs on |
-| `createdAt` | integer | When the session was minted, in Unix epoch milliseconds |
-| `state` | string, absent only on a pushed row whose server does not know a bound session's turn state | The [session state](#state), as [Where a client reads it](#where-a-client-reads-it) has it |
-| `lastError` | string or null | Why the session's most recent turn failed |
-| `headline` | string or null | What the session is doing, in one phrase ([Headline](#headline)) |
-| `capabilities` | object | What a client may send to this session over its turn and its history right now ([Capabilities](#capabilities)) |
-| `promptCapabilities` | object | ACP v2's [`PromptCapabilities`](https://agentclientprotocol.com/protocol/v2/initialization#session-prompt-capabilities): which content blocks a `session/prompt` may carry |
-| `archivedAt` | integer or null | When the session was archived, in Unix epoch milliseconds; `null` while it is active ([session-setup.md](./session-setup.md#archiving-a-session)) |
-| `usage` | object or null | How full the session's context window is ([Usage](#usage)) |
-| `account` | string or null | The `accountId` of the account the session runs under, on a server that advertises `accounts` ([accounts.md](./accounts.md)) |
-| `settings` | array or null | The current value of each of the session's config options ([Settings](#settings)) |
-| `checkout` | object or null | The git checkout `cwd` is in ([Checkout](#checkout)) |
-| `lastPromptAt` | integer or null | When a person last sent the session a prompt, in Unix epoch milliseconds |
-| `turnStartedAt` | integer or null | When the running turn started, in Unix epoch milliseconds; `null` while no turn runs |
-| `agentSessionId` | string or null | The id the agent itself gives the ACP session behind this one |
-| `background` | integer, absent when unknown | How much of the session's work is still live in the background ([Background and unread](#background-and-unread)) |
-| `unreadSince` | integer, absent when read | The earliest turn end no client has read, in Unix epoch milliseconds ([Background and unread](#background-and-unread)) |
-| `mark` | string, absent when `default` | Where a person keeps the session in the list: `pinned` or `parked` ([Mark](#mark)) |
-| `needsUser` | string, absent when nobody is awaited | What the agent says a person has to do before anything moves ([Background and unread](#background-and-unread)) |
-| `unattended` | boolean, absent when false | The session was started unattended ([Unattended](#unattended)) |
-| `parent` | string, absent when none | The id of the session whose agent started this one ([Parent](#parent)) |
-| `subagent` | boolean, absent when false | The session is an agent's own sub-agent ([Sub-agent](#sub-agent)) |
+| `sh.uniji/session` | Type | Default | Limit | |
+| --- | --- | --- | --- | --- |
+| `agent` | string | required | | The name of the agent the session runs on |
+| `createdAt` | integer | required | epoch milliseconds | When the session was minted |
+| `state` | string | absent only on a pushed row whose server does not know a bound session's turn state, read by the [merge table](#merging-a-pushed-row) | | The [session state](#state), as [Where a client reads it](#where-a-client-reads-it) has it |
+| `lastError` | string or null | required | | Why the session's most recent turn failed |
+| `headline` | string or null | required | | What the session is doing, in one phrase ([Headline](#headline)) |
+| `capabilities` | object | required; an absent member is unsupported | | What a client may send to this session over its turn and its history right now ([Capabilities](#capabilities)) |
+| `promptCapabilities` | object | required; an absent member is not granted | | ACP v2's [`PromptCapabilities`](https://agentclientprotocol.com/protocol/v2/initialization#session-prompt-capabilities): which content blocks a `session/prompt` may carry |
+| `archivedAt` | integer or null | required | epoch milliseconds | When the session was archived; `null` while it is active ([session-setup.md](./session-setup.md#archiving-a-session)) |
+| `usage` | object or null | required | | How full the session's context window is ([Usage](#usage)) |
+| `account` | string or null | required | | The `accountId` of the account the session runs under, on a server that advertises `accounts` ([accounts.md](./accounts.md)) |
+| `settings` | array or null | required | | The current value of each of the session's config options ([Settings](#settings)) |
+| `checkout` | object or null | required | | The git checkout `cwd` is in ([Checkout](#checkout)) |
+| `lastPromptAt` | integer or null | required | epoch milliseconds | When a person last sent the session a prompt |
+| `turnStartedAt` | integer or null | required | epoch milliseconds | When the running turn started; `null` while no turn runs |
+| `agentSessionId` | string or null | required | | The id the agent itself gives the ACP session behind this one |
+| `background` | integer | absent: unknown | 0 or more | How much of the session's work is still live in the background ([Background and unread](#background-and-unread)) |
+| `backgroundPaused` | integer | absent: none is paused | at most `background` | How much of `background` is paused ([Background and unread](#background-and-unread)) |
+| `unreadSince` | integer | absent: read | epoch milliseconds | The earliest turn end no client has read ([Background and unread](#background-and-unread)) |
+| `mark` | string | absent: `default` | `pinned`, `parked` | Where a person keeps the session in the list ([Mark](#mark)) |
+| `needsUser` | string | absent: nobody is awaited | | What the agent says a person has to do before anything moves ([Background and unread](#background-and-unread)) |
+| `unattended` | boolean | absent: `false` | | The session was started unattended ([Unattended](#unattended)) |
+| `parent` | string | absent: none | | The id of the session whose agent started this one ([Parent](#parent)) |
+| `subagent` | boolean | absent: `false` | | The session is an agent's own sub-agent ([Sub-agent](#sub-agent)) |
 
 Every timestamp Uniji defines is Unix epoch milliseconds. `updatedAt` is ACP's,
 and carries ACP's format.
 
-A server MUST emit every field but `updatedAt`, `archived`, `background`,
-`unreadSince`, `mark`, `needsUser`, `unattended`, `parent`, `subagent` and a
-pushed row's `state`, sending `null`
-for an optional field with no value rather than omitting it, and MUST omit
-`updatedAt` for a session that has recorded no entry. A client MUST read an absent
-field that may be `null` as `null`, an absent `mark` as `default`, an absent `unattended` as false, an absent `parent` as none, an absent `subagent` as false, an absent member of `capabilities` as unsupported and
-an absent member of `promptCapabilities` as not granted, as ACP reads an absent
-capability. It reads a pushed row's absent `state` by the
-[merge table](#merging-a-pushed-row). No other field has a reading when absent
+A server MUST emit every member the Default column marks required, sending
+`null` for one with no value rather than omitting it, and MUST omit `updatedAt`
+for a session that has recorded no entry. A client reads an absent member as
+its Default says, a required one that may be `null` as `null`, as ACP reads an
+absent capability. No other member has a reading when absent
 ([Decoding](#decoding)).
 
 - **`agent`** is how a client tells which agent a session is on. A client MUST
@@ -175,6 +172,13 @@ reading, held on the row:
   session's own topic, `used`, `size` and `cost` as ACP has them and
   `measuredAt` under the update's `_meta["sh.uniji/usage"]`
   ([subscriptions.md](./subscriptions.md#sequence-numbers)).
+- A server MUST send both `used` and `size` in every `usage_update`, as integers.
+  ACP lets either be omitted or `null` as a patch; a client of this protocol
+  MAY rely on both being present.
+
+| `sh.uniji/usage` | Type | Default | Limit |
+| --- | --- | --- | --- |
+| `measuredAt` | integer | required | epoch milliseconds |
 
 ### Capabilities
 
@@ -264,7 +268,7 @@ fall back to the last component of `cwd`.
 
 ### Background and unread
 
-Three facts say whether an `idle` session has anything left for a person. All
+Four facts say whether an `idle` session has anything left for a person. All
 are Uniji's: ACP has no read state, and carries background work as a
 `background` list of items on `state_update`, not as a count on the session's
 row. None changes `state`, which keeps ACP's meaning of
@@ -282,6 +286,12 @@ reports `idle`.
   server that cannot observe background work omits the member, and an
   archived session carries none. A client MUST read an absent `background`
   as unknown, not as `0`.
+- **`backgroundPaused`** is how many of `background` are paused. A server MUST
+  NOT report it above `background`, and omits it when none is paused or
+  `background` is absent; a client reads it absent as `0`. A client MUST read
+  the paused share from it and the running share as `background` less it,
+  never by counting `paused` calls in a transcript, which a client reading a
+  page of it cannot see whole.
 - **`unreadSince`** is the earliest turn end no client has read. The server
   holds it, so every client reads the same value, and
   `_sh.uniji/session/mark_read` clears it
@@ -419,7 +429,7 @@ busy state until a known one arrives, as ACP requires
 | `_sh.uniji/asleep` | Uniji | no | No agent, and nothing went wrong: restored after a server restart without its agent and never prompted, or released by `session/close` or `session/archive`. The next prompt binds one |
 | `_sh.uniji/lost` | Uniji | no | No agent, because the connection to the session's agent ended under it. The next prompt binds one |
 
-A server MUST derive `state` from live state each time it builds a summary,
+A server MUST derive `state` from live state each time it builds a row,
 never from a stored copy, taking the first rule that holds:
 
 1. the connection to the session's agent ended under it, and it has not been
@@ -549,7 +559,7 @@ The value set is open, as ACP's is. A server MUST send one of the five values
 above unless it has one of its own to report, which it spells beginning with
 `_`; any other value is reserved for later versions of this page or of ACP.
 
-A summary with no `sessionId`, `title` or `_meta["sh.uniji/session"]`, or with no
+A row with no `sessionId`, `title` or `_meta["sh.uniji/session"]`, or with no
 `agent`, `createdAt`, `capabilities` or `promptCapabilities`
 there, is malformed, and so is a `session/list` row with no `state`.
 A client that receives a value it does not know, a bare `asleep` or `lost`
@@ -608,6 +618,11 @@ is the client's layout. It is a fact, not a sentence, and is not ranked against
   "_meta": {"sh.uniji/seq": {"seq": 42, "topic": "sessions"}}
 }}
 ```
+
+| `_sh.uniji/session/changed` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `session` | params | [`SessionInfo`](#the-row) | required | |
+| `_meta["sh.uniji/seq"]` | params | object | required | [subscriptions.md](./subscriptions.md#sequence-numbers) |
 
 `_sh.uniji/session/changed` carries one session's **whole** `SessionInfo` as
 it stands now, on the `sessions` topic, its turn state included
@@ -685,6 +700,11 @@ counterpart: an agent's connection ending is outside the protocol it speaks.
   "_meta": {"sh.uniji/seq": {"seq": 44, "topic": "sessions"}}
 }}
 ```
+
+| `_sh.uniji/session/deleted` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | |
+| `_meta["sh.uniji/seq"]` | params | object | required | [subscriptions.md](./subscriptions.md#sequence-numbers) |
 
 A server publishes one `_sh.uniji/session/deleted` when a session leaves its list
 for good ([session-setup.md](./session-setup.md#deleting-a-session)), after

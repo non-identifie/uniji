@@ -25,8 +25,8 @@ use uniji_server::snapshot::SnapshotHold;
 
 use crate::acp::DaemonSink;
 use crate::air_subagents::SubagentEnd;
+use crate::session_file::{SessionHeader, Transcript, now_ms, record_entry};
 use crate::state::{SessionEntry, SharedState};
-use crate::transcript::{SessionHeader, Transcript, now_ms, record_entry};
 
 #[derive(Clone)]
 pub(crate) struct Child {
@@ -221,7 +221,7 @@ pub(crate) async fn spawn(
         .unwrap_or("Sub-agent")
         .to_string();
     let created_at = now_ms();
-    let written = crate::transcript::persist_header(
+    let written = crate::session_file::persist_header(
         state,
         &SessionHeader {
             version: crate::stored::FORMAT_VERSION,
@@ -243,12 +243,12 @@ pub(crate) async fn spawn(
         },
     )
     .await;
-    if !written && state.sessions_dir.is_dir() {
+    if !written && state.persistence.required(&state.sessions_dir) {
         tracing::warn!(session_id = %id, "could not write a sub-agent's header; serving it unkept");
     }
     let path = state
         .sessions_dir
-        .join(crate::transcript::transcript_file_name(&id));
+        .join(crate::session_file::transcript_file_name(&id));
     let transcript = Arc::new(if written {
         Transcript::persisted(path, Vec::new())
     } else {
@@ -468,6 +468,7 @@ async fn summary_of(
             turn_started_at: None,
             agent_session_id: Some(child.agent_id.clone()),
             background: None,
+            background_paused: None,
             unread_since: None,
             mark: SessionMark::Unmarked,
             needs_user: None,
@@ -503,7 +504,7 @@ pub(crate) fn state_of(
 }
 
 /// Built and sent under the session list the caller holds, for the reason
-/// [`crate::ipc::publish_session_changed`] gives.
+/// [`crate::session_view::publish_session_changed`] gives.
 pub(crate) async fn publish_children_locked(
     state: &SharedState,
     sessions: &HashMap<SessionId, SessionEntry>,
@@ -628,6 +629,7 @@ pub(crate) async fn open(
     drop(transcript);
     drop(sessions);
     Ok(OpenSessionResponse {
+        cursors: Vec::new(),
         session_id: params.session_id,
         transcript: page.entries,
         pending_permissions,

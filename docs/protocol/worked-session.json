@@ -1,0 +1,840 @@
+[
+  {
+    "from": "client",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "initialize",
+      "params": {
+        "protocolVersion": 2,
+        "info": {
+          "name": "example-client",
+          "version": "0.4.0"
+        },
+        "_meta": {
+          "sh.uniji/initialize": {
+            "version": "0.1.1"
+          }
+        }
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "result": {
+        "protocolVersion": 2,
+        "info": {
+          "name": "example-server",
+          "version": "0.4.0"
+        },
+        "capabilities": {
+          "session": {
+            "prompt": {
+              "image": {},
+              "embeddedContext": {}
+            }
+          },
+          "_meta": {
+            "sh.uniji/agents": [
+              {
+                "name": "agent-a",
+                "command": "agent-a-acp"
+              }
+            ],
+            "sh.uniji/subscriptions": {
+              "topics": [
+                "sessions"
+              ]
+            }
+          }
+        },
+        "_meta": {
+          "sh.uniji/initialize": {
+            "version": "0.1.1"
+          }
+        }
+      }
+    }
+  },
+  {
+    "from": "client",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "method": "session/new",
+      "params": {
+        "cwd": "/home/someone/project"
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "_sh.uniji/session/changed",
+      "params": {
+        "session": {
+          "sessionId": "sess_7f3a",
+          "title": "New session",
+          "cwd": "/home/someone/project",
+          "_meta": {
+            "sh.uniji/session": {
+              "agent": "agent-a",
+              "createdAt": 1797235201000,
+              "lastError": null,
+              "headline": null,
+              "capabilities": {
+                "cancel": {}
+              },
+              "promptCapabilities": {
+                "image": {},
+                "embeddedContext": {}
+              },
+              "archivedAt": null,
+              "usage": null,
+              "account": null,
+              "settings": null,
+              "checkout": null,
+              "lastPromptAt": null,
+              "turnStartedAt": null,
+              "agentSessionId": "a91c"
+            }
+          }
+        },
+        "_meta": {
+          "sh.uniji/seq": {
+            "seq": 1,
+            "topic": "sessions"
+          }
+        }
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "result": {
+        "sessionId": "sess_7f3a"
+      }
+    }
+  },
+  {
+    "from": "client",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "method": "session/prompt",
+      "params": {
+        "sessionId": "sess_7f3a",
+        "prompt": [
+          {
+            "type": "text",
+            "text": "Add a --verbose flag to the CLI."
+          }
+        ]
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "_sh.uniji/session/changed",
+      "params": {
+        "session": {
+          "sessionId": "sess_7f3a",
+          "title": "Add a verbose flag",
+          "cwd": "/home/someone/project",
+          "_meta": {
+            "sh.uniji/session": {
+              "agent": "agent-a",
+              "createdAt": 1797235201000,
+              "lastError": null,
+              "headline": null,
+              "capabilities": {
+                "cancel": {}
+              },
+              "promptCapabilities": {
+                "image": {},
+                "embeddedContext": {}
+              },
+              "archivedAt": null,
+              "usage": null,
+              "account": null,
+              "settings": null,
+              "checkout": null,
+              "lastPromptAt": 1797235260000,
+              "turnStartedAt": 1797235260000,
+              "agentSessionId": "a91c",
+              "state": "running"
+            }
+          }
+        },
+        "_meta": {
+          "sh.uniji/seq": {
+            "seq": 2,
+            "topic": "sessions"
+          }
+        }
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "sess_7f3a",
+        "update": {
+          "sessionUpdate": "state_update",
+          "state": "running"
+        }
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "sess_7f3a",
+        "update": {
+          "sessionUpdate": "user_message",
+          "messageId": "msg_1",
+          "content": [
+            {
+              "type": "text",
+              "text": "Add a --verbose flag to the CLI."
+            }
+          ]
+        },
+        "_meta": {
+          "sh.uniji/seq": {
+            "seq": 1,
+            "topic": "session:sess_7f3a"
+          },
+          "sh.uniji/entry": {
+            "id": 1,
+            "op": "add",
+            "turn": 0,
+            "recordedAt": 1797235260020,
+            "updatedAt": 0
+          }
+        }
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "result": {
+        "messageId": "msg_1"
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "sess_7f3a",
+        "update": {
+          "sessionUpdate": "agent_message",
+          "messageId": "msg_2",
+          "content": [
+            {
+              "type": "text",
+              "text": "I'll add the flag"
+            }
+          ]
+        },
+        "_meta": {
+          "sh.uniji/seq": {
+            "seq": 2,
+            "topic": "session:sess_7f3a"
+          },
+          "sh.uniji/entry": {
+            "id": 2,
+            "op": "add",
+            "turn": 0,
+            "recordedAt": 1797235262100,
+            "updatedAt": 0
+          }
+        }
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "sess_7f3a",
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "messageId": "msg_2",
+          "content": {
+            "type": "text",
+            "text": " in src/cli.rs."
+          }
+        },
+        "_meta": {
+          "sh.uniji/seq": {
+            "seq": 3,
+            "topic": "session:sess_7f3a"
+          },
+          "sh.uniji/entry": {
+            "id": 2,
+            "op": "append",
+            "at": 1797235262300
+          }
+        }
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "sess_7f3a",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_1",
+          "title": "Edit src/cli.rs",
+          "kind": "edit",
+          "status": "pending",
+          "locations": [
+            {
+              "path": "/home/someone/project/src/cli.rs"
+            }
+          ]
+        },
+        "_meta": {
+          "sh.uniji/seq": {
+            "seq": 4,
+            "topic": "session:sess_7f3a"
+          },
+          "sh.uniji/entry": {
+            "id": 3,
+            "op": "add",
+            "turn": 0,
+            "recordedAt": 1797235264000,
+            "updatedAt": 0
+          }
+        }
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "sess_7f3a",
+        "update": {
+          "sessionUpdate": "_sh.uniji/permission",
+          "permissionId": "sess_7f3a/perm-1",
+          "title": "Edit src/cli.rs",
+          "subject": {
+            "type": "tool_call",
+            "toolCall": {
+              "toolCallId": "call_1",
+              "title": "Edit src/cli.rs",
+              "kind": "edit",
+              "status": "pending",
+              "locations": [
+                {
+                  "path": "/home/someone/project/src/cli.rs"
+                }
+              ]
+            }
+          },
+          "options": [
+            {
+              "optionId": "allow",
+              "name": "Allow",
+              "kind": "allow_once"
+            },
+            {
+              "optionId": "reject",
+              "name": "Reject",
+              "kind": "reject_once"
+            }
+          ],
+          "requestedAt": 1797235264000
+        },
+        "_meta": {
+          "sh.uniji/seq": {
+            "seq": 5,
+            "topic": "session:sess_7f3a"
+          },
+          "sh.uniji/entry": {
+            "id": 4,
+            "op": "add",
+            "turn": 0,
+            "recordedAt": 1797235264000,
+            "updatedAt": 0
+          }
+        }
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "_sh.uniji/permission/requested",
+      "params": {
+        "sessionId": "sess_7f3a",
+        "permissionId": "sess_7f3a/perm-1",
+        "title": "Edit src/cli.rs",
+        "subject": {
+          "type": "tool_call",
+          "toolCall": {
+            "toolCallId": "call_1",
+            "title": "Edit src/cli.rs",
+            "kind": "edit",
+            "status": "pending",
+            "locations": [
+              {
+                "path": "/home/someone/project/src/cli.rs"
+              }
+            ]
+          }
+        },
+        "options": [
+          {
+            "optionId": "allow",
+            "name": "Allow",
+            "kind": "allow_once"
+          },
+          {
+            "optionId": "reject",
+            "name": "Reject",
+            "kind": "reject_once"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "_sh.uniji/session/changed",
+      "params": {
+        "session": {
+          "sessionId": "sess_7f3a",
+          "title": "Add a verbose flag",
+          "cwd": "/home/someone/project",
+          "updatedAt": "2026-12-14T08:01:04.000Z",
+          "_meta": {
+            "sh.uniji/session": {
+              "agent": "agent-a",
+              "createdAt": 1797235201000,
+              "lastError": null,
+              "headline": "Edit src/cli.rs",
+              "capabilities": {
+                "cancel": {}
+              },
+              "promptCapabilities": {
+                "image": {},
+                "embeddedContext": {}
+              },
+              "archivedAt": null,
+              "usage": null,
+              "account": null,
+              "settings": null,
+              "checkout": null,
+              "lastPromptAt": 1797235260000,
+              "turnStartedAt": 1797235260000,
+              "agentSessionId": "a91c",
+              "state": "requires_action"
+            }
+          }
+        },
+        "_meta": {
+          "sh.uniji/seq": {
+            "seq": 3,
+            "topic": "sessions"
+          }
+        }
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": "q1",
+      "method": "session/request_permission",
+      "params": {
+        "sessionId": "sess_7f3a",
+        "title": "Edit src/cli.rs",
+        "subject": {
+          "type": "tool_call",
+          "toolCall": {
+            "toolCallId": "call_1",
+            "title": "Edit src/cli.rs",
+            "kind": "edit",
+            "status": "pending",
+            "locations": [
+              {
+                "path": "/home/someone/project/src/cli.rs"
+              }
+            ]
+          }
+        },
+        "options": [
+          {
+            "optionId": "allow",
+            "name": "Allow",
+            "kind": "allow_once"
+          },
+          {
+            "optionId": "reject",
+            "name": "Reject",
+            "kind": "reject_once"
+          }
+        ],
+        "_meta": {
+          "sh.uniji/permission": {
+            "permissionId": "sess_7f3a/perm-1"
+          }
+        }
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "sess_7f3a",
+        "update": {
+          "sessionUpdate": "state_update",
+          "state": "requires_action"
+        }
+      }
+    }
+  },
+  {
+    "from": "client",
+    "frame": {
+      "jsonrpc": "2.0",
+      "id": "q1",
+      "result": {
+        "outcome": {
+          "outcome": "selected",
+          "optionId": "allow"
+        }
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "_sh.uniji/permission/resolved",
+      "params": {
+        "sessionId": "sess_7f3a",
+        "permissionId": "sess_7f3a/perm-1",
+        "outcome": {
+          "outcome": "selected",
+          "optionId": "allow"
+        }
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "sess_7f3a",
+        "update": {
+          "sessionUpdate": "state_update",
+          "state": "running"
+        }
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "_sh.uniji/session/changed",
+      "params": {
+        "session": {
+          "sessionId": "sess_7f3a",
+          "title": "Add a verbose flag",
+          "cwd": "/home/someone/project",
+          "updatedAt": "2026-12-14T08:01:04.000Z",
+          "_meta": {
+            "sh.uniji/session": {
+              "agent": "agent-a",
+              "createdAt": 1797235201000,
+              "lastError": null,
+              "headline": "Edit src/cli.rs",
+              "capabilities": {
+                "cancel": {}
+              },
+              "promptCapabilities": {
+                "image": {},
+                "embeddedContext": {}
+              },
+              "archivedAt": null,
+              "usage": null,
+              "account": null,
+              "settings": null,
+              "checkout": null,
+              "lastPromptAt": 1797235260000,
+              "turnStartedAt": 1797235260000,
+              "agentSessionId": "a91c",
+              "state": "running"
+            }
+          }
+        },
+        "_meta": {
+          "sh.uniji/seq": {
+            "seq": 4,
+            "topic": "sessions"
+          }
+        }
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "sess_7f3a",
+        "update": {
+          "sessionUpdate": "_sh.uniji/permission",
+          "permissionId": "sess_7f3a/perm-1",
+          "outcome": {
+            "outcome": "selected",
+            "optionId": "allow"
+          },
+          "decidedAt": 1797235273000
+        },
+        "_meta": {
+          "sh.uniji/seq": {
+            "seq": 6,
+            "topic": "session:sess_7f3a"
+          },
+          "sh.uniji/entry": {
+            "id": 4,
+            "op": "patch",
+            "at": 1797235273000
+          }
+        }
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "sess_7f3a",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_1",
+          "status": "in_progress"
+        },
+        "_meta": {
+          "sh.uniji/seq": {
+            "seq": 7,
+            "topic": "session:sess_7f3a"
+          },
+          "sh.uniji/entry": {
+            "id": 3,
+            "op": "patch",
+            "at": 1797235273100
+          }
+        }
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "sess_7f3a",
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call_1",
+          "status": "completed",
+          "content": [
+            {
+              "type": "diff",
+              "changes": [
+                {
+                  "operation": "modify",
+                  "path": "/home/someone/project/src/cli.rs"
+                }
+              ],
+              "patch": {
+                "format": "git_patch",
+                "text": "diff --git /home/someone/project/src/cli.rs /home/someone/project/src/cli.rs\n--- /home/someone/project/src/cli.rs\n+++ /home/someone/project/src/cli.rs\n@@ -12,2 +12,4 @@\n     #[arg(long)]\n     quiet: bool,\n+    #[arg(long)]\n+    verbose: bool,\n"
+              }
+            }
+          ]
+        },
+        "_meta": {
+          "sh.uniji/seq": {
+            "seq": 8,
+            "topic": "session:sess_7f3a"
+          },
+          "sh.uniji/entry": {
+            "id": 3,
+            "op": "patch",
+            "at": 1797235273800
+          }
+        }
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "sess_7f3a",
+        "update": {
+          "sessionUpdate": "agent_message",
+          "messageId": "msg_3",
+          "content": [
+            {
+              "type": "text",
+              "text": "Added `--verbose` beside `--quiet`."
+            }
+          ]
+        },
+        "_meta": {
+          "sh.uniji/seq": {
+            "seq": 9,
+            "topic": "session:sess_7f3a"
+          },
+          "sh.uniji/entry": {
+            "id": 5,
+            "op": "add",
+            "turn": 0,
+            "recordedAt": 1797235275500,
+            "updatedAt": 0
+          }
+        }
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "sess_7f3a",
+        "update": {
+          "sessionUpdate": "_sh.uniji/turn_end",
+          "stopReason": "end_turn"
+        },
+        "_meta": {
+          "sh.uniji/seq": {
+            "seq": 10,
+            "topic": "session:sess_7f3a"
+          },
+          "sh.uniji/entry": {
+            "id": 6,
+            "op": "add",
+            "turn": 0,
+            "recordedAt": 1797235275550,
+            "updatedAt": 0
+          }
+        }
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "session/update",
+      "params": {
+        "sessionId": "sess_7f3a",
+        "update": {
+          "sessionUpdate": "state_update",
+          "state": "idle",
+          "stopReason": "end_turn"
+        }
+      }
+    }
+  },
+  {
+    "from": "server",
+    "frame": {
+      "jsonrpc": "2.0",
+      "method": "_sh.uniji/session/changed",
+      "params": {
+        "session": {
+          "sessionId": "sess_7f3a",
+          "title": "Add a verbose flag",
+          "cwd": "/home/someone/project",
+          "updatedAt": "2026-12-14T08:01:15.550Z",
+          "_meta": {
+            "sh.uniji/session": {
+              "agent": "agent-a",
+              "createdAt": 1797235201000,
+              "lastError": null,
+              "headline": "Added `--verbose` beside `--quiet`.",
+              "capabilities": {
+                "cancel": {}
+              },
+              "promptCapabilities": {
+                "image": {},
+                "embeddedContext": {}
+              },
+              "archivedAt": null,
+              "usage": null,
+              "account": null,
+              "settings": null,
+              "checkout": null,
+              "lastPromptAt": 1797235260000,
+              "turnStartedAt": null,
+              "agentSessionId": "a91c",
+              "state": "idle"
+            }
+          }
+        },
+        "_meta": {
+          "sh.uniji/seq": {
+            "seq": 5,
+            "topic": "sessions"
+          }
+        }
+      }
+    }
+  }
+]

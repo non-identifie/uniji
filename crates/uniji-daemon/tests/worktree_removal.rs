@@ -577,6 +577,60 @@ async fn a_session_sharing_a_removed_tree_rebuilds_it_at_its_next_prompt() {
     );
 }
 
+#[tokio::test]
+async fn a_session_sharing_a_tree_rebuilt_without_its_snapshot_is_told() {
+    let session = worktree_session().await;
+    git(
+        &session.tree,
+        &["commit", "-q", "--allow-empty", "-m", "session work"],
+    );
+    let sharer = handle_request(
+        ClientRequest::NewSession(NewSessionRequest {
+            cwd: Some(session.tree.clone()),
+            ..NewSessionRequest::default()
+        }),
+        &session.state,
+    )
+    .await
+    .expect("a second session runs there, as a fork does");
+    let sharer = sharer["sessionId"].as_str().expect("an id").to_owned();
+    archive(&session.state, &session.id).await;
+    archive(&session.state, &sharer).await;
+    assert!(!session.tree.exists());
+    let empty_tree = git(&session.root, &["rev-parse", "HEAD^{tree}"]);
+    let unrelated_base = git(&session.root, &["commit-tree", &empty_tree, "-m", "base"]);
+    let snapshot = git(
+        &session.root,
+        &[
+            "commit-tree",
+            &empty_tree,
+            "-p",
+            &unrelated_base,
+            "-m",
+            "work",
+        ],
+    );
+    let kept_on = archive_ref(&session.id);
+    git(&session.root, &["update-ref", &kept_on, &snapshot]);
+
+    resume(&session.state, &sharer).await;
+    prompt(&session.state, &sharer).await;
+
+    assert!(session.tree.exists(), "the sharer's cwd is back");
+    let transcript = session.state.sessions.lock().await[&sharer]
+        .transcript
+        .clone();
+    let told = transcript.lock().await.iter().any(|entry| {
+        matches!(&entry.body, uniji_protocol::entry::EntryBody::Error(error)
+            if error.code.as_deref() == Some(uniji_protocol::entry::WORKTREE_UNRESTORED)
+                && error.message.contains(&kept_on))
+    });
+    assert!(
+        told,
+        "the sharer's turn names where the owner's changes are kept"
+    );
+}
+
 fn read(path: &Path) -> String {
     std::fs::read_to_string(path).expect("reads")
 }
@@ -789,7 +843,7 @@ async fn a_conflicting_snapshot_is_kept_and_holds_off_the_next_removal() {
 /// guards only: every test's sweep queues on one process-wide lock.
 async fn archive_interrupted(session: &Session, meanwhile: impl FnOnce(&Path)) {
     let state = &session.state;
-    state.fixture_removal_held.arm();
+    state.fixtures.removal_held.arm();
     handle_request(
         ClientRequest::Archive(ArchiveSessionRequest::new(session.id.clone())),
         state,
@@ -797,7 +851,7 @@ async fn archive_interrupted(session: &Session, meanwhile: impl FnOnce(&Path)) {
     .await
     .expect("archives");
     tokio::time::timeout(std::time::Duration::from_secs(300), async {
-        while !state.fixture_removal_held.reached() {
+        while !state.fixtures.removal_held.reached() {
             if let Some(kept) = kept(state, &session.id).await {
                 panic!("kept before the removal: {kept}");
             }
@@ -807,7 +861,7 @@ async fn archive_interrupted(session: &Session, meanwhile: impl FnOnce(&Path)) {
     .await
     .expect("the sweep reaches the removal");
     meanwhile(&session.tree);
-    state.fixture_removal_held.release();
+    state.fixtures.removal_held.release();
 }
 
 async fn wait_until_kept(session: &Session) {
@@ -1134,7 +1188,8 @@ async fn a_removal_a_restart_cut_short_is_finished_without_a_second_snapshot() {
     write(&session.tree.join("target/debug/out"), "build output");
     session
         .state
-        .fixture_removal_cut_short
+        .fixtures
+        .removal_cut_short
         .store(true, std::sync::atomic::Ordering::SeqCst);
     archive(&session.state, &session.id).await;
     let snapshot = git(&session.root, &["rev-parse", &archive_ref(&session.id)]);

@@ -5,21 +5,25 @@
 
 use super::*;
 
-const MIN_PUSHES: usize = 31;
+const MIN_PUSHES: usize = 32;
 
 /// The pushes `subscriptions.md` tables as carrying no `seq`.
 const LIVE_ONLY: &[&str] = &[
+    "push._sh.uniji-backend-changed",
     "push._sh.uniji-elicitation-requested",
+    "push._sh.uniji-elicitation-requested.url",
     "push._sh.uniji-elicitation-resolved",
     "push._sh.uniji-permission-requested",
     "push._sh.uniji-permission-resolved",
     "push._sh.uniji-server-stopping",
     "push._sh.uniji-session-transcript_replaced",
     "push.session-update.available-commands-update",
+    "push.session-update.cursor-update",
     "push.session-update.notice",
     "push.session-update.plan-removed",
     "push.session-update.prompt-suggestions-update",
     "push.session-update.replay-complete",
+    "push.session-update.session-rewound",
     "push.session-update.state-update",
     "push.session-update.usage-update",
 ];
@@ -119,8 +123,11 @@ fn stamps(frame: &Value) -> Vec<String> {
 
 fn sequencing_problem(name: &str, frame: &Value) -> Option<String> {
     let event = event_of(frame);
-    let sequenced =
-        event.is_recorded() || matches!(event.topic(), Some(Topic::Sessions | Topic::Accounts));
+    let sequenced = event.is_recorded()
+        || matches!(
+            event.topic(),
+            Some(Topic::Sessions | Topic::Accounts | Topic::Auth)
+        );
     let expected = if sequenced {
         SEQ_MEMBERS
             .map(|member| format!("{SEQ_HOME}/{member}"))

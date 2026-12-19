@@ -12,7 +12,7 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
-use uniji_daemon::wire::{
+use uniji_protocol::daemon::{
     ArchiveSelfOutcome, ArchiveSelfRequest, ArchiveSelfResponse, AttachSelfRequest,
     AttachSelfResponse, CloseSelfRequest, DaemonRequest, ForkSelfRequest, ListSelfRequest,
     NeedsUserRequest, SendSelfRequest, SendSelfResponse, SetSelfTitleRequest, StartSelfRequest,
@@ -30,78 +30,59 @@ use uniji_server::SESSION_TOKEN_ENV;
 use crate::daemon_link::{Link, Refusal, SOCKET_ENV, answered};
 use crate::exit::{ExitKind, exit_kind};
 use crate::session::{Preview, Until};
+use crate::tool_schema::slimmed;
 
 /// Below the tool-call limit of the clients that set one shortest.
 const DEFAULT_WAIT_SECS: u64 = 50;
 
-pub(crate) const SESSION_INSTRUCTIONS: &str = "Uniji session tools. attach_file puts a file in \
-    this turn for the person to open: use it, not just a path. request_attention, as a turn's last \
-    call, says nothing moves until they act. archive_session files this one away, only when asked. \
-    rename_session titles it. start_session starts a session; wait_session and read_reply follow \
-    it; send_message writes to one. `uniji docs` prints the CLI.";
+pub(crate) const SESSION_INSTRUCTIONS: &str = "attach_file hands the person a file to open: use \
+    it, not just a path. request_attention: last call of a turn that waits on them. \
+    archive_session: only when asked. The rest work with other sessions. `uniji docs` prints the \
+    CLI.";
 
-pub(crate) const ARCHIVE: &str = "Archive this session when the current turn ends. Call it last, \
-    and only when the person asked for the session to be archived. A cancelled or failed turn, or \
-    a new prompt, keeps the session. id: another session's, from list_sessions, archived at once \
-    with its running turn stopped; absent, or this session's own, archives this one.";
+pub(crate) const ARCHIVE: &str = "Archive this session when the current turn ends. Call it \
+    last, and only when the person asked. A cancelled or failed turn, or a new prompt, keeps \
+    the session.";
 
-pub(crate) const CLOSE: &str = "Stop another session's agent, keeping the session listed: the next \
-    prompt starts its agent again, and a running turn is stopped. Call it when the person asks, or \
-    when a session this one started has finished its work. id: from list_sessions.";
+pub(crate) const CLOSE: &str = "Stop another session's agent and any running turn. The session \
+    stays listed, and its next prompt starts the agent again. Call it when the person asks, or \
+    when a session this one started has finished its work.";
 
-pub(crate) const REQUEST_ATTENTION: &str = "Tell the person this session is waiting on them. Call it \
-    as the turn's last tool call, then end with the final message saying what they need to do, \
-    when ending a turn on something only they can do: a review, a merge, a command or an open \
-    question, and after checks have settled. Do not call it in a live back-and-forth, for a \
-    choice the question tool asks, or to repeat a question their newest message already \
-    answered. A tool call after it in the same turn clears it when the turn ends. A running \
-    watcher may continue. The next turn clears it, so call it again after any wake if that is \
-    still so. reason: one line, at most 200 characters, leading with what the person would act \
-    on.";
+pub(crate) const REQUEST_ATTENTION: &str = "Tell the person this session is waiting on them. \
+    Call it as the last tool call of a turn that ends on something only they can do (a review, \
+    a merge, a command, an open question), once checks have settled, then end with the message \
+    saying what they need to do. Do not call it in a live back-and-forth, for a choice the \
+    question tool asks, or for a question their newest message answered. A later tool call in \
+    the turn clears it, though a running watcher may continue. The next turn clears it too, so \
+    call it again if it still holds.";
 
-pub(crate) const RENAME: &str = "Give this session a title of a few words saying what it is about. It \
-    replaces the session's title, whoever set it, and the answer names the title the session keeps.";
+pub(crate) const RENAME: &str = "Title this session in a few words saying what it is about, \
+    replacing any title. Answers the title kept.";
 
-pub(crate) const FORK: &str = "Start a new session from this session's history, beside this one, \
-    and answer its id. Call it only when the person asked for a fork. title: a few words naming \
-    the thread the fork will pull on, kept as a title the person gave.";
+pub(crate) const FORK: &str = "Start a new session from this session's history and answer its \
+    id. Call it only when the person asked for a fork.";
 
-pub(crate) const START: &str = "Start a new session, with this session as its parent, and answer \
-    its id. Call it when the person asks for work in another session or on another agent. agent: \
-    an agent's name, as list_sessions shows them; absent is the default. cwd: where it runs; absent \
-    is this session's directory. worktree: true runs it in a new worktree of that repository. \
-    title: a few words, kept as a title the person gave. prompt: its first message, sent without \
-    waiting for its turn. model, effort, mode: a value or name the agent offers, checked before \
-    the session exists; mode is the approval and sandboxing preset, such as read-only. It runs under its agent's own settings otherwise, not this session's. \
-    unattended: true when automation starts it and nobody watches: it is listed apart and reaches \
-    the person's phone only when it needs them. CLI: `uniji session start --model --effort \
-    --mode --unattended`.";
+pub(crate) const START: &str = "Start a new session, with this one as its parent, and answer \
+    its id. Call it when the person asks for work in another session or on another agent. It \
+    runs under its agent's own settings, not this session's.";
 
 pub(crate) const WAIT: &str = "Wait for another session's turn to end, and answer how it ended. \
-    until: \"requires_action\" also ends the wait as soon as the session needs the person. timeout: \
-    seconds, default 50; a client cuts off a tool call after its own limit, so to wait longer, \
-    call again when the answer says the timeout passed. id: from list_sessions. CLI: `uniji \
-    session wait <id> [--until requires_action] [--timeout <s>]`.";
+    Call it again when the answer says the timeout passed.";
 
-pub(crate) const READ_REPLY: &str = "Read another session's last reply, as text. While a turn \
-    runs, the answer says whether this is its reply so far or the previous turn's. id: from \
-    list_sessions. CLI: `uniji session tail <id>`.";
+pub(crate) const READ_REPLY: &str = "Read another session's last reply. While a turn runs, the \
+    answer says whether this is its reply so far or the previous turn's.";
 
-pub(crate) const LIST: &str = "List every session the daemon holds, as a JSON array of {id, agent, \
-    state, title, cwd, parent}. parent is the id of the session that started it, or null. Call \
-    it to find a session's id before acting on it. archived: true includes archived sessions.";
+pub(crate) const LIST: &str = "List the daemon's sessions as JSON: id, agent, state, title, \
+    cwd, and parent, the session that started it. Call it to find a session's id.";
 
-pub(crate) const SEND: &str = "Send a message to another session, as its next prompt, and return \
-    without waiting for its reply. Call it when the person asks, or to answer a message from another \
-    session, which names its id. id: from list_sessions. message: what its agent should read. A \
-    message runs under that session's own settings, and a long exchange with no person writing is \
-    refused.";
+pub(crate) const SEND: &str = "Send another session its next prompt, without waiting for its \
+    reply. Call it when the person asks, or to answer a message from another session, which \
+    names its id. It runs under that session's own settings, and a long exchange with no person \
+    writing is refused.";
 
 pub(crate) const ATTACH: &str = "Hand the person a file you made or found, such as a video, a \
-    recording, a screenshot or a PDF: it joins this turn's media, opens in their viewer and stays \
-    with the session. Call it when the file is something to look at, rather than only writing its \
-    path; a path in text opens from the reply but is not attached. path: absolute, ~/, or relative \
-    to this session's directory, inside a directory the daemon reads, at most 32 MiB.";
+    screenshot or a PDF: it joins this turn's media and stays with the session. Call it when \
+    the file is something to look at; a path in text is not attached.";
 
 const ATTENTION_REQUESTED: &str =
     "The person is notified. End the turn now with the message saying what they need to do.";
@@ -142,69 +123,71 @@ pub(crate) async fn run(environment: Environment) -> Result<()> {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub(crate) struct RenameArgs {
-    /// A few words, at most 200 characters.
+    /// At most 200 characters.
     pub(crate) title: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub(crate) struct ForkArgs {
-    /// A few words, at most 200 characters.
+    /// A few words naming the fork's thread, at most 200 characters.
     pub(crate) title: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub(crate) struct ArchiveArgs {
-    /// Another session's id, archived at once; absent or this session's own archives this
-    /// session when its turn ends.
+    /// Another session's, from `list_sessions`: archived at once, its running turn stopped.
     pub(crate) id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub(crate) struct ListArgs {
-    /// Includes archived sessions.
+    /// Include archived sessions.
     pub(crate) archived: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub(crate) struct CloseArgs {
-    /// The session's id.
+    /// From `list_sessions`.
     pub(crate) id: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub(crate) struct AttachArgs {
-    /// The file: absolute, under ~/, or relative to this session's directory.
+    /// Absolute, ~/, or relative to this session's directory, inside a directory the daemon
+    /// reads; at most 32 MiB.
     pub(crate) path: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub(crate) struct SendArgs {
-    /// The session's id.
+    /// From `list_sessions`.
     pub(crate) id: String,
-    /// What its agent reads.
     pub(crate) message: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub(crate) struct StartArgs {
-    /// The agent's name; absent is the daemon's default.
+    /// A name `list_sessions` shows; absent is the default.
     pub(crate) agent: Option<String>,
-    /// An absolute directory; absent is this session's.
+    /// Absolute; absent is this session's.
     pub(crate) cwd: Option<String>,
-    /// Runs the session in a new worktree of the repository holding `cwd`.
+    /// Run in a new worktree of that repository.
     pub(crate) worktree: Option<bool>,
-    /// A few words, at most 200 characters.
+    /// A few words.
     pub(crate) title: Option<String>,
-    /// The new session's first message.
+    /// Its first message, sent without waiting for the turn.
     pub(crate) prompt: Option<String>,
-    /// A value or name the agent's model option offers.
+    /// A value or name the agent offers, as for effort and mode.
     pub(crate) model: Option<String>,
-    /// A value or name the agent's effort option offers.
     pub(crate) effort: Option<String>,
-    /// A value or name the agent's mode option offers, such as read-only.
+    /// The approval and sandboxing preset, such as read-only.
     pub(crate) mode: Option<String>,
-    /// Nobody watches the session until it needs the person.
+    /// Automation starts it and nobody watches: it is listed apart and reaches the person
+    /// only when it needs them.
     pub(crate) unattended: Option<bool>,
+    /// Experimental: start it then, with no parent: `+2h`, `tomorrow 07:00` or RFC 3339.
+    /// Needs a prompt.
+    pub(crate) at: Option<String>,
 }
 
 impl StartArgs {
@@ -219,27 +202,26 @@ impl StartArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
+#[schemars(inline)]
 pub(crate) enum UntilArg {
-    /// The turn ends.
     Idle,
-    /// The session needs the person, or its turn ends.
     #[serde(rename = "requires_action")]
     RequiresAction,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub(crate) struct WaitArgs {
-    /// The session's id.
+    /// From `list_sessions`.
     pub(crate) id: String,
-    /// Absent waits for the turn's end.
+    /// Default idle, the turn's end; `requires_action` also stops once it needs the person.
     pub(crate) until: Option<UntilArg>,
-    /// Seconds; absent is 50.
+    /// Seconds, default 50; clients cut off a longer tool call at their own limit.
     pub(crate) timeout: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub(crate) struct ReadReplyArgs {
-    /// The session's id.
+    /// From `list_sessions`.
     pub(crate) id: String,
 }
 
@@ -249,11 +231,15 @@ pub(crate) struct RequestAttentionArgs {
     pub(crate) reason: String,
 }
 
+/// Reads one variable of the process's environment.
+type Environ = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 #[derive(Clone)]
 pub(crate) struct SessionServer {
     socket: PathBuf,
     link: Arc<Link>,
     token: String,
+    env: Environ,
     tool_router: ToolRouter<Self>,
 }
 
@@ -266,7 +252,8 @@ impl SessionServer {
             socket: socket.to_path_buf(),
             link: Arc::new(Link::connect(socket).await?),
             token,
-            tool_router: Self::tool_router(),
+            env: Arc::new(crate::read_env),
+            tool_router: slimmed(Self::tool_router()),
         })
     }
 
@@ -309,6 +296,15 @@ impl SessionServer {
         Ok(())
     }
 
+    /// The calling session's directory, refused once the token is unbound.
+    async fn caller_cwd(&self) -> Result<Option<PathBuf>, String> {
+        let (caller, sessions) = self.listing_as_caller(false).await?;
+        Ok(sessions
+            .into_iter()
+            .find(|session| Some(&session.id) == caller.as_ref())
+            .and_then(|session| session.cwd))
+    }
+
     /// The model, effort and mode asked for, checked against the agent's preview.
     async fn starting_values(
         &self,
@@ -317,14 +313,9 @@ impl SessionServer {
         if args.asked().is_empty() {
             return Ok(Vec::new());
         }
-        let cwd = if let Some(cwd) = &args.cwd {
-            Some(PathBuf::from(cwd))
-        } else {
-            let (caller, sessions) = self.listing_as_caller(false).await?;
-            sessions
-                .into_iter()
-                .find(|session| Some(&session.id) == caller.as_ref())
-                .and_then(|session| session.cwd)
+        let cwd = match &args.cwd {
+            Some(cwd) => Some(PathBuf::from(cwd)),
+            None => self.caller_cwd().await?,
         };
         let chosen = crate::session::starting_values(
             args.asked(),
@@ -341,7 +332,42 @@ impl SessionServer {
             .ok_or_else(|| unvouched(args))
     }
 
-    async fn start(&self, args: StartArgs) -> Result<String, String> {
+    async fn start_later(&self, at: &str, args: StartArgs) -> Result<String, String> {
+        let caller_cwd = self.caller_cwd().await?;
+        let cwd = args
+            .cwd
+            .map(PathBuf::from)
+            .or(caller_cwd)
+            .ok_or("this session has no directory: give cwd")?;
+        if !cwd.is_absolute() {
+            return Err(format!("cwd {} is not absolute", cwd.display()));
+        }
+        let request = crate::session::StartRequest {
+            agent: args.agent,
+            cwd,
+            title: args.title,
+            worktree: args.worktree.unwrap_or(false),
+            unattended: args.unattended.unwrap_or(false),
+            model: args.model,
+            effort: args.effort,
+            mode: args.mode,
+            prompt: args.prompt,
+        };
+        let instance = instance_at(
+            &self.socket,
+            uniji_config::Instance::resolve(None, None).ok(),
+        )
+        .ok_or("the daemon's socket has no directory")?;
+        crate::session::later::schedule(at, &request, &instance, &*self.env)
+            .await
+            .and_then(|later| crate::document::render(&later))
+            .map_err(|error| format!("{error:#}"))
+    }
+
+    async fn start(&self, mut args: StartArgs) -> Result<String, String> {
+        if let Some(at) = args.at.take() {
+            return self.start_later(&at, args).await;
+        }
         let config_options = self.starting_values(&args).await?;
         let request = DaemonRequest::StartSelf(StartSelfRequest {
             token: self.token.clone(),
@@ -372,6 +398,17 @@ impl SessionServer {
             None => format!("Started session {id}."),
         })
     }
+}
+
+/// The instance `socket` belongs to: `usual` when it is that one, since a socket's path has lost
+/// the links a supervisor job is found by.
+fn instance_at(
+    socket: &Path,
+    usual: Option<uniji_config::Instance>,
+) -> Option<uniji_config::Instance> {
+    usual
+        .filter(|usual| usual.socket() == socket)
+        .or_else(|| socket.parent().map(uniji_config::Instance::at))
 }
 
 struct Previewing<'a> {
@@ -411,7 +448,8 @@ fn unvouched(args: &StartArgs) -> String {
     .collect();
     format!(
         "the agent's preview does not offer {} before a session runs; start without them, or \
-         with `uniji session start --model --effort --mode`, which checks them on the running \
+         with `uniji session start --model <model> --effort <effort> --mode <mode>`, which \
+         checks them on the running \
          session",
         asked.join(" with ")
     )
@@ -663,6 +701,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::session::later::tests::StubCroniji;
 
     #[derive(Debug, Clone, Default)]
     struct Agent;
@@ -720,9 +759,18 @@ mod tests {
     }
 
     async fn agent(socket: &Path, token: &str) -> RunningService<RoleClient, Agent> {
-        let server = SessionServer::connect(socket, token.to_string())
+        agent_in(socket, token, Arc::new(crate::read_env)).await
+    }
+
+    async fn agent_in(
+        socket: &Path,
+        token: &str,
+        env: Environ,
+    ) -> RunningService<RoleClient, Agent> {
+        let mut server = SessionServer::connect(socket, token.to_string())
             .await
             .expect("connects");
+        server.env = env;
         let (server_side, agent_side) = tokio::io::duplex(64 * 1024);
         tokio::spawn(async move {
             if let Ok(running) = server.serve(server_side).await {
@@ -1017,11 +1065,15 @@ mod tests {
         );
     }
 
-    async fn bound_agent(daemon: &Daemon) -> RunningService<RoleClient, Agent> {
+    fn bound_token(daemon: &Daemon) -> String {
         let tokens = daemon.state.extensions.session_tokens();
         let token = tokens.mint().expect("mints");
         tokens.bind(&token, daemon.session_id.clone());
-        agent(&daemon.socket, &token).await
+        token
+    }
+
+    async fn bound_agent(daemon: &Daemon) -> RunningService<RoleClient, Agent> {
+        agent(&daemon.socket, &bound_token(daemon)).await
     }
 
     async fn listed(agent: &RunningService<RoleClient, Agent>) -> Vec<serde_json::Value> {
@@ -1069,6 +1121,128 @@ mod tests {
     fn call(name: &'static str, arguments: &serde_json::Value) -> CallToolRequestParams {
         CallToolRequestParams::new(name)
             .with_arguments(arguments.as_object().expect("an object").clone())
+    }
+
+    #[tokio::test]
+    async fn start_session_at_a_time_answers_the_job_and_starts_no_session() {
+        let croniji = StubCroniji::taking_the_job();
+        let daemon = daemon().await;
+        let token = bound_token(&daemon);
+        let agent = agent_in(&daemon.socket, &token, Arc::new(croniji.env())).await;
+        let before = listed(&agent).await.len();
+
+        let result = agent
+            .call_tool(call(
+                "start_session",
+                &serde_json::json!({
+                    "at": "tomorrow 07:00", "cwd": "/src/repo", "prompt": "Resume the release",
+                    "agent": "stub", "unattended": true
+                }),
+            ))
+            .await
+            .expect("answered");
+
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let answer: serde_json::Value = serde_json::from_str(&text(&result)).expect("json");
+        assert_eq!(
+            answer,
+            serde_json::json!({"scheduled": {"ref": "croniji:j-7k2m9", "runAt": "2027-02-15T09:00:00+01:00"}})
+        );
+        assert_eq!(listed(&agent).await.len(), before);
+        let arguments = croniji.arguments();
+        let data_dir = daemon.socket.parent().expect("a directory").display();
+        for expected in [
+            "--at=tomorrow 07:00",
+            "--cwd=/src/repo",
+            "--prompt=Resume the release",
+            "--agent=stub",
+            "--unattended",
+            &format!("--data-dir={data_dir}"),
+        ] {
+            assert!(
+                arguments.iter().any(|given| given == expected),
+                "{expected} in {arguments:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn start_session_at_a_time_takes_the_calling_sessions_directory() {
+        let croniji = StubCroniji::taking_the_job();
+        let daemon = daemon().await;
+        let directory = summary(&daemon.state, &daemon.session_id)
+            .await
+            .cwd
+            .expect("a directory");
+        let token = bound_token(&daemon);
+        let agent = agent_in(&daemon.socket, &token, Arc::new(croniji.env())).await;
+
+        let result = agent
+            .call_tool(call(
+                "start_session",
+                &serde_json::json!({"at": "+2h", "prompt": "go"}),
+            ))
+            .await
+            .expect("answered");
+
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert!(
+            croniji
+                .arguments()
+                .contains(&format!("--cwd={}", directory.display()))
+        );
+    }
+
+    #[test]
+    fn a_linked_data_directory_is_named_by_its_link() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (real, link) = (dir.path().join("volume"), dir.path().join(".uniji"));
+        std::fs::create_dir(&real).expect("made");
+        std::os::unix::fs::symlink(&real, &link).expect("links");
+        let usual = uniji_config::Instance::resolve(None, Some(&link)).expect("resolves");
+        let socket = usual.socket();
+
+        let named = instance_at(&socket, Some(usual)).expect("an instance");
+        assert_eq!(named.unresolved_data_dir(), link);
+        let unnamed = instance_at(&socket, None).expect("an instance");
+        assert_eq!(Some(unnamed.unresolved_data_dir()), socket.parent());
+    }
+
+    #[tokio::test]
+    async fn start_session_at_a_time_refuses_what_could_not_start_then() {
+        let croniji = StubCroniji::taking_the_job();
+        let daemon = daemon().await;
+        let token = bound_token(&daemon);
+        let bound = agent_in(&daemon.socket, &token, Arc::new(croniji.env())).await;
+        let stray = daemon
+            .state
+            .extensions
+            .session_tokens()
+            .mint()
+            .expect("mints");
+        let unbound = agent_in(&daemon.socket, &stray, Arc::new(croniji.env())).await;
+        let whole = serde_json::json!({"at": "+2h", "cwd": "/src/repo", "prompt": "go"});
+
+        for (agent, arguments, refusal) in [
+            (
+                &bound,
+                serde_json::json!({"at": "+2h", "cwd": "/src/repo"}),
+                "needs a prompt",
+            ),
+            (
+                &bound,
+                serde_json::json!({"at": "+2h", "cwd": "repo", "prompt": "go"}),
+                "not absolute",
+            ),
+            (&unbound, whole, "this session is gone"),
+        ] {
+            let result = agent
+                .call_tool(call("start_session", &arguments))
+                .await
+                .expect("answered");
+            assert_eq!(result.is_error, Some(true), "{result:?}");
+            assert!(text(&result).contains(refusal), "{result:?}");
+        }
     }
 
     fn started_id(answer: &str) -> String {
@@ -1620,6 +1794,16 @@ mod tests {
         );
         let before = Refusal::from("the title is empty".to_string());
         assert_eq!(start_refused(before), "the title is empty");
+    }
+
+    #[test]
+    fn the_tool_definitions_fit_their_budget() {
+        let tools = super::slimmed(SessionServer::tool_router()).list_all();
+        assert_eq!(tools.len(), 11);
+        let definitions = serde_json::to_string(&tools).expect("encodes");
+        assert!(definitions.len() < 5_500, "{} bytes", definitions.len());
+        assert!(!definitions.contains("$schema"), "{definitions}");
+        assert!(!definitions.contains("null"), "{definitions}");
     }
 
     #[test]

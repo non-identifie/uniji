@@ -26,8 +26,8 @@
 
 use agent_client_protocol::util::MatchDispatchFrom;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, PromptRequest, PromptResponse, SessionNotification,
-    SetSessionModeRequest, StopReason,
+    CancelNotification, ContentBlock, PromptRequest, PromptResponse, RewindSessionRequest,
+    SessionNotification, SetSessionModeRequest, StopReason,
 };
 use agent_client_protocol::{
     Agent, BoxFuture, ConnectionTo, Dispatch, DynamicHandlerGuard, HandleDispatchFrom, Handled,
@@ -43,11 +43,11 @@ use crate::air_subagents::{ChildUpdate, SubagentRoutes};
 use crate::config::{
     LoadSessionAsDeclared, ResumeSessionAsDeclared, SessionConfig, SetConfigOption,
 };
-use crate::host::attach::{
+use crate::steer::{SteeringRequest, SteeringResponse};
+use uniji_adapter_host::attach::{
     ADAPTER_EXITED_METHOD, HOST_SEQ_META, HostExit, OVERFLOWED_METHOD, TURN_ENDED_METHOD,
 };
-use crate::host_ack::{HostAcks, Route, take_error_host_seq, take_host_seq};
-use crate::steer::{SteeringRequest, SteeringResponse};
+use uniji_adapter_host::host_ack::{HostAcks, Route, take_error_host_seq, take_host_seq};
 
 /// One thing that can happen to a turn in flight.
 ///
@@ -162,6 +162,22 @@ impl CancelHandle {
             .block_task()
             .await?;
         Ok(reply.stopped)
+    }
+
+    /// Sends ACP's `session/rewind`. The agent's `session_rewound` comes before its answer.
+    ///
+    /// # Errors
+    ///
+    /// When the request could not be sent or the agent answered with an error.
+    pub(crate) async fn rewind(&self, cursor: &str) -> Result<(), agent_client_protocol::Error> {
+        self.cx
+            .send_request(RewindSessionRequest::new(
+                self.acp_session_id.clone(),
+                cursor.to_owned(),
+            ))
+            .block_task()
+            .await?;
+        Ok(())
     }
 
     // docs/protocol/tool-calls.md#background-work
@@ -684,7 +700,11 @@ impl<F: Fn() + Send + Sync> HandleDispatchFrom<Agent> for HostFrames<F> {
             })
             .await
             .if_notification_from(Agent, async |HostExited(exit): HostExited| {
-                acks.exited(exit);
+                if let Some(exit) = exit {
+                    acks.exited(exit);
+                } else {
+                    tracing::warn!("ignoring a malformed adapter-exited notification");
+                }
                 Ok(())
             })
             .await
@@ -726,8 +746,10 @@ impl JsonRpcMessage for HostOverflowed {
 
 impl JsonRpcNotification for HostOverflowed {}
 
+/// `None` when the params do not parse: a parse error here would end the connection, and an
+/// exit read as `HostExit::default()` would claim a clean exit at sequence zero.
 #[derive(Debug, Clone)]
-struct HostExited(HostExit);
+struct HostExited(Option<HostExit>);
 
 impl JsonRpcMessage for HostExited {
     fn matches_method(method: &str) -> bool {
@@ -739,7 +761,7 @@ impl JsonRpcMessage for HostExited {
     }
 
     fn to_untyped_message(&self) -> Result<UntypedMessage, agent_client_protocol::Error> {
-        UntypedMessage::new(ADAPTER_EXITED_METHOD, self.0)
+        UntypedMessage::new(ADAPTER_EXITED_METHOD, self.0.unwrap_or_default())
     }
 
     fn parse_message(
@@ -749,7 +771,7 @@ impl JsonRpcMessage for HostExited {
         if method != ADAPTER_EXITED_METHOD {
             return Err(agent_client_protocol::Error::method_not_found());
         }
-        Ok(Self(HostExit::deserialize(params).unwrap_or_default()))
+        Ok(Self(HostExit::deserialize(params).ok()))
     }
 }
 
@@ -775,7 +797,7 @@ impl LooseSessionUpdate {
     pub(crate) fn host_seq(&self) -> Option<u64> {
         self.params
             .get("_meta")?
-            .get(crate::host::attach::HOST_SEQ_META)?
+            .get(uniji_adapter_host::attach::HOST_SEQ_META)?
             .as_u64()
     }
 
@@ -891,9 +913,25 @@ mod tests {
     }
 
     fn turn_ended(params: &serde_json::Value) -> Sequenced {
-        LooseSessionUpdate::parse_message(crate::host::attach::TURN_ENDED_METHOD, params)
+        LooseSessionUpdate::parse_message(uniji_adapter_host::attach::TURN_ENDED_METHOD, params)
             .expect("a turn end parses")
             .into_turn_update()
+    }
+
+    #[test]
+    fn a_malformed_adapter_exit_reads_as_no_exit_rather_than_a_clean_one() {
+        let parse = |params| HostExited::parse_message(ADAPTER_EXITED_METHOD, &params);
+        let HostExited(malformed) = parse(json!({"seq": "seven"})).expect("never refused");
+        assert_eq!(malformed, None);
+        let HostExited(exit) = parse(json!({"seq": 7, "code": 1})).expect("parses");
+        assert_eq!(
+            exit,
+            Some(HostExit {
+                seq: 7,
+                code: Some(1),
+                signal: None
+            })
+        );
     }
 
     #[test]

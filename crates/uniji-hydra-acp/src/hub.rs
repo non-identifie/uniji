@@ -61,8 +61,10 @@ use uniji_server::transcript::{END_TURN, config_changed};
 
 use crate::transcript::{Attachment, Origin, Rewind, Sink, Transcript, end_turn, fail_turn};
 use crate::upstream::{Closed, Failure, Frame, Frames, Hello, Liveness, Pending, Upstream};
+use uniji_protocol::backend::BackendLink;
 use uniji_server::held::{Upload, Uploads, fetch_answer};
 use uniji_server::snapshot::SnapshotHold;
+use uniji_server::upstream_link::UpstreamLinkGauge;
 
 /// The most a prompt may be as hydra hears it: hydra echoes a prompt whole,
 /// and its echo must fit one 64 MiB message, envelope included.
@@ -93,6 +95,7 @@ pub struct Hub {
     token: String,
     liveness: Liveness,
     upstream: std::sync::RwLock<Arc<Upstream>>,
+    pub(crate) upstream_link: UpstreamLinkGauge,
     hello: Hello,
     sessions: Mutex<HashMap<String, Held>>,
     hand_overs: HandOvers,
@@ -343,6 +346,7 @@ impl Hub {
             token: token.to_string(),
             liveness,
             upstream: std::sync::RwLock::new(upstream),
+            upstream_link: UpstreamLinkGauge::default(),
             hello,
             sessions: Mutex::new(HashMap::new()),
             hand_overs: HandOvers::default(),
@@ -649,7 +653,10 @@ impl Hub {
         let dir = self.agent_dir(session_id).await;
         let asked = PermissionRequestedNotification {
             session_id: session_id.to_string(),
-            permission_id: format!("hydra-permission-{asked_so_far}"),
+            permission_id: uniji_server::question_id::of(
+                session_id,
+                &format!("hydra-permission-{asked_so_far}"),
+            ),
             title: tool_call
                 .and_then(|call| call.get("title"))
                 .and_then(Value::as_str)
@@ -786,6 +793,7 @@ impl Hub {
             status => status,
         };
         let opened = OpenSessionResponse {
+            cursors: Vec::new(),
             session_id: id,
             transcript: transcript.entries().to_vec(),
             pending_permissions,
@@ -2962,6 +2970,8 @@ async fn pump(hub: Weak<Hub>, mut frames: Frames) {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
             hub.cut_off_turns().await;
+            hub.upstream_link
+                .lost(BackendLink::Reconnecting, "connection to hydra closed");
         }
         let Some((hub, reconnected)) = reconnect(&hub, &mut folds).await else {
             return;
@@ -2991,6 +3001,7 @@ async fn reconnect(
                 *hub.upstream
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = upstream;
+                hub.upstream_link.live();
                 return Some((hub, frames));
             }
             Err(error) => {

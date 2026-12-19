@@ -1,0 +1,7 @@
+---
+source: crates/uniji-paseo/src/fold.rs
+---
+{
+  "sessionUpdate": "_sh.uniji/error",
+  "message": "Rate limit reached"
+}

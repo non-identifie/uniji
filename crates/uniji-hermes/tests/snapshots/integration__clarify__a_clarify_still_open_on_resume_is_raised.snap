@@ -1,0 +1,18 @@
+---
+source: crates/uniji-hermes/tests/clarify.rs
+---
+[
+  [
+    1,
+    {
+      "jsonrpc": "2.0",
+      "id": "srq-7",
+      "result": {
+        "answers": {
+          "q0": "green"
+        },
+        "outcome": "submitted"
+      }
+    }
+  ]
+]

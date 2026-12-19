@@ -137,6 +137,26 @@ async fn each_adapter_seeds_what_its_newest_session_declared_at_creation() {
 }
 
 #[tokio::test]
+async fn sessions_restored_with_the_same_options_share_one_copy() {
+    let dir = tempdir().expect("tempdir");
+    for (label_n, id) in [(1, "same"), (2, "same"), (3, "other")] {
+        let mut file = header_line(&format!("claude:1:acp-{label_n}"), label_n);
+        file.push('\n');
+        file.push_str(&line(&configured(id)));
+        tokio::fs::write(dir.path().join(format!("{label_n}.jsonl")), file)
+            .await
+            .expect("writes the transcript");
+    }
+
+    let restored = restore(dir.path()).await;
+    let config =
+        |label_n: u64| &restored.sessions[format!("claude:1:acp-{label_n}").as_str()].config;
+
+    assert!(config(1).shares_options_with(config(2)));
+    assert!(!config(1).shares_options_with(config(3)));
+}
+
+#[tokio::test]
 async fn a_scripted_session_seeds_no_declaration() {
     let dir = tempdir().expect("tempdir");
     let mut plain = header_line("claude:1:acp-1", 1);
@@ -514,7 +534,8 @@ async fn the_session_list_and_labels_come_back() {
     for (id, label_n) in [("claude:1:acp-1", 1), ("claude:1:acp-2", 7)] {
         let file = [header_line(id, label_n), entry_line(1, Speaker::User, "hi")].join("\n");
         tokio::fs::write(
-            dir.path().join(crate::transcript::transcript_file_name(id)),
+            dir.path()
+                .join(crate::session_file::transcript_file_name(id)),
             file,
         )
         .await
@@ -580,6 +601,34 @@ async fn an_idle_transcript_is_released_and_read_back_whole() {
     assert_eq!(**transcript.lock().await, before);
 }
 
+#[tokio::test]
+async fn a_transcript_that_cannot_be_read_back_is_read_again_by_the_next_lock() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let id = "claude:1:acp-unreadable";
+    let lines = [header_line(id, 1), entry_line(1, Speaker::User, "kept")];
+    let (dir, restored) = restored_from(id, &lines).await;
+    let transcript = &restored.sessions.get(id).expect("restored").transcript;
+    let path = dir
+        .path()
+        .join(crate::session_file::transcript_file_name(id));
+    let mode = std::fs::metadata(&path).expect("the file").permissions();
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    assert!(transcript.lock().await.is_empty());
+    assert!(!transcript.is_held().await, "a failed read is not kept");
+    assert_eq!(transcript.headline().await.as_deref(), Some("kept"));
+
+    std::fs::set_permissions(&path, mode).expect("chmod back");
+    let texts: Vec<String> = transcript
+        .lock()
+        .await
+        .iter()
+        .filter_map(|entry| entry.body.text())
+        .collect();
+    assert_eq!(texts, ["kept"]);
+}
+
 fn stamped(id: EntryId, recorded_at: u64, body: serde_json::Value) -> String {
     let body = serde_json::from_value(body).expect("a body");
     line(
@@ -596,7 +645,9 @@ fn stamped(id: EntryId, recorded_at: u64, body: serde_json::Value) -> String {
 
 async fn restored_from(id: &str, lines: &[String]) -> (tempfile::TempDir, Restored) {
     let dir = tempdir().expect("temp dir");
-    let path = dir.path().join(crate::transcript::transcript_file_name(id));
+    let path = dir
+        .path()
+        .join(crate::session_file::transcript_file_name(id));
     tokio::fs::write(&path, lines.join("\n") + "\n")
         .await
         .expect("writes");
@@ -656,7 +707,9 @@ async fn a_turn_a_restart_cut_off_ends_cancelled_and_stays_ended() {
             if call.status.value() == Some(&v2::ToolCallStatus::Cancelled)
     ));
     assert_eq!(restored.sequences.get(id), Some(&4), "two records written");
-    let path = dir.path().join(crate::transcript::transcript_file_name(id));
+    let path = dir
+        .path()
+        .join(crate::session_file::transcript_file_name(id));
     let on_disk = tokio::fs::read_to_string(&path).await.expect("reads");
     assert!(
         on_disk.trim_end().ends_with(
@@ -675,7 +728,9 @@ async fn a_turn_a_restart_cut_off_ends_cancelled_and_stays_ended() {
 async fn a_cut_off_turn_stays_open_until_settled() {
     let id = "claude:1:acp-cut";
     let dir = tempdir().expect("temp dir");
-    let path = dir.path().join(crate::transcript::transcript_file_name(id));
+    let path = dir
+        .path()
+        .join(crate::session_file::transcript_file_name(id));
     let lines = [header_line(id, 1), running_call(1, 1_700_000_000)];
     tokio::fs::write(&path, lines.join("\n") + "\n")
         .await
@@ -751,7 +806,7 @@ async fn every_shape(dir: &Path) {
         }
         let tail = if n % 5 == 0 { "" } else { "\n" };
         let file = lines.join("\n") + tail;
-        let path = dir.join(crate::transcript::transcript_file_name(&id));
+        let path = dir.join(crate::session_file::transcript_file_name(&id));
         tokio::fs::write(path, &file).await.expect("writes");
         if n % 4 == 0 {
             let twin = file.replace(&format!("Session {n}"), "Twin");
@@ -868,7 +923,9 @@ fn armed(armed: bool) -> String {
 async fn an_arm_on_a_turn_a_restart_cut_off_is_restored() {
     let id = "claude:1:acp-armed";
     let dir = tempdir().expect("temp dir");
-    let path = dir.path().join(crate::transcript::transcript_file_name(id));
+    let path = dir
+        .path()
+        .join(crate::session_file::transcript_file_name(id));
     let lines = [header_line(id, 1), running_call(1, 1), armed(true)];
     tokio::fs::write(&path, lines.join("\n") + "\n")
         .await
@@ -1001,7 +1058,8 @@ async fn a_recorded_at_of_zero_restores_to_no_last_activity() {
     let id = "claude:1:acp-3";
     let file = [header_line(id, 3), entry_line(1, Speaker::User, "hi")].join("\n");
     tokio::fs::write(
-        dir.path().join(crate::transcript::transcript_file_name(id)),
+        dir.path()
+            .join(crate::session_file::transcript_file_name(id)),
         file,
     )
     .await
@@ -1050,7 +1108,8 @@ async fn last_activity_seeds_from_the_last_entry_not_the_first() {
     ]
     .join("\n");
     tokio::fs::write(
-        dir.path().join(crate::transcript::transcript_file_name(id)),
+        dir.path()
+            .join(crate::session_file::transcript_file_name(id)),
         file,
     )
     .await
@@ -1492,7 +1551,7 @@ async fn a_rename_replaces_the_label_the_header_carried() {
     .join("\n");
     tokio::fs::write(
         dir.path()
-            .join(crate::transcript::transcript_file_name("claude:1:acp-1")),
+            .join(crate::session_file::transcript_file_name("claude:1:acp-1")),
         file,
     )
     .await
@@ -1522,7 +1581,7 @@ async fn the_last_rename_wins() {
     .join("\n");
     tokio::fs::write(
         dir.path()
-            .join(crate::transcript::transcript_file_name("claude:1:acp-1")),
+            .join(crate::session_file::transcript_file_name("claude:1:acp-1")),
         file,
     )
     .await
@@ -1551,7 +1610,7 @@ async fn a_record_from_a_newer_daemon_after_a_rename_still_parses() {
     .join("\n");
     tokio::fs::write(
         dir.path()
-            .join(crate::transcript::transcript_file_name("claude:1:acp-1")),
+            .join(crate::session_file::transcript_file_name("claude:1:acp-1")),
         file,
     )
     .await

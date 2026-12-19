@@ -1,0 +1,31 @@
+---
+source: crates/uniji-paseo/src/fold.rs
+---
+{
+  "sessionUpdate": "tool_call_update",
+  "toolCallId": "toolu_01CS",
+  "name": "Read",
+  "title": "Read /repo/crates/uniji-paseo/src/hub.rs (1590 - 1605)",
+  "kind": "read",
+  "status": "completed",
+  "content": [
+    {
+      "type": "content",
+      "content": {
+        "type": "text",
+        "text": "        }\n    }\n\n    pub async fn set_config_option(&self) -> Reply {"
+      }
+    }
+  ],
+  "locations": [
+    {
+      "path": "/repo/crates/uniji-paseo/src/hub.rs",
+      "line": 1590
+    }
+  ],
+  "_meta": {
+    "sh.uniji/toolCall": {
+      "lastLine": 1593
+    }
+  }
+}

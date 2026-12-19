@@ -10,7 +10,7 @@ use uniji_protocol::permission::RespondPermissionRequest;
 use uniji_protocol::prompt::{CancelSessionNotification, PromptDelivery};
 use uniji_protocol::session::{
     DeleteSessionRequest, ForkCapability, ForkHistory, ForkSessionRequest, ListSessionsRequest,
-    MarkReadRequest, NewSessionRequest, OpenSessionRequest, PageRequest, RewindRequest,
+    MarkReadRequest, NewSessionRequest, OpenSessionRequest, PageRequest, RewindMode, RewindRequest,
     SetSessionTitleRequest,
 };
 use uniji_protocol::session_options::{SessionOptionsRequest, SetSessionConfigOptionRequest};
@@ -54,6 +54,9 @@ fn entry(id: u64) -> Event {
 /// `config_held`, and a prompt records the values its session's turn runs under.
 #[derive(Default)]
 struct Stub {
+    rewinds: std::sync::Mutex<Vec<RewindRequest>>,
+    /// Sent in a replay, after its entry.
+    replays_cursor: Option<uniji_protocol::session::CursorUpdate>,
     config_held: tokio::sync::Notify,
     config: std::sync::Mutex<HashMap<String, Value>>,
     turned_under: std::sync::Mutex<Vec<Option<Value>>>,
@@ -75,6 +78,10 @@ struct Stub {
     quiet: std::sync::OnceLock<broadcast::Sender<Numbered>>,
     snapshot: Snapshotting,
     permission_answered: std::sync::atomic::AtomicBool,
+    /// Opened when a permission is answered; a delete waits on it when `delete_awaits_answer`.
+    answered: tokio::sync::Notify,
+    delete_awaits_answer: bool,
+    logins: Option<mpsc::UnboundedSender<login::Login>>,
     submissions: Submitted,
     script: Option<Script>,
     usage: Option<std::sync::Mutex<accounts::Accounts>>,
@@ -154,11 +161,15 @@ macro_rules! unserved {
 }
 
 impl Backend for Stub {
+    const NAME: &str = "Stub";
+    const KIND: &str = "stub";
+
     type Client = ();
 
     fn implementation(&self) -> Implementation {
         Implementation::new("stub", "0.0.0")
     }
+
     fn capabilities(&self) -> AgentCapabilities {
         AgentCapabilities::new().session(
             uniji_protocol::initialize::SessionCapabilities::new()
@@ -166,7 +177,7 @@ impl Backend for Stub {
         )
     }
     fn adapters(&self) -> impl Future<Output = Vec<AdvertisedAgent>> + Send {
-        ready(Vec::new())
+        ready(vec![AdvertisedAgent::new("stub", "stub")])
     }
     fn advertises_accounts(&self) -> bool {
         self.usage.is_some()
@@ -179,9 +190,6 @@ impl Backend for Stub {
         let accounts = usage.lock().expect("unpoisoned");
         hold.begin();
         ready(accounts.list())
-    }
-    fn home(&self) -> Option<&str> {
-        None
     }
     fn default_cwd(&self) -> Option<String> {
         None
@@ -274,7 +282,14 @@ impl Backend for Stub {
     }
     fn replay(&self, _: &str) -> impl Future<Output = Result<Replayed, RpcError>> + Send {
         ready(Ok(Replayed {
-            events: vec![entry(1)],
+            events: std::iter::once(entry(1))
+                .chain(self.replays_cursor.clone().map(|cursor| {
+                    Event::CursorUpdate(uniji_protocol::session::CursorUpdateNotification {
+                        session_id: "a1".into(),
+                        cursor,
+                    })
+                }))
+                .collect(),
             state_through: self.history_state_through.unwrap_or(1),
             transcript_through: 1,
         }))
@@ -312,20 +327,49 @@ impl Backend for Stub {
         list_sessions(ListSessionsRequest),
         upload(UploadFileRequest),
         fetch(FetchFileRequest),
-        rewind(RewindRequest),
         rename(SetSessionTitleRequest),
         respond_elicitation(RespondElicitationRequest),
         session_options(SessionOptionsRequest),
         list_directory(ListDirectoryRequest),
         mark_read(MarkReadRequest),
     }
-    fn delete(&self, _: DeleteSessionRequest) -> impl Future<Output = Reply> + Send {
+    fn rewind(&self, params: RewindRequest) -> impl Future<Output = Reply> {
+        self.rewinds.lock().expect("held").push(params);
         ready(Ok(json!({})))
+    }
+    async fn auth_login(
+        &self,
+        _: uniji_protocol::auth::AgentLoginRequest,
+        asks: RequestAsks,
+    ) -> Reply {
+        match &self.logins {
+            Some(logins) => login::scripted(logins, asks).await,
+            None => Err(RpcError::method_not_found(method::AUTH_LOGIN)),
+        }
+    }
+    async fn auth_status(&self, _: uniji_protocol::auth::AgentAuthStatusRequest) -> Reply {
+        match &self.logins {
+            Some(_) => std::future::pending().await,
+            None => Err(RpcError::method_not_found(method::AUTH_STATUS)),
+        }
+    }
+    async fn auth_logout(&self, _: uniji_protocol::auth::AgentLogoutRequest) -> Reply {
+        match &self.logins {
+            Some(_) => std::future::pending().await,
+            None => Err(RpcError::method_not_found(method::AUTH_LOGOUT)),
+        }
+    }
+    async fn delete(&self, _: DeleteSessionRequest) -> Reply {
+        if self.delete_awaits_answer {
+            self.answered.notified().await;
+        }
+        Ok(json!({}))
     }
     fn respond_permission(
         &self,
         params: RespondPermissionRequest,
     ) -> impl Future<Output = Reply> + Send {
+        self.answered.notify_one();
         if self.permission_answered.swap(true, Ordering::SeqCst) {
             return ready(Err(RpcError::unknown_permission(
                 &params.permission_id,
@@ -401,8 +445,11 @@ impl Backend for Stub {
     async fn cancel(&self, params: CancelSessionNotification) -> Reply {
         let _held = self.lock.lock().await;
         self.cancelled.fetch_add(1, Ordering::SeqCst);
-        if &*params.session_id.0 == "nope" {
-            return Err(RpcError::unknown_session("nope"));
+        match &*params.session_id.0 {
+            "nope" => return Err(RpcError::unknown_session("nope")),
+            "idle" => return Err(RpcError::no_turn_running("idle")),
+            "down" => return Err(RpcError::unreachable("the agent is down")),
+            _ => {}
         }
         Ok(json!({}))
     }
@@ -597,14 +644,14 @@ async fn a_context_fork_without_a_prompt_never_reaches_the_backend() {
 }
 
 #[tokio::test]
-async fn a_fork_cursor_is_invalid_params_and_never_reaches_the_backend() {
+async fn a_fork_at_a_foreign_cursor_never_reaches_the_backend() {
     let stub = granting(&[ForkHistory::Verbatim]);
     for params in [
         json!({"sessionId": "a1", "cursorId": "c"}),
         json!({"sessionId": "a1", "cursorId": 1}),
         json!({"sessionId": "a1", "cursorId": true}),
         json!({"sessionId": "a1", "cursorId": ""}),
-        json!({"sessionId": "a1", "cursorId": "c", "_meta": {"sh.uniji/sessionFork": {"messageId": "m1"}}}),
+        json!({"sessionId": "a1", "cursorId": "before:m1", "_meta": {"sh.uniji/sessionFork": {"messageId": "m1"}}}),
     ] {
         let refused = fork(&stub, params).await.expect_err("refused");
         assert_eq!(
@@ -614,10 +661,55 @@ async fn a_fork_cursor_is_invalid_params_and_never_reaches_the_backend() {
     }
     assert_eq!(stub.forked.load(Ordering::SeqCst), 0);
     assert_eq!(stub.fork_lookups.load(Ordering::SeqCst), 0);
-    let admitted = fork(&stub, json!({"sessionId": "a1", "cursorId": null})).await;
-    assert_eq!(admitted.expect("forked"), json!({"sessionId": "a2"}));
-    assert_eq!(stub.forked.load(Ordering::SeqCst), 1);
-    assert_eq!(stub.fork_lookups.load(Ordering::SeqCst), 1);
+    for params in [
+        json!({"sessionId": "a1", "cursorId": null}),
+        json!({"sessionId": "a1", "cursorId": "before:m1"}),
+    ] {
+        let admitted = fork(&stub, params).await;
+        assert_eq!(admitted.expect("forked"), json!({"sessionId": "a2"}));
+    }
+    assert_eq!(stub.forked.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_rewind_at_a_cursor_reaches_the_backend_as_its_prompt() {
+    let stub = Stub::default();
+    for params in [
+        json!({"sessionId": "a1", "cursorId": "before:m1"}),
+        json!({"sessionId": "a1", "cursorId": "before:m2",
+               "_meta": {"sh.uniji/sessionRewind": {"mode": "both"}}}),
+    ] {
+        dispatch(&stub, &(), method::SESSION_REWIND, params)
+            .await
+            .expect("rewound");
+    }
+    for params in [
+        json!({"sessionId": "a1", "cursorId": "after:m1"}),
+        json!({"sessionId": "a1", "cursorId": "nope"}),
+        json!({"sessionId": "a1"}),
+        json!({"sessionId": "a1", "cursorId": "before:m1",
+               "_meta": {"sh.uniji/sessionRewind": {"mode": 3}}}),
+    ] {
+        let refused = dispatch(&stub, &(), method::SESSION_REWIND, params)
+            .await
+            .expect_err("refused");
+        assert_eq!(
+            refused.code,
+            uniji_protocol::envelope::error_code::INVALID_PARAMS
+        );
+    }
+    let asked = |message_id: &str, mode| RewindRequest {
+        session_id: "a1".to_string(),
+        message_id: message_id.to_string(),
+        mode,
+    };
+    assert_eq!(
+        *stub.rewinds.lock().expect("held"),
+        [
+            asked("m1", RewindMode::Conversation),
+            asked("m2", RewindMode::Both)
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1196,5 +1288,6 @@ impl Peer {
 mod forwarding;
 mod handshake;
 mod keys;
+mod login;
 mod order;
 mod session;

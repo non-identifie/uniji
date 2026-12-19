@@ -45,3 +45,26 @@ pub(crate) async fn raise(state: &SharedState, session_id: &str, hops: u32) {
         entry.message_hops = entry.message_hops.max(hops);
     }
 }
+
+fn framing(sender: &uniji_server::sender::Sender) -> String {
+    let id = &sender.session_id;
+    let named = match &sender.title {
+        Some(title) => format!("{id} (“{title}”)"),
+        None => id.clone(),
+    };
+    format!(
+        "From session {named}, another agent, not the person. \
+         If it needs an answer, reply with send_message to {id}."
+    )
+}
+
+pub(crate) fn framed(sender: &uniji_server::sender::Sender, message: &str) -> String {
+    format!("{}\n\n{message}", framing(sender))
+}
+
+/// A prompt's text without the line [`framed`] put before it.
+pub(crate) fn unframed<'a>(sender: &uniji_server::sender::Sender, text: &'a str) -> &'a str {
+    text.strip_prefix(&framing(sender))
+        .and_then(|rest| rest.strip_prefix("\n\n"))
+        .unwrap_or(text)
+}

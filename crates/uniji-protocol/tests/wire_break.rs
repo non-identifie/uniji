@@ -145,6 +145,17 @@ fn compare_members(
     }
 }
 
+/// What names a variant wherever it sits: its own `const`, or its tag member's.
+fn constant(variant: &Value) -> Option<Value> {
+    variant.get("const").cloned().or_else(|| {
+        variant
+            .get("properties")?
+            .as_object()?
+            .values()
+            .find_map(|member| member.get("const").cloned())
+    })
+}
+
 fn compare_variants(
     was: &Map<String, Value>,
     now: &Map<String, Value>,
@@ -155,7 +166,6 @@ fn compare_variants(
     let none = Vec::new();
     let was = was.get(word).and_then(Value::as_array).unwrap_or(&none);
     let now = now.get(word).and_then(Value::as_array).unwrap_or(&none);
-    let constant = |variant: &Value| variant.get("const").cloned();
     let (was_constants, was): (Vec<_>, Vec<_>) =
         was.iter().partition(|each| constant(each).is_some());
     let (now_constants, now): (Vec<_>, Vec<_>) =
@@ -324,15 +334,26 @@ fn read_json(path: &Path) -> Value {
     serde_json::from_str(&text).unwrap_or_else(|error| panic!("{} parses: {error}", path.display()))
 }
 
+/// The version a break of `was` ships under: the next patch while the version is 0.1.
+fn cut_for_a_break(was: UnijiVersion) -> UnijiVersion {
+    match was.patch.checked_add(1) {
+        Some(patch) if was.major == 0 && was.minor == 1 => UnijiVersion::new(0, 1, patch),
+        _ => was.next_break(),
+    }
+}
+
 fn refusal(was: UnijiVersion, now: UnijiVersion, changes: &Changes) -> Option<String> {
-    if changes.breaks.is_empty() || now >= was.next_break() {
+    if changes.breaks.is_empty() {
+        return None;
+    }
+    let cut = cut_for_a_break(was);
+    if now >= cut {
         return None;
     }
     Some(format!(
-        "the wire breaks a {was} peer, so the protocol version moves to {} \
+        "the wire breaks a {was} peer, so the protocol version moves to {cut} \
          in `protocol_version` and in every client, and \
          docs/protocol/CHANGELOG.md lists it:\n  {}",
-        was.next_break(),
         changes.breaks.join("\n  ")
     ))
 }
@@ -412,7 +433,7 @@ const fn v(major: u16, minor: u16, patch: u16) -> UnijiVersion {
 }
 
 #[test]
-fn a_break_on_the_same_minor_is_refused() {
+fn a_break_on_the_same_version_is_refused() {
     let was = schema_with(
         &json!({"id": {"type": "string"}, "name": {"type": "string"}}),
         &["id"],
@@ -423,15 +444,17 @@ fn a_break_on_the_same_minor_is_refused() {
     );
     let found = changes(&was, &renamed);
     assert_eq!(found.breaks, ["schema/Thing.properties: `name` removed"]);
-    assert!(refusal(v(0, 1, 0), v(0, 1, 0), &found).is_some_and(|words| words.contains("0.2.0")));
-    assert!(refusal(v(0, 1, 0), v(0, 1, 1), &found).is_some());
+    assert!(refusal(v(0, 1, 0), v(0, 1, 0), &found).is_some_and(|words| words.contains("0.1.1")));
+    assert_eq!(refusal(v(0, 1, 0), v(0, 1, 1), &found), None);
     assert_eq!(refusal(v(0, 1, 0), v(0, 2, 0), &found), None);
+    assert!(refusal(v(0, 2, 0), v(0, 2, 1), &found).is_some());
+    assert_eq!(refusal(v(0, 1, u16::MAX), v(0, 2, 0), &found), None);
     assert!(refusal(v(1, 2, 0), v(1, 3, 0), &found).is_some());
     assert_eq!(refusal(v(1, 2, 0), v(2, 0, 0), &found), None);
 }
 
 #[test]
-fn an_addition_passes_on_the_same_minor() {
+fn an_addition_passes_on_the_same_version() {
     let was = schema_with(&json!({"id": {"type": "string"}}), &["id"]);
     let widened = schema_with(
         &json!({"id": {"type": "string"}, "note": {"type": "string"}}),
@@ -504,6 +527,36 @@ fn a_constant_variant_is_matched_by_its_value_not_its_place() {
     assert_eq!(
         changes(&was, &kinds(&["a"])).breaks,
         ["schema/Kind: anyOf \"c\" removed"]
+    );
+}
+
+#[test]
+fn a_tagged_variant_is_matched_by_its_tag_not_its_place() {
+    let union = |tags: &[(&str, &str)]| {
+        let variants: Vec<Value> = tags
+            .iter()
+            .map(|(tag, body)| {
+                json!({"$ref": body, "properties": {"kind": {"type": "string", "const": tag}}})
+            })
+            .collect();
+        json!({"$defs": {"Update": {"anyOf": variants}}})
+    };
+    let was = union(&[("first", "#/a"), ("last", "#/z")]);
+
+    let inserted = changes(
+        &was,
+        &union(&[("first", "#/a"), ("middle", "#/m"), ("last", "#/z")]),
+    );
+    assert_eq!(inserted.breaks, Vec::<String>::new());
+    assert_eq!(inserted.additions, ["schema/Update: anyOf \"middle\""]);
+
+    let removed = changes(&was, &union(&[("last", "#/z")]));
+    assert_eq!(removed.breaks, ["schema/Update: anyOf \"first\" removed"]);
+
+    let retyped = changes(&was, &union(&[("first", "#/b"), ("last", "#/z")]));
+    assert_eq!(
+        retyped.breaks,
+        ["schema/Update.anyOf[\"first\"]: `$ref` changed"]
     );
 }
 

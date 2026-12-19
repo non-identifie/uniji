@@ -266,7 +266,7 @@
         "updatedAt": 1700000002000,
         "body": {
           "sessionUpdate": "_sh.uniji/permission",
-          "permissionId": "p1",
+          "permissionId": "s1/p1",
           "title": "Write file",
           "description": "a",
           "options": [
@@ -296,7 +296,7 @@
         "updatedAt": 1700000004000,
         "body": {
           "sessionUpdate": "_sh.uniji/elicitation",
-          "elicitationId": "elicitation-1",
+          "elicitationId": "s1/elicitation-1",
           "toolCallId": "t1",
           "mode": "form",
           "message": "A few questions",
@@ -476,12 +476,28 @@
             }
           ]
         }
+      },
+      {
+        "id": 15,
+        "turn": 1,
+        "recordedAt": 1700000000000,
+        "updatedAt": 0,
+        "body": {
+          "sessionUpdate": "_sh.uniji/error",
+          "message": "The account has no available quota.",
+          "code": "session_failure",
+          "failure": {
+            "category": "limit",
+            "actions": [],
+            "resetsAt": 1797041400000
+          }
+        }
       }
     ],
     "pendingPermissions": [
       {
         "sessionId": "s1",
-        "permissionId": "p1",
+        "permissionId": "s1/p1",
         "title": "Write file",
         "description": "a",
         "options": [
@@ -501,7 +517,7 @@
     "pendingElicitations": [
       {
         "sessionId": "s1",
-        "elicitationId": "elicitation-1",
+        "elicitationId": "s1/elicitation-1",
         "toolCallId": "t1",
         "mode": "form",
         "message": "A few questions",
@@ -687,6 +703,29 @@
             "text": "Run the tests again"
           }
         ]
+      }
+    ],
+    "cursors": [
+      {
+        "cursorId": "before:m1",
+        "capabilities": {
+          "fork": {},
+          "rewind": {
+            "_meta": {
+              "sh.uniji/sessionRewind": {
+                "modes": [
+                  "conversation",
+                  "both"
+                ]
+              }
+            }
+          }
+        },
+        "anchor": {
+          "type": "user_message",
+          "messageId": "m1",
+          "position": "before"
+        }
       }
     ],
     "earlier": 41

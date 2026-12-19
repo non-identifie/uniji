@@ -1,0 +1,8 @@
+---
+source: crates/uniji-paseo/src/fold.rs
+---
+{
+  "status": "completed",
+  "sessionUpdate": "tool_call_update",
+  "toolCallId": "c1"
+}

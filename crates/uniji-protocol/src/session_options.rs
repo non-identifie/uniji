@@ -170,7 +170,8 @@ pub struct SessionOptionsRequest {
     /// The working directory, as on `session/new`; options can depend on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
-    /// Accepted and ignored: departure D1.
+    /// Passed to the agent, or refused when the server offers no roots or, with `sessionId`,
+    /// when they are not that session's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_directories: Vec<PathBuf>,
     /// Present asks for that session's current set.

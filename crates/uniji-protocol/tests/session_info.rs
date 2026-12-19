@@ -36,6 +36,7 @@ fn summary_at(activity: Option<u64>) -> SessionInfo {
             turn_started_at: None,
             agent_session_id: None,
             background: None,
+            background_paused: None,
             unread_since: None,
             mark: SessionMark::Unmarked,
             needs_user: None,

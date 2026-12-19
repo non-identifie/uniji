@@ -5063,6 +5063,12 @@
             "string",
             "null"
           ]
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -5166,6 +5172,14 @@
             "string",
             "null"
           ]
+        },
+        "resetsAt": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [
@@ -5200,7 +5214,8 @@
     "StoredMode": {
       "description": "How an elicitation asks.",
       "enum": [
-        "form"
+        "form",
+        "url"
       ],
       "type": "string"
     },

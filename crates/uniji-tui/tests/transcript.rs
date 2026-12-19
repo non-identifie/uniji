@@ -27,16 +27,16 @@ use uniji_protocol::session::{
     NewSessionRequest, NewSessionResponse, OpenSessionRequest, SessionId,
 };
 use uniji_tui::keymap::Action;
+use uniji_tui::rows::Level;
 use uniji_tui::sessions::Section;
-use uniji_tui::transcript::Level;
-use uniji_tui::{Client, FLOOR, Pane, Shell};
+use uniji_tui::{Client, Pane, Shell};
 
 use crate::support::{frame, settle};
 
 const ADAPTER: &str = "waking";
 const WINDOW: Size = Size {
     width: 80,
-    height: FLOOR.height,
+    height: 16,
 };
 
 /// A daemon whose one adapter answers a prompt at once, and says what a case

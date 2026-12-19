@@ -79,7 +79,8 @@ pub fn minted_message_id(entry_id: EntryId) -> String {
 }
 
 /// Text, links and a text resource are kept; every other block is dropped. Media
-/// reaches the fold already linked by whoever stores it (`docs/protocol/transcript.md` § Media).
+/// reaches the fold already linked by whoever stores it (the protocol specification's
+/// *Transcript* page, § Media).
 #[must_use]
 pub fn is_kept_block(block: &v2::ContentBlock) -> bool {
     match block {
@@ -156,6 +157,7 @@ pub async fn handle_update<S: TranscriptSink>(sink: &S, update: FoldUpdate, turn
         } => {
             append_summary(sink, turn, compaction_id, block.and_then(kept)).await;
         }
+        FoldUpdate::Cursor => {}
         // A variant this vocabulary lacks is drift no compiler catches, so it is warned
         // about, once per variant per turn rather than once per chunk.
         FoldUpdate::Unmapped { variant } => {
@@ -1375,6 +1377,17 @@ mod tests {
 
     /// A variant this build does not map warns *once* per variant per turn,
     /// rather than returning silently or flooding a log once per chunk.
+    #[test]
+    fn a_cursor_and_a_rewind_to_one_are_no_unmapped_updates() {
+        for wire in [
+            serde_json::json!({"sessionUpdate": "cursor_update", "cursorId": "c"}),
+            serde_json::json!({"sessionUpdate": "session_rewound", "cursorId": "c"}),
+        ] {
+            let update: SessionUpdate = serde_json::from_value(wire).expect("an ACP update");
+            assert!(matches!(FoldUpdate::from(update), FoldUpdate::Cursor));
+        }
+    }
+
     #[test]
     fn an_unmapped_update_warns_once_per_variant() {
         let mut turn = TurnState::default();

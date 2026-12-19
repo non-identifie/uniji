@@ -16,6 +16,14 @@ use std::fmt;
 /// the split stays unambiguous.
 pub const ADAPTER_ID_SEPARATOR: char = ':';
 
+/// Separates a relayed server's id from an agent's or account's name behind the hub
+/// (`<server>/<name>`). Neither a server id nor an agent id may contain it, so a name
+/// says which server it is on.
+pub const SERVER_NAME_SEPARATOR: char = '/';
+
+/// What an agent id may not contain.
+pub const AGENT_ID_RESERVED: [char; 2] = [ADAPTER_ID_SEPARATOR, SERVER_NAME_SEPARATOR];
+
 /// One adapter a configuration declares: what a daemon runs and advertises it as.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclaredAdapter {
@@ -57,7 +65,7 @@ pub enum AdapterConfigError {
         /// The declaration as given.
         raw: String,
     },
-    /// An adapter id carries the session-id separator.
+    /// An adapter id carries one of [`AGENT_ID_RESERVED`].
     NameCarriesSeparator {
         /// The declaration as given.
         raw: String,
@@ -101,7 +109,7 @@ impl fmt::Display for AdapterConfigError {
             }
             Self::NameCarriesSeparator { raw } => write!(
                 f,
-                "an agent id must not contain {ADAPTER_ID_SEPARATOR:?} (in {raw:?})"
+                "an agent id must not contain {ADAPTER_ID_SEPARATOR:?} or {SERVER_NAME_SEPARATOR:?} (in {raw:?})"
             ),
             Self::EmptyCommand { name } => {
                 write!(f, "the command for agent {name:?} must not be empty")
@@ -135,9 +143,9 @@ pub(crate) fn parse_adapter(raw: &str) -> Result<DeclaredAdapter, AdapterConfigE
             raw: raw.to_string(),
         });
     }
-    // Session ids are `<adapter><sep><generation><sep><acp id>`: with a separator in the
-    // name, adapter `a:b` and adapter `a` could name one session.
-    if name.contains(ADAPTER_ID_SEPARATOR) {
+    // Session ids are `<adapter>:<generation>:<acp id>`, and the hub names a relayed agent
+    // `<server>/<agent>`: either separator in the name would make one ambiguous.
+    if name.contains(AGENT_ID_RESERVED) {
         return Err(AdapterConfigError::NameCarriesSeparator {
             raw: raw.to_string(),
         });
@@ -237,12 +245,14 @@ mod tests {
     /// id>` is not injective.
     #[test]
     fn rejects_a_name_carrying_the_id_separator() {
-        assert_eq!(
-            parse_adapter("a:b=cmd"),
-            Err(AdapterConfigError::NameCarriesSeparator {
-                raw: "a:b=cmd".to_string()
-            })
-        );
+        for raw in ["a:b=cmd", "a/b=cmd"] {
+            assert_eq!(
+                parse_adapter(raw),
+                Err(AdapterConfigError::NameCarriesSeparator {
+                    raw: raw.to_string()
+                })
+            );
+        }
     }
 
     #[test]

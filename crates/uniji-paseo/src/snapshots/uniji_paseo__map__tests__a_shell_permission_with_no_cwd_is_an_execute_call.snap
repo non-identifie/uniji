@@ -1,0 +1,11 @@
+---
+source: crates/uniji-paseo/src/map.rs
+---
+{
+  "type": "tool_call",
+  "toolCall": {
+    "toolCallId": "a1/p1",
+    "title": "ls",
+    "kind": "execute"
+  }
+}

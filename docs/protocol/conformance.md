@@ -24,37 +24,19 @@ ACP v2's terms either way, as [README.md](./README.md#built-on-acp) states.
 
 ## Methods a server serves
 
-A server MUST serve each method below. *Gate* names what decides whether a
-call is taken; a call it refuses is refused with the code given, never with
-`METHOD_NOT_FOUND` (`-32601`), since the method exists
-([errors.md](./errors.md)).
-
-| Method | Gate, and the refusal when it is shut | Page |
-| --- | --- | --- |
-| `initialize` | none | [initialization.md](./initialization.md) |
-| `session/new` | none | [session-setup.md](./session-setup.md#creating-a-session) |
-| `session/list` | none: baseline in ACP v2 | [session-setup.md](./session-setup.md#listing-sessions) |
-| `session/resume` | none: baseline in ACP v2 | [session-setup.md](./session-setup.md#resuming-a-session) |
-| `session/close` | none: baseline in ACP v2 | [session-setup.md](./session-setup.md#closing-a-session) |
-| `_sh.uniji/session/open` | none | [session-setup.md](./session-setup.md#opening-a-session) |
-| `_sh.uniji/session/mark_read` | none. A server that tracks no read state answers `{}` | [session-setup.md](./session-setup.md#marking-a-session-read) |
-| `session/prompt` | none | [prompt-turn.md](./prompt-turn.md) |
-| `session/cancel` | The session's `capabilities.cancel`. ACP's notification, never answered, so a cancel the gate shuts changes nothing | [cancellation.md](./cancellation.md) |
-| `session/set_config_option` | none | [session-config-options.md](./session-config-options.md) |
-| `_sh.uniji/session/rewind` | The session's `capabilities.rewind`: `INVALID_PARAMS`, reason `rewindUnsupported` | [rewind.md](./rewind.md) |
-| `_sh.uniji/permission/respond` | none | [permissions.md](./permissions.md) |
-| `_sh.uniji/elicitation/respond` | none | [elicitation.md](./elicitation.md) |
-| `tool_call/cancel` | The call's `capabilities.cancel`: `INVALID_PARAMS` (`-32602`) | [tool-calls.md](./tool-calls.md#background-work) |
-| `terminal/cancel` | The terminal's `capabilities.cancel`: `INVALID_PARAMS` (`-32602`) | [tool-calls.md](./tool-calls.md#cancelling-a-terminal) |
+A server MUST serve each method in the
+[method table](./superset.md#methods) whose gate is none, or is a capability
+it advertises, and MUST refuse a call its gate shuts as that table's
+*If absent* column says. A gate is checked in the order the table lists it,
+so a method behind a server capability, such as `session/fork`, is
+`METHOD_NOT_FOUND` (`-32601`) until that capability is advertised. Once the
+method exists, a gate on a session, a call or a terminal shuts a call with the
+code given, never with `METHOD_NOT_FOUND` ([errors.md](./errors.md)).
 
 A server that runs no agent able to raise a permission or an elicitation still
 serves both answers, and refuses each with `UNKNOWN_PERMISSION` (`-31008`)
 or `UNKNOWN_ELICITATION` (`-31013`), as an answer to a question that is not
 pending.
-
-A steer is a `session/prompt`, gated by the session's `capabilities.steer` and
-refused with `INVALID_PARAMS`, reason `steeringUnsupported`
-([steering.md](./steering.md)).
 
 ## Notifications a server sends
 
@@ -70,54 +52,36 @@ it.
 | `_sh.uniji/session/deleted` | A session is deleted | none | [session-state.md](./session-state.md#_shunijisessiondeleted) |
 | `_sh.uniji/permission/requested` | An agent asks for a permission | none | [permissions.md](./permissions.md) |
 | `_sh.uniji/permission/resolved` | A permission is answered or withdrawn | none | [permissions.md](./permissions.md) |
-| `_sh.uniji/elicitation/requested` | An agent asks for a form | none | [elicitation.md](./elicitation.md) |
-| `_sh.uniji/elicitation/resolved` | A form is answered or withdrawn | none | [elicitation.md](./elicitation.md) |
+| `_sh.uniji/elicitation/requested` | An agent asks for a form or a page to open | none | [elicitation.md](./elicitation.md) |
+| `_sh.uniji/elicitation/resolved` | A form or a page is answered or withdrawn | none | [elicitation.md](./elicitation.md) |
+| `elicitation/complete` | An agent is done with a page the connection was asked to open, by a URL `elicitation/create` | The client's `elicitation.url` | [elicitation.md](./elicitation.md#url-mode) |
 | `_sh.uniji/session/transcript_replaced` | A session's transcript stops extending what the server last served, as after a rewind or a reload of the agent's history | none | [subscriptions.md](./subscriptions.md#a-replaced-transcript) |
 | `_sh.uniji/account/changed` | A login or its usage changes | `sh.uniji/accounts` | [accounts.md](./accounts.md) |
 | `_sh.uniji/account/removed` | A login goes | `sh.uniji/accounts` | [accounts.md](./accounts.md) |
+| `_sh.uniji/auth/changed` | An agent says whether it is signed in | `sh.uniji/auth` | [accounts.md](./accounts.md#the-auth-topic) |
+| `_sh.uniji/backend/changed` | The server's link to another server it lists changes | none | [servers.md](./servers.md#when-a-link-changes) |
 | `_sh.uniji/server/stopping` | The server is about to stop. SHOULD, not MUST | none | [transports.md](./transports.md#a-server-that-stops) |
 
 ## Requests a server sends
 
 A server MUST send each request below to every connection where the question's
 session is active, and withdraw it with `$/cancel_request` once the question
-resolves ([permissions.md](./permissions.md#asking-every-connection)).
+resolves ([permissions.md](./permissions.md#asking-every-connection)). A page a
+client's own request needs goes to that client alone
+([elicitation.md](./elicitation.md#url-mode)).
 
 | Request | Sent when | Gate | Page |
 | --- | --- | --- | --- |
 | `session/request_permission` | An agent asks for a permission | none | [permissions.md](./permissions.md#asking-every-connection) |
-| `elicitation/create` | An agent asks for a form | The client's `elicitation.form` | [elicitation.md](./elicitation.md#asking-every-connection) |
+| `elicitation/create` | An agent asks for a form, or a page to open | The client's `elicitation.form`, or `elicitation.url` for a page | [elicitation.md](./elicitation.md#asking-every-connection) |
 
 ## What a server may leave out
 
 Everything below is optional. A server that leaves one out advertises nothing
 for it, and a client offers nothing that needs it
-([initialization.md](./initialization.md#capabilities)). The last column is
-what a client that sends anyway gets.
-
-### Methods behind a capability
-
-A method gated by a capability the server did not advertise does not exist on
-that connection ([errors.md](./errors.md)).
-
-| Method | Capability | Without it |
-| --- | --- | --- |
-| `session/delete` | `capabilities.session.delete` | `METHOD_NOT_FOUND` |
-| `session/archive` | `capabilities.session.archive` | `METHOD_NOT_FOUND` |
-| `session/unarchive` | `capabilities.session.archive` | `METHOD_NOT_FOUND` |
-| `session/set_title` | `capabilities.session.title` | `METHOD_NOT_FOUND` |
-| `session/options` | `capabilities.session.options` | `METHOD_NOT_FOUND` |
-| `session/fork` | `capabilities.session.fork`, then the session's `capabilities.fork` | `METHOD_NOT_FOUND`, then `INVALID_PARAMS`, reason `forkUnsupported` |
-| `_sh.uniji/session/page` | `sh.uniji/page` | `METHOD_NOT_FOUND`; `limit` on an open is ignored |
-| `_sh.uniji/session/set_mark` | `sh.uniji/mark` | `METHOD_NOT_FOUND`; a mark not listed, `INVALID_PARAMS` |
-| `_sh.uniji/agent/list` | `sh.uniji/agentList` | `METHOD_NOT_FOUND` |
-| `_sh.uniji/subscribe` | `sh.uniji/subscriptions` | `METHOD_NOT_FOUND`; every event reaches every Uniji client |
-| `_sh.uniji/file/upload` | `sh.uniji/upload` | `METHOD_NOT_FOUND` |
-| `_sh.uniji/file/fetch` | `sh.uniji/fetch` | `METHOD_NOT_FOUND` |
-| `_sh.uniji/account/list` | `sh.uniji/accounts` | `METHOD_NOT_FOUND` |
-| `_sh.uniji/directory/list` | `sh.uniji/directories` | `METHOD_NOT_FOUND` |
-| `_sh.uniji/push/register` | `sh.uniji/push` | `METHOD_NOT_FOUND` |
-| `_sh.uniji/client/presence` | `sh.uniji/push` | Ignored: a client's notification, never answered |
+([initialization.md](./initialization.md#capabilities)). What a client that
+calls a method behind one anyway gets is the
+[method table](./superset.md#methods)'s *If absent* column.
 
 ### Capabilities
 
@@ -128,6 +92,7 @@ does instead. ACP's own, in `capabilities.session`, are in
 | Capability | Where | Without it |
 | --- | --- | --- |
 | `sh.uniji/agents` | `capabilities._meta` | Not optional: always sent, listing every agent |
+| `sh.uniji/backends` | `capabilities._meta` | Not optional: always sent, listing the server itself. A client that finds none reads one server ([servers.md](./servers.md#capability)) |
 | `sh.uniji/agentList` | `capabilities._meta` | A client keeps the `initialize` list for the connection |
 | `sh.uniji/subscriptions` | `capabilities._meta` | No topics: a Uniji client receives every event, an ACP client the sessions it set up |
 | `sh.uniji/home` | `capabilities._meta` | A client shows paths whole |
@@ -136,6 +101,7 @@ does instead. ACP's own, in `capabilities.session`, are in
 | `sh.uniji/upload` | `capabilities._meta` | A client attaches no file ([files.md](./files.md)) |
 | `sh.uniji/fetch` | `capabilities._meta` | A client fetches no media a transcript links ([files.md](./files.md)) |
 | `sh.uniji/accounts` | `capabilities._meta` | No `accounts` topic and no usage ([accounts.md](./accounts.md)) |
+| `sh.uniji/auth` | `capabilities._meta` | A client offers no sign-in, and an agent is signed in where it runs ([accounts.md](./accounts.md#an-agents-sign-in)) |
 | `sh.uniji/directories` | `capabilities._meta` | A client offers no browser for a `cwd` ([directories.md](./directories.md#capability)) |
 | `sh.uniji/push` | `capabilities._meta` | Nothing reaches a client that is not connected ([push.md](./push.md#capability)) |
 | `sh.uniji/sessionOptions` | `capabilities.session._meta` | A preview takes no agent and no starting values ([session-config-options.md](./session-config-options.md#before-a-session-exists)) |
@@ -149,7 +115,7 @@ does instead. ACP's own, in `capabilities.session`, are in
 Some features are granted per session, on its row, because one server runs
 agents that differ ([session-state.md](./session-state.md#capabilities)). A
 server MAY grant none of them on any session, and still serves the method,
-refusing as [Methods a server serves](#methods-a-server-serves) says. A turn
+refusing as the [method table](./superset.md#methods) says. A turn
 that cannot be cancelled runs until its agent ends it.
 
 ## What a server keeps
@@ -168,7 +134,7 @@ A persisting server MUST keep, for every session it restores:
 | What | Rule |
 | --- | --- |
 | Its id, unchanged | [session-setup.md](./session-setup.md#session-ids) |
-| Its row: title, agent, `cwd` and `updatedAt` | [session-setup.md](./session-setup.md#setting-a-sessions-title), [session-state.md](./session-state.md#the-summary) |
+| Its row: title, agent, `cwd` and `updatedAt` | [session-setup.md](./session-setup.md#setting-a-sessions-title), [session-state.md](./session-state.md#the-row) |
 | A title a person or a generated title set, as outranking what an agent volunteers | [session-setup.md](./session-setup.md#titles-an-agent-volunteers) |
 | `archivedAt`, persisted before an archive or a resume answers | [session-setup.md](./session-setup.md#archiving-a-session) |
 | Its mark | [session-setup.md](./session-setup.md#pinning-or-parking-a-session) |

@@ -1,7 +1,7 @@
 [package]
 autotests = false
 name = "uniji-daemon"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -21,7 +21,9 @@ path = "src/lib.rs"
 # Exposes the in-process stub agents and daemon fixtures in `testing` to other
 # crates' tests. Off by default so the stubs stay out of release builds; the
 # crate's own tests get the module without it.
-testing = []
+testing = ["uniji-adapter-host/testing"]
+# Remote access through an embedded OpenTunnel client.
+opentunnel = ["uniji-server/opentunnel"]
 
 [[test]]
 name = "integration"
@@ -29,12 +31,14 @@ path = "tests/integration.rs"
 required-features = ["testing"]
 
 [dependencies]
+uniji-adapter-host = { workspace = true }
+uniji-client = { workspace = true }
 uniji-config = { workspace = true }
 uniji-protocol = { workspace = true }
 uniji-server = { workspace = true }
 uniji-usage = { workspace = true }
 semver = { workspace = true }
-agent-client-protocol = { workspace = true, features = ["unstable_session_archive", "unstable_session_fork", "unstable_session_options"] }
+agent-client-protocol = { workspace = true, features = ["unstable_session_archive", "unstable_session_cursors", "unstable_session_fork", "unstable_session_options", "unstable_session_rewind"] }
 agent-client-protocol-conductor = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "fs", "process", "time", "signal"] }
 tokio-tungstenite = { workspace = true }
@@ -69,11 +73,13 @@ toml = { workspace = true }
 pulldown-cmark = { workspace = true }
 
 [dev-dependencies]
+uniji-adapter-host = { workspace = true, features = ["testing"] }
 # Pinned to the major the ACP schema crate itself derives against; the graph
 # also carries schemars 0.9, whose `JsonSchema` is a different trait.
 schemars = { workspace = true }
 uniji-usage = { workspace = true, features = ["testing"] }
 proptest = { workspace = true }
+tracing-subscriber = { workspace = true }
 # why: an unprompted turn's quiet window is 30s, which a test crosses on a
 # paused clock rather than by waiting it out.
 tokio = { workspace = true, features = ["test-util"] }

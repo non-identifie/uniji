@@ -27,7 +27,7 @@ use crate::elicitation_lease::ElicitationRegistry;
 use crate::extension::ConnectionId;
 use crate::permission::{AskScope, PermissionRegistry};
 use crate::sequence::{SequencedEvent, Sequences};
-use crate::transcript::Transcript;
+use crate::session_file::Transcript;
 
 /// The stream every connection reads: each event numbered in send order, so
 /// that a replay can name the last one it reflects.
@@ -260,6 +260,9 @@ pub struct SessionEntry {
     /// Live state, not persisted: the branch a resume recut, until a turn
     /// records it as `worktree_recut`.
     pub pending_worktree_recut: Option<String>,
+    /// Live state, not persisted: the archive snapshot a resume's rebuilt worktree
+    /// lacks, until a turn records it as `worktree_unrestored`.
+    pub pending_worktree_unrestored: Option<crate::worktree::Unapplied>,
     /// Persisted as an `unread` record. Cleared by `mark_read` and by a close.
     pub unread_since: Option<u64>,
     /// Persisted as a `marked` record. Unmarked whenever `archived_at` is set.
@@ -284,6 +287,8 @@ pub struct SessionEntry {
     pub async_tasks: crate::air_tasks::AsyncTasks,
     /// Live state, not persisted: an agent predicts for the session it is running.
     pub prompt_suggestions: crate::air_suggestions::Predicted,
+    /// Live state, not persisted: a restart forgets them, and a rewind then forks.
+    pub agent_cursors: crate::agent_cursors::AgentCursors,
     /// Live state, not persisted: the count of the last prompt or steer its agent took.
     /// `crate::message_hops`
     pub message_hops: u32,
@@ -778,6 +783,11 @@ impl TurnControl {
         self.cancel.stop_async_task(async_task_id).await
     }
 
+    /// See [`CancelHandle::rewind`].
+    pub(crate) async fn rewind(&self, cursor: &str) -> Result<(), agent_client_protocol::Error> {
+        self.cancel.rewind(cursor).await
+    }
+
     pub(crate) async fn cancel_terminal(
         &self,
         terminal_id: String,
@@ -1089,7 +1099,7 @@ pub struct SharedState {
     /// `SessionEntry::transcript`, never the reverse.** `open_session` takes
     /// both, in that order, inside one critical section — a caller that locks
     /// a transcript first and then reaches for this one, while both are held,
-    /// deadlocks against it. [`crate::transcript::record_entry`] locks this
+    /// deadlocks against it. [`crate::session_file::record_entry`] locks this
     /// *after* dropping its transcript guard for exactly that reason, and
     /// documents the caller-side half of the same rule: nothing may hold this
     /// lock when it is called.
@@ -1127,16 +1137,23 @@ pub struct SharedState {
     pub next_connection_id: AtomicU64,
     /// Where each session's transcript file is written.
     pub sessions_dir: PathBuf,
+    /// Whether those files are written, and whether one that is not fails the session.
+    pub persistence: Persistence,
     /// The devices to notify, and what is sent them.
     pub push: crate::push::Push,
     /// What the extensions linked into this daemon serve.
     pub extensions: crate::extension::Extensions,
+    /// The servers this daemon relays beside its own sessions.
+    pub relays: crate::hub::Relayed,
     /// The ordinal the next minted `Session <n>` label takes.
     pub next_label: AtomicU64,
     /// The adapters this daemon was started with, and their live connections.
     pub adapters: AdapterRegistry,
-    /// What this daemon was started with, for the handshake to advertise.
-    pub adapter_specs: Vec<uniji_protocol::initialize::AdvertisedAgent>,
+    /// What each adapter is declared with now, for the handshake to advertise:
+    /// what this daemon was started with, as a reload last changed it.
+    pub adapter_specs: std::sync::RwLock<Vec<uniji_protocol::initialize::AdvertisedAgent>>,
+    /// Where a reload rereads the adapters from — see [`crate::agent_reload`].
+    pub agent_source: crate::agent_reload::Source,
     /// The `_meta` each adapter's `session/new` carries — see [`crate::session_meta`].
     pub session_meta: crate::session_meta::SessionMeta,
     /// The sessions whose turn a host this daemon cannot attach to still runs.
@@ -1173,31 +1190,8 @@ pub struct SharedState {
     /// and run in parallel, cannot reach each other's.
     #[cfg(test)]
     pub(crate) stalls: crate::stall::Stalls,
-    /// The rewind a test fixture stands in for.
-    #[cfg(any(test, feature = "testing"))]
-    pub fixture_rewind: crate::rewind_fixture::RewindFixture,
-    /// The fork a test fixture stands in for.
-    #[cfg(any(test, feature = "testing"))]
-    pub fixture_fork: crate::fork_fixture::ForkFixture,
-    /// What a test fixture withholds from the agent.
-    #[cfg(any(test, feature = "testing"))]
-    pub fixture_withheld: crate::withheld_fixture::Withheld,
-    /// The turn end a test fixture holds back.
-    #[cfg(any(test, feature = "testing"))]
-    pub fixture_turn_end: crate::turn_end_fixture::HeldTurnEnd,
-    /// The bind a test fixture holds back.
-    #[cfg(any(test, feature = "testing"))]
-    pub fixture_bind: crate::held_fixture::Held,
-    /// The connection end a test fixture holds back.
-    #[cfg(any(test, feature = "testing"))]
-    pub fixture_connection_end: crate::held_fixture::Held,
-    /// Stops a worktree removal after its snapshot, as a restart would.
-    #[cfg(any(test, feature = "testing"))]
-    pub fixture_removal_cut_short: std::sync::atomic::AtomicBool,
-    /// The worktree removal a test fixture holds back between its snapshot and
-    /// the recheck before the remove.
-    #[cfg(any(test, feature = "testing"))]
-    pub fixture_removal_held: crate::held_fixture::Held,
+    /// What a test arms against this daemon — see [`crate::fixtures`].
+    pub fixtures: crate::fixtures::Fixtures,
 }
 
 impl std::fmt::Debug for SharedState {
@@ -1208,15 +1202,40 @@ impl std::fmt::Debug for SharedState {
     }
 }
 
+/// Whether a daemon keeps its sessions' files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Persistence {
+    /// Every file is kept, and a session whose header cannot be written is refused.
+    Required,
+    /// Nothing is written, whatever the sessions directory holds.
+    Off,
+    /// Kept while the sessions directory exists, as a test harness may leave it out.
+    WhileTheDirectoryExists,
+}
+
+impl Persistence {
+    /// Whether a session whose header did not land is refused.
+    pub(crate) fn required(self, sessions_dir: &std::path::Path) -> bool {
+        match self {
+            Self::Required => true,
+            Self::Off => false,
+            Self::WhileTheDirectoryExists => sessions_dir.is_dir(),
+        }
+    }
+}
+
 /// What one daemon's state is built from, beyond what every daemon starts empty.
 #[derive(Debug)]
 #[allow(clippy::exhaustive_structs)]
 pub struct Parts {
     /// Becomes [`SharedState::sessions_dir`].
     pub sessions_dir: PathBuf,
+    /// Becomes [`SharedState::persistence`].
+    pub persistence: Persistence,
     /// Becomes [`SharedState::adapters`].
     pub adapters: AdapterRegistry,
-    /// Becomes [`SharedState::adapter_specs`].
+    /// Becomes [`SharedState::adapter_specs()`].
     pub adapter_specs: Vec<uniji_protocol::initialize::AdvertisedAgent>,
     /// Becomes [`SharedState::push`].
     pub push: crate::push::Push,
@@ -1257,6 +1276,7 @@ impl Parts {
     ) -> Self {
         Self {
             sessions_dir,
+            persistence: Persistence::WhileTheDirectoryExists,
             adapters,
             adapter_specs,
             push,
@@ -1282,12 +1302,49 @@ pub fn idle_grace(worktrees: &uniji_config::Worktrees) -> std::time::Duration {
 }
 
 impl SharedState {
+    /// What each adapter is declared with, in declaration order.
+    #[must_use]
+    pub fn adapter_specs(&self) -> Vec<uniji_protocol::initialize::AdvertisedAgent> {
+        self.read_specs().clone()
+    }
+
     /// The command an adapter is configured to start with.
     pub(crate) fn adapter_command(&self, adapter: &str) -> Option<String> {
-        self.adapter_specs
+        self.read_specs()
             .iter()
             .find(|spec| spec.name == adapter)
             .map(|spec| spec.command.clone())
+    }
+
+    /// Takes each already declared adapter's declaration from `declared`, leaving one it does
+    /// not name as it was, and returns the adapters whose command changed.
+    pub(crate) fn redeclare(
+        &self,
+        declared: &[uniji_protocol::initialize::AdvertisedAgent],
+    ) -> Vec<String> {
+        let mut specs = self
+            .adapter_specs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut changed = Vec::new();
+        for spec in specs.iter_mut() {
+            let Some(now) = declared.iter().find(|now| now.name == spec.name) else {
+                continue;
+            };
+            if now.command != spec.command {
+                changed.push(spec.name.clone());
+            }
+            *spec = now.clone();
+        }
+        changed
+    }
+
+    fn read_specs(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, Vec<uniji_protocol::initialize::AdvertisedAgent>> {
+        self.adapter_specs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The one constructor every daemon, ephemeral core and test harness uses.
@@ -1295,6 +1352,7 @@ impl SharedState {
     pub fn new(parts: Parts) -> Arc<Self> {
         let Parts {
             sessions_dir,
+            persistence,
             adapters,
             adapter_specs,
             push,
@@ -1326,11 +1384,14 @@ impl SharedState {
             elicitations: ElicitationRegistry::default(),
             next_connection_id: AtomicU64::new(1),
             sessions_dir,
+            persistence,
             push,
             extensions,
+            relays: crate::hub::Relayed::default(),
             next_label: AtomicU64::new(next_label),
             adapters,
-            adapter_specs,
+            adapter_specs: std::sync::RwLock::new(adapter_specs),
+            agent_source: crate::agent_reload::Source::default(),
             session_meta,
             drains: crate::drain::Drains::default(),
             roots,
@@ -1347,22 +1408,7 @@ impl SharedState {
             product_version,
             #[cfg(test)]
             stalls: crate::stall::Stalls::default(),
-            #[cfg(any(test, feature = "testing"))]
-            fixture_rewind: crate::rewind_fixture::RewindFixture::default(),
-            #[cfg(any(test, feature = "testing"))]
-            fixture_fork: crate::fork_fixture::ForkFixture::default(),
-            #[cfg(any(test, feature = "testing"))]
-            fixture_withheld: crate::withheld_fixture::Withheld::default(),
-            #[cfg(any(test, feature = "testing"))]
-            fixture_turn_end: crate::turn_end_fixture::HeldTurnEnd::default(),
-            #[cfg(any(test, feature = "testing"))]
-            fixture_bind: crate::held_fixture::Held::default(),
-            #[cfg(any(test, feature = "testing"))]
-            fixture_connection_end: crate::held_fixture::Held::default(),
-            #[cfg(any(test, feature = "testing"))]
-            fixture_removal_cut_short: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(any(test, feature = "testing"))]
-            fixture_removal_held: crate::held_fixture::Held::default(),
+            fixtures: crate::fixtures::Fixtures::default(),
         })
     }
 
@@ -1371,6 +1417,12 @@ impl SharedState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(session_id.to_string());
+    }
+
+    /// Whether a record for `session_id` may be written.
+    #[must_use]
+    pub(crate) fn records(&self, session_id: &str) -> bool {
+        self.persistence != Persistence::Off && !self.is_deleted(session_id)
     }
 
     #[must_use]
@@ -1423,6 +1475,7 @@ impl SharedState {
         let via = self.subagent_root(&event);
         let sequenced = match event.topic() {
             Some(Topic::Sessions) => SequencedEvent::at(event, self.sequences.next_session_list()),
+            Some(Topic::Auth) => SequencedEvent::at(event, self.sequences.next_auth()),
             _ => SequencedEvent::unsequenced(event).via(via),
         };
         self.numbered.publish(&sequenced);
@@ -1449,6 +1502,15 @@ impl SharedState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.sequences.session_list()
+    }
+
+    /// [`Self::session_list_seq`] for the `auth` topic.
+    pub(crate) fn auth_seq(&self) -> Seq {
+        let _numbering = self
+            .state_follower
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.sequences.auth()
     }
 
     /// Broadcasts an event at the sequence number its record was written under.
@@ -1592,6 +1654,8 @@ pub enum DaemonCommand {
         /// The last update the daemon acknowledges having read.
         acked: u64,
     },
+    /// Reads the agent's sign-in, or signs it in or out.
+    Auth(crate::agent_auth::AuthCommand),
     /// ACP `session/close`, sent only to an adapter that advertises it.
     CloseAcpSession {
         /// The agent's id for the session.
@@ -1746,6 +1810,14 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn only_a_harness_reads_a_missing_sessions_directory_as_not_kept() {
+        let missing = std::path::Path::new("/nonexistent/uniji-sessions");
+        assert!(Persistence::Required.required(missing));
+        assert!(!Persistence::WhileTheDirectoryExists.required(missing));
+        assert!(!Persistence::Off.required(std::env::temp_dir().as_path()));
+    }
 
     #[test]
     fn sessions_events_are_sent_in_the_order_they_are_numbered() {

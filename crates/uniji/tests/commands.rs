@@ -113,7 +113,7 @@ fn the_released_build_offers_the_uniji_and_ssh_kinds_only() {
     let home = tempfile::tempdir().expect("a home");
     let (_, docs) = uniji(home.path(), &["config", "docs"]);
     assert!(
-        docs.contains("  kind  (uniji, ssh, required, read by client)"),
+        docs.contains("  kind  (uniji, ssh, required, read by daemon, client)"),
         "{docs}"
     );
     let (_, help) = uniji(home.path(), &["server", "add", "--help"]);
@@ -132,10 +132,16 @@ fn the_released_build_offers_the_uniji_and_ssh_kinds_only() {
         "config check and server list each name the server kinds: {reference}"
     );
     for schema in &schemas {
-        assert_eq!(
-            schema["$defs"]["ServerKind"]["enum"],
-            serde_json::json!(["uniji", "ssh"]),
+        let kind = &schema["$defs"]["ServerKind"];
+        assert!(
+            kind["description"]
+                .as_str()
+                .is_some_and(|text| text.contains("connects to uniji and ssh;")),
             "{schema}"
+        );
+        assert!(
+            kind["enum"].is_null(),
+            "an unserved kind is printed too: {schema}"
         );
         let mut kinds = Vec::new();
         kind_fields(schema, &mut kinds);

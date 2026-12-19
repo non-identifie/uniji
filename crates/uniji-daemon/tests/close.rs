@@ -360,6 +360,38 @@ async fn a_closed_session_resumes_the_agents_own_session_when_the_adapter_can_lo
     );
 }
 
+/// An overload is one a later attempt can get past, so it does not cost the agent's own session:
+/// the prompt is refused with ACP's `-32004` and the next bind can still load it.
+#[tokio::test]
+async fn an_overloaded_load_is_relayed_rather_than_replaced_by_a_fresh_session() {
+    let loads = LoadLog::new();
+    let (state, mut events) = harness(vec![(
+        "claude".to_string(),
+        loadable_stub_runner("acp", loads.clone(), TraceLog::new()),
+    )]);
+    let session_id = new_session(&state).await;
+    prompt(&state, &session_id, "first")
+        .await
+        .expect("accepted");
+    turn_ends(&mut events, &session_id).await;
+    let before = acp_session_id(&state, &session_id).await;
+    close(&state, &session_id).await.expect("closes");
+    settle().await;
+
+    loads.overload();
+    let refused = prompt(&state, &session_id, "second")
+        .await
+        .expect_err("the rebind was refused");
+
+    assert_eq!(refused.code, uniji_protocol::error_code::OVERLOADED);
+    assert_eq!(loads.ids().len(), 1, "the load was tried");
+    assert_eq!(
+        acp_session_id(&state, &session_id).await,
+        before,
+        "no fresh session replaced the agent's own"
+    );
+}
+
 /// The separation `errored` exists for. Both paths reach `prompt_tx: None`, and
 /// only one of them means something broke — a client that conflated them would
 /// show every closed session as a dead agent.

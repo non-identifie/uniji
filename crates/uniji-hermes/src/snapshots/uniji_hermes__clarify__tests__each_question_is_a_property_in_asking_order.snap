@@ -1,0 +1,61 @@
+---
+source: crates/uniji-hermes/src/clarify.rs
+---
+{
+  "q0": {
+    "type": "string",
+    "title": "Which colour?",
+    "oneOf": [
+      {
+        "const": "red (Recommended)",
+        "title": "red (Recommended)"
+      },
+      {
+        "const": "blue",
+        "title": "blue"
+      }
+    ]
+  },
+  "q0_other": {
+    "type": "string",
+    "title": "Other",
+    "_meta": {
+      "sh.uniji/property": {
+        "freeTextFor": "q0"
+      }
+    }
+  },
+  "q1": {
+    "type": "array",
+    "title": "Which sizes?",
+    "items": {
+      "anyOf": [
+        {
+          "const": "s",
+          "title": "s"
+        },
+        {
+          "const": "m",
+          "title": "m"
+        },
+        {
+          "const": "l",
+          "title": "l"
+        }
+      ]
+    }
+  },
+  "q1_other": {
+    "type": "string",
+    "title": "Other",
+    "_meta": {
+      "sh.uniji/property": {
+        "freeTextFor": "q1"
+      }
+    }
+  },
+  "q2": {
+    "type": "string",
+    "title": "Anything else?"
+  }
+}

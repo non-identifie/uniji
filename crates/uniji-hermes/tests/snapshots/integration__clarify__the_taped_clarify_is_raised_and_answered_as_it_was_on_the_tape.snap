@@ -1,0 +1,17 @@
+---
+source: crates/uniji-hermes/tests/clarify.rs
+---
+{
+  "type": "string",
+  "title": "Which colour?",
+  "oneOf": [
+    {
+      "const": "red (Recommended)",
+      "title": "red (Recommended)"
+    },
+    {
+      "const": "blue",
+      "title": "blue"
+    }
+  ]
+}

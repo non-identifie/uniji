@@ -50,6 +50,11 @@ impl SessionTokens {
     #[must_use]
     pub fn persisted(file: PathBuf) -> Self {
         let bound: HashMap<String, SessionId> = std::fs::read(&file)
+            .inspect_err(|error| {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(file = %file.display(), %error, "agents' bound tokens are not recognized: the token file could not be read");
+                }
+            })
             .ok()
             .and_then(|bytes| {
                 serde_json::from_slice(&bytes)
@@ -242,6 +247,35 @@ mod tests {
 
     fn file(dir: &tempfile::TempDir) -> std::path::PathBuf {
         dir.path().join("session-tokens.json")
+    }
+
+    #[test]
+    fn a_token_file_that_cannot_be_read_is_logged() {
+        let (log, _guard) = crate::log_capture::Captured::start();
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(file(&dir), "{}").expect("writes");
+        std::fs::set_permissions(file(&dir), std::fs::Permissions::from_mode(0o000))
+            .expect("chmod");
+
+        let tokens = SessionTokens::persisted(file(&dir));
+
+        assert!(tokens.held().is_empty());
+        assert!(
+            log.text().contains("token file could not be read"),
+            "{}",
+            log.text()
+        );
+    }
+
+    #[test]
+    fn a_missing_token_file_is_not_logged() {
+        let (log, _guard) = crate::log_capture::Captured::start();
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let tokens = SessionTokens::persisted(file(&dir));
+
+        assert!(tokens.held().is_empty());
+        assert_eq!(log.text(), "");
     }
 
     #[test]

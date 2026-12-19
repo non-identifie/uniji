@@ -9,7 +9,8 @@ use agent_client_protocol::v1::schema::{InitializeRequest, InitializeResponse};
 use agent_client_protocol::{AcpAgent, Client, ConnectTo};
 use anyhow::{Context, Result, anyhow};
 
-use crate::acp::{agent_config, client_capabilities};
+use crate::acp::agent_config;
+use crate::client_capabilities::client_capabilities;
 
 /// What an adapter said to `initialize`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +99,18 @@ mod tests {
             error.to_string().contains("uniji-definitely-not-installed"),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_probed_program_is_told_to_open_no_browser() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let seen = dir.path().join("seen");
+        let command = format!(
+            "sh -c 'printf \"%s\" \"${{NO_BROWSER-unset}}\" > {}'",
+            seen.display()
+        );
+        initialize(&command, BRIEF).await.expect_err("it exits");
+        assert_eq!(std::fs::read_to_string(&seen).expect("it ran"), "1");
     }
 
     #[tokio::test]

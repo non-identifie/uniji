@@ -19,6 +19,7 @@ use uniji_protocol::{
     elicitation::{
         CreateElicitationResponse, ElicitationId, ElicitationRequestedNotification,
         ElicitationResolvedNotification, ElicitationSchema, Meta, RaisedMode, Unfit, validate,
+        validate_page,
     },
     event::Event,
     session::SessionId,
@@ -26,9 +27,9 @@ use uniji_protocol::{
 use uniji_server::asks::Resolutions;
 use uniji_server::elicitation::cancelled;
 
-use crate::permission::{AgentGone, AskScope, Deliver};
+use crate::permission::{AgentGone, AskScope, Deliver, ids_where};
+use crate::session_file::Transcript;
 use crate::state::SharedState;
-use crate::transcript::Transcript;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RespondError {
@@ -63,8 +64,10 @@ pub struct Asked {
     pub tool_call_id: Option<String>,
     /// What the agent asks the person.
     pub message: String,
-    /// The form the answer has to fit.
+    /// The form the answer has to fit; empty for a page to open.
     pub requested_schema: ElicitationSchema,
+    /// The page to open, when the agent asks for one rather than a form.
+    pub url: Option<String>,
     /// When the agent stops waiting, in milliseconds since the epoch.
     pub deadline_at: Option<u64>,
     /// The agent's own `_meta`, passed through.
@@ -128,7 +131,7 @@ impl std::fmt::Debug for ElicitationRegistry {
 
 impl Default for ElicitationRegistry {
     fn default() -> Self {
-        Self::starting_at(crate::transcript::now_ms())
+        Self::starting_at(crate::session_file::now_ms())
     }
 }
 
@@ -164,7 +167,8 @@ impl ElicitationRegistry {
     ) -> (ElicitationRequestedNotification, oneshot::Receiver<()>) {
         let seq = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let elicitation_id = earlier.unwrap_or_else(|| {
-            ElicitationId::new(format!("elicitation-{}-{seq}", self.boot).as_str())
+            let minted = format!("elicitation-{}-{seq}", self.boot);
+            ElicitationId::new(uniji_server::question_id::of(&asked.session_id, &minted).as_str())
         });
         let params = ElicitationRequestedNotification {
             session_id: asked.session_id,
@@ -172,9 +176,14 @@ impl ElicitationRegistry {
             tool_call_id: asked.tool_call_id,
             message: asked.message,
             requested_schema: asked.requested_schema,
+            mode: if asked.url.is_some() {
+                RaisedMode::Url
+            } else {
+                RaisedMode::Form
+            },
+            url: asked.url,
             deadline_at: asked.deadline_at,
             meta: asked.meta,
-            mode: RaisedMode::Form,
         };
         let (answer, receiver) = oneshot::channel();
         self.held().pending.insert(
@@ -205,7 +214,11 @@ impl ElicitationRegistry {
         let Some(entry) = held.pending.get(elicitation_id) else {
             return Err(not_pending);
         };
-        validate(&entry.params.requested_schema, &response).map_err(RespondError::Invalid)?;
+        match entry.params.mode {
+            RaisedMode::Url => validate_page(&response),
+            _ => validate(&entry.params.requested_schema, &response),
+        }
+        .map_err(RespondError::Invalid)?;
         (entry.deliver)(&response).map_err(|AgentGone| RespondError::AgentGone)?;
         let Some(entry) = held.pending.remove(elicitation_id) else {
             return Err(not_pending);
@@ -237,13 +250,9 @@ impl ElicitationRegistry {
         mut announce: impl FnMut(ElicitationResolvedNotification),
     ) {
         let mut held = self.held();
-        let ours: Vec<String> = held
-            .pending
-            .iter()
-            .filter(|(_, entry)| entry.params.session_id == session_id)
-            .filter(|(_, entry)| only.is_none_or(|scope| entry.scope == scope))
-            .map(|(id, _)| id.clone())
-            .collect();
+        let ours = ids_where(&held.pending, |entry| {
+            entry.params.session_id == session_id && only.is_none_or(|scope| entry.scope == scope)
+        });
         let _until_all_are_announced: Vec<Pending> = ours
             .iter()
             .filter_map(|id| held.withdraw(id, &mut announce))
@@ -365,10 +374,10 @@ impl Drop for ElicitationLease {
             if let Some(recorded) = recorded {
                 let ended = ElicitationBody {
                     response: Some(response),
-                    decided_at: Some(crate::transcript::now_ms()),
+                    decided_at: Some(crate::session_file::now_ms()),
                     ..recorded.pending
                 };
-                crate::transcript::update_entry(
+                crate::session_file::update_entry(
                     &state,
                     &recorded.session_id,
                     &recorded.transcript,
@@ -378,7 +387,7 @@ impl Drop for ElicitationLease {
                 .await;
             }
             if let Some(session_id) = withdrawn {
-                crate::ipc::publish_session_changed(&state, &session_id).await;
+                crate::session_view::publish_session_changed(&state, &session_id).await;
             }
         });
     }
@@ -408,6 +417,7 @@ mod tests {
             tool_call_id: None,
             message: "Which?".to_string(),
             requested_schema: store(),
+            url: None,
             deadline_at: None,
             meta,
         }
@@ -504,6 +514,14 @@ mod tests {
         assert_eq!(params.mode, RaisedMode::Form);
         assert_eq!(params.meta, Some(meta));
         assert_eq!(registry.pending_for("s1"), vec![params]);
+    }
+
+    /// The permissions protocol page, § A question's id.
+    #[test]
+    fn an_id_carries_its_session() {
+        let registry = ElicitationRegistry::starting_at(7);
+        let (id, _a) = register(&registry, "claude:1:s1");
+        assert_eq!(id, "claude:1:s1/elicitation-7-1");
     }
 
     #[test]

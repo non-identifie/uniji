@@ -9,9 +9,10 @@ use uniji_protocol::{
     session::{MarkReadRequest, MarkReadResponse, SessionId},
 };
 
-use crate::ipc::{encode_result, publish_session_changed};
+use crate::ipc::encode_result;
+use crate::session_file::{now_ms, record_unread};
+use crate::session_view::publish_session_changed;
 use crate::state::{SessionEntry, SharedState};
-use crate::transcript::{now_ms, record_unread};
 
 /// For a caller already holding the session list that cannot await under it; the stamp is
 /// persisted with [`persist_stamp`] once the lock is released.

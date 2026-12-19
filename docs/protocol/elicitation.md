@@ -2,7 +2,8 @@
 
 The Uniji protocol carries ACP's
 [elicitation](https://agentclientprotocol.com/protocol/v2/elicitation) in
-[form mode](https://agentclientprotocol.com/protocol/v2/elicitation#form-mode),
+[form mode](https://agentclientprotocol.com/protocol/v2/elicitation#form-mode)
+and [URL mode](https://agentclientprotocol.com/protocol/v2/elicitation#url-mode),
 with ACP v2's types. The request's members, the form (`ElicitationSchema`),
 the response (`CreateElicitationResponse`, with its `accept`, `decline` and
 `cancel` actions, per ACP's
@@ -43,16 +44,69 @@ with [`$/cancel_request`](https://agentclientprotocol.com/protocol/v2/cancellati
   other requests are withdrawn, are the permission's rules
   ([Asking every connection](./permissions.md#asking-every-connection)). A client
   answers a withdrawn request with the `cancel` action.
-- A connection that did not declare `elicitation.form` is never sent
-  `elicitation/create`, as ACP has it, and answers through
+- A connection that did not declare `elicitation.form` is never sent a form
+  `elicitation/create`, and one that did not declare ACP's `elicitation.url` is
+  never sent a URL one, as ACP has it. Either answers through
   `_sh.uniji/elicitation/respond` if at all.
 
-A server advertises form mode to an agent and never URL mode, which ACP lets a
-client do ([capabilities](https://agentclientprotocol.com/protocol/v2/elicitation#checking-support)).
-URL mode is never advertised, so `elicitation/complete` never occurs. An agent
-whose `auth/login` runs only through a URL-mode elicitation has no way to
-log in through Uniji. Neither is a
-departure.
+| `elicitation/create` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | |
+| `toolCallId` | params | string | absent | |
+| `mode` | params | `"form"`, `"url"` | required | |
+| `message` | params | string | required | |
+| `requestedSchema` | params | `ElicitationSchema` | required in form mode | carries `_meta["sh.uniji/form"]` |
+| `elicitationId` | params | string | required in URL mode | the server's, never the agent's |
+| `url` | params | string | required in URL mode | |
+| `_meta["sh.uniji/elicitation"]` | params | object | required | |
+| `action` | result | `"accept"`, `"decline"`, `"cancel"` | required | |
+| `content` | result | object | absent | with `accept` only |
+
+| `sh.uniji/elicitation` | Type | Default | Limit |
+| --- | --- | --- | --- |
+| `elicitationId` | string | required | [a question's id](./permissions.md#a-questions-id) |
+| `deadlineAt` | integer | absent: no deadline | epoch milliseconds; advisory |
+
+## URL mode
+
+A URL elicitation asks a person to open a page outside the client, such as a
+sign-in. A server MAY advertise ACP's `elicitation.url` to an agent, as ACP
+lets a client do
+([capabilities](https://agentclientprotocol.com/protocol/v2/elicitation#checking-support)).
+One that does raises a session-scoped URL elicitation as it raises a form:
+
+- It records the entry, publishes `_sh.uniji/elicitation/requested`, lists it in
+  `pendingElicitations`, and sends `elicitation/create` to every connection
+  where the session is active and whose `initialize` declared `elicitation.url`.
+  The first answer wins, from any connection, as for a form.
+- The request is ACP's URL-mode request, with the server's `elicitationId` as
+  ACP's `elicitationId`. The agent's own id never reaches a client.
+- `accept` means the person agreed to open the page, not that what it asks is
+  done. It carries no `content`, and one that does is refused with
+  `answerRefused`, as an answer naming a property the form does not ask is.
+- **`elicitation/complete`.** When the agent sends ACP's
+  [`elicitation/complete`](https://agentclientprotocol.com/protocol/v2/elicitation#completion-notifications)
+  for it, the server sends `elicitation/complete` with its own `elicitationId`
+  to each connection it sent the URL `elicitation/create` to, once. It may
+  arrive after the elicitation resolved, and it changes neither the
+  elicitation nor its entry.
+
+A URL elicitation scoped by `requestId` belongs to one request a connection
+made, which the server relayed to the agent. The server sends `elicitation/create`
+to that connection alone, with ACP's request scope naming the connection's own
+request id, and to no other. It has no session, so it is neither pushed,
+recorded nor listed. One scoped to a request the server cannot trace to a
+connection is not raised ([Forms that are not raised](#forms-that-are-not-raised)).
+Only the response to that `elicitation/create` answers it: no
+`_sh.uniji/elicitation/requested` is published, and `_sh.uniji/elicitation/respond`
+naming it is refused `UNKNOWN_ELICITATION`. A response that is an error, or is no
+answer to a page, reaches the agent as `cancel`. When the request it belongs to
+ends, or the agent withdraws it, the server withdraws it with `$/cancel_request`. No
+`elicitation/complete` follows the answer to that request, which says the page is done with.
+
+| `elicitation/complete` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `elicitationId` | params | string | required | the server's |
 
 ## What Uniji adds to ACP
 
@@ -62,9 +116,9 @@ that come and go.
 
 | Uniji adds | Why ACP has no equivalent |
 | --- | --- |
-| [Advertising form elicitation](#fan-out-and-the-life-of-an-elicitation) to each agent on behalf of every client | ACP's client advertises what it can itself show |
+| [Advertising form elicitation](#fan-out-and-the-life-of-an-elicitation), and [URL elicitation](#url-mode), to each agent on behalf of every client | ACP's client advertises what it can itself show |
 | [`_sh.uniji/elicitation/requested`](#_shunijielicitationrequested), the push that carries the request to every connection the session is active on | ACP's form reaches its one client alone |
-| `elicitationId`, the server's id for the elicitation, on the push and under the request's `_meta["sh.uniji/elicitation"]` ([rules](#_shunijielicitationrequested)) | ACP's `elicitationId` exists only in URL mode, and is the agent's |
+| `elicitationId`, the server's id for the elicitation, on the push and under the request's `_meta["sh.uniji/elicitation"]` ([rules](#_shunijielicitationrequested)) | ACP's `elicitationId` exists only in URL mode, and is the agent's; in [URL mode](#url-mode) the server's replaces it |
 | `sessionId`, Uniji's id for the session the elicitation blocks; a client filters on it | ACP's is the agent's own session id, which a Uniji client does not see |
 | [`deadlineAt`](#_shunijielicitationrequested), advisory | ACP has no deadline |
 | [`_meta["sh.uniji/form"].order`](#the-order-a-form-asks-in), the order of the form's properties | ACP's form is an object, and many decoders keep no member order |
@@ -91,19 +145,19 @@ sequenceDiagram
     A->>S: elicitation/create {form}
     S-->>C1: session/update {_sh.uniji/elicitation, no response}
     S-->>C2: session/update {_sh.uniji/elicitation, no response}
-    S-->>C1: _sh.uniji/elicitation/requested {elicitationId: elicitation-3}
-    S-->>C2: _sh.uniji/elicitation/requested {elicitationId: elicitation-3}
-    S->>C1: elicitation/create {id: q1, elicitation-3}
-    S->>C2: elicitation/create {id: q2, elicitation-3}
+    S-->>C1: _sh.uniji/elicitation/requested {elicitationId: sess_123/elicitation-3}
+    S-->>C2: _sh.uniji/elicitation/requested {elicitationId: sess_123/elicitation-3}
+    S->>C1: elicitation/create {id: q1, sess_123/elicitation-3}
+    S->>C2: elicitation/create {id: q2, sess_123/elicitation-3}
     S-->>C1: session/update {state_update, state: requires_action}
     S-->>C2: session/update {state_update, state: requires_action}
     Note over S: turn held open, no timer
-    C1->>S: _sh.uniji/elicitation/respond {elicitation-3, accept}
-    C2->>S: _sh.uniji/elicitation/respond {elicitation-3, decline}
+    C1->>S: _sh.uniji/elicitation/respond {sess_123/elicitation-3, accept}
+    C2->>S: _sh.uniji/elicitation/respond {sess_123/elicitation-3, decline}
     S->>A: accept {content}
     Note over A: accepts
-    S-->>C1: _sh.uniji/elicitation/resolved {elicitation-3, accept}
-    S-->>C2: _sh.uniji/elicitation/resolved {elicitation-3, accept}
+    S-->>C1: _sh.uniji/elicitation/resolved {sess_123/elicitation-3, accept}
+    S-->>C2: _sh.uniji/elicitation/resolved {sess_123/elicitation-3, accept}
     S-->>C1: $/cancel_request {q1}
     S-->>C2: $/cancel_request {q2}
     S-->>C1: {}
@@ -163,7 +217,8 @@ withdraws its requests, then patches the entry.
   [`elicitation.form`](https://agentclientprotocol.com/protocol/v2/elicitation#checking-support)
   client capability to each agent on behalf of every client, whether or not
   any connected client can show an elicitation, so that an agent under Uniji
-  never falls back to asking in prose. It MUST NOT advertise URL mode.
+  never falls back to asking in prose. It MAY advertise URL mode
+  ([URL mode](#url-mode)).
 - A client is not required to show elicitations. A connection that shows none
   still sees the session `requires_action`, and can end the wait by
   [cancelling the turn](./cancellation.md), which resolves a foreground
@@ -178,7 +233,7 @@ withdraws its requests, then patches the entry.
   "method": "_sh.uniji/elicitation/requested",
   "params": {
     "sessionId": "sess_123",
-    "elicitationId": "elicitation-3",
+    "elicitationId": "sess_123/elicitation-3",
     "toolCallId": "call_4",
     "mode": "form",
     "message": "A few questions before I continue",
@@ -195,20 +250,34 @@ withdraws its requests, then patches the entry.
 }
 ```
 
-The params are ACP's form-mode
+A URL elicitation carries `url` in place of `requestedSchema`:
+
+```json
+{ "jsonrpc": "2.0", "method": "_sh.uniji/elicitation/requested", "params": {
+  "sessionId": "sess_123", "elicitationId": "sess_123/elicitation-4",
+  "mode": "url", "message": "Sign in to continue", "url": "https://example.com/device"
+} }
+```
+
+The params are ACP's session-scoped
 [`elicitation/create`](https://agentclientprotocol.com/protocol/v2/elicitation#creating-an-elicitation)
 params, with Uniji's `sessionId` in place of the agent's and Uniji's
 `elicitationId` and `deadlineAt` beside them. `toolCallId`, `mode`, `message`,
-`requestedSchema` and `_meta` are relayed as the agent sent them, except that
+`requestedSchema`, `url` and `_meta` are relayed as the agent sent them, except that
 `requestedSchema` carries
 [`_meta["sh.uniji/form"].order`](#the-order-a-form-asks-in), and may carry
 [`_meta["sh.uniji/property"].freeTextFor`](#pairing-a-typed-answer-with-options).
 
-| Field | Type | |
-| --- | --- | --- |
-| `sessionId` | string | The Uniji session whose turn is blocked |
-| `elicitationId` | string | The server's id for this elicitation |
-| `deadlineAt` | integer | OPTIONAL. Epoch milliseconds after which the agent stops waiting. Advisory |
+| `_sh.uniji/elicitation/requested` | In | Type | Default | Limit | |
+| --- | --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | | The Uniji session whose turn is blocked |
+| `elicitationId` | params | string | required | | The server's id for this elicitation |
+| `toolCallId` | params | string | absent | | The agent's, relayed |
+| `mode` | params | `"form"`, `"url"` | `"form"` | | The agent's, relayed |
+| `message` | params | string | required | | The agent's, relayed |
+| `requestedSchema` | params | `ElicitationSchema` | required in form mode, absent in URL mode | | The agent's, with `_meta["sh.uniji/form"]` |
+| `url` | params | string | required in URL mode, absent in form mode | | The page to open, the agent's |
+| `deadlineAt` | params | integer | absent: no deadline | epoch milliseconds | After which the agent stops waiting. Advisory |
 
 - The server issues `elicitationId`, under the rule for
   [a question's id](./permissions.md#a-questions-id).
@@ -241,6 +310,10 @@ the order of its properties travels as an array beside them:
   "_meta": { "sh.uniji/form": { "order": ["region", "approve"] } } }
 ```
 
+| `sh.uniji/form` | Type | Default | Limit |
+| --- | --- | --- | --- |
+| `order` | array of strings | required | every property's key once |
+
 - A server MUST write `_meta["sh.uniji/form"].order` on every form it raises, naming
   every property's key once, in the order the agent asks them, and MUST keep
   the form's other `_meta` keys. That is the order of the members as the agent
@@ -259,6 +332,10 @@ the order of its properties travels as an array beside them:
 A string property whose `_meta["sh.uniji/property"].freeTextFor` names another property of the
 same form is that property's "type your own" field: typed text is answered
 under the marked property, beside or instead of a pick from the options.
+
+| `sh.uniji/property` | Type | Default | Limit |
+| --- | --- | --- | --- |
+| `freeTextFor` | string | absent: a field of its own | another property of the same form |
 
 - A server that recognises an agent's own way of marking such a field MUST
   also write `_meta["sh.uniji/property"].freeTextFor` on it, and MUST keep the property's
@@ -280,7 +357,7 @@ under the marked property, beside or instead of a pick from the options.
 
 ```json
 { "jsonrpc": "2.0", "id": 14, "method": "_sh.uniji/elicitation/respond", "params": {
-  "elicitationId": "elicitation-3",
+  "elicitationId": "sess_123/elicitation-3",
   "response": { "action": "accept", "content": { "pace": "fast", "pace_other": "and quickly" } }
 } }
 ```
@@ -289,10 +366,11 @@ under the marked property, beside or instead of a pick from the options.
 { "jsonrpc": "2.0", "id": 14, "result": {} }
 ```
 
-| Param | Type | |
-| --- | --- | --- |
-| `elicitationId` | string | REQUIRED. The elicitation to answer |
-| `response` | ACP `CreateElicitationResponse` | REQUIRED. What the person did, as ACP's [responses](https://agentclientprotocol.com/protocol/v2/elicitation#responses) define it |
+| `_sh.uniji/elicitation/respond` | In | Type | Default | Limit | |
+| --- | --- | --- | --- | --- | --- |
+| `elicitationId` | params | string | required | | The elicitation to answer |
+| `response` | params | ACP `CreateElicitationResponse` | required | `content` that fits the form | What the person did, as ACP's [responses](https://agentclientprotocol.com/protocol/v2/elicitation#responses) define it |
+| (none) | result | `{}` | | | |
 
 The params carry no `sessionId`: the elicitation id alone names the
 elicitation. How a client fills `content` from the form is ACP's. It answers
@@ -387,9 +465,15 @@ Nothing on the wire says which connection answered an elicitation:
 {
   "jsonrpc": "2.0",
   "method": "_sh.uniji/elicitation/resolved",
-  "params": { "sessionId": "sess_123", "elicitationId": "elicitation-3", "response": { "action": "decline" } }
+  "params": { "sessionId": "sess_123", "elicitationId": "sess_123/elicitation-3", "response": { "action": "decline" } }
 }
 ```
+
+| `_sh.uniji/elicitation/resolved` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | |
+| `elicitationId` | params | string | required | |
+| `response` | params | `CreateElicitationResponse` | required | |
 
 `response` is the ACP response the elicitation resolved with:
 
@@ -438,12 +522,15 @@ does not fit is not raised, and the server publishes nothing. As ACP has a
 client answer a mode it did not advertise and a form it cannot render, the
 server answers `-32602` with the reason in `data` to:
 
-- URL mode, or a mode the server does not know;
+- URL mode, from a server that does not advertise it, or a mode the server does
+  not know;
 - a property of a type ACP does not define, or a multi-select whose items are
   neither titled options nor plain strings;
 - a `freeTextFor` naming the property itself or a property the form lacks;
 - a form scoped by `requestId` rather than a session. ACP lets a client that
-  advertised form mode receive one, and a server has no session to raise it in.
+  advertised form mode receive one, and a server has no session to raise it in;
+- a URL elicitation scoped by a `requestId` the server cannot trace to a
+  connection's request ([URL mode](#url-mode)).
 
 The server MUST NOT answer any part of a form on the person's behalf, and
 MUST NOT drop a property it cannot raise in order to raise the rest.
@@ -457,7 +544,7 @@ The transcript also records an elicitation: what was asked and how it ended
 {
   "id": 21, "turn": 3, "recordedAt": 1758870001000, "updatedAt": 1758870004000,
   "body": {
-    "sessionUpdate": "_sh.uniji/elicitation", "elicitationId": "elicitation-3", "toolCallId": "call_4",
+    "sessionUpdate": "_sh.uniji/elicitation", "elicitationId": "sess_123/elicitation-3", "toolCallId": "call_4",
     "mode": "form", "message": "A few questions before I continue",
     "requestedSchema": {
       "type": "object", "properties": { "pace": { "type": "string", "enum": ["steady", "fast"] } },

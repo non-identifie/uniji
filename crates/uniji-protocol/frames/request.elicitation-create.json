@@ -97,7 +97,7 @@
         "trace": "t-1"
       },
       "sh.uniji/elicitation": {
-        "elicitationId": "elicitation-1",
+        "elicitationId": "s1/elicitation-1",
         "deadlineAt": 1700000060000
       }
     }

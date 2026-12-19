@@ -2,7 +2,7 @@
 
 A refused request is answered with a JSON-RPC error response, as ACP's are.
 The Uniji protocol uses ACP's codes for ACP's meanings: the five JSON-RPC 2.0
-reserves, and the four ACP defines beside them. Uniji's own codes sit in
+reserves, and the five ACP defines beside them. Uniji's own codes sit in
 `-31999` to `-31000`, outside the two ranges ACP
 [reserves](https://agentclientprotocol.com/protocol/v2/error) for JSON-RPC and
 for itself, `-32768` to `-32000` and `-32899` to `-32800`, so ACP can claim no
@@ -109,65 +109,66 @@ so a client never has to guess from a message whether a person can act on it.
 
 | For | Codes |
 | --- | --- |
-| The user, by the code alone | `-32000`, `-32002`, `-32022`, `-32800`, `-31001`, `-31008`, `-31011`, `-31013`, `-31020` |
+| The user, by the code alone | `-32000`, `-32002`, `-32004`, `-32022`, `-32800`, `-31001`, `-31008`, `-31011`, `-31013`, `-31020` |
 | The user, by `data.reason` | `-31004`; `-32602` when it carries one |
 | A developer | `-32700`, `-32600`, `-32601`, `-32603`, `-31009`; `-32602` when it carries no `data.reason` |
 
 The reasons, with the members each carries (`?` marks an optional one). Those
 under `-32600` are for a developer:
 
-| Code | `data.reason` | Other members | Means |
-| --- | --- | --- | --- |
-| `-32600` | `initializeRequired` | | A request other than `initialize` arrived before `initialize` completed |
-| `-32600` | `alreadyInitialized` | | `initialize` followed [another request](./initialization.md#repeating-initialize) on a connection that had completed one |
-| `-31004` | `unreachable` | | The agent did not answer, its connection is gone, or the server is stopping. On a method that gives `unanswered`, what was asked was not done |
-| `-31004` | `unanswered` | | The request was sent and no answer came, so what it asked may have been done. Only on a method whose page gives it |
-| `-31004` | `agentFailed` | `detail?` | The agent answered, with a failure no method's page specifies as a refusal |
-| `-31004` | `cannotRun` | `name`, `detail?` | The named agent is installed wrongly or cannot start |
-| `-31004` | `notConfigured` | `name` | The server's configuration no longer declares the session's agent |
-| `-31004` | `noProvider` | | The server has no agent it can run |
-| `-32602` | `unknownAgent` | `name`, `available?` | The server offers no agent by that name |
-| `-32602` | `noDefault` | `what` (`agent`, `cwd`) | The request named none, and the server has no usable default |
-| `-32602` | `cwdUnavailable` | `cwd`, `detail?` | The directory is relative, missing, unreadable or not a directory |
-| `-32602` | `notAbsolute` | `path` | The path a directory listing was asked for is relative |
-| `-32602` | `notARepository` | `cwd` | The directory is not in a git repository, so it has no worktree to make |
-| `-32602` | `noCommits` | `cwd` | The directory is in a git repository with no commit to cut a worktree from |
-| `-32602` | `worktreeFailed` | `cwd`, `detail?` | The server makes worktrees, and could not make one from this directory |
-| `-32602` | `noWorktrees` | `detail?` | The server makes no worktrees |
-| `-32602` | `tooLarge` | `what` (`fetch`, `preview`, `upload`, `prompt`, `pushUrl`, `sendToken`), `limit`, `size?`, `name?` | Over a size limit, in bytes |
-| `-32602` | `noPreview` | | The server cannot draw a still of this file, so a client shows its type instead |
-| `-32602` | `unsupportedContent` | `kind?`, `mime?`, `name?` | The session's agent does not take this content |
-| `-32602` | `systemPromptUnsupported` | `mode?` | The session's agent cannot apply this `systemPrompt`, or its `mode` |
-| `-32602` | `systemPromptBound` | | The session is bound to an agent holding another `systemPrompt` |
-| `-32602` | `mcpServerUnsupported` | `name`, `transport` | The session's agent, or the server, takes no MCP server of this transport |
-| `-32602` | `mcpServerNameTaken` | `name` | An MCP server of this name is the server's own, or given twice |
-| `-32602` | `additionalDirectoriesUnsupported` | | The session's agent, or the server, takes no `additionalDirectories` |
-| `-32602` | `setupBound` | `member` | The session is bound to an agent holding other `mcpServers` or `additionalDirectories` |
-| `-32602` | `uploadGone` | `name` | The server no longer holds the upload |
-| `-32602` | `steeringUnsupported` | | The session, as it is bound now, has a turn running that takes no message |
-| `-32602` | `rewindUnsupported` | | The session's `capabilities.rewind` does not list the mode asked for |
-| `-32602` | `forkUnsupported` | | The session's `capabilities.fork` is absent, or lists only `context` and the fork has no `prompt` |
-| `-32602` | `noForkPoint` | `detail?` | The session cannot be cut at the point asked for |
-| `-32602` | `answerRequired` | `key` | An elicitation's answer leaves out a required field |
-| `-32602` | `answerRefused` | `key?`, `detail?` | The server or the agent refused the answer to an elicitation, over the field `key` when it names one |
-| `-32602` | `optionRefused` | `detail?` | The agent refused the value of a config option |
-| `-32602` | `titleEmpty` | | The title is empty after trimming |
-| `-32602` | `titleTooLong` | `limit` | The title is over the limit, in characters |
-| `-32602` | `sessionReadOnly` | `detail?` | The agent will not let this connection drive the session |
-| `-32602` | `sessionArchived` | | The session is archived, and takes no such change until it is resumed |
-| `-32602` | `tooManyBindings` | `limit` | The server holds as many push bindings as it takes |
-| `-32602` | `accessRevoked` | | The access the connection was admitted with has been revoked since |
+| Code | `data.reason` | Other members | Means | Raised by |
+| --- | --- | --- | --- | --- |
+| `-32600` | `initializeRequired` | | A request other than `initialize` arrived before `initialize` completed | Any request before `initialize` |
+| `-32600` | `alreadyInitialized` | | `initialize` followed [another request](./initialization.md#repeating-initialize) on a connection that had completed one | `initialize` |
+| `-31004` | `unreachable` | | The agent did not answer, its connection is gone, or the server is stopping. On a method that gives `unanswered`, what was asked was not done | `session/new`, `session/options`, `session/prompt`, `session/resume`, `session/fork`, `session/set_config_option`, `_sh.uniji/session/rewind`, `_sh.uniji/permission/respond`, `_sh.uniji/elicitation/respond`, `_sh.uniji/auth/login`, `_sh.uniji/auth/logout` |
+| `-31004` | `unanswered` | | The request was sent and no answer came, so what it asked may have been done. Only on a method whose page gives it | A steering `session/prompt`, `_sh.uniji/session/rewind`, `_sh.uniji/permission/respond`, `_sh.uniji/elicitation/respond` |
+| `-31004` | `agentFailed` | `detail?` | The agent answered, with a failure no method's page specifies as a refusal | `session/new`, `session/options`, `session/prompt`, `session/resume`, `session/fork`, `_sh.uniji/session/rewind`, `_sh.uniji/permission/respond`, `_sh.uniji/elicitation/respond`, `_sh.uniji/auth/login`, `_sh.uniji/auth/logout` |
+| `-31004` | `cannotRun` | `name`, `detail?` | The named agent is installed wrongly or cannot start | `session/new`, `session/options`, `session/prompt`, `session/resume`, `session/fork`, `session/set_config_option`, `_sh.uniji/auth/login`, `_sh.uniji/auth/logout` |
+| `-31004` | `notConfigured` | `name` | The server's configuration no longer declares the session's agent | `session/prompt`, `session/fork`, `session/set_config_option` |
+| `-31004` | `noProvider` | | The server has no agent it can run | `session/new`, `session/options` |
+| `-32602` | `unknownAgent` | `name`, `available?` | The server offers no agent by that name | `session/new`, `session/options`, `_sh.uniji/auth/status`, `_sh.uniji/auth/login`, `_sh.uniji/auth/logout` |
+| `-32602` | `noDefault` | `what` (`agent`, `cwd`) | The request named none, and the server has no usable default | `session/new`, `session/options` |
+| `-32602` | `cwdUnavailable` | `cwd`, `detail?` | The directory is relative, missing, unreadable or not a directory | `session/new`, `session/options`, `session/fork` |
+| `-32602` | `notAbsolute` | `path` | The path a directory listing was asked for is relative | `session/new`, `_sh.uniji/directory/list` |
+| `-32602` | `notARepository` | `cwd` | The directory is not in a git repository, so it has no worktree to make | `session/new` |
+| `-32602` | `noCommits` | `cwd` | The directory is in a git repository with no commit to cut a worktree from | `session/new` |
+| `-32602` | `worktreeFailed` | `cwd`, `detail?` | The server makes worktrees, and could not make one from this directory | `session/new` |
+| `-32602` | `noWorktrees` | `detail?` | The server makes no worktrees | `session/new` |
+| `-32602` | `tooLarge` | `what` (`fetch`, `preview`, `upload`, `prompt`, `pushUrl`, `sendToken`), `limit`, `size?`, `name?` | Over a size limit, in bytes | `session/prompt`, `_sh.uniji/file/upload`, `_sh.uniji/file/fetch`, `_sh.uniji/push/register` |
+| `-32602` | `noPreview` | | The server cannot draw a still of this file, so a client shows its type instead | `_sh.uniji/file/fetch` |
+| `-32602` | `unsupportedContent` | `kind?`, `mime?`, `name?` | The session's agent does not take this content | `session/prompt` |
+| `-32602` | `systemPromptUnsupported` | `mode?` | The session's agent cannot apply this `systemPrompt`, or its `mode` | `session/new`, `session/resume`, `session/fork` |
+| `-32602` | `systemPromptBound` | | The session is bound to an agent holding another `systemPrompt` | `session/resume` |
+| `-32602` | `mcpServerUnsupported` | `name`, `transport` | The session's agent, or the server, takes no MCP server of this transport | `session/new`, `session/resume`, `session/fork` |
+| `-32602` | `mcpServerNameTaken` | `name` | An MCP server of this name is the server's own, or given twice | `session/new`, `session/resume`, `session/fork` |
+| `-32602` | `additionalDirectoriesUnsupported` | | The session's agent, or the server, takes no `additionalDirectories` | `session/new`, `session/resume`, `session/fork` |
+| `-32602` | `setupBound` | `member` | The session is bound to an agent holding other `mcpServers` or `additionalDirectories` | `session/resume` |
+| `-32602` | `uploadGone` | `name` | The server no longer holds the upload | `session/prompt`, `session/fork` |
+| `-32602` | `steeringUnsupported` | | The session, as it is bound now, has a turn running that takes no message | `session/prompt` |
+| `-32602` | `rewindUnsupported` | | The session's `capabilities.rewind` does not list the mode asked for | `_sh.uniji/session/rewind` |
+| `-32602` | `forkUnsupported` | | The session's `capabilities.fork` is absent, or lists only `context` and the fork has no `prompt` | `session/fork` |
+| `-32602` | `noForkPoint` | `detail?` | The session cannot be cut at the point asked for | `session/fork`, `_sh.uniji/session/rewind` |
+| `-32602` | `answerRequired` | `key` | An elicitation's answer leaves out a required field | `_sh.uniji/elicitation/respond` |
+| `-32602` | `answerRefused` | `key?`, `detail?` | The server or the agent refused the answer to an elicitation, over the field `key` when it names one | `_sh.uniji/elicitation/respond` |
+| `-32602` | `optionRefused` | `detail?` | The agent refused the value of a config option | `session/set_config_option` |
+| `-32602` | `titleEmpty` | | The title is empty after trimming | `session/set_title` |
+| `-32602` | `titleTooLong` | `limit` | The title is over the limit, in characters | `session/set_title` |
+| `-32602` | `sessionReadOnly` | `detail?` | The agent will not let this connection drive the session | `session/prompt` |
+| `-32602` | `sessionArchived` | | The session is archived, and takes no such change until it is resumed | `_sh.uniji/session/set_mark` |
+| `-32602` | `tooManyBindings` | `limit` | The server holds as many push bindings as it takes | `_sh.uniji/push/register` |
+| `-32602` | `accessRevoked` | | The access the connection was admitted with has been revoked since | `_sh.uniji/push/register` |
 
 ## ACP's codes
 
 ACP's [error codes](https://agentclientprotocol.com/protocol/v2/error#error-codes),
-JSON-RPC's five among them, mean what ACP says. Uniji narrows five:
+JSON-RPC's five among them, mean what ACP says. Uniji narrows six:
 
 - `-32603` is a broken invariant of the server's own. An agent's failure is
   [`-31004`](#-31004-agent_unavailable).
 - `-32800` answers a `session/prompt` withdrawn or discarded before it is
   inserted ([prompt-turn.md](./prompt-turn.md#accepted-queued-and-inserted)).
 - `-32000` only relays an agent's refusal ([below](#-32000-auth_required)).
+- `-32004` only relays an agent's overload ([below](#-32004-overloaded)).
 - `-32002` has two cases, a session and a file ([below](#-32002-resource_not_found)).
 - `-32022`'s `data` holds `requested`, the caller's version, and `supported`,
   the versions the server speaks ([initialization.md](./initialization.md#protocol-version)).
@@ -182,8 +183,9 @@ of params that decode:
 | `session/options` | An agent, a `cwd` or `additionalDirectories` that `session/new` would refuse; `additionalDirectories` other than those of the session `sessionId` names; the `sessionId` of a listed session whose set the server does not read ([session-config-options.md](./session-config-options.md#before-a-session-exists)) |
 | `tool_call/cancel`, `terminal/cancel` | A tool call or terminal that does not advertise `capabilities.cancel`, as ACP has it |
 | `session/prompt` | An empty `prompt`; a block the session's `promptCapabilities` do not grant; a `resource_link` to an upload the server no longer holds; a `_meta["sh.uniji/prompt"].sender` naming a session the server does not list; a `_meta["sh.uniji/prompt"].delivery` the server does not know; a steer to a running turn that takes no message (`steeringUnsupported`) |
+| `session/rewind` | A `cursorId` the server did not issue, or one a rewind dropped (`noForkPoint`); a `mode` the session does not list (`rewindUnsupported`) |
 | `_sh.uniji/session/rewind` | A `mode` the session's `capabilities.rewind` does not list (`rewindUnsupported`); a `messageId` that names no prompt, or one the agent cannot cut before (`noForkPoint`) |
-| `session/fork` | A fork the session's `capabilities.fork` does not grant (`forkUnsupported`); a `cwd` `session/new` would refuse; a non-null `cursorId`, which the server never issued; a `messageId` that names no prompt, or a point the agent cannot cut at (`noForkPoint`); a `prompt` `session/prompt` would refuse, unless it is empty; a `systemPrompt` the agent cannot apply (`systemPromptUnsupported`); servers or roots `session/new` would refuse |
+| `session/fork` | A fork the session's `capabilities.fork` does not grant (`forkUnsupported`); a `cwd` `session/new` would refuse; a `cursorId` the server did not issue, or one beside a `messageId`; a `messageId` that names no prompt, or a point the agent cannot cut at (`noForkPoint`); a `prompt` `session/prompt` would refuse, unless it is empty; a `systemPrompt` the agent cannot apply (`systemPromptUnsupported`); servers or roots `session/new` would refuse |
 | `session/resume` | A `replayFrom` cursor the server does not know; a `systemPrompt` the session's agent cannot apply (`systemPromptUnsupported`), or another than the bound agent holds (`systemPromptBound`); servers or roots `session/new` would refuse, or others than the bound agent holds (`setupBound`) |
 | `_sh.uniji/file/upload` | `data` that is not base64, or larger once decoded than the advertised `maxSize` |
 | `_sh.uniji/file/fetch` | A `uri` outside the schemes the server issues; a file over `maxSize`; a `preview` of a file the server cannot draw a still of |
@@ -193,7 +195,8 @@ of params that decode:
 | `_sh.uniji/elicitation/respond` | A response that does not fit the form (`answerRefused`); a required field left out, where the server checks it (`answerRequired`); a response the agent refused (`answerRefused`) |
 | `session/set_config_option` | Beyond [ACP's own](https://agentclientprotocol.com/protocol/v2/error#invalid-parameters): a value not of `type` `id` for the synthesised legacy `mode` option; a refusal by the agent, carrying its message ([session-config-options.md](./session-config-options.md)) |
 | `_sh.uniji/push/register` | A `pushUrl`, `sendToken` or `key` the page does not allow; a `pushUrl` or `sendToken` over the server's bound (`tooLarge`); a connection whose access was revoked (`accessRevoked`); one binding more than the server holds (`tooManyBindings`) ([push.md](./push.md#_shunijipushregister)) |
-| `_sh.uniji/subscribe` | A topic that is none of `sessions`, `accounts` and `session:<id>`; a topic the server's `sh.uniji/subscriptions` does not list, such as `accounts` on a server that does not advertise it |
+| `_sh.uniji/subscribe` | A topic that is none of `sessions`, `accounts`, `auth` and `session:<id>`; a topic the server's `sh.uniji/subscriptions` does not list, such as `accounts` on a server that does not advertise it |
+| `_sh.uniji/auth/status`, `_sh.uniji/auth/login`, `_sh.uniji/auth/logout` | An `agent` the server does not list (`unknownAgent`); a login's `methodId` the agent does not list, or of a kind the server cannot run ([accounts.md](./accounts.md#_shunijiauthlogin)) |
 | `_sh.uniji/directory/list` | A relative `path` ([directories.md](./directories.md#containment)) |
 
 ## Uniji codes
@@ -215,11 +218,11 @@ notes below cover what a code means across methods.
 ### `-32000` AUTH_REQUIRED
 
 An agent that needs a login answers ACP's `-32000`. The server MAY relay it
-with the agent's message, so a client can tell a person the login failed, and to renew it on the
-server's host, and otherwise answers `AGENT_UNAVAILABLE`. The server never
-sends `-32000` for a reason of its own, and a client
-cannot log in over the protocol: the logins are the server's
-([accounts.md](./accounts.md)).
+with the agent's message, so a client can tell a person the login failed, and
+otherwise answers `AGENT_UNAVAILABLE`. A client renews it with
+[`_sh.uniji/auth/login`](./accounts.md#_shunijiauthlogin) on a server that advertises
+`sh.uniji/auth`, and tells the person to renew it on the server's host on one that
+does not. The server never sends `-32000` for a reason of its own.
 
 ### `-32002` RESOURCE_NOT_FOUND
 
@@ -243,6 +246,19 @@ two cases apart:
 A failed turn's `_sh.uniji/error` keeps an agent's code and not its `data`
 ([transcript.md](./transcript.md#_shunijierror)), so a client MUST NOT read either
 case from a `-32002` there.
+
+### `-32004` OVERLOADED
+
+ACP's code, unstable: the agent, or a service it depends on, is at capacity, and a
+later attempt can succeed. A server that receives it from an agent MUST answer the
+client with `-32004` and the agent's message, both as a method's refusal and as a
+failed turn's `error`, rather than `-31004`. The server never sends `-32004` for a
+reason of its own. A client SHOULD tell a person to try again, distinctly from a
+generic failure.
+
+An overload an agent reports only as a typed failure
+([transcript.md](./transcript.md#typed-failures)) stays one, told by its category and
+actions.
 
 ### `-31004` AGENT_UNAVAILABLE
 

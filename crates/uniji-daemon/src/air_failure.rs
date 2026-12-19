@@ -10,10 +10,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uniji_protocol::entry::EntryId;
 use uniji_protocol::entry::{EntryBody, ErrorBody, SESSION_FAILURE, SessionFailure};
+use uniji_protocol::time::millis;
 use uniji_server::air::AirName;
 
+use crate::session_file::{Transcript, record_entry};
 use crate::state::SharedState;
-use crate::transcript::{Transcript, record_entry};
 
 const ERROR_SEVERITY: &str = "error";
 pub(crate) const ERROR_DATA_KEY: &str = "sessionFailure";
@@ -31,6 +32,9 @@ struct Payload {
     reason: Option<String>,
     #[serde(default)]
     actions: Vec<String>,
+    /// RFC 3339.
+    #[serde(default)]
+    resets_at: Option<Value>,
 }
 
 fn error_severity() -> String {
@@ -81,6 +85,11 @@ pub(crate) fn read(meta: &Meta) -> Option<Reported> {
             reason: payload.reason,
             details: payload.details,
             actions: payload.actions,
+            resets_at: payload
+                .resets_at
+                .as_ref()
+                .and_then(Value::as_str)
+                .and_then(millis),
         },
     })
 }
@@ -135,6 +144,36 @@ mod tests {
         assert_eq!(reported.failure.category, "limit");
         assert_eq!(reported.failure.reason.as_deref(), Some("rate_limit"));
         assert_eq!(reported.failure.actions, ["retry"]);
+    }
+
+    #[test]
+    fn a_refused_quota_keeps_when_it_resets() {
+        let mut refused = rate_limited();
+        refused["resetsAt"] = json!("2026-12-12T02:10:00.000Z");
+        let reported = read(&meta(&refused)).expect("an error reads");
+        assert_eq!(reported.failure.resets_at, Some(1_797_041_400_000));
+        assert_eq!(
+            from_error(&reported.turn_error()),
+            Some(reported.failure.clone())
+        );
+    }
+
+    #[test]
+    fn a_failure_without_a_readable_reset_keeps_the_rest() {
+        let resetting = |at: Value| {
+            let mut payload = rate_limited();
+            payload["resetsAt"] = at;
+            payload
+        };
+        for payload in [
+            rate_limited(),
+            resetting(json!("noon")),
+            resetting(json!(1_797_041_400)),
+        ] {
+            let reported = read(&meta(&payload)).expect("an error reads");
+            assert_eq!(reported.failure.resets_at, None);
+            assert_eq!(reported.failure.category, "limit");
+        }
     }
 
     #[test]

@@ -11,7 +11,8 @@ use tokio::net::UnixStream;
 
 use uniji_config::{DeclaredAdapter, Instance};
 use uniji_protocol::initialize::{
-    AdvertisedAgent, AgentCapabilitiesExt as _, Implementation, InitializeResponse,
+    AdvertisedAgent, AgentCapabilities, AgentCapabilitiesExt as _, Implementation,
+    InitializeResponse,
 };
 
 use crate::merge::Dial;
@@ -33,6 +34,20 @@ pub struct Connection {
     pub lines: LineReader,
     /// What the daemon answered to `initialize`.
     pub initialized: InitializeResponse,
+}
+
+/// The agents the daemon runs itself. A server lists itself first under `sh.uniji/backends`, so an
+/// agent on a later entry is relayed.
+fn own_agents(capabilities: &AgentCapabilities) -> Vec<AdvertisedAgent> {
+    let backends = capabilities.backends();
+    let relayed = backends.get(1..).unwrap_or_default();
+    let mut agents = capabilities.adapters();
+    agents.retain(|agent| {
+        !relayed
+            .iter()
+            .any(|server| agent.backend.as_ref() == Some(&server.id))
+    });
+    agents
 }
 
 /// Whether a running daemon is serving something other than what this
@@ -61,6 +76,15 @@ pub struct Wanted {
     pub settings: Vec<uniji_config::layers::Setting>,
 }
 
+/// Whose agents a client goes by when a daemon already runs.
+#[derive(Debug, Clone, Copy)]
+enum Agents {
+    /// The client's: a daemon running others is refused.
+    Wanted,
+    /// The daemon's, whatever the configuration declares by now.
+    Running,
+}
+
 impl Wanted {
     /// This process's configuration: the file under the environment and `--config`,
     /// announced to the daemon as `client`.
@@ -79,6 +103,19 @@ impl Wanted {
             settings: uniji_config::layers::command_line().to_vec(),
         })
     }
+
+    /// Whether a daemon running `running` was started with other agents than
+    /// these, which restarting it applies.
+    pub fn differs_from(&self, capabilities: &AgentCapabilities) -> bool {
+        daemon_is_stale(&own_agents(capabilities), &self.adapters)
+    }
+
+    fn refuses(&self, capabilities: &AgentCapabilities, agents: Agents) -> bool {
+        match agents {
+            Agents::Wanted => self.differs_from(capabilities),
+            Agents::Running => capabilities.adapters().is_empty() && !self.adapters.is_empty(),
+        }
+    }
 }
 
 /// Connects to a running daemon, or — since Uniji is meant to be a one-command
@@ -95,7 +132,7 @@ impl Wanted {
 /// complete it within ten seconds, or when a supervised daemon does not come
 /// up within thirty.
 pub async fn connect_or_spawn(instance: &Instance, wanted: &Wanted) -> Result<Connection> {
-    Ok(reach_or_start(instance, wanted).await?.0)
+    Ok(reach_or_start(instance, wanted, Agents::Wanted).await?.0)
 }
 
 /// An instance's own daemon, and whether this client started the one it last
@@ -110,13 +147,16 @@ pub struct LocalDaemon {
 
 impl LocalDaemon {
     /// Reaches `instance`'s daemon as [`connect_or_spawn`] does, noting
-    /// whether it had to start one.
+    /// whether it had to start one. A daemon already running is reached
+    /// whatever agents it runs: they are its own to declare.
     ///
     /// # Errors
     ///
-    /// As [`connect_or_spawn`] does.
+    /// As [`connect_or_spawn`] does, save that of the running daemons only one
+    /// that advertises no agents while `wanted` declares some is refused: it
+    /// may predate this client.
     pub async fn reach(instance: &Instance, wanted: &Wanted) -> Result<(Self, Connection)> {
-        let (connection, started) = reach_or_start(instance, wanted).await?;
+        let (connection, started) = reach_or_start(instance, wanted, Agents::Running).await?;
         let local = Self {
             instance: instance.clone(),
             wanted: wanted.clone(),
@@ -138,13 +178,14 @@ impl LocalDaemon {
     /// # Errors
     ///
     /// The future fails when nothing listens and this client did not start
-    /// the daemon, and otherwise as [`connect_or_spawn`] does. A daemon running
-    /// other adapters is [`Refused`].
+    /// the daemon, and otherwise as [`Self::reach`] does. A daemon that
+    /// advertises no agents is [`Refused`].
     pub fn redial(&self) -> Dial {
         let local = self.clone();
         Box::pin(async move {
             if local.started() {
-                let (connection, started) = reach_or_start(&local.instance, &local.wanted).await?;
+                let (connection, started) =
+                    reach_or_start(&local.instance, &local.wanted, Agents::Running).await?;
                 local.started.store(started, Ordering::Relaxed);
                 return Ok(connection);
             }
@@ -152,7 +193,7 @@ impl LocalDaemon {
             let stream = UnixStream::connect(&socket_path)
                 .await
                 .with_context(|| format!("connecting to {}", socket_path.display()))?;
-            checked(&socket_path, stream, &local.wanted).await
+            checked(&socket_path, stream, &local.wanted, Agents::Running).await
         })
     }
 }
@@ -163,10 +204,11 @@ impl LocalDaemon {
 ///
 /// # Errors
 ///
-/// When a supervised daemon does not come up within thirty seconds.
+/// When the socket refuses for a reason other than nothing listening, or a
+/// supervised daemon does not come up within thirty seconds.
 pub async fn reach_socket(instance: &Instance) -> Result<Option<UnixStream>> {
     let socket_path = &instance.socket();
-    if let Ok(stream) = UnixStream::connect(socket_path).await {
+    if let Some(stream) = listening(socket_path).await? {
         return Ok(Some(stream));
     }
     let Some(job) = instance.supervisor_job() else {
@@ -183,12 +225,16 @@ pub async fn reach_socket(instance: &Instance) -> Result<Option<UnixStream>> {
     Ok(Some(stream))
 }
 
-/// The connection, and whether nothing listened so this call started a daemon.
-async fn reach_or_start(instance: &Instance, wanted: &Wanted) -> Result<(Connection, bool)> {
+/// The connection, and whether the daemon it reaches is one this call started.
+async fn reach_or_start(
+    instance: &Instance,
+    wanted: &Wanted,
+    agents: Agents,
+) -> Result<(Connection, bool)> {
     let socket_path = &instance.socket();
 
-    if let Ok(stream) = UnixStream::connect(socket_path).await {
-        return Ok((checked(socket_path, stream, wanted).await?, false));
+    if let Some(stream) = listening(socket_path).await? {
+        return Ok((checked(socket_path, stream, wanted, agents).await?, false));
     }
 
     if let Some(job) = instance.supervisor_job() {
@@ -202,27 +248,69 @@ async fn reach_or_start(instance: &Instance, wanted: &Wanted) -> Result<(Connect
                     job.display()
                 )
             })?;
-        return Ok((checked(socket_path, stream, wanted).await?, false));
+        return Ok((checked(socket_path, stream, wanted, agents).await?, false));
     }
 
-    let log = spawn_daemon(instance, &wanted.settings)?;
-    let spawned_failed = || {
-        format!(
-            "the daemon Uniji just started did not come up — see {}",
-            log.display()
-        )
-    };
+    let (log, child) = spawn_daemon(instance, &wanted.settings)?;
     let stream = wait_for_socket(socket_path, SPAWNED_WAIT)
         .await
-        .with_context(spawned_failed)?;
-    let connection = handshake_on(stream, &wanted.client)
-        .await
-        .with_context(spawned_failed)?;
-    Ok((connection, true))
+        .with_context(|| spawned_failed(&log))?;
+    adopt_spawned(socket_path, stream, wanted, agents, child, &log).await
 }
 
-async fn checked(socket_path: &Path, stream: UnixStream, wanted: &Wanted) -> Result<Connection> {
-    match probe(stream, wanted).await {
+fn spawned_failed(log: &Path) -> String {
+    format!(
+        "the daemon Uniji just started did not come up — see {}",
+        log.display()
+    )
+}
+
+/// Whoever bound the socket after this client spawned `child`, checked as any
+/// running daemon is, and read as started here only when it is that child.
+async fn adopt_spawned(
+    socket_path: &Path,
+    stream: UnixStream,
+    wanted: &Wanted,
+    agents: Agents,
+    child: u32,
+    log: &Path,
+) -> Result<(Connection, bool)> {
+    let ours = stream
+        .peer_cred()
+        .ok()
+        .and_then(|peer| peer.pid())
+        .is_some_and(|pid| u32::try_from(pid).is_ok_and(|pid| pid == child));
+    match probe(stream, wanted, agents).await {
+        Probe::Healthy(connection) => Ok((*connection, ours)),
+        Probe::Mismatched(running) => Err(mismatched(socket_path, &running, &wanted.adapters)),
+        Probe::Unidentified(reason) if ours => Err(anyhow!(reason)).context(spawned_failed(log)),
+        Probe::Unidentified(reason) => Err(unidentified(socket_path, &reason)),
+    }
+}
+
+/// The socket when a daemon listens on it, `None` when nothing does.
+async fn listening(socket_path: &Path) -> Result<Option<UnixStream>> {
+    match UnixStream::connect(socket_path).await {
+        Ok(stream) => Ok(Some(stream)),
+        Err(err) if nothing_listens(&err) => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("connecting to {}", socket_path.display())),
+    }
+}
+
+fn nothing_listens(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+async fn checked(
+    socket_path: &Path,
+    stream: UnixStream,
+    wanted: &Wanted,
+    agents: Agents,
+) -> Result<Connection> {
+    match probe(stream, wanted, agents).await {
         Probe::Healthy(connection) => Ok(*connection),
         Probe::Mismatched(running) => Err(mismatched(socket_path, &running, &wanted.adapters)),
         Probe::Unidentified(reason) => Err(unidentified(socket_path, &reason)),
@@ -241,17 +329,9 @@ pub async fn connect_existing(
     socket_path: &Path,
     client: &Implementation,
 ) -> Result<Option<Connection>> {
-    match UnixStream::connect(socket_path).await {
-        Ok(stream) => handshake_on(stream, client).await.map(Some),
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            Ok(None)
-        }
-        Err(err) => Err(err).with_context(|| format!("connecting to {}", socket_path.display())),
+    match listening(socket_path).await? {
+        Some(stream) => handshake_on(stream, client).await.map(Some),
+        None => Ok(None),
     }
 }
 
@@ -262,15 +342,15 @@ enum Probe {
     Unidentified(String),
 }
 
-async fn probe(stream: UnixStream, wanted: &Wanted) -> Probe {
+async fn probe(stream: UnixStream, wanted: &Wanted, agents: Agents) -> Probe {
     let connection = match handshake(UnixLink::new(stream), &wanted.client).await {
         Ok(connection) => connection,
         Err(err) => return Probe::Unidentified(err.to_string()),
     };
 
-    let running = connection.initialized.capabilities.adapters();
-    if daemon_is_stale(&running, &wanted.adapters) {
-        return Probe::Mismatched(running);
+    let capabilities = &connection.initialized.capabilities;
+    if wanted.refuses(capabilities, agents) {
+        return Probe::Mismatched(own_agents(capabilities));
     }
     Probe::Healthy(Box::new(connection))
 }
@@ -280,7 +360,7 @@ fn mismatched(
     running: &[AdvertisedAgent],
     wanted: &[DeclaredAdapter],
 ) -> anyhow::Error {
-    if running.is_empty() && !wanted.is_empty() {
+    if running.is_empty() {
         return Refused(format!(
             "the daemon at {} advertises no agents, and Uniji does not stop a running \
              daemon. Either it predates this client, which cannot read its sessions, or \
@@ -335,10 +415,11 @@ pub async fn handshake_on(stream: UnixStream, client: &Implementation) -> Result
 
 /// Starts a daemon logging to `daemon.log` in the data directory, and returns
 /// that path: the only log location a client can know for certain.
+/// The daemon's log, and the process id of the daemon started.
 fn spawn_daemon(
     instance: &Instance,
     settings: &[uniji_config::layers::Setting],
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, u32)> {
     uniji_config::create_private_dir(instance.data_dir()).context("creating Uniji data dir")?;
     let log = instance.daemon_log();
     let log_file = std::fs::OpenOptions::new()
@@ -351,7 +432,7 @@ fn spawn_daemon(
     // A process group of its own, so the client's Ctrl-C never reaches a daemon that must outlive it.
     let mut command = daemon_command();
     command.args(daemon_settings_args(settings));
-    command
+    let child = command
         .arg("--data-dir")
         .arg(instance.data_dir())
         .stdin(std::process::Stdio::null())
@@ -361,7 +442,7 @@ fn spawn_daemon(
         .spawn()
         .context("spawning the Uniji daemon")?;
 
-    Ok(log)
+    Ok((log, child.id()))
 }
 
 /// The arguments after `uniji daemon` that hand it this client's `--config`,
@@ -420,6 +501,7 @@ mod tests {
     use tokio::net::UnixListener;
     use tokio::sync::Notify;
 
+    use uniji_protocol::backend::AdvertisedBackend;
     use uniji_protocol::envelope::{Envelope, RpcError};
     use uniji_protocol::initialize::{
         AgentCapabilities, CapabilitiesExt as _, InitializeResponseExt as _, protocol_version,
@@ -583,12 +665,24 @@ mod tests {
         adapters: &[AdvertisedAgent],
         received: Arc<Received>,
     ) -> tokio::task::JoinHandle<()> {
-        let mut capabilities = AgentCapabilities::new();
+        let mut declared = Vec::new();
         if !adapters.is_empty() {
-            capabilities.declare(
+            declared.push((
                 uniji_protocol::meta::key::AGENTS,
                 serde_json::to_value(adapters).expect("encodes"),
-            );
+            ));
+        }
+        advertising_daemon(socket_path, declared, received)
+    }
+
+    fn advertising_daemon(
+        socket_path: &Path,
+        declared: Vec<(&str, serde_json::Value)>,
+        received: Arc<Received>,
+    ) -> tokio::task::JoinHandle<()> {
+        let mut capabilities = AgentCapabilities::new();
+        for (key, value) in declared {
+            capabilities.declare(key, value);
         }
         let result = serde_json::json!({
             "protocolVersion": 2,
@@ -769,6 +863,111 @@ mod tests {
         assert!(!socket_path.exists(), "no daemon was started in its place");
     }
 
+    /// A socket this client may not reach is not an absent daemon: reading it as one
+    /// would report nothing running, or start a second daemon beside the first.
+    #[tokio::test]
+    async fn a_socket_refused_for_permission_is_an_error_not_an_absence() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).expect("dir");
+        let _daemon = initializing_daemon(
+            &locked.join("uniji.sock"),
+            &[adapter("default", "some-adapter")],
+            Arc::default(),
+        );
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let instance = Instance::at(&locked);
+
+        let reached = reach_socket(&instance).await;
+        let started = connect_or_spawn(&instance, &wanting("some-adapter")).await;
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let error = reached.expect_err("a denied socket is not read as no daemon");
+        assert!(format!("{error:#}").contains("connecting to"), "{error:#}");
+        let error = started.expect_err("a denied socket starts no daemon");
+        assert!(format!("{error:#}").contains("connecting to"), "{error:#}");
+        assert!(!instance.daemon_log().exists(), "no daemon was started");
+    }
+
+    #[tokio::test]
+    async fn a_daemon_bound_by_another_process_after_a_spawn_is_not_this_clients() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let socket_path = dir.path().join("uniji.sock");
+        let _daemon = initializing_daemon(
+            &socket_path,
+            &[adapter("default", "some-adapter")],
+            Arc::default(),
+        );
+        let wanted = wanting("some-adapter");
+        let log = dir.path().join("daemon.log");
+        let reach = || async { UnixStream::connect(&socket_path).await.expect("listens") };
+
+        let (_, started) = adopt_spawned(
+            &socket_path,
+            reach().await,
+            &wanted,
+            Agents::Wanted,
+            1,
+            &log,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("the daemon is handed over; got {error:#}"));
+        assert!(!started, "another process bound the socket");
+
+        let (_, started) = adopt_spawned(
+            &socket_path,
+            reach().await,
+            &wanted,
+            Agents::Wanted,
+            std::process::id(),
+            &log,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("the daemon is handed over; got {error:#}"));
+        assert!(started, "the spawned process bound the socket");
+    }
+
+    #[tokio::test]
+    async fn a_daemon_bound_after_a_spawn_is_judged_by_whose_agents_count() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let socket_path = dir.path().join("uniji.sock");
+        let _daemon = initializing_daemon(
+            &socket_path,
+            &[adapter("default", "agent acp")],
+            Arc::default(),
+        );
+        let stream = UnixStream::connect(&socket_path).await.expect("listens");
+
+        let Err(error) = adopt_spawned(
+            &socket_path,
+            stream,
+            &wanting("other-adapter"),
+            Agents::Wanted,
+            1,
+            &dir.path().join("daemon.log"),
+        )
+        .await
+        else {
+            panic!("a daemon running other adapters must not be handed over");
+        };
+        assert!(Refused::within(&error), "{error:#}");
+
+        let stream = UnixStream::connect(&socket_path).await.expect("listens");
+        let (_, started) = adopt_spawned(
+            &socket_path,
+            stream,
+            &wanting("other-adapter"),
+            Agents::Running,
+            1,
+            &dir.path().join("daemon.log"),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("the terminal client takes it; got {error:#}"));
+        assert!(!started, "another process bound the socket");
+    }
+
     /// A daemon started by hand with another adapter may hold someone's live
     /// sessions, so a client that wanted something else refuses rather than
     /// stopping it — and says what each side declares.
@@ -815,6 +1014,112 @@ mod tests {
             UnixStream::connect(&socket_path).await.is_ok(),
             "the daemon is still listening"
         );
+    }
+
+    #[tokio::test]
+    async fn a_local_daemon_running_other_agents_is_reached_and_again_after_a_lost_link() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _daemon = initializing_daemon(
+            &dir.path().join("uniji.sock"),
+            &[adapter("default", "agent acp")],
+            Arc::default(),
+        );
+
+        let (local, connection) =
+            LocalDaemon::reach(&Instance::at(dir.path()), &wanting("other-adapter"))
+                .await
+                .unwrap_or_else(|error| panic!("its agents are its own; got {error:#}"));
+        assert!(!local.started());
+        drop(connection);
+        local
+            .redial()
+            .await
+            .unwrap_or_else(|error| panic!("nor do they matter to a redial; got {error:#}"));
+    }
+
+    #[tokio::test]
+    async fn a_local_daemon_advertising_no_agents_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _daemon = initializing_daemon(&dir.path().join("uniji.sock"), &[], Arc::default());
+
+        let refused = LocalDaemon::reach(&Instance::at(dir.path()), &wanting("some-adapter"))
+            .await
+            .expect_err("it may predate this client");
+        assert!(Refused::within(&refused), "{refused:#}");
+        assert!(
+            format!("{refused:#}").contains("advertises no agents"),
+            "{refused:#}"
+        );
+    }
+
+    fn relaying(own: &str) -> Vec<(&'static str, serde_json::Value)> {
+        let entry = |id: &str| AdvertisedBackend::new(id, id, "uniji");
+        let mut mine = adapter("default", own);
+        mine.backend = Some("core".to_string());
+        let mut theirs = adapter("other/example", "example acp");
+        theirs.backend = Some("other".to_string());
+        vec![
+            (
+                uniji_protocol::meta::key::AGENTS,
+                serde_json::to_value([mine, theirs]).expect("encodes"),
+            ),
+            (
+                uniji_protocol::meta::key::BACKENDS,
+                serde_json::to_value([entry("core"), entry("other")]).expect("encodes"),
+            ),
+        ]
+    }
+
+    #[test]
+    fn only_the_daemons_own_agents_are_its_own() {
+        let mut capabilities = AgentCapabilities::new();
+        for (key, value) in relaying("some-adapter") {
+            capabilities.declare(key, value);
+        }
+        let own = own_agents(&capabilities);
+        assert_eq!(
+            own.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+            ["default"]
+        );
+        assert!(!wanting("some-adapter").differs_from(&capabilities));
+        assert!(wanting("other-adapter").differs_from(&capabilities));
+    }
+
+    #[tokio::test]
+    async fn a_relaying_daemon_running_the_configured_agents_is_accepted() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _daemon = advertising_daemon(
+            &dir.path().join("uniji.sock"),
+            relaying("some-adapter"),
+            Arc::default(),
+        );
+        let instance = Instance::at(dir.path());
+
+        connect_or_spawn(&instance, &wanting("some-adapter"))
+            .await
+            .unwrap_or_else(|error| panic!("what it relays is not compared; got {error:#}"));
+        LocalDaemon::reach(&instance, &wanting("some-adapter"))
+            .await
+            .unwrap_or_else(|error| panic!("nor by a session start; got {error:#}"));
+    }
+
+    #[tokio::test]
+    async fn a_relaying_daemon_running_other_agents_is_refused_naming_its_own() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _daemon = advertising_daemon(
+            &dir.path().join("uniji.sock"),
+            relaying("agent acp"),
+            Arc::default(),
+        );
+
+        let error = connect_or_spawn(&Instance::at(dir.path()), &wanting("other-adapter"))
+            .await
+            .expect_err("its own agents differ");
+
+        assert!(Refused::within(&error), "{error:#}");
+        let message = format!("{error:#}");
+        assert!(message.contains("default=agent acp"), "{message}");
+        assert!(!message.contains("other/example"), "{message}");
     }
 
     fn adapter(name: &str, command: &str) -> AdvertisedAgent {

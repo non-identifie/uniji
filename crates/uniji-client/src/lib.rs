@@ -7,6 +7,7 @@
 //! shares this part. [`daemon::connect_or_spawn`] is the entry point, and
 //! [`backends::Connectors`] reaches the backends the configuration declares.
 //!
+//! [`hub::serve`] serves one client connection from a daemon core and the servers it relays.
 //! [`merge::Merge`] holds several backends' connections and merges their session
 //! lists, and the one session a client has open; [`transcript::Transcript`] reads a
 //! transcript one entry at a time, so an entry that does not decode costs that
@@ -31,13 +32,13 @@
 //! let mut writer = DaemonWriter::new(sink);
 //!
 //! let (id, method) = writer
-//!     .send_method("_sh.uniji/session/list", serde_json::json!({}))
+//!     .send_method("session/list", serde_json::json!({}))
 //!     .await?;
 //!
 //! let mut lines = BufReader::new(daemon).lines();
 //! let line = lines.next_line().await?.expect("one request line");
-//! assert!(line.contains("_sh.uniji/session/list"));
-//! assert_eq!((id, method), (uniji_protocol::envelope::RequestId::Number(1), "_sh.uniji/session/list"));
+//! assert!(line.contains("session/list"));
+//! assert_eq!((id, method), (uniji_protocol::envelope::RequestId::Number(1), "session/list"));
 //! # Ok(())
 //! # }
 //! ```
@@ -50,9 +51,11 @@
 pub mod asks;
 pub mod backends;
 pub mod daemon;
+pub mod hub;
 pub mod link;
 pub mod merge;
 pub mod questions;
+mod stamp;
 pub mod transcript;
 pub mod websocket;
 
@@ -60,7 +63,9 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 
-pub use link::{ChildLink, Incoming, LineReader, LineSink, LineSource, Link, UnixLink};
+pub use link::{
+    ChannelLink, ChildLink, Incoming, LineReader, LineSink, LineSource, Link, UnixLink,
+};
 pub use websocket::WebSocketLink;
 
 use uniji_protocol::envelope::{Envelope, RequestId, ResponsePayload};
@@ -74,7 +79,7 @@ use uniji_protocol::request::ClientRequest;
 
 /// A backend turned this client away for a reason dialling again only repeats:
 /// a refused device token, a kind this build leaves out, or a local daemon
-/// running other adapters.
+/// that advertises no agents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused(pub String);
 
@@ -98,6 +103,40 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// The server answered `initialize` with an error. Unlike [`Refused`], a later
+/// dial may be taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::exhaustive_structs)]
+pub struct InitializeRefused(pub String);
+
+impl std::fmt::Display for InitializeRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "daemon refused the handshake: {}", self.0)
+    }
+}
+
+impl std::error::Error for InitializeRefused {}
+
+/// A link that stayed open for [`HANDSHAKE_TIMEOUT`] with no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::exhaustive_structs)]
+pub struct Unanswered {
+    /// The last line the program carrying the link printed, if any.
+    pub last_said: Option<String>,
+}
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the daemon did not answer `initialize` within {}s",
+            HANDSHAKE_TIMEOUT.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for Unanswered {}
 
 /// Writes Uniji protocol requests onto a daemon connection, minting their ids.
 #[derive(Debug)]
@@ -205,6 +244,9 @@ impl DaemonWriter {
 /// it opened.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a link that takes no more writes has to say why it closed.
+const CLOSE_REASON_WAIT: Duration = Duration::from_secs(1);
+
 /// Completes the `initialize` handshake, which must be the first message on
 /// `link`, and hands the link over as a [`daemon::Connection`].
 /// `client` is what the request announces as the sender: the binary names its own release.
@@ -249,10 +291,10 @@ pub async fn handshake_with(
             lines,
             initialized: initialized?,
         }),
-        Err(_) => bail!(
-            "the daemon did not answer `initialize` within {}s",
-            HANDSHAKE_TIMEOUT.as_secs(),
-        ),
+        Err(_) => Err(Unanswered {
+            last_said: lines.last_said(),
+        }
+        .into()),
     }
 }
 
@@ -275,9 +317,22 @@ async fn await_initialize(
     lines: &mut LineReader,
     initialize: InitializeRequest,
 ) -> Result<InitializeResponse> {
-    let (id, _) = writer
+    let sent = writer
         .send(ClientRequest::Initialize(Box::new(initialize)))
-        .await?;
+        .await;
+    let (id, _) = match sent {
+        Ok(sent) => sent,
+        Err(unsent) => {
+            let closing = async {
+                while lines.next_line().await?.is_some() {}
+                Ok::<_, std::io::Error>(())
+            };
+            if let Ok(closed) = tokio::time::timeout(CLOSE_REASON_WAIT, closing).await {
+                closed?;
+            }
+            return Err(unsent);
+        }
+    };
 
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
@@ -290,7 +345,9 @@ async fn await_initialize(
             } if response_id == id => {
                 return match payload {
                     ResponsePayload::Result(result) => agreed(serde_json::from_value(result)?),
-                    ResponsePayload::Error(error) => bail!("daemon refused the handshake: {error}"),
+                    ResponsePayload::Error(error) => {
+                        Err(InitializeRefused(error.to_string()).into())
+                    }
                     _ => bail!("daemon answered `initialize` with an unknown payload"),
                 };
             }
@@ -308,54 +365,6 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::link::{Incoming, LineSource};
-
-    #[derive(Debug)]
-    struct ChannelLink {
-        outgoing: mpsc::UnboundedSender<String>,
-        incoming: mpsc::UnboundedReceiver<String>,
-    }
-
-    #[derive(Debug)]
-    struct ChannelSink(mpsc::UnboundedSender<String>);
-
-    #[derive(Debug)]
-    struct ChannelSource(mpsc::UnboundedReceiver<String>);
-
-    impl Link for ChannelLink {
-        fn split(self: Box<Self>) -> (Box<dyn LineSink>, Box<dyn LineSource>) {
-            (
-                Box::new(ChannelSink(self.outgoing)),
-                Box::new(ChannelSource(self.incoming)),
-            )
-        }
-    }
-
-    impl LineSink for ChannelSink {
-        fn send_line<'a>(
-            &'a mut self,
-            line: &'a str,
-        ) -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
-            let sent = self
-                .0
-                .send(line.to_string())
-                .map_err(|_| std::io::Error::other("the daemon side hung up"));
-            Box::pin(async move { sent })
-        }
-    }
-
-    impl LineSource for ChannelSource {
-        fn next_incoming(
-            &mut self,
-        ) -> std::pin::Pin<Box<dyn Future<Output = Incoming> + Send + '_>> {
-            Box::pin(async move {
-                match self.0.recv().await {
-                    Some(line) => Incoming::Line(line),
-                    None => Incoming::Closed { reason: None },
-                }
-            })
-        }
-    }
 
     #[tokio::test]
     async fn handshake_over_an_in_memory_link() {
@@ -382,10 +391,7 @@ mod tests {
             daemon_writes
         });
 
-        let link = ChannelLink {
-            outgoing: to_daemon,
-            incoming: from_daemon,
-        };
+        let link = ChannelLink::new(to_daemon, from_daemon);
         let connection = handshake(link, &Implementation::new("test", "0"))
             .await
             .unwrap_or_else(|error| panic!("the handshake completes; got {error:#}"));
@@ -394,5 +400,121 @@ mod tests {
         drop(daemon.await.expect("the daemon side finishes"));
         let mut lines = connection.lines;
         assert_eq!(lines.next_line().await.expect("an orderly close"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_child_that_talks_and_hangs_is_quoted() {
+        let mut command = tokio::process::Command::new("sh");
+        command.args(["-c", "echo 'still trying' >&2; exec sleep 60"]);
+        let link = ChildLink::spawn(command).expect("spawns");
+        while link.last_said().is_none() {
+            tokio::task::yield_now().await;
+        }
+        let error = handshake(link, &Implementation::new("test", "0"))
+            .await
+            .expect_err("nothing answers");
+        let unanswered = error.downcast_ref::<Unanswered>().expect("a timeout");
+        assert_eq!(unanswered.last_said.as_deref(), Some("still trying"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_fails_is_reported_while_the_other_end_stays_open() {
+        let error = handshake(Deaf, &Implementation::new("test", "0"))
+            .await
+            .expect_err("nothing was sent");
+        assert!(!error.is::<Unanswered>(), "{error:#}");
+        assert!(format!("{error:#}").contains("broken pipe"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn an_initialize_the_server_refuses_is_told_from_a_link_that_fails() {
+        let (to_server, mut server_reads) = mpsc::unbounded_channel::<String>();
+        let (server_writes, from_server) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let line = server_reads.recv().await.expect("the client sends first");
+            let Ok(Envelope::Request { id, .. }) = serde_json::from_str(&line) else {
+                panic!("the first line is a request; got {line}");
+            };
+            let refusal = serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "not you"},
+            });
+            let _ = server_writes.send(refusal.to_string());
+        });
+        let link = ChannelLink::new(to_server, from_server);
+        let error = handshake(link, &Implementation::new("test", "0"))
+            .await
+            .expect_err("refused");
+        assert!(error.is::<InitializeRefused>(), "{error:#}");
+        assert!(error.to_string().contains("not you"), "{error:#}");
+        assert!(!Refused::within(&error), "a later dial may be taken");
+    }
+
+    /// A peer that closed its input and keeps its output open.
+    #[derive(Debug)]
+    struct Deaf;
+
+    impl Link for Deaf {
+        fn split(self: Box<Self>) -> (Box<dyn LineSink>, Box<dyn LineSource>) {
+            (Box::new(Dead), Box::new(Self))
+        }
+    }
+
+    impl LineSource for Deaf {
+        fn next_incoming(&mut self) -> link::Receiving<'_> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// A child that exits before its first line is written, as `ssh` does on a host it cannot find.
+    #[derive(Debug)]
+    struct Dead;
+
+    impl Link for Dead {
+        fn split(self: Box<Self>) -> (Box<dyn LineSink>, Box<dyn LineSource>) {
+            (Box::new(Self), Box::new(Self))
+        }
+    }
+
+    impl LineSink for Dead {
+        fn send_line<'a>(&'a mut self, _: &'a str) -> link::Sending<'a> {
+            Box::pin(async { Err(std::io::ErrorKind::BrokenPipe.into()) })
+        }
+    }
+
+    impl LineSource for Dead {
+        fn next_incoming(&mut self) -> link::Receiving<'_> {
+            Box::pin(async {
+                Incoming::Closed {
+                    reason: Some("ssh: Could not resolve hostname nowhere".to_string()),
+                }
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_link_is_told_from_one_that_says_why() {
+        let (link, _silent) = ChannelLink::pair();
+        let error = handshake(link, &Implementation::new("test", "0"))
+            .await
+            .expect_err("nothing answers");
+        assert_eq!(
+            error.downcast_ref::<Unanswered>(),
+            Some(&Unanswered { last_said: None })
+        );
+        assert_eq!(
+            error.to_string(),
+            "the daemon did not answer `initialize` within 10s"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_link_dead_before_the_handshake_says_why() {
+        let error = handshake(Dead, &Implementation::new("test", "0"))
+            .await
+            .expect_err("nothing answers");
+        assert!(
+            format!("{error:#}").contains("Could not resolve hostname"),
+            "{error:#}"
+        );
     }
 }

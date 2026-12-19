@@ -177,7 +177,7 @@ fn created(hooks: &mut tokio::sync::broadcast::Receiver<Lifecycle>, session_id: 
 #[tokio::test]
 async fn a_fixture_fork_is_a_new_session_holding_what_came_before_its_prompt() {
     let (state, _events) = daemon();
-    state.fixture_fork.serve();
+    state.fixtures.fork.serve();
     let source = new_session(&state).await;
     let ids = prompt_message_ids_after_two_turns(&state, &source).await;
     let before = summary(&state, &source).await.expect("listed");
@@ -199,7 +199,7 @@ async fn a_fixture_fork_is_a_new_session_holding_what_came_before_its_prompt() {
 #[tokio::test]
 async fn a_fixture_fork_naming_no_prompt_holds_the_whole_session() {
     let (state, _events) = daemon();
-    state.fixture_fork.serve();
+    state.fixtures.fork.serve();
     let source = new_session(&state).await;
     prompt_message_ids_after_two_turns(&state, &source).await;
 
@@ -211,7 +211,7 @@ async fn a_fixture_fork_naming_no_prompt_holds_the_whole_session() {
 #[tokio::test]
 async fn a_fixture_fork_from_an_unknown_prompt_is_refused() {
     let (state, _events) = daemon();
-    state.fixture_fork.serve();
+    state.fixtures.fork.serve();
     let source = new_session(&state).await;
     let count = listed(&state).await.len();
 
@@ -235,7 +235,7 @@ async fn the_armed_fixture_grants_a_verbatim_fork_to_a_bound_session() {
     };
 
     assert_eq!(history().await, None, "unarmed, the daemon grants none");
-    state.fixture_fork.serve();
+    state.fixtures.fork.serve();
     assert_eq!(history().await, Some(vec![ForkHistory::Verbatim]));
 }
 
@@ -256,7 +256,7 @@ async fn an_unarmed_daemon_refuses_fork() {
 #[tokio::test]
 async fn a_fixture_fork_whose_prompt_cannot_be_served_makes_no_session() {
     let (state, _events) = daemon();
-    state.fixture_fork.serve();
+    state.fixtures.fork.serve();
     let source = new_session(&state).await;
     let count = listed(&state).await.len();
     let mut hooks = state.lifecycle_tx.subscribe();
@@ -283,7 +283,8 @@ async fn a_fixture_fork_whose_prompt_cannot_be_served_makes_no_session() {
 async fn a_fixture_fork_armed_to_refuse_refuses_once_and_counts_each_request() {
     let (state, _events) = daemon();
     state
-        .fixture_fork
+        .fixtures
+        .fork
         .grant(vec![ForkHistory::Verbatim, ForkHistory::Summary]);
     let source = new_session(&state).await;
     let count = listed(&state).await.len();
@@ -295,7 +296,7 @@ async fn a_fixture_fork_armed_to_refuse_refuses_once_and_counts_each_request() {
         Some(vec![ForkHistory::Verbatim, ForkHistory::Summary])
     );
 
-    state.fixture_fork.refuse_next();
+    state.fixtures.fork.refuse_next();
     let error = fork(&state, &source, None)
         .await
         .expect_err("armed to refuse");
@@ -305,7 +306,7 @@ async fn a_fixture_fork_armed_to_refuse_refuses_once_and_counts_each_request() {
     fork(&state, &source, None)
         .await
         .expect("only the next one");
-    assert_eq!(state.fixture_fork.received(), 2);
+    assert_eq!(state.fixtures.fork.received(), 2);
 }
 
 #[tokio::test]
@@ -314,7 +315,7 @@ async fn a_fork_starts_with_the_values_asked_and_answers_its_options() {
         "stub".to_string(),
         uniji_daemon::testing::config_options_stub_runner("stub"),
     )]);
-    state.fixture_fork.serve();
+    state.fixtures.fork.serve();
     let source = new_session(&state).await;
     let model = |options: &[uniji_protocol::session_options::SessionConfigOption]| {
         options.iter().find_map(|option| match &option.kind {

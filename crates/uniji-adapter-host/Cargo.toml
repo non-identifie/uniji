@@ -1,0 +1,52 @@
+[package]
+name = "uniji-adapter-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "The process that holds one ACP adapter outside the Uniji daemon and relays its stdio over a Unix socket, and the daemon's side of reaching it"
+repository = "https://github.com/non-identifie/uniji"
+readme = false
+keywords = ["acp", "agent", "daemon", "unix-socket", "json-rpc"]
+categories = ["network-programming", "asynchronous"]
+include = ["src/**/*.rs", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[lib]
+name = "uniji_adapter_host"
+path = "src/lib.rs"
+
+[features]
+# Exposes an in-process relay to other crates' tests, so a fixture can stand a
+# host up without spawning the binary. Off by default.
+testing = []
+
+[dependencies]
+uniji-config = { workspace = true }
+uniji-server = { workspace = true }
+agent-client-protocol = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "sync", "fs", "process", "time", "signal"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+rustix = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+cargo_common_metadata = "warn"
+exhaustive_enums = "warn"
+unwrap_used = "warn"
+expect_used = "warn"

@@ -29,16 +29,22 @@ pub(crate) fn ask_terminal(what: &str) -> Result<String> {
     let mut silent = saved.clone();
     silent.local_modes.remove(LocalModes::ECHO);
     restore_on_signal()?;
-    eprint!("{what}: ");
-    std::io::stderr().flush()?;
     *restores() = Some(saved.clone());
-    tcsetattr(&stdin, OptionalActions::Flush, &silent).context("turning echo off")?;
-    let answer = read_line(&mut stdin.lock());
+    if let Err(err) = tcsetattr(&stdin, OptionalActions::Flush, &silent) {
+        *restores() = None;
+        return Err(err).context("turning echo off");
+    }
+    let answer = prompt(what).and_then(|()| read_line(&mut stdin.lock()));
     let restored = tcsetattr(&stdin, OptionalActions::Now, &saved);
     *restores() = None;
     eprintln!();
     restored.context("turning echo back on")?;
     answer
+}
+
+fn prompt(what: &str) -> Result<()> {
+    eprint!("{what}: ");
+    std::io::stderr().flush().context("showing the prompt")
 }
 
 fn restores() -> std::sync::MutexGuard<'static, Option<Termios>> {
@@ -87,6 +93,12 @@ pub fn device_name() -> String {
     }
 }
 
+/// [`device_name`] up to its first dot: a network's domain says nothing to a person.
+pub(crate) fn short_host_name() -> String {
+    let name = device_name();
+    name.split('.').next().unwrap_or(&name).to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,5 +115,6 @@ mod tests {
     #[test]
     fn a_device_is_named_after_its_host() {
         assert_ne!(device_name(), "");
+        assert!(!short_host_name().contains('.'));
     }
 }

@@ -4,6 +4,7 @@
 
 mod acp_client_walk;
 mod acp_coverage;
+mod agent_auth;
 mod agent_error;
 mod air_names;
 mod archive_tool;
@@ -19,6 +20,8 @@ mod commands_preview;
 mod corpus;
 #[cfg(feature = "testing")]
 mod cursor_models;
+mod cursors;
+mod declared_setup;
 mod directory_listing;
 mod effect_order;
 #[cfg(feature = "testing")]
@@ -35,6 +38,7 @@ mod fixture_rewind;
 mod fork;
 #[cfg(feature = "testing")]
 mod format_version;
+mod hub;
 mod legacy_replay;
 mod lifecycle;
 mod mark;
@@ -54,6 +58,8 @@ mod prompt_key;
 mod prompt_suggestions;
 #[cfg(feature = "testing")]
 mod push;
+#[cfg(feature = "testing")]
+mod push_relayed;
 mod queued_prompt;
 mod reattach;
 mod request_starves_events;

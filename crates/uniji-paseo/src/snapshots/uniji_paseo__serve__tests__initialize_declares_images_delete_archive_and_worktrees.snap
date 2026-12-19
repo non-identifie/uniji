@@ -1,0 +1,18 @@
+---
+source: crates/uniji-paseo/src/serve.rs
+---
+{
+  "prompt": {
+    "image": {}
+  },
+  "delete": {},
+  "fork": {},
+  "archive": {},
+  "options": {},
+  "title": {},
+  "_meta": {
+    "sh.uniji/worktree": {},
+    "sh.uniji/sessionOptions": {},
+    "sh.uniji/page": {}
+  }
+}

@@ -1,0 +1,26 @@
+---
+source: crates/uniji-paseo/src/map.rs
+---
+[
+  {
+    "config": {
+      "provider": "claude",
+      "cwd": "/w/uniji",
+      "modeId": "bypassPermissions",
+      "model": "claude-opus-5-5",
+      "thinkingOptionId": "medium",
+      "featureValues": {
+        "fast_mode": false
+      }
+    },
+    "labels": {}
+  },
+  {
+    "config": {
+      "provider": "codex",
+      "cwd": "/w/uniji",
+      "modeId": "full"
+    },
+    "labels": {}
+  }
+]

@@ -13,6 +13,20 @@ pub struct ListDirectoryRequest {
     /// The directory to list, an absolute path; absent asks for the entry screen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
+    /// The agent whose server is asked, named as it is advertised; absent asks the server the
+    /// client is connected to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+
+impl ListDirectoryRequest {
+    /// Asks the server the client is connected to for `path`.
+    pub fn at(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: Some(path.into()),
+            agent: None,
+        }
+    }
 }
 
 /// One row in a listing. The protocol specification's *Directories* page, § Entries, states the

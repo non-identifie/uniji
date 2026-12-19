@@ -26,7 +26,7 @@ use uniji_daemon::ipc::handle_request;
 use uniji_daemon::lifecycle::Lifecycle;
 use uniji_daemon::sequence::SequencedEvent;
 use uniji_daemon::state::SharedState;
-use uniji_daemon::testing::{erroring_stub_runner, harness};
+use uniji_daemon::testing::{erroring_stub_runner, harness, refusing_stub_runner};
 use uniji_protocol::entry::EntryBody;
 use uniji_protocol::{
     error_code,
@@ -314,4 +314,48 @@ async fn a_failed_turn_ends_with_the_agents_error_object_and_reads_idle() {
         [Some("-32603")],
         "the `_sh.uniji/error` keeps the code"
     );
+}
+
+/// The protocol's errors page § `-32004` OVERLOADED
+#[tokio::test]
+async fn an_overloaded_turn_ends_with_acps_overloaded_code() {
+    let (state, mut events) = harness(vec![(
+        "claude".to_string(),
+        refusing_stub_runner(
+            "acp",
+            agent_client_protocol::Error::new(-32004, "Overloaded"),
+        ),
+    )]);
+    let session_id = new_session(&state).await;
+
+    prompt(&state, &session_id).await;
+    let seen = until_turn_end(&mut events).await;
+    let error = seen
+        .last()
+        .and_then(Event::turn_end)
+        .and_then(|ended| ended.error.clone())
+        .expect("a failed turn carries its error");
+    assert_eq!(error.code, error_code::OVERLOADED);
+
+    let opened: OpenSessionResponse = serde_json::from_value(
+        handle_request(
+            ClientRequest::OpenSession(OpenSessionRequest {
+                session_id,
+                limit: None,
+            }),
+            &state,
+        )
+        .await
+        .expect("the session opens"),
+    )
+    .expect("decodes");
+    let codes: Vec<Option<&str>> = opened
+        .transcript
+        .iter()
+        .filter_map(|entry| match &entry.body {
+            EntryBody::Error(recorded) => Some(recorded.code.as_deref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(codes, [Some("-32004")]);
 }

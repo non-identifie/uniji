@@ -137,6 +137,26 @@ fn an_address_without_a_ws_scheme_is_refused() {
 }
 
 #[test]
+fn an_address_with_no_host_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for address in [
+        "ws://",
+        "wss://",
+        "ws://:8420",
+        "ws:///path",
+        "wss://[]:443",
+        "wss://[::1",
+        "ws://me@:1",
+    ] {
+        let mut out = Vec::new();
+        let refused =
+            pair::print(&dir.path().join(TOKEN_FILE), address, None, &mut out).expect_err(address);
+        assert!(refused.to_string().contains("HOST"), "{address}: {refused}");
+        assert_eq!(out, Vec::<u8>::new(), "{address}");
+    }
+}
+
+#[test]
 fn pair_prints_a_link_then_a_qr() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join(TOKEN_FILE);
@@ -289,4 +309,22 @@ fn devices_as_json_lists_each_device_without_its_token() {
     assert_eq!(device["lastSeen"], serde_json::Value::Null);
     assert!(device["pairedAt"].is_u64(), "{printed}");
     assert!(!String::from_utf8_lossy(&out).contains("t-phone"));
+}
+
+#[test]
+fn the_tunnels_address_is_read_without_its_line_ending() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("address");
+    std::fs::write(&file, "wss://abc.opentunnel.xyz\n").expect("writes");
+    assert_eq!(
+        pair::tunnel_address(&file).expect("reads"),
+        "wss://abc.opentunnel.xyz"
+    );
+}
+
+#[test]
+fn pair_with_no_address_before_the_tunnel_is_up_says_so() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let err = pair::tunnel_address(&dir.path().join("address")).expect_err("no tunnel yet");
+    assert!(err.to_string().contains("tunnel up yet"), "{err}");
 }

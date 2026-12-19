@@ -1,0 +1,16 @@
+---
+source: crates/uniji-opencode/tests/session_config.rs
+---
+[
+  {
+    "location": {
+      "directory": "/Users/demo/Code/app"
+    },
+    "model": {
+      "providerID": "anthropic",
+      "id": "opus",
+      "variant": "low"
+    },
+    "agent": "plan"
+  }
+]

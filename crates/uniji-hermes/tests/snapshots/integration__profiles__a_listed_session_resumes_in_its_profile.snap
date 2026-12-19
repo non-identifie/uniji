@@ -1,0 +1,10 @@
+---
+source: crates/uniji-hermes/tests/profiles.rs
+---
+[
+  {
+    "session_id": "20261108_080000_ops001",
+    "profile": "ops",
+    "display_projection": true
+  }
+]

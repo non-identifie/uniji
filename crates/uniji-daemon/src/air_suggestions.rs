@@ -5,7 +5,6 @@
 use std::sync::Arc;
 
 use agent_client_protocol::v1::schema::{SessionNotification, SessionUpdate};
-use serde::Deserialize;
 use uniji_protocol::entry::{EntryBody, TranscriptEntry};
 use uniji_protocol::{
     event::Event,
@@ -13,8 +12,8 @@ use uniji_protocol::{
 };
 use uniji_server::air::AirName;
 
+use crate::session_file::Transcript;
 use crate::state::SharedState;
-use crate::transcript::Transcript;
 
 /// What a session's agent predicted, and what clients are shown of it.
 #[derive(Debug, Default)]
@@ -42,22 +41,6 @@ impl Predicted {
     }
 }
 
-#[derive(Deserialize)]
-struct Suggestions {
-    suggestions: Vec<Suggestion>,
-}
-
-#[derive(Deserialize)]
-struct Suggestion {
-    text: String,
-}
-
-/// Whether `value` reads as the prediction `read` takes, so a payload the
-/// daemon ignores does not replace one it took.
-pub(crate) fn readable(value: &serde_json::Value) -> bool {
-    Suggestions::deserialize(value).is_ok()
-}
-
 /// The suggestions `update` carries, or `None` when it carries no readable list.
 /// A suggestion repeating `last_prompt` is dropped: after a turn the agent took
 /// on its own, the CLI can predict the person's previous prompt verbatim.
@@ -69,12 +52,11 @@ fn read(update: &SessionUpdate, last_prompt: Option<&str>) -> Option<Vec<PromptS
         .meta
         .as_ref()?
         .get(AirName::PromptSuggestions.as_str())?;
-    let read = Suggestions::deserialize(value).ok()?;
+    let read = uniji_server::air::prompt_suggestions(value)?;
     Some(
-        read.suggestions
-            .into_iter()
+        read.iter()
             .filter_map(|suggestion| {
-                let text = suggestion.text.trim();
+                let text = suggestion.trim();
                 (!text.is_empty() && Some(text) != last_prompt)
                     .then(|| PromptSuggestion::new(vec![text.into()]))
             })

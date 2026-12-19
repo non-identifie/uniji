@@ -29,8 +29,8 @@ use uniji_protocol::{
 use uniji_server::asks::Resolutions;
 use uniji_server::permission::{cancelled, selected};
 
+use crate::session_file::Transcript;
 use crate::state::SharedState;
-use crate::transcript::Transcript;
 
 /// The agent's connection did not take an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +99,17 @@ impl From<AskScope> for AskHold {
             pinned: false,
         }
     }
+}
+
+pub(crate) fn ids_where<K: Clone, V>(
+    pending: &BTreeMap<K, V>,
+    picked: impl Fn(&V) -> bool,
+) -> Vec<K> {
+    pending
+        .iter()
+        .filter(|(_, entry)| picked(entry))
+        .map(|(id, _)| id.clone())
+        .collect()
 }
 
 /// One request waiting for a client.
@@ -188,7 +199,7 @@ impl std::fmt::Debug for PermissionRegistry {
 
 impl Default for PermissionRegistry {
     fn default() -> Self {
-        Self::starting_at(crate::transcript::now_ms())
+        Self::starting_at(crate::session_file::now_ms())
     }
 }
 
@@ -233,7 +244,9 @@ impl PermissionRegistry {
         oneshot::Receiver<v2::RequestPermissionOutcome>,
     ) {
         let seq = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
-        let permission_id = earlier.unwrap_or_else(|| format!("perm-{}-{seq}", self.boot));
+        let permission_id = earlier.unwrap_or_else(|| {
+            uniji_server::question_id::of(&session_id, &format!("perm-{}-{seq}", self.boot))
+        });
         let params = PermissionRequestedNotification {
             session_id,
             permission_id: permission_id.clone(),
@@ -388,13 +401,9 @@ impl PermissionRegistry {
         mut announce: impl FnMut(PermissionResolvedNotification),
     ) {
         let mut held = self.held();
-        let ours: Vec<PermissionId> = held
-            .pending
-            .iter()
-            .filter(|(_, entry)| entry.params.session_id == session_id)
-            .filter(|(_, entry)| only.is_none_or(|scope| entry.scope == scope))
-            .map(|(id, _)| id.clone())
-            .collect();
+        let ours = ids_where(&held.pending, |entry| {
+            entry.params.session_id == session_id && only.is_none_or(|scope| entry.scope == scope)
+        });
         let _until_all_are_announced: Vec<Pending> = ours
             .iter()
             .filter_map(|id| held.withdraw(id, &mut announce))
@@ -539,10 +548,10 @@ impl Drop for PermissionLease {
             if let Some(recorded) = recorded {
                 let ended = PermissionBody {
                     outcome: Some(outcome),
-                    decided_at: Some(crate::transcript::now_ms()),
+                    decided_at: Some(crate::session_file::now_ms()),
                     ..recorded.pending
                 };
-                crate::transcript::update_entry(
+                crate::session_file::update_entry(
                     &state,
                     &recorded.session_id,
                     &recorded.transcript,
@@ -552,7 +561,7 @@ impl Drop for PermissionLease {
                 .await;
             }
             if let Some(session_id) = withdrawn {
-                crate::ipc::publish_session_changed(&state, &session_id).await;
+                crate::session_view::publish_session_changed(&state, &session_id).await;
             }
         });
     }
@@ -753,6 +762,15 @@ mod tests {
         let (first, _a) = register(&registry, "s1");
         let (second, _b) = register(&registry, "s2");
         assert_ne!(first, second);
+    }
+
+    /// The permissions protocol page, § A question's id: two daemons behind one relay mint
+    /// the same sequence, so only the session tells their questions apart.
+    #[test]
+    fn an_id_carries_its_session() {
+        let registry = PermissionRegistry::starting_at(7);
+        let (id, _a) = register(&registry, "claude:1:s1");
+        assert_eq!(id, "claude:1:s1/perm-7-1");
     }
 
     /// D29: a restart must not mint an id a transcript already holds.

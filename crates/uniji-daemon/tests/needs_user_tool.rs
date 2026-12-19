@@ -16,8 +16,8 @@ use uniji_daemon::testing::{
     asking_stub_runner, brief_stub_runner, cancellable_stub_runner, gated_erroring_stub_runner,
     harness, harness_at, steering_stub_runner, stoppable_runner, stub_runner, waking_stub_runner,
 };
-use uniji_daemon::wire::DaemonRequest;
-use uniji_daemon::wire::NeedsUserRequest;
+use uniji_protocol::daemon::DaemonRequest;
+use uniji_protocol::daemon::NeedsUserRequest;
 use uniji_protocol::entry::{EntryBody, v2};
 use uniji_protocol::{
     RpcError, error_code,
@@ -191,7 +191,7 @@ async fn announce_call(state: &Arc<SharedState>, session_id: &str, id: &str, nam
         .transcript
         .clone();
     let call = v2::ToolCallUpdate::new(id.to_string()).name(name.to_string());
-    uniji_daemon::transcript::record_entry(state, session_id, &transcript, |_| {
+    uniji_daemon::session_file::record_entry(state, session_id, &transcript, |_| {
         EntryBody::ToolCallUpdate(call)
     })
     .await;

@@ -7,9 +7,9 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use uniji_daemon::ipc::handle_request;
+use uniji_daemon::session_file::{replay_file, transcript_file_name};
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{failing_runner, harness_at};
-use uniji_daemon::transcript::{replay_file, transcript_file_name};
 use uniji_protocol::entry::{EntryBody, TranscriptEntry};
 use uniji_protocol::{
     event::Event, notification, request::ClientRequest, session::OpenSessionRequest,

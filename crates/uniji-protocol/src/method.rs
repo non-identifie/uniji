@@ -32,13 +32,17 @@ pub const TOOL_CALL_CANCEL: &str = "tool_call/cancel";
 pub const TERMINAL_CANCEL: &str = "terminal/cancel";
 /// Gated per session by [`crate::session::SessionInfoCapabilities::rewind`].
 pub const REWIND: &str = "_sh.uniji/session/rewind";
+/// ACP's draft `session/rewind`: return a session to a cursor the server announced with
+/// `capabilities.rewind`.
+pub const SESSION_REWIND: &str = "session/rewind";
 /// Gated per session by [`crate::session::SessionInfoCapabilities::fork`]. The source
 /// session is never changed.
 pub const FORK: &str = "session/fork";
 /// ACP's `session/close`: stop the agent behind a session, which stays listed as it was.
 pub const CLOSE: &str = "session/close";
-/// ACP's `session/resume`: bind a session's agent, and return an archived session to the active
-/// list.
+/// ACP's `session/resume`: make a session active on the connection, and return an archived
+/// session to the active list. It binds no agent unless it carries `configOptions`; otherwise
+/// the next prompt does.
 pub const RESUME: &str = "session/resume";
 /// ACP's `session/delete`: remove a session and its transcript for good.
 pub const DELETE: &str = "session/delete";
@@ -57,7 +61,7 @@ pub const PUSH_REGISTER: &str = "_sh.uniji/push/register";
 /// doing.
 pub const SET_CONFIG_OPTION: &str = "session/set_config_option";
 /// Add a stream to those a connection receives. A connection that never calls it receives every
-/// event but the `accounts` topic's.
+/// event but the `accounts` and `auth` topics'.
 pub const SUBSCRIBE: &str = "_sh.uniji/subscribe";
 /// List one directory inside a browsable root.
 pub const LIST_DIRECTORY: &str = "_sh.uniji/directory/list";
@@ -66,6 +70,13 @@ pub const LIST_DIRECTORY: &str = "_sh.uniji/directory/list";
 pub const LIST_AGENTS: &str = "_sh.uniji/agent/list";
 /// The accounts the server knows. Served where `sh.uniji/accounts` is declared.
 pub const LIST_ACCOUNTS: &str = "_sh.uniji/account/list";
+/// Whether an agent is signed in, and how it can be. Served, as the two below are, where
+/// `sh.uniji/auth` is declared.
+pub const AUTH_STATUS: &str = "_sh.uniji/auth/status";
+/// Sign an agent in, asking the calling connection alone what the agent needs.
+pub const AUTH_LOGIN: &str = "_sh.uniji/auth/login";
+/// Sign an agent out.
+pub const AUTH_LOGOUT: &str = "_sh.uniji/auth/logout";
 
 /// Every method above.
 pub const ALL: &[&str] = &[
@@ -84,6 +95,7 @@ pub const ALL: &[&str] = &[
     TOOL_CALL_CANCEL,
     TERMINAL_CANCEL,
     REWIND,
+    SESSION_REWIND,
     FORK,
     CLOSE,
     RESUME,
@@ -98,6 +110,9 @@ pub const ALL: &[&str] = &[
     LIST_DIRECTORY,
     LIST_AGENTS,
     LIST_ACCOUNTS,
+    AUTH_STATUS,
+    AUTH_LOGIN,
+    AUTH_LOGOUT,
 ];
 
 #[cfg(test)]

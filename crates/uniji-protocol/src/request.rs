@@ -3,6 +3,7 @@
 
 use serde_json::Value;
 
+use crate::auth::{AgentAuthStatusRequest, AgentLoginRequest, AgentLogoutRequest};
 use crate::directory::ListDirectoryRequest;
 use crate::elicitation::RespondElicitationRequest;
 use crate::envelope::{Envelope, RequestId};
@@ -16,8 +17,8 @@ use crate::sequence::SubscribeRequest;
 use crate::session::{
     ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, ForkSessionRequest,
     ListSessionsRequest, MarkReadRequest, NewSessionRequest, OpenSessionRequest, PageRequest,
-    ResumeSessionRequest, RewindRequest, SetMarkRequest, SetSessionTitleRequest,
-    UnarchiveSessionRequest,
+    ResumeSessionRequest, RewindRequest, RewindSessionRequest, SetMarkRequest,
+    SetSessionTitleRequest, UnarchiveSessionRequest,
 };
 use crate::session_options::{SessionOptionsRequest, SetSessionConfigOptionRequest};
 
@@ -50,6 +51,8 @@ pub enum ClientRequest {
     CancelTerminal(CancelTerminalRequest),
     /// Rolls a session's conversation, its files or both back to a message.
     Rewind(RewindRequest),
+    /// ACP's rewind, to a cursor the server announced.
+    RewindSession(RewindSessionRequest),
     /// Starts a session from another's history, leaving the source unchanged.
     Fork(ForkSessionRequest),
     /// Stops the agent behind a session and files the session as closed.
@@ -84,6 +87,12 @@ pub enum ClientRequest {
     ListAgents,
     /// `_sh.uniji/account/list`, which takes no params.
     ListAccounts,
+    /// Asks whether an agent is signed in, and how it can be.
+    AuthStatus(AgentAuthStatusRequest),
+    /// Signs an agent in.
+    AuthLogin(AgentLoginRequest),
+    /// Signs an agent out.
+    AuthLogout(AgentLogoutRequest),
 }
 
 impl ClientRequest {
@@ -103,6 +112,7 @@ impl ClientRequest {
             Self::CancelToolCall(_) => method::TOOL_CALL_CANCEL,
             Self::CancelTerminal(_) => method::TERMINAL_CANCEL,
             Self::Rewind(_) => method::REWIND,
+            Self::RewindSession(_) => method::SESSION_REWIND,
             Self::Fork(_) => method::FORK,
             Self::Close(_) => method::CLOSE,
             Self::Resume(_) => method::RESUME,
@@ -120,6 +130,9 @@ impl ClientRequest {
             Self::ListDirectory(_) => method::LIST_DIRECTORY,
             Self::ListAgents => method::LIST_AGENTS,
             Self::ListAccounts => method::LIST_ACCOUNTS,
+            Self::AuthStatus(_) => method::AUTH_STATUS,
+            Self::AuthLogin(_) => method::AUTH_LOGIN,
+            Self::AuthLogout(_) => method::AUTH_LOGOUT,
         }
     }
 
@@ -141,6 +154,7 @@ impl ClientRequest {
             Self::CancelToolCall(params) => serde_json::to_value(params),
             Self::CancelTerminal(params) => serde_json::to_value(params),
             Self::Rewind(params) => serde_json::to_value(params),
+            Self::RewindSession(params) => serde_json::to_value(params),
             Self::Fork(params) => serde_json::to_value(params),
             Self::ListSessions(params) => serde_json::to_value(params),
             Self::Close(params) => serde_json::to_value(params),
@@ -157,6 +171,9 @@ impl ClientRequest {
             Self::RespondElicitation(params) => serde_json::to_value(params),
             Self::Subscribe(params) => serde_json::to_value(params),
             Self::ListDirectory(params) => serde_json::to_value(params),
+            Self::AuthStatus(params) => serde_json::to_value(params),
+            Self::AuthLogin(params) => serde_json::to_value(params),
+            Self::AuthLogout(params) => serde_json::to_value(params),
             Self::ListAgents | Self::ListAccounts => Ok(Value::Null),
         }
     }
@@ -243,6 +260,7 @@ mod tests {
     #[test]
     fn a_fetch_is_sent_as_file_fetch_in_camel_case() {
         let request = ClientRequest::FetchFile(FetchFileRequest {
+            agent: None,
             uri: "uniji://media/m1".to_string(),
             session_id: None,
             preview: Some(PreviewSize {
@@ -256,6 +274,7 @@ mod tests {
             json!({"uri": "uniji://media/m1", "preview": {"width": 64, "height": 64}}),
         );
         let whole = ClientRequest::FetchFile(FetchFileRequest {
+            agent: None,
             uri: "uniji://media/m1".to_string(),
             session_id: None,
             preview: None,

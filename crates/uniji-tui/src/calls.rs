@@ -14,9 +14,9 @@ use uniji_protocol::entry::v2::{
 };
 use uniji_protocol::meta::key;
 
+use crate::rows::{Body, DiffLine, Level, Marked, Name};
 use crate::text::{Run, printable};
 use crate::theme::Role;
-use crate::transcript::{Body, DiffLine, Level, Marked, Name};
 
 /// How many lines an opened call shows of what it holds.
 pub(crate) const PREVIEW: usize = 16;
@@ -419,9 +419,15 @@ fn body_of(
                 let ghost = Run::of(Role::Ghost, format!("in {}", cwd.0.display()));
                 body.push(Body::Lines(vec![vec![ghost]]));
             }
-            // An agent that owns no terminal sends a command's output as the call's text.
-            let output = terminal.map(output_of).filter(|output| !output.is_empty());
-            body.extend(log(&output.unwrap_or(text), true));
+            match terminal.map(output_of) {
+                Some(Err(error)) => {
+                    let said = format!("output not decoded: {error}");
+                    body.push(Body::Lines(vec![vec![Run::of(Role::Failure, said)]]));
+                }
+                Some(Ok(output)) if !output.is_empty() => body.extend(log(&output, true)),
+                // An agent that owns no terminal sends a command's output as the call's text.
+                _ => body.extend(log(&text, true)),
+            }
             body
         }
         ToolKind::Read => {
@@ -513,13 +519,13 @@ fn text_of(call: &ToolCallUpdate) -> String {
         .collect()
 }
 
-fn output_of(terminal: &TerminalUpdate) -> String {
-    terminal
-        .output
-        .value()
-        .and_then(|output| BASE64.decode(&output.data).ok())
+fn output_of(terminal: &TerminalUpdate) -> Result<String, base64::DecodeError> {
+    let Some(output) = terminal.output.value() else {
+        return Ok(String::new());
+    };
+    BASE64
+        .decode(&output.data)
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default()
 }
 
 /// A backend may fence what it read as Markdown code: the fence is not the file's.
@@ -775,6 +781,41 @@ mod tests {
 
     fn label(text: &str) -> Name {
         Name::Text(vec![Run::of(Role::Faint, text)])
+    }
+
+    #[test]
+    fn a_terminal_whose_output_does_not_decode_says_so() {
+        let sent = json!({
+            "toolCallId": "c1", "title": "ls", "kind": "execute", "status": "completed",
+            "content": [
+                {"type": "terminal", "terminalId": "t1"},
+                {"type": "content", "content": {"type": "text", "text": "the call's text"}},
+            ],
+        });
+        let shown = |data: &str| {
+            let terminal: TerminalUpdate = serde_json::from_value(json!({
+                "terminalId": "t1", "output": {"data": data},
+            }))
+            .expect("a terminal decodes");
+            let terminals = HashMap::from([("t1".to_string(), &terminal)]);
+            let around = Around {
+                terminals: &terminals,
+                cwd: Some(Path::new("/work/uniji")),
+                level: Level::Full,
+            };
+            row(&call(sent.clone()), around).body
+        };
+
+        assert_eq!(shown("b2sK"), [Body::Log("ok".to_string())]);
+        let refused = shown("not base64!");
+        let [Body::Lines(lines)] = refused.as_slice() else {
+            panic!("one line says the output did not decode");
+        };
+        assert_eq!(lines[0][0].ink.role, Some(Role::Failure));
+        assert!(
+            said(&lines[0]).starts_with("output not decoded: "),
+            "{lines:?}"
+        );
     }
 
     #[test]

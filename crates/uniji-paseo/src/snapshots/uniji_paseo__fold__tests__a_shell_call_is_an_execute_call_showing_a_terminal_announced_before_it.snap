@@ -1,0 +1,31 @@
+---
+source: crates/uniji-paseo/src/fold.rs
+---
+[
+  {
+    "sessionUpdate": "terminal_update",
+    "terminalId": "call_9",
+    "command": "echo \"marker=$WARP_SPAWN\"",
+    "cwd": "/tmp/warp-live",
+    "output": {
+      "data": "bWFya2VyPTEK"
+    },
+    "exitStatus": {
+      "exitCode": 0
+    }
+  },
+  {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "call_9",
+    "name": "shell",
+    "title": "echo \"marker=$WARP_SPAWN\"",
+    "kind": "execute",
+    "status": "completed",
+    "content": [
+      {
+        "type": "terminal",
+        "terminalId": "call_9"
+      }
+    ]
+  }
+]

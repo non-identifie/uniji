@@ -18,7 +18,7 @@ use uniji_daemon::testing::{
     CancelLog, Gate, PromptLog, SteerAnswer, SteerLog, Wake, cancellable_stub_runner, harness,
     said, steering_stub_runner, waking_stub_runner,
 };
-use uniji_daemon::wire::Profile;
+use uniji_protocol::daemon::Profile;
 use uniji_protocol::{
     Envelope, RequestId, ResponsePayload, RpcError, error_code,
     event::Event,
@@ -92,8 +92,10 @@ impl Wire {
             write,
             next_id: 1,
         };
-        let params =
-            uniji_daemon::wire::initialize_as(Implementation::new("cancel-test", "0.0.0"), profile);
+        let params = uniji_protocol::daemon::initialize_as(
+            Implementation::new("cancel-test", "0.0.0"),
+            profile,
+        );
         let id = wire
             .request(
                 method::INITIALIZE,

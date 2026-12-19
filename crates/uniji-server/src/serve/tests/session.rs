@@ -749,3 +749,44 @@ async fn admission_is_asked_before_a_session_is_found_inactive() {
         RpcError::method_not_found(method::TOOL_CALL_CANCEL).code
     );
 }
+
+#[tokio::test]
+async fn the_default_close_is_answered_whatever_the_cancel_says() {
+    let stub = Stub::default();
+    for session_id in ["a1", "idle", "nope", "down"] {
+        let closed = dispatch(&stub, &(), method::CLOSE, json!({"sessionId": session_id})).await;
+        assert_eq!(closed.ok(), Some(json!({})), "{session_id}");
+    }
+    assert_eq!(stub.cancelled.load(Ordering::SeqCst), 4);
+}
+
+struct BrokenSink;
+
+impl crate::transport::LineSink for BrokenSink {
+    async fn write_line(&mut self, _: String) -> anyhow::Result<()> {
+        panic!("the sink broke");
+    }
+
+    fn close(&mut self) -> impl Future<Output = anyhow::Result<()>> + Send {
+        std::future::ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn a_connection_whose_writer_stopped_is_closed_while_its_peer_still_sends() {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (server_read, _) = tokio::io::split(server);
+    let task = tokio::spawn(session(
+        crate::transport::ByteLines::new(server_read),
+        BrokenSink,
+        Arc::new(Stub::default()),
+    ));
+    let (_client_read, mut client_write) = tokio::io::split(client);
+
+    write_frame(&mut client_write, initialize_frame(0)).await;
+
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("the connection ends")
+        .expect("the session did not panic");
+}

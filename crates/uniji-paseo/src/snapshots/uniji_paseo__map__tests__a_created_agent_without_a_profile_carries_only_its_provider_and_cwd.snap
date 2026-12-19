@@ -1,0 +1,19 @@
+---
+source: crates/uniji-paseo/src/map.rs
+---
+[
+  {
+    "config": {
+      "provider": "pi",
+      "cwd": "/w/uniji"
+    },
+    "labels": {}
+  },
+  {
+    "config": {
+      "provider": "codex",
+      "cwd": "/w/uniji"
+    },
+    "labels": {}
+  }
+]

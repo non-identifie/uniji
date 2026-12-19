@@ -15,8 +15,8 @@ use uniji_daemon::testing::{
     CancelLog, ForeignHost, Gate, HostedKit, HostedStub, PromptLog, Wake, boot_restored_declaring,
     harness_keeping_tokens_declaring, kit_hosted_stub_runner,
 };
-use uniji_daemon::wire::ArchiveSelfRequest;
-use uniji_daemon::wire::DaemonRequest;
+use uniji_protocol::daemon::ArchiveSelfRequest;
+use uniji_protocol::daemon::DaemonRequest;
 use uniji_protocol::entry::v2::ContentBlock;
 use uniji_protocol::entry::{EntryBody, v2};
 use uniji_protocol::prompt::STOP_ERROR;
@@ -33,6 +33,7 @@ use uniji_protocol::{
 };
 
 mod adapter_upgrade;
+mod agent_reload;
 mod background_work;
 
 const SOON: Duration = Duration::from_secs(5);
@@ -147,10 +148,12 @@ impl Restart {
     async fn ended_turns_are_acknowledged(&self, state: &Arc<SharedState>) {
         until("the hosts forget every ended turn", async || {
             let mut reported = Vec::new();
-            for socket in uniji_daemon::hosted::host_sockets(&self.hosts_dir) {
-                match uniji_daemon::hosted::status(&socket).await {
+            for socket in uniji_adapter_host::hosted::host_sockets(&self.hosts_dir)
+                .expect("the hosts directory reads")
+            {
+                match uniji_adapter_host::hosted::status(&socket).await {
                     Ok(host) => reported.extend(host.turns),
-                    Err(uniji_daemon::hosted::Unreachable::NoListener) => {}
+                    Err(uniji_adapter_host::hosted::Unreachable::NoListener) => {}
                     Err(_) => return false,
                 }
             }
@@ -339,7 +342,7 @@ async fn agent_messages(state: &Arc<SharedState>, session_id: &str) -> usize {
 }
 
 fn host_socket(restart: &Restart) -> PathBuf {
-    uniji_daemon::hosted::host_paths(&restart.hosts_dir, "stub", 1).socket
+    uniji_adapter_host::hosted::host_paths(&restart.hosts_dir, "stub", 1).socket
 }
 
 #[test]
@@ -350,7 +353,7 @@ fn a_persisted_update_is_acked_to_the_host() {
         let id = new_session(&state).await;
         prompt(&state, &id).await;
         tokio::time::timeout(SOON, async {
-            while uniji_daemon::host_ack::read_ack(&socket) == 0 {
+            while uniji_adapter_host::host_ack::read_ack(&socket) == 0 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
@@ -364,12 +367,12 @@ fn a_fresh_host_starts_its_acknowledgements_over() {
     let restart = Restart::new();
     let socket = host_socket(&restart);
     std::fs::create_dir_all(&restart.hosts_dir).expect("the hosts dir");
-    std::fs::write(uniji_daemon::host_ack::ack_path(&socket), "100").expect("a stale ack");
+    std::fs::write(uniji_adapter_host::host_ack::ack_path(&socket), "100").expect("a stale ack");
     restart.first_daemon(async |state| {
         let id = new_session(&state).await;
         prompt(&state, &id).await;
         until("the new host's updates are acknowledged", async || {
-            (1..100).contains(&uniji_daemon::host_ack::read_ack(&socket))
+            (1..100).contains(&uniji_adapter_host::host_ack::read_ack(&socket))
         })
         .await;
     });
@@ -715,7 +718,7 @@ fn a_turn_that_ended_while_no_daemon_listened_ends_from_the_replay() {
 fn a_turn_whose_reply_the_daemon_died_holding_ends_with_the_agents_stop_reason() {
     let restart = Restart::gated();
     let id = restart.first_daemon(async |state| {
-        state.fixture_turn_end.arm();
+        state.fixtures.turn_end.arm();
         let id = new_session(&state).await;
         prompt_unanswered(&state, &id).await;
         until("the stub has the prompt", async || {
@@ -724,7 +727,7 @@ fn a_turn_whose_reply_the_daemon_died_holding_ends_with_the_agents_stop_reason()
         .await;
         restart.open_gate();
         until("the daemon holds the reply", async || {
-            state.fixture_turn_end.reached()
+            state.fixtures.turn_end.reached()
         })
         .await;
         assert_eq!(last_stop_reason(&state, &id).await, None);
@@ -768,7 +771,7 @@ const REFUSAL: &str = "the provider refused the turn";
 fn a_turn_whose_error_the_daemon_died_holding_fails_with_the_agents_error() {
     let restart = Restart::refusing(REFUSAL);
     let id = restart.first_daemon(async |state| {
-        state.fixture_turn_end.arm();
+        state.fixtures.turn_end.arm();
         let id = new_session(&state).await;
         prompt_unanswered(&state, &id).await;
         until("the stub has the prompt", async || {
@@ -777,7 +780,7 @@ fn a_turn_whose_error_the_daemon_died_holding_fails_with_the_agents_error() {
         .await;
         restart.open_gate();
         until("the daemon holds the error", async || {
-            state.fixture_turn_end.reached()
+            state.fixtures.turn_end.reached()
         })
         .await;
         assert_eq!(last_stop_reason(&state, &id).await, None);
@@ -842,21 +845,22 @@ fn append_on_disk(restart: &Restart, session_id: &str, next_turn: bool, bodies: 
         let turn = last.turn + u64::from(next_turn);
         let path = restart
             .sessions_dir
-            .join(uniji_daemon::transcript::transcript_file_name(session_id));
+            .join(uniji_daemon::session_file::transcript_file_name(session_id));
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(path)
             .expect("the transcript");
         for (id, body) in (last.id + 1..).zip(bodies) {
-            let record =
-                uniji_daemon::transcript::Record::entry(&uniji_protocol::entry::TranscriptEntry {
+            let record = uniji_daemon::session_file::Record::entry(
+                &uniji_protocol::entry::TranscriptEntry {
                     id,
                     turn,
                     recorded_at: last.recorded_at,
                     updated_at: 0,
                     body,
-                })
-                .expect("stores");
+                },
+            )
+            .expect("stores");
             let line = serde_json::to_string(&record).expect("serializes");
             std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()).expect("appends");
         }
@@ -926,7 +930,7 @@ fn keep_task_in_state_on_disk(
 ) {
     let path = restart
         .sessions_dir
-        .join(uniji_daemon::transcript::transcript_file_name(session_id));
+        .join(uniji_daemon::session_file::transcript_file_name(session_id));
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(path)
@@ -940,9 +944,10 @@ fn keep_task_in_state_on_disk(
         stop_asked: false,
         subagent: None,
     };
-    let line =
-        serde_json::to_string(&uniji_daemon::transcript::Record::Background { tasks: vec![task] })
-            .expect("serializes");
+    let line = serde_json::to_string(&uniji_daemon::session_file::Record::Background {
+        tasks: vec![task],
+    })
+    .expect("serializes");
     std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()).expect("appends");
 }
 
@@ -1376,7 +1381,7 @@ fn a_token_for_a_session_gone_while_down_is_dropped() {
     std::fs::remove_file(
         restart
             .sessions_dir
-            .join(uniji_daemon::transcript::transcript_file_name(&gone)),
+            .join(uniji_daemon::session_file::transcript_file_name(&gone)),
     )
     .expect("the session's file is removed");
 
@@ -1399,7 +1404,7 @@ fn a_token_survives_a_restart_that_cannot_read_its_session() {
     });
     let file = restart
         .sessions_dir
-        .join(uniji_daemon::transcript::transcript_file_name(&session));
+        .join(uniji_daemon::session_file::transcript_file_name(&session));
     let readable = std::fs::read(&file).expect("the session's file is written");
     std::fs::write(
         &file,
@@ -1455,7 +1460,7 @@ fn shutdown_leaves_hosts_running() {
             .expect("the daemon agrees to stop");
         state.shutdown.trigger();
     });
-    let status = runtime().block_on(uniji_daemon::hosted::status(&socket));
+    let status = runtime().block_on(uniji_adapter_host::hosted::status(&socket));
     assert!(status.is_ok(), "{status:?}");
 }
 
@@ -1813,11 +1818,11 @@ fn an_idle_sessions_usage_and_commands_outlive_the_restart() {
             usage_used(&state, &id).await == Some(42_000)
         })
         .await;
-        let read = uniji_daemon::host_ack::read_ack(&socket);
+        let read = uniji_adapter_host::host_ack::read_ack(&socket);
         restart.open_gate();
         until("the turn ends", async || turn_ends(&state, &id).await == 1).await;
         until("the host is acknowledged past the reading", async || {
-            uniji_daemon::host_ack::read_ack(&socket) > read
+            uniji_adapter_host::host_ack::read_ack(&socket) > read
         })
         .await;
         id
@@ -1911,7 +1916,7 @@ fn an_idle_sessions_prompt_suggestions_outlive_the_restart() {
             title(&state, &id).await == "Latest title"
         })
         .await;
-        let read = uniji_daemon::host_ack::read_ack(&socket);
+        let read = uniji_adapter_host::host_ack::read_ack(&socket);
         restart.open_gate();
         until("the turn ends", async || turn_ends(&state, &id).await == 1).await;
         until("the prediction shows", async || {
@@ -1919,7 +1924,7 @@ fn an_idle_sessions_prompt_suggestions_outlive_the_restart() {
         })
         .await;
         until("the host is acknowledged past the prediction", async || {
-            uniji_daemon::host_ack::read_ack(&socket) > read
+            uniji_adapter_host::host_ack::read_ack(&socket) > read
         })
         .await;
         id

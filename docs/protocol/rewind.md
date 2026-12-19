@@ -1,16 +1,104 @@
 # Rewind
 
-`_sh.uniji/session/rewind` returns a session to before one of its prompts, so it
-can be sent again, edited or not. What it takes back is the conversation, the
-files the agent changed, or both. Not every agent can do each, so a session
-says which it serves ([Which sessions can rewind](#which-sessions-can-rewind)).
+A rewind returns a session to before one of its prompts, so it can be sent
+again, edited or not. What it takes back is the conversation, the files the
+agent changed, or both. Not every agent can do each, so a session says which it
+serves ([Which sessions can rewind](#which-sessions-can-rewind)), and a
+[cursor](#cursors) which prompts it can return to.
 
-**`_sh.uniji/session/rewind` is Uniji's own method**.
-ACP defines no rewind. Its unstable
-[session cursors](https://agentclientprotocol.com/protocol/v2/draft/prompt-lifecycle#session-cursors-unstable) name
-rewinding as an operation at a position, and leave the method to an RFD of its
-own; there, the position is a cursor the agent announces, where Uniji's is the
-`messageId` of a prompt.
+**`session/rewind` is ACP's unstable method, extended**. It takes the shape of
+ACP's [session rewind RFD](https://agentclientprotocol.com/rfds/session-rewind).
+ACP's rewind never touches files; Uniji's `mode`, in one object under
+`_meta["sh.uniji/sessionRewind"]`, is what does.
+
+**[`_sh.uniji/session/rewind`](#_shunijisessionrewind) is leaving.** It is the
+same rewind, naming its position by a prompt's `messageId`, from before ACP
+defined one. A server serves both until every server announces cursors.
+
+## Cursors
+
+A server names the prompts it can cut before with ACP's unstable
+[session cursors](https://agentclientprotocol.com/rfds/session-cursors):
+
+```json
+{
+  "cursorId": "cur_7",
+  "capabilities": {
+    "fork": {},
+    "rewind": { "_meta": { "sh.uniji/sessionRewind": { "modes": ["conversation", "both"] } } }
+  },
+  "anchor": { "type": "user_message", "messageId": "msg_7", "position": "before" }
+}
+```
+
+| `sh.uniji/sessionRewind` | In | Type | Default | Limit | |
+| --- | --- | --- | --- | --- | --- |
+| `modes` | a cursor's `capabilities.rewind` | array of `"conversation"`, `"files"`, `"both"` | required | never empty | The [modes](#modes) this position serves |
+| `mode` | [`session/rewind`](#sessionrewind)'s params | `"conversation"`, `"files"`, `"both"` | `"conversation"` | a mode the cursor lists | What is taken back |
+
+- `capabilities.fork` says [`session/fork`](./fork.md) takes the cursor, and
+  `capabilities.rewind` that `session/rewind` does, in the modes it lists.
+- A server announces a cursor in the `cursors` of
+  [`_sh.uniji/session/open`](./session-setup.md#opening-a-session) and
+  `_sh.uniji/session/page`, for the prompts each answers; in a replay, before
+  `replay_complete`; and live, as ACP's `cursor_update`, once a prompt is
+  recorded and once an agent is bound to the session.
+- A server MUST push a `cursor_update` with `capabilities: null` for a cursor it
+  announced that no fork and no rewind takes any more, unless a rewind dropped it.
+- As ACP has it, a server MUST send `capabilities.rewind` in a `cursor_update`
+  only to a client that declared `session.rewind`. The `cursors` of an open or a
+  page carry it for every client.
+- A client MUST offer a rewind only where a cursor grants it, and only while the
+  session's row grants one. A prompt with no cursor cannot be cut before.
+- A server MUST NOT announce a cursor before a message another session sent, or
+  before a prompt steered into a running turn.
+- A `cursorId` is opaque. A client MUST NOT parse or build one.
+
+> **Divergence.** A server that announces no cursor yet serves
+> `_sh.uniji/session/rewind` alone.
+
+## `session/rewind`
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "session/rewind",
+  "params": {
+    "sessionId": "sess_123",
+    "cursorId": "cur_7",
+    "_meta": { "sh.uniji/sessionRewind": { "mode": "both" } }
+  }
+}
+```
+
+```json
+{ "jsonrpc": "2.0", "id": 1, "result": {} }
+```
+
+| `session/rewind` | In | Type | Default | Limit | |
+| --- | --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | | ACP's |
+| `cursorId` | params | string | required | a cursor whose `capabilities.rewind` is set | ACP's: the session returns to this position |
+| `_meta["sh.uniji/sessionRewind"]` | params | object | absent: the conversation | | Uniji's `mode`, [above](#cursors) |
+
+It is checked, refused and carried out as
+[`_sh.uniji/session/rewind`](#_shunijisessionrewind) is, its cursor standing for
+the prompt it lies before. A cursor the server did not issue, or one a rewind
+dropped, is refused with `INVALID_PARAMS` (-32602), reason `noForkPoint`.
+
+**A client that declared `session.rewind` hears where the cut fell**, as ACP's
+`session_rewound`, before the reply and before `_sh.uniji/session/transcript_replaced`:
+
+```json
+{"jsonrpc": "2.0", "method": "session/update",
+ "params": {"sessionId": "sess_123",
+            "update": {"sessionUpdate": "session_rewound", "cursorId": "cur_7"}}}
+```
+
+- A server MUST send it for every rewind that touches the conversation, whoever
+  asked for it, and MUST NOT send it for `files`.
+- The cursor it names, and every cursor after it, are gone with it.
 
 ## `_sh.uniji/session/rewind`
 
@@ -27,11 +115,12 @@ own; there, the position is a cursor the agent announces, where Uniji's is the
 { "jsonrpc": "2.0", "id": 1, "result": {} }
 ```
 
-| Param | Type | |
-| --- | --- | --- |
-| `sessionId` | string | REQUIRED. The session |
-| `messageId` | string | REQUIRED. The `messageId` of a `user_message` entry in its transcript. The session returns to before that prompt |
-| `mode` | string | REQUIRED. What is taken back; see [Modes](#modes) |
+| `_sh.uniji/session/rewind` | In | Type | Default | Limit | |
+| --- | --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | | The session |
+| `messageId` | params | string | required | the `messageId` of a `user_message` entry in its transcript | The session returns to before that prompt |
+| `mode` | params | `"conversation"`, `"files"`, `"both"` | required | a mode `capabilities.rewind.modes` lists | What is taken back; see [Modes](#modes) |
+| (none) | result | `{}` | | | Once the agent has rewound |
 
 The result is `{}` once the agent has rewound. A server checks, in this order:
 

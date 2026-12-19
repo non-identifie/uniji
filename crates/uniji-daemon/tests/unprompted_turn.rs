@@ -419,6 +419,47 @@ async fn an_unprompted_turn_nobody_ends_closes_once_it_goes_quiet() {
     assert!(!is_running(&state, &session_id).await);
 }
 
+async fn call_status_after_quiet(cancelled: bool) -> serde_json::Value {
+    let (state, mut events, wake) = setup();
+    let session_id = new_session(&state).await;
+    let acp = acp_session_id(&state, &session_id).await;
+    started_unprompted(&mut events, &wake, &acp, &session_id).await;
+    wake.raw(
+        &acp,
+        &serde_json::json!({"sessionUpdate": "tool_call", "toolCallId": "build", "title": "cargo build", "status": "in_progress"}),
+    )
+    .expect("the stub is up");
+    pushed(&mut events, "the call", |event| {
+        matches!(event, Event::TranscriptEntry(params)
+        if matches!(params.entry.body, EntryBody::ToolCallUpdate(_)))
+    })
+    .await;
+    if cancelled {
+        cancel(&state, &session_id).await;
+    }
+
+    next_turn_end(&mut events, &session_id).await;
+    transcript(&state, &session_id)
+        .await
+        .into_iter()
+        .find_map(|entry| match entry.body {
+            EntryBody::ToolCallUpdate(call) => serde_json::to_value(&call).ok(),
+            _ => None,
+        })
+        .expect("the call is held")["status"]
+        .clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quiet_close_leaves_a_call_that_may_still_be_running() {
+    assert_eq!(call_status_after_quiet(false).await, "in_progress");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quiet_close_after_a_cancel_cancels_the_open_calls() {
+    assert_eq!(call_status_after_quiet(true).await, "cancelled");
+}
+
 // Off the 30s grid, so the answer does not land on the paused clock's instant the quiet timer
 // fires, before the settlement can reach it.
 const A_PERSON_READING: Duration = Duration::from_secs(605);

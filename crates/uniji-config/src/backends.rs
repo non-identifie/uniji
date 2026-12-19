@@ -93,47 +93,98 @@ impl JsonSchema for BackendKind {
     }
 }
 
-/// The servers this machine's clients connect to, not what its own daemon
-/// runs: that is `[agents]`.
+/// The servers this machine's clients connect to, and the daemon for one marked `relay`,
+/// not what its own daemon runs: that is `[agents]`.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename = "UserServer", rename_all = "kebab-case")]
 pub struct UserBackend {
     /// What answers at the address.
-    #[schemars(extend("x-read-by" = "client"))]
+    #[schemars(extend("x-read-by" = "daemon, client"))]
     pub kind: BackendKind,
     /// Where it answers: `ws://` or `wss://` for `uniji`, anything `ssh` takes
     /// as a destination for `ssh` (a `Host` alias, `user@host` or
     /// `ssh://user@host:2222`), and the server's host for any other kind.
-    #[schemars(extend("x-read-by" = "client"))]
+    #[schemars(extend("x-read-by" = "daemon, client"))]
     pub address: String,
     /// The name a client lists it under. Falls back to the id.
-    #[schemars(extend("x-read-by" = "client"))]
+    #[schemars(extend("x-read-by" = "daemon, client"))]
     pub name: Option<String>,
-    /// The login, for a server that signs in with a password.
-    #[schemars(extend("x-read-by" = "client"))]
-    pub username: Option<String>,
-    /// The `uniji` binary on the host, for `ssh`: a non-interactive login's
-    /// `PATH` often leaves out `~/.local/bin`. Defaults to `uniji`.
-    #[schemars(extend("x-read-by" = "client"))]
-    pub command: Option<String>,
-    /// The instance to reach on the host, for `ssh`. Absent reaches its
-    /// default instance.
-    #[schemars(extend("x-read-by" = "client"))]
-    pub instance: Option<String>,
+    /// What only an `ssh` server reads; refused on a server of any other kind.
+    pub ssh: Option<SshServer>,
     /// Kept in the file but not connected to.
     #[serde(default)]
-    #[schemars(extend("x-read-by" = "client"))]
+    #[schemars(extend("x-read-by" = "daemon, client"))]
     pub off: bool,
+    /// Whether the daemon connects to it and serves its sessions beside its own, with the
+    /// credential in the daemon's `secrets.json`. A client on this machine then reaches it
+    /// through the daemon alone. Refused on a `uniji` or `ssh` server.
+    #[serde(default)]
+    #[schemars(extend("x-read-by" = "daemon, client"))]
+    pub relay: bool,
     #[serde(flatten, skip_serializing)]
     #[schemars(skip)]
     pub(crate) unknown: BTreeMap<String, toml::Value>,
 }
 
+/// `[servers.<id>.ssh]`: the keys only an `ssh` server reads. Refuses an unknown key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct SshServer {
+    /// The `uniji` binary on the host: a non-interactive login's `PATH` often
+    /// leaves out `~/.local/bin`. Defaults to `uniji`.
+    #[schemars(extend("x-read-by" = "client"))]
+    pub command: Option<String>,
+    /// The instance to reach on the host. Absent reaches its default instance.
+    #[schemars(extend("x-read-by" = "client"))]
+    pub instance: Option<String>,
+}
+
 impl UserBackend {
+    /// An `ssh` server at `address` that no file declares, with every other key absent.
+    #[must_use]
+    pub fn ssh(address: impl Into<String>) -> Self {
+        Self {
+            kind: BackendKind::SSH,
+            address: address.into(),
+            name: None,
+            ssh: None,
+            off: false,
+            relay: false,
+            unknown: BTreeMap::new(),
+        }
+    }
+
     /// The name, else the id.
     #[must_use]
     pub fn name_or<'a>(&'a self, id: &'a str) -> &'a str {
         self.name.as_deref().unwrap_or(id)
+    }
+
+    /// The login its `[servers.<id>.<kind>]` names, for a kind that signs in with a password.
+    #[must_use]
+    pub fn username(&self) -> Option<&str> {
+        self.unknown
+            .get(self.kind.as_str())?
+            .get("username")?
+            .as_str()
+    }
+
+    /// Whether the daemon relays it: marked `relay`, and not `off`.
+    #[must_use]
+    pub fn is_relayed(&self) -> bool {
+        self.relay && !self.off
+    }
+
+    /// The `uniji` binary its `[servers.<id>.ssh]` names, if any.
+    #[must_use]
+    pub fn ssh_command(&self) -> Option<&str> {
+        self.ssh.as_ref()?.command.as_deref()
+    }
+
+    /// The instance its `[servers.<id>.ssh]` names, if any.
+    #[must_use]
+    pub fn ssh_instance(&self) -> Option<&str> {
+        self.ssh.as_ref()?.instance.as_deref()
     }
 }
 

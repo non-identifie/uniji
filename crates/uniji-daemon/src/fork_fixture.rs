@@ -81,13 +81,13 @@ pub(crate) async fn serve(
     title: Option<String>,
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {
-    let refuses = state.fixture_fork.receive();
+    let refuses = state.fixtures.fork.receive();
     let (grant, adapter, cwd, mut kept) = {
         let sessions = state.sessions.lock().await;
         let Some(entry) = sessions.get(&params.session_id) else {
             return Err(RpcError::unknown_session(&params.session_id));
         };
-        let summary = crate::ipc::summary_of(state, &params.session_id, entry).await;
+        let summary = crate::session_view::summary_of(state, &params.session_id, entry).await;
         let kept = entry.transcript.lock().await.clone();
         (
             summary.uniji.capabilities.fork,
@@ -123,7 +123,7 @@ pub(crate) async fn serve(
     }
 
     let created = Box::pin(crate::ipc::handle_request(
-        ClientRequest::NewSession(crate::wire::titled(
+        ClientRequest::NewSession(uniji_protocol::daemon::titled(
             NewSessionRequest {
                 cwd: params.cwd.clone().map(PathBuf::from).or(cwd),
                 ..NewSessionRequest::default()
@@ -142,7 +142,7 @@ pub(crate) async fn serve(
         let sessions = state.sessions.lock().await;
         if let Some(entry) = sessions.get(&session_id) {
             *entry.transcript.lock().await = kept.into();
-            let summary = crate::ipc::summary_of(state, &session_id, entry).await;
+            let summary = crate::session_view::summary_of(state, &session_id, entry).await;
             state.publish(Event::SessionChanged(SessionChangedNotification {
                 session: summary,
             }));

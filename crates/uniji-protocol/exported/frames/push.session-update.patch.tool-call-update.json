@@ -10,7 +10,7 @@
     },
     "_meta": {
       "sh.uniji/seq": {
-        "seq": 16,
+        "seq": 17,
         "topic": "session:s1"
       },
       "sh.uniji/entry": {

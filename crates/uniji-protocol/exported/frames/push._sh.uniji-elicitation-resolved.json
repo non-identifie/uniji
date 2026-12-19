@@ -3,7 +3,7 @@
   "method": "_sh.uniji/elicitation/resolved",
   "params": {
     "sessionId": "s1",
-    "elicitationId": "elicitation-1",
+    "elicitationId": "s1/elicitation-1",
     "response": {
       "action": "accept",
       "content": {

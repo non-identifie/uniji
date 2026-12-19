@@ -1,0 +1,11 @@
+---
+source: crates/uniji-hermes/src/clarify.rs
+---
+{
+  "answers": {
+    "q0": "blue",
+    "q1": "[\"s\",\"l\",\"xl\"]",
+    "q2": null
+  },
+  "outcome": "submitted"
+}

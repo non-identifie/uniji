@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use uniji_protocol::backend::AdvertisedBackend;
 use uniji_protocol::initialize::AgentCapabilitiesExt;
 use uniji_protocol::initialize::CapabilitiesExt;
 use uniji_protocol::initialize::InitializeRequestExt;
@@ -92,6 +93,7 @@ const KEYS: &[&str] = &[
     "home",
     "defaultCwd",
     "accounts",
+    "auth",
     "review",
 ];
 
@@ -105,6 +107,34 @@ pub(crate) const UNADVERTISED: &[&str] = &[
     "fileLinks",
     "directories.isRepoRoot",
 ];
+
+/// Whether a server reaching no other advertises one live backend of `kind`, itself, and names it
+/// on each of its agents, of which it must have one.
+///
+/// # Errors
+///
+/// Names what it advertises instead, or why its handshake could not be read.
+pub async fn check_backend<A: Advertises>(kind: &str, server: &A) -> Result<(), String> {
+    let capabilities = server.capabilities().await?;
+    let backends = capabilities.backends();
+    let [own] = backends.as_slice() else {
+        return Err(format!("advertises {backends:?}, not itself alone"));
+    };
+    if *own != AdvertisedBackend::new(&own.id, &own.name, kind) {
+        return Err(format!("advertises {own:?}, not a live {kind} backend"));
+    }
+    let agents = capabilities.adapters();
+    if agents.is_empty() {
+        return Err("advertises no agent to read a backend on".to_string());
+    }
+    match agents
+        .iter()
+        .find(|agent| agent.backend.as_ref() != Some(&own.id))
+    {
+        Some(astray) => Err(format!("{astray:?} does not name {}", own.id)),
+        None => Ok(()),
+    }
+}
 
 /// Whether `backend`'s cell in the row for `key` starts with ✅.
 ///
@@ -259,6 +289,7 @@ async fn advertised<A: Advertises>(translator: &A) -> Result<BTreeSet<String>, S
     read("home", declared(key::HOME));
     read("defaultCwd", declared(key::DEFAULT_CWD));
     read("accounts", capabilities.accounts().is_some());
+    read("auth", declared(key::AUTH));
 
     if let Some(prompt) = capabilities.session_capabilities().prompt {
         read("prompt.image", prompt.image.is_some());

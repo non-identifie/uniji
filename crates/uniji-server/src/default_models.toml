@@ -15,3 +15,23 @@ read = "2026-11-08"
 id = "gpt-sol"
 source = "codex-acp 2.5.0 describes gpt-6.1-sol as the \"Latest workhorse model for coding and everyday work\" in its `session/new` reply"
 read = "2026-11-08"
+
+[[family]]
+id = "gemini-neon"
+source = "https://aistudio.google.com/docs/whats-new-gemini-4-neon#choosing-between-models positions Gemini 4 Neon for complex software engineering with fast end-to-end task completion"
+read = "2026-12-13"
+
+[[family]]
+id = "mistral-large"
+source = "https://docs.mistral.ai/capabilities/reasoning positions Mistral Large 4 as Mistral's flagship agentic and reasoning model"
+read = "2026-12-13"
+
+[[family]]
+id = "qwen-max"
+source = "https://www.alibabacloud.com/help/en/model-studio/ positions Qwen Max as Alibaba's flagship model for complex agentic and software development workflows"
+read = "2026-12-13"
+
+[[family]]
+id = "muse-spark"
+source = "https://dev.meta.ai/ recommends Muse Spark as the default for standard agent loops"
+read = "2026-12-13"

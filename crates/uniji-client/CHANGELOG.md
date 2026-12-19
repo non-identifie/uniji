@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- `hub::serve` labels a relayed agent that has no `label` with the name its own server gives it,
+  since its `name` carries the server's id.
+- `hub::serve` lists each relayed server under `sh.uniji/backends` after the core's own
+  entry, one that never answered included, names it on each of its agents, and sends
+  `_sh.uniji/backend/changed` to a Uniji client when its link moves.
+- `hub::serve` serves one client connection from a daemon core and the servers `hub::Relays`
+  names, each reached through its kind's connector: a session-routed request goes to the
+  server whose list holds its session, `session/list` concatenates every server's rows with a
+  later server's row under an id already listed left out and logged, and a server's requests
+  to the client are renumbered so two servers' ids never meet.
+- `ChannelLink`: an in-memory link, and `ChannelLink::pair` two joined to each other.
 - A session's turn state is its `state_update`'s where the session is active on the link, and
   its pushed row's elsewhere.
 - `questions::Questions` holds the question requests a server sends, answers one it withdraws
@@ -13,6 +24,13 @@
   (**breaking**).
 - `daemon::connect_or_spawn`: finds a running daemon or starts one, and refuses a
   daemon running other adapters than the client asked for.
+- `daemon::LocalDaemon` reaches a running daemon whatever agents it runs, and refuses only
+  one that advertises none while the client wants some; `Wanted::differs_from` tells the two
+  apart.
+- `Unanswered`: the error of a handshake nothing answered, with the last line the program
+  carrying the link printed, which `LineSource::last_said` gives; `InitializeRefused`: the
+  error of one the server answered with an error.
+- `handshake` on a link that closed before `initialize` was sent reports what it closed on.
 - `daemon::connect_existing`: connects to a daemon already listening, and never
   starts one.
 - `daemon::Wanted`: what a client asks of its daemon, resolved from the configuration,
@@ -23,8 +41,8 @@
   `LineSource`. `handshake` takes a link and returns the `daemon::Connection`;
   `UnixLink` is the socket to a local daemon.
 - `WebSocketLink`: a `ws://` or `wss://` link to a `uniji` backend, presenting the
-  device token `uniji backend add` kept, or none to a server that asks for none. A
-  refused token is an error naming `uniji backend add`.
+  device token `uniji server add` kept, or none to a server that asks for none. A
+  refused token is an error naming `uniji server add`.
 - `merge::Merge`: several backends' connections, their session lists merged. The
   list is loaded once any backend has answered and failed only when every one has;
   a session is named by its backend and id, the declared order picking on a shared

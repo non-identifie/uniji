@@ -1,0 +1,26 @@
+{
+  "jsonrpc": "2.0",
+  "method": "_sh.uniji/backend/changed",
+  "params": {
+    "backend": {
+      "id": "build-host/relay",
+      "name": "Relay",
+      "kind": "example",
+      "link": "reconnecting",
+      "since": 1758870200000,
+      "reason": "the connection closed",
+      "via": "build-host",
+      "capabilities": {
+        "session": {
+          "delete": {}
+        },
+        "_meta": {
+          "sh.uniji/home": "/home/u",
+          "sh.uniji/upload": {
+            "maxSize": 8388608
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,12 @@
+---
+source: crates/uniji-paseo/src/map.rs
+---
+{
+  "modeId": "plan",
+  "model": "claude-opus-4-7",
+  "thinkingOptionId": "high",
+  "featureValues": {
+    "fast": true,
+    "tier": "max"
+  }
+}

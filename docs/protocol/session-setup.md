@@ -17,20 +17,22 @@ archived session back; deleting removes it for good. An archived session has
 ([Archiving a session](#archiving-a-session)). Apart from that, a session is
 [active on a connection](#a-session-active-on-a-connection) as ACP has it.
 
-| Method | Params | Result | ACP v2 |
-| --- | --- | --- | --- |
-| `session/new` | `{cwd?, configOptions?, systemPrompt?, _meta?: {"sh.uniji/sessionNew": {agent?, worktree?, notify?, unattended?, startKey?}}}` | `{sessionId, configOptions?, availableCommands?}` | [`session/new`](https://agentclientprotocol.com/protocol/v2/session-setup#creating-a-session) |
-| `session/list` | `{cwd?, archived?, _meta?: {"sh.uniji/sessionList": {reread?}}}` | `{sessions, _meta: {"sh.uniji/sessionList": {seq, partial?}}}` | [`session/list`](https://agentclientprotocol.com/protocol/v2/session-list) |
-| `_sh.uniji/session/open` | `{sessionId, limit?}` | `{sessionId, transcript, pendingPermissions, pendingElicitations, state, seq, configOptions?, availableCommands?, promptSuggestions?, earlier?}` | none |
-| `_sh.uniji/session/page` | `{sessionId, before, limit}` | `{sessionId, transcript, earlier?, seq}` | none |
-| `session/set_title` | `{sessionId, title}` | `{title}` | [`session/set_title`](https://agentclientprotocol.com/rfds/session-set-title) (unstable) |
-| `session/close` | `{sessionId}` | `{}` | [`session/close`](https://agentclientprotocol.com/protocol/v2/session-setup#closing-active-sessions) |
-| `session/resume` | `{sessionId, replayFrom?, configOptions?, systemPrompt?, mcpServers?, additionalDirectories?}` | `{configOptions?, availableCommands?}` | [`session/resume`](https://agentclientprotocol.com/protocol/v2/session-setup#resuming-sessions) |
-| `session/delete` | `{sessionId}` | `{}` | [`session/delete`](https://agentclientprotocol.com/protocol/v2/session-delete) |
-| `session/archive` | `{sessionId}` | `{}` | [`session/archive`](https://agentclientprotocol.com/rfds/session-archive) (unstable) |
-| `session/unarchive` | `{sessionId}` | `{}` | [`session/unarchive`](https://agentclientprotocol.com/rfds/session-archive) (unstable) |
-| `_sh.uniji/session/mark_read` | `{sessionId}` | `{}` | none |
-| `_sh.uniji/session/set_mark` | `{sessionId, mark}` | `{}` | none |
+| Method | Section | ACP v2 |
+| --- | --- | --- |
+| `session/new` | [Creating a session](#creating-a-session) | [`session/new`](https://agentclientprotocol.com/protocol/v2/session-setup#creating-a-session) |
+| `session/list` | [Listing sessions](#listing-sessions) | [`session/list`](https://agentclientprotocol.com/protocol/v2/session-list) |
+| `_sh.uniji/session/open` | [Opening a session](#opening-a-session) | none |
+| `_sh.uniji/session/page` | [Paging a transcript](#paging-a-transcript) | none |
+| `session/set_title` | [Setting a session's title](#setting-a-sessions-title) | [`session/set_title`](https://agentclientprotocol.com/protocol/v2/session-titles) |
+| `session/close` | [Closing a session](#closing-a-session) | [`session/close`](https://agentclientprotocol.com/protocol/v2/session-setup#closing-active-sessions) |
+| `session/archive`, `session/unarchive` | [Archiving a session](#archiving-a-session) | [`session/archive`](https://agentclientprotocol.com/rfds/session-archive) (unstable) |
+| `session/resume` | [Resuming a session](#resuming-a-session) | [`session/resume`](https://agentclientprotocol.com/protocol/v2/session-setup#resuming-sessions) |
+| `session/delete` | [Deleting a session](#deleting-a-session) | [`session/delete`](https://agentclientprotocol.com/protocol/v2/session-delete) |
+| `_sh.uniji/session/mark_read` | [Marking a session read](#marking-a-session-read) | none |
+| `_sh.uniji/session/set_mark` | [Pinning or parking a session](#pinning-or-parking-a-session) | none |
+
+Each section opens with the method's member table: every member of its params
+and of its result, its type, what an absent member means, and its limit.
 
 Every method on this page requires a connection promoted by `initialize`
 ([initialization.md](./initialization.md)).
@@ -51,24 +53,12 @@ gain fields without changing its JSON type.
 
 `session/list`, `session/resume` and `session/close` are baseline, as ACP v2
 has them: every server serves them, and no capability gates them. The rest of
-this page is gated by `capabilities.session`, in `initialize`'s result
-([initialization.md](./initialization.md#the-servers-capabilities)):
-
-| Key | Shape | Means |
-| --- | --- | --- |
-| `delete` | `{}` | ACP's. `session/delete` is served |
-| `archive` | `{}` | ACP's, unstable. `session/archive` and `session/unarchive` are served, `session/list` takes `archived` ([Listing sessions](#listing-sessions)), and each listed session carries `archived` ([Archiving a session](#archiving-a-session)) |
-| `title` | `{}` | ACP's, unstable. `session/set_title` is served ([Setting a session's title](#setting-a-sessions-title)) |
-| `mcp` | `{stdio?, http?}` | ACP's. `session/new`, `session/resume` and `session/fork` take `mcpServers` of each transport named, passed to each session's agent that takes it ([MCP servers and directories](#mcp-servers-and-directories)) |
-| `additionalDirectories` | `{}` | ACP's. The same for `additionalDirectories`, and `session/options` takes them too |
-| `systemPrompt` | `{mode?: {override?}}` | ACP's. `session/new`, `session/resume` and `session/fork` take `systemPrompt`, passed to each session's agent that takes it ([A system prompt](#a-system-prompt)) |
-| `_meta["sh.uniji/worktree"]` | `{}` | Uniji's. `session/new` takes `_meta["sh.uniji/sessionNew"].worktree` ([Creating a session](#creating-a-session)) |
-| `_meta["sh.uniji/mark"]` | `{marks}` | Uniji's. `_sh.uniji/session/set_mark` is served for each mark `marks` lists, `pinned` or `parked`, and each session's `mark` is held ([Pinning or parking a session](#pinning-or-parking-a-session)) |
-| `_meta["sh.uniji/startKey"]` | `{}` | Uniji's. `session/new` answers a repeated `_meta["sh.uniji/sessionNew"].startKey` with the session it already made ([Reclaiming a start](#reclaiming-a-start)) |
-| `_meta["sh.uniji/page"]` | `{}` | Uniji's. `_sh.uniji/session/open` takes `limit` and `_sh.uniji/session/page` is served ([Paging a transcript](#paging-a-transcript)) |
-
-A client MUST offer only what is declared. A server MUST answer a method whose
-key is absent with `METHOD_NOT_FOUND` (`-32601`).
+this page is gated by `capabilities.session`, in `initialize`'s result, whose
+keys are tabled in
+[initialization.md](./initialization.md#the-servers-capabilities); the gate of
+each method is in [superset.md](./superset.md#methods). A client MUST offer
+only what is declared. A server MUST answer a method whose key is absent with
+`METHOD_NOT_FOUND` (`-32601`).
 
 ## Session ids
 
@@ -77,7 +67,7 @@ A session id is a string the server mints.
 - A client MUST treat a session id as opaque. It MUST NOT derive the agent
   or the agent's own session id from it: the agent is
   the row's `_meta["sh.uniji/session"].agent`
-  ([session-state.md](./session-state.md#the-summary)), and the ACP
+  ([session-state.md](./session-state.md#the-row)), and the ACP
   session behind a session can change while its id does not.
 - A server MUST keep a session's id for the session's whole life, across a
   close, an archive, a resume, the loss of its agent and a rebind to a
@@ -88,6 +78,39 @@ A session id is a string the server mints.
 
 A session id MAY contain `:`. The topic that carries one session's events is
 `session:<id>`, split at the first colon only ([subscriptions.md](./subscriptions.md)).
+
+## Binding at a glance
+
+A session is **bound** while an ACP session backs it. Only a bound session can
+run a turn.
+
+| Event | Binding | State after | `archivedAt` |
+| --- | --- | --- | --- |
+| `session/new` | a new ACP session | `idle` | `null` |
+| A server restart, on a server that keeps sessions across one | kept when the session's agent outlived the server, otherwise none | the state the agent reports when kept, otherwise `_sh.uniji/asleep` | as persisted |
+| `session/close` | released | `_sh.uniji/asleep` | unchanged |
+| `session/archive` | released | `_sh.uniji/asleep` | set |
+| `session/unarchive` | unchanged: an unbound session stays unbound | unchanged | `null` |
+| `session/resume` naming no `configOptions` | unchanged: an unbound session stays unbound | unchanged | `null` |
+| `session/resume` naming `configOptions` on an unbound session | bound again | `idle` | `null` |
+| `session/resume` whose bind fails | unbound | unchanged | `null`: the resume still answers |
+| `session/delete` | released, and the session removed | none: the row goes | none |
+| The agent's connection ends | lost | `_sh.uniji/lost` | unchanged |
+| `session/prompt` or `session/set_config_option` on an unbound session | bound again | `idle`, then `running` for a prompt | `null`: either resumes an archived session first |
+
+A bind on an existing session keeps its id and appends to its existing
+transcript. When the agent's own session id is known, a server SHOULD restore
+that session in the directory the session was created in, by whichever of
+ACP's `session/load` and `session/resume` the agent serves. Otherwise, or if
+the agent refuses, it starts a new ACP session in that directory, and the
+agent starts with empty context. Every bind hands the agent the session's
+`systemPrompt` ([A system prompt](#a-system-prompt)), and its MCP servers and
+roots ([MCP servers and directories](#mcp-servers-and-directories)). If the session's agent is no longer
+advertised, a server MUST refuse the bind with `AGENT_UNAVAILABLE`, and MUST
+NOT route it to another agent.
+
+`_sh.uniji/session/open`, `_sh.uniji/session/page`, `session/list`, `session/set_title`
+and a `session/resume` naming no `configOptions` never bind.
 
 ## A session active on a connection
 
@@ -143,25 +166,52 @@ prompts it, sets one of its options or cancels on it.
 }}
 ```
 
+| `session/new` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `cwd` | params | string | the server's choice, `sh.uniji/defaultCwd` where advertised | an absolute path to a directory on the server's host |
+| `configOptions` | params | array of `InitialSessionConfigOption` | the agent's own values | only with `capabilities.session.options` |
+| `systemPrompt` | params | `SystemPrompt` | none | `text` blocks, not empty; a mode in `capabilities.session.systemPrompt` |
+| `mcpServers` | params | array of `McpServer` | `[]` | transports in `capabilities.session.mcp`; names unique |
+| `additionalDirectories` | params | array of strings | `[]` | absolute paths; only with `capabilities.session.additionalDirectories` |
+| `_meta["sh.uniji/sessionNew"]` | params | object | every member absent | [below](#shunijisessionnew) |
+| `sessionId` | result | string | required | |
+| `configOptions` | result | array of `SessionConfigOption` | `[]` | |
+| `availableCommands` | result | array of `AvailableCommand` | `[]` | |
+
 `params` MAY be omitted entirely, and every field in it is optional. ACP v2
 requires `cwd`; the Uniji protocol does not, because a client on another
 device has no directory on the server's host to name. ACP's `mcpServers` and
 `additionalDirectories` reach the session's agent when it takes them, and are
 refused otherwise ([MCP servers and directories](#mcp-servers-and-directories)).
 
-ACP's members sit at the root of `params`. Uniji's, `agent`, `worktree`,
-`notify`, `unattended`, `startKey`, `parent` and `prompt`, sit in one object under `_meta["sh.uniji/sessionNew"]`.
+ACP's members sit at the root of `params`. Uniji's sit in one object under
+`_meta["sh.uniji/sessionNew"]`.
+
+### `sh.uniji/sessionNew`
+
+| `sh.uniji/sessionNew` | Type | Default | Limit |
+| --- | --- | --- | --- |
+| `agent` | string | the first available agent `sh.uniji/agents` lists | a name `sh.uniji/agents` lists |
+| `worktree` | `{}` | absent: the session runs in `cwd` | only with `capabilities.session._meta["sh.uniji/worktree"]` |
+| `notify` | boolean | `true` | |
+| `unattended` | boolean | `false` | |
+| `startKey` | string | absent | 1 to 255 characters |
+| `parent` | string | absent | a session id the server holds |
 
 - **`agent`** names one of the agents the server
   advertises in the `sh.uniji/agents` capability ([initialization.md](./initialization.md)).
-  Absent, the server MUST use its default agent, the first one advertised. A
-  server MUST refuse a name it does not advertise with `INVALID_PARAMS`
-  (`-32602`), and MUST NOT route the session to any other agent instead.
+  Absent, the server MUST use its default agent, the first one advertised, and
+  refuses the start with `INVALID_PARAMS`, reason `noDefault` (`what: "agent"`),
+  when it has none. A server MUST refuse a name it does not advertise with
+  `INVALID_PARAMS` (`-32602`), reason `unknownAgent`, and MUST NOT route the
+  session to any other agent instead.
 - **`cwd`** is the directory the session runs in. It MUST be an absolute path
   naming a directory that exists on the server's host. A server MUST refuse a
   relative path, a path that does not exist or cannot be read, and a path that
-  is not a directory, each with `INVALID_PARAMS`, before it starts any agent.
-  Absent, the server chooses the directory. A client picks a `cwd` with
+  is not a directory, each with `INVALID_PARAMS`, reason `cwdUnavailable`,
+  before it starts any agent. Absent, the server chooses the directory, and
+  refuses the start with reason `noDefault` (`what: "cwd"`) when it has none. A
+  client picks a `cwd` with
   [`_sh.uniji/directory/list`](./directories.md).
 - **`configOptions`** is ACP's, unstable: the values the session starts with, chosen from
   `session/options`' preview. Only a server advertising
@@ -175,13 +225,14 @@ ACP's members sit at the root of `params`. Uniji's, `agent`, `worktree`,
   the worktree's, and its row's `checkout.worktree` reads `managed`
   ([session-state.md](./session-state.md#checkout)). Only a server
   advertising `capabilities.session._meta["sh.uniji/worktree"]` takes it. Any
-  other server MUST refuse it with `INVALID_PARAMS`, and MUST NOT run the
+  other server MUST refuse it with `INVALID_PARAMS`, reason `noWorktrees`, and
+  MUST NOT run the
   session in `cwd` instead: that fallback would put the session on the
   checkout it asked to leave. A server that takes it MUST refuse a `cwd`
   outside a git repository (reason `notARepository`), a repository with no
   commit (`noCommits`) and a worktree it could not make (`worktreeFailed`),
   each with `INVALID_PARAMS`, and create no session.
-- **`notify`**, default true, says whether the session may reach a phone
+- **`notify`**, default true, says whether the session may push to a client
   ([push.md](./push.md#notify)). A server that does not push
   ignores it.
 - **`unattended`**, default false, starts a session nobody watches until it
@@ -214,8 +265,12 @@ bound, so the new row states no `state` and reads `idle`. Its `archivedAt` is
 
 A server MUST NOT answer with a session id it failed to record: a start whose
 record cannot be written fails, and creates no session. If the agent cannot be
-started, or it refuses the ACP session, the server MUST answer
-`AGENT_UNAVAILABLE` (`-31004`) and create no session.
+started, or it refuses the ACP session, the server MUST create no session and
+answer `AGENT_UNAVAILABLE` (`-31004`): reason `cannotRun` for an agent that
+cannot start, `noProvider` for a server with no agent it can run, `unreachable`
+for one that did not answer, and `agentFailed` for one that refused. Two refusals are relayed instead: an
+agent's [`OVERLOADED`](./errors.md#-32004-overloaded) MUST be, and its
+[`AUTH_REQUIRED`](./errors.md#-32000-auth_required) MAY be.
 
 The result carries:
 
@@ -316,16 +371,20 @@ included, replaces it.
   roots it does not take with reason `additionalDirectoriesUnsupported`, before
   it asks the agent for anything: nothing is created, resumed or forked. Neither
   is ever dropped.
-- A client's servers are merged with the server's own, which come first. A
-  server MUST refuse a name one of its own servers holds, or a name given twice,
-  with reason `mcpServerNameTaken` (`name`).
+- A client's servers are merged with the server's own, those its configuration
+  declares included, which come first. A server MUST refuse a name one of its
+  own servers holds, or a name given twice, with reason `mcpServerNameTaken`
+  (`name`).
+- A server's configuration can list roots of its own. They come before the
+  client's, and are left out for an agent that takes none, since no client
+  asked for them.
 - A stdio server's `command` runs on the agent's host, and a root is a path
   there. Each MUST be absolute, or is refused with reason `notAbsolute`.
 - A session is bound by whoever prompts it, so the server keeps the session's
   list and hands it over at every bind ([Binding at a glance](#binding-at-a-glance)).
   The list is held in memory only, as its `env` and headers can hold secrets:
-  after a server restart the session binds with the server's own servers and no
-  roots, until a `session/resume` names its list again.
+  after a server restart the session binds with the server's own servers and
+  roots alone, until a `session/resume` names its list again.
 - A bound session keeps the agent it is bound to, so a server MUST refuse a
   `session/resume` naming other servers or roots for a bound session with
   `INVALID_PARAMS`, reason `setupBound` (`member`), before it resumes anything.
@@ -337,8 +396,9 @@ one naming other roots is refused with `INVALID_PARAMS`: omitting `sessionId`
 previews others. A server that
 answers a preview from what an earlier session declared answers none for roots.
 
-A session's roots are its row's `additionalDirectories`
-([session-state.md](./session-state.md#the-summary)).
+The roots a client named for a session are its row's `additionalDirectories`
+([session-state.md](./session-state.md#the-row)), without those the server's
+configuration lists.
 
 ## Listing sessions
 
@@ -356,6 +416,23 @@ A session's roots are its row's `additionalDirectories`
   "_meta": {"sh.uniji/sessionList": {"seq": 17}}
 }}
 ```
+
+| `session/list` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `cwd` | params | string | absent: every directory | an absolute path |
+| `archived` | params | `"exclude"`, `"only"`, `"include"` | `"exclude"` | |
+| `cursor` | params | string | `null` | absent or `null`: the server issues none |
+| `_meta["sh.uniji/sessionList"]` | params | object | every member absent | [below](#shunijisessionlist) |
+| `sessions` | result | array of [`SessionInfo`](./session-state.md#the-row) | required | |
+| `_meta["sh.uniji/sessionList"]` | result | object | required | [below](#shunijisessionlist) |
+
+### `sh.uniji/sessionList`
+
+| `sh.uniji/sessionList` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `reread` | params | boolean | `false` | |
+| `seq` | result | integer | required | 0 or more |
+| `partial` | result | boolean | `false` | |
 
 `params` MAY be omitted. `cwd` and `archived` are ACP's and sit at the root;
 `reread` is Uniji's and sits under `_meta["sh.uniji/sessionList"]`. `cwd` and
@@ -391,7 +468,7 @@ A client sends `archived` only to a server that advertises
 sends none: no session there is archived, so the answer is every session the
 server holds, and the client offers no archived view.
 
-The rows are [`SessionInfo`](./session-state.md#the-summary), ACP's type
+The rows are [`SessionInfo`](./session-state.md#the-row), ACP's type
 of that name with Uniji's members under its `_meta`, most recently active
 first, as ACP has it
 ([ACP](https://agentclientprotocol.com/protocol/v2/session-list)). A session's
@@ -454,9 +531,25 @@ not admit is removed from it.
   "pendingElicitations": [],
   "state": "running",
   "seq": 212,
-  "configOptions": [{"id": "model", "...": "..."}]
+  "configOptions": [{"configId": "model", "...": "..."}]
 }}
 ```
+
+| `_sh.uniji/session/open` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | |
+| `limit` | params | integer | absent: the whole transcript | 1 or more; ignored without `sh.uniji/page` |
+| `sessionId` | result | string | required | |
+| `transcript` | result | array of `TranscriptEntry` | required | at most `limit` entries |
+| `pendingPermissions` | result | array of `_sh.uniji/permission/requested` params | required | |
+| `pendingElicitations` | result | array of `_sh.uniji/elicitation/requested` params | required | |
+| `state` | result | [`SessionState`](./session-state.md#state) | required | |
+| `seq` | result | integer | required | 0 or more |
+| `configOptions` | result | array of `SessionConfigOption` | `[]` | |
+| `availableCommands` | result | array of `AvailableCommand` | `[]` | |
+| `promptSuggestions` | result | array of `PromptSuggestion` | `[]` | |
+| `cursors` | result | array of `CursorUpdate` | `[]` | |
+| `earlier` | result | integer | absent: `transcript` starts at the head | 1 or more |
 
 `_sh.uniji/session/open` is a read, and Uniji's own method: ACP has no read of
 a session that makes it active nowhere. `session/resume` makes it active on
@@ -494,6 +587,8 @@ included.
   when there are none, as on [`session/new`](#creating-a-session).
 - **`promptSuggestions`**: the prompts the agent suggests sending next, omitted
   when there are none ([prompt-turn.md](./prompt-turn.md#prompt-suggestions)).
+- **`cursors`**: ACP's unstable [cursors](./rewind.md#cursors) before the prompts
+  of `transcript` a fork or a rewind can cut at, omitted when there are none.
 - **`earlier`**: the `before` of the
   [`_sh.uniji/session/page`](#paging-a-transcript) that reads the entries older
   than `transcript`, present only when the request carried `limit` and such
@@ -543,6 +638,17 @@ until the transcript's head.
 }}
 ```
 
+| `_sh.uniji/session/page` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | |
+| `before` | params | integer | required | 0 or more |
+| `limit` | params | integer | required | 1 or more |
+| `sessionId` | result | string | required | |
+| `transcript` | result | array of `TranscriptEntry` | required | at most `limit` entries |
+| `cursors` | result | array of `CursorUpdate` | `[]` | |
+| `earlier` | result | integer | absent: the page reaches the head | 1 or more |
+| `seq` | result | integer | required | 0 or more |
+
 - **`limit`**: an integer of at least 1, the most entries a page holds. A
   server MAY answer fewer, and at least one while older entries exist, so a page
   shorter than `limit` does not say the transcript's head is reached: `earlier`
@@ -585,8 +691,15 @@ no `earlier` as holding the transcript from its head, whether or not it sent
 {"jsonrpc": "2.0", "id": 8, "result": {"title": "Fix the parser"}}
 ```
 
-`session/set_title` is ACP's unstable method
-([Client-Set Session Titles](https://agentclientprotocol.com/rfds/session-set-title)):
+| `session/set_title` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | |
+| `title` | params | string | required | 1 to 200 characters after trimming |
+| `_meta["sh.uniji/sessionSetTitle"]` | params | object | every member absent | [A generated title](#a-generated-title) |
+| `title` | result | string | required | |
+
+`session/set_title` is ACP's method
+([Session Titles](https://agentclientprotocol.com/protocol/v2/session-titles)):
 it sets a session's title to what the caller sends, and answers the title the
 server stored. It is served by a server that advertises
 `capabilities.session.title`.
@@ -595,9 +708,11 @@ server stored. It is served by a server that advertises
   the trimmed string. It MUST NOT otherwise shorten, rewrite or derive it.
 - The result's `title` MUST be the string the server stored.
 - A server MUST refuse an empty or whitespace-only title with
-  `INVALID_PARAMS`. It is not a request for a generated title.
+  `INVALID_PARAMS`, reason `titleEmpty`. It is not a request for a generated
+  title.
 - A server MUST refuse a title longer than 200 characters after trimming with
-  `INVALID_PARAMS`. Characters are Unicode scalar values, not bytes.
+  `INVALID_PARAMS`, reason `titleTooLong`, whose `limit` is 200. Characters are
+  Unicode scalar values, not bytes.
 - A refused call MUST leave the title unchanged.
 - A server MUST refuse an unknown `sessionId` with `RESOURCE_NOT_FOUND`.
 
@@ -627,14 +742,17 @@ over-long volunteered title, not truncate it.
 
 ### A generated title
 
+| `sh.uniji/sessionSetTitle` | Type | Default | Limit |
+| --- | --- | --- | --- |
+| `generated` | boolean | `false` | |
+
 A `session/set_title` MAY carry `_meta["sh.uniji/sessionSetTitle"].generated: true`:
 a title produced for the session without anyone choosing it, such as a
 `session.title` hook's answer. A generated title outranks the titles an agent volunteers and
 the first prompt line, as a person's does, and a person's outranks it.
 
 - An agent naming its own session acts for the person, so its client sends a
-  person's title, without the flag: the daemon's `rename_session` and
-  `uniji session rename` both do. A server MAY ignore the flag from a client it
+  person's title, without the flag. A server MAY ignore the flag from a client it
   does not trust to send it, and then stores the title as a person's.
 - Over a title a person set, a server MUST leave the title unchanged, and MUST answer
   with that title, so the caller reads that its own was not taken.
@@ -663,6 +781,11 @@ directory. Any other automatic titling is a caller's, through
 ```json
 {"jsonrpc": "2.0", "id": 9, "result": {}}
 ```
+
+| `session/close` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | |
+| (none) | result | `{}` | | |
 
 `session/close` is ACP's close: it stops the session's agent and frees the
 resources behind it. The session stays listed, active, with its id, its title,
@@ -708,68 +831,67 @@ answer for both
 > away serves no more of a close than step 1: it stops a running turn and
 > answers `{}`.
 
-## Marking a session read
+## Archiving a session
 
 ```json
-{"jsonrpc": "2.0", "id": 10, "method": "_sh.uniji/session/mark_read",
+{"jsonrpc": "2.0", "id": 13, "method": "session/archive",
  "params": {"sessionId": "sess_123"}}
 ```
 
 ```json
-{"jsonrpc": "2.0", "id": 10, "result": {}}
+{"jsonrpc": "2.0", "id": 13, "result": {}}
 ```
 
-`_sh.uniji/session/mark_read` says a person has seen the session's latest turn
-end. It clears `unreadSince` ([session-state.md](./session-state.md#background-and-unread))
-for every client, since read state is held by the server rather than by any
-one client.
+| `session/archive` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | |
+| (none) | result | `{}` | | |
 
-A server that holds a session's `unreadSince` MUST clear it and publish an
-`_sh.uniji/session/changed` without it. Marking a session that has nothing unread
-MUST be answered with `{}` and change nothing, so a client may send it
-whenever it shows a transcript. A server that tracks no read state answers
-`{}`. A server MUST refuse an unknown `sessionId` with `RESOURCE_NOT_FOUND`.
+| `session/unarchive` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | |
+| (none) | result | `{}` | | |
 
-A client SHOULD send it when a transcript becomes visible with `unreadSince`
-set, and when `unreadSince` appears on a transcript already visible while the
-app is in front. It SHOULD NOT send it from a list row or a preview: neither
-shows the turn end.
+`session/archive` is ACP's archive: it frees the session as `session/close`
+would, then files it away, keeping its id and transcript.
+`session/unarchive {sessionId}` brings it back without binding its agent; the
+next prompt binds it. The archived state is Uniji's addition to ACP's
+unstable archive: a person's list of sessions has to say what is done, and that
+has to outlive a restart of the server, so a server that keeps sessions across
+a restart keeps `archivedAt` with them. Both answer `{}`, and
+both are served only by a server that advertises
+`capabilities.session.archive`. On such a server every listed session carries
+`archived`, a boolean, as ACP's `SessionInfo.archived`.
 
-## Pinning or parking a session
+On `session/archive`, a server MUST do everything
+[Closing a session](#closing-a-session) lists for a bound session, and also:
 
-```json
-{"jsonrpc": "2.0", "id": 11, "method": "_sh.uniji/session/set_mark",
- "params": {"sessionId": "sess_123", "mark": "pinned"}}
-```
+1. set `archivedAt` to now, and, if it keeps sessions across a restart,
+   persist it before answering, so that a restart restores the session
+   archived;
+2. clear the session's mark;
+3. release a worktree it made for the session, unless an active session still
+   runs there;
+4. abandon the session's background work, so that its row carries no
+   `background`;
+5. publish an `_sh.uniji/session/changed` whose state is `_sh.uniji/asleep`, whose
+   `archivedAt` is set and whose `archived` is `true`.
 
-```json
-{"jsonrpc": "2.0", "id": 11, "result": {}}
-```
+It does so for an unbound session too.
+On `session/unarchive`, a server MUST clear `archivedAt` as `session/resume`
+does, and bind nothing. Archiving an archived session and
+unarchiving an unarchived one MUST succeed and change nothing. A server MUST
+refuse a session it does not know with `RESOURCE_NOT_FOUND`.
 
-`_sh.uniji/session/set_mark` sets where a person keeps a session in the list:
-`pinned`, `parked`, or `default` to clear either. It sets the summary's
-`mark` ([session-state.md](./session-state.md#mark)) for every client,
-since the mark is held by the server rather than by any one client.
+An archive files the session in the server's list, and a server tells the
+agent behind it in whatever way that agent serves.
 
-A server serves it when `capabilities.session._meta["sh.uniji/mark"]` lists a
-mark ([initialization.md](./initialization.md#capabilities)). One that lists
-none MUST refuse it with `METHOD_NOT_FOUND`. One that lists only one MUST
-refuse the other's mark with `INVALID_PARAMS`, and `default` is served
-whenever it lists any. A client MUST NOT offer a pin or a park on a server
-that does not list it.
+> **Divergence.** A server whose agent lists no
+> archived session drops an archived session from the list.
 
-A server that serves it:
-
-- MUST keep the mark across a restart, when it keeps sessions across one.
-- MUST publish an `_sh.uniji/session/changed` carrying the new mark, and MUST NOT
-  publish one when the session already has that mark.
-- MUST clear the mark when the session is archived, so an unarchived session
-  comes back with `default`. An archived session carries no mark:
-  `_sh.uniji/session/set_mark` on one MUST be refused with `INVALID_PARAMS`,
-  reason `sessionArchived`.
-- MUST refuse a `mark` it does not know with `INVALID_PARAMS`, rather than
-  read it as `default`.
-- MUST refuse an unknown `sessionId` with `RESOURCE_NOT_FOUND`.
+`session/list`'s `archived` reads `archivedAt`: an archived session is listed
+under `only` and `include`, and left out of the default `exclude`
+([Listing sessions](#listing-sessions)).
 
 ## Resuming a session
 
@@ -779,8 +901,19 @@ A server that serves it:
 ```
 
 ```json
-{"jsonrpc": "2.0", "id": 12, "result": {"configOptions": [{"id": "model", "...": "..."}]}}
+{"jsonrpc": "2.0", "id": 12, "result": {"configOptions": [{"configId": "model", "...": "..."}]}}
 ```
+
+| `session/resume` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | |
+| `replayFrom` | params | `{type: "start"}` | absent: nothing is replayed | `start` is the one cursor |
+| `configOptions` | params | array of `InitialSessionConfigOption` | the session's own values | only with `capabilities.session.options` |
+| `systemPrompt` | params | `SystemPrompt` | the session's own | as on `session/new` |
+| `mcpServers` | params | array of `McpServer` | the session's own | as on `session/new` |
+| `additionalDirectories` | params | array of strings | the session's own | as on `session/new` |
+| `configOptions` | result | array of `SessionConfigOption` | `[]` | |
+| `availableCommands` | result | array of `AvailableCommand` | `[]` | |
 
 `session/resume` is ACP v2's resume: it makes the session
 [active on the connection](#a-session-active-on-a-connection), and answers
@@ -839,13 +972,17 @@ Only a server advertising `capabilities.session.options` takes it; see
 [session-config-options.md](./session-config-options.md#starting-values).
 
 > **Divergence.** A server that loads an agent to answer a resume
-> starts that agent at the resume.
+> starts that agent at the resume, and refuses one whose agent fails it with
+> `AGENT_UNAVAILABLE`: reason `cannotRun`, `unreachable` or `agentFailed`.
 
 - Resuming a session already active on the connection synchronizes it again,
   as ACP has it, and changes nothing else.
-- If the bind that `configOptions` asks for fails, the server MUST answer
-  `AGENT_UNAVAILABLE` and the session stays unarchived: the person asked for it
-  back, and the next prompt retries the bind.
+- If the bind that `configOptions` asks for fails, the values are not taken,
+  as a value the agent does not take is ignored
+  ([starting values](./session-config-options.md#starting-values)). The resume
+  still answers, with the set the session holds, and the session stays
+  unarchived: the person asked for it back, and the next prompt retries the
+  bind.
 - A server MUST refuse an unknown `sessionId` with `RESOURCE_NOT_FOUND`.
 
 **A prompt or a `session/set_config_option` on an archived session brings it
@@ -855,58 +992,6 @@ server's job, as it already is after a restart. An archive that lands between
 bringing it back and the bind wins: the bind is refused with `AGENT_UNAVAILABLE`,
 and the session stays archived with no agent. `_sh.uniji/session/open` and
 `session/set_title` never bring a session back.
-
-## Archiving a session
-
-```json
-{"jsonrpc": "2.0", "id": 13, "method": "session/archive",
- "params": {"sessionId": "sess_123"}}
-```
-
-```json
-{"jsonrpc": "2.0", "id": 13, "result": {}}
-```
-
-`session/archive` is ACP's archive: it frees the session as `session/close`
-would, then files it away, keeping its id and transcript.
-`session/unarchive {sessionId}` brings it back without binding its agent; the
-next prompt binds it. The archived state is Uniji's addition to ACP's
-unstable archive: a person's list of sessions has to say what is done, and that
-has to outlive a restart of the server, so a server that keeps sessions across
-a restart keeps `archivedAt` with them. Both answer `{}`, and
-both are served only by a server that advertises
-`capabilities.session.archive`. On such a server every listed session carries
-`archived`, a boolean, as ACP's `SessionInfo.archived`.
-
-On `session/archive`, a server MUST do everything
-[Closing a session](#closing-a-session) lists for a bound session, and also:
-
-1. set `archivedAt` to now, and, if it keeps sessions across a restart,
-   persist it before answering, so that a restart restores the session
-   archived;
-2. clear the session's mark;
-3. release a worktree it made for the session, unless an active session still
-   runs there;
-4. abandon the session's background work, so that its row carries no
-   `background`;
-5. publish an `_sh.uniji/session/changed` whose state is `_sh.uniji/asleep`, whose
-   `archivedAt` is set and whose `archived` is `true`.
-
-It does so for an unbound session too.
-On `session/unarchive`, a server MUST clear `archivedAt` as `session/resume`
-does, and bind nothing. Archiving an archived session and
-unarchiving an unarchived one MUST succeed and change nothing. A server MUST
-refuse a session it does not know with `RESOURCE_NOT_FOUND`.
-
-An archive files the session in the server's list, and a server tells the
-agent behind it in whatever way that agent serves.
-
-> **Divergence.** A server whose agent lists no
-> archived session drops an archived session from the list.
-
-`session/list`'s `archived` reads `archivedAt`: an archived session is listed
-under `only` and `include`, and left out of the default `exclude`
-([Listing sessions](#listing-sessions)).
 
 ## Deleting a session
 
@@ -918,6 +1003,11 @@ under `only` and `include`, and left out of the default `exclude`
 ```json
 {"jsonrpc": "2.0", "id": 14, "result": {}}
 ```
+
+| `session/delete` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | |
+| (none) | result | `{}` | | |
 
 `session/delete` is ACP's delete: the session no longer appears in any
 `session/list`. The Uniji protocol's delete is a hard delete, and cannot be
@@ -939,31 +1029,76 @@ An active session is closed first, as ACP has it. Deleting a session that is alr
 never existed, MUST be answered with `{}`, where ACP says SHOULD
 ([ACP](https://agentclientprotocol.com/protocol/v2/session-delete#semantics)).
 
-## Binding at a glance
+## Marking a session read
 
-A session is **bound** while an ACP session backs it. Only a bound session can
-run a turn.
+```json
+{"jsonrpc": "2.0", "id": 10, "method": "_sh.uniji/session/mark_read",
+ "params": {"sessionId": "sess_123"}}
+```
 
-| Event | Binding | State after | `archivedAt` |
-| --- | --- | --- | --- |
-| `session/new` | a new ACP session | `idle` | `null` |
-| A server restart, on a server that keeps sessions across one | kept when the session's agent outlived the server, otherwise none | the state the agent reports when kept, otherwise `_sh.uniji/asleep` | as persisted |
-| `session/close` | released | `_sh.uniji/asleep` | unchanged |
-| `session/archive` | released | `_sh.uniji/asleep` | set |
-| `session/resume` | unchanged: an unbound session stays unbound | unchanged | `null` |
-| The agent's connection ends | lost | `_sh.uniji/lost` | unchanged |
-| `session/prompt` or `session/set_config_option` on an unbound session | bound again | `idle`, then `running` for a prompt | `null`: either resumes an archived session first |
+```json
+{"jsonrpc": "2.0", "id": 10, "result": {}}
+```
 
-A bind on an existing session keeps its id and appends to its existing
-transcript. When the agent's own session id is known, a server SHOULD restore
-that session in the directory the session was created in, by whichever of
-ACP's `session/load` and `session/resume` the agent serves. Otherwise, or if
-the agent refuses, it starts a new ACP session in that directory, and the
-agent starts with empty context. Every bind hands the agent the session's
-`systemPrompt` ([A system prompt](#a-system-prompt)), and its MCP servers and
-roots ([MCP servers and directories](#mcp-servers-and-directories)). If the session's agent is no longer
-advertised, a server MUST refuse the bind with `AGENT_UNAVAILABLE`, and MUST
-NOT route it to another agent.
+| `_sh.uniji/session/mark_read` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | |
+| (none) | result | `{}` | | |
 
-`_sh.uniji/session/open`, `_sh.uniji/session/page`, `session/list`, `session/set_title`
-and a `session/resume` naming no `configOptions` never bind.
+`_sh.uniji/session/mark_read` says a person has seen the session's latest turn
+end. It clears `unreadSince` ([session-state.md](./session-state.md#background-and-unread))
+for every client, since read state is held by the server rather than by any
+one client.
+
+A server that holds a session's `unreadSince` MUST clear it and publish an
+`_sh.uniji/session/changed` without it. Marking a session that has nothing unread
+MUST be answered with `{}` and change nothing, so a client may send it
+whenever it shows a transcript. A server that tracks no read state answers
+`{}`. A server MUST refuse an unknown `sessionId` with `RESOURCE_NOT_FOUND`.
+
+A client SHOULD send it when a transcript becomes visible with `unreadSince`
+set, and when `unreadSince` appears on a transcript already visible while the
+app is in front. It SHOULD NOT send it from a list row or a preview: neither
+shows the turn end.
+
+## Pinning or parking a session
+
+```json
+{"jsonrpc": "2.0", "id": 11, "method": "_sh.uniji/session/set_mark",
+ "params": {"sessionId": "sess_123", "mark": "pinned"}}
+```
+
+```json
+{"jsonrpc": "2.0", "id": 11, "result": {}}
+```
+
+| `_sh.uniji/session/set_mark` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | |
+| `mark` | params | `"pinned"`, `"parked"`, `"default"` | required | a mark `sh.uniji/mark` lists, or `default` |
+| (none) | result | `{}` | | |
+
+`_sh.uniji/session/set_mark` sets where a person keeps a session in the list:
+`pinned`, `parked`, or `default` to clear either. It sets the row's
+`mark` ([session-state.md](./session-state.md#mark)) for every client,
+since the mark is held by the server rather than by any one client.
+
+A server serves it when `capabilities.session._meta["sh.uniji/mark"]` lists a
+mark ([initialization.md](./initialization.md#capabilities)). One that lists
+none MUST refuse it with `METHOD_NOT_FOUND`. One that lists only one MUST
+refuse the other's mark with `INVALID_PARAMS`, and `default` is served
+whenever it lists any. A client MUST NOT offer a pin or a park on a server
+that does not list it.
+
+A server that serves it:
+
+- MUST keep the mark across a restart, when it keeps sessions across one.
+- MUST publish an `_sh.uniji/session/changed` carrying the new mark, and MUST NOT
+  publish one when the session already has that mark.
+- MUST clear the mark when the session is archived, so an unarchived session
+  comes back with `default`. An archived session carries no mark:
+  `_sh.uniji/session/set_mark` on one MUST be refused with `INVALID_PARAMS`,
+  reason `sessionArchived`.
+- MUST refuse a `mark` it does not know with `INVALID_PARAMS`, rather than
+  read it as `default`.
+- MUST refuse an unknown `sessionId` with `RESOURCE_NOT_FOUND`.

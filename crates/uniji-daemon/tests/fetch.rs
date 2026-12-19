@@ -11,9 +11,9 @@ use agent_client_protocol::v1::schema::{
 };
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::media::{Store, link_agent_media};
+use uniji_daemon::session_file::record_entry;
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{PromptLog, harness_at, harness_rooted, prompt_stub_runner};
-use uniji_daemon::transcript::record_entry;
 use uniji_protocol::entry::{EntryBody, v2};
 use uniji_protocol::{
     RpcError,
@@ -58,7 +58,7 @@ impl Daemon {
 
     async fn list_root(&self) -> DirectoryListing {
         let listing = handle_request(
-            ClientRequest::ListDirectory(ListDirectoryRequest { path: None }),
+            ClientRequest::ListDirectory(ListDirectoryRequest::default()),
             &self.state,
         )
         .await
@@ -81,6 +81,7 @@ impl Daemon {
     ) -> Result<BlobResourceContents, RpcError> {
         let fetched = handle_request(
             ClientRequest::FetchFile(FetchFileRequest {
+                agent: None,
                 uri: uri.to_string(),
                 session_id: session_id.map(str::to_string),
                 preview: None,
@@ -657,6 +658,7 @@ async fn a_path_that_needs_percent_encoding_is_fetched() {
 
     let listing = handle_request(
         ClientRequest::ListDirectory(ListDirectoryRequest {
+            agent: None,
             path: Some(canonical(&dir)),
         }),
         &daemon.state,

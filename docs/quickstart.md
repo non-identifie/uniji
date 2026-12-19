@@ -54,5 +54,8 @@ the turn ends or needs a person, read the reply.
 
 ## Next
 
+Your agent can start and follow other sessions, or hand you a file, when you ask it to:
+[The tools an agent gets](agent-tools.md) has examples.
+
 `uniji docs` prints every command and what it prints, and `uniji config docs` every
 configuration key.

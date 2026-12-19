@@ -9,6 +9,7 @@
     "SessionUpdateNotification": "UpdateSessionNotification"
   },
   "acp_methods": [
+    "elicitation/complete",
     "elicitation/create",
     "initialize",
     "session/archive",
@@ -22,6 +23,7 @@
     "session/prompt",
     "session/request_permission",
     "session/resume",
+    "session/rewind",
     "session/set_config_option",
     "session/set_title",
     "session/unarchive",
@@ -60,6 +62,30 @@
       "value": {
         "items": {
           "$ref": "#/$defs/AdvertisedAgent"
+        },
+        "type": "array"
+      }
+    },
+    {
+      "at": "capabilities._meta",
+      "name": "sh.uniji/auth",
+      "on": [
+        "acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "maxProperties": 0,
+        "type": "object"
+      }
+    },
+    {
+      "at": "capabilities._meta",
+      "name": "sh.uniji/backends",
+      "on": [
+        "acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "items": {
+          "$ref": "#/$defs/AdvertisedBackend"
         },
         "type": "array"
       }
@@ -384,6 +410,26 @@
     },
     {
       "at": "_meta",
+      "name": "sh.uniji/sessionRewind",
+      "on": [
+        "acp.json#/$defs/RewindSessionRequest"
+      ],
+      "value": {
+        "$ref": "#/$defs/SessionRewindMeta"
+      }
+    },
+    {
+      "at": "_meta",
+      "name": "sh.uniji/sessionRewind",
+      "on": [
+        "acp.json#/$defs/CursorRewindCapabilities"
+      ],
+      "value": {
+        "$ref": "#/$defs/CursorRewindMeta"
+      }
+    },
+    {
+      "at": "_meta",
       "name": "sh.uniji/sessionSetTitle",
       "on": [
         "acp.json#/$defs/SetSessionTitleRequest"
@@ -473,6 +519,18 @@
     "_sh.uniji/agent/list": {
       "params": null,
       "result": "#/$defs/AgentList"
+    },
+    "_sh.uniji/auth/login": {
+      "params": "#/$defs/AgentLoginRequest",
+      "result": "#/$defs/AgentLoginResponse"
+    },
+    "_sh.uniji/auth/logout": {
+      "params": "#/$defs/AgentLogoutRequest",
+      "result": "#/$defs/AgentLogoutResponse"
+    },
+    "_sh.uniji/auth/status": {
+      "params": "#/$defs/AgentAuthStatusRequest",
+      "result": "#/$defs/AgentAuthStatusResponse"
     },
     "_sh.uniji/directory/list": {
       "params": "#/$defs/ListDirectoryRequest",
@@ -570,6 +628,10 @@
       "params": "#/$defs/ResumeSessionRequest",
       "result": "acp.json#/$defs/ResumeSessionResponse"
     },
+    "session/rewind": {
+      "params": "acp.json#/$defs/RewindSessionRequest",
+      "result": "acp.json#/$defs/RewindSessionResponse"
+    },
     "session/set_config_option": {
       "params": "acp.json#/$defs/SetSessionConfigOptionRequest",
       "result": "acp.json#/$defs/SetSessionConfigOptionResponse"
@@ -598,6 +660,12 @@
     "_sh.uniji/account/removed": {
       "params": "#/$defs/AccountRemovedNotification"
     },
+    "_sh.uniji/auth/changed": {
+      "params": "#/$defs/AgentAuthChangedNotification"
+    },
+    "_sh.uniji/backend/changed": {
+      "params": "#/$defs/BackendChangedNotification"
+    },
     "_sh.uniji/client/presence": {
       "params": "#/$defs/ClientPresenceNotification"
     },
@@ -624,6 +692,9 @@
     },
     "_sh.uniji/session/transcript_replaced": {
       "params": "#/$defs/TranscriptReplacedNotification"
+    },
+    "elicitation/complete": {
+      "params": "acp.json#/$defs/CompleteElicitationNotification"
     },
     "session/cancel": {
       "params": "acp.json#/$defs/CancelSessionNotification"

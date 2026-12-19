@@ -90,12 +90,13 @@ impl Target {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Permissions {
-    /// A permission request cancels the turn and fails the run; a question is
-    /// cancelled and the turn continues.
+    /// A permission request fails the run, cancelling the turn when the session
+    /// declares cancel; a question is cancelled and the turn continues.
     Fail,
     /// Both are left for another client to answer.
     Wait,
-    /// A permission request is answered allow-once; a question is cancelled.
+    /// A permission request is answered allow-once, or with the first allowing
+    /// option when none is allow-once; a question is cancelled.
     AllowAll,
 }
 
@@ -108,7 +109,8 @@ pub struct PrintRequest {
     pub target: Target,
     /// What the run does when the session asks a person something.
     pub permissions: Permissions,
-    /// How long the run may take before it cancels the turn and times out.
+    /// How long the run may take before it times out, cancelling the turn when
+    /// the session declares cancel.
     pub timeout: Option<Duration>,
 }
 

@@ -65,18 +65,26 @@ pub(crate) fn spelled(offered: &[BackendKind], separator: &str) -> String {
         .join(separator)
 }
 
-/// `schema` with the `BackendKind` definition listing the offered kinds.
-pub(crate) fn narrow(mut schema: schemars::Schema, offered: &[BackendKind]) -> schemars::Schema {
+/// `schema` with the `BackendKind` definition naming the offered kinds. Its pattern stays:
+/// `server list` and `config check` print a declared kind this build does not connect to.
+pub(crate) fn name_offered(
+    mut schema: schemars::Schema,
+    offered: &[BackendKind],
+) -> schemars::Schema {
     let kind = schema
         .as_object_mut()
         .and_then(|root| root.get_mut("$defs"))
         .and_then(|defs| defs.get_mut("ServerKind"))
         .and_then(serde_json::Value::as_object_mut);
     if let Some(kind) = kind {
-        kind.remove("pattern");
         kind.insert(
-            "enum".into(),
-            offered.iter().map(BackendKind::as_str).collect(),
+            "description".into(),
+            format!(
+                "What answers at a server's address. This build connects to {}; any other \
+                 kind is declared but not connected to.",
+                spelled(offered, " and ")
+            )
+            .into(),
         );
     }
     schema
@@ -112,14 +120,15 @@ mod tests {
     }
 
     #[test]
-    fn the_schema_lists_only_the_offered_kinds() {
-        let schema = narrow(
+    fn the_schema_names_the_offered_kinds_and_accepts_any_other() {
+        let schema = name_offered(
             schemars::schema_for!(uniji_config::UserConfig),
             &[BackendKind::UNIJI, BackendKind::SSH],
         );
-        assert_eq!(
-            schema.as_value()["$defs"]["ServerKind"]["enum"],
-            serde_json::json!(["uniji", "ssh"])
-        );
+        let kind = &schema.as_value()["$defs"]["ServerKind"];
+        assert!(kind["enum"].is_null(), "{kind}");
+        assert_eq!(kind["pattern"], "^[a-z0-9-]+$");
+        let description = kind["description"].as_str().expect("described");
+        assert!(description.contains("uniji and ssh"), "{description}");
     }
 }

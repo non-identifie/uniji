@@ -29,6 +29,8 @@ use golden::{Snapshot, render_shape};
 use serde::Serialize;
 use serde_json::{Value, json};
 use uniji_protocol::account::*;
+use uniji_protocol::auth::*;
+use uniji_protocol::backend::{AdvertisedBackend, BackendChangedNotification, BackendLink};
 use uniji_protocol::directory::*;
 use uniji_protocol::elicitation::*;
 use uniji_protocol::entry::*;
@@ -50,6 +52,11 @@ mod golden;
 
 #[path = "wire_shape/frames.rs"]
 mod frames;
+
+#[path = "wire_shape/rewind.rs"]
+mod rewind;
+
+use rewind::{cursor, rewind_specimens};
 
 #[path = "wire_shape/frame_rules.rs"]
 mod frame_rules;
@@ -165,6 +172,10 @@ fn handshake_specimens(snap: &mut Snapshot) {
     snap.shape("AdvertisedAgent (unavailable)", &unavailable_adapter());
     snap.shape("AdvertisedAgent (labelled)", &labelled_adapter());
     snap.shape("AdvertisedAgent (pictured)", &pictured_adapter());
+    snap.shape(
+        "AdvertisedBackend",
+        &AdvertisedBackend::new("example-server", "Example", "example"),
+    );
     snap.shape("SubscriptionsCapability", &subscriptions());
     snap.shape(
         "UploadCapability",
@@ -203,6 +214,10 @@ fn handshake_specimens(snap: &mut Snapshot) {
         "capability_key::agentList",
         &uniji_protocol::meta::key::AGENT_LIST,
     );
+    snap.literal(
+        "capability_key::backends",
+        &uniji_protocol::meta::key::BACKENDS,
+    );
     snap.literal("capability_key::home", &uniji_protocol::meta::key::HOME);
     snap.literal(
         "capability_key::defaultCwd",
@@ -215,6 +230,7 @@ fn handshake_specimens(snap: &mut Snapshot) {
     snap.literal("capability_key::upload", &uniji_protocol::meta::key::UPLOAD);
     snap.literal("capability_key::push", &uniji_protocol::meta::key::PUSH);
     snap.literal("capability_key::mark", &uniji_protocol::meta::key::MARK);
+    snap.literal("capability_key::auth", &uniji_protocol::meta::key::AUTH);
     snap.literal(
         "capability_key::accounts",
         &uniji_protocol::meta::key::ACCOUNTS,
@@ -336,6 +352,7 @@ fn media_specimens(snap: &mut Snapshot) {
     snap.shape(
         "FetchFileRequest",
         &FetchFileRequest {
+            agent: Some("agent-a".to_string()),
             uri: "uniji://media/m1".to_string(),
             session_id: None,
             preview: Some(PreviewSize {
@@ -435,6 +452,7 @@ fn fork_specimens(snap: &mut Snapshot) {
         &ForkSessionRequest {
             system_prompt: None,
             session_id: sid(),
+            cursor_id: None,
             cwd: Some("/work".to_string()),
             config_options: vec![fast_model()],
             mcp_servers: None,
@@ -456,27 +474,6 @@ fn fork_specimens(snap: &mut Snapshot) {
         "ForkCapability",
         &ForkCapability {
             history: vec![ForkHistory::Verbatim, ForkHistory::Context],
-        },
-    );
-}
-
-fn rewind_specimens(snap: &mut Snapshot) {
-    snap.shape(
-        "RewindRequest",
-        &RewindRequest {
-            session_id: sid(),
-            message_id: "m1".to_string(),
-            mode: RewindMode::Conversation,
-        },
-    );
-    snap.shape("RewindResponse", &RewindResponse {});
-    snap.literal("RewindMode::Files", &RewindMode::Files);
-    snap.literal("RewindMode::Both", &RewindMode::Both);
-    snap.shape(
-        "RewindCapability",
-        &RewindCapability {
-            modes: vec![RewindMode::Conversation, RewindMode::Both],
-            during_turn: RewindDuringTurn::Stop,
         },
     );
 }
@@ -595,7 +592,7 @@ fn verb_specimens(snap: &mut Snapshot) {
     snap.shape(
         "AgentList",
         &AgentList {
-            agents: vec![AdvertisedAgent::new("agent-a", "agent-a-acp")],
+            agents: vec![advertised_adapter()],
         },
     );
     snap.shape(
@@ -605,6 +602,12 @@ fn verb_specimens(snap: &mut Snapshot) {
             seq: 1,
         },
     );
+    snap.shape("AgentAuthStatusRequest", &auth_status_params());
+    snap.shape("AgentAuthStatusResponse", &auth_status_result());
+    snap.shape("AgentLoginRequest", &login_params());
+    snap.shape("AgentLoginResponse", &AgentLoginResponse {});
+    snap.shape("AgentLogoutRequest", &logout_params());
+    snap.shape("AgentLogoutResponse", &AgentLogoutResponse {});
     snap.shape("SetSessionConfigOptionRequest", &set_config_option_params());
     snap.shape(
         "SetSessionConfigOptionResponse",
@@ -618,6 +621,68 @@ fn accounts_seq() -> SeqMeta {
     SeqMeta {
         seq: 1,
         topic: "accounts".to_string(),
+    }
+}
+
+fn auth_status_params() -> AgentAuthStatusRequest {
+    AgentAuthStatusRequest {
+        agent: "agent-a".to_string(),
+    }
+}
+
+fn login_params() -> AgentLoginRequest {
+    AgentLoginRequest {
+        agent: "agent-a".to_string(),
+        method_id: "browser".to_string(),
+    }
+}
+
+fn logout_params() -> AgentLogoutRequest {
+    AgentLogoutRequest {
+        agent: "agent-a".to_string(),
+    }
+}
+
+fn auth_accounts() -> Vec<v2::AuthAccount> {
+    vec![
+        v2::AuthAccount::new("Example Pro")
+            .description("Signed in with a browser")
+            .active(true)
+            .name("Sam Doe")
+            .email("sam@example.com")
+            .organization("Example Org"),
+    ]
+}
+
+fn auth_status_result() -> AgentAuthStatusResponse {
+    let method = |id: &str, name: &str, description: Option<&str>, kind| AgentAuthMethod {
+        method_id: id.to_string(),
+        name: name.to_string(),
+        description: description.map(str::to_string),
+        kind,
+    };
+    AgentAuthStatusResponse {
+        state: v2::AuthState::Authenticated,
+        accounts: Some(auth_accounts()),
+        methods: vec![
+            method(
+                "browser",
+                "Browser",
+                Some("Opens a sign-in page"),
+                AuthMethodKind::Agent,
+            ),
+            method("cli", "Terminal", None, AuthMethodKind::Terminal),
+        ],
+        sign_out: true,
+        seq: 31,
+    }
+}
+
+fn auth_changed_params() -> AgentAuthChangedNotification {
+    AgentAuthChangedNotification {
+        agent: "agent-a".to_string(),
+        state: v2::AuthState::Authenticated,
+        accounts: Some(auth_accounts()),
     }
 }
 
@@ -664,12 +729,28 @@ fn notification_specimens(snap: &mut Snapshot) {
         ),
     );
     snap.shape(
+        "BackendChangedNotification",
+        &BackendChangedNotification {
+            backend: lost_backend(),
+        },
+    );
+    snap.shape(
         "AccountRemovedNotification",
         &Sequenced::new(
             AccountRemovedNotification {
                 account_id: "agent-a:3f1c2e7a".to_string(),
             },
             Some(accounts_seq()),
+        ),
+    );
+    snap.shape(
+        "AgentAuthChangedNotification",
+        &Sequenced::new(
+            auth_changed_params(),
+            Some(SeqMeta {
+                seq: 1,
+                topic: "auth".to_string(),
+            }),
         ),
     );
     snap.shape("ServerStoppingNotification", &ServerStoppingNotification {});
@@ -703,6 +784,7 @@ fn name_specimens(snap: &mut Snapshot) {
         ("tool_call/cancel", method::TOOL_CALL_CANCEL),
         ("terminal/cancel", method::TERMINAL_CANCEL),
         ("_sh.uniji/session/rewind", method::REWIND),
+        ("session/rewind", method::SESSION_REWIND),
         ("session/fork", method::FORK),
         ("close", method::CLOSE),
         ("resume", method::RESUME),
@@ -714,6 +796,9 @@ fn name_specimens(snap: &mut Snapshot) {
         ("_sh.uniji/directory/list", method::LIST_DIRECTORY),
         ("agent/list", method::LIST_AGENTS),
         ("account/list", method::LIST_ACCOUNTS),
+        ("auth/status", method::AUTH_STATUS),
+        ("auth/login", method::AUTH_LOGIN),
+        ("auth/logout", method::AUTH_LOGOUT),
         ("subscribe", method::SUBSCRIBE),
     ] {
         snap.literal(&format!("method::{name}"), &value);
@@ -730,6 +815,8 @@ fn name_specimens(snap: &mut Snapshot) {
         ),
         ("account_changed", notification::ACCOUNT_CHANGED),
         ("account_removed", notification::ACCOUNT_REMOVED),
+        ("auth_changed", notification::AUTH_CHANGED),
+        ("backend_changed", notification::BACKEND_CHANGED),
         ("_sh.uniji/server/stopping", notification::SERVER_STOPPING),
         (
             "_sh.uniji/permission/requested",
@@ -758,25 +845,64 @@ fn sid() -> SessionId {
 
 fn subscriptions() -> SubscriptionsCapability {
     SubscriptionsCapability {
-        topics: ["sessions", "accounts"].map(String::from).to_vec(),
+        topics: ["sessions", "accounts", "auth"].map(String::from).to_vec(),
     }
 }
 
 fn advertised_adapter() -> AdvertisedAgent {
-    AdvertisedAgent::new("agent-a", "agent-a-acp")
+    AdvertisedAgent {
+        backend: Some("example-server".to_string()),
+        ..AdvertisedAgent::new("agent-a", "agent-a-acp")
+    }
+}
+
+/// The backend [`lost_backend`] is reached through.
+fn build_host() -> AdvertisedBackend {
+    AdvertisedBackend {
+        link: BackendLink::Reconnecting,
+        since: Some(1_758_870_200_000),
+        ..AdvertisedBackend::new("build-host", "Build host", "example")
+    }
+}
+
+fn relayed_capabilities() -> AgentCapabilities {
+    let mut capabilities = AgentCapabilities::new()
+        .session(SessionCapabilities::new().delete(SessionDeleteCapabilities::new()));
+    capabilities.declare(uniji_protocol::meta::key::HOME, json!("/home/u"));
+    capabilities.declare(
+        uniji_protocol::meta::key::UPLOAD,
+        json!({"maxSize": 8_388_608}),
+    );
+    capabilities
+}
+
+/// A backend with every member.
+fn lost_backend() -> AdvertisedBackend {
+    AdvertisedBackend {
+        link: BackendLink::Reconnecting,
+        since: Some(1_758_870_200_000),
+        reason: Some("the connection closed".to_string()),
+        via: Some("build-host".to_string()),
+        capabilities: Some(Box::new(relayed_capabilities())),
+        ..AdvertisedBackend::new("build-host/relay", "Relay", "example")
+    }
 }
 
 fn unavailable_adapter() -> AdvertisedAgent {
-    AdvertisedAgent::unavailable(
-        "agent-b",
-        "relay:agent-b",
-        Some("Install agent-b on the relay host".to_string()),
-    )
+    AdvertisedAgent {
+        backend: Some("example-server".to_string()),
+        ..AdvertisedAgent::unavailable(
+            "agent-b",
+            "relay:agent-b",
+            Some("Install agent-b on the relay host".to_string()),
+        )
+    }
 }
 
 fn labelled_adapter() -> AdvertisedAgent {
     AdvertisedAgent {
         label: Some("Agent A".to_string()),
+        backend: Some("example-server".to_string()),
         ..AdvertisedAgent::new("agent-a", "relay:agent-a")
     }
 }
@@ -784,6 +910,7 @@ fn labelled_adapter() -> AdvertisedAgent {
 fn pictured_adapter() -> AdvertisedAgent {
     AdvertisedAgent {
         label: Some("Yuzu".to_string()),
+        backend: Some("example-server".to_string()),
         icons: vec![uniji_protocol::initialize::Icon::new(
             "uniji://media/bot-avatar/yuzu",
         )],
@@ -865,7 +992,8 @@ fn session_summary() -> SessionInfo {
             last_prompt_at: Some(1_758_870_100_000),
             turn_started_at: Some(1_758_870_150_000),
             agent_session_id: Some("9c3f6a7d".to_string()),
-            background: Some(1),
+            background: Some(2),
+            background_paused: Some(1),
             unread_since: Some(1_758_870_200_000),
             mark: SessionMark::Pinned,
             needs_user: Some("The draft is ready for a read".to_string()),
@@ -1028,6 +1156,7 @@ fn page_result() -> PageResponse {
         // Empty for the reason `session_opened_result`'s is.
         transcript: vec![],
         earlier: Some(12),
+        cursors: Vec::new(),
         seq: 1,
     }
 }
@@ -1047,6 +1176,7 @@ fn session_opened_result() -> OpenSessionResponse {
         ))],
         available_commands: Vec::new(),
         prompt_suggestions: vec![PromptSuggestion::new(vec!["Run the tests again".into()])],
+        cursors: Vec::new(),
         earlier: Some(41),
     }
 }
@@ -1098,6 +1228,7 @@ fn rename_params() -> SetSessionTitleRequest {
 
 fn list_directory_params() -> ListDirectoryRequest {
     ListDirectoryRequest {
+        agent: Some("agent-a".to_string()),
         path: Some(PathBuf::from("/tmp")),
     }
 }
@@ -1133,7 +1264,7 @@ fn set_config_option_result() -> SetSessionConfigOptionResponse {
 
 fn respond_permission_params() -> RespondPermissionRequest {
     RespondPermissionRequest {
-        permission_id: "p1".to_string(),
+        permission_id: "s1/p1".to_string(),
         outcome: v2::RequestPermissionOutcome::Selected(v2::SelectedPermissionOutcome::new(
             "allow",
         )),
@@ -1167,7 +1298,7 @@ fn session_config_changed_params() -> SessionConfigChangedNotification {
 fn permission_requested_params() -> PermissionRequestedNotification {
     PermissionRequestedNotification {
         session_id: sid(),
-        permission_id: "p1".to_string(),
+        permission_id: "s1/p1".to_string(),
         title: "Write file".to_string(),
         description: Some("a".to_string()),
         subject: None,
@@ -1187,13 +1318,13 @@ fn agent_meta() -> uniji_protocol::elicitation::Meta {
 fn permission_resolved_params() -> PermissionResolvedNotification {
     PermissionResolvedNotification {
         session_id: sid(),
-        permission_id: "p1".to_string(),
+        permission_id: "s1/p1".to_string(),
         outcome: v2::RequestPermissionOutcome::Cancelled(v2::CancelledPermissionOutcome::new()),
     }
 }
 
 fn elicitation_id() -> ElicitationId {
-    ElicitationId::new("elicitation-1")
+    ElicitationId::new("s1/elicitation-1")
 }
 
 fn elicitation_schema() -> ElicitationSchema {
@@ -1286,8 +1417,21 @@ fn elicitation_requested_params() -> ElicitationRequestedNotification {
         mode: RaisedMode::Form,
         message: "A few questions".to_string(),
         requested_schema: elicitation_schema(),
+        url: None,
         deadline_at: Some(1_700_000_060_000),
         meta: Some(agent_meta()),
+    }
+}
+
+fn page_requested_params() -> ElicitationRequestedNotification {
+    ElicitationRequestedNotification {
+        mode: RaisedMode::Url,
+        message: "Sign in to continue".to_string(),
+        requested_schema: ElicitationSchema::default(),
+        url: Some("https://example.com/device".to_string()),
+        deadline_at: None,
+        meta: None,
+        ..elicitation_requested_params()
     }
 }
 
@@ -1313,6 +1457,7 @@ fn elicitation_entry() -> EntryBody {
         mode: RaisedMode::Form,
         message: "A few questions".to_string(),
         requested_schema: elicitation_schema(),
+        url: None,
         meta: Some(agent_meta()),
         response: Some(accepted()),
         requested_at: 1_700_000_000_000,
@@ -1545,7 +1690,7 @@ fn elicitation_members_are_camel_case() {
 fn an_unknown_action_still_decodes() {
     let resolved: ElicitationResolvedNotification = serde_json::from_value(json!({
         "sessionId": "s",
-        "elicitationId": "elicitation-1",
+        "elicitationId": "s/elicitation-1",
         "response": {"action": "defer"}
     }))
     .expect("an action this build does not know still decodes");
@@ -1803,6 +1948,9 @@ fn slice_four_methods_take_the_extension_form() {
     for (value, wire) in [
         (method::LIST_AGENTS, "_sh.uniji/agent/list"),
         (method::LIST_ACCOUNTS, "_sh.uniji/account/list"),
+        (method::AUTH_STATUS, "_sh.uniji/auth/status"),
+        (method::AUTH_LOGIN, "_sh.uniji/auth/login"),
+        (method::AUTH_LOGOUT, "_sh.uniji/auth/logout"),
         (method::OPEN_SESSION, "_sh.uniji/session/open"),
         (method::SET_TITLE, "session/set_title"),
         (method::MARK_READ, "_sh.uniji/session/mark_read"),

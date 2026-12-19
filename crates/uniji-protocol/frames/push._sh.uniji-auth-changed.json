@@ -1,0 +1,24 @@
+{
+  "jsonrpc": "2.0",
+  "method": "_sh.uniji/auth/changed",
+  "params": {
+    "agent": "agent-a",
+    "state": "authenticated",
+    "accounts": [
+      {
+        "label": "Example Pro",
+        "description": "Signed in with a browser",
+        "active": true,
+        "name": "Sam Doe",
+        "email": "sam@example.com",
+        "organization": "Example Org"
+      }
+    ],
+    "_meta": {
+      "sh.uniji/seq": {
+        "seq": 23,
+        "topic": "auth"
+      }
+    }
+  }
+}

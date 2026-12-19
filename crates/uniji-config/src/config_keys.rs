@@ -51,6 +51,8 @@ pub fn config_keys() -> Vec<ConfigKey> {
     keys
 }
 
+/// A table's own fields come before its sub-tables, so `config docs` never prints a
+/// field under a sub-table's heading.
 fn collect(root: &Value, schema: &Value, prefix: &str, keys: &mut Vec<ConfigKey>) {
     let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
         return;
@@ -59,6 +61,7 @@ fn collect(root: &Value, schema: &Value, prefix: &str, keys: &mut Vec<ConfigKey>
         .get("required")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
+    let mut tables = Vec::new();
     for (name, property) in properties {
         let path = if prefix.is_empty() {
             name.clone()
@@ -75,14 +78,15 @@ fn collect(root: &Value, schema: &Value, prefix: &str, keys: &mut Vec<ConfigKey>
                 .get("x-entry")
                 .and_then(Value::as_str)
                 .map_or(ENTRY.to_string(), |name| format!("<{name}>"));
-            let path = format!("{path}.{placeholder}");
-            keys.push(table(&path, text(entry, "description")));
-            collect(root, entry, &path, keys);
+            tables.push((
+                format!("{path}.{placeholder}"),
+                text(entry, "description"),
+                entry,
+            ));
             continue;
         }
         if target.get("properties").is_some() {
-            keys.push(table(&path, text(property, "description")));
-            collect(root, target, &path, keys);
+            tables.push((path, text(property, "description"), target));
             continue;
         }
         let items = property.get("items").map(|items| resolve(root, items));
@@ -105,6 +109,10 @@ fn collect(root: &Value, schema: &Value, prefix: &str, keys: &mut Vec<ConfigKey>
                 .map(str::to_string),
             doc: text(property, "description"),
         });
+    }
+    for (path, doc, schema) in tables {
+        keys.push(table(&path, doc));
+        collect(root, schema, &path, keys);
     }
 }
 
@@ -129,7 +137,17 @@ fn text(schema: &Value, field: &str) -> String {
         .to_string()
 }
 
+/// Follows a `$ref`, and an optional table's `anyOf: [<ref>, null]` to its table.
 fn resolve<'a>(root: &'a Value, schema: &'a Value) -> &'a Value {
+    let schema = schema
+        .get("anyOf")
+        .and_then(Value::as_array)
+        .and_then(|variants| {
+            variants
+                .iter()
+                .find(|variant| variant.get("type") != Some(&Value::from("null")))
+        })
+        .unwrap_or(schema);
     schema
         .get("$ref")
         .and_then(Value::as_str)
@@ -166,8 +184,34 @@ fn kind_of(property: &Value, target: &Value, items: Option<&Value>) -> String {
             Some(item) => format!("array of {item}s"),
             None => "array".into(),
         },
+        ("object", _) if target.pointer("/additionalProperties/type") == Some(&"string".into()) => {
+            "table of strings".into()
+        }
+        ("object", _) => match entry_kinds(target) {
+            Some(kinds) => format!("table of {kinds}"),
+            None => kind.into(),
+        },
         (kind, _) => kind.into(),
     }
+}
+
+/// The forms a table's values take when they take several, a table form spelled by its
+/// keys: `strings or { secret }`.
+fn entry_kinds(table: &Value) -> Option<String> {
+    let forms = table.pointer("/additionalProperties/anyOf")?.as_array()?;
+    let kinds: Vec<_> = forms
+        .iter()
+        .filter_map(
+            |form| match form.get("properties").and_then(Value::as_object) {
+                Some(keys) => {
+                    let keys: Vec<_> = keys.keys().map(String::as_str).collect();
+                    Some(format!("{{ {} }}", keys.join(", ")))
+                }
+                None => Some(format!("{}s", form.get("type")?.as_str()?)),
+            },
+        )
+        .collect();
+    Some(kinds.join(" or "))
 }
 
 #[cfg(test)]
@@ -212,9 +256,10 @@ mod tests {
             names,
             [
                 "agents.<id>",
+                "agents.<id>.claude-agent-acp",
+                "agents.<id>.claude-agent-acp.force-prompt-suggestions",
                 "agents.<id>.command",
                 "agents.<id>.description",
-                "agents.<id>.force-prompt-suggestions",
                 "agents.<id>.name",
                 "agents.<id>.session-meta",
                 "agents.<id>.unattended",
@@ -223,25 +268,34 @@ mod tests {
                 "files.roots",
                 "listener",
                 "listener.address",
+                "opentunnel",
+                "opentunnel.on",
+                "opentunnel.server",
                 "redaction",
                 "redaction.agent-stderr",
                 "servers.<id>",
                 "servers.<id>.address",
-                "servers.<id>.command",
-                "servers.<id>.instance",
                 "servers.<id>.kind",
                 "servers.<id>.name",
                 "servers.<id>.off",
-                "servers.<id>.username",
+                "servers.<id>.relay",
+                "servers.<id>.ssh",
+                "servers.<id>.ssh.command",
+                "servers.<id>.ssh.instance",
                 "sessions",
                 "sessions.agent",
+                "sessions.directories",
                 "sessions.server",
                 "terminal",
                 "terminal.glyphs",
                 "terminal.notifications",
                 "terminal.session-list",
                 "tools.<server>",
+                "tools.<server>.command",
+                "tools.<server>.env",
+                "tools.<server>.headers",
                 "tools.<server>.off",
+                "tools.<server>.url",
                 "worktrees",
                 "worktrees.exclude-from-backups",
                 "worktrees.idle-process-grace-minutes",
@@ -259,6 +313,10 @@ mod tests {
             Some("the daemon's working directory")
         );
         assert_eq!(roots.read_by.as_deref(), Some("daemon"));
+        let directories = key("sessions.directories");
+        assert_eq!(directories.kind, "array of strings");
+        assert_eq!(directories.default.as_deref(), Some("[]"));
+        assert_eq!(directories.read_by.as_deref(), Some("daemon"));
         let backups = key("worktrees.exclude-from-backups");
         assert_eq!(backups.kind, "boolean");
         assert_eq!(backups.default.as_deref(), Some("false"));
@@ -276,6 +334,29 @@ mod tests {
         );
         assert_eq!(key("listener.address").read_by.as_deref(), Some("daemon"));
         assert!(key("agents.<id>").is_table());
+        let force = key("agents.<id>.claude-agent-acp.force-prompt-suggestions");
+        assert_eq!(force.default.as_deref(), Some("true"));
+        assert!(!force.experimental);
+        assert!(key("servers.<id>.ssh").is_table());
+    }
+
+    #[test]
+    fn a_declared_servers_env_and_headers_are_tables_of_strings_or_secrets() {
+        for name in ["tools.<server>.env", "tools.<server>.headers"] {
+            let key = key(name);
+            assert_eq!(key.kind, "table of strings or { secret }", "{name}");
+            assert!(!key.is_table(), "{name}");
+            assert_eq!(key.read_by.as_deref(), Some("daemon"), "{name}");
+        }
+        assert_eq!(key("tools.<server>.command").kind, "string");
+    }
+
+    #[test]
+    fn a_tables_own_fields_come_before_its_sub_tables() {
+        let names: Vec<_> = config_keys().into_iter().map(|key| key.name).collect();
+        let at = |name: &str| names.iter().position(|key| key == name).expect(name);
+        assert!(at("servers.<id>.off") < at("servers.<id>.ssh"));
+        assert!(at("agents.<id>.session-meta") < at("agents.<id>.unattended"));
     }
 
     #[test]
@@ -302,21 +383,22 @@ mod tests {
         assert!(table.is_table());
         assert_eq!(
             table.doc.replace('\n', " "),
-            "The servers this machine's clients connect to, not what its own daemon runs: that is `[agents]`."
+            "The servers this machine's clients connect to, and the daemon for one marked `relay`, not what its own daemon runs: that is `[agents]`."
         );
     }
 
     #[test]
-    fn a_backends_keys_are_read_by_the_client_alone() {
+    fn the_daemon_reads_the_keys_of_a_server_it_may_relay() {
         assert_eq!(key("servers.<id>.kind").kind, "string");
         assert_eq!(key("servers.<id>.off").default.as_deref(), Some("false"));
+        for name in ["kind", "address", "name", "off", "relay"] {
+            let read_by = key(&format!("servers.<id>.{name}")).read_by;
+            assert_eq!(read_by.as_deref(), Some("daemon, client"), "{name}");
+        }
         for name in [
             "sessions.server",
-            "servers.<id>.kind",
-            "servers.<id>.address",
-            "servers.<id>.name",
-            "servers.<id>.username",
-            "servers.<id>.off",
+            "servers.<id>.ssh.command",
+            "servers.<id>.ssh.instance",
         ] {
             assert_eq!(key(name).read_by.as_deref(), Some("client"), "{name}");
         }

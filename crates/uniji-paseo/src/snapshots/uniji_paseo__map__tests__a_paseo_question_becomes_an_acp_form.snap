@@ -1,0 +1,50 @@
+---
+source: crates/uniji-paseo/src/map.rs
+---
+{
+  "q1": {
+    "type": "string",
+    "title": "Store",
+    "description": "Which store should back the cache?",
+    "oneOf": [
+      {
+        "const": "Postgres",
+        "title": "Postgres",
+        "description": "Shared"
+      },
+      {
+        "const": "SQLite",
+        "title": "SQLite"
+      }
+    ]
+  },
+  "q2": {
+    "type": "array",
+    "title": "Targets",
+    "description": "Which targets ship first?",
+    "items": {
+      "anyOf": [
+        {
+          "const": "iOS",
+          "title": "iOS"
+        },
+        {
+          "const": "macOS, iPadOS",
+          "title": "macOS, iPadOS"
+        },
+        {
+          "const": "watchOS",
+          "title": "watchOS"
+        }
+      ]
+    }
+  },
+  "q1_other": {
+    "type": "string",
+    "_meta": {
+      "sh.uniji/property": {
+        "freeTextFor": "q1"
+      }
+    }
+  }
+}

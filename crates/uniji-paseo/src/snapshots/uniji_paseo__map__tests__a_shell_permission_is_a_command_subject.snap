@@ -1,0 +1,8 @@
+---
+source: crates/uniji-paseo/src/map.rs
+---
+{
+  "type": "command",
+  "command": "rm -rf /tmp/demo",
+  "cwd": "/repo"
+}

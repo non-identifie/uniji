@@ -1,0 +1,48 @@
+---
+source: crates/uniji-opencode/src/ask.rs
+---
+{
+  "q0": {
+    "type": "string",
+    "title": "Colour",
+    "description": "Which colour?",
+    "oneOf": [
+      {
+        "const": "red",
+        "title": "red",
+        "description": "warm"
+      },
+      {
+        "const": "blue",
+        "title": "blue",
+        "description": "cool"
+      }
+    ]
+  },
+  "q0_other": {
+    "type": "string",
+    "title": "Other",
+    "_meta": {
+      "sh.uniji/property": {
+        "freeTextFor": "q0"
+      }
+    }
+  },
+  "q1": {
+    "type": "array",
+    "title": "Sizes",
+    "description": "Which sizes?",
+    "items": {
+      "anyOf": [
+        {
+          "const": "s",
+          "title": "s"
+        },
+        {
+          "const": "m",
+          "title": "m"
+        }
+      ]
+    }
+  }
+}

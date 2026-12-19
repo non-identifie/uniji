@@ -1,6 +1,6 @@
 [package]
 name = "uniji-server"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -10,7 +10,7 @@ repository = "https://github.com/non-identifie/uniji"
 readme = false
 keywords = ["acp", "json-rpc", "server", "agent", "websocket"]
 categories = ["network-programming", "asynchronous"]
-include = ["src/**/*.rs", "src/*.toml", "tests/fixtures/*.json", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["src/**/*.rs", "src/*.toml", "tests/*.rs", "tests/fixtures/*.json", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [lib]
 name = "uniji_server"
@@ -18,7 +18,7 @@ path = "src/lib.rs"
 
 [dependencies]
 uniji-protocol = { workspace = true }
-agent-client-protocol = { workspace = true }
+agent-client-protocol = { workspace = true, features = ["unstable_session_cursors", "unstable_session_rewind"] }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-tungstenite = { workspace = true }
 futures = { workspace = true }
@@ -41,6 +41,13 @@ webpki-roots = "1"
 getrandom = { workspace = true }
 infer = { version = "0.22", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+opentunnel = { version = "0.7.0", optional = true }
+url = { version = "2", optional = true }
+
+[features]
+testing = []
+# Remote access through an embedded OpenTunnel client.
+opentunnel = ["dep:opentunnel", "dep:url"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time", "test-util"] }

@@ -14,7 +14,7 @@ use uniji_cli::backend::{
 use uniji_cli::pair::{Secret, pairing_link};
 use uniji_cli::server_kind::{Asking, ReadOut};
 use uniji_cli::tui::Translator;
-use uniji_config::{BackendKind, Credential, CredentialStore, UserConfig};
+use uniji_config::{BackendKind, Credential, CredentialStore, SecretStore, UserConfig};
 use uniji_server::devices::{DEVICES_FILE, DeviceStore};
 
 const PAIRING: &str = "https://pair.example/#offer=abc";
@@ -28,6 +28,7 @@ fn kinds() -> Vec<ServerKind> {
         read_address: None,
         login: Some(login),
         translator_dir: None,
+        keys: &[],
     };
     let relayed = ServerKind {
         read_address: Some(|_, address| {
@@ -83,6 +84,7 @@ struct Machine {
     _dir: tempfile::TempDir,
     config: PathBuf,
     credentials: CredentialStore,
+    secrets: SecretStore,
     translator: Translator,
 }
 
@@ -91,6 +93,7 @@ impl Machine {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = dir.path().join("config").join("config.toml");
         let credentials = CredentialStore::at(dir.path().join("data").join("credentials.json"));
+        let dir_secrets = dir.path().join("data").join("secrets.json");
         let translator = Translator {
             program: dir.path().join("bin").join("uniji-translator"),
             data_dir: dir.path().join("data"),
@@ -99,6 +102,7 @@ impl Machine {
             _dir: dir,
             config,
             credentials,
+            secrets: SecretStore::at(dir_secrets),
             translator,
         }
     }
@@ -115,6 +119,7 @@ impl Machine {
             &AddContext {
                 config_path: &self.config,
                 credentials: &self.credentials,
+                secrets: &self.secrets,
                 pairing,
                 translator: &self.translator,
                 ask: &ask,
@@ -133,7 +138,14 @@ impl Machine {
 
     fn list(&self, json: bool) -> String {
         let mut out = Vec::new();
-        backend::list(&self.config(), &self.credentials, json, &mut out).expect("lists");
+        backend::list(
+            &self.config(),
+            &self.credentials,
+            &self.secrets,
+            json,
+            &mut out,
+        )
+        .expect("lists");
         String::from_utf8(out).expect("utf-8")
     }
 }
@@ -188,6 +200,7 @@ impl Machine {
             &AddContext {
                 config_path: &self.config,
                 credentials: &self.credentials,
+                secrets: &self.secrets,
                 pairing: &NoPairing,
                 translator: &self.translator,
                 ask: &ask,
@@ -223,7 +236,7 @@ fn an_ssh_address_is_declared_after_asking_the_host_for_its_uniji() {
     );
     let server = &machine.config().backends["server"];
     assert_eq!(server.kind, BackendKind::SSH);
-    assert_eq!(server.command, None);
+    assert_eq!(server.ssh_command(), None);
     assert_eq!(machine.credentials.get("server").expect("reads"), None);
 }
 
@@ -254,7 +267,7 @@ fn a_host_without_uniji_gets_the_install_line_and_no_copied_binary() {
         ["box /opt/uniji/bin/uniji"]
     );
     assert_eq!(
-        machine.config().backends["box"].command.as_deref(),
+        machine.config().backends["box"].ssh_command(),
         Some("/opt/uniji/bin/uniji")
     );
 }
@@ -291,7 +304,7 @@ fn adding_a_declared_ssh_backend_again_with_a_command_keeps_the_command() {
         ["ssh://server /opt/uniji/bin/uniji"]
     );
     assert_eq!(
-        machine.config().backends["server"].command.as_deref(),
+        machine.config().backends["server"].ssh_command(),
         Some("/opt/uniji/bin/uniji")
     );
 }
@@ -517,7 +530,7 @@ fn a_kinds_login_asks_for_its_password_and_the_username_stays_in_the_file() {
         .expect("adds");
     assert!(said.contains("added dash (dashboard"), "{said}");
     let declared = &machine.config().backends["dash"];
-    assert_eq!(declared.username.as_deref(), Some("operator"));
+    assert_eq!(declared.username(), Some("operator"));
     assert_eq!(
         machine.credentials.get("dash").expect("reads"),
         Some(Credential {
@@ -605,7 +618,7 @@ fn a_kinds_login_asks_for_its_token() {
 fn a_declared_backend_is_added_again_by_its_id_and_its_table_is_kept() {
     let machine = Machine::new();
     std::fs::create_dir_all(machine.config.parent().expect("dir")).expect("dir");
-    let source = "# mine\n[servers.dash]\nkind = \"dashboard\"\naddress = \"dash\"\nusername = \"op\"\noff = true\n";
+    let source = "# mine\n[servers.dash]\nkind = \"dashboard\"\naddress = \"dash\"\noff = true\n\n[servers.dash.dashboard]\nusername = \"op\"\n";
     std::fs::write(&machine.config, source).expect("writes");
     let said = machine.add(link("dash"), "pw").expect("adds");
     assert!(said.starts_with("kept dash"), "{said}");
@@ -666,7 +679,15 @@ fn list_prints_every_field_and_no_secret() {
     let text = machine.list(false);
     let lines: Vec<_> = text.lines().collect();
     assert_eq!(lines.len(), 3, "{text}");
-    for header in ["ID", "KIND", "NAME", "ADDRESS", "OFF", "CREDENTIAL"] {
+    for header in [
+        "ID",
+        "KIND",
+        "NAME",
+        "ADDRESS",
+        "OFF",
+        "RELAY",
+        "CREDENTIAL",
+    ] {
         assert!(lines[0].contains(header), "{text}");
     }
     let words = |line: &str| {
@@ -676,11 +697,11 @@ fn list_prints_every_field_and_no_secret() {
     };
     assert_eq!(
         words(lines[1]),
-        ["dash", "dashboard", "Dashboard", "dash", "no", "yes"]
+        ["dash", "dashboard", "Dashboard", "dash", "no", "no", "yes"]
     );
     assert_eq!(
         words(lines[2]),
-        ["work", "uniji", "work", "wss://work", "yes", "no"]
+        ["work", "uniji", "work", "wss://work", "yes", "no", "no"]
     );
     assert!(!text.contains("hunter2"));
 
@@ -688,8 +709,8 @@ fn list_prints_every_field_and_no_secret() {
     assert_eq!(
         json,
         serde_json::json!({"servers": [
-            {"id": "dash", "kind": "dashboard", "name": "Dashboard", "address": "dash", "off": false, "credential": true},
-            {"id": "work", "kind": "uniji", "name": "work", "address": "wss://work", "off": true, "credential": false},
+            {"id": "dash", "kind": "dashboard", "name": "Dashboard", "address": "dash", "off": false, "relay": false, "credential": true},
+            {"id": "work", "kind": "uniji", "name": "work", "address": "wss://work", "off": true, "relay": false, "credential": false},
         ]})
     );
 }
@@ -704,7 +725,14 @@ fn remove_deletes_the_table_and_credential_and_says_the_device_stays_paired() {
         )
         .expect("adds");
     let mut out = Vec::new();
-    backend::remove("work", &machine.config, &machine.credentials, &mut out).expect("removes");
+    backend::remove(
+        "work",
+        &machine.config,
+        &machine.credentials,
+        &machine.secrets,
+        &mut out,
+    )
+    .expect("removes");
     let said = String::from_utf8(out).expect("utf-8");
     assert!(said.contains("removed work"), "{said}");
     assert!(said.contains("not revoked on the host"), "{said}");
@@ -716,6 +744,7 @@ fn remove_deletes_the_table_and_credential_and_says_the_device_stays_paired() {
         "work",
         &machine.config,
         &machine.credentials,
+        &machine.secrets,
         &mut Vec::new(),
     )
     .expect_err("gone");
@@ -849,10 +878,7 @@ fn a_declared_backend_without_a_username_gets_the_one_given() {
             "pw",
         )
         .expect("adds");
-    assert_eq!(
-        machine.config().backends["dash"].username.as_deref(),
-        Some("op")
-    );
+    assert_eq!(machine.config().backends["dash"].username(), Some("op"));
     assert_eq!(
         machine
             .credentials
@@ -867,7 +893,7 @@ fn a_declared_backend_without_a_username_gets_the_one_given() {
 #[test]
 fn a_username_other_than_the_declared_one_is_refused_before_any_credential_changes() {
     let machine = Machine::new();
-    let source = "[servers.dash]\nkind = \"dashboard\"\naddress = \"dash\"\nusername = \"op\"\n";
+    let source = "[servers.dash]\nkind = \"dashboard\"\naddress = \"dash\"\n\n[servers.dash.dashboard]\nusername = \"op\"\n";
     declare(&machine, source);
     let kept = Credential {
         password: Some("old".into()),
@@ -894,7 +920,7 @@ fn a_username_other_than_the_declared_one_is_refused_before_any_credential_chang
 #[test]
 fn a_declared_username_is_carried_when_none_is_given() {
     let machine = Machine::new();
-    let source = "[servers.dash]\nkind = \"dashboard\"\naddress = \"dash\"\nusername = \"op\"\n";
+    let source = "[servers.dash]\nkind = \"dashboard\"\naddress = \"dash\"\n\n[servers.dash.dashboard]\nusername = \"op\"\n";
     declare(&machine, source);
     let said = machine
         .add(link("uniji://server/add?kind=dashboard&address=dash"), "pw")
@@ -933,6 +959,7 @@ fn an_edit_made_while_the_password_is_asked_survives() {
         &AddContext {
             config_path: &machine.config,
             credentials: &machine.credentials,
+            secrets: &machine.secrets,
             pairing: &NoPairing,
             translator: &machine.translator,
             ask: &ask,
@@ -945,7 +972,7 @@ fn an_edit_made_while_the_password_is_asked_survives() {
     .expect("adds");
     let config = machine.config();
     assert_eq!(config.files.roots, [PathBuf::from("/srv")]);
-    assert_eq!(config.backends["dash"].username.as_deref(), Some("op"));
+    assert_eq!(config.backends["dash"].username(), Some("op"));
     assert!(
         std::fs::read_to_string(&machine.config)
             .expect("reads")
@@ -956,7 +983,7 @@ fn an_edit_made_while_the_password_is_asked_survives() {
 #[test]
 fn an_id_beside_a_declared_backend_is_refused_before_any_prompt() {
     let machine = Machine::new();
-    let source = "[servers.dash]\nkind = \"dashboard\"\naddress = \"dash\"\nusername = \"op\"\n";
+    let source = "[servers.dash]\nkind = \"dashboard\"\naddress = \"dash\"\n\n[servers.dash.dashboard]\nusername = \"op\"\n";
     declare(&machine, source);
     let ask = |_: &str| -> Result<String> { panic!("no prompt expected") };
     let err = backend::add(
@@ -967,6 +994,7 @@ fn an_id_beside_a_declared_backend_is_refused_before_any_prompt() {
         &AddContext {
             config_path: &machine.config,
             credentials: &machine.credentials,
+            secrets: &machine.secrets,
             pairing: &NoPairing,
             translator: &machine.translator,
             ask: &ask,
@@ -990,7 +1018,7 @@ fn an_address_edited_while_the_password_is_asked_leaves_the_credential_as_it_was
     let machine = Machine::new();
     declare(
         &machine,
-        "[servers.dash]\nkind = \"dashboard\"\naddress = \"dash\"\nusername = \"op\"\n",
+        "[servers.dash]\nkind = \"dashboard\"\naddress = \"dash\"\n\n[servers.dash.dashboard]\nusername = \"op\"\n",
     );
     let kept = Credential {
         password: Some("old".into()),
@@ -1000,7 +1028,7 @@ fn an_address_edited_while_the_password_is_asked_leaves_the_credential_as_it_was
     let ask = |_: &str| {
         std::fs::write(
             &machine.config,
-            "[servers.dash]\nkind = \"dashboard\"\naddress = \"elsewhere\"\nusername = \"op\"\n",
+            "[servers.dash]\nkind = \"dashboard\"\naddress = \"elsewhere\"\n\n[servers.dash.dashboard]\nusername = \"op\"\n",
         )
         .expect("writes");
         Ok("new".to_string())
@@ -1010,6 +1038,7 @@ fn an_address_edited_while_the_password_is_asked_leaves_the_credential_as_it_was
         &AddContext {
             config_path: &machine.config,
             credentials: &machine.credentials,
+            secrets: &machine.secrets,
             pairing: &NoPairing,
             translator: &machine.translator,
             ask: &ask,
@@ -1153,6 +1182,7 @@ fn the_public_build_refuses_a_kind_it_leaves_out_before_any_prompt() {
             &AddContext {
                 config_path: &machine.config,
                 credentials: &machine.credentials,
+                secrets: &machine.secrets,
                 pairing: &NoPairing,
                 translator: &machine.translator,
                 ask: &ask,
@@ -1184,4 +1214,171 @@ fn the_public_build_refuses_a_kind_it_leaves_out_before_any_prompt() {
     }
     assert!(!machine.config.exists());
     assert_eq!(machine.credentials.get("desk").expect("reads"), None);
+}
+
+fn relaying(source: &str) -> AddRequest {
+    AddRequest {
+        relay: true,
+        ..link(source)
+    }
+}
+
+#[test]
+fn a_relayed_server_keeps_its_credential_in_the_daemons_secrets_alone() {
+    let machine = Machine::new();
+    let said = machine
+        .add(
+            relaying("uniji://server/add?kind=keyed&address=desk"),
+            "a-token",
+        )
+        .expect("adds");
+    assert!(said.contains("relayed by the daemon"), "{said}");
+    assert!(!said.contains("a-token"), "{said}");
+    assert!(machine.config().backends["desk"].relay);
+    assert_eq!(
+        machine.secrets.servers().expect("reads")["desk"]
+            .token
+            .as_deref(),
+        Some("a-token")
+    );
+    assert!(!machine.credentials.path().exists());
+    let row = machine.list(true);
+    let row: serde_json::Value = serde_json::from_str(&row).expect("json");
+    assert_eq!(row["servers"][0]["relay"], true, "{row}");
+    assert_eq!(row["servers"][0]["credential"], true, "{row}");
+}
+
+#[test]
+fn relaying_a_declared_server_moves_its_credential_without_asking_again() {
+    let machine = Machine::new();
+    declare(
+        &machine,
+        "# mine\n[servers.desk]\nkind = \"other\"\naddress = \"desk\"\n",
+    );
+    let held = Credential {
+        password: Some("p".into()),
+        fields: BTreeMap::from([("client-id".into(), "kept".into())]),
+        ..Credential::default()
+    };
+    machine.credentials.set("desk", held.clone()).expect("sets");
+    let said = machine
+        .add(relaying("desk"), "not asked for")
+        .expect("adds");
+    assert!(said.starts_with("kept desk"), "{said}");
+    assert_eq!(machine.secrets.servers().expect("reads")["desk"], held);
+    assert_eq!(machine.credentials.get("desk").expect("reads"), None);
+    let written = std::fs::read_to_string(&machine.config).expect("reads");
+    assert!(written.starts_with("# mine\n"), "{written}");
+    assert!(machine.config().backends["desk"].relay);
+}
+
+#[test]
+fn a_secret_handed_over_wins_over_the_one_held_when_relaying() {
+    let machine = Machine::new();
+    let add = |request, answer| machine.add(request, answer).expect("adds");
+    add(link("uniji://server/add?kind=keyed&address=desk"), "old");
+    add(
+        AddRequest {
+            secret_given: true,
+            ..relaying("desk")
+        },
+        "new",
+    );
+    assert_eq!(
+        machine.secrets.servers().expect("reads")["desk"]
+            .token
+            .as_deref(),
+        Some("new")
+    );
+    assert!(machine.credentials.all().expect("reads").is_empty());
+}
+
+#[test]
+fn a_relayed_server_added_again_stays_relayed_and_takes_the_new_credential() {
+    let machine = Machine::new();
+    let add = |request, answer| machine.add(request, answer).expect("adds");
+    add(
+        relaying("uniji://server/add?kind=keyed&address=desk"),
+        "old",
+    );
+    add(link("desk"), "new");
+    assert!(machine.config().backends["desk"].relay);
+    assert_eq!(
+        machine.secrets.servers().expect("reads")["desk"]
+            .token
+            .as_deref(),
+        Some("new")
+    );
+    assert!(!machine.credentials.path().exists());
+}
+
+#[test]
+fn a_kind_the_daemon_cannot_relay_is_refused_before_anything_is_written() {
+    let machine = Machine::new();
+    let err = machine
+        .add(
+            relaying("uniji://server/add?kind=uniji&address=wss%3A%2F%2Fdesk&token=t"),
+            "",
+        )
+        .expect_err("refused");
+    assert!(format!("{err:#}").contains("does not relay"), "{err:#}");
+    assert!(!machine.config.exists());
+    assert!(!machine.secrets.path().exists());
+}
+
+#[test]
+fn removing_a_relayed_server_drops_its_credential_and_keeps_named_secrets() {
+    let machine = Machine::new();
+    machine.secrets.set("github", "g".into()).expect("sets");
+    machine
+        .add(relaying("uniji://server/add?kind=keyed&address=desk"), "t")
+        .expect("adds");
+    let mut said = Vec::new();
+    backend::remove(
+        "desk",
+        &machine.config,
+        &machine.credentials,
+        &machine.secrets,
+        &mut said,
+    )
+    .expect("removes");
+    let said = String::from_utf8(said).expect("utf-8");
+    assert!(said.contains("until it restarts"), "{said}");
+    assert!(machine.secrets.servers().expect("reads").is_empty());
+    assert_eq!(
+        machine.secrets.get("github").expect("reads").as_deref(),
+        Some("g")
+    );
+}
+
+#[test]
+fn a_client_told_to_connect_to_a_relayed_server_is_sent_to_the_daemon() {
+    let machine = Machine::new();
+    machine
+        .add(relaying("uniji://server/add?kind=keyed&address=desk"), "t")
+        .expect("adds");
+    let err = backend::select(&machine.config(), Some("desk"), &machine.credentials)
+        .expect_err("refused");
+    assert!(err.to_string().contains("relayed by the daemon"), "{err}");
+}
+
+#[test]
+fn a_command_given_for_a_server_that_is_not_ssh_is_refused() {
+    let machine = Machine::new();
+    let commanding = |source: &str| AddRequest {
+        command: Some("/opt/uniji".into()),
+        ..link(source)
+    };
+    let new = "uniji://server/add?kind=keyed&address=desk";
+    let err = machine.add(commanding(new), "t").expect_err("refused");
+    assert!(format!("{err:#}").contains("kind ssh"), "{err:#}");
+    assert!(!machine.config.exists());
+
+    machine.add(link(new), "t").expect("adds");
+    let written = std::fs::read_to_string(&machine.config).expect("reads");
+    machine.add(commanding("desk"), "t").expect_err("refused");
+    assert_eq!(
+        std::fs::read_to_string(&machine.config).expect("reads"),
+        written
+    );
 }

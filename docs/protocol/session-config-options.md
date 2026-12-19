@@ -86,6 +86,13 @@ MAY carry several marks. The one mark on an option itself,
 `_meta["sh.uniji/option"].readOnly`, is under
 [Options a session cannot change](#options-a-session-cannot-change).
 
+| `sh.uniji/choice` | Type | Default | Limit |
+| --- | --- | --- | --- |
+| `default` | boolean | absent: unknown | at most one per select, or per vendor group of a `model` select |
+| `recommended` | boolean | absent: unknown | at most one per select |
+| `ladder` | string | absent: unknown | |
+| `effort` | string | absent: unknown | |
+
 - **`default`** is the value the agent starts at when none is chosen, such as
   a model's default reasoning level. It says nothing about the current value. A
   server that derives a select from an agent naming its default SHOULD mark it,
@@ -121,9 +128,10 @@ MAY carry several marks. The one mark on an option itself,
 { "value": "provider-a:model-large-2", "name": "Large 2", "_meta": { "sh.uniji/choice": { "ladder": "Large" } } }
 ```
 
-- **`effort`**, on a `model` choice, is that model's default effort in the
-  agent's words, drawn faint beside the row. It is absent when the model has
-  none. It is not the session's current level, and many choices of one select
+- **`effort`**, on a `model` choice, is that model's default effort, drawn
+  faint beside the row: the agent's own where it declares one, else the level
+  the server knows the vendor advises, in the words of the level select where
+  it offers that level. It is absent when the server knows neither. It is not the session's current level, and many choices of one select
   may carry it. A client MUST read a missing mark, or any value that is not a
   string, as no word beside the row.
 
@@ -179,6 +187,14 @@ and the result is ACP's: the session's **whole** option set after the change.
   "params": { "sessionId": "s1", "configId": "model", "type": "id", "value": "fast" } }
 ```
 
+| `session/set_config_option` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | a session active on the connection |
+| `configId` | params | string | required | |
+| `type` | params | string | required | `id` for a select, `boolean`, or an unknown shape's own |
+| `value` | params | any | required | |
+| `configOptions` | result | array of `SessionConfigOption` | required | |
+
 Uniji adds these rules:
 
 - **A server does not validate the request.** It MUST NOT reject a
@@ -203,9 +219,10 @@ Errors:
 | Condition | Code |
 | --- | --- |
 | `sessionId` is not in the session list | `RESOURCE_NOT_FOUND` (-32002) |
-| No agent could be bound, or its connection closed before it answered | `AGENT_UNAVAILABLE` (-31004) |
+| No agent could be bound: the server no longer declares it, or it cannot start | `AGENT_UNAVAILABLE` (-31004), reason `notConfigured` or `cannotRun` |
+| The agent's connection closed before it answered | `AGENT_UNAVAILABLE` (-31004), reason `unreachable` |
 | The agent needs a login | `AUTH_REQUIRED` (-32000), relayed |
-| The agent refuses the set | `INVALID_PARAMS` (-32602) |
+| The agent refuses the set | `INVALID_PARAMS` (-32602), reason `optionRefused` |
 
 **An agent refusing the set is not the same as the agent being unavailable.**
 A server answers any error the agent returns, other than a login it needs,
@@ -229,6 +246,10 @@ no read-only flag, so Uniji marks the option:
 { "configId": "fast", "name": "Fast mode", "type": "boolean", "currentValue": true,
   "_meta": { "sh.uniji/option": { "readOnly": true } } }
 ```
+
+| `sh.uniji/option` | Type | Default | Limit |
+| --- | --- | --- | --- |
+| `readOnly` | boolean | `false`: the session can change it | |
 
 - An option the session cannot change MUST carry
   `_meta["sh.uniji/option"].readOnly: true`, and keeps its own type: a `boolean`
@@ -272,13 +293,19 @@ whose preview takes an agent and starting values also declares
 
 ### `session/options`
 
-| Param | Type | Meaning |
-| --- | --- | --- |
-| `cwd` | string | OPTIONAL, where ACP requires it ([D1](./departures.md#d1)). As on `session/new`. Options can depend on the directory, through its project configuration |
-| `additionalDirectories` | array of strings | OPTIONAL. Passed to an agent that takes them, refused otherwise ([session-setup.md](./session-setup.md#mcp-servers-and-directories)) |
-| `sessionId` | string | OPTIONAL. Asks for that session's current set rather than a new session's |
-| `_meta["sh.uniji/sessionOptions"].agent` | string | OPTIONAL. As on `session/new`: absent means the default agent |
-| `_meta["sh.uniji/sessionOptions"].configOptions` | array of `{configId, type, value}` | OPTIONAL. [Starting values](#starting-values), as `session/new` would take them |
+| `session/options` | In | Type | Default | Limit | |
+| --- | --- | --- | --- | --- | --- |
+| `cwd` | params | string | the server's choice | as on `session/new` | Where ACP requires it ([D1](./departures.md#d1)). Options can depend on the directory, through its project configuration |
+| `additionalDirectories` | params | array of strings | `[]` | as on `session/new` | Passed to an agent that takes them, refused otherwise ([session-setup.md](./session-setup.md#mcp-servers-and-directories)) |
+| `sessionId` | params | string | absent: a new session's set | a listed session | Asks for that session's current set rather than a new session's |
+| `_meta["sh.uniji/sessionOptions"]` | params | object | every member absent | | Below |
+| `configOptions` | result | array of `SessionConfigOption` | `[]` | | The set a `session/new` with the same params would start with |
+| `availableCommands` | result | array of `AvailableCommand` | `[]` | | The commands its session is expected to offer |
+
+| `sh.uniji/sessionOptions` | Type | Default | Limit | |
+| --- | --- | --- | --- | --- |
+| `agent` | string | the default agent | as on `session/new` | The agent previewed |
+| `configOptions` | array of `{configId, type, value}` | `[]` | | [Starting values](#starting-values), as `session/new` would take them |
 
 ```json
 { "jsonrpc": "2.0", "id": 2, "method": "session/options",
@@ -293,8 +320,9 @@ As everywhere on this page, a missing `configOptions` is an empty set, and a
 missing `availableCommands` is no commands.
 
 - The agent and `cwd` are checked as `session/new` checks them, with the
-  same errors. An agent that cannot be reached is `AGENT_UNAVAILABLE`
-  (-31004).
+  same errors: `INVALID_PARAMS` with reason `unknownAgent`, `noDefault` or
+  `cwdUnavailable`. An agent that cannot be reached is `AGENT_UNAVAILABLE`
+  (-31004), reason `cannotRun`, `noProvider`, `unreachable` or `agentFailed`.
 - The call creates no session. Nothing it does is listed, published or
   persisted.
 - The preview is a forecast. A session's own set, from its `session/new`

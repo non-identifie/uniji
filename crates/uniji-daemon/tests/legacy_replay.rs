@@ -64,7 +64,7 @@ async fn restore_fixture(fixture: &str) -> (FixtureShape, Vec<TranscriptEntry>) 
 
     let shape = parse_fixture(&contents);
 
-    let name = uniji_daemon::transcript::transcript_file_name(&shape.session_id);
+    let name = uniji_daemon::session_file::transcript_file_name(&shape.session_id);
     std::fs::write(dir.path().join(name), &contents).expect("stages the fixture");
 
     let restored = uniji_daemon::restore::restore(dir.path()).await;
@@ -158,7 +158,7 @@ async fn a_newer_record_kind_does_not_take_the_session_down() {
         r#"{"kind":"entry","id":1,"turn":0,"body":{"kind":"message","role":"user","text":"hi"}}"#,
         "\n",
     );
-    let name = uniji_daemon::transcript::transcript_file_name("default:9:x");
+    let name = uniji_daemon::session_file::transcript_file_name("default:9:x");
     std::fs::write(dir.path().join(name), contents).expect("stages the file");
 
     let restored = uniji_daemon::restore::restore(dir.path()).await;

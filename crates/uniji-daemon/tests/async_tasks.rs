@@ -15,7 +15,7 @@ use uniji_daemon::ipc::handle_request;
 use uniji_daemon::sequence::SequencedEvent;
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{CancelLog, Gate, PromptLog, Wake, waking_stub_runner};
-use uniji_protocol::entry::TranscriptEntry;
+use uniji_protocol::entry::{EntryBody, TranscriptEntry};
 use uniji_protocol::{
     RpcError, error_code,
     event::Event,
@@ -133,6 +133,28 @@ async fn background_pushed(
     .unwrap_or_else(|_| panic!("timed out waiting for background {wanted:?} to be pushed"));
 }
 
+async fn counts_pushed(
+    events: &mut Receiver<SequencedEvent>,
+    session_id: &str,
+    background: Option<u32>,
+    paused: Option<u32>,
+) {
+    tokio::time::timeout(SOON, async {
+        loop {
+            let event = events.recv().await.expect("the daemon is still publishing");
+            if let Event::SessionChanged(params) = &event.event
+                && params.session.id == session_id
+                && params.session.uniji.background == background
+                && params.session.uniji.background_paused == paused
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {background:?}, {paused:?} paused"));
+}
+
 fn task_state(state: &str) -> Value {
     json!({"sessionUpdate": "async_task_state_update", "asyncTaskId": TASK, "state": state})
 }
@@ -174,18 +196,18 @@ async fn an_idle_session_with_a_running_task_reads_as_background_work() {
 
     wake.raw(&acp, &task_state("paused"))
         .expect("the stub is up");
+    counts_pushed(&mut events, &session_id, Some(1), Some(1)).await;
     until("the call to read paused", async || {
         call_status(&state, &session_id).await.as_deref() == Some("paused")
     })
     .await;
-    assert_eq!(background_count(&state, &session_id).await, Some(1));
     wake.raw(&acp, &task_state("running"))
         .expect("the stub is up");
+    counts_pushed(&mut events, &session_id, Some(1), None).await;
     until("the resumed call to read in progress", async || {
         call_status(&state, &session_id).await.as_deref() == Some("in_progress")
     })
     .await;
-    assert_eq!(background_count(&state, &session_id).await, Some(1));
 
     wake.raw(&acp, &task_state("completed"))
         .expect("the stub is up");
@@ -883,4 +905,101 @@ async fn an_unasked_stopped_still_corrects_to_failed_after_a_late_status() {
         call_status(&state, &session_id).await.as_deref() == Some("failed")
     })
     .await;
+}
+
+fn say_call(wake: &Wake, acp: &str, call: &str, status: ToolCallStatus) {
+    wake.say(
+        acp,
+        SessionUpdate::ToolCall(ToolCall::new(call.to_string(), "sleep 60").status(status)),
+    )
+    .expect("the stub is up");
+}
+
+async fn statuses(state: &Arc<SharedState>, session_id: &str) -> Vec<(String, String)> {
+    transcript(state, session_id)
+        .await
+        .iter()
+        .filter_map(|entry| {
+            let body = serde_json::to_value(&entry.body).ok()?;
+            let call = body["toolCallId"].as_str()?.to_string();
+            Some((call, body["status"].as_str().unwrap_or("").to_string()))
+        })
+        .collect()
+}
+
+/// The cancelled calls published up to the next turn end.
+async fn cancelled_before_turn_end(events: &mut Receiver<SequencedEvent>) -> usize {
+    tokio::time::timeout(SOON, async {
+        let mut cancelled = 0;
+        loop {
+            match events.recv().await.expect("publishing").event {
+                Event::TranscriptUpdate(update) => {
+                    let patch = serde_json::to_value(&update.body).expect("encodes");
+                    cancelled += usize::from(patch["status"] == "cancelled");
+                }
+                Event::TranscriptEntry(added)
+                    if matches!(added.entry.body, EntryBody::TurnEnd(_)) =>
+                {
+                    return cancelled;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the turn ends")
+}
+
+#[tokio::test]
+async fn a_live_close_cancels_the_open_calls_before_the_turn_end() {
+    let (state, mut events, wake) = setup();
+    let (session_id, acp) = new_session(&state).await;
+    say_call(&wake, &acp, "running", ToolCallStatus::InProgress);
+    say_call(&wake, &acp, "waiting", ToolCallStatus::Pending);
+
+    wake.end(&acp).expect("the stub is up");
+
+    assert_eq!(cancelled_before_turn_end(&mut events).await, 2);
+    assert_eq!(
+        statuses(&state, &session_id).await,
+        [
+            ("running".to_string(), "cancelled".to_string()),
+            ("waiting".to_string(), "cancelled".to_string()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_live_close_leaves_the_calls_background_tasks_hold() {
+    let (state, mut events, wake) = setup();
+    let (session_id, acp) = new_session(&state).await;
+    for (call, task) in [(CALL, TASK), ("call_paused", "task_paused")] {
+        say_call(&wake, &acp, call, ToolCallStatus::InProgress);
+        wake.raw(
+            &acp,
+            &json!({
+                "sessionUpdate": "async_task_spawned", "asyncTaskId": task, "taskType": "shell",
+                "canStop": true, "toolCallId": call,
+            }),
+        )
+        .expect("the stub is up");
+    }
+    wake.raw(
+        &acp,
+        &json!({"sessionUpdate": "async_task_state_update", "asyncTaskId": "task_paused",
+            "state": "paused"}),
+    )
+    .expect("the stub is up");
+    counts_pushed(&mut events, &session_id, Some(2), Some(1)).await;
+
+    wake.end(&acp).expect("the stub is up");
+
+    assert_eq!(cancelled_before_turn_end(&mut events).await, 0);
+    assert_eq!(
+        statuses(&state, &session_id).await,
+        [
+            (CALL.to_string(), "in_progress".to_string()),
+            ("call_paused".to_string(), "paused".to_string()),
+        ]
+    );
 }

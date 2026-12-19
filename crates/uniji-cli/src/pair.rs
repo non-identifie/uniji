@@ -3,7 +3,7 @@
 
 use std::io::Write;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -14,6 +14,26 @@ use uniji_server::listener_token::ListenerToken;
 
 use crate::document;
 use crate::terminal::neutralize;
+
+#[derive(clap::Subcommand)]
+pub(crate) enum DeviceAction {
+    /// Print each paired device's id, name, when it paired and when it was last seen.
+    List(crate::JsonArg),
+    /// Refuse a device's next handshake and close its open connections.
+    Revoke {
+        /// The device's id, or its name when no other device shares it.
+        device: String,
+    },
+}
+
+/// Runs `uniji device`'s verb against the devices kept in `store`.
+pub(crate) fn run_device(action: DeviceAction, store: &Path) -> Result<()> {
+    let out = &mut std::io::stdout().lock();
+    match action {
+        DeviceAction::List(output) => list_devices(store, output.json, out),
+        DeviceAction::Revoke { device } => revoke_device(store, &device, out),
+    }
+}
 
 /// RFC 3986's unreserved characters stay bare; everything else is escaped.
 const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC
@@ -203,12 +223,30 @@ fn local_time(unix_seconds: u64) -> String {
 
 fn check_address(address: &str) -> Result<()> {
     let lowered = address.to_ascii_lowercase();
-    if !lowered.starts_with("ws://") && !lowered.starts_with("wss://") {
+    let rest = lowered
+        .strip_prefix("ws://")
+        .or_else(|| lowered.strip_prefix("wss://"));
+    if rest.is_none_or(|rest| host_of(rest).is_empty()) {
         bail!(
             "{address} is not an address a device can dial: write it as ws://HOST:PORT or wss://HOST"
         );
     }
     Ok(())
+}
+
+/// The host of what follows a URL's scheme, without its brackets, user or port.
+fn host_of(after_scheme: &str) -> &str {
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    match authority.strip_prefix('[') {
+        Some(bracketed) => bracketed.split_once(']').map_or("", |(host, _)| host),
+        None => authority.split(':').next().unwrap_or_default(),
+    }
 }
 
 fn warn_if_cleartext(address: &str, out: &mut impl Write) -> Result<()> {
@@ -279,4 +317,28 @@ pub fn rotate(token: &Path, pair: &str, out: &mut impl Write) -> Result<()> {
         token.display()
     )?;
     Ok(())
+}
+
+/// Where the daemon keeps its paired devices, creating the instance's directory.
+pub(crate) fn devices_path(instance: &uniji_config::Instance) -> Result<PathBuf> {
+    let dir = instance.data_dir();
+    uniji_config::create_private_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir.join(uniji_server::devices::DEVICES_FILE))
+}
+
+/// The `wss://` address the daemon's tunnel answers at, for `uniji pair` with no address.
+///
+/// # Errors
+///
+/// When the daemon has not brought the tunnel up yet, or the file cannot be read.
+pub fn tunnel_address(address_file: &Path) -> Result<String> {
+    match std::fs::read_to_string(address_file) {
+        Ok(address) if !address.trim().is_empty() => Ok(address.trim().to_owned()),
+        Ok(_) => bail!("{} is empty", address_file.display()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => bail!(
+            "the daemon has not brought its tunnel up yet; is it running with `opentunnel.on` set? \
+             Its log says why"
+        ),
+        Err(err) => Err(err).with_context(|| format!("reading {}", address_file.display())),
+    }
 }

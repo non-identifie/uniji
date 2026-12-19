@@ -2,12 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::File;
-use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::store::{Store, StoreError};
 
 pub(crate) const CREDENTIALS_FILE: &str = "credentials.json";
 const LOCK_FILE: &str = "credentials.lock";
@@ -48,49 +47,26 @@ impl fmt::Debug for Credential {
     }
 }
 
-/// A credentials file that cannot be read, written or understood.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum CredentialsError {
-    /// Reading, creating or writing the file or its directory failed.
-    #[error("{action} {path}: {source}")]
-    Io {
-        /// What was being done: `reading`, `creating`, `opening`, `locking`, `writing` or `replacing`.
-        action: &'static str,
-        /// The file or directory involved.
-        path: PathBuf,
-        /// The underlying error.
-        #[source]
-        source: std::io::Error,
-    },
-    /// The file is not a JSON object of credentials.
-    #[error("{path} is not a credentials file: {detail}")]
-    Malformed {
-        /// The credentials file.
-        path: PathBuf,
-        /// What the parser reported.
-        detail: String,
-    },
-}
-
 /// `credentials.json`: mode `0600`, every write under an exclusive lock on
 /// `credentials.lock` beside it and replaced by rename.
 #[derive(Debug, Clone)]
 pub struct CredentialStore {
-    path: PathBuf,
+    store: Store<BTreeMap<String, Credential>>,
 }
 
 impl CredentialStore {
     /// The store kept in the file at `path`; nothing is read or created yet.
     #[must_use]
     pub fn at(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            store: Store::at(path.into(), LOCK_FILE, "credentials"),
+        }
     }
 
     /// The credentials file.
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        self.store.path()
     }
 
     /// Every credential, by backend id; none when the file is absent.
@@ -98,16 +74,8 @@ impl CredentialStore {
     /// # Errors
     ///
     /// Fails when the file exists and cannot be read, or is not a credentials file.
-    pub fn all(&self) -> Result<BTreeMap<String, Credential>, CredentialsError> {
-        let source = match std::fs::read(&self.path) {
-            Ok(source) => source,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-            Err(source) => return Err(io("reading", &self.path, source)),
-        };
-        serde_json::from_slice(&source).map_err(|err| CredentialsError::Malformed {
-            path: self.path.clone(),
-            detail: err.to_string(),
-        })
+    pub fn all(&self) -> Result<BTreeMap<String, Credential>, StoreError> {
+        self.store.all()
     }
 
     /// The credential held for backend `id`, if any.
@@ -115,7 +83,7 @@ impl CredentialStore {
     /// # Errors
     ///
     /// Fails as [`Self::all`] does.
-    pub fn get(&self, id: &str) -> Result<Option<Credential>, CredentialsError> {
+    pub fn get(&self, id: &str) -> Result<Option<Credential>, StoreError> {
         Ok(self.all()?.remove(id))
     }
 
@@ -125,12 +93,13 @@ impl CredentialStore {
     ///
     /// Fails when the directory, the lock or the file cannot be created or
     /// written, or the existing file is not a credentials file.
-    pub fn set(&self, id: &str, credential: Credential) -> Result<(), CredentialsError> {
-        self.update(|all| {
-            all.insert(id.to_string(), credential);
-            true
-        })
-        .map(drop)
+    pub fn set(&self, id: &str, credential: Credential) -> Result<(), StoreError> {
+        self.store
+            .update(|all| {
+                all.insert(id.to_string(), credential);
+                true
+            })
+            .map(drop)
     }
 
     /// Forgets the credential held for backend `id`; whether there was one.
@@ -138,63 +107,8 @@ impl CredentialStore {
     /// # Errors
     ///
     /// Fails as [`Self::set`] does.
-    pub fn remove(&self, id: &str) -> Result<bool, CredentialsError> {
-        self.update(|all| all.remove(id).is_some())
-    }
-
-    fn update(
-        &self,
-        change: impl FnOnce(&mut BTreeMap<String, Credential>) -> bool,
-    ) -> Result<bool, CredentialsError> {
-        if let Some(dir) = self.path.parent() {
-            crate::create_private_dir(dir).map_err(|source| io("creating", dir, source))?;
-        }
-        let _lock = self.lock()?;
-        let mut all = self.all()?;
-        let changed = change(&mut all);
-        if changed {
-            self.write(&all)?;
-        }
-        Ok(changed)
-    }
-
-    fn lock(&self) -> Result<File, CredentialsError> {
-        let path = self.path.with_file_name(LOCK_FILE);
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|source| io("opening", &path, source))?;
-        file.lock().map_err(|source| io("locking", &path, source))?;
-        Ok(file)
-    }
-
-    fn write(&self, all: &BTreeMap<String, Credential>) -> Result<(), CredentialsError> {
-        let staged = self.path.with_extension("writing");
-        let _ = std::fs::remove_file(&staged);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&staged)
-            .map_err(|source| io("creating", &staged, source))?;
-        let json = serde_json::to_vec_pretty(all).map_err(|err| CredentialsError::Malformed {
-            path: self.path.clone(),
-            detail: err.to_string(),
-        })?;
-        file.write_all(&json)
-            .map_err(|source| io("writing", &staged, source))?;
-        std::fs::rename(&staged, &self.path).map_err(|source| io("replacing", &self.path, source))
-    }
-}
-
-fn io(action: &'static str, path: &Path, source: std::io::Error) -> CredentialsError {
-    CredentialsError::Io {
-        action,
-        path: path.to_path_buf(),
-        source,
+    pub fn remove(&self, id: &str) -> Result<bool, StoreError> {
+        self.store.update(|all| all.remove(id).is_some())
     }
 }
 
@@ -243,7 +157,7 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         let lock = std::fs::metadata(dir.path().join(LOCK_FILE)).expect("stat");
         assert_eq!(lock.permissions().mode() & 0o777, 0o600);
-        assert!(!store.path().with_extension("writing").exists());
+        assert!(!store.store.staged_path().exists());
     }
 
     #[test]
@@ -299,6 +213,16 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&written).expect("json"),
             file
         );
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_held_credentials_whatever_the_file_is_named() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = CredentialStore::at(dir.path().join("credentials.writing"));
+        store.set("work", token("old")).expect("sets");
+        std::fs::create_dir(store.store.staged_path()).expect("blocks staging");
+        store.set("work", token("new")).expect_err("staging fails");
+        assert_eq!(store.get("work").expect("reads"), Some(token("old")));
     }
 
     #[test]

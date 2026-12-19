@@ -383,6 +383,31 @@ async fn a_both_rewind_forks_and_restores_the_files() {
 }
 
 #[tokio::test]
+async fn a_both_rewind_whose_record_does_not_land_puts_the_files_back() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut fixture = fixture();
+    let sessions_dir = fixture.state.sessions_dir.clone();
+    std::fs::create_dir_all(&sessions_dir).expect("the sessions dir");
+    let (session, tree) = new_session(&fixture, true).await;
+    prompt(&fixture.state, &session, "one").await;
+    write(&tree, "a", "before two");
+    let second = prompt(&fixture.state, &session, "two").await;
+    write(&tree, "a", "after two");
+    let file = sessions_dir.join(uniji_daemon::session_file::transcript_file_name(&session));
+    let mode = std::fs::metadata(&file).expect("persisted").permissions();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).expect("chmod");
+
+    let refused = rewind(&fixture.state, &session, &second, RewindMode::Both).await;
+
+    std::fs::set_permissions(&file, mode).expect("chmod back");
+    refused.expect_err("an unrecorded rewind is refused");
+    assert!(!replaced(&mut fixture.events, &session));
+    assert_eq!(prompts(&fixture.state, &session).await, ["one", "two"]);
+    assert_eq!(read(&tree, "a").as_deref(), Some("after two"));
+}
+
+#[tokio::test]
 async fn a_both_rewind_with_no_checkpoint_is_refused_before_forking() {
     let fixture = fixture();
     let (session, tree) = new_session(&fixture, true).await;
@@ -516,4 +541,37 @@ async fn a_files_rewind_to_a_prompt_a_conversation_rewind_dropped_is_refused() {
 
     assert_eq!(error.code, error_code::INVALID_PARAMS);
     assert_eq!(read(&tree, "a").as_deref(), Some("after the rewind"));
+}
+
+#[tokio::test]
+async fn a_rewind_of_both_forks_even_at_an_agent_cursor() {
+    let log = ForkLog::with_cursors();
+    let fixture = fixture_with(log.clone());
+    let (session, dir) = new_session(&fixture, true).await;
+    prompt(&fixture.state, &session, "one").await;
+    let second = prompt(&fixture.state, &session, "two").await;
+    write(&dir, "late.txt", "late");
+
+    let cursors = opened(&fixture.state, &session).await.cursors;
+    assert_eq!(
+        cursors[1],
+        uniji_protocol::session::prompt_cursor(
+            &second,
+            true,
+            &[
+                RewindMode::Conversation,
+                RewindMode::Files,
+                RewindMode::Both
+            ]
+        ),
+        "a prompt with a checkpoint takes its files back too"
+    );
+
+    rewind(&fixture.state, &session, &second, RewindMode::Both)
+        .await
+        .expect("rewinds");
+
+    assert_eq!(log.rewinds(), []);
+    assert_eq!(log.forks().len(), 1);
+    assert_eq!(read(&dir, "late.txt"), None);
 }

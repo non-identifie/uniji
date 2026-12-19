@@ -7,8 +7,8 @@ use uniji_protocol::session::{ForkHistory, RewindCapability, RewindDuringTurn, R
 
 use crate::composer::{Draft, Said};
 use crate::keymap::{self, Action};
+use crate::rows::Kind;
 use crate::shell::{Request, Shell};
-use crate::transcript::Kind;
 
 /// What a fork carries of its source, the most faithful kind its session grants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,10 +277,7 @@ impl Shell {
         }
         let rewind = row.info.uniji.capabilities.rewind.as_ref();
         let kept = if row.last_known {
-            Some(format!(
-                "{} is not reached: send once it is",
-                session.backend
-            ))
+            Some(crate::sessions::unreached_words(&self.reading.down, row))
         } else if !matches!(stage.act, Act::Rewind { .. }) {
             None
         } else if rewind.is_some_and(|rewind| turn_refuses(row, rewind)) {
@@ -694,7 +691,7 @@ mod tests {
             }),
         );
         let prompts: Vec<Kind> = shell
-            .rows(crate::transcript::Level::Minimal)
+            .rows(crate::rows::Level::Minimal)
             .into_iter()
             .map(|row| row.kind)
             .filter(|kind| matches!(kind, Kind::Prompt { .. }))

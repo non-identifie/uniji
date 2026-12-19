@@ -20,7 +20,7 @@ use tokio::net::unix::OwnedReadHalf;
 use uniji_daemon::adapter::{AdapterCtx, AdapterRegistry, AdapterRunner};
 use uniji_daemon::ipc;
 use uniji_daemon::state::SharedState;
-use uniji_daemon::wire::Profile;
+use uniji_protocol::daemon::Profile;
 use uniji_protocol::{
     Envelope, RequestId, ResponsePayload, RpcError, error_code,
     initialize::{Implementation, InitializeRequest, InitializeResponse},
@@ -29,7 +29,7 @@ use uniji_protocol::{
 };
 
 fn initialize_params(profile: Profile) -> InitializeRequest {
-    uniji_daemon::wire::initialize_as(Implementation::new("uniji-test", "0.0.0"), profile)
+    uniji_protocol::daemon::initialize_as(Implementation::new("uniji-test", "0.0.0"), profile)
 }
 
 /// A daemon listening on a socket inside a temp dir, with no agent behind it.
@@ -470,7 +470,7 @@ async fn shutdown_answers_even_though_serve_returning_kills_the_connection() {
     client.initialize(Profile::Client).await;
 
     let id = client
-        .request(uniji_daemon::wire::method::SHUTDOWN, Value::Null)
+        .request(uniji_protocol::daemon::method::SHUTDOWN, Value::Null)
         .await;
     let (response_id, payload) = client.next_response().await;
     assert_eq!(response_id, Some(id), "the asker gets its answer");

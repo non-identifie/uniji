@@ -1,0 +1,12 @@
+{
+  "jsonrpc": "2.0",
+  "method": "_sh.uniji/elicitation/requested",
+  "params": {
+    "sessionId": "s1",
+    "elicitationId": "s1/elicitation-1",
+    "toolCallId": "t1",
+    "mode": "url",
+    "message": "Sign in to continue",
+    "url": "https://example.com/device"
+  }
+}

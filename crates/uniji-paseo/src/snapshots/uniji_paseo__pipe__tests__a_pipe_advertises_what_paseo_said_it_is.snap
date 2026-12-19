@@ -1,0 +1,8 @@
+---
+source: crates/uniji-paseo/src/pipe.rs
+---
+{
+  "name": "paseo",
+  "version": "0.11.2",
+  "hostname": "host"
+}

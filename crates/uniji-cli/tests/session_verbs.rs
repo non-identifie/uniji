@@ -181,7 +181,7 @@ async fn start_runs_on_the_agent_in_the_directory_with_its_title_and_first_promp
     assert_eq!(row.uniji.adapter, "other");
     assert_eq!(row.title, "Worker");
     assert_eq!(row.cwd.as_deref(), Some(dir.path()));
-    assert!(uniji_daemon::wire::is_scripted(&row));
+    assert!(uniji_protocol::daemon::is_scripted(&row));
     tokio::time::timeout(SOON, async {
         while prompts.prompts().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -252,6 +252,59 @@ async fn start_reads_a_relative_cwd_against_the_current_directory() {
 
     let started: serde_json::Value = serde_json::from_slice(&out).expect("json");
     assert_eq!(started["cwd"], serde_json::json!(dir.path().join("repo")));
+}
+
+#[tokio::test]
+async fn a_session_verb_run_as_a_call_refuses_config_it_would_not_read() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let instance = uniji_config::Instance::at(dir.path().to_path_buf());
+    let context = uniji_cli::SessionContext {
+        instance: &instance,
+        wanted: None,
+        env: &outside,
+        cwd: dir.path(),
+    };
+
+    let error = uniji_cli::run_session_argv(
+        [
+            "uniji",
+            "session",
+            "list",
+            "--config",
+            "agents.default=\"x\"",
+        ],
+        &context,
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("refused");
+
+    assert!(error.to_string().contains("--config"), "{error:#}");
+    assert_eq!(code_of(&error), 2);
+}
+
+#[tokio::test]
+async fn start_takes_the_running_daemon_whatever_agents_this_command_would_declare() {
+    let daemon = common::start_daemon(plain(None)).await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut elsewhere = daemon.wanted.clone();
+    elsewhere.adapters[0].command = "another-command".to_string();
+
+    session::start(
+        &daemon.instance,
+        &elsewhere,
+        StartRequest {
+            cwd: dir.path().to_path_buf(),
+            ..StartRequest::default()
+        },
+        &outside,
+        true,
+        &mut Vec::new(),
+    )
+    .await
+    .expect("the daemon's agents are its own to declare");
+
+    assert_eq!(daemon.session_ids().await.len(), 1);
 }
 
 #[tokio::test]
@@ -595,7 +648,7 @@ async fn show_inside_a_session_reports_it_and_outside_refuses_an_omitted_id() {
         .expect("shown");
     let shown: SessionInfo = serde_json::from_slice(&out).expect("the wire's row");
     assert_eq!(shown.id, id);
-    assert!(uniji_daemon::wire::is_scripted(&shown));
+    assert!(uniji_protocol::daemon::is_scripted(&shown));
 
     let mut out = Vec::new();
     session::show(&socket, &Which::Calling, &inside(&row), false, &mut out)

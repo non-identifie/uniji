@@ -5,8 +5,8 @@ use std::path::Path;
 use uniji_protocol::envelope::RpcError;
 use uniji_protocol::session::ListSessionsRequest;
 
-/// ACP requires a session's `cwd` absolute; any server refuses one that is
-/// not before its backend is asked.
+/// ACP requires a session's `cwd` absolute. The connection loop does not check it: each
+/// [`Backend`](crate::backend::Backend) refuses one that is not before asking what it fronts.
 ///
 /// # Errors
 ///

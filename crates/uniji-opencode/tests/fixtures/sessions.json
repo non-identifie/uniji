@@ -1,0 +1,56 @@
+{
+  "provenance": "Hand-written from packages/protocol/openapi.json at v2.2.6 (dc2ffcf8bf): Session.Info and SessionsResponse. Not recorded from a running server.",
+  "pages": [
+    [
+      {
+        "id": "ses_01JCAAAAAAAAAAAAAAAAAAAAAA",
+        "projectID": "prj_app",
+        "agent": "build",
+        "cost": 0.42,
+        "tokens": {"input": 1200, "output": 340},
+        "title": "Fix the parser",
+        "time": {"created": 1762600000000, "updated": 1762600500000, "idle": 1762600500000},
+        "location": {"directory": "/Users/demo/Code/app"}
+      },
+      {
+        "id": "ses_01JCBBBBBBBBBBBBBBBBBBBBBB",
+        "parentID": "ses_01JCAAAAAAAAAAAAAAAAAAAAAA",
+        "projectID": "prj_app",
+        "cost": 0,
+        "tokens": {"input": 10, "output": 5},
+        "title": "Explore the lexer (subagent)",
+        "time": {"created": 1762600100000, "updated": 1762600200000},
+        "location": {"directory": "/Users/demo/Code/app"}
+      }
+    ],
+    [
+      {
+        "id": "ses_01JCCCCCCCCCCCCCCCCCCCCCCC",
+        "projectID": "prj_site",
+        "cost": 1.5,
+        "tokens": {"input": 9000, "output": 2100},
+        "title": "Move the docs",
+        "time": {"created": 1762500000000, "updated": 1762550000000},
+        "location": {"directory": "/Users/demo/Code/site"}
+      },
+      {
+        "id": "ses_01JCDDDDDDDDDDDDDDDDDDDDDD",
+        "projectID": "prj_site",
+        "cost": 0.1,
+        "tokens": {"input": 100, "output": 20},
+        "time": {"created": 1762400000000, "updated": 1762400100000, "archived": 1762450000000},
+        "location": {"directory": "/Users/demo/Code/site"}
+      }
+    ],
+    [
+      {
+        "id": "ses_01JCEEEEEEEEEEEEEEEEEEEEEE",
+        "projectID": "prj_notes",
+        "cost": 0,
+        "tokens": {"input": 0, "output": 0},
+        "time": {"created": 1762700000000, "updated": 1762700000000},
+        "location": {"directory": "/Users/demo/notes"}
+      }
+    ]
+  ]
+}

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use uniji_protocol::account::{
     Account, AccountChangedNotification, AccountListResponse, AccountRemovedNotification,
+    AccountReport, UsageWindow,
 };
 use uniji_protocol::event::Event;
 use uniji_protocol::initialize::SubscriptionsCapability;
@@ -46,7 +47,10 @@ impl Accounts {
 
     /// Retains `account`, pushing a numbered change to `out` only when it differs from the
     /// one held.
-    pub fn update(&mut self, account: Account, out: &mut Vec<Emitted>) {
+    pub fn update(&mut self, mut account: Account, out: &mut Vec<Emitted>) {
+        if let AccountReport::Available { windows, .. } = &mut account.report {
+            put_in_reading_order(windows);
+        }
         if self.retained.get(&account.account_id) == Some(&account) {
             return;
         }
@@ -68,6 +72,40 @@ impl Accounts {
             seq: self.seq,
         }
     }
+}
+
+/// Shortest first, then the whole account before its parts, then by name: never the source's
+/// order, which can change or say nothing.
+fn put_in_reading_order(windows: &mut [UsageWindow]) {
+    windows.sort_by_cached_key(|window| {
+        let length = window.duration.filter(|duration| *duration > 0);
+        (
+            length.unwrap_or(u64::MAX),
+            !covers_the_account(&window.label),
+            window.label.to_lowercase(),
+            window.id.clone(),
+        )
+    });
+}
+
+/// Whether `label` names a period and no model or part, as `Weekly` and `5-hour` do.
+fn covers_the_account(label: &str) -> bool {
+    const PERIOD_WORDS: [&str; 22] = [
+        "session", "minute", "minutes", "hour", "hours", "hourly", "day", "days", "daily", "week",
+        "weeks", "weekly", "month", "months", "monthly", "year", "yearly", "total", "usage",
+        "limit", "all", "models",
+    ];
+    let label = label.to_lowercase();
+    let mut words = label
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .peekable();
+    words.peek().is_some()
+        && words.all(|word| {
+            let unit = word.trim_start_matches(|c: char| c.is_ascii_digit());
+            let counted = unit.len() < word.len() && ["", "m", "h", "d", "w"].contains(&unit);
+            counted || PERIOD_WORDS.contains(&word)
+        })
 }
 
 /// What one connection hears of the `accounts` topic: nothing until it subscribes.
@@ -113,6 +151,103 @@ mod tests {
             "observedAt": observed_at, "report": {"status": "error", "message": "x"}
         }))
         .expect("an account")
+    }
+
+    fn served(windows: &[(&str, Option<u64>)]) -> Vec<String> {
+        let windows: Vec<_> = windows
+            .iter()
+            .map(|(label, duration)| {
+                json!({"id": label, "label": label, "primary": true, "duration": duration,
+                       "level": "unknown"})
+            })
+            .collect();
+        let account = serde_json::from_value(json!({
+            "accountId": "a", "provider": "p", "providerName": "P", "agents": [],
+            "observedAt": 1,
+            "report": {"status": "available", "windows": windows, "balances": []}
+        }))
+        .expect("an account");
+        let mut accounts = Accounts::default();
+        accounts.update(account, &mut Vec::new());
+        match &accounts.list().accounts[0].report {
+            AccountReport::Available { windows, .. } => {
+                windows.iter().map(|window| window.label.clone()).collect()
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn windows_are_served_in_one_order_whatever_the_source_sent() {
+        let week = Some(604_800_000);
+        let month = Some(2_678_400_000);
+        let mut sent = [
+            ("Api usage", month),
+            ("Requests", None),
+            ("Fable", week),
+            ("Total usage", month),
+            ("Weekly · Opus", week),
+            ("Weekly", week),
+            ("Session", Some(18_000_000)),
+            ("Auto usage", month),
+        ];
+        let expected = [
+            "Session",
+            "Weekly",
+            "Fable",
+            "Weekly · Opus",
+            "Total usage",
+            "Api usage",
+            "Auto usage",
+            "Requests",
+        ];
+        assert_eq!(served(&sent), expected);
+        sent.reverse();
+        assert_eq!(served(&sent), expected);
+    }
+
+    #[test]
+    fn a_label_of_period_words_alone_covers_the_account() {
+        for label in [
+            "Weekly",
+            "5-hour",
+            "5h",
+            "7 days",
+            "Total usage",
+            "All models",
+            "SESSION",
+        ] {
+            assert!(covers_the_account(label), "{label}");
+        }
+        for label in [
+            "Fable",
+            "Weekly · Opus",
+            "Gemini session",
+            "Api usage",
+            "GPT 5",
+            "",
+        ] {
+            assert!(!covers_the_account(label), "{label}");
+        }
+    }
+
+    #[test]
+    fn a_source_that_only_reorders_its_windows_changes_nothing() {
+        let account = |labels: [&str; 2]| -> Account {
+            let windows = labels.map(|label| {
+                json!({"id": label, "label": label, "primary": true, "duration": 5, "level": "unknown"})
+            });
+            serde_json::from_value(json!({
+                "accountId": "a", "provider": "p", "providerName": "P", "agents": [],
+                "observedAt": 1,
+                "report": {"status": "available", "windows": windows, "balances": []}
+            }))
+            .expect("an account")
+        };
+        let (mut accounts, mut out) = (Accounts::default(), Vec::new());
+        accounts.replace(vec![account(["Fable", "Weekly"])], &mut out);
+        accounts.replace(vec![account(["Weekly", "Fable"])], &mut out);
+        assert_eq!(numbers(&out), [Some(1)]);
     }
 
     fn numbers(out: &[Emitted]) -> Vec<Option<Seq>> {

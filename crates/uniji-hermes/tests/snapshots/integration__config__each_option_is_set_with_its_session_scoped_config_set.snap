@@ -1,0 +1,25 @@
+---
+source: crates/uniji-hermes/tests/config.rs
+---
+[
+  {
+    "session_id": "1526605b",
+    "key": "reasoning",
+    "value": "low"
+  },
+  {
+    "session_id": "1526605b",
+    "key": "fast",
+    "value": "fast"
+  },
+  {
+    "session_id": "1526605b",
+    "key": "yolo",
+    "value": "on"
+  },
+  {
+    "session_id": "1526605b",
+    "key": "model",
+    "value": "claude-sonnet-5 --provider anthropic --session"
+  }
+]

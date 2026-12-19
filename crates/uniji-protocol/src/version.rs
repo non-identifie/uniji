@@ -9,14 +9,14 @@ use std::str::FromStr;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// A Uniji protocol version; under 0.x the minor is what breaks.
+/// A Uniji protocol version; under 0.x the minor is what peers must agree on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UnijiVersion {
     /// 0 while the protocol is a draft.
     pub major: u16,
-    /// Under 0.x, any change that breaks a peer; from 1.0.0, an addition.
+    /// Under 0.x, moved only by a deliberate cut; from 1.0.0, an addition.
     pub minor: u16,
-    /// A change no peer breaks on: a correction, or a refusal moved to another code and reason.
+    /// Any other change, a break included while the version is 0.1.
     pub patch: u16,
 }
 
@@ -37,7 +37,7 @@ impl UnijiVersion {
         self.major == 0
     }
 
-    /// The version a break of this one is cut at: the next minor under 0.x, else the next major.
+    /// The first version a peer of this one refuses: the next minor under 0.x, else the next major.
     #[must_use]
     pub const fn next_break(self) -> Self {
         if self.is_draft() {
@@ -145,7 +145,7 @@ mod tests {
     }
 
     #[test]
-    fn a_break_moves_the_minor_under_0x_and_the_major_after() {
+    fn the_next_break_is_the_next_minor_under_0x_and_the_next_major_after() {
         assert_eq!(v(0, 1, 3).next_break(), v(0, 2, 0));
         assert_eq!(v(1, 4, 2).next_break(), v(2, 0, 0));
         assert_eq!(v(0, 1, 0).common(v(0, 1, 0).next_break()), None);

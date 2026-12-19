@@ -1,0 +1,9 @@
+---
+source: crates/uniji-hermes/src/login.rs
+---
+{
+  "provider": "basic",
+  "username": "operator",
+  "password": "secret",
+  "next": ""
+}

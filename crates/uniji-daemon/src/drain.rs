@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
-use crate::host::attach::{RESUME_METHOD, TURN_ENDED_METHOD};
-use crate::hosted::{attach, remove_host_files, stop_host};
 use crate::restore::{Unsettled, settle_restored};
-use crate::state::SharedState;
+use crate::state::{SessionEntry, SharedState};
+use uniji_adapter_host::attach::{RESUME_METHOD, TURN_ENDED_METHOD};
+use uniji_adapter_host::hosted::{attach, remove_host_files, stop_host};
 
 /// How often a draining host is asked whether anything is still in flight.
 pub(crate) const DRAIN_POLL: Duration = Duration::from_secs(1);
@@ -53,7 +53,7 @@ pub(crate) fn retire(state: &Arc<SharedState>, adapter: String, generation: u64,
             let (slept, bound) = sleep_idle(&state, &adapter, generation).await;
             for session_id in &slept {
                 crate::needs_user_tool::clear(&state, session_id).await;
-                crate::ipc::publish_session_changed(&state, session_id).await;
+                crate::session_view::publish_session_changed(&state, session_id).await;
             }
             if bound == 0 {
                 break;
@@ -78,13 +78,7 @@ async fn sleep_idle(state: &SharedState, adapter: &str, generation: u64) -> (Vec
         if entry.adapter != adapter || entry.generation != generation || entry.prompt_tx.is_none() {
             continue;
         }
-        let busy = entry
-            .turn
-            .as_ref()
-            .is_some_and(crate::state::TurnControl::is_running)
-            || state.has_pending_asks(session_id)
-            || entry.async_tasks.background().is_some();
-        if busy {
+        if busy(state, session_id, entry) {
             bound += 1;
         } else {
             entry.release_binding();
@@ -92,6 +86,60 @@ async fn sleep_idle(state: &SharedState, adapter: &str, generation: u64) -> (Vec
         }
     }
     (slept, bound)
+}
+
+/// Whether `entry` has a turn, a question or background work in flight, which
+/// keeps it on the host it is bound to.
+fn busy(state: &SharedState, session_id: &str, entry: &SessionEntry) -> bool {
+    entry
+        .turn
+        .as_ref()
+        .is_some_and(crate::state::TurnControl::is_running)
+        || state.has_pending_asks(session_id)
+        || entry.async_tasks.background().is_some()
+}
+
+/// Retires the host `session_id` is bound to when its adapter was upgraded, and
+/// puts the session to sleep when it is idle on a retiring host, so the prompt
+/// about to bind it reaches a fresh one. A busy session sleeps once its work ends.
+///
+/// Called before the prompt's own admission: it waits out every prompt already
+/// admitted, whose turn is not counted until its send.
+pub(crate) async fn move_off_retiring_host(state: &Arc<SharedState>, session_id: &str) {
+    let bound_to = {
+        let sessions = state.sessions.lock().await;
+        sessions
+            .get(session_id)
+            .filter(|entry| entry.live_prompt_tx().is_some())
+            .map(|entry| {
+                (
+                    entry.adapter.clone(),
+                    entry.generation,
+                    entry.admission.clone(),
+                )
+            })
+    };
+    let Some((adapter, generation, admission)) = bound_to else {
+        return;
+    };
+    if !crate::adapter::retire_if_upgraded(state, &adapter, generation).await {
+        return;
+    }
+    let _admission = admission.write().await;
+    let slept = {
+        let mut sessions = state.sessions.lock().await;
+        sessions.get_mut(session_id).is_some_and(|entry| {
+            entry.adapter == adapter
+                && entry.generation == generation
+                && !busy(state, session_id, entry)
+                && entry.release_binding()
+        })
+    };
+    if slept {
+        let session_id = &session_id.to_string();
+        crate::needs_user_tool::clear(state, session_id).await;
+        crate::session_view::publish_session_changed(state, session_id).await;
+    }
 }
 
 /// Holds one connection to the host at `socket` until every turn it lists has
@@ -161,7 +209,7 @@ pub(crate) fn wait_out(state: &Arc<SharedState>, socket: PathBuf, turns: Unsettl
         }
         state.drains.remove(&sessions);
         for session_id in &sessions {
-            crate::ipc::publish_session_changed(&state, session_id).await;
+            crate::session_view::publish_session_changed(&state, session_id).await;
         }
     });
 }

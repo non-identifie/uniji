@@ -1,0 +1,16 @@
+---
+source: crates/uniji-hermes/tests/permission.rs
+---
+[
+  [
+    1,
+    {
+      "jsonrpc": "2.0",
+      "id": "srq-7",
+      "result": {
+        "choice": "deny",
+        "all": false
+      }
+    }
+  ]
+]

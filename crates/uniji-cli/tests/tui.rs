@@ -48,6 +48,7 @@ fn kinds() -> Vec<uniji_cli::ServerKind> {
             read_address: None,
             login: None,
             translator_dir: Some("translated"),
+            keys: &[],
         },
         uniji_cli::ServerKind::ssh(),
     ]
@@ -67,17 +68,11 @@ fn paired(ids: &[&str]) -> (tempfile::TempDir, CredentialStore) {
 }
 
 #[test]
-fn every_declared_backend_is_handed_in_and_backend_narrows() {
+fn every_declared_backend_is_handed_in() {
     let (_dir, credentials) = paired(&["desk", "den", "attic"]);
 
-    let backends = tui::backends(
-        &config(DECLARED),
-        Some("den"),
-        &credentials,
-        &translator(),
-        &kinds(),
-    )
-    .expect("reads");
+    let backends =
+        tui::backends(&config(DECLARED), &credentials, &translator(), &kinds()).expect("reads");
 
     let reached: Vec<&str> = backends
         .declared
@@ -85,11 +80,7 @@ fn every_declared_backend_is_handed_in_and_backend_narrows() {
         .iter()
         .map(|backend| backend.id.0.as_str())
         .collect();
-    assert_eq!(
-        reached,
-        ["den", "desk"],
-        "`--server` chooses nothing about what is connected to"
-    );
+    assert_eq!(reached, ["den", "desk"]);
     assert_eq!(
         backends.declared.left_out,
         [
@@ -103,40 +94,82 @@ fn every_declared_backend_is_handed_in_and_backend_narrows() {
             },
         ]
     );
-    assert_eq!(backends.narrowed_to, Some("den".into()));
     assert_eq!(backends.start_on, Some("desk".into()));
     assert!(backends.connectors.serves(&BackendKind::UNIJI));
+}
 
-    let unnarrowed = tui::backends(
-        &config(DECLARED),
-        None,
+#[test]
+fn a_session_server_the_client_cannot_reach_is_refused() {
+    let (_dir, credentials) = paired(&["desk", "attic"]);
+    let starts_on_off = DECLARED.replace("server = \"desk\"", "server = \"attic\"");
+    let error = tui::backends(
+        &config(&starts_on_off),
         &credentials,
         &translator(),
         &kinds(),
     )
-    .expect("reads");
-    assert_eq!(unnarrowed.narrowed_to, None);
+    .expect_err("refused");
+    assert!(error.to_string().contains("server attic is off"), "{error}");
 }
 
 #[test]
-fn a_named_backend_the_client_cannot_reach_is_refused() {
-    let (_dir, credentials) = paired(&["desk", "attic"]);
-    let refused = |source: &str, flag: Option<&str>| {
-        let error = tui::backends(&config(source), flag, &credentials, &translator(), &kinds())
-            .expect_err("refused");
-        format!("{error:#}")
+fn a_named_server_is_the_declared_one_before_a_host_of_that_name() {
+    let (_dir, credentials) = paired(&["desk"]);
+    let named = |named: &str| tui::named_server(&config(DECLARED), named, &credentials);
+
+    let desk = named("desk").expect("declared");
+    assert_eq!(desk.id, "desk".into());
+    assert_eq!(desk.backend.kind, BackendKind::UNIJI);
+    assert_eq!(desk.backend.address, "wss://desk.example");
+    assert_eq!(desk.credential.token.as_deref(), Some("a-device-token"));
+
+    let off = named("attic").expect_err("off");
+    assert!(off.to_string().contains("server attic is off"), "{off}");
+    let unpaired = named("cellar").expect_err("no credential");
+    assert!(
+        unpaired.to_string().contains("uniji server add"),
+        "{unpaired}"
+    );
+}
+
+#[test]
+fn a_named_server_that_is_not_declared_is_an_ssh_host() {
+    let (_dir, credentials) = paired(&[]);
+    for host in ["ssh://user@host:2222", "user@host", "server"] {
+        let server = tui::named_server(&config(DECLARED), host, &credentials).expect("a host");
+        assert_eq!(server.id, host.into());
+        assert_eq!(server.backend.kind, BackendKind::SSH);
+        assert_eq!(server.backend.address, host);
+        assert_eq!(server.credential, Credential::default());
+    }
+}
+
+#[test]
+fn a_named_server_ssh_could_not_take_is_refused() {
+    let (_dir, credentials) = paired(&[]);
+    let refused = |named: &str| {
+        tui::named_server(&config(DECLARED), named, &credentials)
+            .expect_err("refused")
+            .to_string()
     };
 
-    let undeclared = refused(DECLARED, Some("nowhere"));
-    assert!(undeclared.contains("no server nowhere"), "{undeclared}");
-    let off = refused(DECLARED, Some("attic"));
-    assert!(off.contains("server attic is off"), "{off}");
-    let unpaired = refused(DECLARED, Some("cellar"));
-    assert!(unpaired.contains("uniji server add"), "{unpaired}");
-
-    let starts_on_off = DECLARED.replace("server = \"desk\"", "server = \"attic\"");
-    let off = refused(&starts_on_off, None);
-    assert!(off.contains("server attic is off"), "{off}");
+    for address in [
+        "wss://server.example",
+        "ws://127.0.0.1:8450",
+        "https://server",
+        "SSH://server",
+    ] {
+        let said = refused(address);
+        assert!(said.contains("uniji server add"), "{said}");
+        assert!(said.contains("ssh://"), "{said}");
+    }
+    for option in ["-oProxyCommand=touch /tmp/x", "", " "] {
+        assert!(refused(option).contains("names no host"), "{option:?}");
+    }
+    assert!(refused("local").contains("this instance's own daemon"));
+    let declared_local = config("[servers.local]\nkind = \"ssh\"\naddress = \"server\"\n");
+    let taken = tui::named_server(&declared_local, "local", &credentials).expect_err("reserved");
+    assert!(taken.to_string().contains("another id"), "{taken}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -159,8 +192,7 @@ async fn a_declared_translator_backend_fails_at_connect_naming_the_translator() 
         ..Credential::default()
     };
     credentials.set("desk", secret).expect("kept");
-    let backends =
-        tui::backends(&declared, None, &credentials, &translator(), &kinds()).expect("reads");
+    let backends = tui::backends(&declared, &credentials, &translator(), &kinds()).expect("reads");
     assert!(
         backends
             .connectors

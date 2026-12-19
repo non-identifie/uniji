@@ -1,6 +1,6 @@
 [package]
 name = "uniji-client"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -15,7 +15,9 @@ include = ["src/**/*.rs", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
 [dependencies]
 anyhow = { workspace = true }
 futures = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
+tracing = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "time", "sync", "process"] }
 tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-webpki-roots"] }
 uniji-config = { workspace = true }
@@ -24,6 +26,7 @@ uniji-protocol = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "test-util"] }
+tracing-subscriber = { workspace = true }
 uniji-daemon = { workspace = true, features = ["testing"] }
 
 [lints.rust]

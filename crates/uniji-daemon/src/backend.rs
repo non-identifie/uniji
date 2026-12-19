@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use uniji_protocol::account::AccountListResponse;
+use uniji_protocol::auth::{AgentAuthStatusRequest, AgentLoginRequest, AgentLogoutRequest};
 use uniji_protocol::directory::ListDirectoryRequest;
 use uniji_protocol::elicitation::RespondElicitationRequest;
 use uniji_protocol::file::{FetchFileRequest, UploadFileRequest};
@@ -36,14 +37,14 @@ use uniji_server::backend::{
 };
 use uniji_server::devices::DeviceId;
 use uniji_server::questions::Pending;
-use uniji_server::serve::Origin;
+use uniji_server::serve::{Origin, RequestAsks};
 use uniji_server::snapshot::SnapshotHold;
 use uniji_server::submissions::Submissions;
 
 use crate::extension::Peer;
 use crate::ipc;
 use crate::state::{ConnectionLease, SharedState};
-use crate::wire::{self, DaemonRequest, Profile};
+use uniji_protocol::daemon::{self, DaemonRequest, Profile};
 
 /// The daemon behind one listener's connections.
 pub(crate) struct DaemonBackend {
@@ -110,9 +111,9 @@ fn locked<T>(held: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     held.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn subscribes_to_accounts(params: &Value) -> bool {
+fn subscribes_to_sign_ins(params: &Value) -> bool {
     serde_json::from_value::<SubscribeRequest>(params.clone())
-        .is_ok_and(|request| request.topic == Topic::Accounts)
+        .is_ok_and(|request| matches!(request.topic, Topic::Accounts | Topic::Auth))
 }
 
 fn canonical_cwd() -> Option<String> {
@@ -123,6 +124,9 @@ fn canonical_cwd() -> Option<String> {
 }
 
 impl Backend for DaemonBackend {
+    const NAME: &str = "Uniji";
+    const KIND: &str = "uniji";
+
     type Client = DaemonClient;
 
     fn implementation(&self) -> Implementation {
@@ -134,7 +138,7 @@ impl Backend for DaemonBackend {
     }
 
     fn adapters(&self) -> impl Future<Output = Vec<AdvertisedAgent>> + Send {
-        ready(self.state.adapter_specs.clone())
+        ready(self.state.adapter_specs())
     }
 
     fn advertises_accounts(&self) -> bool {
@@ -150,11 +154,15 @@ impl Backend for DaemonBackend {
     }
 
     fn topics(&self) -> Vec<Topic> {
-        vec![Topic::Sessions]
+        vec![Topic::Sessions, Topic::Auth]
     }
 
     fn topic_seq(&self, topic: &Topic) -> Option<uniji_protocol::sequence::Seq> {
-        (*topic == Topic::Sessions).then(|| self.state.session_list_seq())
+        match topic {
+            Topic::Sessions => Some(self.state.session_list_seq()),
+            Topic::Auth => Some(self.state.auth_seq()),
+            _ => None,
+        }
     }
 
     fn root_of(&self, session_id: &str) -> Option<String> {
@@ -213,13 +221,13 @@ impl Backend for DaemonBackend {
         if self.state.extensions.owner(method).is_some() {
             return Ok(());
         }
-        if !wire::granted(client.profile, method) {
-            return Err(wire::withheld(method));
+        if !daemon::granted(client.profile, method) {
+            return Err(daemon::withheld(method));
         }
         let only_a_client = method == notification::CLIENT_PRESENCE
-            || (method == method::SUBSCRIBE && subscribes_to_accounts(params));
+            || (method == method::SUBSCRIBE && subscribes_to_sign_ins(params));
         if only_a_client && client.profile != Profile::Client {
-            return Err(wire::refused_to(client.profile, method));
+            return Err(daemon::refused_to(client.profile, method));
         }
         Ok(())
     }
@@ -238,7 +246,7 @@ impl Backend for DaemonBackend {
         method: &str,
         succeeded: bool,
     ) -> Option<impl Future<Output = ()> + Send> {
-        let shutdown = succeeded && method == wire::method::SHUTDOWN;
+        let shutdown = succeeded && method == daemon::method::SHUTDOWN;
         let follow_ups = std::mem::take(&mut *locked(&client.follow_ups));
         (shutdown || !follow_ups.is_empty()).then_some(async move {
             for envelope in follow_ups {
@@ -266,11 +274,11 @@ impl Backend for DaemonBackend {
     }
 
     async fn replay(&self, session_id: &str) -> Result<Replayed, RpcError> {
-        ipc::history(session_id, &self.state).await
+        crate::resume_replay::history(session_id, &self.state).await
     }
 
     async fn current_state(&self, session_id: &str) -> Result<History, RpcError> {
-        ipc::current_state(session_id, &self.state).await
+        crate::resume_replay::current_state(session_id, &self.state).await
     }
 
     async fn known_session(&self, session_id: &str) -> Result<(), RpcError> {
@@ -414,6 +422,18 @@ impl Backend for DaemonBackend {
         self.request(ClientRequest::SetMark(params))
     }
 
+    fn auth_status(&self, params: AgentAuthStatusRequest) -> impl Future<Output = Reply> + Send {
+        self.request(ClientRequest::AuthStatus(params))
+    }
+
+    async fn auth_login(&self, params: AgentLoginRequest, asks: RequestAsks) -> Reply {
+        ipc::encode_result(&crate::agent_auth::log_in(&self.state, params, asks).await?)
+    }
+
+    fn auth_logout(&self, params: AgentLogoutRequest) -> impl Future<Output = Reply> + Send {
+        self.request(ClientRequest::AuthLogout(params))
+    }
+
     fn archive(&self, params: ArchiveSessionRequest) -> impl Future<Output = Reply> + Send {
         self.request(ClientRequest::Archive(params))
     }
@@ -429,7 +449,7 @@ impl Backend for DaemonBackend {
             locked(&client.follow_ups).extend(reply.follow_ups);
             return Ok(reply.result);
         }
-        if wire::owns(method) {
+        if daemon::owns(method) {
             let request = DaemonRequest::decode(method, params)?;
             return ipc::handle_daemon_request(request, &self.state).await;
         }

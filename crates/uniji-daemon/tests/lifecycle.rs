@@ -532,6 +532,33 @@ async fn a_deleted_session_is_gone_and_announced() {
 }
 
 #[tokio::test]
+async fn a_delete_whose_file_stays_is_refused_and_keeps_the_session() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (state, _events) = daemon_at(dir.path().to_path_buf());
+    let session_id = new_session(&state).await;
+    close(&state, &session_id).await.expect("closes");
+    let mode = std::fs::metadata(dir.path())
+        .expect("the dir")
+        .permissions();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).expect("chmod");
+
+    let refused = delete(&state, &session_id).await;
+
+    std::fs::set_permissions(dir.path(), mode).expect("chmod back");
+    refused.expect_err("a file left behind would restore the session");
+    assert_eq!(
+        listed(&state, SessionArchiveFilter::Include).await,
+        std::slice::from_ref(&session_id)
+    );
+    delete(&state, &session_id)
+        .await
+        .expect("deletes once it can");
+    assert_eq!(listed(&state, SessionArchiveFilter::Include).await, NONE);
+}
+
+#[tokio::test]
 async fn deleting_a_bound_session_closes_it_first() {
     let log = LifecycleLog::new();
     let (state, _events) = harness(vec![(

@@ -3,7 +3,7 @@
   "method": "_sh.uniji/elicitation/requested",
   "params": {
     "sessionId": "s1",
-    "elicitationId": "elicitation-1",
+    "elicitationId": "s1/elicitation-1",
     "toolCallId": "t1",
     "mode": "form",
     "message": "A few questions",

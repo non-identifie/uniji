@@ -1,0 +1,58 @@
+---
+source: crates/uniji-paseo/src/map.rs
+---
+{
+  "behavior": "allow",
+  "updatedInput": {
+    "questions": [
+      {
+        "question": "Which store should back the cache?",
+        "header": "Store",
+        "options": [
+          {
+            "label": "Postgres",
+            "description": "Shared"
+          },
+          {
+            "label": "SQLite"
+          }
+        ],
+        "multiSelect": false,
+        "allowOther": true
+      },
+      {
+        "question": "Which targets ship first?",
+        "header": "Targets",
+        "options": [
+          {
+            "label": "iOS"
+          },
+          {
+            "label": "macOS, iPadOS"
+          },
+          {
+            "label": "watchOS"
+          }
+        ],
+        "multiSelect": true,
+        "allowOther": true
+      },
+      {
+        "question": "Anything else?",
+        "header": "Note",
+        "options": [
+          {
+            "label": "No"
+          }
+        ],
+        "multiSelect": false,
+        "allowOther": true
+      }
+    ],
+    "answers": {
+      "Store": "DuckDB",
+      "Targets": "iOS, macOS, iPadOS",
+      "Note": "No"
+    }
+  }
+}

@@ -8,7 +8,7 @@ use rustix::process::Signal;
 use uniji_protocol::RpcError;
 use uniji_protocol::entry::{EntryBody, SessionFailure};
 
-use crate::host::attach::HostExit;
+use uniji_adapter_host::attach::HostExit;
 
 const STDERR_LINES: usize = 20;
 const STDERR_CHARS: usize = 2000;
@@ -74,6 +74,7 @@ pub(crate) fn turn_failure(headline: &str, stderr: Option<&str>) -> (EntryBody, 
             reason: None,
             details: Some(stderr.to_string()),
             actions: Vec::new(),
+            resets_at: None,
         };
         error.data = Some(serde_json::json!({ crate::air_failure::ERROR_DATA_KEY: failure }));
         if let EntryBody::Error(body) = &mut recorded {

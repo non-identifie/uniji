@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `Backend::NAME` and `Backend::KIND` are required (**breaking**). With the implementation's
+  name as id they make `Backend::identity`, which the handshake lists under
+  `sh.uniji/backends` and names on every agent.
+  `features::check_backend` checks both against a connected server.
+- `air::prompt_suggestions` reads the texts of a `promptSuggestions` payload, or `None` when
+  the payload is not that list.
 - A pushed `_sh.uniji/session/changed` keeps the turn state its row was built with:
   `state::for_uniji_client` is gone, and `StateFollower` derives no `state_update` from a row
   that states no `state` (**breaking**).

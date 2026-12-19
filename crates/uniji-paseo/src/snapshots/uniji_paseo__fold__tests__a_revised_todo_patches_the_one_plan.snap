@@ -1,0 +1,19 @@
+---
+source: crates/uniji-paseo/src/fold.rs
+---
+{
+  "type": "items",
+  "planId": "plan-1",
+  "entries": [
+    {
+      "content": "a",
+      "priority": "medium",
+      "status": "completed"
+    },
+    {
+      "content": "b",
+      "priority": "medium",
+      "status": "in_progress"
+    }
+  ]
+}

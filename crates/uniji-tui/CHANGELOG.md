@@ -14,6 +14,11 @@
 - `keymap::KEYMAP`: the one table of chords, provisional, each a shortcut to an
   `Action` the palette lists by name. The footer hints only the chords the
   terminal can send.
+- `Client::reaching_only` reaches one server and no local daemon, and `run` takes the future
+  that connects its `Client`. `Backends::narrowed_to` and `Reading::narrowed` are gone
+  (**breaking**).
+- A local daemon running other agents than the configuration declares is reached, and the list
+  says so: `Reading::unapplied`.
 - `Client`: a shell and the merge of the backends it reads, which so far holds
   the local daemon alone, as `LOCAL`. `Client::changed` returns once the merge
   has changed.

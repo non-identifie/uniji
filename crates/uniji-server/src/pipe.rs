@@ -1,5 +1,6 @@
 //! The Uniji protocol over a pair of channels, for a client in the same process.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -193,21 +194,43 @@ pub fn serve<B: Backend>(backend: Arc<B>) -> Pipe {
 /// # Errors
 ///
 /// When the translator closes the pipe for a reason, which the error carries, or
-/// either stream fails. The client closing `reader` ends it in order.
+/// either stream fails. The client closing `reader` ends it in order, once the requests it
+/// sent are answered or ten seconds have passed.
 pub async fn relay_lines(
     mut pipe: Pipe,
     reader: impl AsyncRead + Unpin + Send,
     mut writer: impl AsyncWrite + Unpin + Send,
 ) -> Result<()> {
     let mut lines = ByteLines::new(reader);
+    let mut unanswered = HashSet::new();
+    let mut reading = true;
+    let gone = tokio::time::sleep(ANSWERED_WITHIN);
+    tokio::pin!(gone);
     loop {
+        if !reading && unanswered.is_empty() {
+            return Ok(());
+        }
         tokio::select! {
-            line = lines.next_line() => {
-                let Some(line) = line? else { return Ok(()) };
-                pipe.send(String::from_utf8_lossy(&line).into_owned())?;
+            line = lines.next_line(), if reading => {
+                let Some(line) = line? else {
+                    reading = false;
+                    gone.as_mut().reset(tokio::time::Instant::now() + ANSWERED_WITHIN);
+                    continue;
+                };
+                let line = String::from_utf8_lossy(&line).into_owned();
+                if let Some((id, true)) = id_of(&line) {
+                    unanswered.insert(id);
+                }
+                pipe.send(line)?;
             }
+            () = &mut gone, if !reading => return Ok(()),
             delivery = pipe.next() => match delivery {
                 Delivery::Frame(mut frame) => {
+                    if !unanswered.is_empty()
+                        && let Some((id, false)) = id_of(&frame)
+                    {
+                        unanswered.remove(&id);
+                    }
                     frame.push('\n');
                     writer.write_all(frame.as_bytes()).await?;
                     writer.flush().await?;
@@ -217,6 +240,21 @@ pub async fn relay_lines(
             },
         }
     }
+}
+
+/// How long a client that closed its end is still answered: a prompt it sent last has to
+/// reach the backend.
+const ANSWERED_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The id `frame` carries, as JSON, and whether it is a request's rather than an answer's.
+fn id_of(frame: &str) -> Option<(String, bool)> {
+    #[derive(serde::Deserialize)]
+    struct Framed {
+        id: Option<serde_json::Value>,
+        method: Option<serde::de::IgnoredAny>,
+    }
+    let framed: Framed = serde_json::from_str(frame).ok()?;
+    Some((framed.id?.to_string(), framed.method.is_some()))
 }
 
 /// The lines a [`Pipe`]'s client sends, as the translator reads them.
@@ -295,6 +333,28 @@ mod tests {
         assert_eq!(heard.next_line().await.unwrap().as_deref(), Some("b"));
         drop(client_in);
         relay.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_closes_after_its_last_request_is_still_answered() {
+        let (mut client_in, translator_in) = tokio::io::duplex(1024);
+        let (translator_out, client_out) = tokio::io::duplex(1024);
+        let (pipe, mut ends) = Pipe::new();
+        let relay = tokio::spawn(relay_lines(pipe, translator_in, translator_out));
+        client_in
+            .write_all(b"{\"id\":1,\"method\":\"session/prompt\"}\n")
+            .await
+            .unwrap();
+        drop(client_in);
+        let prompt = ends.lines.next_line().await.unwrap();
+        assert!(prompt.is_some(), "the prompt arrives");
+        tokio::time::sleep(ANSWERED_WITHIN / 2).await;
+        assert!(!relay.is_finished());
+        let answer = r#"{"id":1,"result":{}}"#;
+        ends.sink.write_line(answer.into()).await.unwrap();
+        relay.await.unwrap().unwrap();
+        let mut heard = BufReader::new(client_out).lines();
+        assert_eq!(heard.next_line().await.unwrap().as_deref(), Some(answer));
     }
 
     #[tokio::test]

@@ -29,9 +29,9 @@ use crate::reading;
 use uniji_protocol::session::TITLE_LIMIT;
 
 use crate::background::{self, Work};
+use crate::rows::{self, Kind, Level, Live, Row, Slot};
 use crate::sessions::{self, Filed, Reading};
 use crate::stage::Stage;
-use crate::transcript::{self, Kind, Level, Live, Row, Slot};
 use crate::usage;
 
 /// What the shell asks a session's backend to do. The row moves when the
@@ -72,6 +72,8 @@ pub enum Request {
     List {
         /// The backend whose host holds the directory.
         backend: BackendId,
+        /// The agent the prompt is for, whose server's directory it is.
+        agent: Option<String>,
         /// The directory, as an absolute path on that host.
         path: PathBuf,
         /// Names the completion its answer belongs to.
@@ -254,6 +256,8 @@ pub struct Shell {
     choosing: Option<(String, usize)>,
     /// What the card says over an ask: why an answer did not go, or was refused.
     card_said: Option<(String, Said)>,
+    /// What went wrong for the list, said under its header until the next key there.
+    pub(crate) list_said: Option<String>,
     /// The open session's options, as its backend last sent them.
     pub(crate) options: Vec<SessionConfigOption>,
     pub(crate) chooser: Option<Chooser>,
@@ -439,25 +443,13 @@ impl Shell {
         self.pin_to_keep.take()
     }
 
-    /// What keeping the pin came to: a refusal is said under the composer.
-    pub fn pin_kept(&mut self, kept: Result<(), String>) {
-        let Err(reason) = kept else {
-            return;
-        };
-        if let Some(draft) = self.draft_mut() {
-            draft.said = Some(Said {
-                words: format!("The pin was not kept for the next run: {reason}"),
-                failed: true,
-            });
-        }
-    }
-
     /// Places the list as the file says, before the first key.
     pub fn pinning(&mut self, list: uniji_config::SessionList) {
         self.pinned = list == uniji_config::SessionList::Pinned;
     }
 
     fn press_in_the_list(&mut self, key: KeyEvent) {
+        self.list_said = None;
         if self.rename.is_some() {
             return self.press_in_the_rename(key);
         }
@@ -801,7 +793,7 @@ impl Shell {
         let (Some(Opened::Loaded(read)), Some(open)) = (&self.transcript, self.open()) else {
             return Work::default();
         };
-        Work::of(read.entries(), open.info.uniji.background.unwrap_or(0))
+        Work::of(read.entries(), background::Counts::of(&open.info.uniji))
     }
 
     /// Whether the background work view is open.
@@ -920,13 +912,13 @@ impl Shell {
                 .map(|row| row.info.title.clone())
                 .filter(|title| !title.is_empty())
         };
-        let mut rows = transcript::rows(&transcript::Open {
+        let mut rows = rows::rows(&rows::Open {
             entries: read.entries(),
             level,
             live: self.live(),
             now: self.reading.now,
             cwd: open.info.cwd.as_deref(),
-            background: open.info.uniji.background.unwrap_or(0),
+            background: background::Counts::of(&open.info.uniji),
             title: &title,
         });
         let echo = self
@@ -1106,17 +1098,6 @@ impl Shell {
         });
     }
 
-    /// Takes the answer to [`Request::Cancel`]: a refusal is said over the
-    /// session's draft.
-    pub fn cancelled(&mut self, session: &SessionKey, answer: Result<(), String>) {
-        if let Err(reason) = answer {
-            self.drafts.entry(session.clone()).or_default().said = Some(Said {
-                words: format!("Not cancelled: {reason}"),
-                failed: true,
-            });
-        }
-    }
-
     /// The prompt the open session sends once its turn has ended.
     pub fn queued(&self) -> Option<&str> {
         let row = self.open()?;
@@ -1124,9 +1105,9 @@ impl Shell {
     }
 
     /// Takes the answer to [`Request::List`]: the directory's entries, or
-    /// `None` where its backend lists none. The answer to a list the composer
-    /// no longer waits on changes nothing.
-    pub fn listed(&mut self, token: u64, entries: Option<Vec<DirectoryEntry>>) {
+    /// why its backend lists none. The answer to a list the composer no longer
+    /// waits on changes nothing.
+    pub fn listed(&mut self, token: u64, entries: Result<Vec<DirectoryEntry>, String>) {
         if let Some(completion) = &mut self.completion
             && completion.token == token
         {
@@ -1411,20 +1392,17 @@ impl Shell {
         self.offer_commands();
         let held = self.completion.take();
         let base = match self.shown() {
-            Shown::Session(row) => row
-                .info
-                .cwd
-                .clone()
-                .map(|cwd| (row.key.backend.clone(), cwd)),
-            Shown::Fresh(fresh) => fresh
-                .chosen
-                .request
-                .cwd
-                .clone()
-                .map(|cwd| (fresh.chosen.backend.clone(), cwd)),
+            Shown::Session(row) => row.info.cwd.clone().map(|cwd| {
+                let agent = row.info.uniji.adapter.clone();
+                (row.key.backend.clone(), Some(agent), cwd)
+            }),
+            Shown::Fresh(fresh) => fresh.chosen.request.cwd.clone().map(|cwd| {
+                let agent = fresh.chosen.request.uniji().adapter;
+                (fresh.chosen.backend.clone(), agent, cwd)
+            }),
             Shown::Start(_) | Shown::Nothing => None,
         };
-        let (Some((backend, base)), Some(draft)) = (base, self.draft()) else {
+        let (Some((backend, agent, base)), Some(draft)) = (base, self.draft()) else {
             return;
         };
         if !self.reading.browsable.contains(&backend) {
@@ -1440,6 +1418,7 @@ impl Shell {
             self.lists = completion.token;
             self.requests.push(Request::List {
                 backend,
+                agent,
                 path: completion.directory().to_path_buf(),
                 token: completion.token,
             });
@@ -1557,10 +1536,7 @@ impl Shell {
         let running = row.info.status().has_turn();
         let steers = running && row.info.uniji.capabilities.steer.is_some();
         let kept = if row.last_known {
-            Some(format!(
-                "{} is not reached: send once it is",
-                session.backend
-            ))
+            Some(sessions::unreached_words(&self.reading.down, row))
         } else if in_flight {
             Some("The prompt before is still being sent".to_string())
         } else {
@@ -2495,9 +2471,8 @@ mod tests {
             backends: vec![new_session::Backend {
                 id: crate::LOCAL.into(),
                 adapters: vec![AdvertisedAgent::new("claude", "claude-acp")],
-                worktree: false,
-                home: None,
-                default_cwd: None,
+                served: new_session::Served::default(),
+                relayed: std::collections::BTreeMap::new(),
             }],
             ..Reading::default()
         });

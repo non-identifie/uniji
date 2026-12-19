@@ -10,7 +10,8 @@ use uniji_protocol::entry::EntryId;
 use uniji_server::fold::{TurnState, minted_message_id};
 
 use crate::acp::{DaemonSink, TurnGate, lower_to_v1, record_handed};
-use crate::ipc::{publish_session_changed, steer_failure};
+use crate::ipc::steer_failure;
+use crate::session_view::publish_session_changed;
 use crate::state::{HandedPrompt, PromptAnswer};
 use crate::steer::SteeringResponse;
 

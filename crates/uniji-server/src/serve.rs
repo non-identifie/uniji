@@ -18,7 +18,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_tungstenite::WebSocketStream;
@@ -43,7 +43,7 @@ use uniji_protocol::session::{
 };
 use uniji_protocol::session_options::SessionOptionsRequest;
 
-use crate::accept::accept_surviving;
+use crate::accept::{Acceptor, accept_surviving};
 use crate::accounts::{self, AccountsFeed};
 use crate::backend::{Backend, LiveEvents, Notice, Numbered, Replayed, Reply, Withdrawal};
 use crate::delivery::{Delivery, Held, SetUpVerb, Verdict};
@@ -148,9 +148,13 @@ pub const SLOW_PEER_WRITE: Duration = Duration::from_secs(1);
 ///
 /// When `listen` cannot be bound, such as an address already in use.
 pub async fn bind(listen: SocketAddr) -> Result<TcpListener> {
-    TcpListener::bind(listen)
+    let listener = TcpListener::bind(listen)
         .await
-        .with_context(|| format!("binding {listen}"))
+        .with_context(|| format!("binding {listen}"))?;
+    if let Ok(listen) = listener.local_addr() {
+        tracing::info!(%listen, "serving the Uniji protocol");
+    }
+    Ok(listener)
 }
 
 /// Binds `listen` and serves every connection to it with `backend`, admitting only the
@@ -173,14 +177,13 @@ pub async fn serve<B: Backend>(
 /// # Errors
 ///
 /// None: a failed connection ends alone, and the listener serves until its task is dropped.
-pub async fn serve_on<B: Backend>(
-    listener: TcpListener,
-    backend: Arc<B>,
-    gate: Option<ListenerToken>,
-) -> Result<()> {
-    if let Ok(listen) = listener.local_addr() {
-        tracing::info!(%listen, "serving the Uniji protocol");
-    }
+pub async fn serve_on<A, B>(listener: A, backend: Arc<B>, gate: Option<ListenerToken>) -> Result<()>
+where
+    A: Acceptor,
+    A::Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    A::Peer: std::fmt::Display + Send + 'static,
+    B: Backend,
+{
     loop {
         let (stream, peer) = accept_surviving(&listener).await;
         let backend = Arc::clone(&backend);
@@ -297,11 +300,15 @@ where
 /// # Errors
 ///
 /// What [`upgrade`] fails with; a connection that upgraded ends without error.
-pub async fn connection<B: Backend>(
-    stream: TcpStream,
+pub async fn connection<S, B>(
+    stream: S,
     backend: Arc<B>,
     gate: Option<&ListenerToken>,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: Backend,
+{
     let (stream, landings) = Landed::new(stream);
     let Some(socket) = upgrade(stream, gate).await? else {
         return Ok(());
@@ -358,12 +365,8 @@ pub async fn session_until<B: Backend>(
 ) {
     let (outbound, outbound_rx) = Outbox::new();
     let (write_bound, bound) = watch::channel(None);
-    let mut writer = Owned(tokio::spawn(write(
-        sink,
-        outbound_rx,
-        outbound.overflow.clone(),
-        bound,
-    )));
+    let (mut writer, mut written_off) =
+        spawn_writer(sink, outbound_rx, outbound.overflow.clone(), bound);
     let (received, received_rx) = mpsc::channel(INBOUND_DEPTH);
     let (greeted, greeting) = oneshot::channel();
     let (cut, cutting) = watch::channel(Cut::Open);
@@ -401,6 +404,10 @@ pub async fn session_until<B: Backend>(
                 tracing::info!("closing a connection that stopped reading");
                 break;
             }
+            _ = &mut written_off => {
+                tracing::info!("closing a connection that can no longer be written to");
+                break;
+            }
             () = &mut ended => break,
             () = &mut stopped => {
                 cut_as = Cut::Stopping;
@@ -414,6 +421,7 @@ pub async fn session_until<B: Backend>(
         let queued = tokio::select! {
             queued = received.send(line) => queued.is_ok(),
             () = outbound.overflowed() => false,
+            _ = &mut written_off => false,
             () = &mut ended => false,
             () = &mut stopped => {
                 cut_as = Cut::Stopping;
@@ -441,6 +449,7 @@ pub async fn session_until<B: Backend>(
         tokio::select! {
             _ = &mut answering.0 => {}
             () = outbound.overflowed() => {}
+            _ = &mut written_off => {}
             () = &mut ended => {}
             () = leaving => {}
         }
@@ -450,6 +459,21 @@ pub async fn session_until<B: Backend>(
     let _ = tokio::time::timeout(LEAVE_WITHIN.saturating_sub(ANSWER_WITHIN), forwarded).await;
     outbound.push(Outbound::Close);
     let _ = (&mut writer.0).await;
+}
+
+/// The writer, and what resolves once it has stopped, however it stopped.
+fn spawn_writer(
+    sink: impl LineSink + 'static,
+    outbound_rx: mpsc::Receiver<Outbound>,
+    overflow: Overflow,
+    bound: watch::Receiver<Option<Duration>>,
+) -> (Owned, oneshot::Receiver<()>) {
+    let (writing, written_off) = oneshot::channel();
+    let writer = Owned(tokio::spawn(async move {
+        let _writing = writing;
+        write(sink, outbound_rx, overflow, bound).await;
+    }));
+    (writer, written_off)
 }
 
 async fn ended_or_ungreeted(
@@ -592,6 +616,11 @@ async fn answer_in_order<B: Backend>(
             send(&outbound, &Envelope::error(id, refused));
             continue;
         }
+        if served_beside(&method) {
+            let request = (id, method, params);
+            queued.run_beside(request, Arc::clone(&backend), greeting, &outbound);
+            continue;
+        }
         let lane = if queued.answering.len() < INBOUND_DEPTH {
             Lane::of(&method, &params)
         } else {
@@ -611,7 +640,7 @@ async fn answer_in_order<B: Backend>(
             continue;
         }
         let mut meanwhile = Meanwhile {
-            backend: &*backend,
+            backend: &backend,
             greeting,
             received: &mut received,
             held: &mut held,
@@ -621,6 +650,15 @@ async fn answer_in_order<B: Backend>(
         let request = (id, method, params);
         answer_exclusive(&mut meanwhile, &backend, greeting, request, admitted).await;
     }
+}
+
+/// Whether `method` waits on an agent or a person and on none of the connection's requests, so
+/// it holds none of them either.
+fn served_beside(method: &str) -> bool {
+    matches!(
+        method,
+        method::AUTH_STATUS | method::AUTH_LOGIN | method::AUTH_LOGOUT
+    )
 }
 
 /// Acts on a `$/cancel_request` or a response, neither of which waits on a request before it.
@@ -818,7 +856,7 @@ struct LaneRequest {
 #[derive(Default)]
 struct Queued {
     withdraws: HashMap<RequestId, oneshot::Sender<()>>,
-    answering: JoinSet<RequestId>,
+    answering: JoinSet<()>,
 }
 
 impl Queued {
@@ -843,9 +881,8 @@ impl Queued {
             self.answering.spawn(async move {
                 admitted.await;
                 let reply = reply_to(&*backend, &greeting, &method, params).await;
-                send(&outbound, &response(id.clone(), reply));
+                send(&outbound, &response(id, reply));
                 drop(effected);
-                id
             });
             return;
         }
@@ -853,8 +890,7 @@ impl Queued {
         self.withdraws.insert(id.clone(), withdraw);
         self.answering.spawn(async move {
             let reply = prompted(backend, params, admitted, effected, signal, withdrawal).await;
-            send(&outbound, &response(id.clone(), reply));
-            id
+            send(&outbound, &response(id, reply));
         });
     }
 
@@ -871,17 +907,45 @@ impl Queued {
         let outbound = outbound.clone();
         self.answering.spawn(async move {
             let reply = answering.await;
-            send(&outbound, &response(id.clone(), reply));
-            id
+            send(&outbound, &response(id, reply));
         });
     }
 
+    /// Answers a [`served_beside`] request, or a login through what it asks the client.
+    fn run_beside<B: Backend>(
+        &mut self,
+        (id, method, params): (RequestId, String, Value),
+        backend: Arc<B>,
+        greeting: &Arc<Greeted<B::Client>>,
+        outbound: &Outbox,
+    ) {
+        let (withdraw, withdrawn) = oneshot::channel();
+        self.withdraws.insert(id.clone(), withdraw);
+        let outbound = outbound.clone();
+        let (asks, ending) =
+            RequestAsks::new(id.clone(), Arc::clone(&greeting.asked), outbound.clone());
+        let greeting = Arc::clone(greeting);
+        self.answering.spawn(async move {
+            let answered = async {
+                if method == method::AUTH_LOGIN {
+                    backend.auth_login(decode(params)?, asks).await
+                } else {
+                    reply_to(&*backend, &greeting, &method, params).await
+                }
+            };
+            let reply = tokio::select! {
+                reply = answered => reply,
+                Ok(()) = withdrawn => Err(RpcError::request_cancelled("the request was cancelled")),
+            };
+            drop(ending);
+            send(&outbound, &response(id, reply));
+        });
+    }
+
+    /// Read off each sender, since a client may have used an answered request's id again.
     fn reap(&mut self) {
-        while let Some(answered) = self.answering.try_join_next() {
-            if let Ok(id) = answered {
-                self.withdraws.remove(&id);
-            }
-        }
+        while self.answering.try_join_next().is_some() {}
+        self.withdraws.retain(|_, withdraw| !withdraw.is_closed());
     }
 
     fn withdraw(&mut self, id: &RequestId) -> bool {
@@ -913,8 +977,11 @@ async fn answer_initialize<B: Backend>(
         }
     };
     let declares_uniji = request.declares_uniji();
-    let suggestions = request.capabilities.declares_prompt_suggestions();
+    let promoted = Delivery::promoted(declares_uniji)
+        .hearing_suggestions(request.capabilities.declares_prompt_suggestions())
+        .hearing_rewinds(request.capabilities.declares_rewind());
     let forms = request.capabilities.declares_forms();
+    let urls = request.capabilities.declares_urls();
     if let Some(greeting) = greeted {
         let reconnected = Arc::get_mut(greeting)
             .ok_or_else(RpcError::already_initialized)
@@ -929,12 +996,13 @@ async fn answer_initialize<B: Backend>(
         let answers = Answerable::of(&**backend, &greeting.client);
         let mut asked = lock(&greeting.asked);
         asked.shows_forms(forms && answers.elicitations);
+        asked.shows_urls(urls && answers.elicitations);
         asked.withhold_permissions(!answers.permissions);
         drop(asked);
         // The forwarder borrows this across each send, so nothing it judged by the replaced
         // parameters follows the result.
         greeting.delivery.send_modify(|delivery| {
-            *delivery = Delivery::promoted(declares_uniji).hearing_suggestions(suggestions);
+            *delivery = promoted.clone();
             send(outbound, &Envelope::result(id, reply));
         });
         return;
@@ -954,15 +1022,16 @@ async fn answer_initialize<B: Backend>(
     let (hold, holds) = SnapshotHold::new();
     let (order, pace) = ReplyOrder::new();
     let accounts = AccountsFeed::default();
-    let delivery = Delivery::promoted(declares_uniji).hearing_suggestions(suggestions);
-    let (delivery, delivering) = watch::channel(delivery);
+    let (delivery, delivering) = watch::channel(promoted);
     let (active, activity) = watch::channel(ActiveSessions::default());
     let answers = Answerable::of(&**backend, &client);
     let mut asking = questions::Asked::default();
     asking.shows_forms(forms && answers.elicitations);
+    asking.shows_urls(urls && answers.elicitations);
     asking.withhold_permissions(!answers.permissions);
     let asked = Arc::new(std::sync::Mutex::new(asking));
     let notices = backend.notices(&client);
+    let link = backend.upstream_link();
     greeted.replace(Arc::new(Greeted {
         client,
         replays,
@@ -980,6 +1049,7 @@ async fn answer_initialize<B: Backend>(
     let closing = Closing {
         cut: Some(opening.cut.clone()),
         notices,
+        link,
         _forwarding: opening.forwarding.take(),
     };
     tokio::spawn(forward(
@@ -1102,7 +1172,7 @@ async fn queued_behind_a_turn(signal: &mut Option<oneshot::Receiver<()>>) -> boo
 
 /// What a connection sends while one of its requests is being served.
 struct Meanwhile<'a, B: Backend> {
-    backend: &'a B,
+    backend: &'a Arc<B>,
     greeting: &'a Greeted<B::Client>,
     received: &'a mut mpsc::Receiver<Vec<u8>>,
     held: &'a mut VecDeque<Result<Envelope, RpcError>>,
@@ -1111,15 +1181,15 @@ struct Meanwhile<'a, B: Backend> {
 }
 
 impl<B: Backend> Meanwhile<'_, B> {
-    /// Notifications are acted on as they are read, alongside the answer, which
-    /// may hold a lock a cancel needs; requests wait their turn. `None` once the
-    /// backend queues the prompt behind a turn, still answering.
+    /// Notifications and answers to questions are acted on as they are read, alongside the
+    /// answer, which may hold a lock a cancel needs or wait on a question; requests wait their
+    /// turn. `None` once the backend queues the prompt behind a turn, still answering.
     async fn serve<T>(
         &mut self,
         answering: &mut (impl Future<Output = T> + Unpin),
         asked: &mut Asked<'_>,
     ) -> Option<T> {
-        let backend = self.backend;
+        let backend = &**self.backend;
         let Asked {
             id,
             withdraw,
@@ -1146,6 +1216,11 @@ impl<B: Backend> Meanwhile<'_, B> {
                                 cancelling.push(notified(backend, &self.greeting.client, method, params));
                             }
                         }
+                        Ok(Envelope::Response { id: answered, payload }) => {
+                            if let Some(answered) = answered {
+                                self.greeting.answer_question(self.backend, &answered, payload);
+                            }
+                        }
                         decoded => self.held.push_back(decoded),
                     }
                 }
@@ -1155,7 +1230,8 @@ impl<B: Backend> Meanwhile<'_, B> {
         reply
     }
 
-    /// A prompt still queued, or held unread, is withdrawn; one running is left to finish.
+    /// A prompt still queued is withdrawn, and so is a login. Either is while held unread. A
+    /// prompt running is left to finish.
     fn withdraw(
         &mut self,
         params: Option<&Value>,
@@ -1174,11 +1250,12 @@ impl<B: Backend> Meanwhile<'_, B> {
         if self.queued.withdraw(&request_id) {
             return;
         }
-        let held_prompt = self.held.iter().position(|decoded| {
+        let unread = self.held.iter().position(|decoded| {
             matches!(decoded, Ok(Envelope::Request { id, method, .. })
-                if *id == request_id && method == method::PROMPT)
+                if *id == request_id
+                    && (method == method::PROMPT || served_beside(method)))
         });
-        if let Some(at) = held_prompt {
+        if let Some(at) = unread {
             self.held.remove(at);
             let withdrawn =
                 RpcError::request_cancelled("withdrawn before it was handed to the agent");
@@ -1481,8 +1558,18 @@ fn lock<T>(held: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The backend's agents, each naming it.
+async fn advertised_agents(backend: &impl Backend) -> Vec<AdvertisedAgent> {
+    let mut agents = backend.adapters().await;
+    let id = backend.identity().id;
+    for agent in &mut agents {
+        agent.backend = Some(id.clone());
+    }
+    agents
+}
+
 pub(crate) async fn handshake(backend: &impl Backend, params: Value) -> Result<Value, RpcError> {
-    let adapters = backend.adapters().await;
+    let adapters = advertised_agents(backend).await;
     let mut result = initialize(
         params,
         backend.implementation(),
@@ -1490,6 +1577,9 @@ pub(crate) async fn handshake(backend: &impl Backend, params: Value) -> Result<V
         &adapters,
         backend.advertises_accounts(),
     )?;
+    result
+        .capabilities
+        .declare(key::BACKENDS, json!([backend.identity()]));
     let mut topics: Vec<String> = backend.topics().iter().map(ToString::to_string).collect();
     if backend.advertises_accounts() {
         let role = backend.accounts_capability();
@@ -1609,9 +1699,15 @@ async fn dispatch_serving<B: Backend>(
         method::FILE_UPLOAD => backend.upload(decode(params)?).await,
         method::FILE_FETCH => backend.fetch(decode(params)?).await,
         method::REWIND => backend.rewind(decode(params)?).await,
+        method::SESSION_REWIND => {
+            let params = uniji_protocol::session::decode_rewind_session(params)
+                .map_err(|error| RpcError::invalid_params(error.to_string()))?;
+            backend.rewind(crate::rewind::at_cursor(&params)?).await
+        }
         method::FORK => {
             let params = uniji_protocol::session::decode_fork_session(params)
                 .map_err(|error| RpcError::invalid_params(error.to_string()))?;
+            let params = crate::fork::at_cursor(params)?;
             crate::starting_values::check(&params.config_options)?;
             offers_system_prompt(backend, params.system_prompt.as_deref())?;
             offers_setup(
@@ -1646,11 +1742,13 @@ async fn dispatch_serving<B: Backend>(
         }
         method::LIST_DIRECTORY => backend.list_directory(decode_optional(params)?).await,
         method::LIST_AGENTS => encode(&AgentList {
-            agents: backend.adapters().await,
+            agents: advertised_agents(backend).await,
         }),
         method::LIST_ACCOUNTS if backend.advertises_accounts() => {
             encode(&backend.accounts(hold).await)
         }
+        method::AUTH_STATUS => backend.auth_status(decode(params)?).await,
+        method::AUTH_LOGOUT => backend.auth_logout(decode(params)?).await,
         method::CLOSE => backend.close(decode(params)?).await,
         method::RESUME => {
             let params: ResumeSessionRequest = decode(params)?;
@@ -1704,7 +1802,9 @@ fn offers_system_prompt<B: Backend>(
 }
 
 mod forward;
+mod request_asks;
 #[cfg(test)]
 mod tests;
 
 use forward::{Closing, Questioning, forward};
+pub use request_asks::{OpenPage, RequestAsks};

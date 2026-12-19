@@ -15,9 +15,9 @@ use uniji_server::fold::minted_message_id;
 use crate::archive_tool::{session_gone, token_session};
 use crate::ipc::encode_result;
 use crate::media::{MAX_FETCH, Store};
+use crate::session_file::{hold_open_turn, record_held};
 use crate::state::{SharedState, TurnControl};
-use crate::transcript::{hold_open_turn, record_held};
-use crate::wire::{AttachSelfRequest, AttachSelfResponse};
+use uniji_protocol::daemon::{AttachSelfRequest, AttachSelfResponse};
 
 pub(crate) async fn attach(
     params: AttachSelfRequest,

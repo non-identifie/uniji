@@ -1,0 +1,11 @@
+---
+source: crates/uniji-paseo/src/fold.rs
+---
+{
+  "output": {
+    "data": "b2sK"
+  },
+  "exitStatus": {},
+  "sessionUpdate": "terminal_update",
+  "terminalId": "toolu_01"
+}

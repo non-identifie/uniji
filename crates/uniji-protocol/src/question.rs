@@ -7,18 +7,20 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::RpcError;
 use crate::elicitation::{
-    CreateElicitationResponse, ElicitationId, ElicitationRequestedNotification, Meta,
-    RespondElicitationRequest,
+    CreateElicitationResponse, ElicitationCompleteNotification, ElicitationId,
+    ElicitationRequestedNotification, Meta, RaisedMode, RespondElicitationRequest,
 };
 use crate::meta::key;
 use crate::permission::{PermissionId, PermissionRequestedNotification, RespondPermissionRequest};
+use crate::{RequestId, RpcError};
 
 /// ACP's request for a permission, from the server to a client.
 pub const REQUEST_PERMISSION: &str = "session/request_permission";
-/// ACP's request for a form, from the server to a client.
+/// ACP's request for a form or a page to open, from the server to a client.
 pub const CREATE_ELICITATION: &str = "elicitation/create";
+/// ACP's notice that the page a URL elicitation opened is done with, from the server to a client.
+pub const COMPLETE_ELICITATION: &str = "elicitation/complete";
 /// ACP's request cancellation: a client withdraws a queued `session/prompt`, and the server a
 /// question that resolved. ACP's protocol-level notification, outside both method tables.
 pub const CANCEL_REQUEST: &str = "$/cancel_request";
@@ -67,8 +69,9 @@ pub fn permission_request(
     .meta(with_key(raised.meta.as_ref(), key::PERMISSION, ours))
 }
 
-/// ACP's session-scoped form `elicitation/create` params for `raised`: Uniji's session, and the
-/// server's `elicitationId` and `deadlineAt` under `_meta["sh.uniji/elicitation"]`.
+/// ACP's session-scoped `elicitation/create` params for `raised`, in its mode: Uniji's session, and
+/// the server's `elicitationId` and `deadlineAt` under `_meta["sh.uniji/elicitation"]`. A URL
+/// elicitation's ACP `elicitationId` is the server's too.
 #[must_use]
 pub fn elicitation_request(
     raised: &ElicitationRequestedNotification,
@@ -79,12 +82,56 @@ pub fn elicitation_request(
     });
     let scope = v2::ElicitationSessionScope::new(raised.session_id.clone())
         .tool_call_id(raised.tool_call_id.clone().map(v2::ToolCallId::from));
-    let form = v2::ElicitationFormMode::new(scope, raised.requested_schema.clone());
-    v2::CreateElicitationRequest::new(form, raised.message.clone()).meta(with_key(
+    let mode = match (raised.mode, &raised.url) {
+        (RaisedMode::Url, Some(url)) => v2::ElicitationMode::Url(v2::ElicitationUrlMode::new(
+            scope,
+            raised.elicitation_id.clone(),
+            url.clone(),
+        )),
+        _ => v2::ElicitationMode::Form(v2::ElicitationFormMode::new(
+            scope,
+            raised.requested_schema.clone(),
+        )),
+    };
+    v2::CreateElicitationRequest::new(mode, raised.message.clone()).meta(with_key(
         raised.meta.as_ref(),
         key::ELICITATION,
         ours,
     ))
+}
+
+/// ACP's request-scoped URL `elicitation/create` params: a page the request `asker` needs opened,
+/// under the server's `elicitation_id`.
+#[must_use]
+pub fn page_request(
+    asker: &RequestId,
+    elicitation_id: &ElicitationId,
+    message: String,
+    url: String,
+    meta: Option<&Meta>,
+) -> v2::CreateElicitationRequest {
+    let ours = json!(ElicitationRequestMeta {
+        elicitation_id: elicitation_id.clone(),
+        deadline_at: None,
+    });
+    let asker = match asker {
+        RequestId::Number(id) => v2::RequestId::Number(*id),
+        RequestId::Text(id) => v2::RequestId::Str(id.clone()),
+    };
+    let mode = v2::ElicitationMode::Url(v2::ElicitationUrlMode::new(
+        v2::ElicitationRequestScope::new(asker),
+        elicitation_id.clone(),
+        url,
+    ));
+    v2::CreateElicitationRequest::new(mode, message).meta(with_key(meta, key::ELICITATION, ours))
+}
+
+/// ACP's `elicitation/complete` params for `completed`, under the server's `elicitationId`.
+#[must_use]
+pub fn elicitation_complete(
+    completed: &ElicitationCompleteNotification,
+) -> v2::CompleteElicitationNotification {
+    v2::CompleteElicitationNotification::new(completed.elicitation_id.clone())
 }
 
 /// The `permissionId` a `session/request_permission`'s `_meta` names.
@@ -190,6 +237,31 @@ mod tests {
             serde_json::from_value(wire).expect("decodes as ACP's request");
         assert_eq!(acp.options.len(), 1);
         assert_eq!(permission_id(&request).as_deref(), Some("perm-7"));
+    }
+
+    #[test]
+    fn a_page_request_is_scoped_to_the_request_that_needs_it() {
+        for (asker, id) in [
+            (RequestId::Number(7), json!(7)),
+            (RequestId::Text("login-1".into()), json!("login-1")),
+        ] {
+            let request = page_request(
+                &asker,
+                &"e1".into(),
+                "Sign in".into(),
+                "https://example.com/authorize".into(),
+                Some(&Map::from_iter([("agent".to_string(), json!(1))])),
+            );
+            assert_eq!(
+                serde_json::to_value(&request).expect("encodes"),
+                json!({
+                    "mode": "url", "requestId": id, "elicitationId": "e1",
+                    "message": "Sign in", "url": "https://example.com/authorize",
+                    "_meta": {"agent": 1, "sh.uniji/elicitation": {"elicitationId": "e1"}},
+                })
+            );
+            assert_eq!(elicitation_id(&request), Some("e1".into()));
+        }
     }
 
     #[test]

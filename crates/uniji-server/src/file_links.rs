@@ -5,7 +5,7 @@
 //! depends on the backend, which answers through a [`FileLookup`]; [`link`] turns a
 //! candidate and that answer into a [`FileLink`], or nothing.
 //!
-//! docs/protocol/file-links.md
+//! The protocol specification's *File links* page states the rules.
 
 mod file_url;
 mod scan;

@@ -28,8 +28,13 @@ fn docs_name_every_key_with_its_meaning() {
     let printed = printed(|out| {
         config::docs(
             &[
-                uniji_config::BackendKind::UNIJI,
-                uniji_config::BackendKind::SSH,
+                uniji_cli::ServerKind::uniji(),
+                uniji_cli::ServerKind {
+                    name: "dashboard",
+                    keys: &[("username", "The dashboard login.")],
+                    ..uniji_cli::ServerKind::ssh()
+                },
+                uniji_cli::ServerKind::ssh(),
             ],
             out,
         )
@@ -41,6 +46,15 @@ fn docs_name_every_key_with_its_meaning() {
         assert!(printed.contains(first_line), "{first_line} missing");
     }
     assert!(printed.contains("[agents.<id>]"), "{printed}");
+    let (_, registered) = printed
+        .split_once("[servers.<id>.dashboard]")
+        .expect("the sub-table a kind registers");
+    assert!(
+        registered
+            .lines()
+            .any(|line| line == "  username  (string, optional, read by daemon, client)"),
+        "{registered}"
+    );
     assert!(
         printed.contains(
             "  roots  (array of strings, optional, default the daemon's working directory, read by daemon)"
@@ -48,15 +62,22 @@ fn docs_name_every_key_with_its_meaning() {
         "{printed}"
     );
     assert!(printed.contains("[tools.<server>]"), "{printed}");
-    let (_, experimental) = printed
-        .split_once("Experimental keys")
-        .expect("an Experimental heading");
+    assert!(!printed.contains("Experimental keys"), "{printed}");
+    let (_, tunnel) = printed
+        .split_once("[opentunnel]")
+        .expect("the tunnel's table");
+    assert!(tunnel.contains("  on  (boolean, optional"), "{printed}");
+    assert!(tunnel.contains("  server  (string, optional"), "{printed}");
+    let (_, claude) = printed
+        .split_once("[agents.<id>.claude-agent-acp]")
+        .expect("the claude-agent-acp sub-table");
     assert!(
-        experimental.contains(
-            "  agents.<id>.force-prompt-suggestions  (boolean, optional, default true, read by daemon)"
+        claude.contains(
+            "  force-prompt-suggestions  (boolean, optional, default true, read by daemon)"
         ),
         "{printed}"
     );
+    assert!(printed.contains("[servers.<id>.ssh]"), "{printed}");
     assert!(
         printed.contains("  agent  (string, optional, read by daemon, client)"),
         "{printed}"
@@ -130,7 +151,7 @@ fn check_prints_the_merged_result_of_a_file() {
     std::fs::write(
         &path,
         format!(
-            "[sessions]\nagent = \"mine\"\n\n[files]\nroots = [{root:?}]\n\n[agents.mine]\ncommand = \"my-own-acp\"\n\n[agents.yours]\ncommand = \"your-acp\"\n\n[listener]\naddress = \"8420\"\n"
+            "[sessions]\nagent = \"mine\"\ndirectories = [\"/srv/notes\"]\n\n[files]\nroots = [{root:?}]\n\n[agents.mine]\ncommand = \"my-own-acp\"\n\n[agents.yours]\ncommand = \"your-acp\"\n\n[listener]\naddress = \"8420\"\n"
         ),
     )
     .expect("writes");
@@ -149,6 +170,10 @@ fn check_prints_the_merged_result_of_a_file() {
     assert!(printed.contains("  yours: your-acp"), "{printed}");
     assert!(
         printed.contains("listener.address: 127.0.0.1:8420"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("sessions.directories:\n  /srv/notes\n"),
         "{printed}"
     );
     let canonical = std::fs::canonicalize(&root).expect("canonical");
@@ -377,7 +402,7 @@ fn config_check_as_json_prints_the_file_as_its_own_tree() {
 #[test]
 fn config_check_as_json_carries_every_key_the_file_accepts() {
     let (_, printed) = check_json(
-        "[agents.a]\ncommand = \"a-acp\"\n[servers.b]\nkind = \"uniji\"\naddress = \"ws://b\"\n[tools.t]\n",
+        "[agents.a]\ncommand = \"a-acp\"\n[servers.b]\nkind = \"ssh\"\naddress = \"b\"\n[servers.b.ssh]\n[tools.t]\n",
     );
     for key in uniji_config::config_keys::config_keys() {
         let pointer: String = key

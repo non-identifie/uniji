@@ -17,12 +17,12 @@ A server that serves these methods advertises `sh.uniji/push` in
 `capabilities._meta`
 ([initialization.md](./initialization.md#the-servers-capabilities)):
 
-| Member | Type | |
-| --- | --- | --- |
-| `version` | string | OPTIONAL. The version of what serves push for the server, when that is not the server itself, for a client to show |
-| `maxBindings` | integer | OPTIONAL. The most bindings the server holds |
-| `maxPushUrl` | integer | OPTIONAL. The longest `pushUrl` it takes, in bytes |
-| `maxSendToken` | integer | OPTIONAL. The longest `sendToken` it takes, in bytes |
+| `sh.uniji/push` | Type | Default | Limit | |
+| --- | --- | --- | --- | --- |
+| `version` | string | absent: the server serves push itself | | The version of what serves push for the server, for a client to show |
+| `maxBindings` | integer | absent: not bounded | | The most bindings the server holds |
+| `maxPushUrl` | integer | absent: not bounded | | The longest `pushUrl` it takes, in bytes |
+| `maxSendToken` | integer | absent: not bounded | | The longest `sendToken` it takes, in bytes |
 
 A server that bounds one of the three MUST advertise the bound. One that is
 absent is not bounded.
@@ -40,10 +40,17 @@ server in front of a host with plugins of its own may serve.
 
 ## `_sh.uniji/push/register`
 
-`_sh.uniji/push/register` `{ pushUrl, sendToken, events, key? }` → `{ events }`
-binds the client: it asks the server to post `events` to the push service at
-`pushUrl` with `sendToken`. That URL comes from the client, so a server holds no
-push service host of its own.
+`_sh.uniji/push/register` binds the client: it asks the server to post `events`
+to the push service at `pushUrl` with `sendToken`. That URL comes from the
+client, so a server holds no push service host of its own.
+
+| `_sh.uniji/push/register` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `pushUrl` | params | string | required | `https`, or `http` to a loopback host; no query or fragment; `maxPushUrl` bytes |
+| `sendToken` | params | string | required | not empty; `maxSendToken` bytes |
+| `events` | params | array of strings | required | |
+| `key` | params | `{p256dh, auth}` | absent: only the event is sent | base64url without padding: 65 and 16 bytes |
+| `events` | result | array of strings | required | the events bound, each once |
 
 - **`pushUrl`** MUST be `https`, or `http` to a loopback host, and carry no
   query or fragment. The token is the permission to send, so a server MUST
@@ -180,7 +187,12 @@ A server decides from the status alone, and MUST NOT act on the answer's body:
 
 ## `_sh.uniji/client/presence`
 
-`_sh.uniji/client/presence` `{ visible, sinceActivity }` is a notification that
+| `_sh.uniji/client/presence` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `visible` | params | boolean | required | |
+| `sinceActivity` | params | integer | required | milliseconds, 0 or more |
+
+`_sh.uniji/client/presence` is a notification that
 says whether a person is in front of the client. `visible` is whether the client
 is on screen. `sinceActivity` is the time since a person last did something in
 it, in milliseconds, as the client sends it. It is a duration, so the two sides'
@@ -218,3 +230,15 @@ A session started [unattended](./session-state.md#unattended) pushes what
 needs a person and nothing else. A server MUST NOT post `finished` for it, and
 posts `needsUser`, `failed` and `lost` as for any session. `notify` false still
 silences it whole.
+
+## A hub
+
+A server that relays other servers ([servers.md](./servers.md)) pushes for their
+sessions to the clients registered with it, reading each relayed server's session
+list on a link of its own, held whether or not a client is connected. It MUST NOT
+push for a relayed server whose `initialize` answer advertises `sh.uniji/push`,
+since that server pushes to the clients registered with it: another Uniji daemon,
+or a server whose push companion answers. It posts for a relayed session as for one
+of its own with `notify` true and not unattended, parked as the relayed server
+lists it, and leaves out a session it does not list itself. What a relayed session already
+waits on when the hub first reads that server's list is not news, and is not posted.

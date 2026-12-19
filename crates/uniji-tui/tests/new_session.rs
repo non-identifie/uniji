@@ -232,7 +232,7 @@ async fn sends_the_picked_agent_directory_and_worktree() {
 async fn an_unadvertised_worktree_is_not_offered() {
     let news = NewSessionLog::new();
     let daemon = start_daemon(&[("only", &news)]).await;
-    daemon.state.fixture_withheld.withhold_worktree();
+    daemon.state.fixtures.withheld.withhold_worktree();
     let repository = repository(daemon.dir.path());
     let mut client = daemon.connect().await;
 

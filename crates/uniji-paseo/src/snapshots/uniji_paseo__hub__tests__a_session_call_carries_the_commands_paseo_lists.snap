@@ -1,0 +1,19 @@
+---
+source: crates/uniji-paseo/src/hub.rs
+---
+[
+  {
+    "type": "command",
+    "name": "compact",
+    "description": "Summarise",
+    "input": {
+      "type": "text",
+      "hint": "focus on"
+    }
+  },
+  {
+    "type": "command",
+    "name": "clear",
+    "description": "Reset"
+  }
+]

@@ -8,10 +8,11 @@ use uniji_protocol::entry::{EntryBody, TranscriptEntry};
 use uniji_protocol::{RpcError, session::SessionId};
 
 use crate::archive_tool::session_gone;
-use crate::ipc::{encode_result, publish_session_changed};
+use crate::ipc::encode_result;
+use crate::session_file::record_needs_user;
+use crate::session_view::publish_session_changed;
 use crate::state::SharedState;
-use crate::transcript::record_needs_user;
-use crate::wire::{NeedsUserRequest, NeedsUserResponse};
+use uniji_protocol::daemon::{NeedsUserRequest, NeedsUserResponse};
 
 pub(crate) const REASON_MAX_CHARS: usize = 200;
 

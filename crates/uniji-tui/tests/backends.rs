@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use uniji_client::backends::{Connectors, Declarations, LeftOut, Why, uniji};
-use uniji_client::merge::{BackendId, ListState};
+use uniji_client::merge::BackendId;
 use uniji_client::{WebSocketLink, handshake};
 use uniji_config::{BackendKind, Credential, CredentialStore, UserConfig};
 use uniji_daemon::testing::WebSocketDaemon;
@@ -281,67 +281,71 @@ async fn an_off_backend_is_named_and_left_out() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn backend_narrows_the_list() {
+async fn declared_backends_follow_the_local_daemon_by_id() {
     let local = start_daemon().await;
     let here = local.session(PLAIN, "notes").await;
     let desk = remote().await;
     let on_desk = remote_session(&desk).await;
     let den = remote().await;
     let on_den = remote_session(&den).await;
-    let declared = Declared::new()
-        .uniji("desk", &desk)
-        .uniji("den", &den)
-        .backend("cellar", "gopher", "cellar.example", "")
-        .paired("cellar");
-    let down = |shell: &Shell| -> Vec<String> {
-        let down = shell.reading().down.iter();
-        down.map(|down| down.backend.0.clone()).collect()
-    };
+    let declared = Declared::new().uniji("desk", &desk).uniji("den", &den);
 
-    let mut every = reaching(&local, declared.backends()).await;
-    settle(&mut every, |shell| {
-        shell.reading().rows().len() == 3 && !shell.reading().down.is_empty()
-    })
-    .await;
-    assert_eq!(down(every.shell()), ["cellar"]);
+    let mut client = reaching(&local, declared.backends()).await;
+    settle(&mut client, |shell| shell.reading().rows().len() == 3).await;
+
     assert_eq!(
-        listed(every.shell()),
+        listed(client.shell()),
         [
             (LOCAL.to_string(), here),
-            ("den".to_string(), on_den.clone()),
+            ("den".to_string(), on_den),
             ("desk".to_string(), on_desk),
         ],
-        "the declared backends follow by id, the order the configuration holds them in"
+        "the order the configuration holds them in"
     );
-    drop(every);
+}
 
-    let mut narrowed = reaching(
-        &local,
-        Backends {
-            narrowed_to: Some("den".into()),
-            ..declared.backends()
-        },
-    )
-    .await;
-    settle(
-        &mut narrowed,
-        |shell| matches!(&shell.reading().list, ListState::Loaded(rows) if !rows.is_empty()),
-    )
-    .await;
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_server_is_reached_alone() {
+    let desk = remote().await;
+    remote_session(&desk).await;
+    let den = remote().await;
+    let on_den = remote_session(&den).await;
+    let declared = Declared::new().uniji("desk", &desk).uniji("den", &den);
 
-    let shell = narrowed.shell();
+    let mut client = only(&declared, "den").await.expect("den answers");
+    settle(&mut client, |shell| !shell.reading().rows().is_empty()).await;
+
+    let shell = client.shell();
     assert_eq!(listed(shell), [("den".to_string(), on_den)]);
     assert_eq!(offered(shell), ["den"]);
-    assert_eq!(
-        down(shell),
-        [] as [&str; 0],
-        "another backend's link is not this list's to name"
-    );
-    assert_eq!(
-        declared.dialled(),
-        ["den", "den", "desk", "desk"],
-        "narrowing chooses nothing about what the client connects to"
-    );
+    assert_eq!(shell.reading().down, []);
+    assert!(!shell.reading().unapplied);
+    assert_eq!(declared.dialled(), ["den"], "no other server is dialled");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_server_that_does_not_answer_is_an_error_before_any_shell() {
+    let declared = Declared::new()
+        .backend("cellar", "gopher", "cellar.example", "")
+        .paired("cellar");
+
+    let error = only(&declared, "cellar").await.expect_err("not served");
+    assert_eq!(format!("{error:#}"), "this build leaves out gopher servers");
+}
+
+/// What `uniji --server <id>` opens.
+async fn only(declared: &Declared, id: &str) -> anyhow::Result<Client> {
+    let Backends {
+        declared,
+        connectors,
+        ..
+    } = declared.backends();
+    let server = declared
+        .reached
+        .into_iter()
+        .find(|server| server.id.0 == id)
+        .expect("declared");
+    Client::reaching_only(server, connectors, &Implementation::new("test-client", "0")).await
 }
 
 #[tokio::test(flavor = "multi_thread")]

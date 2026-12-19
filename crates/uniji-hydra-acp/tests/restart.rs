@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use uniji_hydra_acp::testing::FakeHydra;
 use uniji_hydra_acp::{Delivery, Hub, Liveness, Pipe, open_pipe};
+use uniji_protocol::backend::BackendLink;
 use uniji_protocol::envelope::error_code;
 use uniji_protocol::event::Event;
 use uniji_protocol::initialize::{Implementation, InitializeRequest};
@@ -15,8 +16,9 @@ use uniji_protocol::prompt::{PromptRequest, PromptRequestExt, STOP_ERROR};
 use uniji_protocol::session::{
     ListSessionsRequest, ListSessionsResponse, OpenSessionRequest, OpenSessionResponse,
 };
-use uniji_server::backend::Emitted;
+use uniji_server::backend::{Backend, Emitted};
 use uniji_server::snapshot::SnapshotHold;
+use uniji_server::upstream_link::UpstreamLink;
 
 const TOKEN: &str = "secret";
 const SESSION: &str = "hydra_session_1";
@@ -639,4 +641,27 @@ async fn a_row_removed_while_hydra_was_down_is_gone_after_the_reconnect() {
     assert!(deleted, "no session/deleted for the vanished row");
     let whole_reads = hydra.polls().iter().filter(|since| since.is_none()).count();
     assert_eq!(whole_reads, 2, "{:?}", hydra.polls());
+}
+
+#[tokio::test]
+async fn the_link_reads_reconnecting_while_hydra_is_down_and_live_once_it_is_back() {
+    let hydra = FakeHydra::start(TOKEN).await;
+    let hub = Hub::connect(&hydra.url, TOKEN).await.expect("connects");
+    let link = hub.upstream_link().expect("a gauge");
+    assert_eq!(link.borrow().link, BackendLink::Live);
+
+    hydra.go_down();
+    eventually(|| {
+        let link = link.clone();
+        async move { link.borrow().link == BackendLink::Reconnecting }
+    })
+    .await;
+    assert!(link.borrow().reason.is_some());
+
+    hydra.come_back();
+    eventually(|| {
+        let link = link.clone();
+        async move { *link.borrow() == UpstreamLink::live() }
+    })
+    .await;
 }

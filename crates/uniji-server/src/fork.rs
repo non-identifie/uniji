@@ -1,4 +1,4 @@
-//! Which `session/fork` a session admits.
+//! Which `session/fork` a session admits, and the prompt a cursor forks before.
 
 use uniji_protocol::envelope::RpcError;
 use uniji_protocol::session::{ForkCapability, ForkHistory, ForkSessionRequest};
@@ -27,6 +27,19 @@ pub fn admit(params: &ForkSessionRequest, grant: Option<&ForkCapability>) -> Res
         ));
     }
     Ok(())
+}
+
+/// `params` with the prompt its cursor lies before as Uniji's `messageId`.
+///
+/// # Errors
+///
+/// `no_fork_point` for a cursor no Uniji server mints.
+pub fn at_cursor(mut params: ForkSessionRequest) -> Result<ForkSessionRequest, RpcError> {
+    let Some(cursor) = params.cursor_id.take() else {
+        return Ok(params);
+    };
+    let prompt = crate::rewind::prompt_at(&cursor)?.to_owned();
+    Ok(params.with_message_id(prompt))
 }
 
 #[cfg(test)]

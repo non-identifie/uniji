@@ -10,11 +10,19 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use serde_json::{Map, Value};
 
+#[path = "support/json_schema.rs"]
+mod json_schema;
+
+use json_schema::Validator;
+
 const ACP: &str = include_str!("../schema/acp.json");
 const META: &str = include_str!("../schema/meta.json");
+
+static VALIDATOR: LazyLock<Validator> = LazyLock::new(|| Validator::new(&[("acp.json", ACP)]));
 
 /// Each known mismatch: the frame, the JSON pointer into it that fails, and
 /// the `departures.md` entry that allows it.
@@ -42,224 +50,6 @@ struct Mismatch {
     frame: String,
     path: String,
     reason: String,
-}
-
-struct Validator<'a> {
-    defs: &'a Map<String, Value>,
-}
-
-impl Validator<'_> {
-    fn errors(&self, schema: &Value, value: &Value, path: &str) -> Vec<(String, String)> {
-        let mut found = Vec::new();
-        self.check(schema, value, path, &mut found);
-        found
-    }
-
-    fn check(&self, schema: &Value, value: &Value, path: &str, out: &mut Vec<(String, String)>) {
-        let schema = match schema {
-            Value::Bool(false) => {
-                out.push((path.to_owned(), "no value is allowed here".to_owned()));
-                return;
-            }
-            Value::Object(schema) => schema,
-            _ => return,
-        };
-        let mut fail = |reason: String| out.push((path.to_owned(), reason));
-
-        if let Some(types) = schema.get("type")
-            && !types_admit(types, value)
-        {
-            fail(format!("expected type {types}, found {}", kind(value)));
-            return;
-        }
-        if let Some(expected) = schema.get("const")
-            && expected != value
-        {
-            fail(format!("expected {expected}, found {value}"));
-        }
-        if let Some(Value::Array(members)) = schema.get("enum")
-            && !members.contains(value)
-        {
-            fail(format!(
-                "{value} is not one of {}",
-                Value::from(members.clone())
-            ));
-        }
-        if let Some(n) = value.as_f64() {
-            if let Some(min) = schema.get("minimum").and_then(Value::as_f64)
-                && n < min
-            {
-                fail(format!("{n} is below the minimum {min}"));
-            }
-            if let Some(max) = schema.get("maximum").and_then(Value::as_f64)
-                && n > max
-            {
-                fail(format!("{n} is above the maximum {max}"));
-            }
-        }
-        if let Some(text) = value.as_str() {
-            let len = text.chars().count() as u64;
-            if let Some(min) = schema.get("minLength").and_then(Value::as_u64)
-                && len < min
-            {
-                fail(format!("shorter than {min} characters"));
-            }
-            if let Some(max) = schema.get("maxLength").and_then(Value::as_u64)
-                && len > max
-            {
-                fail(format!("longer than {max} characters"));
-            }
-        }
-        if let Some(items) = value.as_array() {
-            let len = items.len() as u64;
-            if let Some(min) = schema.get("minItems").and_then(Value::as_u64)
-                && len < min
-            {
-                fail(format!("fewer than {min} items"));
-            }
-            if let Some(max) = schema.get("maxItems").and_then(Value::as_u64)
-                && len > max
-            {
-                fail(format!("more than {max} items"));
-            }
-            if let Some(item) = schema.get("items") {
-                for (i, element) in items.iter().enumerate() {
-                    self.check(item, element, &format!("{path}/{i}"), out);
-                }
-            }
-        }
-        if let Some(object) = value.as_object() {
-            self.check_object(schema, object, path, out);
-        }
-        if let Some(target) = schema.get("$ref").and_then(Value::as_str) {
-            let name = target
-                .strip_prefix("#/$defs/")
-                .unwrap_or_else(|| panic!("`{target}` is not a local reference"));
-            let def = self
-                .defs
-                .get(name)
-                .unwrap_or_else(|| panic!("`{target}` does not resolve in acp.json"));
-            self.check(def, value, path, out);
-        }
-        if let Some(Value::Array(branches)) = schema.get("anyOf") {
-            self.check_branches(branches, value, path, false, out);
-        }
-        if let Some(Value::Array(branches)) = schema.get("oneOf") {
-            self.check_branches(branches, value, path, true, out);
-        }
-        if let Some(negated) = schema.get("not")
-            && self.errors(negated, value, path).is_empty()
-        {
-            out.push((path.to_owned(), "matches a schema it must not".to_owned()));
-        }
-    }
-
-    fn check_object(
-        &self,
-        schema: &Map<String, Value>,
-        object: &Map<String, Value>,
-        path: &str,
-        out: &mut Vec<(String, String)>,
-    ) {
-        let properties = schema.get("properties").and_then(Value::as_object);
-        for required in schema
-            .get("required")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            if !object.contains_key(required) {
-                out.push((
-                    format!("{path}/{required}"),
-                    "required, and absent".to_owned(),
-                ));
-            }
-        }
-        for (key, member) in object {
-            let at = format!("{path}/{key}");
-            match properties.and_then(|properties| properties.get(key)) {
-                Some(property) => self.check(property, member, &at, out),
-                None => {
-                    if let Some(additional) = schema.get("additionalProperties") {
-                        self.check(additional, member, &at, out);
-                    }
-                }
-            }
-        }
-    }
-
-    /// A union that fails reports the errors of its closest branch, so the path
-    /// names the member that keeps the value out rather than the union.
-    fn check_branches(
-        &self,
-        branches: &[Value],
-        value: &Value,
-        path: &str,
-        exactly_one: bool,
-        out: &mut Vec<(String, String)>,
-    ) {
-        let outcomes: Vec<Vec<(String, String)>> = branches
-            .iter()
-            .map(|branch| self.errors(branch, value, path))
-            .collect();
-        let matched = outcomes.iter().filter(|errors| errors.is_empty()).count();
-        match matched {
-            0 => {
-                let closest = outcomes
-                    .into_iter()
-                    .min_by_key(|errors| (errors.len(), usize::MAX - deepest(errors)))
-                    .unwrap_or_default();
-                out.extend(closest);
-            }
-            1 => {}
-            n if exactly_one => {
-                out.push((path.to_owned(), format!("matches {n} branches of a oneOf")));
-            }
-            _ => {}
-        }
-    }
-}
-
-fn deepest(errors: &[(String, String)]) -> usize {
-    errors
-        .iter()
-        .map(|(path, _)| path.matches('/').count())
-        .max()
-        .unwrap_or(0)
-}
-
-fn kind(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
-}
-
-fn type_admits(name: &str, value: &Value) -> bool {
-    match (name, value) {
-        ("number", Value::Number(_)) => true,
-        ("integer", Value::Number(n)) => {
-            n.is_i64() || n.is_u64() || n.as_f64().is_some_and(|f| f.fract() == 0.0)
-        }
-        _ => name == kind(value),
-    }
-}
-
-fn types_admit(types: &Value, value: &Value) -> bool {
-    match types {
-        Value::String(name) => type_admits(name, value),
-        Value::Array(names) => names
-            .iter()
-            .filter_map(Value::as_str)
-            .any(|name| type_admits(name, value)),
-        _ => true,
-    }
 }
 
 fn acp_defs() -> Map<String, Value> {
@@ -372,10 +162,9 @@ fn mismatches_of(
         Err(reason) => Some(vec![mismatch(String::new(), reason)]),
         Ok((pointer, def)) => {
             let payload = frame.pointer(pointer).expect("the payload is in the frame");
-            let validator = Validator { defs };
             let schema = serde_json::json!({ "$ref": format!("#/$defs/{def}") });
-            let mut found: Vec<Mismatch> = validator
-                .errors(&schema, payload, pointer)
+            let mut found: Vec<Mismatch> = VALIDATOR
+                .errors("acp.json", &schema, payload, pointer)
                 .into_iter()
                 .map(|(path, reason)| mismatch(path, reason))
                 .collect();

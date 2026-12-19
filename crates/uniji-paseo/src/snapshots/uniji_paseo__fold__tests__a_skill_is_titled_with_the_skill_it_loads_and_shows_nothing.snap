@@ -1,0 +1,19 @@
+---
+source: crates/uniji-paseo/src/fold.rs
+---
+{
+  "sessionUpdate": "tool_call_update",
+  "toolCallId": "toolu_012wrGN8F3NwqFD7KTP6x5HT",
+  "name": "Skill",
+  "title": "Load skill: ship",
+  "kind": "other",
+  "status": "completed",
+  "_meta": {
+    "sh.uniji/toolCall": {
+      "source": {
+        "type": "skill",
+        "name": "ship"
+      }
+    }
+  }
+}

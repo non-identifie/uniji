@@ -99,6 +99,11 @@ async fn hydras_permission_request_reaches_a_uniji_client_and_the_answer_goes_ba
     let asked = asked(&hydra, &hub).await;
     assert_eq!(asked.title, "Run ls");
     assert_eq!(asked.options.len(), 2);
+    assert_eq!(
+        uniji_server::question_id::minted(&asked.session_id, &asked.permission_id),
+        Some("hydra-permission-1"),
+        "docs/protocol/permissions.md § A question's id"
+    );
     let held = open(&hub).await;
     assert_eq!(held.pending_permissions, vec![asked.clone()]);
     assert_eq!(held.state, uniji_protocol::session::SessionState::Idle);

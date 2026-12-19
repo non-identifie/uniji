@@ -115,7 +115,7 @@ enum Document {
 
 /// Each verb that takes `--json`, by its path under `uniji`; a test fails on one missing here.
 fn documents(verb: &str, offered: &[BackendKind]) -> Vec<(Option<&'static str>, Document)> {
-    let schema = |schema| Document::Schema(kinds::narrow(schema, offered));
+    let schema = |schema| Document::Schema(kinds::name_offered(schema, offered));
     match verb {
         "run" => vec![
             (None, schema(schema_for!(document::Run))),
@@ -140,7 +140,13 @@ fn documents(verb: &str, offered: &[BackendKind]) -> Vec<(Option<&'static str>, 
                  still in flight.",
             ),
         )],
-        "session start" => vec![(None, schema(schema_for!(document::Started)))],
+        "session start" => vec![
+            (None, schema(schema_for!(document::Started))),
+            (
+                Some("With `--at`"),
+                schema(schema_for!(document::StartedLater)),
+            ),
+        ],
         "session fork" => vec![(None, schema(schema_for!(document::Forked)))],
         "device list" => vec![(None, schema(schema_for!(document::DeviceList)))],
         "agent list" => vec![(None, schema(schema_for!(document::AdapterList)))],
@@ -286,12 +292,13 @@ fn write_recipes(out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-/// One step as a shell line.
+/// One step as a shell line. A capture's `jq -e` fails the assignment when the command
+/// printed no document or one without the member, as `pipefail` alone would not.
 #[must_use]
 pub fn render_step(step: &Step) -> String {
     match &step.capture {
         Some(capture) => format!(
-            "{}=$({} | jq -r .{})",
+            "{}=$({} | jq -re .{})",
             capture.variable, step.command, capture.member
         ),
         None => step.command.to_string(),
@@ -555,6 +562,21 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_capture_renders_with_jq_e_so_a_missing_member_fails() {
+        let step = Step {
+            command: "uniji session start --json",
+            capture: Some(Capture {
+                variable: "ID",
+                member: "sessionId",
+            }),
+        };
+        assert_eq!(
+            render_step(&step),
+            "ID=$(uniji session start --json | jq -re .sessionId)"
+        );
     }
 
     #[test]

@@ -11,9 +11,9 @@ use uniji_protocol::{
 };
 
 use crate::ipc::{archive, encode_result};
+use crate::session_file::record_archive_armed;
 use crate::state::SharedState;
-use crate::transcript::record_archive_armed;
-use crate::wire::{ArchiveSelfOutcome, ArchiveSelfRequest, ArchiveSelfResponse};
+use uniji_protocol::daemon::{ArchiveSelfOutcome, ArchiveSelfRequest, ArchiveSelfResponse};
 
 pub(crate) fn session_gone() -> RpcError {
     RpcError::invalid_params("this session is gone")

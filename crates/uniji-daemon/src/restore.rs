@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::StreamExt;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 use uniji_protocol::entry::{EntryBody, TranscriptEntry, v2};
 use uniji_protocol::{
@@ -27,17 +26,22 @@ use crate::config::SessionConfig;
 #[cfg(test)]
 use crate::sequence::SequencedEvent;
 use crate::sequence::SessionLog;
+use crate::session_file::read::{Change, Read, ReadRecord, records};
+use crate::session_file::{Entries, Record, SessionHeader, Transcript, append_chunk};
 use crate::state::{LabelOrigin, RESTORED_GENERATION, SessionEntry};
 use crate::stored::FORMAT_VERSION;
-use crate::transcript::read::{Change, Read, ReadRecord, records};
-use crate::transcript::{Entries, Record, SessionHeader, Transcript, append_chunk, count_records};
 
 mod cut_off;
+mod files;
+mod newest;
 mod subagent;
+
+use newest::NewestDeclarations;
 
 pub use cut_off::{CutOff, Unsettled};
 pub(crate) use cut_off::{Left, settle_restored};
 use cut_off::{close_cut_off, cut_off_in};
+use files::{read_sealed, transcript_paths};
 
 /// What a restart recovers: the session list, and the counters to resume from.
 pub struct Restored {
@@ -221,7 +225,7 @@ async fn replay_file(path: PathBuf) -> Option<ReplayedFile> {
     let contents = read_sealed(&path).await?;
     // Counted apart from the replay: the counter tracks the file, so a skipped line keeps its
     // ordinal.
-    let records = count_records(&contents);
+    let records = crate::session_file::count_records(&contents);
     let Replay {
         header,
         entries: mut transcript,
@@ -297,6 +301,7 @@ impl ReplayedFile {
             available_commands: Vec::new(),
             async_tasks: crate::air_tasks::AsyncTasks::from_kept(standing.background),
             prompt_suggestions: crate::air_suggestions::Predicted::default(),
+            agent_cursors: crate::agent_cursors::AgentCursors::default(),
             message_hops: 0,
             unread_since: standing.unread_since,
             mark: standing.mark,
@@ -305,88 +310,27 @@ impl ReplayedFile {
             needs_user_after: None,
             pending_context_lost: self.pending_context_lost,
             pending_worktree_recut: None,
-        }
-    }
-}
-
-/// The directory's transcripts, in the order it lists them. `None` when it
-/// cannot be read.
-async fn transcript_paths(sessions_dir: &Path) -> Option<Vec<PathBuf>> {
-    let mut dir = sessions_dir_entries(sessions_dir).await?;
-    let mut paths = Vec::new();
-    while let Ok(Some(item)) = dir.next_entry().await {
-        let path = item.path();
-        if path.extension().is_some_and(|ext| ext == "jsonl") {
-            paths.push(path);
-        }
-    }
-    Some(paths)
-}
-
-async fn sessions_dir_entries(sessions_dir: &Path) -> Option<tokio::fs::ReadDir> {
-    tokio::fs::read_dir(sessions_dir)
-        .await
-        .inspect_err(|err| {
-            tracing::info!(dir = %sessions_dir.display(), %err, "no sessions to restore");
-        })
-        .ok()
-}
-
-/// Per adapter, the declaration of its most recently created session.
-#[derive(Default)]
-struct NewestDeclarations(HashMap<String, (u64, SessionConfig)>);
-
-impl NewestDeclarations {
-    fn offer(&mut self, header: &SessionHeader, declared: Option<SessionConfig>) {
-        let Some(declared) = declared.filter(|_| !header.scripted) else {
-            return;
-        };
-        let newer = self
-            .0
-            .get(&header.adapter)
-            .is_none_or(|(created_at, _)| header.created_at > *created_at);
-        if newer {
-            self.0
-                .insert(header.adapter.clone(), (header.created_at, declared));
-        }
-    }
-
-    fn into_map(self) -> HashMap<String, SessionConfig> {
-        self.0
-            .into_iter()
-            .map(|(adapter, (_, declared))| (adapter, declared))
-            .collect()
-    }
-}
-
-async fn read_sealed(path: &Path) -> Option<String> {
-    match tokio::fs::read_to_string(path).await {
-        Ok(contents) => {
-            seal_torn_tail(path, &contents).await;
-            Some(contents)
-        }
-        Err(err) => {
-            tracing::warn!(path = %path.display(), %err, "skipping unreadable transcript");
-            None
+            pending_worktree_unrestored: None,
         }
     }
 }
 
 /// A released transcript read back as restore left it in memory. The turn a
 /// restart cut off was closed on disk at boot, so only the permissions remain.
-pub(crate) async fn read_entries(path: &Path) -> Entries {
+/// `None` when the file could not be read.
+pub(crate) async fn read_entries(path: &Path) -> Option<Entries> {
     let contents = match tokio::fs::read_to_string(path).await {
         Ok(contents) => contents,
         Err(err) => {
             tracing::error!(path = %path.display(), %err, "cannot read a released transcript back");
-            return Entries::default();
+            return None;
         }
     };
     let Some(Replay { mut entries, .. }) = replay(&contents, &path.display().to_string()) else {
-        return Entries::default();
+        return Some(Entries::default());
     };
     cancel_unanswered_asks(&mut entries);
-    entries
+    Some(entries)
 }
 
 /// An ask's responder dies with the daemon, so one still pending on disk ended
@@ -404,26 +348,6 @@ fn cancel_unanswered_asks(transcript: &mut [TranscriptEntry]) {
             }
             _ => {}
         }
-    }
-}
-
-/// Terminates a transcript whose last line was cut short by a crash.
-///
-/// Every record is written as one line ending in `\n`, so a file that does not
-/// end in one was torn mid-write. Left alone, the next append would land on the
-/// *same* line and concatenate onto the fragment, destroying a record that was
-/// written correctly. Closing the line costs nothing and keeps the damage to
-/// the fragment already lost — truncating instead would risk discarding a
-/// record whose bytes all landed and whose newline did not.
-async fn seal_torn_tail(path: &Path, contents: &str) {
-    if contents.is_empty() || contents.ends_with('\n') {
-        return;
-    }
-    let Ok(mut file) = tokio::fs::OpenOptions::new().append(true).open(path).await else {
-        return;
-    };
-    if file.write_all(b"\n").await.is_ok() && file.flush().await.is_ok() {
-        tracing::warn!(path = %path.display(), "sealed a transcript torn mid-write");
     }
 }
 
@@ -814,6 +738,7 @@ mod daemon_tests {
     use std::time::Duration;
 
     use tempfile::{TempDir, tempdir};
+    use tokio::io::AsyncWriteExt;
     use tokio::sync::broadcast;
     use uniji_protocol::entry::EntryBody;
     use uniji_protocol::session_options::{SessionConfigKind, SessionConfigOption};
@@ -833,13 +758,13 @@ mod daemon_tests {
     use crate::config::MODE_CONFIG_ID;
     use crate::ipc::handle_request;
     use crate::proxy::{Direction, TraceLog};
+    use crate::session_file::{Record, transcript_file_name};
     use crate::state::SharedState;
     use crate::testing::{
         CHUNKS, Gate, LifecycleLog, LoadLog, MODES, ModeLog, NewSessionLog, Speaker, agent_text,
         dies_once_runner, harness_at, lifecycle_stub_runner, loadable_modes_stub_runner,
         loadable_stub_runner, logging_stub_runner, modes_stub_runner, said, stub_runner, user_text,
     };
-    use crate::transcript::{Record, transcript_file_name};
 
     const RESTORED_ID: &str = "claude:1:acp-7";
     /// The agent's own id inside [`RESTORED_ID`] — what `session/load` names.
@@ -984,7 +909,7 @@ mod daemon_tests {
             let sessions = state.sessions.lock().await;
             Arc::clone(&sessions.get(RESTORED_ID).expect("restored").transcript)
         };
-        crate::transcript::record_entry(
+        crate::session_file::record_entry(
             &state,
             RESTORED_ID,
             &transcript,
@@ -1105,6 +1030,7 @@ mod daemon_tests {
         )));
         let fetched = handle_request(
             ClientRequest::FetchFile(uniji_protocol::file::FetchFileRequest {
+                agent: None,
                 uri: unlinked,
                 session_id: Some("claude:1:acp-1".into()),
                 preview: None,
@@ -1123,14 +1049,14 @@ mod daemon_tests {
         for (id, entry) in state.sessions.lock().await.iter() {
             assert!(!entry.transcript.is_held().await, "{id} was read back");
         }
-        assert_eq!(crate::transcript::held::held_count(&state).await, 0);
+        assert_eq!(crate::session_file::held::held_count(&state).await, 0);
 
         {
             let sessions = state.sessions.lock().await;
             let entry = sessions.values().next().expect("a session");
             drop(entry.transcript.lock().await);
         }
-        assert_eq!(crate::transcript::held::held_count(&state).await, 1);
+        assert_eq!(crate::session_file::held::held_count(&state).await, 1);
     }
 
     async fn turn_end(events: &mut broadcast::Receiver<SequencedEvent>, session_id: &str) -> bool {
@@ -2629,7 +2555,7 @@ mod daemon_tests {
             .clone();
 
         // A record written after the restore, exactly as the daemon writes one.
-        crate::transcript::record_entry(&state, id, &transcript, agent_text("after the crash"))
+        crate::session_file::record_entry(&state, id, &transcript, agent_text("after the crash"))
             .await;
 
         let again = restore(dir.path()).await;
@@ -2703,7 +2629,7 @@ mod daemon_tests {
         let body = uniji_protocol::entry::EntryBody::Unknown(
             uniji_protocol::entry::UnknownBody::relayed(later.clone()),
         );
-        crate::transcript::record_entry(&state, id, &transcript, move |_| body).await;
+        crate::session_file::record_entry(&state, id, &transcript, move |_| body).await;
 
         let again = restore(dir.path()).await;
         let updates: Vec<serde_json::Value> = again

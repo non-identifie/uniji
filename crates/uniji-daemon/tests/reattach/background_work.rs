@@ -407,7 +407,7 @@ fn a_kept_shell_whose_terminal_never_opened_gets_one_on_resume() {
     }]});
     let path = restart
         .sessions_dir
-        .join(uniji_daemon::transcript::transcript_file_name(&id));
+        .join(uniji_daemon::session_file::transcript_file_name(&id));
     std::fs::OpenOptions::new()
         .append(true)
         .open(path)
@@ -647,7 +647,7 @@ fn a_sub_agent_a_lost_host_held_ends_with_it() {
 fn kept_in_file(restart: &Restart, id: &str, needle: &str) -> bool {
     let path = restart
         .sessions_dir
-        .join(uniji_daemon::transcript::transcript_file_name(id));
+        .join(uniji_daemon::session_file::transcript_file_name(id));
     std::fs::read_to_string(path).is_ok_and(|file| file.contains(needle))
 }
 

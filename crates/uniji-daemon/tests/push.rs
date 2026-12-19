@@ -23,8 +23,8 @@ use uniji_daemon::testing::{
     CancelLog, Gate, PermissionLog, PromptLog, StubProposal, Wake, asking_stub_runner,
     dies_once_runner, erroring_stub_runner, harness_pushing, waking_stub_runner,
 };
-use uniji_daemon::wire::DaemonRequest;
-use uniji_daemon::wire::NeedsUserRequest;
+use uniji_protocol::daemon::DaemonRequest;
+use uniji_protocol::daemon::NeedsUserRequest;
 use uniji_protocol::entry::v2;
 use uniji_protocol::{
     Envelope,

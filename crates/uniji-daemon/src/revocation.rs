@@ -26,8 +26,13 @@ pub(crate) struct Revocations {
 impl Revocations {
     /// Polls the store's file every `every` and ends once every receiver is gone.
     pub(crate) fn watch(store: DeviceStore, every: Duration) -> Self {
-        let mut seen = stamp(store.path());
-        let (publish, ids) = watch::channel(store.ids().unwrap_or_default());
+        let initial = store.ids();
+        // A store unreadable now is read again by the first poll, whatever its stamp.
+        let mut seen = initial.is_ok().then(|| stamp(store.path()));
+        let (publish, ids) = watch::channel(initial.unwrap_or_else(|error| {
+            tracing::warn!("paired devices unreadable; starting with none: {error:#}");
+            HashSet::new()
+        }));
         tokio::spawn({
             let store = store.clone();
             async move {
@@ -36,13 +41,14 @@ impl Revocations {
                         () = tokio::time::sleep(every) => {}
                         () = publish.closed() => return,
                     }
-                    let now = stamp(store.path());
+                    let now = Some(stamp(store.path()));
                     if now == seen {
                         continue;
                     }
-                    seen = now;
+                    // Stamped only once read, so a failed read is retried on the next poll.
                     match read_ids(&store).await {
                         Ok(ids) => {
+                            seen = now;
                             publish.send_replace(ids);
                         }
                         Err(error) => {
@@ -117,5 +123,55 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), revocations.revoked(id))
             .await
             .expect("a revocation already published ends the connection");
+    }
+
+    #[tokio::test]
+    async fn a_store_unreadable_when_watching_starts_is_read_once_it_reads() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(uniji_server::devices::DEVICES_FILE);
+        let store = DeviceStore::open(&path).expect("opens");
+        let id = store.provision("phone", "t").expect("provisions");
+        let mode = std::fs::metadata(&path).expect("the store").permissions();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let revocations = Revocations::watch(store.clone(), Duration::from_millis(20));
+        assert!(revocations.ids.borrow().is_empty());
+        std::fs::set_permissions(&path, mode).expect("chmod back");
+
+        let mut published = revocations.ids.clone();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            published.wait_for(|ids| ids.contains(&id)),
+        )
+        .await
+        .expect("the paired set is published once the store reads")
+        .expect("the watcher is alive");
+    }
+
+    #[tokio::test]
+    async fn a_revocation_read_while_the_store_is_unreadable_is_read_again() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(uniji_server::devices::DEVICES_FILE);
+        let store = DeviceStore::open(&path).expect("opens");
+        let id = store.provision("phone", "t").expect("provisions");
+        let revocations = Revocations::watch(store.clone(), Duration::from_millis(20));
+        let mode = std::fs::metadata(&path).expect("the store").permissions();
+        store.revoke(&id.to_string()).expect("revokes");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // A mode change leaves the stamp as it was.
+        std::fs::set_permissions(&path, mode).expect("chmod back");
+
+        let mut published = revocations.ids.clone();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            published.wait_for(|ids| !ids.contains(&id)),
+        )
+        .await
+        .expect("the revocation is published once the store reads again")
+        .expect("the watcher is alive");
     }
 }

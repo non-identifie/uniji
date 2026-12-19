@@ -5,10 +5,13 @@
 //! splice. It sends nothing of its own, since the daemon must see the far
 //! client's `initialize`.
 
-use std::io::Read as _;
+use std::io::Read;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, ready};
 
 use anyhow::Result;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, DuplexStream};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf};
 
 use crate::exit::{ExitKind, Failure};
 
@@ -18,25 +21,66 @@ const STDIN_CHUNK: usize = 8 * 1024;
 /// runtime shutdown waits on that pool, so a relay whose daemon left first would
 /// outlive it while `ssh` holds stdin open, and the far client would never see EOF.
 #[must_use]
-pub fn detached_stdin() -> DuplexStream {
-    let (reader, mut writer) = tokio::io::duplex(STDIN_CHUNK);
+pub fn detached_stdin() -> DetachedInput {
+    detached(std::io::stdin())
+}
+
+/// What [`detached_stdin`] reads: the source's bytes, then its end, or the error
+/// that stopped it, so a failed read is not taken for the end of the input.
+#[derive(Debug)]
+pub struct DetachedInput {
+    pipe: DuplexStream,
+    failure: Arc<Mutex<Option<std::io::Error>>>,
+}
+
+/// `source`, read on a thread of its own, as [`detached_stdin`] reads standard input.
+#[must_use]
+pub fn detached(mut source: impl Read + Send + 'static) -> DetachedInput {
+    let (pipe, mut writer) = tokio::io::duplex(STDIN_CHUNK);
+    let failure = Arc::new(Mutex::new(None));
+    let failed = Arc::clone(&failure);
     let runtime = tokio::runtime::Handle::current();
     std::thread::spawn(move || {
-        let mut stdin = std::io::stdin().lock();
         let mut chunk = vec![0; STDIN_CHUNK];
         loop {
-            let read = match stdin.read(&mut chunk) {
+            let read = match source.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(read) => read,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(error) => {
+                    *failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+                    break;
+                }
             };
             if runtime.block_on(writer.write_all(&chunk[..read])).is_err() {
                 break;
             }
         }
     });
-    reader
+    DetachedInput { pipe, failure }
+}
+
+impl AsyncRead for DetachedInput {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut this.pipe).poll_read(cx, buf))?;
+        let ended = buf.filled().len() == before && buf.remaining() > 0;
+        if ended
+            && let Some(error) = this
+                .failure
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        {
+            return Poll::Ready(Err(error));
+        }
+        Poll::Ready(Ok(()))
+    }
 }
 
 /// Splices `input` to the daemon and the daemon to `output` until either
@@ -77,4 +121,42 @@ pub async fn splice(
         done = received => done?,
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncReadExt as _;
+
+    use super::*;
+
+    struct FailsAfter(Option<&'static [u8]>);
+
+    impl Read for FailsAfter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.take() {
+                Some(bytes) => {
+                    buf[..bytes.len()].copy_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+                None => Err(std::io::Error::other("the terminal went away")),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_reaches_the_reader_after_what_was_read() {
+        let mut input = detached(FailsAfter(Some(b"{}\n")));
+        let mut read = Vec::new();
+        let error = input.read_to_end(&mut read).await.expect_err("not an end");
+        assert_eq!(read, b"{}\n");
+        assert_eq!(error.to_string(), "the terminal went away");
+    }
+
+    #[tokio::test]
+    async fn an_ended_source_reads_to_its_end() {
+        let mut input = detached(&b"{}\n"[..]);
+        let mut read = Vec::new();
+        input.read_to_end(&mut read).await.expect("ends");
+        assert_eq!(read, b"{}\n");
+    }
 }

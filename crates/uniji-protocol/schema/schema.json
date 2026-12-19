@@ -236,6 +236,13 @@
           "description": "Absent reads `true`.",
           "type": "boolean"
         },
+        "backend": {
+          "description": "The id of the backend it runs on, one of those under [`key::BACKENDS`].",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "command": {
           "description": "The command line that starts it.",
           "type": "string"
@@ -272,6 +279,193 @@
       ],
       "type": "object"
     },
+    "AdvertisedBackend": {
+      "description": "One backend, as listed under [`key::BACKENDS`](crate::meta::key::BACKENDS); a server lists\nitself first.",
+      "properties": {
+        "capabilities": {
+          "anyOf": [
+            {
+              "$ref": "acp.json#/$defs/AgentCapabilities"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the server serves of this backend's sessions and agents; absent on the server's own\nentry, whose are the connection's, and on a backend not reached yet."
+        },
+        "id": {
+          "description": "Unique in the server's list; what an agent's `backend` names.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "What it is, for a client that marks one kind apart from another.",
+          "type": "string"
+        },
+        "link": {
+          "$ref": "#/$defs/BackendLink",
+          "description": "The server's link to it."
+        },
+        "name": {
+          "description": "What a person is shown for it.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why it is not live, for a person.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "since": {
+          "description": "Unix epoch milliseconds of when it stopped being live; absent while it is.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "via": {
+          "description": "The id of the backend it is reached through; absent when the server reaches it itself.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "kind",
+        "link"
+      ],
+      "type": "object"
+    },
+    "AgentAuthChangedNotification": {
+      "description": "`_sh.uniji/auth/changed`: an agent read its sign-in again.",
+      "properties": {
+        "_meta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SequencedMeta"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Uniji's members, absent on a notification that carries none."
+        },
+        "accounts": {
+          "description": "The accounts the agent has configured, whole. Absent when it does not say.",
+          "items": {
+            "$ref": "acp.json#/$defs/AuthAccount"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "agent": {
+          "description": "The agent, as `sh.uniji/agents` names it.",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "acp.json#/$defs/AuthState",
+          "description": "The agent's reading."
+        }
+      },
+      "required": [
+        "agent",
+        "state"
+      ],
+      "type": "object"
+    },
+    "AgentAuthMethod": {
+      "description": "One way to sign an agent in.",
+      "properties": {
+        "description": {
+          "description": "More about the method, for a person.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/AuthMethodKind",
+          "description": "How the method runs."
+        },
+        "methodId": {
+          "description": "What `_sh.uniji/auth/login` names.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The method's display name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "methodId",
+        "name",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "AgentAuthStatusRequest": {
+      "description": "`_sh.uniji/auth/status`: asks one agent whether it is signed in.",
+      "properties": {
+        "agent": {
+          "description": "The agent, as `sh.uniji/agents` names it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent"
+      ],
+      "type": "object"
+    },
+    "AgentAuthStatusResponse": {
+      "description": "What an agent says of its sign-in, and how it can be signed in and out.",
+      "properties": {
+        "accounts": {
+          "description": "The accounts the agent has configured, for display. Absent when it does not say.",
+          "items": {
+            "$ref": "acp.json#/$defs/AuthAccount"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "methods": {
+          "description": "The ways the agent can be signed in; empty when it has no live connection.",
+          "items": {
+            "$ref": "#/$defs/AgentAuthMethod"
+          },
+          "type": "array"
+        },
+        "seq": {
+          "description": "The place on the `auth` topic the reading reflects.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "signOut": {
+          "description": "Whether `_sh.uniji/auth/logout` is served for this agent.",
+          "type": "boolean"
+        },
+        "state": {
+          "$ref": "acp.json#/$defs/AuthState",
+          "description": "The agent's reading; `unknown` when it has no live connection or serves none."
+        }
+      },
+      "required": [
+        "state",
+        "methods",
+        "signOut",
+        "seq"
+      ],
+      "type": "object"
+    },
     "AgentList": {
       "description": "What `_sh.uniji/agent/list` answers: the list `sh.uniji/agents` holds, read again, under the same\nrules.",
       "properties": {
@@ -286,6 +480,45 @@
       "required": [
         "agents"
       ],
+      "type": "object"
+    },
+    "AgentLoginRequest": {
+      "description": "`_sh.uniji/auth/login`: signs one agent in. Answered once the agent is, or has refused.",
+      "properties": {
+        "agent": {
+          "description": "The agent, as `sh.uniji/agents` names it.",
+          "type": "string"
+        },
+        "methodId": {
+          "description": "One of the `methods` its status lists.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent",
+        "methodId"
+      ],
+      "type": "object"
+    },
+    "AgentLoginResponse": {
+      "description": "The agent is signed in.",
+      "type": "object"
+    },
+    "AgentLogoutRequest": {
+      "description": "`_sh.uniji/auth/logout`: signs one agent out.",
+      "properties": {
+        "agent": {
+          "description": "The agent, as `sh.uniji/agents` names it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent"
+      ],
+      "type": "object"
+    },
+    "AgentLogoutResponse": {
+      "description": "The agent is signed out.",
       "type": "object"
     },
     "AskedOption": {
@@ -349,6 +582,63 @@
         "question"
       ],
       "type": "object"
+    },
+    "AuthMethodKind": {
+      "anyOf": [
+        {
+          "const": "agent",
+          "description": "The agent signs itself in, asking what it needs of the client that called\n`_sh.uniji/auth/login`.",
+          "type": "string"
+        },
+        {
+          "const": "terminal",
+          "description": "The agent's own program signs it in, in a terminal.",
+          "type": "string"
+        },
+        {
+          "description": "A kind this build does not know.",
+          "type": "string"
+        }
+      ],
+      "description": "How a sign-in method runs. A client offers none it does not know."
+    },
+    "BackendChangedNotification": {
+      "description": "`_sh.uniji/backend/changed`: a backend, as it now stands.",
+      "properties": {
+        "backend": {
+          "$ref": "#/$defs/AdvertisedBackend",
+          "description": "The backend's whole current state."
+        }
+      },
+      "required": [
+        "backend"
+      ],
+      "type": "object"
+    },
+    "BackendLink": {
+      "description": "The state of a server's link to a backend.",
+      "oneOf": [
+        {
+          "const": "live",
+          "description": "Its sessions are current.",
+          "type": "string"
+        },
+        {
+          "const": "reconnecting",
+          "description": "The server is trying to reach it.",
+          "type": "string"
+        },
+        {
+          "const": "restarting",
+          "description": "It said it is stopping, and may come back.",
+          "type": "string"
+        },
+        {
+          "const": "down",
+          "description": "Not reached, or a state this build does not know.",
+          "type": "string"
+        }
+      ]
     },
     "BalanceUnit": {
       "anyOf": [
@@ -531,6 +821,22 @@
       ],
       "type": "object"
     },
+    "CursorRewindMeta": {
+      "description": "What Uniji adds to a cursor's `capabilities.rewind`, under [`key::SESSION_REWIND`].",
+      "properties": {
+        "modes": {
+          "description": "The modes this position serves. Never empty.",
+          "items": {
+            "$ref": "#/$defs/RewindMode"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "modes"
+      ],
+      "type": "object"
+    },
     "Delivery": {
       "description": "A scheduled job's output arriving as a prompt.",
       "properties": {
@@ -654,13 +960,13 @@
           "description": "The server's id for the elicitation, the one `_sh.uniji/elicitation/respond` names."
         },
         "message": {
-          "description": "The agent's framing of the form.",
+          "description": "The agent's framing of the form or the page.",
           "type": "string"
         },
         "mode": {
           "$ref": "#/$defs/RaisedMode",
           "default": "form",
-          "description": "ACP's mode; only `form` is raised."
+          "description": "ACP's mode."
         },
         "requestedAt": {
           "default": 0,
@@ -671,11 +977,7 @@
         },
         "requestedSchema": {
           "$ref": "acp.json#/$defs/ElicitationSchema",
-          "default": {
-            "properties": {},
-            "type": "object"
-          },
-          "description": "What was asked."
+          "description": "What was asked; absent in URL mode."
         },
         "response": {
           "anyOf": [
@@ -690,6 +992,13 @@
         },
         "toolCallId": {
           "description": "The id of the call the elicitation belongs to.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "description": "The page the person was asked to open, in URL mode.",
           "type": [
             "string",
             "null"
@@ -725,7 +1034,7 @@
       "type": "object"
     },
     "ElicitationRequestedNotification": {
-      "description": "An agent asking a person to fill in a form. The turn behind it is blocked\nuntil a client answers.",
+      "description": "An agent asking a person to fill in a form or open a page. The turn behind it is blocked\nuntil a client answers.",
       "properties": {
         "_meta": {
           "additionalProperties": true,
@@ -755,11 +1064,11 @@
         "mode": {
           "$ref": "#/$defs/RaisedMode",
           "default": "form",
-          "description": "How the agent asks; always form."
+          "description": "How the agent asks."
         },
         "requestedSchema": {
           "$ref": "acp.json#/$defs/ElicitationSchema",
-          "description": "The form to fill in."
+          "description": "The form to fill in; absent in URL mode."
         },
         "sessionId": {
           "description": "The session whose turn is waiting.",
@@ -771,13 +1080,19 @@
             "string",
             "null"
           ]
+        },
+        "url": {
+          "description": "The page to open, in URL mode.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
         "sessionId",
         "elicitationId",
-        "message",
-        "requestedSchema"
+        "message"
       ],
       "type": "object"
     },
@@ -1108,6 +1423,13 @@
     "FetchFileRequest": {
       "description": "The result is ACP's `BlobResourceContents`.",
       "properties": {
+        "agent": {
+          "description": "The agent whose server is asked, named as it is advertised, when no session is named;\nabsent asks the server the client is connected to.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "preview": {
           "anyOf": [
             {
@@ -1258,6 +1580,17 @@
           },
           "type": "array"
         },
+        "cursorId": {
+          "anyOf": [
+            {
+              "$ref": "acp.json#/$defs/CursorId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "ACP's draft cursor: the position the fork holds the session up to. Absent and `null` fork\nthe whole history."
+        },
         "cwd": {
           "description": "Where the fork runs; absent, it runs where the source does.",
           "type": [
@@ -1345,6 +1678,13 @@
     "ListDirectoryRequest": {
       "description": "`_sh.uniji/directory/list`'s params: which directory to list. The protocol specification's\n*Directories* page, § The entry screen and § Containment, states the rules.",
       "properties": {
+        "agent": {
+          "description": "The agent whose server is asked, named as it is advertised; absent asks the server the\nclient is connected to.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "path": {
           "description": "The directory to list, an absolute path; absent asks for the entry screen.",
           "type": [
@@ -1617,6 +1957,13 @@
           },
           "type": "array"
         },
+        "cursors": {
+          "description": "ACP's draft cursors before the prompts of `transcript` that `session/fork` or\n`session/rewind` takes.",
+          "items": {
+            "$ref": "acp.json#/$defs/CursorUpdate"
+          },
+          "type": "array"
+        },
         "earlier": {
           "description": "Present only when entries older than `transcript` exist: the `before`\nof the `_sh.uniji/session/page` that reads them.",
           "format": "uint64",
@@ -1736,6 +2083,13 @@
     "PageResponse": {
       "description": "`_sh.uniji/session/page`'s result: the entries below `before`, in order.",
       "properties": {
+        "cursors": {
+          "description": "ACP's draft cursors before the prompts of `transcript` that `session/fork` or\n`session/rewind` takes.",
+          "items": {
+            "$ref": "acp.json#/$defs/CursorUpdate"
+          },
+          "type": "array"
+        },
         "earlier": {
           "description": "Absent once `transcript` reaches the transcript's head.",
           "format": "uint64",
@@ -2169,11 +2523,16 @@
       "type": "object"
     },
     "RaisedMode": {
-      "description": "ACP's `mode` on a raised elicitation. Form mode is the only one a server raises.",
+      "description": "ACP's `mode` on a raised elicitation.",
       "oneOf": [
         {
           "const": "form",
           "description": "A form the person fills in.",
+          "type": "string"
+        },
+        {
+          "const": "url",
+          "description": "A page the person opens, outside the client.",
           "type": "string"
         }
       ]
@@ -2549,6 +2908,15 @@
             "string",
             "null"
           ]
+        },
+        "resetsAt": {
+          "description": "When the limit that refused the turn resets, in Unix epoch milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [
@@ -2737,6 +3105,15 @@
         },
         "background": {
           "description": "How many pieces of the session's work are still live in the background,\npaused ones included; absent when the server cannot observe them.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "backgroundPaused": {
+          "description": "How many of `background` are paused, never more than it; absent when none is.",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -3063,7 +3440,7 @@
           ]
         },
         "additionalDirectories": {
-          "description": "Accepted and ignored: departure D1.",
+          "description": "Passed to the agent, or refused when the server offers no roots or, with `sessionId`,\nwhen they are not that session's.",
           "items": {
             "type": "string"
           },
@@ -3082,6 +3459,23 @@
             "string",
             "null"
           ]
+        }
+      },
+      "type": "object"
+    },
+    "SessionRewindMeta": {
+      "description": "What Uniji adds to `session/rewind`, under [`key::SESSION_REWIND`].",
+      "properties": {
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RewindMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What is taken back. Absent is the conversation, all ACP's rewind takes."
         }
       },
       "type": "object"
@@ -3350,7 +3744,7 @@
       "description": "What a server advertises about subscriptions, under [`key::SUBSCRIPTIONS`].",
       "properties": {
         "topics": {
-          "description": "The topic shapes served, as prefixes a client matches on: `session:`, `sessions`,\n`accounts`.",
+          "description": "The topic shapes served, as prefixes a client matches on: `session:`, `sessions`,\n`accounts`, `auth`.",
           "items": {
             "type": "string"
           },
@@ -3639,8 +4033,8 @@
       "type": "object"
     },
     "Topic": {
-      "description": "A stream a subscription names: `sessions`, `accounts`, or `session:` followed by a non-empty session id.",
-      "pattern": "^(sessions|accounts|session:.+)$",
+      "description": "A stream a subscription names: `sessions`, `accounts`, `auth`, or `session:` followed by a non-empty session id.",
+      "pattern": "^(sessions|accounts|auth|session:.+)$",
       "type": "string"
     },
     "Tracking": {
@@ -3978,7 +4372,7 @@
           "description": "The source's reading of how tight the window is."
         },
         "primary": {
-          "description": "Whether a client shows this window unfolded.",
+          "description": "Whether this is one of the account's main limits.",
           "type": "boolean"
         },
         "resetsAt": {

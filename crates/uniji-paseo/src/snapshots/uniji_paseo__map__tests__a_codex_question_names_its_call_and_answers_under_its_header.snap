@@ -1,0 +1,20 @@
+---
+source: crates/uniji-paseo/src/map.rs
+---
+{
+  "type": "string",
+  "title": "Size",
+  "description": "Which size should the probe report?",
+  "oneOf": [
+    {
+      "const": "small",
+      "title": "small",
+      "description": "Report small."
+    },
+    {
+      "const": "large",
+      "title": "large",
+      "description": "Report large."
+    }
+  ]
+}

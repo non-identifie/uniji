@@ -82,8 +82,9 @@ impl fmt::Display for CatalogError {
             }
             Self::IdCarriesSeparator { id } => write!(
                 f,
-                "agent id {id:?} must not contain {:?}",
-                crate::ADAPTER_ID_SEPARATOR
+                "agent id {id:?} must not contain {:?} or {:?}",
+                crate::ADAPTER_ID_SEPARATOR,
+                crate::SERVER_NAME_SEPARATOR
             ),
         }
     }
@@ -111,9 +112,9 @@ impl AdapterCatalog {
                     });
                 }
             }
-            // Session ids are `<adapter><sep><generation><sep><acp id>`; a
-            // separator in the id would make them ambiguous.
-            if adapter.id.contains(crate::ADAPTER_ID_SEPARATOR) {
+            // Session ids are `<adapter>:<generation>:<acp id>`, and the hub names a relayed
+            // agent `<server>/<agent>`: either separator in the id would make one ambiguous.
+            if adapter.id.contains(crate::AGENT_ID_RESERVED) {
                 return Err(CatalogError::IdCarriesSeparator {
                     id: adapter.id.clone(),
                 });
@@ -271,12 +272,12 @@ mod tests {
     /// Same injectivity rule `--agent` ids obey — an id is an adapter name.
     #[test]
     fn an_id_carrying_the_session_separator_is_refused() {
-        assert_eq!(
-            AdapterCatalog::from_parts(vec![adapter("a:b", "x")], None),
-            Err(CatalogError::IdCarriesSeparator {
-                id: "a:b".to_string()
-            })
-        );
+        for id in ["a:b", "a/b"] {
+            assert_eq!(
+                AdapterCatalog::from_parts(vec![adapter(id, "x")], None),
+                Err(CatalogError::IdCarriesSeparator { id: id.to_string() })
+            );
+        }
     }
 
     #[test]

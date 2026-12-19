@@ -554,6 +554,7 @@ fn row_summary(row: &Value) -> Option<SessionInfo> {
             turn_started_at: None,
             agent_session_id: text("upstreamSessionId").map(ToString::to_string),
             background: None,
+            background_paused: None,
             unread_since: unread_since(row),
             mark: uniji_protocol::session::SessionMark::Unmarked,
             needs_user: needs_user(None, flag(row, "awaitingInput") && !flag(row, "busy")),

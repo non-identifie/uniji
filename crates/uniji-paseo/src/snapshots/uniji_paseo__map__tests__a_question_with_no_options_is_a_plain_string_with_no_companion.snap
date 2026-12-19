@@ -1,0 +1,20 @@
+---
+source: crates/uniji-paseo/src/map.rs
+---
+{
+  "type": "object",
+  "properties": {
+    "q1": {
+      "type": "string",
+      "title": "Message",
+      "description": "Commit message?"
+    }
+  },
+  "_meta": {
+    "sh.uniji/form": {
+      "order": [
+        "q1"
+      ]
+    }
+  }
+}

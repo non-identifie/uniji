@@ -44,6 +44,28 @@ async fn an_acp_version_below_the_one_served_is_refused_and_the_connection_stays
     assert_eq!(greeted["result"]["protocolVersion"], 2, "{greeted}");
 }
 
+#[tokio::test]
+async fn a_server_lists_itself_alone_and_names_itself_on_each_agent() {
+    let mut connection = answering();
+    let greeted = answer_to(&mut connection, initialize_frame(1)).await;
+    let declared = &greeted["result"]["capabilities"]["_meta"];
+    assert_eq!(
+        declared["sh.uniji/backends"],
+        json!([{"id": "stub", "name": "Stub", "kind": "stub", "link": "live"}])
+    );
+    assert_eq!(declared["sh.uniji/agents"][0]["backend"], "stub");
+
+    let listed = answer_to(
+        &mut connection,
+        json!({"jsonrpc": "2.0", "id": 2, "method": method::LIST_AGENTS}),
+    )
+    .await;
+    assert_eq!(
+        listed["result"]["agents"], declared["sh.uniji/agents"],
+        "a list read again names them the same way"
+    );
+}
+
 fn acp_initialize_frame(id: u64) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "method": "initialize",
         "params": {"protocolVersion": 2, "info": {"name": "acp", "version": "0"}}})

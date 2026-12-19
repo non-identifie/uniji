@@ -395,6 +395,7 @@ mod tests {
                 tool_call_id: None,
                 message: message.to_string(),
                 requested_schema: serde_json::from_value(schema).expect("a form"),
+                url: None,
                 response: None,
                 requested_at: 0,
                 decided_at: None,

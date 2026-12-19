@@ -17,6 +17,11 @@ include = ["src/**/*.rs", "tests/**/*.rs", "CHANGELOG.md", "LICENSE-MIT", "LICEN
 name = "uniji"
 path = "src/main.rs"
 
+[features]
+default = ["opentunnel"]
+# Remote access through an embedded OpenTunnel client, off until `opentunnel.on` is set.
+opentunnel = ["uniji-cli/opentunnel"]
+
 [dependencies]
 uniji-cli = { workspace = true }
 anyhow = { workspace = true }
@@ -26,6 +31,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 uniji-tui = { workspace = true }
 tempfile = { workspace = true }
 uniji-client = { workspace = true }
+uniji-adapter-host = { workspace = true }
 uniji-daemon = { workspace = true, features = ["testing"] }
 uniji-protocol = { workspace = true }
 serde_json = { workspace = true }

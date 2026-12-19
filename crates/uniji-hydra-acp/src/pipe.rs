@@ -23,6 +23,12 @@ impl std::fmt::Debug for Pipe {
 }
 
 impl Pipe {
+    /// The served pipe alone, for a client that hears no archive records from elsewhere.
+    #[must_use]
+    pub fn into_served(self) -> pipe::Pipe {
+        self.served
+    }
+
     /// Applied on the runtime the pipe was opened on, so the caller need not be in it.
     pub fn archive_arrived(&self, record: String) {
         let hub = Arc::clone(&self.hub);

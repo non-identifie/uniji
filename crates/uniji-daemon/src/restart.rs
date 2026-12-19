@@ -78,7 +78,8 @@ pub fn watch_binary(state: Arc<SharedState>, path: PathBuf, poll: Duration) {
 /// `argv[0]` when absolute, else `current_exe`. `current_exe` names the build
 /// file itself, which a package upgrade removes; `argv[0]` is the path the
 /// supervisor launched, which then leads to the new build.
-fn running_binary() -> Option<PathBuf> {
+#[must_use]
+pub fn running_binary() -> Option<PathBuf> {
     std::env::args_os()
         .next()
         .map(PathBuf::from)

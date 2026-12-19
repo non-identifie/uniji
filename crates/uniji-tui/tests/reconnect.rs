@@ -15,7 +15,7 @@ use tokio::sync::watch;
 use uniji_client::backends::{Connectors, uniji};
 use uniji_client::{Incoming, LineSink, LineSource, Link};
 use uniji_config::BackendKind;
-use uniji_daemon::wire::method::SHUTDOWN;
+use uniji_protocol::daemon::method::SHUTDOWN;
 use uniji_tui::sessions::Down;
 use uniji_tui::{Backends, LOCAL, Shell};
 

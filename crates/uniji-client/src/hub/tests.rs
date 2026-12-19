@@ -1,0 +1,1894 @@
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::collections::HashSet;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use uniji_config::{BackendKind, Credential};
+
+use super::*;
+use crate::link::ChannelLink;
+
+const SOON: Duration = Duration::from_secs(5);
+const MEMORY: BackendKind = BackendKind::named("memory");
+
+/// A server whose list always fails.
+const BROKEN: &str = "broken";
+
+/// Every frame one server received.
+type Received = Arc<Mutex<Vec<Value>>>;
+
+/// A server without accounts.
+const BARE: &str = "bare";
+
+/// Renaming a session to it stops the server: it closes its link and answers nothing.
+const STOP: &str = "stop";
+
+/// A server that answers with something other than an object.
+const ODD: &str = "odd";
+
+/// A server whose handshake carries no capabilities.
+const EMPTY: &str = "empty";
+
+/// A server that closes its link on a repeated `initialize`.
+const ONCE: &str = "once";
+
+/// A server that never answers `initialize`.
+const SILENT: &str = "silent";
+
+/// A server that answers `initialize` once [`LATE_BY`] has passed.
+const LATE: &str = "late";
+
+/// Past the hub's own wait for a greeting.
+const LATE_BY: Duration = Duration::from_secs(20);
+
+/// A server that closes its link on `initialize`.
+const GONE: &str = "gone";
+
+/// Renaming a session to it announces a stop, names a backend of the server's own, and
+/// closes the link.
+const RESTART: &str = "restart";
+
+/// Renaming a session to it has the server report its own link to what it speaks to as lost,
+/// and keep its link to the hub open.
+const UPSTREAM_DOWN: &str = "upstream-down";
+
+/// Renaming a session to it has the server report that link as reached again.
+const UPSTREAM_UP: &str = "upstream-up";
+
+/// A server whose one agent cannot run.
+const NO_AGENT: &str = "no-agent";
+
+fn sent_to(received: &Received, method: &str) -> usize {
+    let frames = received.lock().unwrap();
+    frames
+        .iter()
+        .filter(|frame| frame["method"] == method)
+        .count()
+}
+
+/// Whether the server closes its link on this request, after what it says first. [`LATE`]'s
+/// wait is here too.
+async fn hangs_up(
+    name: &str,
+    frame: &Value,
+    received: &Received,
+    sink: &mut Box<dyn LineSink>,
+) -> bool {
+    let method = frame["method"].as_str().unwrap_or_default();
+    if method == method::INITIALIZE && name == LATE {
+        tokio::time::sleep(LATE_BY).await;
+    }
+    if method == method::INITIALIZE {
+        return name == GONE || (name == ONCE && sent_to(received, method) > 1);
+    }
+    if method == method::AUTH_LOGIN {
+        let page = json!({"jsonrpc": "2.0", "id": "page-1", "method": "elicitation/create",
+            "params": {"requestId": frame["id"]}});
+        let unrelated = json!({"jsonrpc": "2.0", "id": "other-1", "method": "_example/ask",
+            "params": {"requestId": frame["id"]}});
+        for asked in [page, unrelated] {
+            sink.send_line(&asked.to_string()).await.unwrap();
+        }
+    }
+    if method != method::SET_TITLE {
+        return false;
+    }
+    let title = &frame["params"]["title"];
+    if title == UPSTREAM_DOWN || title == UPSTREAM_UP {
+        let mut backend = own_backend(name);
+        if title == UPSTREAM_DOWN {
+            backend["link"] = json!("reconnecting");
+            backend["reason"] = json!("the server stopped");
+        }
+        let told = json!({"jsonrpc": "2.0", "method": notification::BACKEND_CHANGED,
+            "params": {"backend": backend}});
+        sink.send_line(&told.to_string()).await.unwrap();
+        return false;
+    }
+    if frame["params"]["title"] == RESTART {
+        for told in [
+            json!({"jsonrpc": "2.0", "method": notification::BACKEND_CHANGED,
+                "params": {"backend": own_backend(name)}}),
+            json!({"jsonrpc": "2.0", "method": notification::SERVER_STOPPING, "params": {}}),
+        ] {
+            sink.send_line(&told.to_string()).await.unwrap();
+        }
+        return true;
+    }
+    frame["params"]["title"] == STOP
+}
+
+fn refusal(name: &str, method: &str, frame: &Value) -> Option<(i64, &'static str)> {
+    let of_accounts = frame["params"]["topic"] == "accounts";
+    match (name, method) {
+        (BROKEN, method::INITIALIZE | method::LIST_SESSIONS | method::LIST_AGENTS) => {
+            Some((-32603, "broken"))
+        }
+        (BARE, method::LIST_ACCOUNTS) => Some((-32601, "no accounts")),
+        (LEAN, method::LIST_AGENTS) => Some((-32601, "no agent list")),
+        (BARE | LEAN, method::SUBSCRIBE) if of_accounts => Some((-32602, "no accounts topic")),
+        _ => None,
+    }
+}
+
+/// Lists `sessions`, each on agent `claude` under account `acct`, and runs that one agent
+/// and account. It counts each topic from 100 when it is the core and from 5 otherwise,
+/// and stamps each event with that count. Subscribed to `accounts`, it reports the
+/// account changed and then removed; to anything else, it asks the client `question-1`.
+/// Renaming a session reports it changed.
+fn server(name: &'static str, sessions: &[&str], received: Received) -> ChannelLink {
+    let (hub_side, server_side) = ChannelLink::pair();
+    let rows: Vec<Value> = sessions.iter().map(|id| row(id)).collect();
+    tokio::spawn(async move {
+        let (mut sink, mut source) = Box::new(server_side).split();
+        let base = if name == CORE { 100 } else { 5 };
+        let (mut listed, mut accounted) = (base, base);
+        let stamped = |method: &str, mut params: Value, seq: u64, topic: &str| {
+            params["_meta"]["sh.uniji/seq"] = json!({"seq": seq, "topic": topic});
+            json!({"jsonrpc": "2.0", "method": method, "params": params})
+        };
+        while let Incoming::Line(line) = source.next_incoming().await {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            received.lock().unwrap().push(frame.clone());
+            let (Some(id), Some(method)) = (frame.get("id"), frame["method"].as_str()) else {
+                continue;
+            };
+            if method == method::INITIALIZE && name == SILENT {
+                continue;
+            }
+            if hangs_up(name, &frame, &received, &mut sink).await {
+                return;
+            }
+            let mut told = Vec::new();
+            let agents = agents_of(name);
+            let answered = |result: Value| json!({"jsonrpc": "2.0", "id": id, "result": result});
+            let answer = match method {
+                _ if let Some((code, message)) = refusal(name, method, &frame) => {
+                    json!({"jsonrpc": "2.0", "id": id,
+                        "error": {"code": code, "message": message}})
+                }
+                method::INITIALIZE | method::LIST_SESSIONS | method::SUBSCRIBE if name == ODD => {
+                    answered(json!(7))
+                }
+                method::INITIALIZE if name == EMPTY => answered(json!({"protocolVersion": 1})),
+                method::INITIALIZE => answered(handshake_of(name, agents)),
+                method::SUBSCRIBE if frame["params"]["topic"] == "accounts" => {
+                    let reply = answered(json!({"topic": "accounts", "seq": accounted}));
+                    accounted += 1;
+                    told.push(stamped(
+                        notification::ACCOUNT_CHANGED,
+                        json!({"account": account()}),
+                        accounted,
+                        "accounts",
+                    ));
+                    accounted += 1;
+                    told.push(stamped(
+                        notification::ACCOUNT_REMOVED,
+                        json!({"accountId": "acct"}),
+                        accounted,
+                        "accounts",
+                    ));
+                    reply
+                }
+                method::SUBSCRIBE => {
+                    told.push(json!({"jsonrpc": "2.0", "id": "question-1",
+                        "method": "session/request_permission", "params": {"from": name}}));
+                    answered(json!({"topic": frame["params"]["topic"], "seq": listed}))
+                }
+                method::LIST_SESSIONS => answered(json!({"sessions": rows,
+                    "_meta": {"sh.uniji/sessionList": {"seq": listed}}})),
+                method::LIST_AGENTS => answered(json!({"agents": agents})),
+                method::LIST_ACCOUNTS => {
+                    answered(json!({"accounts": [account()], "seq": accounted}))
+                }
+                method::NEW_SESSION | method::SET_TITLE => {
+                    let session = frame["params"]["sessionId"]
+                        .as_str()
+                        .map_or_else(|| format!("{name}-new"), str::to_string);
+                    listed += 1;
+                    let mut changed = row(&session);
+                    changed["title"] = frame["params"]["title"].clone();
+                    told.push(stamped(
+                        notification::SESSION_CHANGED,
+                        json!({"session": changed}),
+                        listed,
+                        "sessions",
+                    ));
+                    answered(json!({"sessionId": session}))
+                }
+                _ => answered(json!({})),
+            };
+            sink.send_line(&answer.to_string()).await.unwrap();
+            for frame in told {
+                sink.send_line(&frame.to_string()).await.unwrap();
+            }
+        }
+    });
+    hub_side
+}
+
+/// A server that serves less than [`rich`]: no accounts, and no agent list.
+const LEAN: &str = "lean";
+
+fn rich() -> Value {
+    json!({
+        "loadSession": true,
+        "session": {"delete": {}, "fork": {},
+            "_meta": {"sh.uniji/mark": {"marks": ["pinned", "parked"]}}},
+        "_meta": {
+            "sh.uniji/home": "/rich",
+            "sh.uniji/upload": {"maxSize": 100},
+            "sh.uniji/accounts": {},
+            "sh.uniji/subscriptions": {"topics": ["sessions", "accounts"]}
+        }
+    })
+}
+
+fn lean() -> Value {
+    json!({
+        "loadSession": true,
+        "session": {"delete": {}, "_meta": {"sh.uniji/mark": {"marks": ["pinned"]}}},
+        "_meta": {
+            "sh.uniji/home": "/lean",
+            "sh.uniji/upload": {"maxSize": 50},
+            "sh.uniji/subscriptions": {"topics": ["sessions"]}
+        }
+    })
+}
+
+fn handshake_of(name: &str, agents: Value) -> Value {
+    let mut capabilities = if name == LEAN { lean() } else { rich() };
+    capabilities["_meta"]["sh.uniji/agents"] = agents;
+    capabilities["_meta"]["sh.uniji/backends"] = json!([own_backend(name)]);
+    json!({"protocolVersion": 1, "capabilities": capabilities})
+}
+
+/// The entry a server lists itself under, every one of them by the name the core has.
+fn own_backend(name: &str) -> Value {
+    json!({"id": CORE, "name": name, "kind": "uniji", "link": "live"})
+}
+
+fn agents_of(name: &str) -> Value {
+    json!([{"name": "claude", "command": "c", "available": name != NO_AGENT, "backend": CORE}])
+}
+
+fn row(id: &str) -> Value {
+    json!({"sessionId": id, "cwd": "/tmp",
+        "_meta": {"sh.uniji/session": {"agent": "claude", "account": "acct"}}})
+}
+
+fn account() -> Value {
+    json!({"accountId": "acct", "agents": ["claude"]})
+}
+
+struct Hubbed {
+    sink: Box<dyn LineSink>,
+    source: Box<dyn LineSource>,
+    received: HashMap<&'static str, Received>,
+}
+
+impl Hubbed {
+    /// A hub in front of `core`, relaying `relayed`, each named with its sessions.
+    fn serving(core: &[&str], relayed: &[(&'static str, &'static [&'static str])]) -> Self {
+        Self::serving_as(CORE, core, relayed)
+    }
+
+    /// [`Self::serving`] with a core that behaves as the server `as_named`; its frames are
+    /// still read under [`CORE`].
+    fn serving_as(
+        as_named: &'static str,
+        core: &[&str],
+        relayed: &[(&'static str, &'static [&'static str])],
+    ) -> Self {
+        let mut received = HashMap::new();
+        let core_log = Received::default();
+        received.insert(CORE, core_log.clone());
+        let core = Box::new(server(as_named, core, core_log));
+        let mut held = HashMap::new();
+        for (name, sessions) in relayed {
+            let log = Received::default();
+            received.insert(*name, log.clone());
+            held.insert((*name).to_string(), (*name, *sessions, log));
+        }
+        let connectors = Connectors::new().with(MEMORY, move |declared: Declared| {
+            let (name, sessions, log) = held[&declared.id.0].clone();
+            let link: Box<dyn Link> = Box::new(server(name, sessions, log));
+            async move { Ok(link) }
+        });
+        let names: Vec<&str> = relayed.iter().map(|(name, _)| *name).collect();
+        Self::through(core, connectors, &names, received)
+    }
+
+    /// A hub in front of `core`, relaying the servers `names` through `connectors`.
+    fn through(
+        core: Box<dyn Link>,
+        connectors: Connectors,
+        names: &[&str],
+        received: HashMap<&'static str, Received>,
+    ) -> Self {
+        let declared = names
+            .iter()
+            .map(|name| Declared {
+                id: BackendId::from(*name),
+                backend: serde_json::from_value(json!({"kind": "memory", "address": name}))
+                    .unwrap(),
+                credential: Credential::default(),
+            })
+            .collect();
+        Self::relaying(core, Relays::new(Arc::new(connectors), declared), received)
+    }
+
+    fn relaying(
+        core: Box<dyn Link>,
+        relays: Relays,
+        received: HashMap<&'static str, Received>,
+    ) -> Self {
+        let (client, hub_side) = ChannelLink::pair();
+        tokio::spawn(async move { serve(Box::new(hub_side), core, &relays).await });
+        let (sink, source) = Box::new(client).split();
+        Self {
+            sink,
+            source,
+            received,
+        }
+    }
+
+    /// Completes the handshake, which greets the relayed servers.
+    async fn greeted(mut self) -> Self {
+        self.send(
+            &json!({"jsonrpc": "2.0", "id": 0, "method": method::INITIALIZE,
+            "params": {"protocolVersion": 1}}),
+        )
+        .await;
+        while self.next().await["id"] != 0 {}
+        self
+    }
+
+    async fn send(&mut self, frame: &Value) {
+        self.sink.send_line(&frame.to_string()).await.unwrap();
+    }
+
+    async fn next(&mut self) -> Value {
+        let line = tokio::time::timeout(SOON, self.source.next_incoming())
+            .await
+            .expect("the hub sends");
+        let Incoming::Line(line) = line else {
+            panic!("the hub closed: {line:?}");
+        };
+        serde_json::from_str(&line).unwrap()
+    }
+}
+
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_second_servers_session_under_a_listed_id_is_left_out_and_logged() {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    // Workaround: while only one dispatcher is registered, a callsite another test's thread
+    // reaches first caches that thread's lack of interest; a second one keeps it consulted.
+    // https://github.com/tokio-rs/tracing/blob/tracing-core-0.1.37/tracing-core/src/callsite.rs
+    let _second_dispatcher = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let mut hub = Hubbed::serving(&["shared"], &[("beta", &["shared", "beta-1"])])
+        .greeted()
+        .await;
+
+    hub.send(&json!({"jsonrpc": "2.0", "id": 7, "method": method::LIST_SESSIONS}))
+        .await;
+    let listed = hub.next().await;
+
+    assert_eq!(listed["id"], 7);
+    let ids: Vec<_> = listed["result"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["sessionId"].clone())
+        .collect();
+    assert_eq!(ids, [json!("shared"), json!("beta-1")]);
+    let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("left out a session"), "{log}");
+    assert!(
+        log.contains("server=beta") && log.contains("session=\"shared\""),
+        "{log}"
+    );
+}
+
+#[tokio::test]
+async fn two_servers_asking_under_one_id_each_get_their_own_answer() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &[])]).greeted().await;
+
+    let subscribe = json!({"jsonrpc": "2.0", "id": 1, "method": method::SUBSCRIBE,
+        "params": {"topic": "sessions"}});
+    hub.send(&subscribe).await;
+    let mut asked = HashMap::new();
+    while asked.len() < 2 {
+        let frame = hub.next().await;
+        if frame["method"] == "session/request_permission" {
+            asked.insert(
+                frame["params"]["from"].as_str().unwrap().to_string(),
+                frame["id"].clone(),
+            );
+        }
+    }
+    assert_ne!(
+        asked[CORE], asked["beta"],
+        "the client is asked under ids of the hub's"
+    );
+    for (from, id) in &asked {
+        hub.send(&json!({"jsonrpc": "2.0", "id": id, "result": {"to": from}}))
+            .await;
+    }
+    hub.send(&json!({"jsonrpc": "2.0", "id": 2, "method": method::LIST_SESSIONS}))
+        .await;
+    while hub.next().await["id"] != 2 {}
+
+    for from in [CORE, "beta"] {
+        let received = hub.received[from].lock().unwrap();
+        let answers: Vec<_> = received
+            .iter()
+            .filter(|frame| frame.get("method").is_none())
+            .collect();
+        assert_eq!(answers.len(), 1, "{from}: {answers:?}");
+        assert_eq!(answers[0]["id"], "question-1", "{from}");
+        assert_eq!(answers[0]["result"]["to"], from);
+    }
+}
+
+async fn listed(hub: &mut Hubbed) -> Value {
+    hub.send(&json!({"jsonrpc": "2.0", "id": 9, "method": method::LIST_SESSIONS}))
+        .await;
+    loop {
+        let frame = hub.next().await;
+        if frame["id"] == 9 {
+            return frame;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_relayed_server_whose_list_fails_makes_the_merged_list_partial() {
+    let mut hub = Hubbed::serving(&["own"], &[(BROKEN, &[])]).greeted().await;
+
+    let listed = listed(&mut hub).await;
+
+    assert_eq!(
+        listed["result"]["sessions"][0]["sessionId"], "own",
+        "{listed}"
+    );
+    assert_eq!(
+        listed["result"]["_meta"]["sh.uniji/sessionList"]["partial"], true,
+        "{listed}"
+    );
+    assert_eq!(
+        listed["result"]["_meta"]["sh.uniji/sessionList"]["seq"], 0,
+        "the hub's own count, before any event: {listed}"
+    );
+}
+
+/// Sends a request and waits for its answer, setting aside what arrives before it.
+async fn call(hub: &mut Hubbed, id: i64, method: &str, params: Value) -> (Value, Vec<Value>) {
+    hub.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+        .await;
+    let mut before = Vec::new();
+    loop {
+        let frame = hub.next().await;
+        if frame["id"] == id && frame.get("method").is_none() {
+            return (frame, before);
+        }
+        before.push(frame);
+    }
+}
+
+fn meta_of(row: &Value) -> (Value, Value) {
+    let meta = &row["_meta"]["sh.uniji/session"];
+    (meta["agent"].clone(), meta["account"].clone())
+}
+
+#[tokio::test]
+async fn relayed_rows_name_their_servers_agent_and_account() {
+    let mut hub = Hubbed::serving(&["own"], &[("beta", &["beta-1"])])
+        .greeted()
+        .await;
+
+    let listed = listed(&mut hub).await;
+
+    let rows = listed["result"]["sessions"].as_array().unwrap();
+    assert_eq!(meta_of(&rows[0]), (json!("claude"), json!("acct")));
+    assert_eq!(
+        meta_of(&rows[1]),
+        (json!("beta/claude"), json!("beta/acct"))
+    );
+}
+
+fn new_session(agent: &str) -> Value {
+    json!({"cwd": "/tmp", "_meta": {"sh.uniji/sessionNew": {"agent": agent}}})
+}
+
+fn sent(hub: &Hubbed, server: &str, method: &str) -> Vec<Value> {
+    hub.received[server]
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|frame| frame["method"] == method)
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn a_new_session_on_a_prefixed_agent_reaches_its_server_with_the_bare_name() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &[])]).greeted().await;
+
+    let (made, _) = call(&mut hub, 1, method::NEW_SESSION, new_session("beta/claude")).await;
+    let changed = loop {
+        let frame = hub.next().await;
+        if frame["method"] == notification::SESSION_CHANGED {
+            break frame;
+        }
+    };
+    call(
+        &mut hub,
+        2,
+        method::PROMPT,
+        json!({"sessionId": "beta-new", "prompt": []}),
+    )
+    .await;
+
+    assert_eq!(made["result"]["sessionId"], "beta-new");
+    assert_eq!(sent(&hub, CORE, method::NEW_SESSION), Vec::<Value>::new());
+    let asked = sent(&hub, "beta", method::NEW_SESSION);
+    assert_eq!(
+        asked[0]["params"]["_meta"]["sh.uniji/sessionNew"]["agent"],
+        "claude"
+    );
+    assert_eq!(
+        meta_of(&changed["params"]["session"]),
+        (json!("beta/claude"), json!("beta/acct"))
+    );
+    assert_eq!(sent(&hub, "beta", method::PROMPT).len(), 1);
+}
+
+#[tokio::test]
+async fn an_unprefixed_or_unknown_agent_goes_to_the_core_as_sent() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &[])]).greeted().await;
+
+    call(&mut hub, 1, method::NEW_SESSION, new_session("claude")).await;
+    call(
+        &mut hub,
+        2,
+        method::NEW_SESSION,
+        new_session("gamma/claude"),
+    )
+    .await;
+    call(&mut hub, 3, method::NEW_SESSION, json!({"cwd": "/tmp"})).await;
+
+    let agents: Vec<_> = sent(&hub, CORE, method::NEW_SESSION)
+        .iter()
+        .map(|frame| frame["params"]["_meta"]["sh.uniji/sessionNew"]["agent"].clone())
+        .collect();
+    assert_eq!(
+        agents,
+        [json!("claude"), json!("gamma/claude"), Value::Null]
+    );
+    assert_eq!(sent(&hub, "beta", method::NEW_SESSION), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn session_options_without_a_session_routes_by_its_agent() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &[])]).greeted().await;
+
+    call(
+        &mut hub,
+        1,
+        method::SESSION_OPTIONS,
+        json!({"_meta": {"sh.uniji/sessionOptions": {"agent": "beta/claude"}}}),
+    )
+    .await;
+
+    assert_eq!(
+        sent(&hub, CORE, method::SESSION_OPTIONS),
+        Vec::<Value>::new()
+    );
+    let asked = sent(&hub, "beta", method::SESSION_OPTIONS);
+    assert_eq!(
+        asked[0]["params"]["_meta"]["sh.uniji/sessionOptions"]["agent"],
+        "claude"
+    );
+}
+
+const ICON: &str = "uniji://media/bot-avatar/marcel?v=1";
+
+#[tokio::test]
+async fn a_listing_and_a_session_less_fetch_reach_the_server_of_the_agent_they_name() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &[])]).greeted().await;
+
+    let listing = json!({"path": "/work", "agent": "beta/claude"});
+    call(&mut hub, 1, method::LIST_DIRECTORY, listing).await;
+    let icon = json!({"uri": ICON, "agent": "beta/claude"});
+    call(&mut hub, 2, method::FILE_FETCH, icon).await;
+
+    for method in [method::LIST_DIRECTORY, method::FILE_FETCH] {
+        assert_eq!(sent(&hub, CORE, method), Vec::<Value>::new(), "{method}");
+        let asked = sent(&hub, "beta", method);
+        assert_eq!(asked[0]["params"]["agent"], "claude", "{method}");
+    }
+}
+
+#[tokio::test]
+async fn a_listing_or_a_fetch_naming_no_relayed_agent_is_the_cores() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &[])]).greeted().await;
+
+    for (id, method, params) in [
+        (1, method::LIST_DIRECTORY, json!({})),
+        (2, method::LIST_DIRECTORY, json!({"agent": null})),
+        (3, method::LIST_DIRECTORY, json!({"agent": "claude"})),
+        (4, method::FILE_FETCH, json!({"uri": ICON})),
+        (
+            5,
+            method::FILE_FETCH,
+            json!({"uri": ICON, "agent": "gamma/claude"}),
+        ),
+    ] {
+        call(&mut hub, id, method, params).await;
+    }
+
+    assert_eq!(sent(&hub, CORE, method::LIST_DIRECTORY).len(), 3);
+    assert_eq!(sent(&hub, CORE, method::FILE_FETCH).len(), 2);
+    assert_eq!(
+        sent(&hub, "beta", method::LIST_DIRECTORY),
+        Vec::<Value>::new()
+    );
+    assert_eq!(sent(&hub, "beta", method::FILE_FETCH), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn a_fetch_naming_a_session_goes_to_its_server_whatever_agent_it_names() {
+    let mut hub = Hubbed::serving(&["one"], &[("beta", &["two"])])
+        .greeted()
+        .await;
+    call(&mut hub, 1, method::LIST_SESSIONS, json!({})).await;
+
+    let named = json!({"uri": ICON, "sessionId": "one", "agent": "beta/claude"});
+    call(&mut hub, 2, method::FILE_FETCH, named).await;
+
+    assert_eq!(sent(&hub, CORE, method::FILE_FETCH).len(), 1);
+    assert_eq!(sent(&hub, "beta", method::FILE_FETCH), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn relayed_account_notifications_carry_the_prefix() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &[])]).greeted().await;
+
+    hub.send(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": method::SUBSCRIBE,
+        "params": {"topic": "accounts"}}),
+    )
+    .await;
+    let mut changed = Vec::new();
+    let mut removed = Vec::new();
+    while changed.len() < 2 || removed.len() < 2 {
+        let frame = hub.next().await;
+        if frame["method"] == notification::ACCOUNT_CHANGED {
+            changed.push(frame["params"]["account"].clone());
+        } else if frame["method"] == notification::ACCOUNT_REMOVED {
+            removed.push(frame["params"]["accountId"].clone());
+        }
+    }
+    changed.sort_by_key(ToString::to_string);
+    removed.sort_by_key(ToString::to_string);
+
+    assert_eq!(
+        changed,
+        [
+            json!({"accountId": "acct", "agents": ["claude"]}),
+            json!({"accountId": "beta/acct", "agents": ["beta/claude"]}),
+        ]
+    );
+    assert_eq!(removed, [json!("acct"), json!("beta/acct")]);
+}
+
+fn names(listed: &Value, pointer: &str, field: &str) -> Vec<Value> {
+    listed
+        .pointer(pointer)
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("{pointer} in {listed}"))
+        .iter()
+        .map(|item| item[field].clone())
+        .collect()
+}
+
+const ADVERTISED: &str = "/result/capabilities/_meta/sh.uniji~1agents";
+
+#[tokio::test]
+async fn initialize_lists_every_servers_agents_with_relayed_ones_prefixed() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &[])]);
+
+    let (accepted, _) = call(
+        &mut hub,
+        0,
+        method::INITIALIZE,
+        json!({"protocolVersion": 1}),
+    )
+    .await;
+
+    assert_eq!(
+        names(&accepted, ADVERTISED, "name"),
+        [json!("claude"), json!("beta/claude")]
+    );
+}
+
+#[tokio::test]
+async fn initialize_leaves_out_a_relayed_server_that_fails_its_greeting() {
+    let mut hub = Hubbed::serving(&[], &[(BROKEN, &[]), ("beta", &[])]);
+
+    let (accepted, _) = call(
+        &mut hub,
+        0,
+        method::INITIALIZE,
+        json!({"protocolVersion": 1}),
+    )
+    .await;
+
+    assert_eq!(
+        names(&accepted, ADVERTISED, "name"),
+        [json!("claude"), json!("beta/claude")]
+    );
+}
+
+#[tokio::test]
+async fn agent_list_is_the_union_with_relayed_names_prefixed() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &[])]).greeted().await;
+
+    let (listed, _) = call(&mut hub, 1, method::LIST_AGENTS, Value::Null).await;
+
+    assert_eq!(
+        names(&listed, "/result/agents", "name"),
+        [json!("claude"), json!("beta/claude")]
+    );
+}
+
+#[tokio::test]
+async fn account_list_is_the_union_and_a_server_without_accounts_adds_none() {
+    let mut hub = Hubbed::serving(&[], &[(BARE, &[]), ("beta", &[])])
+        .greeted()
+        .await;
+
+    let (listed, _) = call(&mut hub, 1, method::LIST_ACCOUNTS, Value::Null).await;
+
+    assert_eq!(
+        names(&listed, "/result/accounts", "accountId"),
+        [json!("acct"), json!("beta/acct")]
+    );
+    assert_eq!(listed["result"]["seq"], 0, "{listed}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn initialize_answers_within_the_clients_deadline_while_a_relay_stays_silent() {
+    let mut hub = Hubbed::serving(&[], &[(SILENT, &[]), ("beta", &[])]);
+    hub.send(
+        &json!({"jsonrpc": "2.0", "id": 0, "method": method::INITIALIZE,
+        "params": {"protocolVersion": 1}}),
+    )
+    .await;
+    let started = tokio::time::Instant::now();
+
+    let line = tokio::time::timeout(crate::HANDSHAKE_TIMEOUT, hub.source.next_incoming())
+        .await
+        .expect("answered before the client gives up");
+    let Incoming::Line(line) = line else {
+        panic!("the hub closed: {line:?}");
+    };
+    let accepted: Value = serde_json::from_str(&line).unwrap();
+
+    assert!(
+        started.elapsed() < crate::HANDSHAKE_TIMEOUT,
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        names(&accepted, ADVERTISED, "name"),
+        [json!("claude"), json!("beta/claude")]
+    );
+}
+
+#[tokio::test]
+async fn session_options_with_a_null_session_routes_by_its_agent() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &[])]).greeted().await;
+
+    call(
+        &mut hub,
+        1,
+        method::SESSION_OPTIONS,
+        json!({"sessionId": null,
+            "_meta": {"sh.uniji/sessionOptions": {"agent": "beta/claude"}}}),
+    )
+    .await;
+
+    let asked = sent(&hub, "beta", method::SESSION_OPTIONS);
+    assert_eq!(
+        asked[0]["params"]["_meta"]["sh.uniji/sessionOptions"]["agent"],
+        "claude"
+    );
+}
+
+#[tokio::test]
+async fn a_new_session_naming_no_agent_goes_to_the_advertised_default() {
+    let mut hub = Hubbed::serving_as(NO_AGENT, &[], &[("beta", &[])])
+        .greeted()
+        .await;
+
+    call(&mut hub, 1, method::NEW_SESSION, json!({"cwd": "/tmp"})).await;
+
+    assert_eq!(sent(&hub, CORE, method::NEW_SESSION), Vec::<Value>::new());
+    assert_eq!(sent(&hub, "beta", method::NEW_SESSION).len(), 1);
+}
+
+fn stamp(frame: &Value) -> (Value, Value) {
+    let stamp = &frame["params"]["_meta"]["sh.uniji/seq"];
+    (stamp["topic"].clone(), stamp["seq"].clone())
+}
+
+#[tokio::test]
+async fn two_servers_session_changes_reach_the_client_on_one_ascending_count() {
+    let mut hub = Hubbed::serving(&["own"], &[("beta", &["beta-1"])])
+        .greeted()
+        .await;
+    let listed = listed(&mut hub).await;
+    let from = listed["result"]["_meta"]["sh.uniji/sessionList"]["seq"]
+        .as_u64()
+        .unwrap();
+
+    let mut stamps = Vec::new();
+    for (id, session) in [(1, "own"), (2, "beta-1"), (3, "own")] {
+        let (_, told) = call(
+            &mut hub,
+            id,
+            method::SET_TITLE,
+            json!({"sessionId": session, "title": "t"}),
+        )
+        .await;
+        let mut more = told;
+        while more
+            .iter()
+            .all(|frame| frame["method"] != notification::SESSION_CHANGED)
+        {
+            more.push(hub.next().await);
+        }
+        stamps.extend(
+            more.iter()
+                .filter(|frame| frame["method"] == notification::SESSION_CHANGED)
+                .map(stamp),
+        );
+    }
+
+    assert_eq!(
+        stamps,
+        [1, 2, 3].map(|n| (json!("sessions"), json!(from + n)))
+    );
+}
+
+#[tokio::test]
+async fn two_servers_account_events_follow_one_subscription_on_one_ascending_count() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &[])]).greeted().await;
+
+    let (subscribed, _) = call(&mut hub, 1, method::SUBSCRIBE, json!({"topic": "accounts"})).await;
+    let mut stamps = Vec::new();
+    while stamps.len() < 4 {
+        let frame = hub.next().await;
+        if frame["method"] == notification::ACCOUNT_CHANGED
+            || frame["method"] == notification::ACCOUNT_REMOVED
+        {
+            stamps.push(stamp(&frame).1.as_u64().unwrap());
+        }
+    }
+
+    let from = subscribed["result"]["seq"].as_u64().unwrap();
+    assert_eq!(subscribed["result"]["topic"], "accounts");
+    assert_eq!(stamps, [from + 1, from + 2, from + 3, from + 4]);
+}
+
+#[tokio::test]
+async fn a_page_names_the_clients_own_request_and_another_methods_params_are_kept() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &[])]).greeted().await;
+
+    let (_, before) = call(&mut hub, 41, method::AUTH_LOGIN, json!({"agent": "claude"})).await;
+
+    let page = before
+        .iter()
+        .find(|frame| frame["method"] == "elicitation/create")
+        .expect("the page is asked before the login is answered");
+    assert_eq!(page["params"], json!({"requestId": 41}));
+    let unrelated = before
+        .iter()
+        .find(|frame| frame["method"] == "_example/ask")
+        .expect("the server asks it before it answers");
+    assert_ne!(unrelated["params"], json!({"requestId": 41}));
+}
+
+#[tokio::test]
+async fn the_auth_topic_is_the_cores_alone() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &[])]).greeted().await;
+
+    let (subscribed, _) = call(&mut hub, 1, method::SUBSCRIBE, json!({"topic": "auth"})).await;
+
+    assert_eq!(subscribed["result"], json!({"topic": "auth", "seq": 100}));
+    assert_eq!(sent_to(&hub.received["beta"], method::SUBSCRIBE), 0);
+}
+
+#[tokio::test]
+async fn an_acp_client_is_offered_a_capability_only_where_every_server_serves_it() {
+    let mut hub = Hubbed::serving(&[], &[(LEAN, &[])]);
+
+    let (accepted, _) = call(
+        &mut hub,
+        0,
+        method::INITIALIZE,
+        json!({"protocolVersion": 1}),
+    )
+    .await;
+
+    let capabilities = &accepted["result"]["capabilities"];
+    assert_eq!(capabilities["session"].get("fork"), None, "{capabilities}");
+    assert_eq!(
+        capabilities["session"]["_meta"]["sh.uniji/mark"]["marks"],
+        json!(["pinned"])
+    );
+    let own = &capabilities["_meta"];
+    assert_eq!(own["sh.uniji/upload"]["maxSize"], 50);
+    assert_eq!(own.get("sh.uniji/accounts"), None, "{own}");
+    assert_eq!(own["sh.uniji/subscriptions"]["topics"], json!(["sessions"]));
+    assert_eq!(own["sh.uniji/home"], "/rich", "the core's own");
+}
+
+#[tokio::test]
+async fn a_uniji_client_reads_each_servers_capabilities_on_its_own() {
+    let mut hub = Hubbed::serving(&[], &[(LEAN, &[])]);
+
+    let accepted = greet(&mut hub).await;
+
+    let own = &accepted["result"]["capabilities"];
+    assert_eq!(own["session"], rich()["session"]);
+    assert_eq!(own["_meta"]["sh.uniji/upload"]["maxSize"], 100);
+    assert_eq!(
+        own["_meta"]["sh.uniji/subscriptions"]["topics"],
+        json!(["sessions", "accounts"])
+    );
+    let entries = accepted.pointer(BACKENDS).unwrap();
+    assert_eq!(entries[0].get("capabilities"), None, "the connection's");
+    assert_eq!(entries[1]["capabilities"], served_by(LEAN));
+}
+
+#[tokio::test]
+async fn a_server_without_a_topic_does_not_refuse_it_for_the_rest() {
+    let mut hub = Hubbed::serving(&[], &[(LEAN, &[])]).greeted().await;
+
+    let (subscribed, _) = call(&mut hub, 1, method::SUBSCRIBE, json!({"topic": "accounts"})).await;
+
+    assert_eq!(subscribed["result"]["topic"], "accounts", "{subscribed}");
+}
+
+#[tokio::test]
+async fn a_server_that_serves_no_agent_list_keeps_the_agents_it_greeted_with() {
+    let mut hub = Hubbed::serving(&[], &[(LEAN, &[])]).greeted().await;
+
+    let (listed, _) = call(&mut hub, 1, method::LIST_AGENTS, Value::Null).await;
+
+    assert_eq!(
+        names(&listed, "/result/agents", "name"),
+        [json!("claude"), json!("lean/claude")]
+    );
+}
+
+#[tokio::test]
+async fn a_subscription_a_live_server_refuses_is_refused() {
+    let mut hub = Hubbed::serving(&[], &[(BARE, &[])]).greeted().await;
+
+    let (refused, _) = call(&mut hub, 1, method::SUBSCRIBE, json!({"topic": "accounts"})).await;
+
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+}
+
+#[tokio::test]
+async fn a_relayed_server_answering_with_no_object_counts_as_failed() {
+    let mut hub = Hubbed::serving(&["own"], &[(ODD, &[])]);
+
+    let (accepted, _) = call(
+        &mut hub,
+        0,
+        method::INITIALIZE,
+        json!({"protocolVersion": 1}),
+    )
+    .await;
+    let listed = listed(&mut hub).await;
+    let (subscribed, _) = call(&mut hub, 2, method::SUBSCRIBE, json!({"topic": "sessions"})).await;
+
+    assert_eq!(names(&accepted, ADVERTISED, "name"), [json!("claude")]);
+    assert_eq!(listed["result"]["sessions"], json!([row("own")]));
+    assert_eq!(
+        listed["result"]["_meta"]["sh.uniji/sessionList"]["partial"],
+        true
+    );
+    assert!(subscribed.get("error").is_some(), "{subscribed}");
+}
+
+#[tokio::test]
+async fn a_relayed_server_that_stops_keeps_its_rows_and_refuses_by_name() {
+    let mut hub = Hubbed::serving(&["own"], &[("beta", &["beta-1"])])
+        .greeted()
+        .await;
+    listed(&mut hub).await;
+
+    let (stopped, _) = call(
+        &mut hub,
+        1,
+        method::SET_TITLE,
+        json!({"sessionId": "beta-1", "title": STOP}),
+    )
+    .await;
+    let after = listed(&mut hub).await;
+    let (refused, _) = call(
+        &mut hub,
+        2,
+        method::PROMPT,
+        json!({"sessionId": "beta-1", "prompt": []}),
+    )
+    .await;
+
+    assert!(stopped.get("error").is_some(), "{stopped}");
+    let ids: Vec<_> = after["result"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["sessionId"].clone())
+        .collect();
+    assert_eq!(ids, [json!("own"), json!("beta-1")], "{after}");
+    assert_eq!(
+        meta_of(&after["result"]["sessions"][1]),
+        (json!("beta/claude"), json!("beta/acct"))
+    );
+    assert_eq!(
+        after["result"]["_meta"]["sh.uniji/sessionList"]["partial"],
+        true
+    );
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("beta"), "{refused}");
+}
+
+#[tokio::test]
+async fn a_stopped_servers_rows_read_as_it_last_reported_them() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &["beta-1"])])
+        .greeted()
+        .await;
+    listed(&mut hub).await;
+    call(
+        &mut hub,
+        1,
+        method::SET_TITLE,
+        json!({"sessionId": "beta-1", "title": "renamed"}),
+    )
+    .await;
+
+    call(
+        &mut hub,
+        2,
+        method::SET_TITLE,
+        json!({"sessionId": "beta-1", "title": STOP}),
+    )
+    .await;
+    let after = listed(&mut hub).await;
+
+    assert_eq!(
+        after["result"]["sessions"][0]["title"], "renamed",
+        "{after}"
+    );
+}
+
+async fn stop(hub: &mut Hubbed, id: i64, session: &str) {
+    call(
+        hub,
+        id,
+        method::SET_TITLE,
+        json!({"sessionId": session, "title": STOP}),
+    )
+    .await;
+}
+
+fn listed_ids(listed: &Value) -> Vec<Value> {
+    listed["result"]["sessions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{listed}"))
+        .iter()
+        .map(|row| row["sessionId"].clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_stopped_server_lists_a_session_it_made_after_its_list_and_answers_a_reread() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &["beta-1"])])
+        .greeted()
+        .await;
+    listed(&mut hub).await;
+    call(&mut hub, 1, method::NEW_SESSION, new_session("beta/claude")).await;
+    stop(&mut hub, 2, "beta-1").await;
+
+    let after = listed(&mut hub).await;
+    let (reread, _) = call(
+        &mut hub,
+        3,
+        method::LIST_SESSIONS,
+        json!({"_meta": {"sh.uniji/sessionList": {"reread": true}}}),
+    )
+    .await;
+
+    assert_eq!(listed_ids(&after), [json!("beta-new"), json!("beta-1")]);
+    assert_eq!(listed_ids(&reread), listed_ids(&after));
+}
+
+#[tokio::test]
+async fn a_live_servers_row_wins_over_a_stopped_ones_under_one_id() {
+    let mut hub = Hubbed::serving(&[], &[("alpha", &["dup", "alpha-1"]), ("beta", &["dup"])])
+        .greeted()
+        .await;
+    listed(&mut hub).await;
+    stop(&mut hub, 1, "alpha-1").await;
+
+    let after = listed(&mut hub).await;
+    call(
+        &mut hub,
+        2,
+        method::PROMPT,
+        json!({"sessionId": "dup", "prompt": []}),
+    )
+    .await;
+
+    assert_eq!(listed_ids(&after), [json!("dup"), json!("alpha-1")]);
+    assert_eq!(meta_of(&after["result"]["sessions"][0]).0, "beta/claude");
+    assert_eq!(sent(&hub, "beta", method::PROMPT).len(), 1);
+}
+
+#[test]
+fn list_meta_is_made_an_object_whatever_a_server_sent() {
+    let mut answer = json!({"sessions": [], "_meta": 5});
+    set_list_meta(&mut answer, "partial", Value::Bool(true));
+    set_list_meta(&mut answer, "seq", json!(3));
+    assert_eq!(
+        answer["_meta"],
+        json!({"sh.uniji/sessionList": {"partial": true, "seq": 3}})
+    );
+}
+
+/// Where one connection's lines go, and the sessions active on it.
+type Connection = (mpsc::UnboundedSender<String>, HashSet<String>);
+
+/// One relayed server, shared by every connection the hub opens to it, that holds which
+/// sessions are active on each and sends a prompted session's update to those alone.
+#[derive(Clone, Default)]
+struct Shared {
+    connections: Arc<Mutex<Vec<Connection>>>,
+}
+
+impl Shared {
+    fn connect(&self) -> ChannelLink {
+        let (hub_side, server_side) = ChannelLink::pair();
+        let (mut sink, mut source) = Box::new(server_side).split();
+        let (lines, mut outgoing) = mpsc::unbounded_channel::<String>();
+        let at = {
+            let mut connections = self.connections.lock().unwrap();
+            connections.push((lines, HashSet::new()));
+            connections.len() - 1
+        };
+        tokio::spawn(async move {
+            while let Some(line) = outgoing.recv().await {
+                if sink.send_line(&line).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let connections = self.connections.clone();
+        tokio::spawn(async move {
+            while let Incoming::Line(line) = source.next_incoming().await {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                let session = frame["params"]["sessionId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let mut connections = connections.lock().unwrap();
+                match frame["method"].as_str().unwrap_or_default() {
+                    method::RESUME => {
+                        connections[at].1.insert(session.clone());
+                    }
+                    method::CLOSE => {
+                        connections[at].1.remove(&session);
+                    }
+                    method::PROMPT => {
+                        let update = json!({"jsonrpc": "2.0", "method": "session/update",
+                            "params": {"sessionId": session, "update": {"sessionUpdate": "notice"}}});
+                        for (lines, active) in connections.iter() {
+                            if active.contains(&session) {
+                                let _ = lines.send(update.to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let rows = json!([row("shared-1")]);
+                let result = match frame["method"].as_str().unwrap_or_default() {
+                    method::LIST_SESSIONS => json!({"sessions": rows}),
+                    method::INITIALIZE => json!({"protocolVersion": 1, "capabilities": rich()}),
+                    _ => json!({}),
+                };
+                let answer = json!({"jsonrpc": "2.0", "id": frame["id"], "result": result});
+                let _ = connections[at].0.send(answer.to_string());
+            }
+        });
+        hub_side
+    }
+}
+
+async fn sharing(relay: &Shared) -> Hubbed {
+    let relay = relay.clone();
+    let connectors = Connectors::new().with(MEMORY, move |_: Declared| {
+        let link: Box<dyn Link> = Box::new(relay.connect());
+        async move { Ok(link) }
+    });
+    let mut received = HashMap::new();
+    let log = Received::default();
+    received.insert(CORE, log.clone());
+    let core = Box::new(server(CORE, &[], log));
+    let mut hub = Hubbed::through(core, connectors, &["beta"], received)
+        .greeted()
+        .await;
+    listed(&mut hub).await;
+    hub
+}
+
+/// Whether a `session/update` reaches `hub` within a moment.
+async fn hears(hub: &mut Hubbed) -> bool {
+    loop {
+        match tokio::time::timeout(Duration::from_millis(200), hub.source.next_incoming()).await {
+            Ok(Incoming::Line(line)) => {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                if frame["method"] == "session/update" {
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+#[tokio::test]
+async fn two_clients_each_close_a_relayed_sessions_activity_on_their_own() {
+    let relay = Shared::default();
+    let mut first = sharing(&relay).await;
+    let mut second = sharing(&relay).await;
+    let session = json!({"sessionId": "shared-1"});
+    call(&mut first, 1, method::RESUME, session.clone()).await;
+    call(&mut second, 1, method::RESUME, session.clone()).await;
+
+    let (closed, _) = call(&mut first, 2, method::CLOSE, session.clone()).await;
+    assert!(closed.get("result").is_some(), "{closed}");
+    let (_, before) = call(
+        &mut second,
+        2,
+        method::PROMPT,
+        json!({"sessionId": "shared-1", "prompt": []}),
+    )
+    .await;
+
+    let second_hears = before
+        .iter()
+        .any(|frame| frame["method"] == "session/update")
+        || hears(&mut second).await;
+    assert!(second_hears, "the second client keeps the session active");
+    assert!(!hears(&mut first).await, "the first client closed it");
+    let still = listed(&mut first).await;
+    assert!(
+        still.get("result").is_some(),
+        "the first client is still connected: {still}"
+    );
+}
+
+async fn handshake(hub: &mut Hubbed, profile: &str) {
+    hub.send(
+        &json!({"jsonrpc": "2.0", "id": 0, "method": method::INITIALIZE, "params": {
+        "protocolVersion": 1,
+        "_meta": {"sh.uniji/initialize": {
+            "profile": profile, "version": "1", "pluginToken": "secret"}}}}),
+    )
+    .await;
+    while hub.next().await["id"] != 0 {}
+}
+
+#[tokio::test]
+async fn a_client_handshake_reaches_a_relayed_server_without_the_daemons_credentials() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &["beta-1"])]);
+    handshake(&mut hub, "client").await;
+
+    let listed = listed(&mut hub).await;
+
+    assert_eq!(
+        listed["result"]["sessions"][0]["sessionId"], "beta-1",
+        "{listed}"
+    );
+    let received = hub.received["beta"].lock().unwrap();
+    let greeting = received
+        .iter()
+        .find(|frame| frame["method"] == method::INITIALIZE)
+        .expect("beta is greeted");
+    assert_eq!(
+        greeting["params"]["_meta"]["sh.uniji/initialize"],
+        json!({"profile": "client", "version": "1"})
+    );
+}
+
+#[tokio::test]
+async fn a_trusted_connection_is_served_by_the_core_alone() {
+    let mut hub = Hubbed::serving(&["own"], &[("beta", &["beta-1"])]);
+    handshake(&mut hub, "trusted").await;
+
+    let listed = listed(&mut hub).await;
+
+    assert_eq!(listed["result"]["sessions"], json!([row("own")]));
+    let (agents, _) = call(&mut hub, 2, method::LIST_AGENTS, Value::Null).await;
+    assert_eq!(names(&agents, "/result/agents", "name"), [json!("claude")]);
+    assert!(hub.received["beta"].lock().unwrap().is_empty());
+}
+
+/// What the entry of the relayed server `name` says it serves.
+fn served_by(name: &str) -> Value {
+    let advertised = if name == LEAN { lean() } else { rich() };
+    let mut meta = advertised["_meta"].clone();
+    meta.as_object_mut()
+        .unwrap()
+        .remove("sh.uniji/subscriptions");
+    json!({"session": advertised["session"], "_meta": meta})
+}
+
+const BACKENDS: &str = "/result/capabilities/_meta/sh.uniji~1backends";
+
+/// Greets the hub as a Uniji client, which hears a backend change only once this answers.
+async fn greet(hub: &mut Hubbed) -> Value {
+    let (accepted, before) = call(
+        hub,
+        0,
+        method::INITIALIZE,
+        json!({"protocolVersion": 1, "_meta": {"sh.uniji/initialize": {"version": "0.1.1"}}}),
+    )
+    .await;
+    assert_eq!(before, Vec::<Value>::new(), "nothing precedes the answer");
+    accepted
+}
+
+/// The next backend the hub reports changed.
+async fn backend_changed(hub: &mut Hubbed) -> Value {
+    loop {
+        let frame = hub.next().await;
+        if frame["method"] == notification::BACKEND_CHANGED {
+            return frame["params"]["backend"].clone();
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_hub_lists_the_core_and_each_relayed_backend() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &[])]);
+
+    let accepted = greet(&mut hub).await;
+    let (listed, _) = call(&mut hub, 1, method::LIST_AGENTS, Value::Null).await;
+
+    assert_eq!(
+        accepted.pointer(BACKENDS).unwrap(),
+        &json!([
+            {"id": CORE, "name": CORE, "kind": "uniji", "link": "live"},
+            {"id": "beta", "name": "beta", "kind": "memory", "link": "live",
+             "capabilities": served_by("beta")},
+        ])
+    );
+    assert_eq!(
+        names(&accepted, ADVERTISED, "backend"),
+        [json!(CORE), json!("beta")]
+    );
+    assert_eq!(
+        names(&listed, "/result/agents", "backend"),
+        [json!(CORE), json!("beta")]
+    );
+}
+
+#[tokio::test]
+async fn a_relayed_server_refusing_its_greeting_is_listed_down() {
+    let mut hub = Hubbed::serving(&[], &[(BROKEN, &[])]);
+
+    let accepted = greet(&mut hub).await;
+
+    let refused = &accepted.pointer(BACKENDS).unwrap()[1];
+    assert_eq!(
+        (&refused["id"], &refused["link"], &refused["reason"]),
+        (&json!(BROKEN), &json!("down"), &json!("broken"))
+    );
+    assert!(refused["since"].is_u64(), "{refused}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_relayed_server_that_never_answers_is_still_listed() {
+    let mut hub = Hubbed::serving(&[], &[(SILENT, &[])]);
+    hub.send(
+        &json!({"jsonrpc": "2.0", "id": 0, "method": method::INITIALIZE,
+        "params": {"protocolVersion": 1}}),
+    )
+    .await;
+
+    let line = tokio::time::timeout(crate::HANDSHAKE_TIMEOUT, hub.source.next_incoming()).await;
+    let Ok(Incoming::Line(line)) = line else {
+        panic!("not answered: {line:?}");
+    };
+    let accepted: Value = serde_json::from_str(&line).unwrap();
+
+    let silent = &accepted.pointer(BACKENDS).unwrap()[1];
+    assert_eq!(
+        (&silent["id"], &silent["link"]),
+        (&json!(SILENT), &json!("reconnecting"))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_handshake_answered_past_the_deadline_is_pushed_as_live() {
+    let mut hub = Hubbed::serving(&[], &[(LATE, &[])]);
+    hub.send(
+        &json!({"jsonrpc": "2.0", "id": 0, "method": method::INITIALIZE,
+        "params": {"protocolVersion": 1,
+            "_meta": {"sh.uniji/initialize": {"version": "0.1.1"}}}}),
+    )
+    .await;
+    let mut frames = Vec::new();
+    while frames.len() < 2 {
+        let line = tokio::time::timeout(LATE_BY * 2, hub.source.next_incoming()).await;
+        let Ok(Incoming::Line(line)) = line else {
+            panic!("nothing more after {frames:?}");
+        };
+        frames.push(serde_json::from_str::<Value>(&line).unwrap());
+    }
+
+    assert_eq!(
+        frames[0].pointer(BACKENDS).unwrap()[1]["link"],
+        "reconnecting"
+    );
+    assert_eq!(
+        frames[1]["params"]["backend"],
+        json!({"id": LATE, "name": LATE, "kind": "memory", "link": "live",
+            "capabilities": served_by(LATE)})
+    );
+}
+
+#[tokio::test]
+async fn a_relayed_backends_link_going_down_is_pushed() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &["beta-1"])]);
+    greet(&mut hub).await;
+    listed(&mut hub).await;
+
+    hub.send(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": method::SET_TITLE,
+        "params": {"sessionId": "beta-1", "title": STOP}}),
+    )
+    .await;
+    let down = backend_changed(&mut hub).await;
+
+    assert_eq!(
+        (&down["id"], &down["link"]),
+        (&json!("beta"), &json!("down"))
+    );
+    assert!(
+        down["since"].is_u64() && down["reason"].is_string(),
+        "{down}"
+    );
+}
+
+#[tokio::test]
+async fn a_relayed_server_reporting_its_upstream_lost_is_pushed_and_keeps_its_rows() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &["beta-1"])]);
+    greet(&mut hub).await;
+    listed(&mut hub).await;
+
+    hub.send(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": method::SET_TITLE,
+        "params": {"sessionId": "beta-1", "title": UPSTREAM_DOWN}}),
+    )
+    .await;
+    let down = backend_changed(&mut hub).await;
+    let (listing, _) = call(&mut hub, 2, method::LIST_SESSIONS, json!({})).await;
+
+    assert_eq!(
+        (&down["id"], &down["link"], &down["reason"]),
+        (
+            &json!("beta"),
+            &json!("reconnecting"),
+            &json!("the server stopped")
+        )
+    );
+    assert!(down["since"].is_u64(), "{down}");
+    let ids: Vec<_> = listing["result"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["sessionId"].clone())
+        .collect();
+    assert!(
+        ids.contains(&json!("beta/beta-1")) || ids.contains(&json!("beta-1")),
+        "{listing}"
+    );
+
+    assert_eq!(
+        listing["result"]["_meta"]["sh.uniji/sessionList"]["partial"], true,
+        "{listing}"
+    );
+
+    hub.send(
+        &json!({"jsonrpc": "2.0", "id": 3, "method": method::SET_TITLE,
+        "params": {"sessionId": "beta-1", "title": UPSTREAM_UP}}),
+    )
+    .await;
+    let live = backend_changed(&mut hub).await;
+    assert_eq!(live["link"], "live");
+    assert!(live.get("since").is_none(), "{live}");
+}
+
+#[tokio::test]
+async fn a_relayed_server_announcing_its_stop_is_pushed_as_restarting() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &["beta-1"])]);
+    greet(&mut hub).await;
+    listed(&mut hub).await;
+
+    hub.send(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": method::SET_TITLE,
+        "params": {"sessionId": "beta-1", "title": RESTART}}),
+    )
+    .await;
+    let restarting = backend_changed(&mut hub).await;
+    let down = backend_changed(&mut hub).await;
+
+    assert_eq!(restarting["id"], "beta", "not the one beta names itself");
+    assert_eq!(restarting["link"], "restarting");
+    assert_eq!(down["link"], "down");
+    assert_eq!(down["capabilities"], served_by("beta"), "as last known");
+    assert_eq!(down["since"], restarting["since"], "one drop, one date");
+}
+
+#[tokio::test]
+async fn a_link_lost_before_the_handshake_is_answered_is_in_the_answer_alone() {
+    let mut hub = Hubbed::serving(&[], &[(GONE, &[])]);
+
+    let accepted = greet(&mut hub).await;
+    let (_, told) = call(&mut hub, 1, method::LIST_AGENTS, Value::Null).await;
+
+    assert_eq!(accepted.pointer(BACKENDS).unwrap()[1]["link"], "down");
+    assert_eq!(told, Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn an_acp_client_is_told_no_backend_change() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &["beta-1"])])
+        .greeted()
+        .await;
+    listed(&mut hub).await;
+
+    let (stopped, mut told) = call(
+        &mut hub,
+        1,
+        method::SET_TITLE,
+        json!({"sessionId": "beta-1", "title": STOP}),
+    )
+    .await;
+    told.extend(call(&mut hub, 2, method::LIST_AGENTS, Value::Null).await.1);
+
+    assert!(stopped.get("error").is_some(), "{stopped}");
+    assert!(
+        told.iter()
+            .all(|frame| frame["method"] != notification::BACKEND_CHANGED),
+        "{told:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_down_backends_agents_stay_listed_as_unavailable() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &["beta-1"])]);
+    greet(&mut hub).await;
+    listed(&mut hub).await;
+    hub.send(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": method::SET_TITLE,
+        "params": {"sessionId": "beta-1", "title": STOP}}),
+    )
+    .await;
+    backend_changed(&mut hub).await;
+
+    let (agents, _) = call(&mut hub, 2, method::LIST_AGENTS, Value::Null).await;
+
+    let down = &agents["result"]["agents"][1];
+    assert_eq!(
+        (&down["name"], &down["backend"], &down["available"]),
+        (&json!("beta/claude"), &json!("beta"), &json!(false)),
+        "{agents}"
+    );
+}
+
+#[tokio::test]
+async fn a_handshake_after_another_request_is_refused_and_reaches_no_server() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &[])]);
+    greet(&mut hub).await;
+    greet(&mut hub).await;
+    let on_beta =
+        json!({"cwd": "/tmp", "_meta": {"sh.uniji/sessionNew": {"agent": "beta/claude"}}});
+    call(&mut hub, 1, method::NEW_SESSION, on_beta).await;
+
+    let (refused, _) = call(
+        &mut hub,
+        2,
+        method::INITIALIZE,
+        json!({"protocolVersion": 1}),
+    )
+    .await;
+
+    assert_eq!(
+        refused["error"]["data"]["reason"], "alreadyInitialized",
+        "{refused}"
+    );
+    assert_eq!(sent(&hub, "beta", method::INITIALIZE).len(), 2);
+    assert_eq!(sent(&hub, CORE, method::INITIALIZE).len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_backend_the_hub_hung_up_on_is_not_listed_down() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &[]), (SILENT, &[])]);
+    hub.send(
+        &json!({"jsonrpc": "2.0", "id": 0, "method": method::INITIALIZE,
+        "params": {"protocolVersion": 1}}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let Hubbed {
+        sink, mut source, ..
+    } = hub;
+    drop(sink);
+
+    let Incoming::Line(line) = source.next_incoming().await else {
+        panic!("the handshake is not answered");
+    };
+
+    let accepted: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        accepted.pointer(BACKENDS).unwrap()[1]["link"],
+        "live",
+        "{accepted}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_left_waits_on_no_unanswered_greeting() {
+    let mut hub = Hubbed::serving(&[], &[(LATE, &[])]);
+    hub.send(
+        &json!({"jsonrpc": "2.0", "id": 0, "method": method::INITIALIZE,
+        "params": {"protocolVersion": 1}}),
+    )
+    .await;
+    assert!(matches!(
+        hub.source.next_incoming().await,
+        Incoming::Line(_)
+    ));
+    let left = tokio::time::Instant::now();
+    let Hubbed {
+        sink, mut source, ..
+    } = hub;
+    drop(sink);
+
+    while let Incoming::Line(_) = source.next_incoming().await {}
+
+    assert!(
+        left.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        left.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_relayed_server_answering_no_capabilities_is_listed_down() {
+    let mut hub = Hubbed::serving(&[], &[(EMPTY, &[])]);
+
+    let accepted = greet(&mut hub).await;
+
+    assert_eq!(accepted.pointer(BACKENDS).unwrap()[1]["link"], "down");
+}
+
+/// Sends a Uniji client's handshake, and reads nothing.
+async fn send_greeting(hub: &mut Hubbed) {
+    hub.send(
+        &json!({"jsonrpc": "2.0", "id": 0, "method": method::INITIALIZE,
+        "params": {"protocolVersion": 1,
+            "_meta": {"sh.uniji/initialize": {"version": "0.1.1"}}}}),
+    )
+    .await;
+}
+
+async fn next_unhurried(hub: &mut Hubbed) -> Value {
+    let line = tokio::time::timeout(LATE_BY * 2, hub.source.next_incoming()).await;
+    let Ok(Incoming::Line(line)) = line else {
+        panic!("the hub sends nothing: {line:?}");
+    };
+    serde_json::from_str(&line).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_lost_during_a_repeated_handshake_is_pushed_and_keeps_its_agents() {
+    let mut hub = Hubbed::serving(&[], &[(ONCE, &[]), (SILENT, &[])]);
+    send_greeting(&mut hub).await;
+    assert_eq!(next_unhurried(&mut hub).await["id"], 0);
+
+    send_greeting(&mut hub).await;
+    let pushed = next_unhurried(&mut hub).await;
+    let accepted = next_unhurried(&mut hub).await;
+
+    assert_eq!(pushed["method"], notification::BACKEND_CHANGED, "{pushed}");
+    assert_eq!(pushed["params"]["backend"]["link"], "down");
+    let lost = &accepted.pointer(ADVERTISED).unwrap()[1];
+    assert_eq!(
+        (&lost["name"], &lost["available"]),
+        (&json!("once/claude"), &json!(false)),
+        "{accepted}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_backend_lost_again_keeps_its_agents() {
+    let mut hub = Hubbed::serving(&[], &[(LATE, &["late-1"])]);
+    send_greeting(&mut hub).await;
+    assert_eq!(next_unhurried(&mut hub).await["id"], 0);
+    let live = next_unhurried(&mut hub).await;
+    assert_eq!(live["params"]["backend"]["link"], "live");
+    listed(&mut hub).await;
+    hub.send(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": method::SET_TITLE,
+        "params": {"sessionId": "late-1", "title": STOP}}),
+    )
+    .await;
+    backend_changed(&mut hub).await;
+
+    let (agents, _) = call(&mut hub, 2, method::LIST_AGENTS, Value::Null).await;
+
+    assert_eq!(
+        names(&agents, "/result/agents", "available"),
+        [json!(true), json!(false)]
+    );
+}
+
+/// A hub relaying what `source` declares, with what `secrets` holds, each server in memory.
+fn configured(source: &str, secrets: &str) -> Hubbed {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("secrets.json");
+    std::fs::write(&path, secrets).unwrap();
+    let config =
+        uniji_config::UserConfig::parse(source, std::path::Path::new("config.toml")).unwrap();
+    let connectors = Connectors::new().with(MEMORY, |declared: Declared| async move {
+        assert_eq!(declared.credential.token.as_deref(), Some("t"));
+        let link: Box<dyn Link> = Box::new(server("beta", &["beta-1"], Received::default()));
+        Ok(link)
+    });
+    let relays = Relays::read(
+        Arc::new(connectors),
+        &config.backends,
+        &SecretStore::at(&path),
+    );
+    let core = Box::new(server(CORE, &["own"], Received::default()));
+    Hubbed::relaying(core, relays, HashMap::new())
+}
+
+const THREE: &str = "[servers.beta]\nkind = \"memory\"\naddress = \"b\"\nrelay = true\n\
+    [servers.bare]\nkind = \"memory\"\naddress = \"c\"\nrelay = true\n\
+    [servers.direct]\nkind = \"memory\"\naddress = \"d\"\n\
+    [servers.resting]\nkind = \"memory\"\naddress = \"e\"\nrelay = true\noff = true\n";
+
+#[tokio::test]
+async fn a_relayed_server_without_a_credential_is_down_naming_it_and_the_others_are_served() {
+    let mut hub = configured(THREE, r#"{"servers": {"beta": {"token": "t"}}}"#);
+
+    let accepted = greet(&mut hub).await;
+
+    let backends = accepted.pointer(BACKENDS).unwrap().as_array().unwrap();
+    let links: Vec<_> = backends
+        .iter()
+        .map(|backend| {
+            (
+                backend["id"].as_str().unwrap(),
+                backend["link"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(links, [(CORE, "live"), ("bare", "down"), ("beta", "live")]);
+    let reason = backends[1]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("bare") && reason.contains("uniji server add bare --relay"),
+        "{reason}"
+    );
+    assert_eq!(
+        listed_ids(&listed(&mut hub).await),
+        [json!("own"), json!("beta-1")]
+    );
+}
+
+#[tokio::test]
+async fn unreadable_secrets_leave_every_relayed_server_down_and_quote_nothing() {
+    let mut hub = configured(THREE, r#"{"servers": "hunter2"}"#);
+
+    let accepted = greet(&mut hub).await;
+
+    for backend in &accepted.pointer(BACKENDS).unwrap().as_array().unwrap()[1..] {
+        assert_eq!(backend["link"], "down", "{backend}");
+        let reason = backend["reason"].as_str().unwrap();
+        assert!(reason.contains("secrets.json"), "{reason}");
+        assert!(!reason.contains("hunter2"), "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn a_connection_that_greets_no_relayed_server_opens_no_link_to_one() {
+    let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&opened);
+    let connectors = Connectors::new().with(MEMORY, move |_: Declared| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let link: Box<dyn Link> = Box::new(server("beta", &["beta-1"], Received::default()));
+        async move { Ok(link) }
+    });
+    let connectors = Arc::new(connectors);
+    for (profile, links) in [("trusted", 0), ("client", 1)] {
+        let declared = Declared {
+            id: BackendId::from("beta"),
+            backend: serde_json::from_value(json!({"kind": "memory", "address": "b"})).unwrap(),
+            credential: Credential::default(),
+        };
+        let relays = Relays::new(Arc::clone(&connectors), vec![declared]);
+        let core = Box::new(server(CORE, &["own"], Received::default()));
+        let mut hub = Hubbed::relaying(core, relays, HashMap::new());
+        handshake(&mut hub, profile).await;
+        listed(&mut hub).await;
+        assert_eq!(
+            opened.load(std::sync::atomic::Ordering::SeqCst),
+            links,
+            "{profile}"
+        );
+    }
+}

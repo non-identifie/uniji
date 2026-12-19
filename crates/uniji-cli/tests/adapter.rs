@@ -128,6 +128,7 @@ fn run_checked(
             platform: &platform,
             on_path,
             check: check.unwrap_or(&unchecked),
+            reload: &|| Ok(None),
         },
         &mut out,
     )?;
@@ -416,6 +417,7 @@ fn add_an_unknown_id_or_an_unsupported_platform_writes_nothing() {
             platform: &platform,
             on_path: &|_| None,
             check: &unchecked,
+            reload: &|| Ok(None),
         },
         &mut Vec::new(),
     )
@@ -460,6 +462,7 @@ fn add_on_a_configured_id_writes_nothing_without_replace() {
             platform: &[],
             on_path: &npx_only,
             check: &unchecked,
+            reload: &|| Ok(None),
         },
         &mut Vec::new(),
     )

@@ -3,10 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
-use uniji_daemon::host::attach::HostStatus;
-use uniji_daemon::hosted;
+use uniji_adapter_host::attach::HostStatus;
+use uniji_adapter_host::hosted;
 
 use crate::document;
 
@@ -189,9 +189,9 @@ pub(crate) fn stem(socket: &Path) -> String {
 ///
 /// # Errors
 ///
-/// When `out` cannot be written.
+/// When `hosts_dir` exists but cannot be read, or `out` cannot be written.
 pub async fn run(hosts_dir: &Path, json: bool, out: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
-    let readings = read_hosts(hosts_dir).await;
+    let readings = read_hosts(hosts_dir).await?;
     let table = process_table().await;
     let rss = |pid| table.as_ref().map(|table| tree_rss_kib(table, pid));
     let text = if json {
@@ -211,7 +211,7 @@ pub(crate) async fn stop(
     name: Option<&str>,
     out: &mut (impl AsyncWrite + Unpin),
 ) -> Result<()> {
-    let sockets: Vec<PathBuf> = hosted::host_sockets(hosts_dir)
+    let sockets: Vec<PathBuf> = sockets_in(hosts_dir)?
         .into_iter()
         .filter(|socket| name.is_none_or(|name| stem(socket) == name))
         .collect();
@@ -237,9 +237,14 @@ pub(crate) async fn stop(
     Ok(())
 }
 
-pub(crate) async fn read_hosts(hosts_dir: &Path) -> Vec<Reading> {
+fn sockets_in(hosts_dir: &Path) -> Result<Vec<PathBuf>> {
+    hosted::host_sockets(hosts_dir)
+        .with_context(|| format!("reading the adapter hosts in {}", hosts_dir.display()))
+}
+
+pub(crate) async fn read_hosts(hosts_dir: &Path) -> Result<Vec<Reading>> {
     let mut probes = tokio::task::JoinSet::new();
-    for (order, socket) in hosted::host_sockets(hosts_dir).into_iter().enumerate() {
+    for (order, socket) in sockets_in(hosts_dir)?.into_iter().enumerate() {
         probes.spawn(async move {
             let reading = match hosted::status(&socket).await {
                 Ok(host) => Reading::Answered {
@@ -250,7 +255,7 @@ pub(crate) async fn read_hosts(hosts_dir: &Path) -> Vec<Reading> {
                     host,
                 },
                 Err(hosted::Unreachable::NoListener) => match hosted::live_pid(&socket) {
-                    Some(pid) if !uniji_daemon::host::status_path(&socket).exists() => {
+                    Some(pid) if !uniji_adapter_host::status_path(&socket).exists() => {
                         Reading::Older { socket, pid }
                     }
                     _ => Reading::Silent { socket },
@@ -262,7 +267,7 @@ pub(crate) async fn read_hosts(hosts_dir: &Path) -> Vec<Reading> {
     }
     let mut readings: Vec<(usize, Reading)> = probes.join_all().await;
     readings.sort_by_key(|(order, _)| *order);
-    readings.into_iter().map(|(_, reading)| reading).collect()
+    Ok(readings.into_iter().map(|(_, reading)| reading).collect())
 }
 
 /// `None` when `ps` gives no table, so every memory reads as unknown.
@@ -452,5 +457,39 @@ b  "
     #[test]
     fn no_socket_says_none_is_running() {
         assert_eq!(render(&[], &rss_312_mb()), "No agent host is running.\n");
+    }
+
+    #[tokio::test]
+    async fn a_hosts_directory_that_does_not_exist_holds_no_host() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hosts = dir.path().join("hosts");
+        stop(&hosts, None, &mut Vec::new())
+            .await
+            .expect("nothing to stop");
+        let mut out = Vec::new();
+        run(&hosts, false, &mut out).await.expect("nothing to list");
+        assert_eq!(out, b"No agent host is running.\n");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_hosts_directory_fails_rather_than_reading_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hosts = dir.path().join("hosts");
+        std::fs::write(&hosts, "").expect("a file where the directory goes");
+
+        let stopped = stop(&hosts, None, &mut Vec::new())
+            .await
+            .expect_err("nothing was stopped");
+        assert!(
+            format!("{stopped:#}").contains("reading the adapter hosts"),
+            "{stopped:#}"
+        );
+        let listed = run(&hosts, false, &mut Vec::new())
+            .await
+            .expect_err("nothing was read");
+        assert!(
+            format!("{listed:#}").contains("reading the adapter hosts"),
+            "{listed:#}"
+        );
     }
 }

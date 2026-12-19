@@ -10,7 +10,7 @@ use uniji_protocol::entry::EntryBody;
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{ForkHistory, OpenSessionRequest};
 use uniji_tui::keymap::Action;
-use uniji_tui::{Client, FLOOR, Pane, Shell};
+use uniji_tui::{Client, Pane, Shell};
 
 use crate::support::{frame, settle};
 use crate::transcript::{Daemon, open_first, start_daemon};
@@ -19,7 +19,7 @@ const TURNS: [&str; 2] = ["turn one", "turn two"];
 /// Wide enough for the footer to hint both actions.
 const WIDE: Size = Size {
     width: 120,
-    height: FLOOR.height,
+    height: 16,
 };
 
 fn press(client: &mut Client, code: KeyCode) {
@@ -104,7 +104,7 @@ async fn open_the_fork(client: &mut Client, source: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn fork_starts_a_session_from_the_prompt() {
     let daemon = start_daemon().await;
-    daemon.state.fixture_fork.serve();
+    daemon.state.fixtures.fork.serve();
     let (mut client, source) = two_turns_with_the_cursor_on_the_second_prompt(&daemon).await;
     write(&mut client, "kept");
     assert!(client.shell().offers(Action::Fork));
@@ -162,8 +162,8 @@ async fn fork_starts_a_session_from_the_prompt() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_fork_keeps_the_text() {
     let daemon = start_daemon().await;
-    daemon.state.fixture_fork.serve();
-    daemon.state.fixture_fork.refuse_next();
+    daemon.state.fixtures.fork.serve();
+    daemon.state.fixtures.fork.refuse_next();
     let (mut client, source) = two_turns_with_the_cursor_on_the_second_prompt(&daemon).await;
 
     chord(&mut client, 'k');
@@ -184,13 +184,13 @@ async fn a_refused_fork_keeps_the_text() {
     press(&mut client, KeyCode::Enter);
     open_the_fork(&mut client, &source).await;
     assert_eq!(drafted(client.shell()), TURNS[1]);
-    assert_eq!(daemon.state.fixture_fork.received(), 2, "Enter asks again");
+    assert_eq!(daemon.state.fixtures.fork.received(), 2, "Enter asks again");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_context_fork_is_made_on_send() {
     let daemon = start_daemon().await;
-    daemon.state.fixture_fork.grant(vec![ForkHistory::Context]);
+    daemon.state.fixtures.fork.grant(vec![ForkHistory::Context]);
     let (mut client, source) = two_turns_with_the_cursor_on_the_second_prompt(&daemon).await;
     write(&mut client, "kept");
 
@@ -201,7 +201,7 @@ async fn a_context_fork_is_made_on_send() {
         Some("Enter forks with the chat up to this prompt as text · Esc cancels")
     );
     assert_eq!(
-        daemon.state.fixture_fork.received(),
+        daemon.state.fixtures.fork.received(),
         0,
         "nothing is asked before Enter"
     );
@@ -221,7 +221,7 @@ async fn a_context_fork_is_made_on_send() {
         shell.open().is_some_and(|row| row.key.id != source)
     })
     .await;
-    assert_eq!(daemon.state.fixture_fork.received(), 1);
+    assert_eq!(daemon.state.fixtures.fork.received(), 1);
     let fork = client.shell().open().expect("the fork").key.id.clone();
     assert_eq!(
         prompts_held_by_the_daemon(&daemon, &fork).await,
@@ -234,7 +234,7 @@ async fn a_context_fork_is_made_on_send() {
 #[tokio::test(flavor = "multi_thread")]
 async fn rewind_returns_to_the_prompt() {
     let daemon = start_daemon().await;
-    daemon.state.fixture_rewind.serve();
+    daemon.state.fixtures.rewind.serve();
     let (mut client, source) = two_turns_with_the_cursor_on_the_second_prompt(&daemon).await;
     write(&mut client, "kept");
     assert!(client.shell().offers(Action::Rewind));
@@ -291,8 +291,12 @@ async fn rewind_returns_to_the_prompt() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_rewind_keeps_the_text() {
     let daemon = start_daemon().await;
-    daemon.state.fixture_rewind.serve();
-    daemon.state.fixture_rewind.next_once(FixtureRewind::Refuse);
+    daemon.state.fixtures.rewind.serve();
+    daemon
+        .state
+        .fixtures
+        .rewind
+        .next_once(FixtureRewind::Refuse);
     let (mut client, source) = two_turns_with_the_cursor_on_the_second_prompt(&daemon).await;
 
     chord(&mut client, 'r');
@@ -333,12 +337,12 @@ async fn neither_is_offered_unadvertised() {
     press(&mut client, KeyCode::Enter);
     assert_eq!(drafted(client.shell()), "");
     assert_eq!(client.shell().said(), None);
-    assert_eq!(daemon.state.fixture_fork.received(), 0);
+    assert_eq!(daemon.state.fixtures.fork.received(), 0);
     assert_eq!(prompts_held_by_the_daemon(&daemon, &source).await, TURNS);
 
     let advertising = start_daemon().await;
-    advertising.state.fixture_fork.serve();
-    advertising.state.fixture_rewind.serve();
+    advertising.state.fixtures.fork.serve();
+    advertising.state.fixtures.rewind.serve();
     let (mut client, _) = two_turns_with_the_cursor_on_the_second_prompt(&advertising).await;
     for action in [Action::Rewind, Action::Fork] {
         assert!(client.shell().offers(action), "{action:?}");

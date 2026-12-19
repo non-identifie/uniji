@@ -9,9 +9,10 @@ use std::path::PathBuf;
 
 pub use agent_client_protocol_schema::v2::{
     ArchiveSessionRequest, ArchiveSessionResponse, CloseSessionRequest, CloseSessionResponse,
-    DeleteSessionRequest, DeleteSessionResponse, ForkSessionResponse, ListSessionsRequest,
-    NewSessionResponse, ResumeSessionResponse, SessionArchiveFilter, SetSessionTitleRequest,
-    SetSessionTitleResponse, UnarchiveSessionRequest, UnarchiveSessionResponse,
+    CursorId, CursorUpdate, DeleteSessionRequest, DeleteSessionResponse, ForkSessionResponse,
+    ListSessionsRequest, NewSessionResponse, ResumeSessionResponse, RewindSessionRequest,
+    RewindSessionResponse, SessionArchiveFilter, SetSessionTitleRequest, SetSessionTitleResponse,
+    UnarchiveSessionRequest, UnarchiveSessionResponse,
 };
 use agent_client_protocol_schema::v2::{
     IdempotencyKey, PromptCapabilities, SessionConfigId, SessionConfigOptionCategory,
@@ -38,6 +39,10 @@ use crate::permission::PermissionRequestedNotification;
 use crate::prompt::{ContentBlock, PromptSuggestion, TurnState};
 use crate::sequence::Seq;
 use crate::session_options::{InitialSessionConfigOption, SessionConfigOption};
+
+mod cursor;
+
+pub use cursor::*;
 
 /// A session's id, minted by the server and opaque to a client.
 pub type SessionId = String;
@@ -246,6 +251,9 @@ pub struct SessionInfoMeta {
     /// paused ones included; absent when the server cannot observe them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<u32>,
+    /// How many of `background` are paused, never more than it; absent when none is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_paused: Option<u32>,
     /// The earliest turn end no client has read, in Unix epoch milliseconds;
     /// absent when read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -944,18 +952,16 @@ pub fn decode_list_sessions(params: Value) -> Result<ListSessionsRequest, serde_
 ///
 /// # Errors
 ///
-/// When `params` does not decode, or when it carries a non-null `cursorId`: no
-/// server announces a session cursor, so any cursor is one it did not issue.
+/// When `params` does not decode, or when it names its position twice, by a
+/// `cursorId` and by Uniji's `messageId`.
 pub fn decode_fork_session(params: Value) -> Result<ForkSessionRequest, serde_json::Error> {
-    if params
-        .get("cursorId")
-        .is_some_and(|cursor| !cursor.is_null())
-    {
+    let request: ForkSessionRequest = serde_json::from_value(params)?;
+    if request.cursor_id.is_some() && request.uniji().message_id.is_some() {
         return Err(serde::de::Error::custom(
-            "cursorId: the server announces no session cursor, so it serves none",
+            "cursorId: the fork names its position by `messageId` too",
         ));
     }
-    serde_json::from_value(params)
+    Ok(request)
 }
 
 /// What Uniji adds to `session/list`, under [`key::SESSION_LIST`].
@@ -1213,6 +1219,10 @@ pub struct PageResponse {
     /// Absent once `transcript` reaches the transcript's head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub earlier: Option<entry::EntryId>,
+    /// ACP's draft cursors before the prompts of `transcript` that `session/fork` or
+    /// `session/rewind` takes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cursors: Vec<CursorUpdate>,
     /// Every record up to and including `seq` is already in `transcript`.
     pub seq: Seq,
 }
@@ -1248,6 +1258,10 @@ pub struct OpenSessionResponse {
     /// The prompts the agent suggests a person might send next.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prompt_suggestions: Vec<PromptSuggestion>,
+    /// ACP's draft cursors before the prompts of `transcript` that `session/fork` or
+    /// `session/rewind` takes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cursors: Vec<CursorUpdate>,
     /// Present only when entries older than `transcript` exist: the `before`
     /// of the `_sh.uniji/session/page` that reads them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1290,6 +1304,10 @@ pub struct RewindResponse {}
 pub struct ForkSessionRequest {
     /// The source session.
     pub session_id: SessionId,
+    /// ACP's draft cursor: the position the fork holds the session up to. Absent and `null` fork
+    /// the whole history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_id: Option<CursorId>,
     /// Where the fork runs; absent, it runs where the source does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
@@ -1371,6 +1389,7 @@ impl ForkSessionRequest {
     pub fn new(session_id: impl Into<SessionId>) -> Self {
         Self {
             session_id: session_id.into(),
+            cursor_id: None,
             cwd: None,
             config_options: Vec::new(),
             system_prompt: None,
@@ -1963,18 +1982,15 @@ mod malformed_session_params_meta {
     use crate::session_options::SessionOptionsRequest;
 
     #[test]
-    fn a_fork_cursor_is_refused() {
-        for cursor in [
-            json!("c"),
-            json!(1),
-            json!(true),
-            json!({"id": "c"}),
-            json!(""),
-        ] {
-            let error = decode_fork_session(json!({"sessionId": "s", "cursorId": cursor}))
-                .expect_err("refused");
-            assert!(error.to_string().contains("cursorId"), "{error}");
-        }
+    fn a_fork_names_one_position() {
+        let at = decode_fork_session(json!({"sessionId": "s", "cursorId": "before:m1"}))
+            .expect("a cursor alone decodes");
+        assert_eq!(at.cursor_id, Some(CursorId::new("before:m1")));
+        let both = json!({
+            "sessionId": "s", "cursorId": "before:m1",
+            "_meta": {"sh.uniji/sessionFork": {"messageId": "m2"}},
+        });
+        assert!(decode_fork_session(both).is_err());
     }
 
     #[test]
@@ -2368,6 +2384,7 @@ mod requests_and_results {
             config_options: Vec::new(),
             available_commands: Vec::new(),
             prompt_suggestions: Vec::new(),
+            cursors: Vec::new(),
             earlier: None,
         })
         .expect("serializes");
@@ -2417,39 +2434,14 @@ mod requests_and_results {
     }
 
     fn a_summary() -> SessionInfo {
-        SessionInfo {
-            id: "stub:1:s".to_string(),
-            title: "Session 1".to_string(),
-            cwd: None,
-            updated_at: None,
-            additional_directories: Vec::new(),
-            archived: None,
-            uniji: SessionInfoMeta {
-                adapter: "default".to_string(),
-                created_at: 0,
-                state: Some(crate::session::SessionState::Idle),
-                last_error: None,
-                headline: None,
-                capabilities: crate::session::SessionInfoCapabilities::default(),
-                prompt_capabilities: Box::default(),
-                archived_at: None,
-                usage: None,
-                account: None,
-                settings: None,
-                checkout: None,
-                last_prompt_at: None,
-                turn_started_at: None,
-                agent_session_id: None,
-                background: None,
-                unread_since: None,
-                mark: crate::session::SessionMark::Unmarked,
-                needs_user: None,
-                unattended: false,
-                parent: None,
-                subagent: false,
-            },
-            extensions: serde_json::Map::new(),
-        }
+        serde_json::from_value(serde_json::json!({
+            "sessionId": "stub:1:s", "title": "Session 1",
+            "_meta": {"sh.uniji/session": {
+                "agent": "default", "createdAt": 0, "state": "idle",
+                "capabilities": {}, "promptCapabilities": {},
+            }},
+        }))
+        .expect("a row decodes")
     }
 
     fn archived_summary() -> SessionInfo {
@@ -2608,6 +2600,7 @@ mod requests_and_results {
             config_options: Vec::new(),
             available_commands: commands,
             prompt_suggestions: Vec::new(),
+            cursors: Vec::new(),
             earlier: None,
         };
         let resumed = |commands: Vec<v2::AvailableCommand>| {

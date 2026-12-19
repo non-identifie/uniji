@@ -39,6 +39,15 @@ struct Limits {
     mcp: usize,
 }
 
+impl Limits {
+    #[cfg(feature = "opentunnel")]
+    const TUNNELLED: Self = Self {
+        pending: 64,
+        initialize: Duration::from_secs(10),
+        mcp: 0,
+    };
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -93,6 +102,17 @@ pub async fn serve_on(
         tracing::info!(listen = %bound, "Uniji daemon serving its protocol over websocket");
     }
     accept_connections(listener, state, gate, Limits::default()).await
+}
+
+/// Serves visitors the tunnel hands over, each read as the address its PROXY header names.
+/// The MCP endpoints are for agents on this machine, so the tunnel offers none.
+#[cfg(feature = "opentunnel")]
+pub(crate) async fn serve_tunnelled(
+    listener: uniji_server::proxied::ProxiedListener,
+    state: Arc<SharedState>,
+    gate: DeviceStore,
+) -> Result<()> {
+    accept_connections(listener, state, Some(gate), Limits::TUNNELLED).await
 }
 
 async fn accept_connections<A>(
@@ -169,7 +189,7 @@ where
         .is_some_and(|(_, target)| target.starts_with(crate::mcp_http::PATH_PREFIX));
     let stream = Replay::new(head.into_read_bytes(), stream);
     match state.extensions.mounts() {
-        Some(mounts) if is_mcp => {
+        Some(mounts) if is_mcp && limits.mcp > 0 => {
             let Ok(open) = mcp.try_acquire_owned() else {
                 tracing::warn!(limit = limits.mcp, "too many MCP connections; closing");
                 return Ok(());
@@ -619,7 +639,10 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().expect("temp dir");
         let instance = uniji_config::Instance::at(dir.path());
-        let (_listener, devices) = bind_gated(([127, 0, 0, 1], 0).into(), &instance.devices_file())
+        let devices_file = instance
+            .data_dir()
+            .join(uniji_server::devices::DEVICES_FILE);
+        let (_listener, devices) = bind_gated(([127, 0, 0, 1], 0).into(), &devices_file)
             .await
             .expect("binds");
         let mode = std::fs::metadata(devices.path())
@@ -627,7 +650,7 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
-        assert_eq!(devices.path(), instance.devices_file());
+        assert_eq!(devices.path(), devices_file);
         assert!(!dir.path().join("listener-token").exists());
     }
 
@@ -858,8 +881,8 @@ mod tests {
     /// and the entries stream meanwhile.
     #[tokio::test]
     async fn a_snapshot_taken_while_entries_stream_loses_and_doubles_none() {
+        use crate::session_file::{append_entry, record_entry};
         use crate::testing::agent_text as said;
-        use crate::transcript::{append_entry, record_entry};
 
         let dir = tempfile::tempdir().expect("temp dir");
         let runner = stub_runner(
@@ -1422,7 +1445,7 @@ mod tests {
             client.initialize(1).await;
 
             client
-                .request(2, crate::wire::method::SHUTDOWN, json!({}))
+                .request(2, uniji_protocol::daemon::method::SHUTDOWN, json!({}))
                 .await;
             let rest = client.rest_until_closed().await;
             let answered = rest.iter().position(|message| message["id"] == 2);

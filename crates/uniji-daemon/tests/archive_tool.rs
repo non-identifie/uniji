@@ -16,8 +16,8 @@ use uniji_daemon::testing::{
     gated_erroring_stub_runner, harness, harness_at, prompt_stub_runner, steering_stub_runner,
     stoppable_runner, stub_runner, waking_stub_runner,
 };
-use uniji_daemon::wire::DaemonRequest;
-use uniji_daemon::wire::{ArchiveSelfOutcome, ArchiveSelfRequest, ArchiveSelfResponse};
+use uniji_protocol::daemon::DaemonRequest;
+use uniji_protocol::daemon::{ArchiveSelfOutcome, ArchiveSelfRequest, ArchiveSelfResponse};
 use uniji_protocol::{
     RpcError,
     prompt::{

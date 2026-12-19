@@ -239,10 +239,6 @@
         "elicitationId": "elicitation-3",
         "mode": "form",
         "message": "Pick one",
-        "requestedSchema": {
-          "type": "object",
-          "properties": {}
-        },
         "response": {
           "action": "decline"
         },

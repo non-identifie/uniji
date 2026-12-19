@@ -89,13 +89,16 @@ fn envelope() -> impl Strategy<Value = Envelope> {
         .prop_map(|(id, method, params)| Envelope::Request { id, method, params });
     let notification = (any::<String>(), prop::option::of(json_value()))
         .prop_map(|(method, params)| Envelope::Notification { method, params });
-    let payload = prop_oneof![
-        json_value().prop_map(ResponsePayload::Result),
-        rpc_error().prop_map(ResponsePayload::Error),
-    ];
-    let response = (prop::option::of(request_id()), payload)
-        .prop_map(|(id, payload)| Envelope::Response { id, payload });
-    prop_oneof![request, notification, response]
+    let result = (request_id(), json_value()).prop_map(|(id, result)| Envelope::Response {
+        id: Some(id),
+        payload: ResponsePayload::Result(result),
+    });
+    let error =
+        (prop::option::of(request_id()), rpc_error()).prop_map(|(id, error)| Envelope::Response {
+            id,
+            payload: ResponsePayload::Error(error),
+        });
+    prop_oneof![request, notification, result, error]
 }
 
 fn decodes_back_equal(envelope: &Envelope) -> Result<(), TestCaseError> {

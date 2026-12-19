@@ -25,6 +25,11 @@ pub struct Delivery {
     settled_config: HashMap<String, u64>,
     /// Whether the client declared `session.promptSuggestions`.
     suggestions: bool,
+    /// Whether the client declared `session.rewind`.
+    rewinds: bool,
+    /// The `seq` the `auth` topic was caught up through. Only a connection that named it
+    /// receives it, whatever `topics` holds.
+    auth: Option<Seq>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +62,8 @@ impl Delivery {
             setting_up: None,
             settled_config: HashMap::new(),
             suggestions: false,
+            rewinds: false,
+            auth: None,
         }
     }
 
@@ -68,11 +75,34 @@ impl Delivery {
         self
     }
 
+    /// Whether the connection hears `session_rewound`, and which cursors a rewind takes, which
+    /// only a client declaring `session.rewind` does.
+    #[must_use]
+    pub fn hearing_rewinds(mut self, heard: bool) -> Self {
+        self.rewinds = heard;
+        self
+    }
+
+    /// `event` as the connection is sent it: a cursor offers a rewind only where one is heard.
+    #[must_use]
+    pub fn shaped(&self, mut event: Event) -> Event {
+        if !self.rewinds
+            && let Event::CursorUpdate(update) = &mut event
+        {
+            crate::rewind::withhold(&mut update.cursor);
+        }
+        event
+    }
+
     /// Whether an event on `topic`, numbered `seq`, reaches the connection.
     #[must_use]
     pub fn wants(&self, topic: Option<&Topic>, seq: Option<Seq>) -> bool {
         if let Some(session_id) = topic.and_then(Topic::session_id) {
             return self.active.holds(session_id);
+        }
+        let follows = |through: Seq| seq.is_none_or(|seq| seq > through);
+        if topic == Some(&Topic::Auth) {
+            return self.auth.is_some_and(follows);
         }
         let Some(topics) = &self.topics else {
             return true;
@@ -80,9 +110,7 @@ impl Delivery {
         let Some(topic) = topic else {
             return !self.acp;
         };
-        topics
-            .get(topic)
-            .is_some_and(|&through| seq.is_none_or(|seq| seq > through))
+        topics.get(topic).is_some_and(|&through| follows(through))
     }
 
     /// [`Delivery::wants`], except that an event a set-up in flight may yet claim is held.
@@ -105,7 +133,8 @@ impl Delivery {
 
     /// [`Delivery::verdict`] for `event`, numbered `number` in send order, except that the
     /// connection hears no `config_option_update` its own set-up raised, since the result carries
-    /// the set, and no suggestion it did not declare. A sub-agent's event, `via` its root
+    /// the set, no suggestion or rewind it did not declare, and no `elicitation/complete`, which
+    /// [`crate::questions::Asked`] sends only where it asked. A sub-agent's event, `via` its root
     /// session, reaches the connection while that root is active on it.
     #[must_use]
     pub fn judge(
@@ -116,6 +145,12 @@ impl Delivery {
         via: Option<&str>,
     ) -> Verdict {
         if matches!(event, Event::SessionPromptSuggestionsUpdate(_)) && !self.suggestions {
+            return Verdict::Drop;
+        }
+        if matches!(event, Event::SessionRewound(_)) && !self.rewinds {
+            return Verdict::Drop;
+        }
+        if matches!(event, Event::ElicitationComplete(_)) {
             return Verdict::Drop;
         }
         let verdict = self.judge_on_topic(event, seq, number);
@@ -178,9 +213,14 @@ impl Delivery {
     }
 
     /// Adds `topic`, caught up through `through`. A session's topic is not named: its events
-    /// follow the session's activity on the connection.
+    /// follow the session's activity on the connection. The `auth` topic adds itself alone, and
+    /// narrows nothing.
     pub fn subscribe(&mut self, topic: Topic, through: Seq) {
         if topic.session_id().is_some() {
+            return;
+        }
+        if topic == Topic::Auth {
+            self.auth = Some(through);
             return;
         }
         self.topics
@@ -313,6 +353,21 @@ mod tests {
 
     fn judged(delivery: &Delivery) -> impl FnMut(&Topic) -> Verdict + '_ {
         |topic| delivery.verdict(Some(topic), None)
+    }
+
+    #[test]
+    fn the_auth_topic_is_received_once_named_and_narrows_nothing() {
+        for declares_uniji in [true, false] {
+            let mut delivery = Delivery::promoted(declares_uniji);
+            let listed = delivery.wants(Some(&Topic::Sessions), Some(1));
+            assert!(!delivery.wants(Some(&Topic::Auth), Some(4)));
+
+            delivery.subscribe(Topic::Auth, 3);
+
+            assert!(!delivery.wants(Some(&Topic::Auth), Some(3)), "read already");
+            assert!(delivery.wants(Some(&Topic::Auth), Some(4)));
+            assert_eq!(delivery.wants(Some(&Topic::Sessions), Some(1)), listed);
+        }
     }
 
     #[test]
@@ -517,6 +572,34 @@ mod tests {
             delivery.judge(&suggestions("s1"), None, 1, None),
             Verdict::Drop
         );
+    }
+
+    #[test]
+    fn a_client_not_declaring_rewind_hears_no_rewound_and_no_rewind_capability() {
+        use uniji_protocol::entry::v2;
+        use uniji_protocol::session::{
+            CursorUpdateNotification, RewindMode, SessionRewoundNotification, prompt_cursor,
+        };
+        let cursor = |modes: &[RewindMode]| {
+            Event::CursorUpdate(CursorUpdateNotification {
+                session_id: "s1".to_owned(),
+                cursor: prompt_cursor("m1", true, modes),
+            })
+        };
+        let rewound = Event::SessionRewound(SessionRewoundNotification {
+            session_id: "s1".to_owned(),
+            rewound: v2::SessionRewound::new("before:m1"),
+        });
+        let offered = cursor(&[RewindMode::Conversation]);
+
+        let plain = following("s1");
+        assert_eq!(plain.judge(&rewound, None, 1, None), Verdict::Drop);
+        assert_eq!(plain.judge(&offered, None, 1, None), Verdict::Deliver);
+        assert_eq!(plain.shaped(offered.clone()), cursor(&[]));
+
+        let declaring = following("s1").hearing_rewinds(true);
+        assert_eq!(declaring.judge(&rewound, None, 1, None), Verdict::Deliver);
+        assert_eq!(declaring.shaped(offered.clone()), offered);
     }
 
     #[test]

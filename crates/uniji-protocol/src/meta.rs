@@ -23,6 +23,8 @@ pub mod key {
     pub const AGENTS: &str = "sh.uniji/agents";
     /// The server serves `_sh.uniji/agent/list`.
     pub const AGENT_LIST: &str = "sh.uniji/agentList";
+    /// The backends the server reaches its agents through, itself first.
+    pub const BACKENDS: &str = "sh.uniji/backends";
     /// The server host's home directory.
     pub const HOME: &str = "sh.uniji/home";
     /// Where a `session/new` naming no `cwd` runs.
@@ -37,6 +39,9 @@ pub mod key {
     pub const UPSTREAM: &str = "sh.uniji/upstream";
     /// The server reports accounts and their usage.
     pub const ACCOUNTS: &str = "sh.uniji/accounts";
+    /// The server serves `_sh.uniji/auth/status`, `_sh.uniji/auth/login` and
+    /// `_sh.uniji/auth/logout`.
+    pub const AUTH: &str = "sh.uniji/auth";
     /// The server serves `_sh.uniji/directory/list`.
     pub const DIRECTORIES: &str = "sh.uniji/directories";
     /// The server serves `_sh.uniji/push/register` and `_sh.uniji/client/presence`.
@@ -58,6 +63,8 @@ pub mod key {
     pub const SESSION_NEW: &str = "sh.uniji/sessionNew";
     /// On `session/fork`.
     pub const SESSION_FORK: &str = "sh.uniji/sessionFork";
+    /// On `session/rewind`, and on a cursor's `capabilities.rewind`.
+    pub const SESSION_REWIND: &str = "sh.uniji/sessionRewind";
     /// On `session/list`.
     pub const SESSION_LIST: &str = "sh.uniji/sessionList";
     /// On `session/set_title`.
@@ -97,6 +104,7 @@ pub mod key {
         USAGE,
         AGENTS,
         AGENT_LIST,
+        BACKENDS,
         HOME,
         DEFAULT_CWD,
         SUBSCRIPTIONS,
@@ -104,6 +112,7 @@ pub mod key {
         FETCH,
         UPSTREAM,
         ACCOUNTS,
+        AUTH,
         DIRECTORIES,
         PUSH,
         WORKTREE,
@@ -114,6 +123,7 @@ pub mod key {
         SESSION,
         SESSION_NEW,
         SESSION_FORK,
+        SESSION_REWIND,
         SESSION_LIST,
         SESSION_SET_TITLE,
         TOOL_CALL,
@@ -361,7 +371,7 @@ mod tests {
 
     #[test]
     fn every_key_is_uniji_and_one_camel_case_name() {
-        assert_eq!(key::ALL.len(), 38);
+        assert_eq!(key::ALL.len(), 41);
         for name in key::ALL {
             let rest = name.strip_prefix("sh.uniji/").unwrap_or_default();
             assert!(

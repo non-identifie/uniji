@@ -7,7 +7,7 @@ use ratatui::backend::TestBackend;
 use ratatui::buffer::{Buffer, Cell, CellDiffOption};
 use ratatui::layout::{Position, Size};
 use ratatui::style::{Color, Modifier};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -15,7 +15,6 @@ use serde_json::{Value, json};
 use uniji_client::asks::Asks;
 use uniji_client::merge::{ListState, MergedSession, Opened};
 use uniji_client::transcript::Transcript;
-use uniji_protocol::account::Account;
 use uniji_protocol::entry::TranscriptEntry;
 use uniji_protocol::initialize::AdvertisedAgent;
 use uniji_protocol::session_options::{
@@ -23,17 +22,18 @@ use uniji_protocol::session_options::{
     SessionConfigSelectOption,
 };
 use uniji_tui::keymap::{Action, Chord, KEYMAP};
-use uniji_tui::new_session::Backend;
+use uniji_tui::new_session::{Backend, Served};
+use uniji_tui::rows::Level;
 use uniji_tui::sessions::{Down, Reading};
-use uniji_tui::transcript::Level;
 use uniji_tui::{Capabilities, Colour, FLOOR, Ground, LOCAL, Marks, Pane, Request, Shell};
 
 use crate::support::{MINUTE, NOW, loaded, session};
+use crate::usage_view::usage_accounts;
 
 const WIDTHS: [u16; 3] = [80, 120, 160];
-const HEIGHT: u16 = 24;
+pub(crate) const HEIGHT: u16 = 24;
 /// Tall enough for every section of [`sessions`] at once.
-const TALL: u16 = 32;
+pub(crate) const TALL: u16 = 32;
 /// The list's width where a transcript fits beside it, and the first width that fits both.
 const LIST: u16 = 46;
 const BESIDE: u16 = 107;
@@ -62,13 +62,13 @@ const COLOURS: [Colour; 4] = [
     Colour::Off,
 ];
 
-struct Frame {
-    buffer: Buffer,
-    cursor: Position,
+pub(crate) struct Frame {
+    pub(crate) buffer: Buffer,
+    pub(crate) cursor: Position,
 }
 
 impl Frame {
-    fn rows(&self) -> Vec<String> {
+    pub(crate) fn rows(&self) -> Vec<String> {
         self.buffer
             .content()
             .chunks(usize::from(self.buffer.area.width))
@@ -76,11 +76,11 @@ impl Frame {
             .collect()
     }
 
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         self.rows().join("\n")
     }
 
-    fn has_colour(&self) -> bool {
+    pub(crate) fn has_colour(&self) -> bool {
         self.buffer
             .content()
             .iter()
@@ -88,7 +88,7 @@ impl Frame {
     }
 }
 
-fn drawn(shell: &Shell, width: u16, height: u16, capabilities: Capabilities) -> Frame {
+pub(crate) fn drawn(shell: &Shell, width: u16, height: u16, capabilities: Capabilities) -> Frame {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("a terminal");
     terminal
         .draw(|frame| shell.draw(frame, capabilities))
@@ -101,7 +101,7 @@ fn drawn(shell: &Shell, width: u16, height: u16, capabilities: Capabilities) -> 
 
 /// `draw` at each width and colour depth. The words are the same at every
 /// depth, and `NO_COLOR` leaves no cell a colour.
-fn at_every_width_and_depth(
+pub(crate) fn at_every_width_and_depth(
     shell: &Shell,
     height: u16,
     kitty_keyboard: bool,
@@ -179,43 +179,8 @@ fn transcript_footer_led(lead: &str, offered: &[&str], width: u16) -> String {
     padded(&footer, width)
 }
 
-fn padded(text: &str, width: u16) -> String {
+pub(crate) fn padded(text: &str, width: u16) -> String {
     format!("{text:<width$}", width = usize::from(width))
-}
-
-#[test]
-fn too_small_says_so() {
-    let shell = Shell::new();
-    at_every_width_and_depth(&shell, FLOOR.height - 1, true, |width, _, frame| {
-        let rows = frame.rows();
-        let said =
-            format!("Window too small: uniji draws from 60 by 16, and this is {width} by 15.");
-        assert_eq!(rows[0], padded(&said, width));
-        assert!(
-            rows[1..].iter().all(|row| row.trim().is_empty()),
-            "{rows:?}"
-        );
-        assert!(!frame.has_colour());
-    });
-
-    let narrow = drawn(&shell, FLOOR.width - 1, HEIGHT, Capabilities::FLOOR);
-    let said: Vec<String> = narrow
-        .rows()
-        .iter()
-        .map(|row| row.trim().to_string())
-        .filter(|row| !row.is_empty())
-        .collect();
-    assert_eq!(
-        said.join(" "),
-        "Window too small: uniji draws from 60 by 16, and this is 59 by 24."
-    );
-
-    let floor = drawn(&shell, FLOOR.width, FLOOR.height, Capabilities::FLOOR);
-    assert!(!floor.text().contains("too small"), "{}", floor.text());
-    assert_eq!(
-        floor.rows().last().expect("a footer"),
-        &padded(FOOTER, FLOOR.width)
-    );
 }
 
 #[test]
@@ -330,24 +295,24 @@ fn the_footer_hints_leave_out_chords_the_terminal_cannot_send() {
     );
 }
 
-fn press(shell: &mut Shell, code: KeyCode) {
+pub(crate) fn press(shell: &mut Shell, code: KeyCode) {
     shell.press(KeyEvent::new(code, KeyModifiers::NONE));
 }
 
 /// A row's first line: `left`, then `right` one cell short of `width`.
-fn ended(left: &str, right: &str, width: u16) -> String {
+pub(crate) fn ended(left: &str, right: &str, width: u16) -> String {
     let gap = usize::from(width) - left.chars().count() - right.chars().count() - 1;
     format!("{left}{}{right} ", " ".repeat(gap))
 }
 
-fn cut(row: &str, from: u16, cells: u16) -> String {
+pub(crate) fn cut(row: &str, from: u16, cells: u16) -> String {
     row.chars()
         .skip(usize::from(from))
         .take(usize::from(cells))
         .collect()
 }
 
-fn toned(colour: Colour, true_colour: (u8, u8, u8), indexed: u8, ansi: Color) -> Color {
+pub(crate) fn toned(colour: Colour, true_colour: (u8, u8, u8), indexed: u8, ansi: Color) -> Color {
     match colour {
         Colour::TrueColor => Color::Rgb(true_colour.0, true_colour.1, true_colour.2),
         Colour::Indexed256 => Color::Indexed(indexed),
@@ -357,7 +322,7 @@ fn toned(colour: Colour, true_colour: (u8, u8, u8), indexed: u8, ansi: Color) ->
 }
 
 /// One session for each section, and one archived.
-fn sessions() -> Vec<MergedSession> {
+pub(crate) fn sessions() -> Vec<MergedSession> {
     let ago = |minutes: u64| NOW - minutes * MINUTE;
     vec![
         session(
@@ -571,7 +536,7 @@ fn the_list_alone_takes_the_window() {
 }
 
 /// A session opened from [`sessions`], with the transcript at the front.
-fn a_session_open() -> Shell {
+pub(crate) fn a_session_open() -> Shell {
     let mut shell = Shell::new();
     shell.read(loaded(sessions()));
     press(&mut shell, KeyCode::Down);
@@ -890,6 +855,8 @@ fn a_live_link_is_silent_and_a_down_one_is_named() {
     let down = |reason: Option<&str>| Reading {
         down: vec![Down {
             backend: LOCAL.into(),
+            relayed: None,
+            agents: Vec::new(),
             reason: reason.map(str::to_string),
             reconnecting: false,
             restarting: false,
@@ -1073,9 +1040,12 @@ fn starting_backend(worktree: bool, adapters: Vec<AdvertisedAgent>) -> Backend {
     Backend {
         id: LOCAL.into(),
         adapters,
-        worktree,
-        home: Some("/home/someone".to_string()),
-        default_cwd: Some("/home/someone/work".to_string()),
+        served: Served {
+            worktree,
+            home: Some("/home/someone".to_string()),
+            default_cwd: Some("/home/someone/work".to_string()),
+        },
+        relayed: BTreeMap::new(),
     }
 }
 
@@ -1325,6 +1295,8 @@ fn the_header_names_a_down_backend() {
     shell.read(Reading {
         down: vec![Down {
             backend: "desk".into(),
+            relayed: None,
+            agents: Vec::new(),
             reason: Some("connection refused".to_string()),
             reconnecting: false,
             restarting: false,
@@ -1397,6 +1369,8 @@ fn reconnecting_is_said() {
     };
     let link = |backend: &str, reconnecting: bool| Down {
         backend: backend.into(),
+        relayed: None,
+        agents: Vec::new(),
         reason: Some("connection refused".to_string()),
         reconnecting,
         restarting: false,
@@ -2107,208 +2081,13 @@ fn both_mark_sets_keep_one_row_width() {
     }
 }
 
-fn usage_accounts() -> Vec<Account> {
-    let hour = 60 * MINUTE;
-    let day = 24 * hour;
-    serde_json::from_value(json!([
-        {
-            "accountId": "claude", "provider": "claude", "providerName": "Claude", "agents": ["claude"],
-            "login": "someone@example.com", "plan": "Max", "observedAt": NOW - 2 * MINUTE,
-            "report": {"status": "available", "windows": [
-                {"id": "five_hour", "label": "Session", "shortLabel": null, "primary": true,
-                 "usedPct": 48, "duration": 5 * hour, "resetsAt": NOW + 2 * hour + 49 * MINUTE,
-                 "runsOutAt": null, "level": "normal"},
-                {"id": "seven_day", "label": "Weekly", "shortLabel": "wk", "primary": true,
-                 "usedPct": 78, "duration": 7 * day, "resetsAt": NOW + 2 * day,
-                 "runsOutAt": null, "level": "warning"},
-                {"id": "seven_day_opus", "label": "Weekly Opus", "shortLabel": null, "primary": false,
-                 "usedPct": 12, "duration": 7 * day, "resetsAt": NOW + 2 * day,
-                 "runsOutAt": null, "level": "normal"}
-            ], "balances": [
-                {"id": "extra_usage", "label": "Extra usage", "unit": "usd", "used": 3.2,
-                 "remaining": 46.8, "limit": 50, "resetsAt": null, "level": "normal"}
-            ]}
-        },
-        {
-            "accountId": "codex", "provider": "codex", "providerName": "Codex", "agents": ["codex"],
-            "login": null, "plan": "Plus", "observedAt": NOW - 47 * MINUTE,
-            "report": {"status": "available", "windows": [
-                {"id": "primary", "label": "Session", "shortLabel": null, "primary": true,
-                 "usedPct": 100, "duration": 5 * hour, "resetsAt": NOW + 2 * hour + 49 * MINUTE,
-                 "runsOutAt": null, "level": "critical"},
-                {"id": "secondary", "label": "Weekly", "shortLabel": null, "primary": true,
-                 "usedPct": 40, "duration": 7 * day, "resetsAt": NOW + 3 * day,
-                 "runsOutAt": null, "level": "normal"}
-            ], "balances": []}
-        },
-        {
-            "accountId": "gemini", "provider": "gemini", "providerName": "Gemini", "agents": ["gemini"],
-            "login": null, "plan": null, "observedAt": NOW,
-            "report": {"status": "unavailable", "reason": "expired"}
-        },
-        {
-            "accountId": "empty", "provider": "other", "providerName": "Other", "agents": ["other"],
-            "login": null, "plan": null, "observedAt": NOW,
-            "report": {"status": "available", "windows": [], "balances": []}
-        }
-    ]))
-    .expect("accounts decode")
-}
-
-/// The view's inner rows at `width`: the whole body under 88 columns, else 76 cells centred.
-fn usage_rows(frame: &Frame, width: u16) -> (Vec<String>, u16) {
-    let (left, wide) = if width < 88 {
-        (0, width)
-    } else {
-        ((width - 76) / 2, 76)
-    };
-    let rows = frame.rows()[1..usize::from(TALL) - 2]
-        .iter()
-        .map(|row| cut(row, left + 1, wide - 2))
-        .collect();
-    (rows, wide - 2)
-}
-
-#[test]
-fn the_usage_view() {
-    let mut shell = Shell::new();
-    shell.read(Reading {
-        accounts: Some(usage_accounts()),
-        ..loaded(sessions())
-    });
-    shell.run(Action::Usage);
-    let attention = |colour| toned(colour, (0xfb, 0xbf, 0x24), 214, Color::Yellow);
-
-    at_every_width_and_depth(&shell, TALL, false, |width, colour, frame| {
-        let (rows, inner) = usage_rows(frame, width);
-        let blank = padded("", inner);
-        let expected = [
-            ended("› Claude · Max", "2m ago", inner),
-            ended("   Weekly  near limit", "78% · 11h over", inner),
-            ended("   Session", "48% · 13m over", inner),
-            padded("   2 more", inner),
-            blank.clone(),
-            ended("  Codex · Plus", "stale · 47m", inner),
-            ended("   Session full", "resets in 2h 49m", inner),
-            padded("   1 more", inner),
-            blank.clone(),
-            ended("  Gemini", "now", inner),
-            padded("   Login expired", inner),
-            padded(
-                "   Sign in to Gemini again on the server's machine to read this plan.",
-                inner,
-            ),
-            blank,
-        ];
-        let words: Vec<&String> = rows
-            .iter()
-            .enumerate()
-            .filter(|(at, _)| ![2, 4, 9].contains(at))
-            .map(|(_, row)| row)
-            .take(expected.len())
-            .collect();
-        assert_eq!(
-            words,
-            expected.iter().collect::<Vec<_>>(),
-            "{width} columns"
-        );
-
-        for (at, reset) in [(2, "resets in 2d"), (4, "resets in 2h 49m")] {
-            let bar = &rows[at];
-            assert!(bar.starts_with("   █"), "{width}: {bar}");
-            assert!(bar.ends_with(&format!("░  {reset} ")), "{width}: {bar}");
-            assert_eq!(bar.matches('│').count(), 1, "one pace tick: {bar}");
-        }
-        let wait = rows[9].trim_end();
-        assert!(
-            wait.starts_with("   ━") && wait.ends_with('─') && !wait.contains('█'),
-            "a full window draws its wait: {wait}"
-        );
-
-        let text = frame.text();
-        assert!(
-            !text.contains("someone@example.com"),
-            "the login is not drawn"
-        );
-        assert!(!text.contains("Other"), "an empty report is not drawn");
-        assert_eq!(
-            frame.rows().last().expect("a footer"),
-            &padded(" up/down move  enter more  esc close", width)
-        );
-        let left = if width < 88 { 0 } else { (width - 76) / 2 };
-        let level = left + 1 + u16::try_from("   Weekly  ".len()).expect("fits");
-        assert_eq!(frame.buffer[(level, 2)].fg, attention(colour), "{colour:?}");
-        let stale = left + inner - u16::try_from("stale · 47m".chars().count()).expect("fits");
-        assert_eq!(frame.buffer[(stale, 8)].fg, attention(colour), "{colour:?}");
-    });
-
-    let enter = |shell: &mut Shell| press(shell, KeyCode::Enter);
-    enter(&mut shell);
-    let unfolded = drawn(&shell, 120, TALL, Capabilities::FLOOR);
-    let (rows, inner) = usage_rows(&unfolded, 120);
-    assert_eq!(rows[5], padded("   2 more", inner));
-    assert_eq!(rows[6], ended("   Weekly Opus", "12% · 4d spare", inner));
-    assert_eq!(rows[8], ended("   Extra usage", "$3.20 of $50.00", inner));
-
-    press(&mut shell, KeyCode::Down);
-    enter(&mut shell);
-    let both = drawn(&shell, 120, TALL, Capabilities::FLOOR);
-    let (rows, inner) = usage_rows(&both, 120);
-    assert_eq!(rows[10], ended("› Codex · Plus", "stale · 47m", inner));
-    assert_eq!(rows[14], ended("   Weekly", "40% · 1d spare", inner));
-
-    press(&mut shell, KeyCode::Esc);
-    assert!(!shell.showing_usage());
-}
-
-#[test]
-fn a_card_taller_than_the_view_scrolls_within_it() {
-    let windows: Vec<_> = (1..=7)
-        .map(|at| {
-            json!({"id": format!("w{at}"), "label": format!("Window {at}"), "shortLabel": null,
-                   "primary": true, "usedPct": at * 10, "duration": null, "resetsAt": null,
-                   "runsOutAt": null, "level": "normal"})
-        })
-        .collect();
-    let account: Account = serde_json::from_value(json!({
-        "accountId": "wide", "provider": "example", "providerName": "Example", "agents": ["example"], "login": null,
-        "plan": null, "observedAt": NOW,
-        "report": {"status": "available", "windows": windows, "balances": []},
-    }))
-    .expect("an account decodes");
-    let mut shell = Shell::new();
-    shell.read(Reading {
-        accounts: Some(vec![account]),
-        ..loaded(Vec::new())
-    });
-    shell.run(Action::Usage);
-    let rows = |shell: &Shell| drawn(shell, FLOOR.width, FLOOR.height, Capabilities::FLOOR).rows();
-
-    let top = rows(&shell);
-    assert!(top[1].contains("› Example"), "{top:?}");
-    assert!(!top.iter().any(|row| row.contains("Window 1 ")), "{top:?}");
-    for _ in 0..3 {
-        press(&mut shell, KeyCode::Down);
-    }
-    let bottom = rows(&shell);
-    assert!(
-        bottom[usize::from(FLOOR.height) - 4].contains("Window 1 "),
-        "the last window comes into view, tightest first: {bottom:?}"
-    );
-    assert!(!bottom[1].contains("Example"), "{bottom:?}");
-    for _ in 0..2 {
-        press(&mut shell, KeyCode::Up);
-    }
-    assert_eq!(rows(&shell), top, "back to its header");
-}
-
-const TURN: [(&str, &str); 2] = [
+pub(crate) const TURN: [(&str, &str); 2] = [
     ("user_message", "Why is the bread dense?"),
     ("agent_message", "The kitchen is cold."),
 ];
 
 /// A session open on one settled turn, idle, its transcript at the front.
-fn composing() -> Shell {
+pub(crate) fn composing() -> Shell {
     reading(
         &[
             message(1, 0, TURN[0].0, TURN[0].1),
@@ -2319,7 +2098,7 @@ fn composing() -> Shell {
     )
 }
 
-fn write(shell: &mut Shell, text: &str) {
+pub(crate) fn write(shell: &mut Shell, text: &str) {
     for letter in text.chars() {
         press(shell, KeyCode::Char(letter));
     }
@@ -2669,16 +2448,18 @@ fn listed_entry(name: &str, browsable: bool) -> uniji_protocol::directory::Direc
 
 /// The one directory `shell` asked its backend to list, and the token its
 /// answer carries.
-fn asked(shell: &mut Shell) -> (std::path::PathBuf, u64) {
+fn asked(shell: &mut Shell, listed_agent: &str) -> (std::path::PathBuf, u64) {
     match shell.take_requests().as_slice() {
         [
             uniji_tui::Request::List {
                 backend,
+                agent,
                 path,
                 token,
             },
         ] => {
             assert_eq!(backend, &LOCAL.into());
+            assert_eq!(agent.as_deref(), Some(listed_agent));
             (path.clone(), *token)
         }
         other => panic!("one listing is asked for: {other:?}"),
@@ -2705,7 +2486,7 @@ fn an_at_word_lists_the_paths_it_completes() {
     let mut shell = composing();
     shell.read(browsable());
     write(&mut shell, "see @s");
-    let (path, token) = asked(&mut shell);
+    let (path, token) = asked(&mut shell, "claude");
     assert_eq!(path, std::path::Path::new("/work/uniji"));
     at_every_width_and_depth(&shell, HEIGHT, false, |width, _, frame| {
         assert_eq!(
@@ -2724,7 +2505,7 @@ fn an_at_word_lists_the_paths_it_completes() {
 
     shell.listed(
         token,
-        Some(vec![
+        Ok(vec![
             entry("src", true),
             entry("Shell.md", false),
             entry("notes.md", false),
@@ -2772,11 +2553,11 @@ fn a_list_with_no_path_says_why(shell: &mut Shell) {
         shell.draft().map(|draft| draft.text().to_string()),
         Some("see @src/".to_string())
     );
-    let (path, token) = asked(shell);
+    let (path, token) = asked(shell, "claude");
     assert_eq!(path, std::path::Path::new("/work/uniji/src"));
-    shell.listed(token, None);
-    let refused = drawn(shell, 80, HEIGHT, Capabilities::FLOOR);
-    assert_eq!(composer_rows(&refused, 3)[0], "   no path can be read here");
+    shell.listed(token, Err("reset".to_string()));
+    let refused = composer_rows(&drawn(shell, 80, HEIGHT, Capabilities::FLOOR), 3);
+    assert_eq!(refused[0], "   no path can be read here: reset");
 
     press(shell, KeyCode::Esc);
     let closed = drawn(shell, 80, HEIGHT, Capabilities::FLOOR);
@@ -3343,7 +3124,7 @@ fn a_fork_is_said_while_it_is_made() {
 
 /// A session open on one prompt, its turn waiting on the asks `pending` lists
 /// in the shape `_sh.uniji/session/open` answers with.
-fn asking(pending: &Value) -> Shell {
+pub(crate) fn asking(pending: &Value) -> Shell {
     let mut shell = Shell::new();
     shell.read(loaded(vec![session(
         "Terminal client brief",
@@ -3361,7 +3142,7 @@ fn asking(pending: &Value) -> Shell {
     shell
 }
 
-fn permission(id: &str, title: &str) -> Value {
+pub(crate) fn permission(id: &str, title: &str) -> Value {
     json!({
         "sessionId": "terminal-client-brief", "permissionId": id, "title": title,
         "options": [
@@ -3665,9 +3446,10 @@ fn who_waits_and_a_long_model_share_the_floor() {
         .expect("a footer");
     assert_eq!(footer.chars().count(), usize::from(FLOOR.width));
     assert!(footer.starts_with(" ← 1 needs you · 1 unread"), "{footer}");
-    assert!(
-        footer.trim_end().ends_with("Plan"),
-        "the model gives way: {footer}"
+    assert_eq!(
+        footer.trim_end(),
+        " ← 1 needs you · 1 unread  ^P palette",
+        "the mode and model give way to who waits and the palette's hint"
     );
 }
 
@@ -3712,8 +3494,8 @@ fn the_footer_names_mode_model_and_level() {
     let shell = controlled("Large");
     assert_eq!(
         floor(&shell),
-        footer_beside(&TRANSCRIPT_HINTS, NAMED, FLOOR.width),
-        "at the floor the hints give way, from the last"
+        " ← sessions  ^P palette    Plan · Large ",
+        "at the floor the palette's hint stays, and the level gives way"
     );
     let long = "Large, with a context of a million";
     let shell = controlled(long);
@@ -4313,6 +4095,8 @@ fn landing() -> Shell {
         backends: vec![local, desk],
         down: vec![Down {
             backend: "desk".into(),
+            relayed: None,
+            agents: Vec::new(),
             reason: Some("connection refused".to_string()),
             reconnecting: false,
             restarting: false,
@@ -4490,6 +4274,8 @@ fn the_empty_state_keeps_its_keys_at_the_floor() {
         backends: ["local", "alpha", "beta", "gamma"].map(backend).to_vec(),
         down: vec![Down {
             backend: "gamma".into(),
+            relayed: None,
+            agents: Vec::new(),
             reason: None,
             reconnecting: false,
             restarting: false,
@@ -4520,6 +4306,8 @@ fn the_empty_state_lists_a_backend_that_never_answered() {
         backends: vec![starting_backend(false, Vec::new())],
         down: vec![Down {
             backend: "desk".into(),
+            relayed: None,
+            agents: Vec::new(),
             reason: Some("connection refused".to_string()),
             reconnecting: false,
             restarting: false,

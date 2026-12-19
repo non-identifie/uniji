@@ -10,12 +10,12 @@ use tokio::sync::broadcast::Receiver;
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::lifecycle::Lifecycle;
 use uniji_daemon::sequence::SequencedEvent;
+use uniji_daemon::session_file::transcript_file_name;
 use uniji_daemon::state::{SharedState, TurnControl};
 use uniji_daemon::testing::{
     ForkLog, boot_restored, cut_reader_packages, fixture_git, forking_stub_runner, said,
 };
-use uniji_daemon::transcript::transcript_file_name;
-use uniji_daemon::wire::DaemonRequest;
+use uniji_protocol::daemon::DaemonRequest;
 use uniji_protocol::entry::{EntryBody, TranscriptEntry, v2};
 use uniji_protocol::{
     RpcError, error_code,
@@ -676,7 +676,7 @@ async fn a_session_forking_itself_mid_turn_carries_its_finished_turns() {
     tokens.bind(&token, source.clone());
 
     let forked = uniji_daemon::ipc::handle_daemon_request(
-        DaemonRequest::ForkSelf(uniji_daemon::wire::ForkSelfRequest { token, title: None }),
+        DaemonRequest::ForkSelf(uniji_protocol::daemon::ForkSelfRequest { token, title: None }),
         &state,
     )
     .await
@@ -838,7 +838,7 @@ async fn a_titled_self_fork_is_published_with_its_title() {
     let mut hooks = state.lifecycle_tx.subscribe();
 
     let forked = uniji_daemon::ipc::handle_daemon_request(
-        DaemonRequest::ForkSelf(uniji_daemon::wire::ForkSelfRequest {
+        DaemonRequest::ForkSelf(uniji_protocol::daemon::ForkSelfRequest {
             token,
             title: Some("Try the other parser".to_string()),
         }),

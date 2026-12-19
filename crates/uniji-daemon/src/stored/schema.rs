@@ -13,7 +13,7 @@ use uniji_protocol::entry::v2;
 
 use super::names::{META, Name};
 use super::{Acp, FORMAT_VERSION, StoredChunk, StoredMeta, StoredPatch, TAG};
-use crate::transcript::Record;
+use crate::session_file::Record;
 
 mod meta;
 mod validate;

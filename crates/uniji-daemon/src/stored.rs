@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use uniji_protocol::elicitation::{RaisedMode, mark_order, unmark_order};
+use uniji_protocol::elicitation::{RaisedMode, asks_no_form, mark_order, unmark_order};
 use uniji_protocol::entry::{
     BodyPatch, ElicitationBody, EntryBody, ErrorBody, MutationRefused, PermissionBody,
     SessionFailure, TranscriptEntry, TurnEndBody, UnknownBody, v2,
@@ -380,6 +380,7 @@ fn naming_its_order(mut schema: v2::ElicitationSchema) -> v2::ElicitationSchema 
 enum StoredMode {
     #[default]
     Form,
+    Url,
 }
 
 /// A form the agent asked a person to fill in, and how it ended.
@@ -395,6 +396,8 @@ pub struct StoredElicitation {
     message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     requested_schema: Option<Acp<v2::ElicitationSchema>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
     #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
     meta: Option<StoredMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -413,6 +416,7 @@ impl StoredElicitation {
             mode,
             message,
             requested_schema,
+            url,
             meta,
             response,
             requested_at,
@@ -423,6 +427,7 @@ impl StoredElicitation {
             tool_call_id: tool_call_id.clone(),
             mode: match mode {
                 RaisedMode::Form => StoredMode::Form,
+                RaisedMode::Url => StoredMode::Url,
                 other => {
                     return Err(serde::ser::Error::custom(format!(
                         "no stored spelling of the mode {other:?}"
@@ -430,7 +435,12 @@ impl StoredElicitation {
                 }
             },
             message: message.clone(),
-            requested_schema: Some(Acp::of(&ordered_by_its_members(requested_schema))?),
+            requested_schema: if asks_no_form(requested_schema) {
+                None
+            } else {
+                Some(Acp::of(&ordered_by_its_members(requested_schema))?)
+            },
+            url: url.clone(),
             meta: meta.as_ref().map(StoredMeta::of),
             response: Acp::of_some(response.as_ref())?,
             requested_at: *requested_at,
@@ -444,11 +454,13 @@ impl StoredElicitation {
             tool_call_id: self.tool_call_id.clone(),
             mode: match self.mode {
                 StoredMode::Form => RaisedMode::Form,
+                StoredMode::Url => RaisedMode::Url,
             },
             message: self.message.clone(),
             requested_schema: Acp::read_some(self.requested_schema.as_ref())?
                 .map(naming_its_order)
                 .unwrap_or_default(),
+            url: self.url.clone(),
             meta: self.meta.as_ref().map(StoredMeta::read),
             response: Acp::read_some(self.response.as_ref())?,
             requested_at: self.requested_at,
@@ -481,6 +493,8 @@ struct StoredFailure {
     details: Option<String>,
     #[serde(default)]
     actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resets_at: Option<u64>,
 }
 
 impl StoredError {
@@ -499,11 +513,13 @@ impl StoredError {
                      reason,
                      details,
                      actions,
+                     resets_at,
                  }| StoredFailure {
                     category,
                     reason,
                     details,
                     actions,
+                    resets_at,
                 },
             ),
         }
@@ -524,11 +540,13 @@ impl StoredError {
                      reason,
                      details,
                      actions,
+                     resets_at,
                  }| SessionFailure {
                     category,
                     reason,
                     details,
                     actions,
+                    resets_at,
                 },
             ),
         }

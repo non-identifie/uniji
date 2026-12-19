@@ -11,6 +11,7 @@ use uniji_config::{BackendKind, Instance};
 use uniji_daemon::browse::Roots;
 
 use crate::document;
+use crate::server_kind::ServerKind;
 
 pub(crate) fn config_file() -> Result<PathBuf> {
     match uniji_config::config_path() {
@@ -65,13 +66,21 @@ pub fn show(layered: &Layered, json: bool, out: &mut impl Write) -> Result<()> {
 /// # Errors
 ///
 /// When `out` cannot be written.
-pub fn docs(offered: &[BackendKind], out: &mut impl Write) -> Result<()> {
+pub fn docs(kinds: &[ServerKind], out: &mut impl Write) -> Result<()> {
     let mut keys = config_keys();
     for key in &mut keys {
         if key.name == "servers.<id>.kind" {
-            key.kind = crate::kinds::spelled(offered, ", ");
+            key.kind = crate::kinds::spelled(&crate::server_kind::names(kinds), ", ");
         }
     }
+    let after_servers = keys
+        .iter()
+        .rposition(|key| key.name.starts_with("servers.<id>"))
+        .map_or(keys.len(), |last| last + 1);
+    keys.splice(
+        after_servers..after_servers,
+        kinds.iter().flat_map(sub_table),
+    );
     let (experimental, supported): (Vec<_>, Vec<_>) = keys.iter().partition(|key| key.experimental);
     for (index, key) in supported.into_iter().enumerate() {
         if index > 0 {
@@ -86,6 +95,39 @@ pub fn docs(offered: &[BackendKind], out: &mut impl Write) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `[servers.<id>.<kind>]` and its keys, for a kind that registers any.
+fn sub_table(kind: &ServerKind) -> Vec<ConfigKey> {
+    if kind.keys.is_empty() {
+        return Vec::new();
+    }
+    let table = format!("servers.<id>.{}", kind.name);
+    let key = |name: String, shape: &str, read_by: Option<&str>, doc: String| ConfigKey {
+        name,
+        kind: shape.into(),
+        required: false,
+        default: None,
+        default_text: None,
+        experimental: false,
+        read_by: read_by.map(str::to_string),
+        doc,
+    };
+    let mut keys = vec![key(
+        table.clone(),
+        "table",
+        None,
+        format!("What only a `{}` server reads.", kind.name),
+    )];
+    keys.extend(kind.keys.iter().map(|(name, doc)| {
+        key(
+            format!("{table}.{name}"),
+            "string",
+            Some("daemon, client"),
+            (*doc).to_string(),
+        )
+    }));
+    keys
 }
 
 fn write_key(key: &ConfigKey, leaf: &str, out: &mut impl Write) -> Result<()> {
@@ -204,6 +246,12 @@ pub fn check_layered(
         writeln!(out, "files.roots:")?;
         for root in roots.as_slice() {
             writeln!(out, "  {}", root.display())?;
+        }
+    }
+    if !config.sessions.directories.is_empty() {
+        writeln!(out, "sessions.directories:")?;
+        for directory in &config.sessions.directories {
+            writeln!(out, "  {}", directory.display())?;
         }
     }
     writeln!(

@@ -12,6 +12,8 @@ pub(crate) const INSTANCE_ENV: &str = "UNIJI_INSTANCE";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instance {
     data_dir: PathBuf,
+    /// The data directory before links resolve, which the supervisor job is named for.
+    named: PathBuf,
     credentials_dir: PathBuf,
 }
 
@@ -25,10 +27,18 @@ pub enum InstanceError {
     /// An instance name carries a character outside letters, digits, `.`, `_` and `-`.
     #[error("instance {0:?}: expected a name of letters, digits, '.', '_' or '-'")]
     BadName(String),
-    /// `--data-dir` could not be made absolute.
+    /// `--data-dir` could not be made absolute or resolved.
     #[error("resolving --data-dir {}: {source}", path.display())]
     DataDir {
         /// The path as given.
+        path: PathBuf,
+        /// The underlying error.
+        source: std::io::Error,
+    },
+    /// An instance's data directory could not be resolved through the filesystem.
+    #[error("resolving {}: {source}", path.display())]
+    Resolving {
+        /// The directory.
         path: PathBuf,
         /// The underlying error.
         source: std::io::Error,
@@ -42,6 +52,7 @@ impl Instance {
         let data_dir = data_dir.into();
         Self {
             credentials_dir: data_dir.clone(),
+            named: data_dir.clone(),
             data_dir,
         }
     }
@@ -69,12 +80,18 @@ impl Instance {
         default_dir: impl FnOnce() -> Result<PathBuf, NoDataDir>,
     ) -> Result<Self, InstanceError> {
         if let Some(path) = explicit {
-            return std::path::absolute(path)
-                .map(|absolute| Self::at(resolved_through_existing(&absolute)))
-                .map_err(|source| InstanceError::DataDir {
-                    path: path.to_path_buf(),
-                    source,
-                });
+            let data_dir = |path: &Path| {
+                let named = std::path::absolute(path)?;
+                let resolved = resolved_through_existing(&named)?;
+                Ok(Self {
+                    named,
+                    ..Self::at(resolved)
+                })
+            };
+            return data_dir(path).map_err(|source| InstanceError::DataDir {
+                path: path.to_path_buf(),
+                source,
+            });
         }
         let name = match (name, env) {
             (Some(name), _) => Some(name.to_owned()),
@@ -94,9 +111,16 @@ impl Instance {
                 PathBuf::from(dir)
             }
         };
+        let resolved = |path: &Path| {
+            resolved_through_existing(path).map_err(|source| InstanceError::Resolving {
+                path: path.to_path_buf(),
+                source,
+            })
+        };
         Ok(Self {
-            data_dir: resolved_through_existing(&dir),
-            credentials_dir: resolved_through_existing(&base),
+            data_dir: resolved(&dir)?,
+            credentials_dir: resolved(&base)?,
+            named: dir,
         })
     }
 
@@ -104,6 +128,13 @@ impl Instance {
     #[must_use]
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// The data directory before links resolve: as `--data-dir`, it names this instance and
+    /// its supervisor job to another process.
+    #[must_use]
+    pub fn unresolved_data_dir(&self) -> &Path {
+        &self.named
     }
 
     /// The daemon's socket.
@@ -124,12 +155,6 @@ impl Instance {
         self.data_dir.join("worktrees")
     }
 
-    /// The paired devices.
-    #[must_use]
-    pub fn devices_file(&self) -> PathBuf {
-        self.data_dir.join("devices.json")
-    }
-
     /// A client's backend secrets: the default instance's for every named one, since
     /// `[servers]` is shared; a `--data-dir` keeps its own.
     #[must_use]
@@ -138,6 +163,13 @@ impl Instance {
             self.credentials_dir
                 .join(crate::credentials::CREDENTIALS_FILE),
         )
+    }
+
+    /// The daemon's named secrets, in this instance's data directory: unlike a client's
+    /// credentials, never shared with the default instance.
+    #[must_use]
+    pub fn secrets(&self) -> crate::SecretStore {
+        crate::SecretStore::at(self.data_dir.join(crate::secrets::SECRETS_FILE))
     }
 
     /// The lock a running daemon holds.
@@ -170,6 +202,18 @@ impl Instance {
         self.data_dir.join("commands.json")
     }
 
+    /// The `OpenTunnel` client's identities, one per server.
+    #[must_use]
+    pub fn opentunnel_dir(&self) -> PathBuf {
+        self.data_dir.join("opentunnel")
+    }
+
+    /// The `wss://` address the tunnel last answered at, which `uniji pair` prints a code for.
+    #[must_use]
+    pub fn opentunnel_address_file(&self) -> PathBuf {
+        self.opentunnel_dir().join("address")
+    }
+
     /// Where `uniji agent add` installs a registry binary.
     #[must_use]
     pub fn adapters_dir(&self) -> PathBuf {
@@ -183,28 +227,39 @@ impl Instance {
         self.data_dir.join(kind)
     }
 
-    /// The registered launchd or systemd job that runs this instance's daemon, if one exists.
-    /// A client never starts a daemon of its own beside it, since that daemon would take
-    /// the lock the supervised one needs.
+    /// The registered launchd or systemd job that runs this instance's daemon, if one exists
+    /// or cannot be ruled out. A client never starts a daemon of its own beside it, since
+    /// that daemon would take the lock the supervised one needs.
     #[must_use]
     pub fn supervisor_job(&self) -> Option<PathBuf> {
-        self.supervisor_job_under(std::env::var_os("XDG_CONFIG_HOME"))
+        self.supervisor_job_under(std::env::var_os("XDG_CONFIG_HOME").as_ref())
     }
 
-    fn supervisor_job_under(&self, xdg_config_home: Option<OsString>) -> Option<PathBuf> {
-        let home = self.data_dir.parent()?;
-        let dir_name = self.data_dir.file_name()?;
-        if !is_instance_dir_name(dir_name) {
-            return None;
+    fn supervisor_job_under(&self, xdg_config_home: Option<&OsString>) -> Option<PathBuf> {
+        let mut dirs = vec![&self.named];
+        if self.data_dir != self.named {
+            dirs.push(&self.data_dir);
         }
-        let instance = dir_name
-            .to_str()?
-            .strip_prefix(DEFAULT_DIR_NAME)?
-            .strip_prefix('-');
-        supervisor_job_files(home, instance, xdg_config_home)
-            .into_iter()
-            .find(|job| job.exists())
+        dirs.into_iter()
+            .find_map(|dir| supervisor_job_of(dir, xdg_config_home.cloned()))
     }
+}
+
+/// The registered job of the instance whose data directory is `data_dir`, read
+/// from its name.
+fn supervisor_job_of(data_dir: &Path, xdg_config_home: Option<OsString>) -> Option<PathBuf> {
+    let home = data_dir.parent()?;
+    let dir_name = data_dir.file_name()?;
+    if !is_instance_dir_name(dir_name) {
+        return None;
+    }
+    let instance = dir_name
+        .to_str()?
+        .strip_prefix(DEFAULT_DIR_NAME)?
+        .strip_prefix('-');
+    supervisor_job_files(home, instance, xdg_config_home)
+        .into_iter()
+        .find(|job| job.try_exists().unwrap_or(true))
 }
 
 /// The job files `lifecycle/uniji-service` and Homebrew's `service do` write for an instance's
@@ -267,14 +322,32 @@ pub fn is_instance_dir_name(name: &OsStr) -> bool {
 /// Every process derives byte-identical paths from one instance: a wedged
 /// adapter host is identified by the socket path on its command line. The
 /// nearest existing ancestor resolves through the filesystem, so `..` after a
-/// symbolic link follows it, and only the missing rest folds.
-fn resolved_through_existing(path: &Path) -> PathBuf {
+/// symbolic link follows it, and only the missing rest folds. The kernel decides
+/// what is refused, and a prefix ending in `..` is never canonicalized, since
+/// macOS's `realpath` folds `file/..` where the kernel refuses it.
+fn resolved_through_existing(path: &Path) -> std::io::Result<PathBuf> {
+    if let Err(err) = std::fs::metadata(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(err);
+    }
     let components: Vec<Component<'_>> = path.components().collect();
     for existing in (1..=components.len()).rev() {
-        let prefix: PathBuf = components[..existing].iter().collect();
-        let Ok(mut resolved) = std::fs::canonicalize(&prefix) else {
+        if components[existing - 1] == Component::ParentDir {
             continue;
+        }
+        let prefix: PathBuf = components[..existing].iter().collect();
+        let mut resolved = match std::fs::canonicalize(&prefix) {
+            Ok(resolved) => resolved,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
         };
+        if existing < components.len() && !resolved.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotADirectory,
+                format!("{} is not a directory", resolved.display()),
+            ));
+        }
         for component in &components[existing..] {
             match component {
                 Component::CurDir => {}
@@ -284,9 +357,9 @@ fn resolved_through_existing(path: &Path) -> PathBuf {
                 other => resolved.push(other),
             }
         }
-        return resolved;
+        return Ok(resolved);
     }
-    path.to_path_buf()
+    Ok(path.to_path_buf())
 }
 
 /// The service script's rule for an instance name: surrounding whitespace trimmed, then letters, digits, `.`, `_` and `-`, and
@@ -364,6 +437,7 @@ mod tests {
 
     fn home() -> PathBuf {
         resolved_through_existing(&data_dir().expect("this platform has a home directory"))
+            .expect("resolves")
     }
 
     fn sibling(suffix: &str) -> PathBuf {
@@ -437,6 +511,31 @@ mod tests {
     }
 
     #[test]
+    fn a_parent_component_after_a_file_is_refused_rather_than_folded() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), "").unwrap();
+
+        let given = root.path().join("file/../x");
+        assert!(matches!(
+            resolved(None, Some(given.to_str().unwrap()), None),
+            Err(InstanceError::DataDir { .. })
+        ));
+    }
+
+    #[test]
+    fn a_parent_component_after_a_file_is_refused_before_an_existing_directory() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), "").unwrap();
+        std::fs::create_dir(root.path().join("sub")).unwrap();
+
+        let given = root.path().join("file/../sub");
+        assert!(matches!(
+            resolved(None, Some(given.to_str().unwrap()), None),
+            Err(InstanceError::DataDir { .. })
+        ));
+    }
+
+    #[test]
     fn instance_directory_names_follow_the_slug_rules() {
         for name in [".uniji", ".uniji-work", ".uniji-feat.x_1"] {
             assert!(is_instance_dir_name(OsStr::new(name)), "{name}");
@@ -486,7 +585,6 @@ mod tests {
             instance.socket(),
             instance.sessions_dir(),
             instance.worktrees_dir(),
-            instance.devices_file(),
             instance.lock_file(),
             instance.daemon_log(),
             instance.hosts_dir(),
@@ -560,6 +658,61 @@ mod tests {
     }
 
     #[test]
+    fn a_named_instance_linked_elsewhere_still_reads_its_own_job() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(
+            home.path().join("elsewhere"),
+            home.path().join(".uniji-work"),
+        )
+        .unwrap();
+        let job = registered(
+            home.path(),
+            &supervisor_job_files(home.path(), Some("work"), None)[0],
+        );
+
+        let instance = resolved_under(home.path(), Some("work"), None);
+        assert!(instance.data_dir().ends_with("elsewhere"));
+        assert_eq!(instance.supervisor_job_under(None), Some(job));
+    }
+
+    #[test]
+    fn a_data_directory_linked_to_an_instance_reads_that_instance_s_job() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".uniji")).unwrap();
+        std::os::unix::fs::symlink(home.path().join(".uniji"), home.path().join("alias")).unwrap();
+        let job = registered(
+            home.path(),
+            &supervisor_job_files(home.path(), None, None)[0],
+        );
+
+        let instance = resolved_under(home.path(), None, Some(&home.path().join("alias")));
+        let found = instance.supervisor_job_under(None).expect("finds the job");
+        assert_eq!(
+            std::fs::canonicalize(found).unwrap(),
+            std::fs::canonicalize(job).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_job_that_cannot_be_checked_counts_as_registered() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = tempfile::tempdir().unwrap();
+        let job = supervisor_job_files(home.path(), None, None)[0].clone();
+        let jobs_dir = job.parent().unwrap();
+        std::fs::create_dir_all(jobs_dir).unwrap();
+        std::fs::set_permissions(jobs_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let enforced = job.try_exists().is_err();
+        let found = Instance::at(home.path().join(".uniji")).supervisor_job_under(None);
+        std::fs::set_permissions(jobs_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if enforced {
+            assert_eq!(found, Some(job));
+        }
+    }
+
+    #[test]
     fn a_data_directory_outside_the_instance_names_has_no_job() {
         let home = tempfile::tempdir().unwrap();
         registered(
@@ -584,7 +737,7 @@ mod tests {
         let instance = Instance::at(home.path().join(".uniji"));
 
         assert_eq!(
-            instance.supervisor_job_under(Some(xdg.path().into())),
+            instance.supervisor_job_under(Some(&xdg.path().as_os_str().to_owned())),
             Some(job)
         );
         assert_eq!(instance.supervisor_job_under(None), None);

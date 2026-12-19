@@ -4,23 +4,24 @@ use std::sync::Arc;
 
 use agent_client_protocol::v1::schema::StopReason;
 use uniji_protocol::RpcError;
-use uniji_protocol::entry::{self, EntryBody, TurnEndBody};
+use uniji_protocol::entry::{self, BodyPatch, EntryBody, TranscriptEntry, TurnEndBody};
 use uniji_protocol::event::Event;
 use uniji_protocol::prompt::{STOP_ERROR, StateUpdateNotification};
 use uniji_protocol::session::SessionId;
 
 use crate::archive_tool;
-use crate::ipc::publish_session_changed;
 use crate::lifecycle::Lifecycle;
+use crate::session_file::{Record, Transcript, record_entry};
+use crate::session_view::publish_session_changed;
 use crate::state::{SessionEntry, SharedState, TurnControl};
-use crate::transcript::{Transcript, record_entry};
 
 /// How a turn ended, as its caller saw it.
 #[derive(Debug)]
-#[non_exhaustive]
-pub enum Ending {
+pub(crate) enum Ending {
     /// The agent stopped, saying why.
     Stopped(StopReason),
+    /// The daemon took the agent's silence for an `end_turn`: its open calls may still be running.
+    WentQuiet,
     /// The agent answered the turn with an error.
     Failed(agent_client_protocol::Error),
 }
@@ -33,7 +34,11 @@ impl From<Result<StopReason, agent_client_protocol::Error>> for Ending {
 
 impl Ending {
     fn is_normal(&self) -> bool {
-        matches!(self, Self::Stopped(reason) if archive_tool::ends_normally(*reason))
+        match self {
+            Self::Stopped(reason) => archive_tool::ends_normally(*reason),
+            Self::WentQuiet => true,
+            Self::Failed(_) => false,
+        }
     }
 }
 
@@ -72,7 +77,7 @@ pub(crate) async fn end(
             (stamped, disarmed)
         });
         if disarmed {
-            crate::transcript::record_archive_armed(state, session_id, false).await;
+            crate::session_file::record_archive_armed(state, session_id, false).await;
         }
         turns.turn_ended();
         (stamped, disarmed)
@@ -92,7 +97,7 @@ pub(crate) async fn end(
     }
     // A prompt still outstanding was accepted to be run, so it owes no archive.
     let archive_owed = disarmed && normal && !turns.is_running();
-    if matches!(ending, Ending::Stopped(_)) {
+    if !matches!(ending, Ending::Failed(_)) {
         clear_last_error(state, session_id).await;
     }
     publish_session_changed(state, session_id).await;
@@ -102,8 +107,7 @@ pub(crate) async fn end(
     }
 }
 
-/// The adapter's exit, for one of its sessions, under the session-list lock it already holds:
-/// the turn's asks go before any prompt can bind a new agent and raise its own.
+/// The locked phase of an adapter's exit, as [`crate::turn_signal::lost_locked`] runs it.
 pub(crate) fn settle_locked(
     state: &SharedState,
     session_id: &str,
@@ -128,16 +132,16 @@ pub(crate) fn settle_locked(
     }
 }
 
-/// The rest of the adapter's exit, once the lock is released. The `lost` row goes out
-/// before the turn's end, so a reader learns why the turn ended as it learns that it did.
-// docs/protocol/prompt-turn.md § An agent that exits
+/// The rest of the adapter's exit, once the lock is released: a turn it took records
+/// `recorded`, then closes failed with `error`. The `lost` row goes out before the turn's end,
+/// so a reader learns why the turn ended as it learns that it did.
 pub(crate) async fn finish(
     state: &Arc<SharedState>,
     session_id: &SessionId,
     transcript: &Arc<Transcript>,
     settled: Settled,
-    headline: &str,
-    stderr: Option<&str>,
+    recorded: EntryBody,
+    error: RpcError,
 ) {
     if let Some(since) = settled.unread_since {
         crate::unread::persist_stamp(state, session_id, since).await;
@@ -149,32 +153,86 @@ pub(crate) async fn finish(
     if !settled.turn_was_running {
         return;
     }
-    let (recorded, error) = crate::adapter_exit::turn_failure(headline, stderr);
     record_entry(state, session_id, transcript, |_| recorded).await;
+    cancel_open_calls(state, session_id, transcript).await;
     close_turn(state, session_id, transcript, STOP_ERROR, Some(error)).await;
     crate::worktree::observe_branch(state, session_id).await;
 }
 
 async fn record(
-    state: &SharedState,
+    state: &Arc<SharedState>,
     session_id: &str,
     transcript: &Arc<Transcript>,
     ending: &Ending,
 ) {
-    #[cfg(any(test, feature = "testing"))]
-    state.fixture_turn_end.hold().await;
+    state.fixtures.hold_turn_end().await;
+    if !matches!(ending, Ending::WentQuiet) {
+        cancel_open_calls(state, session_id, transcript).await;
+    }
     match ending {
         Ending::Stopped(reason) => {
             let name = stop_reason_name(*reason);
+            close_turn(state, session_id, transcript, &name, None).await;
+        }
+        Ending::WentQuiet => {
+            let name = stop_reason_name(StopReason::EndTurn);
             close_turn(state, session_id, transcript, &name, None).await;
         }
         Ending::Failed(failure) => fail_turn(state, session_id, transcript, failure).await,
     }
 }
 
+pub(crate) const CLEAN_STOP: &str = "end_turn";
+
+/// The turn a restart cut off, stopped for `reason` in records for one batch write, with no
+/// connection to publish to; its calls died with the daemon, so all are settled: a turn left open, or the background calls a clean end left running,
+/// closed as a turn of its own. Empty when the restart cut nothing off.
+// docs/protocol/prompt-turn.md § A turn a restart cut off
+pub(crate) fn restored(
+    transcript: &[TranscriptEntry],
+    reason: StopReason,
+) -> serde_json::Result<Vec<Record>> {
+    let Some(last) = transcript.last() else {
+        return Ok(Vec::new());
+    };
+    let (settled, turn) = match &last.body {
+        EntryBody::TurnEnd(end) if end.stop_reason == CLEAN_STOP => {
+            let live = uniji_server::turn::cancel_live_calls(transcript);
+            if live.is_empty() {
+                return Ok(Vec::new());
+            }
+            (live, last.turn + 1)
+        }
+        EntryBody::TurnEnd(_) => return Ok(Vec::new()),
+        _ => (uniji_server::turn::cancel_open_calls(transcript), last.turn),
+    };
+    // Dated by the last activity, so a restart neither lengthens the turn nor lifts its row.
+    let at = settled
+        .iter()
+        .filter_map(|(entry_id, _)| transcript.iter().find(|entry| entry.id == *entry_id))
+        .fold(last.recorded_at.max(last.updated_at), |at, entry| {
+            at.max(entry.recorded_at).max(entry.updated_at)
+        });
+    let end = TranscriptEntry {
+        id: last.id + 1,
+        turn,
+        recorded_at: at,
+        updated_at: 0,
+        body: EntryBody::TurnEnd(TurnEndBody {
+            stop_reason: stop_reason_name(reason),
+        }),
+    };
+    let updates = settled.iter().filter_map(|(entry_id, next)| {
+        let held = transcript.iter().find(|entry| entry.id == *entry_id)?;
+        let change = BodyPatch::between(&held.body, next)?;
+        Some(Record::update(*entry_id, &change, at))
+    });
+    Ok(updates.chain([Record::entry(&end)?]).collect())
+}
+
 /// The reason is published and recorded *before* the turn end it explains.
 async fn fail_turn(
-    state: &SharedState,
+    state: &Arc<SharedState>,
     session_id: &str,
     transcript: &Arc<Transcript>,
     failure: &agent_client_protocol::Error,
@@ -209,10 +267,19 @@ async fn fail_turn(
     close_turn(state, session_id, transcript, STOP_ERROR, Some(error)).await;
 }
 
+async fn cancel_open_calls(
+    state: &Arc<SharedState>,
+    session_id: &str,
+    transcript: &Arc<Transcript>,
+) {
+    let open = uniji_server::turn::cancel_open_calls;
+    crate::air_tasks::cancel_untasked(state, session_id, transcript, open).await;
+}
+
 /// The entry, the notification and the lifecycle event go together: the entry is what lets a
 /// reloaded transcript group into the turns a live one saw, the notification frees the composer.
 async fn close_turn(
-    state: &SharedState,
+    state: &Arc<SharedState>,
     session_id: &str,
     transcript: &Arc<Transcript>,
     stop_reason: &str,
@@ -257,7 +324,7 @@ pub(crate) async fn clear_last_error(state: &SharedState, session_id: &str) {
 /// The transcript half alone, for the fold's tests, which drive `run_turn` with no session.
 #[cfg(test)]
 pub(crate) async fn record_ending(
-    state: &SharedState,
+    state: &Arc<SharedState>,
     session_id: &str,
     transcript: &Arc<Transcript>,
     ending: &Ending,

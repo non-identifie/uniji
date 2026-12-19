@@ -4,10 +4,9 @@ Every place the Uniji protocol departs from ACP (protocol v2) on purpose,
 each with the reason it stands. A page links its entry rather than arguing
 the departure again.
 
-ACP is a facility here, not a constraint
-([README.md](./README.md#built-on-acp)). A departure needs
-a reason drawn from what a remote, multi-agent server needs, and nothing
-more. Names follow one rule: should ACP define a name Uniji uses, Uniji renames
+Why the protocol may depart at all is in
+[README.md](./README.md#built-on-acp). A departure needs a reason drawn from
+what a remote, multi-agent server needs, and nothing more. Names follow one rule: should ACP define a name Uniji uses, Uniji renames
 its own, so that one name never carries two meanings
 ([overview.md](./overview.md#the-uniji-protocol-and-acp)). An entry ends when ACP adopts what it
 adds, or when Uniji takes ACP's shape because doing so has become cheaper.
@@ -29,7 +28,7 @@ server instead: this page holds only what the specification chooses.
 (`SessionInfo`). Uniji makes it optional on the three requests, ignores it on
 `session/resume` ([session-setup.md](./session-setup.md#creating-a-session)),
 and lets a row's `cwd` be null
-([session-state.md](./session-state.md#the-summary)), which a client
+([session-state.md](./session-state.md#the-row)), which a client
 validating strictly against ACP's schema rejects.
 
 *Why:* some servers pick the directory when the agent runs, and one that

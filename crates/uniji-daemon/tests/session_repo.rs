@@ -8,8 +8,8 @@ use tempfile::TempDir;
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::proxy::TraceLog;
 use uniji_daemon::restore::restore;
+use uniji_daemon::session_file::{Record, SessionHeader, transcript_file_name};
 use uniji_daemon::testing::{fixture_git, harness_at, stub_runner};
-use uniji_daemon::transcript::{Record, SessionHeader, transcript_file_name};
 use uniji_protocol::{
     request::ClientRequest,
     session::{NewSessionRequest, NewSessionResponse},

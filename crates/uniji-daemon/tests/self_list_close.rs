@@ -7,7 +7,7 @@ use uniji_daemon::ipc::{handle_daemon_request, handle_request};
 use uniji_daemon::proxy::TraceLog;
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{harness, stub_runner};
-use uniji_daemon::wire::{CloseSelfRequest, DaemonRequest, ListSelfRequest};
+use uniji_protocol::daemon::{CloseSelfRequest, DaemonRequest, ListSelfRequest};
 use uniji_protocol::{
     request::ClientRequest,
     session::{

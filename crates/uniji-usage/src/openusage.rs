@@ -30,7 +30,6 @@ const NOTHING_FETCHED: i32 = 4;
 #[derive(Deserialize)]
 struct Limits {
     schema: String,
-    #[serde(default)]
     providers: BTreeMap<String, Provider>,
     #[serde(default)]
     errors: Vec<Value>,
@@ -41,9 +40,15 @@ struct Limits {
 struct Provider {
     display_name: Option<String>,
     plan: Option<String>,
-    fetched_at: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    fetched_at: Option<Value>,
     #[serde(default)]
     resources: BTreeMap<String, Resource>,
+}
+
+/// Keeps an explicit `null` as `Some(Value::Null)`, apart from an absent field.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -59,7 +64,7 @@ struct Resource {
     window_seconds: Option<f64>,
 }
 
-/// `now` stamps an account whose reading carries no `fetchedAt`.
+/// `now` stamps an account whose reading carries no readable `fetchedAt`.
 fn accounts(body: &[u8], now: u64) -> Result<Vec<Account>> {
     let limits: Limits = serde_json::from_slice(body).context("an OpenUsage limits body")?;
     if !SCHEMAS.contains(&limits.schema.as_str()) {
@@ -140,6 +145,22 @@ fn account(key: &str, provider: &Provider, now: u64) -> Account {
     mark_primary(&mut windows);
     let (provider_name, login) =
         split_display_name(provider.display_name.as_deref().unwrap_or(key));
+    let observed_at = match &provider.fetched_at {
+        None => Some(now),
+        Some(fetched_at) => fetched_at.as_str().and_then(millis),
+    };
+    let (observed_at, report) = match observed_at {
+        Some(at) => (at, AccountReport::Available { windows, balances }),
+        None => (
+            now,
+            AccountReport::Error {
+                message: format!(
+                    "OpenUsage sent an unreadable fetchedAt {}",
+                    provider.fetched_at.as_ref().unwrap_or(&Value::Null)
+                ),
+            },
+        ),
+    };
     Account {
         account_id: format!("{key}{ID_SUFFIX}"),
         provider: provider_of(key).to_string(),
@@ -147,12 +168,8 @@ fn account(key: &str, provider: &Provider, now: u64) -> Account {
         adapters: adapters_of(key),
         login,
         plan: provider.plan.clone(),
-        observed_at: provider
-            .fetched_at
-            .as_deref()
-            .and_then(millis)
-            .unwrap_or(now),
-        report: AccountReport::Available { windows, balances },
+        observed_at,
+        report,
     }
 }
 
@@ -498,6 +515,45 @@ mod tests {
             names("OpenRouter · OpenRouter Account"),
             ("OpenRouter".into(), None)
         );
+    }
+
+    #[test]
+    fn a_reading_without_providers_is_refused() {
+        let error = accounts(br#"{"schema": "openusage.limits.v2"}"#, 0).expect_err("refused");
+        assert!(format!("{error:#}").contains("providers"), "{error:#}");
+    }
+
+    #[test]
+    fn an_unreadable_fetched_at_is_an_error_report_beside_readable_accounts() {
+        for (fetched_at, shown) in [
+            (serde_json::json!("yesterday"), r#""yesterday""#),
+            (serde_json::json!(null), "null"),
+            (serde_json::json!(1_700_000_000), "1700000000"),
+            (serde_json::json!({"at": "now"}), r#"{"at":"now"}"#),
+        ] {
+            let body = serde_json::json!({
+                "schema": "openusage.limits.v2",
+                "providers": {
+                    "codex@1": {"fetchedAt": fetched_at, "resources": {
+                        "session": {"kind": "consumption", "unit": "percent", "used": 12}}},
+                    "claude@2": {"resources": {}},
+                },
+            });
+            let read = accounts(body.to_string().as_bytes(), 7).expect("maps");
+            assert_eq!(read[0].account_id, "claude@2:openusage");
+            assert_eq!(
+                read[0].observed_at, 7,
+                "an absent fetchedAt is the read's time"
+            );
+            assert!(matches!(read[0].report, AccountReport::Available { .. }));
+            assert_eq!(read[1].account_id, "codex@1:openusage");
+            assert_eq!(
+                read[1].report,
+                AccountReport::Error {
+                    message: format!("OpenUsage sent an unreadable fetchedAt {shown}")
+                }
+            );
+        }
     }
 
     #[test]

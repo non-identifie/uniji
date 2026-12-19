@@ -20,7 +20,7 @@
 //! writes stay the same.
 //!
 //! ```
-//! use uniji_daemon::transcript::transcript_file_name;
+//! use uniji_daemon::session_file::transcript_file_name;
 //!
 //! // A session id is the adapter's to choose, so its file name is escaped, never folded.
 //! assert_eq!(transcript_file_name("claude:a/b"), "claude%3Aa%2Fb.jsonl");
@@ -28,10 +28,16 @@
 //! ```
 
 pub mod acp;
+#[cfg(test)]
+mod acp_through_requests;
 pub mod adapter;
 pub mod adapter_env;
 mod adapter_exit;
 pub mod adapter_upgrade;
+pub mod agent_auth;
+pub mod agent_cursors;
+pub(crate) mod agent_refusal;
+pub mod agent_reload;
 pub(crate) mod air_failure;
 pub(crate) mod air_output;
 pub(crate) mod air_skill;
@@ -45,30 +51,35 @@ pub mod browse;
 pub(crate) mod chain;
 pub mod channel;
 pub mod checkpoint;
+pub(crate) mod client_capabilities;
 pub mod client_setup;
 pub mod config;
+pub(crate) mod cursors;
+pub mod declared_setup;
 pub mod drain;
 pub(crate) mod elicitation;
 pub mod elicitation_lease;
 pub mod ephemeral;
 pub mod extension;
 pub mod file_links;
+pub mod fixtures;
 pub(crate) mod fork;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) mod fork_fixture;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) mod held_fixture;
-pub mod host;
-pub mod host_ack;
-pub mod hosted;
+pub mod hub;
 pub(crate) mod instance;
 pub mod ipc;
 pub mod lifecycle;
+#[cfg(test)]
+pub(crate) mod log_capture;
 pub mod mcp_http;
 pub mod media;
 pub mod message_hops;
 pub(crate) mod needs_user_tool;
 mod new_session;
+mod opentunnel;
 mod pending_steers;
 pub mod permission;
 pub mod pre_acp;
@@ -81,14 +92,17 @@ pub mod reattach;
 mod redact;
 pub mod restart;
 pub mod restore;
+pub(crate) mod resume_replay;
 pub(crate) mod revocation;
 pub(crate) mod rewind;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) mod rewind_fixture;
 pub mod sequence;
+pub mod session_file;
 pub(crate) mod session_mentions;
 pub mod session_meta;
 pub mod session_token;
+pub(crate) mod session_view;
 #[cfg(test)]
 pub(crate) mod stall;
 pub mod start_keys;
@@ -100,14 +114,15 @@ mod system_prompt;
 pub mod terminal_cancel;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
-pub mod transcript;
-pub mod turn_end;
+pub(crate) mod turn_end;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) mod turn_end_fixture;
+pub(crate) mod turn_notice;
+pub(crate) mod turn_signal;
+pub(crate) mod unanswered;
 pub mod unread;
 pub mod usage;
 pub mod vault;
-pub mod wire;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) mod withheld_fixture;
 pub mod worktree;
@@ -170,10 +185,10 @@ fn hosted_adapters(
     adapter_env: &adapter_env::AdapterEnv,
     instance: &uniji_config::Instance,
 ) -> Result<AdapterRegistry> {
-    let spawn = hosted::AdapterSpawn::Hosted {
+    let spawn = uniji_adapter_host::hosted::AdapterSpawn::Hosted {
         program: std::env::current_exe().context("locating the uniji binary")?,
         hosts_dir: instance.hosts_dir(),
-        idle_timeout: host::DEFAULT_IDLE_TIMEOUT,
+        idle_timeout: uniji_adapter_host::DEFAULT_IDLE_TIMEOUT,
     };
     AdapterRegistry::new(acp::command_runners(
         specs,
@@ -210,7 +225,11 @@ pub async fn run(
     extensions: Vec<extension::Factory>,
     mounts: extension::Mounts,
     tools_off: std::collections::BTreeSet<String>,
+    declared_setup: declared_setup::DeclaredSetup,
     product_version: semver::Version,
+    opentunnel: uniji_config::OpenTunnel,
+    relays: uniji_client::hub::Relays,
+    reread: agent_reload::Reread,
 ) -> Result<()> {
     let specs = advertised(declared);
     let claim = instance::claim(&instance)?;
@@ -252,6 +271,7 @@ pub async fn run(
         roots,
         worktrees_excluded_from_backups: worktrees.exclude_from_backups,
         worktree_idle_grace: state::idle_grace(&worktrees),
+        persistence: state::Persistence::Required,
         ..state::Parts::new(
             sessions_dir,
             adapters,
@@ -261,7 +281,10 @@ pub async fn run(
         )
     });
     state.subagents.seed(restored_subagents);
+    state.agent_source.set(reread);
+    state.relays.relay(relays);
     state.extensions.turn_off(tools_off);
+    state.extensions.declare(declared_setup);
     state.extensions.link(
         extensions
             .into_iter()
@@ -271,7 +294,10 @@ pub async fn run(
     ipc::seed_push_with_restored(&state).await;
     reattach::resume_last_run(&state, &instance.hosts_dir(), unsettled).await;
     start_watchers(&state);
-    match uniji_server::devices::DeviceStore::open(&instance.devices_file()) {
+    let devices_file = instance
+        .data_dir()
+        .join(uniji_server::devices::DEVICES_FILE);
+    match uniji_server::devices::DeviceStore::open(&devices_file) {
         Ok(devices) => state.push.follow_devices(devices),
         Err(err) => tracing::warn!("revoked devices keep their push bindings: {err:#}"),
     }
@@ -281,7 +307,7 @@ pub async fn run(
     // Bound before the extensions start: a `--listen` that cannot be bound then
     // fails with nothing started yet.
     let ws_listener = match listen_addr {
-        Some(addr) => Some(ws::bind_gated(addr, &instance.devices_file()).await?),
+        Some(addr) => Some(ws::bind_gated(addr, &devices_file).await?),
         None => None,
     };
     state.extensions.revoke_tokens_turned_off();
@@ -299,7 +325,15 @@ pub async fn run(
 
     state.extensions.started(&socket_path).await;
 
-    let served = serve_all(listener, ws_listener, state).await;
+    let served = opentunnel::serve_all(
+        listener,
+        ws_listener,
+        state,
+        &opentunnel,
+        &instance,
+        &devices_file,
+    )
+    .await;
     drop(claim);
     served
 }
@@ -320,8 +354,9 @@ fn mcp_base(bound: SocketAddr) -> Option<String> {
 
 fn start_watchers(state: &Arc<SharedState>) {
     usage::watch(state, usage::discovered());
-    transcript::held::watch(state);
+    session_file::held::watch(state);
     state.push.start();
+    push::follow_relays(state);
     restart::guard(state);
     worktree_removal::watch(state);
 }

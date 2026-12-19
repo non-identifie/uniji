@@ -16,11 +16,11 @@ use crate::composer::Said;
 use crate::keymap::{self, Action};
 use crate::marks::Marks;
 use crate::page::{self, Anchor, Laid, Rest};
+use crate::rows::{Body, DiffLine, Kind, Level, Name, Row};
 use crate::shell::{Pane, Shell};
 use crate::text::{cells, fit};
 use crate::theme::Role;
 use crate::theme::Scheme;
-use crate::transcript::{Body, DiffLine, Kind, Level, Name, Row};
 
 /// The lines one turn of a mouse wheel scrolls.
 const WHEEL: usize = 3;

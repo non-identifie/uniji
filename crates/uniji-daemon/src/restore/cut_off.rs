@@ -4,13 +4,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use uniji_protocol::entry::{BodyPatch, EntryBody, TranscriptEntry, TurnEndBody};
-use uniji_protocol::{prompt::STOP_CANCELLED, session::SessionId};
+use uniji_protocol::entry::{EntryBody, TranscriptEntry};
+use uniji_protocol::session::SessionId;
 
 use super::{Replay, Standing, replay};
 use crate::sequence::SessionLog;
+use crate::session_file::write_record;
 use crate::state::SharedState;
-use crate::transcript::{Record, write_record};
+use crate::turn_end::CLEAN_STOP;
 
 /// What a restart may have cut off in a session's transcript.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,7 +54,7 @@ pub(super) async fn close_cut_off(log: &SessionLog, path: &Path, open: impl Fn()
     let Some(Replay { entries, .. }) = replay(&contents, &path.display().to_string()) else {
         return;
     };
-    let records = closing_records(&entries);
+    let records = crate::turn_signal::restored(&entries);
     if records.as_ref().is_ok_and(Vec::is_empty) {
         return;
     }
@@ -66,8 +67,6 @@ pub(super) async fn close_cut_off(log: &SessionLog, path: &Path, open: impl Fn()
         tracing::warn!(path = %path.display(), "left a cut-off turn open");
     }
 }
-
-const CLEAN_STOP: &str = "end_turn";
 
 pub(super) fn cut_off_in(
     standing: &Standing,
@@ -84,7 +83,7 @@ pub(super) fn cut_off_in(
     })
 }
 
-/// What [`closing_records`] would close, if anything.
+/// What [`crate::turn_signal::restored`] would close, if anything.
 pub(super) fn cut_off(transcript: &[TranscriptEntry]) -> Option<Left> {
     match transcript.last().map(|last| &last.body) {
         Some(EntryBody::TurnEnd(end)) if end.stop_reason == CLEAN_STOP => {
@@ -94,48 +93,6 @@ pub(super) fn cut_off(transcript: &[TranscriptEntry]) -> Option<Left> {
         None | Some(EntryBody::TurnEnd(_)) => None,
         Some(_) => Some(Left::OpenTurn),
     }
-}
-
-/// A turn's task dies with the daemon, so a turn still open on disk was cut off,
-/// and so was the background work a cleanly ended turn left running. Empty when
-/// nothing was.
-fn closing_records(transcript: &[TranscriptEntry]) -> serde_json::Result<Vec<Record>> {
-    let Some(last) = transcript.last() else {
-        return Ok(Vec::new());
-    };
-    let (settled, turn) = match &last.body {
-        EntryBody::TurnEnd(end) if end.stop_reason == CLEAN_STOP => {
-            let live = uniji_server::turn::cancel_live_calls(transcript);
-            if live.is_empty() {
-                return Ok(Vec::new());
-            }
-            (live, last.turn + 1)
-        }
-        EntryBody::TurnEnd(_) => return Ok(Vec::new()),
-        _ => (uniji_server::turn::cancel_open_calls(transcript), last.turn),
-    };
-    // Dated by the last activity, so a restart neither lengthens the turn nor lifts its row.
-    let at = settled
-        .iter()
-        .filter_map(|(entry_id, _)| transcript.iter().find(|entry| entry.id == *entry_id))
-        .fold(last.recorded_at.max(last.updated_at), |at, entry| {
-            at.max(entry.recorded_at).max(entry.updated_at)
-        });
-    let end = TranscriptEntry {
-        id: last.id + 1,
-        turn,
-        recorded_at: at,
-        updated_at: 0,
-        body: EntryBody::TurnEnd(TurnEndBody {
-            stop_reason: STOP_CANCELLED.to_string(),
-        }),
-    };
-    let updates = settled.iter().filter_map(|(entry_id, next)| {
-        let held = transcript.iter().find(|entry| entry.id == *entry_id)?;
-        let change = BodyPatch::between(&held.body, next)?;
-        Some(Record::update(*entry_id, &change, at))
-    });
-    Ok(updates.chain([Record::entry(&end)?]).collect())
 }
 
 #[cfg(test)]
@@ -148,8 +105,44 @@ mod tests {
     use super::super::tests::{header_line, running_call};
     use super::super::{replay, restore_unsettled};
     use super::settle_restored;
-    use crate::transcript::read::{ReadRecord, records};
-    use crate::transcript::{Record, count_records, persist_record, transcript_file_name};
+    use crate::session_file::read::{ReadRecord, records};
+    use crate::session_file::{Record, count_records, persist_record, transcript_file_name};
+
+    #[tokio::test]
+    async fn a_settled_cut_off_turn_ends_cancelled_at_its_last_activity_with_no_idle() {
+        let id = "claude:1:acp-quiet-restore";
+        let dir = tempdir().expect("temp dir");
+        let path = dir.path().join(transcript_file_name(id));
+        let lines = [header_line(id, 1), running_call(1, 1_700_000_000)];
+        tokio::fs::write(&path, lines.join("\n") + "\n")
+            .await
+            .expect("writes");
+        let (restored, unsettled) = restore_unsettled(dir.path()).await;
+        let (state, mut events) =
+            crate::testing::harness_keeping_tokens(dir.path().to_path_buf(), Vec::new());
+        state.sequences.seed(restored.sequences.clone()).await;
+
+        settle_restored(&state, unsettled).await;
+
+        let on_disk = tokio::fs::read_to_string(&path).await.expect("reads");
+        let replayed = replay(&on_disk, "fixture").expect("has a header");
+        let [call, end] = replayed.entries.as_slice() else {
+            panic!("the call and the turn's end, got {:?}", replayed.entries);
+        };
+        assert!(
+            matches!(&call.body, EntryBody::ToolCallUpdate(call)
+                if call.status.value() == Some(&v2::ToolCallStatus::Cancelled)),
+            "{call:?}"
+        );
+        assert!(
+            matches!(&end.body, EntryBody::TurnEnd(end) if end.stop_reason == STOP_CANCELLED),
+            "{end:?}"
+        );
+        assert_eq!(end.recorded_at, 1_700_000_000, "dated by the turn");
+        let published = std::iter::from_fn(|| events.try_recv().ok())
+            .find(|sent| matches!(sent.event, uniji_protocol::event::Event::StateUpdate(_)));
+        assert!(published.is_none(), "no idle: {published:?}");
+    }
 
     #[tokio::test]
     async fn settling_a_cut_off_turn_beside_a_concurrent_write_keeps_every_seq_on_its_line() {

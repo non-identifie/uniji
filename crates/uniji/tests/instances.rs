@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use uniji_config::Instance;
-use uniji_daemon::transcript::{Record, SessionHeader, transcript_file_name};
+use uniji_daemon::session_file::{Record, SessionHeader, transcript_file_name};
 use uniji_protocol::envelope::Envelope;
 use uniji_protocol::initialize::Implementation;
 use uniji_protocol::request::ClientRequest;

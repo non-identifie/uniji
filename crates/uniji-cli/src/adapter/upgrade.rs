@@ -240,27 +240,60 @@ pub fn upgrade(ids: &[String], ctx: &AdapterContext<'_>, out: &mut impl Write) -
         writeln!(out, "{}", config.no_agent_hint())?;
     }
     let latest = Latest::new(ctx.fetch);
-    let mut written = false;
+    let mut written = Vec::new();
     let mut failed = Vec::new();
     for (id, adapter) in chosen {
         let adapter = configured(id, &adapter.command, ctx);
         match upgrade_one(&adapter, &latest, ctx, out) {
-            Ok(changed) => written |= changed,
+            Ok(true) => written.push(id.as_str()),
+            Ok(false) => {}
             Err(error) => {
                 writeln!(out, "{id}: not upgraded: {error:#}")?;
                 failed.push(id.as_str());
             }
         }
     }
-    if written {
-        writeln!(
-            out,
-            "written to {}; restart the daemon to apply it",
-            ctx.config_path.display()
-        )?;
+    let applied = if written.is_empty() {
+        Ok(())
+    } else {
+        apply(&written, ctx, out)
+    };
+    match (applied, failed.is_empty()) {
+        (Ok(()), true) => Ok(()),
+        (Ok(()), false) => bail!("not upgraded: {}", failed.join(", ")),
+        (Err(error), true) => Err(error),
+        (Err(error), false) => bail!("{error:#}\nnot upgraded: {}", failed.join(", ")),
     }
-    if !failed.is_empty() {
-        bail!("not upgraded: {}", failed.join(", "));
+}
+
+/// Hands the agents `written` to the running daemon, whose next session of each starts the
+/// new version; a running turn finishes on the old one.
+fn apply(written: &[&str], ctx: &AdapterContext<'_>, out: &mut impl Write) -> Result<()> {
+    let path = ctx.config_path.display();
+    match (ctx.reload)() {
+        Ok(Some(changed)) => {
+            let untaken: Vec<&str> = written
+                .iter()
+                .copied()
+                .filter(|id| !changed.iter().any(|taken| taken == id))
+                .collect();
+            if !untaken.is_empty() {
+                bail!(
+                    "written to {path}, but the running daemon did not change {}: it runs other \
+                     agents than the file declares, as `--agent` or `--config` sets\n\
+                     restart the daemon to apply it",
+                    untaken.join(", ")
+                );
+            }
+            writeln!(
+                out,
+                "written to {path}; the running daemon starts the new version for each agent's next session"
+            )?;
+        }
+        Ok(None) => writeln!(out, "written to {path}; the daemon reads it when it starts")?,
+        Err(error) => bail!(
+            "written to {path}, but the running daemon did not take it: {error:#}\nrestart the daemon to apply it"
+        ),
     }
     Ok(())
 }

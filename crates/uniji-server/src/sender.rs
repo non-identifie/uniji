@@ -1,6 +1,7 @@
 //! The session a client names as a message's sender: it gives only an id, and a
 //! server that keeps senders vouches for the title from its own session list.
-//! `docs/protocol/transcript.md` § Messages from another session
+//! The protocol specification's *Transcript* page, § Messages from another session,
+//! states the rules.
 
 use serde::{Deserialize, Serialize};
 use uniji_protocol::RpcError;

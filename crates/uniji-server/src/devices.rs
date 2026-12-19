@@ -24,7 +24,7 @@ pub const CODE_LIFETIME: Duration = Duration::from_secs(300);
 pub(crate) const CODE_ALPHABET: &str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const CODE_LEN: usize = 10;
 /// Refused trades per source within [`CODE_LIFETIME`] before that source is refused outright.
-pub(crate) const PAIR_FAILURE_LIMIT: usize = 10;
+pub const PAIR_FAILURE_LIMIT: usize = 10;
 /// The same across every source, so many sources still cannot guess a code in its lifetime.
 pub(crate) const PAIR_FAILURE_TOTAL: usize = 10_000;
 const NAME_LIMIT: usize = 64;
@@ -184,7 +184,8 @@ impl DeviceStore {
     ///
     /// # Errors
     ///
-    /// When the lock file cannot be opened or locked, or a store to create cannot be written.
+    /// When the lock file cannot be opened or locked, an existing store cannot be read or
+    /// parsed, or a store to create cannot be written.
     pub fn open(path: &Path) -> Result<Self> {
         let store = Self {
             path: path.to_path_buf(),
@@ -194,7 +195,7 @@ impl DeviceStore {
         let _lock = store.lock()?;
         if !path.exists() {
             store.write(&Contents::default())?;
-        } else if let Ok((contents, true)) = store.read_migrating() {
+        } else if let (contents, true) = store.read_migrating()? {
             store.write(&contents)?;
         }
         Ok(store)
@@ -887,6 +888,16 @@ mod tests {
             Some("abcd1234".to_string())
         );
         assert_eq!(store.admit("other"), None);
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_parsed_fails_to_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(DEVICES_FILE);
+        std::fs::write(&path, "not json").expect("writes");
+
+        assert!(DeviceStore::open(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).expect("reads"), "not json");
     }
 
     #[test]

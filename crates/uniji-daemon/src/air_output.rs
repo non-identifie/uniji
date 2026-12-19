@@ -20,8 +20,8 @@ use uniji_server::sink::TranscriptSink;
 
 use crate::acp::DaemonSink;
 use crate::air_tasks::Follow;
+use crate::session_file::Transcript;
 use crate::state::SharedState;
-use crate::transcript::Transcript;
 
 const POLL: Duration = Duration::from_millis(250);
 

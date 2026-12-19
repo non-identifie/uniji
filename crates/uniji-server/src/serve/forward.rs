@@ -1,12 +1,16 @@
 //! What a greeted connection hears: the live events, its replays, its notices and the
 //! stopping notice, in the order the connection is owed them.
 
+use uniji_protocol::backend::BackendChangedNotification;
+
+use crate::upstream_link::UpstreamLink;
+
 use super::{
     AccountsFeed, ActiveSessions, Arc, Backend, Cut, Delivery, Event, HashMap, Held, Holds,
     LiveEvents, Notice, Numbered, OUTBOUND_DEPTH, Outbound, Outbox, Pace, Question, ReplayRequest,
-    Replayed, Replaying, Seq, ServerStoppingNotification, StateFollower, Topic, Verdict, broadcast,
-    encode_message, is_reading, lock, mpsc, oneshot, questions, queue, reflected, send, send_all,
-    watch,
+    Replayed, Replaying, RpcError, Seq, ServerStoppingNotification, StateFollower, Topic, Verdict,
+    broadcast, encode_message, is_reading, lock, mpsc, oneshot, questions, queue, reflected, send,
+    send_all, watch,
 };
 
 /// What the forwarder reads to ask the connection the questions of the sessions active on it.
@@ -52,6 +56,7 @@ pub(super) async fn forward(
     Closing {
         cut,
         mut notices,
+        mut link,
         _forwarding,
     }: Closing,
     outbound: Outbox,
@@ -66,6 +71,13 @@ pub(super) async fn forward(
     let mut answering = true;
     let mut cutting = cut.is_some();
     let mut cut = cut.unwrap_or_else(|| watch::channel(Cut::Open).1);
+    let mut watching_link = link.is_some();
+    if let Some(link) = link.as_mut() {
+        let now = link.borrow_and_update().clone();
+        if now != UpstreamLink::live() {
+            say_link(&*backend, &delivering, &outbound, &now);
+        }
+    }
     loop {
         let state = owed
             .take_if(|_| !pace.is_paused())
@@ -81,6 +93,10 @@ pub(super) async fn forward(
                 Err(_) => cutting = false,
             },
             changed = delivering.changed(), if answering => answering = changed.is_ok(),
+            changed = next_link(&mut link), if watching_link => match changed {
+                Some(now) => say_link(&*backend, &delivering, &outbound, &now),
+                None => watching_link = false,
+            },
             Some(Notice { envelope, taken }) = next_notice(&mut notices) => {
                 if queue(&outbound, &envelope) && let Some(taken) = taken {
                     let _ = taken.send(());
@@ -104,7 +120,8 @@ pub(super) async fn forward(
             step = pace.next() => pace.take(step, events.waiting()),
             request = requests.recv() => {
                 let Some(request) = request else { return };
-                replay(&*backend, request, &events, &mut replayed_through, &outbound).await;
+                let delivery = delivering.borrow().clone();
+                replay(&*backend, request, &delivery, &events, &mut replayed_through, &outbound).await;
             }
             received = events.recv(), if !pace.is_paused() => match received {
                 Ok(Numbered { number, emitted: (event, seq), via }) => {
@@ -147,6 +164,7 @@ pub(super) async fn forward(
 pub(super) struct Closing {
     pub(super) cut: Option<watch::Receiver<Cut>>,
     pub(super) notices: Option<mpsc::UnboundedReceiver<Notice>>,
+    pub(super) link: Option<watch::Receiver<UpstreamLink>>,
     pub(super) _forwarding: Option<oneshot::Sender<()>>,
 }
 
@@ -161,6 +179,7 @@ pub(super) async fn replay(
         go,
         done,
     }: ReplayRequest,
+    delivery: &Delivery,
     events: &LiveEvents,
     replayed_through: &mut HashMap<String, Coverage>,
     outbound: &Outbox,
@@ -184,16 +203,26 @@ pub(super) async fn replay(
                 }
             }),
     };
-    let written = sent.map(|replayed| {
-        let coverage = replayed_through.entry(session_id).or_default();
-        coverage.state = coverage.state.max(replayed.state_through);
-        coverage.transcript = coverage.transcript.max(replayed.transcript_through);
-        replayed.events
-    });
-    let written = match written {
-        Ok(events) => {
-            write_replay(outbound, events).await;
-            Ok(())
+    let written = match sent {
+        Ok(Replayed {
+            events,
+            state_through,
+            transcript_through,
+        }) => {
+            let events = events
+                .into_iter()
+                .map(|event| delivery.shaped(event))
+                .collect();
+            if write_replay(outbound, events).await {
+                let coverage = replayed_through.entry(session_id).or_default();
+                coverage.state = coverage.state.max(state_through);
+                coverage.transcript = coverage.transcript.max(transcript_through);
+                Ok(())
+            } else {
+                Err(RpcError::internal_error(
+                    "the replay was cut short: the connection is closing",
+                ))
+            }
         }
         Err(error) => Err(error),
     };
@@ -242,6 +271,34 @@ pub(super) async fn next_notice(
         return std::future::pending().await;
     }
     notice
+}
+
+/// Never resolves when there is no link to read; `None` once the translator is gone.
+async fn next_link(link: &mut Option<watch::Receiver<UpstreamLink>>) -> Option<UpstreamLink> {
+    let Some(receiver) = link.as_mut() else {
+        return std::future::pending().await;
+    };
+    receiver.changed().await.ok()?;
+    Some(receiver.borrow_and_update().clone())
+}
+
+fn say_link(
+    backend: &impl Backend,
+    delivering: &watch::Receiver<Delivery>,
+    outbound: &Outbox,
+    now: &UpstreamLink,
+) {
+    if !delivering.borrow().wants(None, None) {
+        return;
+    }
+    let mut identity = backend.identity();
+    identity.link = now.link;
+    identity.reason.clone_from(&now.reason);
+    let changed = Event::BackendChanged(BackendChangedNotification { backend: identity });
+    match changed.into_envelope() {
+        Ok(envelope) => send(outbound, &envelope),
+        Err(error) => tracing::warn!(?error, "the link notice did not encode"),
+    }
 }
 
 pub(super) fn say_stopping(outbound: &Outbox) {
@@ -299,7 +356,7 @@ pub(super) fn deliver(
         }
     };
     for (event, seq, ..) in held.release(verdict) {
-        emit(outbound, event, seq);
+        emit(outbound, delivery.shaped(event), seq);
     }
     let Some(event) = event else {
         return true;
@@ -307,7 +364,7 @@ pub(super) fn deliver(
     match verdict(&event) {
         Verdict::Deliver => {
             let (event, seq, ..) = event;
-            emit(outbound, event, seq);
+            emit(outbound, delivery.shaped(event), seq);
         }
         Verdict::Hold if held.hold(event).is_err() => {
             outbound.overflow();
@@ -320,7 +377,8 @@ pub(super) fn deliver(
 
 /// Waits on the queue rather than overflowing it: a history may be longer than the queue.
 /// One that did not fit is waited out too, since what follows it is bounded by the queue.
-pub(super) async fn write_replay(outbound: &Outbox, history: Vec<Event>) {
+/// `false` when an event did not encode or the queue closed before the whole history was in it.
+pub(super) async fn write_replay(outbound: &Outbox, history: Vec<Event>) -> bool {
     let overfills = history.len() > outbound.queue.capacity();
     for event in history {
         let line = match event
@@ -336,10 +394,8 @@ pub(super) async fn write_replay(outbound: &Outbox, history: Vec<Event>) {
         };
         let closing = matches!(line, Outbound::Close);
         if outbound.queue.send(line).await.is_err() || closing {
-            return;
+            return false;
         }
     }
-    if overfills {
-        let _ = outbound.queue.reserve_many(OUTBOUND_DEPTH).await;
-    }
+    !overfills || outbound.queue.reserve_many(OUTBOUND_DEPTH).await.is_ok()
 }

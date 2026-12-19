@@ -11,7 +11,7 @@ use rmcp::model::{CallToolResult, ContentBlock};
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex, oneshot};
 use uniji_client::{DaemonWriter, UnixLink};
-use uniji_daemon::wire::{Profile, initialize_as};
+use uniji_protocol::daemon::{Profile, initialize_as};
 use uniji_protocol::envelope::{Envelope, RequestId, ResponsePayload, RpcError};
 use uniji_protocol::request::ClientRequest;
 

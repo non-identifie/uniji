@@ -125,7 +125,7 @@ pub fn uploaded_link(name: &str, mime_type: &str, size: usize, id: &str) -> Valu
 }
 
 /// The bytes an ACP `image`, `audio` or blob `resource` block carries inline, which a
-/// transcript holds as a link instead (`docs/protocol/transcript.md` § Media).
+/// transcript holds as a link instead (the protocol specification's *Transcript* page, § Media).
 #[derive(Debug, PartialEq, Eq)]
 pub struct InlineMedia {
     /// Base64, as ACP carries it.

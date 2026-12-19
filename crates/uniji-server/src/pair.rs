@@ -69,9 +69,14 @@ where
         return Ok(None);
     };
     if is_trade(&head) {
-        let answer = tokio::time::timeout_at(until, trade(&mut stream, &head, devices, source))
+        let read = tokio::time::timeout_at(until, read_trade(&mut stream, &head))
             .await
             .map_err(|_| stalled())??;
+        // Past the deadline: a redemption cut short could still spend the code off-thread.
+        let answer = match read {
+            Ok(trade) => redeem(trade, devices, source).await?,
+            Err(refusal) => refusal,
+        };
         stream.write_all(&answer).await?;
         stream.shutdown().await?;
         return Ok(None);
@@ -96,26 +101,25 @@ fn presented_token(head: &RequestHead) -> Option<String> {
         .map(str::to_string)
 }
 
-async fn trade<S: AsyncRead + Unpin>(
+/// The trade a request asks for, or the answer refusing it.
+async fn read_trade<S: AsyncRead + Unpin>(
     stream: &mut S,
     head: &RequestHead,
-    devices: &DeviceStore,
-    source: IpAddr,
-) -> Result<Vec<u8>> {
+) -> Result<Result<Asked, Vec<u8>>> {
     if head.header("origin").is_some() {
-        return Ok(http::status_response(403, "Forbidden"));
+        return Ok(Err(http::status_response(403, "Forbidden")));
     }
     if !is_json(head) {
-        return Ok(http::status_response(415, "Unsupported Media Type"));
+        return Ok(Err(http::status_response(415, "Unsupported Media Type")));
     }
     let Some(length) = head
         .header("content-length")
         .and_then(|value| value.parse::<usize>().ok())
     else {
-        return Ok(http::status_response(400, "Bad Request"));
+        return Ok(Err(http::status_response(400, "Bad Request")));
     };
     if length > MAX_TRADE_BYTES {
-        return Ok(http::status_response(413, "Content Too Large"));
+        return Ok(Err(http::status_response(413, "Content Too Large")));
     }
     let mut body = head.body_prefix().to_vec();
     body.truncate(length);
@@ -127,10 +131,28 @@ async fn trade<S: AsyncRead + Unpin>(
             .context("reading the pairing request")?;
         body.extend_from_slice(&rest);
     }
-    let Ok(Trade { code, name }) = serde_json::from_slice(&body) else {
-        return Ok(http::status_response(400, "Bad Request"));
+    let Ok(trade) = serde_json::from_slice(&body) else {
+        return Ok(Err(http::status_response(400, "Bad Request")));
     };
-    let replacing = presented_token(head);
+    Ok(Ok(Asked {
+        trade,
+        replacing: presented_token(head),
+    }))
+}
+
+struct Asked {
+    trade: Trade,
+    replacing: Option<String>,
+}
+
+async fn redeem(
+    Asked {
+        trade: Trade { code, name },
+        replacing,
+    }: Asked,
+    devices: &DeviceStore,
+    source: IpAddr,
+) -> Result<Vec<u8>> {
     let redeemed = off_thread(devices, move |devices| {
         devices.trade(&code, &name, replacing.as_deref(), source)
     })
@@ -370,6 +392,34 @@ mod tests {
               Content-Length: 40\r\n\r\n{\"code\"",
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_trade_read_in_time_is_answered_after_a_slow_redemption() {
+        let (dir, store) = store();
+        let code = store.mint_code().expect("mints");
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("devices.lock"))
+            .expect("opens the lock");
+        held.lock().expect("locks");
+        let (server, mut client) = tokio::io::duplex(16 * 1024);
+        client
+            .write_all(&trade(&code_body(&code), None))
+            .await
+            .expect("writes");
+        let serving = tokio::spawn({
+            let store = store.clone();
+            async move { upgrade_device_within(server, &store, HERE, Duration::from_millis(50)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(held);
+
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).await.expect("reads");
+        assert!(serving.await.expect("joins").is_ok());
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+        assert!(store.admit(&token_of(&answer)).is_some());
     }
 
     #[tokio::test]

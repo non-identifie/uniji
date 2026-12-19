@@ -54,6 +54,7 @@ fn daemon(roots: &[PathBuf]) -> Arc<SharedState> {
 async fn list(state: &Arc<SharedState>, path: Option<&Path>) -> Result<DirectoryListing, RpcError> {
     let result = handle_request(
         ClientRequest::ListDirectory(ListDirectoryRequest {
+            agent: None,
             path: path.map(Path::to_path_buf),
         }),
         state,

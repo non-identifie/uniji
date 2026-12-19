@@ -27,9 +27,16 @@ pub struct SeqMeta {
 impl SeqMeta {
     /// Reads where a notification with these `params` sits on its topic; `None`
     /// for a live-only one.
-    #[must_use]
-    pub fn of(params: &Value) -> Option<Self> {
-        Self::deserialize(params.get("_meta")?.get(key::SEQ)?).ok()
+    ///
+    /// # Errors
+    ///
+    /// A stamp that is present but malformed, which is not a live-only notification.
+    pub fn of(params: &Value) -> Result<Option<Self>, serde_json::Error> {
+        params
+            .get("_meta")
+            .and_then(|meta| meta.get(key::SEQ))
+            .map(Self::deserialize)
+            .transpose()
     }
 }
 
@@ -99,7 +106,7 @@ impl<P: JsonSchema> JsonSchema for Sequenced<P> {
 }
 
 /// What a subscription names, and what a [`Seq`] counts on: a string on the wire, `session:<id>`,
-/// `sessions` or `accounts`.
+/// `sessions`, `accounts` or `auth`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Topic {
@@ -111,6 +118,9 @@ pub enum Topic {
     /// Account usage, read whole with `_sh.uniji/account/list`. Received only by a connection that
     /// subscribed to it.
     Accounts,
+    /// Agents' sign-in, read one agent at a time with `_sh.uniji/auth/status`. Received only by a
+    /// connection that subscribed to it.
+    Auth,
 }
 
 /// The `session:` prefix a session topic is spelled with.
@@ -121,13 +131,15 @@ const SESSIONS: &str = "sessions";
 
 const ACCOUNTS: &str = "accounts";
 
+const AUTH: &str = "auth";
+
 impl Topic {
     /// The session this topic names, if it names one.
     #[must_use]
     pub fn session_id(&self) -> Option<&str> {
         match self {
             Self::Session(id) => Some(id),
-            Self::Sessions | Self::Accounts => None,
+            Self::Sessions | Self::Accounts | Self::Auth => None,
         }
     }
 }
@@ -138,6 +150,7 @@ impl std::fmt::Display for Topic {
             Self::Session(id) => write!(f, "{SESSION_PREFIX}{id}"),
             Self::Sessions => f.write_str(SESSIONS),
             Self::Accounts => f.write_str(ACCOUNTS),
+            Self::Auth => f.write_str(AUTH),
         }
     }
 }
@@ -163,6 +176,9 @@ impl std::str::FromStr for Topic {
         }
         if raw == ACCOUNTS {
             return Ok(Self::Accounts);
+        }
+        if raw == AUTH {
+            return Ok(Self::Auth);
         }
         // A bare `session:` names no session: the *Subscriptions* page, § Topics, has it refused.
         match raw.strip_prefix(SESSION_PREFIX) {
@@ -192,9 +208,9 @@ impl schemars::JsonSchema for Topic {
 
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
-            "description": "A stream a subscription names: `sessions`, `accounts`, or `session:` followed by a non-empty session id.",
+            "description": "A stream a subscription names: `sessions`, `accounts`, `auth`, or `session:` followed by a non-empty session id.",
             "type": "string",
-            "pattern": "^(sessions|accounts|session:.+)$"
+            "pattern": "^(sessions|accounts|auth|session:.+)$"
         })
     }
 }
@@ -225,13 +241,30 @@ mod tests {
     #[test]
     fn a_seq_is_read_from_meta_and_nowhere_else() {
         assert_eq!(
-            SeqMeta::of(&json!({"_meta": {"sh.uniji/seq": {"seq": 17, "topic": "sessions"}}})),
-            Some(SeqMeta {
+            SeqMeta::of(&json!({"_meta": {"sh.uniji/seq": {"seq": 17, "topic": "sessions"}}})).ok(),
+            Some(Some(SeqMeta {
                 seq: 17,
                 topic: "sessions".to_string(),
-            })
+            }))
         );
-        assert_eq!(SeqMeta::of(&json!({"seq": 17, "topic": "sessions"})), None);
+        assert_eq!(
+            SeqMeta::of(&json!({"seq": 17, "topic": "sessions"})).ok(),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn a_malformed_stamp_is_an_error_not_live_only() {
+        for stamp in [
+            json!({"seq": "17", "topic": "sessions"}),
+            json!({"seq": 17}),
+            json!(null),
+        ] {
+            assert!(
+                SeqMeta::of(&json!({"_meta": {"sh.uniji/seq": stamp}})).is_err(),
+                "{stamp}"
+            );
+        }
     }
 
     #[test]
@@ -262,6 +295,14 @@ mod tests {
         let topic: Topic = "accounts".parse().expect("the accounts topic");
         assert_eq!(topic, Topic::Accounts);
         assert_eq!(topic.to_string(), "accounts");
+        assert_eq!(topic.session_id(), None);
+    }
+
+    #[test]
+    fn the_auth_topic_round_trips() {
+        let topic: Topic = "auth".parse().expect("the auth topic");
+        assert_eq!(topic, Topic::Auth);
+        assert_eq!(topic.to_string(), "auth");
         assert_eq!(topic.session_id(), None);
     }
 

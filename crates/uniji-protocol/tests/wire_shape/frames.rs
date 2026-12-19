@@ -55,6 +55,14 @@ fn capabilities() -> AgentCapabilities {
             ]),
         ),
         (uniji_protocol::meta::key::AGENT_LIST, json!({})),
+        (
+            uniji_protocol::meta::key::BACKENDS,
+            to_json(&vec![
+                AdvertisedBackend::new("example-server", "Example", "example"),
+                build_host(),
+                lost_backend(),
+            ]),
+        ),
         (uniji_protocol::meta::key::HOME, json!("/home/u")),
         (
             uniji_protocol::meta::key::DEFAULT_CWD,
@@ -95,6 +103,7 @@ fn capabilities() -> AgentCapabilities {
                 max_send_token: Some(512),
             }),
         ),
+        (uniji_protocol::meta::key::AUTH, json!({})),
         (uniji_protocol::meta::key::DIRECTORIES, json!({})),
     ] {
         map.declare(key, value);
@@ -286,7 +295,7 @@ fn transcript_bodies() -> Vec<(&'static str, Value)> {
             "permission",
             json!({
                 "sessionUpdate": "_sh.uniji/permission",
-                "permissionId": "p1",
+                "permissionId": "s1/p1",
                 "title": "Write file",
                 "description": "a",
                 "options": [to_json(&permission_option())],
@@ -327,6 +336,14 @@ fn transcript_bodies() -> Vec<(&'static str, Value)> {
                 "messageId": "session_message-1",
                 "senderSessionId": "s2",
                 "content": [{"type": "text", "text": "hello"}],
+            }),
+        ),
+        (
+            "session-failure-reset",
+            json!({
+                "sessionUpdate": "_sh.uniji/error", "message": "The account has no available quota.",
+                "code": "session_failure",
+                "failure": {"category": "limit", "actions": [], "resetsAt": 1_797_041_400_000u64},
             }),
         ),
     ]
@@ -381,6 +398,7 @@ fn pages(transcript: Vec<TranscriptEntry>) -> Vec<(&'static str, Value)> {
         method::PAGE,
         to_json(&PageResponse {
             transcript: transcript.into_iter().take(2).collect(),
+            cursors: vec![cursor()],
             ..page_result()
         }),
     )]
@@ -420,6 +438,7 @@ fn results(transcript: Vec<TranscriptEntry>) -> Vec<(&'static str, Value)> {
                 config_options: config_options(),
                 available_commands: commands(),
                 prompt_suggestions: vec![PromptSuggestion::new(vec!["Run the tests again".into()])],
+                cursors: vec![cursor()],
                 ..session_opened_result()
             }),
         ),
@@ -479,6 +498,14 @@ fn results(transcript: Vec<TranscriptEntry>) -> Vec<(&'static str, Value)> {
     ]
 }
 
+fn sign_ins() -> Vec<(&'static str, Value)> {
+    vec![
+        (method::AUTH_STATUS, to_json(&auth_status_result())),
+        (method::AUTH_LOGIN, to_json(&AgentLoginResponse {})),
+        (method::AUTH_LOGOUT, to_json(&AgentLogoutResponse {})),
+    ]
+}
+
 fn acknowledgements() -> Vec<(&'static str, Value)> {
     vec![
         (
@@ -505,6 +532,10 @@ fn acknowledgements() -> Vec<(&'static str, Value)> {
         (
             method::TERMINAL_CANCEL,
             to_json(&CancelTerminalResponse::new()),
+        ),
+        (
+            method::SESSION_REWIND,
+            to_json(&RewindSessionResponse::new()),
         ),
     ]
 }
@@ -539,10 +570,14 @@ fn events() -> Vec<Event> {
         Event::AccountRemoved(AccountRemovedNotification {
             account_id: "agent-a:3f1c2e7a".to_string(),
         }),
+        Event::BackendChanged(BackendChangedNotification {
+            backend: lost_backend(),
+        }),
         Event::ServerStopping(ServerStoppingNotification {}),
         Event::PermissionRequested(permission_requested_params()),
         Event::PermissionResolved(permission_resolved_params()),
         Event::ElicitationRequested(elicitation_requested_params()),
+        Event::ElicitationRequested(page_requested_params()),
         Event::ElicitationResolved(elicitation_resolved_params()),
         Event::SessionNotice(SessionNoticeNotification {
             session_id: sid(),
@@ -559,6 +594,15 @@ fn events() -> Vec<Event> {
             session_id: sid(),
             suggestions: vec![PromptSuggestion::new(vec!["Run the tests again".into()])],
         }),
+        Event::CursorUpdate(CursorUpdateNotification {
+            session_id: sid(),
+            cursor: cursor(),
+        }),
+        Event::SessionRewound(SessionRewoundNotification {
+            session_id: sid(),
+            rewound: v2::SessionRewound::new("before:m1"),
+        }),
+        Event::AuthChanged(auth_changed_params()),
     ]
 }
 
@@ -581,7 +625,8 @@ pub(super) fn frames() -> BTreeMap<String, Value> {
         results(transcript.clone())
             .into_iter()
             .chain(pages(transcript))
-            .chain(acknowledgements()),
+            .chain(acknowledgements())
+            .chain(sign_ins()),
     ) {
         add(format!("response.{}", stem(method)), response(id, result));
     }
@@ -643,12 +688,21 @@ pub(super) fn frames() -> BTreeMap<String, Value> {
 
 /// `docs/protocol/subscriptions.md`, "Sequence numbers".
 fn is_sequenced(event: &Event) -> bool {
-    event.is_recorded() || matches!(event.topic(), Some(Topic::Sessions | Topic::Accounts))
+    event.is_recorded()
+        || matches!(
+            event.topic(),
+            Some(Topic::Sessions | Topic::Accounts | Topic::Auth)
+        )
 }
 
 /// A `session/update` frame is named for its update, since one method carries many.
 fn push_name(event: &Event) -> String {
     let method = stem(event.method());
+    if let Event::ElicitationRequested(asked) = event
+        && asked.mode == RaisedMode::Url
+    {
+        return format!("push.{method}.url");
+    }
     if event.method() != notification::SESSION_UPDATE {
         return format!("push.{method}");
     }

@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "StartedLater",
+  "type": "object",
+  "properties": {
+    "scheduled": {
+      "$ref": "#/$defs/Scheduled"
+    }
+  },
+  "required": [
+    "scheduled"
+  ],
+  "$defs": {
+    "Scheduled": {
+      "description": "The croniji job that starts the session; there is no session until then.",
+      "type": "object",
+      "properties": {
+        "ref": {
+          "description": "The job, as `croniji show` takes it.",
+          "type": "string"
+        },
+        "runAt": {
+          "description": "RFC 3339.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ref",
+        "runAt"
+      ]
+    }
+  }
+}

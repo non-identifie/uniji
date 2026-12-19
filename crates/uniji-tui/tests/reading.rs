@@ -4,7 +4,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use uniji_tui::keymap::Action;
-use uniji_tui::transcript::Level;
+use uniji_tui::rows::Level;
 use uniji_tui::{Client, Shell};
 
 use crate::transcript::{Daemon, draws, open_first, start_daemon};

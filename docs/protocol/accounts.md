@@ -5,13 +5,19 @@ across every session on that login, and refills on the provider's clock
 rather than with a turn. This page specifies the `sh.uniji/accounts` capability, the
 `_sh.uniji/account/list` method, the `_sh.uniji/account/changed` and
 `_sh.uniji/account/removed` notifications, the `accounts` topic, and the `account`
-member of a session row.
+member of a session row. It also specifies
+[whether an agent is signed in](#an-agents-sign-in), and signing it in and out.
 
-ACP has no account or quota surface: its
+ACP's stable spec has no account usage or quota surface: its
 [`usage_update`](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle#session-usage-updates)
 covers one session's context window and cost, and nothing covers rate limits
-or quotas. Uniji does not serve ACP's
-[`auth/*` methods](https://agentclientprotocol.com/protocol/v2/authentication).
+or quotas. Its unstable quota surface does: an agent advertising the `quota`
+capability answers `quota/status` and sends `quota/status_update` with its
+accounts' pools and meters, and can fail a turn with `-32003`, quota exceeded
+([An agent's quota](#an-agents-quota)). ACP's
+[`auth/*` methods](https://agentclientprotocol.com/protocol/v2/authentication)
+sign in the one agent a client is connected to. A Uniji server runs several, so it
+serves its own, which name the agent ([An agent's sign-in](#an-agents-sign-in)).
 An agent's own authentication failure reaches a client as ACP has it: `-32000`
 in the failed turn's
 [`error`](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle#failures),
@@ -34,6 +40,10 @@ report. An agent that reports its login lapsing says so earlier
 A server that reports account usage advertises `sh.uniji/accounts` in
 `capabilities._meta`
 ([initialization.md](./initialization.md#the-servers-capabilities)).
+
+| `sh.uniji/accounts` | Type | Default | Limit |
+| --- | --- | --- | --- |
+| `role` | string | absent: the server's own sessions' logins | `"usage"`; any other value reads as absent |
 
 `role`, when present, says whose accounts these are:
 
@@ -121,7 +131,7 @@ A window is a share of an allowance that resets.
 | `id` | string | Stable within the account |
 | `label` | string | The window's name |
 | `shortLabel` | string, absent when the source gives none | A few characters for a compact surface. An empty string means *show the value alone* |
-| `primary` | boolean | Whether a client shows this window unfolded. A client may also unfold a secondary window, and draw one on a compact surface, for how tight it is |
+| `primary` | boolean | Whether this is one of the account's main limits. A client draws no compact mark for an account with none. Once one is marked, the mark may draw any window, for how tight it is, and which windows a client folds is its own choice |
 | `usedPct` | number, absent when unknown | How much of the allowance is used, from 0 to 100 |
 | `duration` | integer, absent when unknown | The window's length |
 | `resetsAt` | integer, absent when unknown | When the window refills |
@@ -134,6 +144,10 @@ A **balance** is a quantity rather than a share. It has `id`, `label` and
 
 - **`level` is the provider's reading.** Thresholds differ per provider, so a
   client MUST NOT derive `level` from `usedPct`.
+- **The order of `windows` is the server's.** A server SHOULD send them shortest
+  first and, of equal lengths, one that covers the whole account before one that
+  covers a model or a part of it, whatever order its source used. A client that
+  sorts them SHOULD keep that order between windows it finds equal.
 - **Pace is the client's to compute**, from facts the window carries. Where
   usage would sit if spent evenly across the window is
   `100 × (1 − (resetsAt − now) / duration)`. A client MUST NOT draw a pace
@@ -164,10 +178,10 @@ It takes no params:
 }
 ```
 
-| Member | Type | Meaning |
-| --- | --- | --- |
-| `accounts` | array | Every [account](#an-account) the server knows. Empty when it knows none |
-| `seq` | integer | The place on the `accounts` topic the list reflects |
+| `_sh.uniji/account/list` | In | Type | Default | Limit | |
+| --- | --- | --- | --- | --- | --- |
+| `accounts` | result | array of [accounts](#an-account) | required | | Every account the server knows. Empty when it knows none |
+| `seq` | result | integer | required | 0 or more | The place on the `accounts` topic the list reflects |
 
 - The list is whole. An empty one is the server's answer that it knows no account
   now; one it reads later arrives as a change.
@@ -177,8 +191,11 @@ It takes no params:
 
 ## `_sh.uniji/account/changed`
 
-`{"account": …}`, one [account](#an-account)'s whole current state, sent when
-it changes or first becomes known.
+| `_sh.uniji/account/changed` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `account` | params | [account](#an-account) | required | |
+
+One account's whole current state, sent when it changes or first becomes known.
 
 - A server SHOULD send one only when the account changes, not on every read that
   returns the reading it already sent. A fresh `observedAt` is a change: a
@@ -187,7 +204,11 @@ it changes or first becomes known.
 
 ## `_sh.uniji/account/removed`
 
-`{"accountId": "acct_1"}`, sent when a login is gone. A client drops the account.
+| `_sh.uniji/account/removed` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `accountId` | params | string | required | |
+
+Sent when a login is gone. A client drops the account.
 This is distinct from an `unavailable` report, which is a login that still
 exists but cannot be read.
 
@@ -226,21 +247,158 @@ So an event above the list's `seq` always follows the reply. A client:
 
 ## An agent's sign-in
 
-ACP's unstable [`auth/status_update`](https://agentclientprotocol.com/rfds/get-auth-state),
-behind a capability the agent declares, is an agent telling its client whether
-it is signed in. It names no session:
-it is about the agent's whole connection.
+An agent runs under a login of its own on the server's host. ACP lets an agent
+list the ways to sign it in, `authMethods`, and serve `auth/login` and
+`auth/logout`; its unstable
+[`auth/status`](https://agentclientprotocol.com/rfds/get-auth-state) and
+`auth/status_update` say whether it is signed in. They name no session: they
+are about the agent's whole connection. Uniji names the agent beside them, since
+one server runs several.
+
+A server that signs its agents in and out advertises `sh.uniji/auth`, `{}`, in
+`capabilities._meta`. One that does MUST serve the three methods below, and list
+the [`auth` topic](#the-auth-topic) in
+[`sh.uniji/subscriptions`](./subscriptions.md#the-shunijisubscriptions-capability).
+One that does not answers the three `METHOD_NOT_FOUND` (`-32601`).
+
+| Uniji | ACP v2 | ACP v1 |
+| --- | --- | --- |
+| `_sh.uniji/auth/status` | `auth/status`, and `initialize`'s `authMethods` | the same |
+| `_sh.uniji/auth/login` | `auth/login` | `authenticate` |
+| `_sh.uniji/auth/logout` | `auth/logout` | `logout` |
+| `_sh.uniji/auth/changed` | `auth/status_update` | the same |
+
+An `agent` is a name `sh.uniji/agents` lists. One it does not list is refused
+`INVALID_PARAMS` (`-32602`), reason `unknownAgent`. A server MAY refuse the same way
+an agent another server [it lists](./servers.md) runs: that one is signed in there.
+
+### `_sh.uniji/auth/status`
+
+```json
+{ "jsonrpc": "2.0", "id": 5, "method": "_sh.uniji/auth/status",
+  "params": { "agent": "example-agent" } }
+```
+
+```json
+{ "jsonrpc": "2.0", "id": 5,
+  "result": {
+    "state": "unauthenticated",
+    "methods": [
+      { "methodId": "browser", "name": "Sign in with a browser", "kind": "agent" },
+      { "methodId": "cli", "name": "Sign in from a terminal", "kind": "terminal" }
+    ],
+    "signOut": true,
+    "seq": 3 } }
+```
+
+| `_sh.uniji/auth/status` | In | Type | Default | Limit | |
+| --- | --- | --- | --- | --- | --- |
+| `agent` | params | string | required | | |
+| `state` | result | ACP's `AuthState` | required | | `authenticated`, `unauthenticated`, `not_required` or `unknown` |
+| `accounts` | result | array of ACP's `AuthAccount` | absent: the agent does not say | | For display only. Empty when the agent is known to have none |
+| `methods` | result | array of `{methodId, name, description?, kind}` | required | | The agent's `authMethods`, in its order |
+| `signOut` | result | boolean | required | | Whether the server serves `_sh.uniji/auth/logout` for this agent |
+| `seq` | result | integer | required | 0 or more | The place on the `auth` topic the reading reflects |
+
+- **Asking starts no agent.** One with no live connection is answered `state`
+  `unknown`, no `methods` and `signOut` `false`.
+- An agent that serves no `auth/status`, fails it, or does not answer it in a
+  time the server sets reads `unknown`, with its `methods` listed: it can still
+  be signed in. Its `seq` is the topic's place when the server asked, so it replaces
+  no reading the agent pushed meanwhile.
+- `state` is an open vocabulary. A client MUST read a value it does not know as
+  `unknown`.
+- `kind` says how a method runs: `agent` when the agent signs itself in,
+  `terminal` when its program does, in a terminal. Any other value is a kind the
+  agent defines. A client MUST NOT offer a kind it does not know.
+- `state` says a login is configured, not that the provider still takes it: a
+  turn can fail `-32000` on an agent that reads `authenticated`.
+
+### `_sh.uniji/auth/login`
+
+| `_sh.uniji/auth/login` | In | Type | Default | Limit | |
+| --- | --- | --- | --- | --- | --- |
+| `agent` | params | string | required | | |
+| `methodId` | params | string | required | one of the agent's `methods` | |
+
+The server starts the agent if it is not running, relays the login, and answers
+`{}` once the agent is signed in. It can wait on a person for minutes:
+
+- The server MUST serve it alongside the connection's other requests
+  ([transports.md](./transports.md#ordering)).
+- A page the agent asks for while it signs in, a URL elicitation it scopes to the
+  login by `requestId`, goes to the connection that called and to no other
+  ([elicitation.md](./elicitation.md#url-mode)).
+- `$/cancel_request` on it cancels the agent's login and answers it `-32800`. The
+  server MUST cancel the agent's login too when the connection closes.
+- When it ends, however it ends, the server withdraws a page it left unanswered.
+- A `methodId` the agent does not list, or of a kind the server cannot run, is
+  refused `INVALID_PARAMS`.
+- An agent that refuses or fails is `-31004`, reason `agentFailed`, with its own
+  message, or the code of ACP's it answered, as
+  [errors.md](./errors.md#acps-codes) relays it. One that cannot start is
+  `cannotRun`, and one whose connection goes first is `unreachable`.
+
+A client reads the new state from `_sh.uniji/auth/changed`, or asks for it: the
+answer says the login went through, not who is signed in.
+
+### `_sh.uniji/auth/logout`
+
+| `_sh.uniji/auth/logout` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `agent` | params | string | required | |
+
+The server starts the agent if it is not running, and answers `{}` once the agent is
+signed out. An agent whose `signOut` is `false` is refused `METHOD_NOT_FOUND`, and
+one that fails, cannot start or goes is refused as a login is. `$/cancel_request` on it
+cancels the agent's logout and answers it `-32800`. It signs out every session on the
+agent: a client SHOULD say so before it calls.
+
+### The `auth` topic
+
+| `_sh.uniji/auth/changed` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `agent` | params | string | required | |
+| `state` | params | ACP's `AuthState` | required | |
+| `accounts` | params | array of ACP's `AuthAccount` | absent: the agent does not say | |
+
+The server sends one for every `auth/status_update` an agent sends, whatever its
+state, on the `auth` topic. A connection opts into the topic as it does into
+[`accounts`](#the-accounts-topic), and naming it narrows nothing. Its `seq` counts
+the readings of every agent since the server started.
+
+A client subscribes, then asks each agent's status. It MUST drop a status or a
+change whose `seq` is below the last it applied for that agent, and takes what is
+left as the agent's whole state: each replaces the one before.
+
+### A lapsed sign-in in a session
 
 - A server that reads `unauthenticated` from an agent SHOULD send a
   [`notice`](./prompt-turn.md#notices) of severity `error` on every
   session bound to that agent connection. A client learns of the lapse then,
-  before the next prompt fails with `-32000`.
-- Any other reading (`authenticated`, `not_required`, `unknown`, or a value
-  the server does not know) is not relayed.
+  before the next prompt fails with `-32000`. No other reading is a notice.
 - The notice is live and never recorded, as every notice is. A session bound
   after the reading hears nothing until the agent reports again.
 - The reading does not touch the `accounts` topic: an account there is a
   plan's usage, not an agent connection's sign-in.
+
+## An agent's quota
+
+ACP's unstable quota surface, behind the `quota` capability an agent
+declares, is an agent reporting its own accounts' allowances: `quota/status`
+answers a snapshot of pools, each holding meters, and `quota/status_update`
+sends a new snapshot whole. Like the sign-in, it names no session. The same
+surface adds the error `-32003`, quota exceeded, whose `data` can name the
+pool and meter that ran out and when it resets.
+
+- A Uniji server does not yet read the surface: it neither asks for
+  `quota/status` nor applies `quota/status_update`, and its accounts come from
+  its usage sources alone. A pool an agent reports reaches no client.
+- A turn the agent fails with `-32003` ends as every
+  [failed turn](./prompt-turn.md#a-turn-that-fails) does, with the agent's own
+  code and message, and with its `data` when it sent one, since that is where the
+  agent names the pool and the reset. A server MUST NOT map it to another code: a code ACP
+  defines keeps ACP's meaning, as `-32000` does.
 
 ## A session's account
 

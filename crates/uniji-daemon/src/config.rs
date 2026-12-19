@@ -29,6 +29,8 @@ use agent_client_protocol::v1::schema::{
 use agent_client_protocol::{JsonRpcRequest, JsonRpcResponse};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use uniji_protocol::session_options::InitialSessionConfigOption;
 use uniji_protocol::session_options::{
     SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
@@ -278,8 +280,8 @@ pub(crate) struct DeclaredLoad {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionConfig {
     /// The options as the agent declared them; [`Self::presented`] is what a
-    /// client sees.
-    options: Vec<SessionConfigOption>,
+    /// client sees. Shared between restored sessions that declared the same set.
+    options: Arc<Vec<SessionConfigOption>>,
     /// Whether [`MODE_CONFIG_ID`] here was synthesised from ACP's `modes`.
     ///
     /// The one bit the daemon has to remember: an adapter speaking the older
@@ -328,7 +330,7 @@ impl SessionConfig {
             })
             .collect::<serde_json::Result<_>>()?;
         Ok(Self {
-            options,
+            options: shared(options),
             mode_is_legacy: stored.mode_is_legacy,
             catalogue: Vec::new(),
             sent: None,
@@ -428,17 +430,23 @@ impl SessionConfig {
     /// `ConfigOptionUpdate` and `set_config_option`'s reply carry the full
     /// list, since setting one option can move another.
     pub(crate) fn replace(&mut self, options: Vec<SessionConfigOption>) {
-        self.options = options;
+        self.options = shared(options);
     }
 
     /// [`Self::replace`] for a list ACP's v1 decoder already stripped of unknown
     /// shapes: the unknown options held here stay unless the agent named them.
     pub(crate) fn replace_from_acp(&mut self, options: Vec<SessionConfigOption>) {
-        merge_keeping_unknown_shapes(&mut self.options, options);
+        self.change(|held| merge_keeping_unknown_shapes(held, options));
     }
 
     pub(crate) fn set_current_mode(&mut self, mode_id: &str) {
-        uniji_server::config::set_current_mode(&mut self.options, mode_id);
+        self.change(|held| uniji_server::config::set_current_mode(held, mode_id));
+    }
+
+    fn change(&mut self, edit: impl FnOnce(&mut Vec<SessionConfigOption>)) {
+        let mut options = Arc::unwrap_or_clone(std::mem::take(&mut self.options));
+        edit(&mut options);
+        self.options = shared(options);
     }
 
     /// Each value `kept` had chosen that this set offers but stands elsewhere
@@ -467,6 +475,49 @@ impl SessionConfig {
     }
 }
 
+/// The one copy of `options` every session holding the same set shares.
+fn shared(options: Vec<SessionConfigOption>) -> Arc<Vec<SessionConfigOption>> {
+    static SETS: LazyLock<Mutex<SharedSets>> = LazyLock::new(Mutex::default);
+    let Ok(key) = serde_json::to_string(&options) else {
+        return Arc::new(options);
+    };
+    SETS.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .share(key, options)
+}
+
+#[derive(Default)]
+struct SharedSets {
+    by_json: HashMap<String, Weak<Vec<SessionConfigOption>>>,
+    prune_at: usize,
+}
+
+impl SharedSets {
+    fn share(
+        &mut self,
+        key: String,
+        options: Vec<SessionConfigOption>,
+    ) -> Arc<Vec<SessionConfigOption>> {
+        if let Some(held) = self.by_json.get(&key).and_then(Weak::upgrade) {
+            return held;
+        }
+        if self.by_json.len() >= self.prune_at {
+            self.by_json.retain(|_, set| set.strong_count() > 0);
+            self.prune_at = (self.by_json.len() * 2).max(64);
+        }
+        let options = Arc::new(options);
+        self.by_json.insert(key, Arc::downgrade(&options));
+        options
+    }
+}
+
+#[cfg(test)]
+impl SessionConfig {
+    pub(crate) fn shares_options_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.options, &other.options)
+    }
+}
+
 fn current_value(option: &SessionConfigOption) -> Option<SessionConfigOptionValue> {
     match &option.kind {
         SessionConfigKind::Select(select) => {
@@ -482,7 +533,7 @@ fn current_value(option: &SessionConfigOption) -> Option<SessionConfigOptionValu
 impl From<Declaration> for SessionConfig {
     fn from(declaration: Declaration) -> Self {
         Self {
-            options: declaration.options,
+            options: shared(declaration.options),
             mode_is_legacy: declaration.mode_is_legacy,
             catalogue: Vec::new(),
             sent: None,
@@ -565,6 +616,37 @@ mod tests {
             panic!("expected a select, got {:?}", option.kind);
         };
         select
+    }
+
+    fn live(fast: bool) -> SessionConfig {
+        let mut config = SessionConfig::default();
+        config.replace(vec![SessionConfigOption::boolean(
+            "live-share",
+            "Live share",
+            fast,
+        )]);
+        config
+    }
+
+    #[test]
+    fn live_sessions_with_the_same_options_share_one_copy() {
+        assert!(live(false).shares_options_with(&live(false)));
+        assert!(!live(false).shares_options_with(&live(true)));
+    }
+
+    #[test]
+    fn changing_a_shared_set_leaves_the_other_sessions_alone() {
+        let kept = live(false);
+        let mut changed = live(false);
+
+        changed.replace_from_acp(vec![SessionConfigOption::boolean(
+            "live-share",
+            "Live share",
+            true,
+        )]);
+
+        assert_eq!(kept, live(false));
+        assert!(changed.shares_options_with(&live(true)));
     }
 
     fn ids(config: &SessionConfig) -> Vec<&str> {

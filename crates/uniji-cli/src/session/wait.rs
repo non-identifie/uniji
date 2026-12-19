@@ -74,7 +74,7 @@ fn change_of(line: &str, id: &str) -> Option<(Option<u64>, Change)> {
     else {
         return None;
     };
-    let seq = SeqMeta::of(&params).map(|sits| sits.seq);
+    let seq = SeqMeta::of(&params).ok()?.map(|sits| sits.seq);
     match Event::from_notification(&method, params)?.ok()? {
         Event::SessionChanged(changed) if changed.session.id == id => {
             Some((seq, Change::Row(Box::new(changed.session))))
@@ -151,6 +151,12 @@ fn reconcile(
     (current, deleted)
 }
 
+/// When a wait of `limit` from now ends; `None` past what an instant can hold, which no
+/// wait reaches.
+fn deadline_after(limit: Duration) -> Option<tokio::time::Instant> {
+    tokio::time::Instant::now().checked_add(limit)
+}
+
 /// A fresh connection and snapshot after the last one closed, retried while no
 /// daemon answers: one restarting hands its turns to the next.
 async fn redial(
@@ -194,8 +200,9 @@ async fn redial(
 
 /// Waits on session `id`, then prints its row, or with `json` the wire's row.
 /// Exits `0` on the turn's end, `6` when the session needs the person, `4`
-/// when its adapter exited, and `8` once `timeout` passes. A connection that
-/// closes is redialed until `timeout`, or for 30 seconds without one.
+/// when its adapter exited, and `8` once `timeout` passes, counted from the call,
+/// connecting included. A connection that closes is redialed until `timeout`, or
+/// for 30 seconds without one.
 ///
 /// # Errors
 ///
@@ -209,8 +216,23 @@ pub async fn wait(
     json: bool,
     out: &mut (impl AsyncWrite + Unpin),
 ) -> Result<()> {
-    let mut connection = connect(socket).await?;
-    let (mut current, mut deleted) = snapshot(&mut connection, id).await?;
+    let deadline = timeout.and_then(deadline_after);
+    let setup = async {
+        let mut connection = connect(socket).await?;
+        let snapshot = snapshot(&mut connection, id).await?;
+        Ok::<_, anyhow::Error>((connection, snapshot))
+    };
+    let (mut connection, (mut current, mut deleted)) = match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, setup)
+            .await
+            .unwrap_or_else(|_| {
+                Err(Failure::error(
+                    ExitKind::TimedOut,
+                    format!("no daemon answered about session {id} before the timeout"),
+                ))
+            })?,
+        None => setup.await?,
+    };
     let window = timeout.is_none().then_some(REDIAL_WINDOW);
     let watched = async {
         loop {
@@ -231,8 +253,8 @@ pub async fn wait(
             }
         }
     };
-    let outcome = match timeout {
-        Some(limit) => tokio::time::timeout(limit, watched).await.ok(),
+    let outcome = match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, watched).await.ok(),
         None => Some(watched.await),
     };
     let text = if json {
@@ -267,6 +289,57 @@ pub async fn wait(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_timeout_past_what_an_instant_holds_sets_no_deadline() {
+        assert!(deadline_after(Duration::from_secs(u64::MAX)).is_none());
+        assert!(deadline_after(Duration::from_secs(30)).is_some());
+    }
+
+    #[tokio::test]
+    async fn the_timeout_counts_a_daemon_that_never_answers_the_handshake() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("binds");
+        let _held = tokio::spawn(async move {
+            let mut accepted = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                accepted.push(stream);
+            }
+        });
+
+        let waited = tokio::time::timeout(
+            Duration::from_secs(10),
+            wait(
+                &socket,
+                "s",
+                Until::Idle,
+                Some(Duration::from_millis(200)),
+                false,
+                &mut Vec::new(),
+            ),
+        )
+        .await
+        .expect("the wait ends at its own timeout");
+
+        let error = waited.expect_err("timed out");
+        assert_eq!(exit_kind(&error), ExitKind::TimedOut, "{error:#}");
+    }
+
+    #[test]
+    fn a_change_with_a_malformed_stamp_is_not_read_as_unsequenced() {
+        let deleted = |stamp: serde_json::Value| {
+            serde_json::json!({"jsonrpc": "2.0", "method": "_sh.uniji/session/deleted",
+                "params": {"sessionId": "s", "_meta": {"sh.uniji/seq": stamp}}})
+            .to_string()
+        };
+        let stamped = deleted(serde_json::json!({"seq": 4, "topic": "sessions"}));
+        assert!(matches!(
+            change_of(&stamped, "s"),
+            Some((Some(4), Change::Deleted))
+        ));
+        assert!(change_of(&deleted(serde_json::json!({"seq": "4"})), "s").is_none());
+    }
 
     fn row(status: &str, needs_user: Option<&str>) -> SessionInfo {
         serde_json::from_value(serde_json::json!({

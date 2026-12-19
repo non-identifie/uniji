@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use uniji_daemon::hosted::AdapterSpawn;
+use uniji_adapter_host::hosted::AdapterSpawn;
 use uniji_daemon::ipc::handle_request;
 use uniji_protocol::entry::{EntryBody, ErrorBody, SessionFailure};
 use uniji_protocol::event::Event;
@@ -195,6 +195,7 @@ async fn an_exit_is_told_by_its_code_and_its_last_stderr_lines() {
         reason: None,
         details: Some(details.to_string()),
         actions: Vec::new(),
+        resets_at: None,
     };
     assert_eq!(exit.entry.failure.as_ref(), Some(&failure));
     assert_eq!(exit.turn_error.code, error_code::AGENT_UNAVAILABLE);
@@ -327,11 +328,11 @@ async fn an_unhosted_hang_up_ends_the_turn_without_waiting_for_a_report() {
     let mut prompted = prompted_with(
         "exec >&-; sleep 30",
         |_| AdapterSpawn::Direct,
-        |state| state.fixture_connection_end.arm(),
+        |state| state.fixtures.connection_end.arm(),
     )
     .await;
     let (turn_error, _) = turn_error(&mut prompted).await;
-    prompted.state.fixture_connection_end.release();
+    prompted.state.fixtures.connection_end.release();
 
     let waited = started.elapsed();
     assert!(
@@ -348,4 +349,27 @@ async fn an_unhosted_hang_up_ends_the_turn_without_waiting_for_a_report() {
         Some(serde_json::json!("incoming_transport_closed")),
         "the connection's end closed the turn, not the hang-up: {turn_error:?}"
     );
+}
+
+/// The protocol's accounts page, § An agent's sign-in: no browser opens on the daemon's host.
+#[tokio::test]
+async fn an_adapter_however_spawned_is_told_to_open_no_browser() {
+    const SAVES_IT: &str = r#"printf '%s' "${NO_BROWSER-unset}" > "$(dirname "$0")/seen"
+    answer '{"stopReason":"end_turn"}'"#;
+    for spawn in [
+        hosted,
+        (|_| AdapterSpawn::Direct) as fn(&Path) -> AdapterSpawn,
+    ] {
+        let prompted = prompted_under(SAVES_IT, spawn).await;
+        let seen = prompted.dir.path().join("seen");
+        let told = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                match std::fs::read_to_string(&seen) {
+                    Ok(told) if !told.is_empty() => return told,
+                    _ => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+        });
+        assert_eq!(told.await.expect("the adapter was prompted"), "1");
+    }
 }

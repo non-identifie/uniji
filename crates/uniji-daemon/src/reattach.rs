@@ -9,10 +9,10 @@ use futures::future::{BoxFuture, join_all};
 use tokio::net::UnixStream;
 
 use crate::adapter::adopt;
-use crate::host::attach::{Attached, HOST_WIRE_VERSION};
-use crate::hosted::{Unreachable, attach, host_sockets, remove_host_files, stop_host};
 use crate::restore::{Left, Unsettled, settle_restored};
 use crate::state::{InheritedTurn, SharedState};
+use uniji_adapter_host::attach::{Attached, HOST_WIRE_VERSION};
+use uniji_adapter_host::hosted::{Unreachable, attach, host_sockets, remove_host_files, stop_host};
 use uniji_protocol::session::SessionId;
 
 /// What a re-attach did with each host socket it found.
@@ -65,7 +65,7 @@ pub async fn resume_last_run(
 fn transcript_may_exist(sessions_dir: &Path, session_id: &str) -> bool {
     !matches!(
         sessions_dir
-            .join(crate::transcript::transcript_file_name(session_id))
+            .join(crate::session_file::transcript_file_name(session_id))
             .try_exists(),
         Ok(false)
     )
@@ -223,26 +223,20 @@ async fn abandon_unbound_tasks(state: &Arc<SharedState>, bound: &[String]) {
 /// only the task: a running call no kept task holds, as in a transcript written
 /// before tasks were kept, would otherwise read as running for good.
 async fn end_untasked_calls(state: &Arc<SharedState>, session_id: &str) {
-    let (transcript, tasks) = {
+    let transcript = {
         let sessions = state.sessions.lock().await;
         let Some(entry) = sessions.get(session_id) else {
             return;
         };
-        (Arc::clone(&entry.transcript), entry.async_tasks.clone())
+        Arc::clone(&entry.transcript)
     };
-    let untasked: Vec<String> = uniji_server::turn::cancel_live_calls(&transcript.lock().await)
-        .into_iter()
-        .filter_map(|(_, settled)| match settled {
-            uniji_protocol::entry::EntryBody::ToolCallUpdate(call) => {
-                Some(call.tool_call_id.to_string())
-            }
-            _ => None,
-        })
-        .filter(|tool_call_id| tasks.holding(tool_call_id).is_none())
-        .collect();
-    if !untasked.is_empty() {
-        crate::air_tasks::cancel_calls(state, session_id, &transcript, untasked).await;
-    }
+    crate::air_tasks::cancel_untasked(
+        state,
+        session_id,
+        &transcript,
+        uniji_server::turn::cancel_live_calls,
+    )
+    .await;
 }
 
 /// The hosts that answered, by adapter, and those on another wire version left
@@ -252,14 +246,14 @@ async fn sort_hosts(
     hosts_dir: &Path,
     report: &mut Reattached,
 ) -> (HashMap<String, Vec<Answered>>, Vec<(PathBuf, Vec<String>)>) {
-    let probes = join_all(
-        host_sockets(hosts_dir)
-            .into_iter()
-            .map(|socket| async move {
-                let outcome = attach(&socket).await;
-                (socket, outcome)
-            }),
-    )
+    let sockets = host_sockets(hosts_dir).unwrap_or_else(|error| {
+        tracing::warn!(hosts = %hosts_dir.display(), %error, "could not list the adapter hosts");
+        Vec::new()
+    });
+    let probes = join_all(sockets.into_iter().map(|socket| async move {
+        let outcome = attach(&socket).await;
+        (socket, outcome)
+    }))
     .await;
 
     let mut by_adapter: HashMap<String, Vec<Answered>> = HashMap::new();
@@ -459,7 +453,7 @@ async fn retire(state: &Arc<SharedState>, adapter: &str, generation: u64, socket
 
 async fn resume_host(state: &Arc<SharedState>, adapter: &str, socket: &Path) {
     if let Some(cmd_tx) = crate::adapter::running_sender(state, adapter).await {
-        let acked = crate::host_ack::read_ack(socket);
+        let acked = uniji_adapter_host::host_ack::read_ack(socket);
         let _ = cmd_tx.send(crate::state::DaemonCommand::ResumeHost { acked });
     }
 }
@@ -569,18 +563,13 @@ fn refusal(state: &SharedState, attached: &Attached, socket: &Path) -> Option<Re
             attached.wire_version
         )));
     }
-    let Some(spec) = state
-        .adapter_specs
-        .iter()
-        .find(|spec| spec.name == attached.adapter)
-    else {
+    let Some(command) = state.adapter_command(&attached.adapter) else {
         return Some(Refusal::Undeclared(format!(
             "agent {:?} is no longer declared",
             attached.adapter
         )));
     };
-    if !spec.command.is_empty()
-        && shell_words::split(&spec.command).ok().as_ref() != Some(&attached.command)
+    if !command.is_empty() && shell_words::split(&command).ok().as_ref() != Some(&attached.command)
     {
         return Some(Refusal::Command(format!(
             "agent {:?} is declared with another command",
@@ -626,10 +615,10 @@ mod tests {
         );
     }
     use crate::adapter::running_sender;
-    use crate::hosted::host_paths;
     use crate::ipc::handle_request;
     use crate::proxy::TraceLog;
     use crate::testing::{Gate, HostedStub, harness, stub_runner};
+    use uniji_adapter_host::hosted::host_paths;
 
     fn daemon() -> Arc<SharedState> {
         let runner = stub_runner(

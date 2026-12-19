@@ -11,7 +11,6 @@ use uniji_protocol::session::SessionState;
 use crate::capabilities::Capabilities;
 use crate::commands;
 use crate::composer::{self, Draft, Starting};
-use crate::draw::FLOOR;
 use crate::landing;
 use crate::page;
 use crate::sessions::{self, Filed, Marks, Section};
@@ -28,9 +27,11 @@ pub(crate) const ONE_LINE: usize = 100;
 /// The cells a one-line row gives its marker, lamp and title.
 const TITLE_COLUMN: usize = 34;
 
-/// The narrowest window that holds the list, a rule and a transcript as wide
-/// as the floor.
-pub(crate) const BESIDE: u16 = LIST_WIDTH + 1 + FLOOR.width;
+/// The narrowest transcript drawn beside the list.
+const TRANSCRIPT_BESIDE: u16 = 60;
+
+/// The narrowest window that holds the list, a rule and a transcript beside it.
+pub(crate) const BESIDE: u16 = LIST_WIDTH + 1 + TRANSCRIPT_BESIDE;
 
 const SEARCH_LABEL: &str = " Search: ";
 const RENAME_LABEL: &str = " Rename: ";
@@ -38,6 +39,9 @@ const SEPARATOR: &str = " · ";
 
 /// The transcript pane's title and the blank line under it.
 const TRANSCRIPT_HEAD: u16 = 2;
+
+/// A docked card's rule, head and chosen option.
+const CARD_LEAST: u16 = 3;
 
 enum Panes {
     /// The list beside the transcript: a drawer over it while the list has the
@@ -138,12 +142,14 @@ impl Shell {
     }
 
     /// The pane less the composer's rows, and those rows with the draft they
-    /// draw. The transcript keeps at least three lines.
+    /// draw. The transcript keeps at least three lines, and a docked ask its
+    /// rule, head and chosen option.
     fn above_the_composer(&self, pane: Rect) -> (Rect, Option<(Rect, Draft)>) {
         let Some(draft) = self.draft() else {
             return (pane, None);
         };
-        let most = pane.height.saturating_sub(TRANSCRIPT_HEAD + 3);
+        let card = if self.card().is_some() { CARD_LEAST } else { 0 };
+        let most = pane.height.saturating_sub(TRANSCRIPT_HEAD + 3 + card);
         let height = composer::height(&draft, self.queued(), pane.width).min(most);
         if height == 0 {
             return (pane, None);
@@ -215,11 +221,41 @@ impl Shell {
             && self.sections().is_empty()
     }
 
+    /// The lines under the list's title: a link that reconnects or is down, what
+    /// of the configuration is not applied, and what went wrong for the list.
+    /// The last two wrap rather than lose their reason.
+    fn list_notices(&self, width: usize, colour: Scheme) -> Vec<Line<'static>> {
+        let reconnecting =
+            sessions::reconnecting_words(&self.reading.down).map(|words| (words, Role::Dim));
+        let down = sessions::down_words(&self.reading.down).map(|words| (words, Role::Failure));
+        let links = [reconnecting, down]
+            .into_iter()
+            .flatten()
+            .map(|(words, role)| {
+                Line::styled(fit(&format!(" {words}"), width), role.style(colour))
+            });
+        let unapplied =
+            sessions::unapplied_words(self.reading.unapplied).map(|words| (words, Role::Attention));
+        let said = self
+            .list_said()
+            .map(|said| (said.to_string(), Role::Failure));
+        let wrapped = [unapplied, said]
+            .into_iter()
+            .flatten()
+            .flat_map(|(words, role)| {
+                text::wrapped(&words, width.saturating_sub(1))
+                    .into_iter()
+                    .map(move |line| Line::styled(format!(" {line}"), role.style(colour)))
+            });
+        links.chain(wrapped).collect()
+    }
+
     fn draw_list(&self, frame: &mut Frame, area: Rect, capabilities: Capabilities) {
         let colour = capabilities.scheme();
         if self.landing() {
             let version = self.version.as_deref();
-            let lines = landing::lines(&self.reading, colour, area, version, self.sweep);
+            let said = self.list_said();
+            let lines = landing::lines(&self.reading, colour, area, version, self.sweep, said);
             frame.render_widget(Paragraph::new(lines), area);
             return;
         }
@@ -230,18 +266,7 @@ impl Shell {
             waiting.map(|words| Span::styled(words, Role::Attention.style(colour))),
             width,
         )];
-        if let Some(reconnecting) = sessions::reconnecting_words(&self.reading.down) {
-            head.push(Line::styled(
-                fit(&format!(" {reconnecting}"), width),
-                Role::Dim.style(colour),
-            ));
-        }
-        if let Some(down) = sessions::down_words(&self.reading.down) {
-            head.push(Line::styled(
-                fit(&format!(" {down}"), width),
-                Role::Failure.style(colour),
-            ));
-        }
+        head.extend(self.list_notices(width, colour));
         let fields = [
             (
                 SEARCH_LABEL,
@@ -414,7 +439,7 @@ impl Shell {
         if below > 0 {
             said.push((format!("{below} below"), Role::Dim));
         }
-        if self.level != crate::transcript::Level::Minimal {
+        if self.level != crate::rows::Level::Minimal {
             said.push((self.level.name().to_string(), Role::Dim));
         }
         let width = usize::from(area.width);

@@ -443,7 +443,7 @@ async fn nothing_a_client_reads_carries_a_key() {
         daemon
             .dir
             .path()
-            .join(uniji_daemon::transcript::transcript_file_name(&session)),
+            .join(uniji_daemon::session_file::transcript_file_name(&session)),
     )
     .expect("the session's file");
 

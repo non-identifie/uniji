@@ -18,7 +18,7 @@ merge their session lists.
 
 ## The crates
 
-Nine crates, from the wire up. Size is a rough T-shirt over `src/`, tests excluded:
+Ten crates, from the wire up. Size is a rough T-shirt over `src/`, tests excluded:
 S under 5,000 lines, M up to 15,000, L up to 30,000, XL beyond.
 
 | Crate | Owns | Size |
@@ -27,15 +27,17 @@ S under 5,000 lines, M up to 15,000, L up to 30,000, XL beyond.
 | `uniji-config` | What is read from disk: `config.toml`, the declared adapters and backends, credentials, where an instance keeps its data. | S |
 | `uniji-server` | The half of a server that does not depend on what backs it: transports and framing, device pairing and listener credentials, the ACP fold, delivery order, model and usage rules, the `Backend` trait and a connection loop over it. | L |
 | `uniji-usage` | Account sources: reading each provider's allowance from an outside command. | S |
-| `uniji-daemon` | The daemon: adapter hosts, the ACP connection, turns, asks, the session file, worktrees, files, push, and the `Backend` its connections are served through. | XL |
+| `uniji-adapter-host` | The adapter host: the process that holds one adapter outside the daemon and relays its stdio, its handshake with the daemon, and the daemon's side of starting, reaching and acknowledging a host. | S |
+| `uniji-daemon` | The daemon: the ACP connection, turns, asks, the session file, worktrees, files, push, and the `Backend` its connections are served through. | XL |
 | `uniji-client` | Reaching a server: finding or starting the local daemon, the links (Unix socket, WebSocket, a child process over `ssh`), the handshake, the merge of several servers' lists, and the fold of the open session. | M |
 | `uniji-tui` | The terminal client: the shell's state, the session list, the transcript's rows, the composer. | L |
 | `uniji-cli` | The command line: what the arguments mean and which crate they reach. `run_with` is where another build links extensions in. | L |
 | `uniji` | The binary: an async runtime around `uniji_cli::run`. | S |
 
 An arrow reads "depends on". Left out to keep it readable: every crate below `uniji`
-but `uniji-config` also depends on `uniji-protocol`, and the terminal client and the
-command line also depend on `uniji-config`.
+but `uniji-config` and `uniji-adapter-host` also depends on `uniji-protocol`, the terminal
+client and the command line also depend on `uniji-config`, and the command line on
+`uniji-adapter-host`, whose `uniji agent-host` stages it runs.
 
 ```mermaid
 flowchart TD
@@ -45,15 +47,19 @@ flowchart TD
     cli --> client[uniji-client]
     cli --> server[uniji-server]
     tui --> client
+    daemon --> host[uniji-adapter-host]
     daemon --> usage[uniji-usage]
     daemon --> server
     daemon --> config[uniji-config]
+    daemon --> client
+    host --> server
+    host --> config
     client --> config
     server --> protocol[uniji-protocol]
 ```
 
-The clients never depend on the daemon or the server crate, and the daemon never
-depends on a client. `uniji-config` depends on no other Uniji crate: it reads the declared
+The clients never depend on the daemon or the server crate. The daemon depends on
+`uniji-client` only to relay the servers marked for it, through its hub. `uniji-config` depends on no other Uniji crate: it reads the declared
 adapters into a type of its own, which the daemon maps to what it advertises. Every crate's Rust API carries no stability promise; what a release
 promises is the wire and the command line, within the beta's limits: the wire and the
 session files change between releases, so clients and the daemon are upgraded together,
@@ -80,7 +86,9 @@ off without a restart.
 An agent's adapter does not run under the daemon. The daemon starts `uniji agent-host
 launch`, which starts a host in a session of its own and exits once it is ready. The
 host starts the adapter as its child and relays its stdio to a Unix socket under the
-data directory, one per adapter and generation.
+data directory, one per adapter and generation. Both halves live in `uniji-adapter-host`, which knows
+nothing of the daemon: the `uniji agent-host` stages, and the daemon's side of starting
+one, attaching to it and acknowledging what it relayed.
 
 Between them the daemon and the host speak ACP, plus methods of their own: attach,
 resume, acknowledge, and the news of a turn that ended or an adapter that exited while

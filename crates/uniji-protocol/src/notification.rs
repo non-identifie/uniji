@@ -23,6 +23,10 @@ pub const SESSION_TRANSCRIPT_REPLACED: &str = "_sh.uniji/session/transcript_repl
 pub const ACCOUNT_CHANGED: &str = "_sh.uniji/account/changed";
 /// An account left the set.
 pub const ACCOUNT_REMOVED: &str = "_sh.uniji/account/removed";
+/// An agent read its sign-in again.
+pub const AUTH_CHANGED: &str = "_sh.uniji/auth/changed";
+/// One backend's whole state, replacing the last one with its `id`.
+pub const BACKEND_CHANGED: &str = "_sh.uniji/backend/changed";
 /// The server is about to close every connection and stop. It does not say
 /// whether it comes back.
 pub const SERVER_STOPPING: &str = "_sh.uniji/server/stopping";

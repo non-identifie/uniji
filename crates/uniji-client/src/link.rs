@@ -19,6 +19,7 @@ use tokio::io::{
 };
 use tokio::net::UnixStream;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 pub(crate) type Sending<'a> = Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
@@ -68,6 +69,12 @@ pub trait LineSink: Send + fmt::Debug {
 pub trait LineSource: Send + fmt::Debug {
     /// The next line, or the close.
     fn next_incoming(&mut self) -> Receiving<'_>;
+
+    /// What the program carrying the link last said beside the protocol, while
+    /// the link is still open.
+    fn last_said(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The receiving end of a link, read line by line.
@@ -87,6 +94,10 @@ impl LineReader {
         self.source.next_incoming().await
     }
 
+    pub(crate) fn last_said(&self) -> Option<String> {
+        self.source.last_said()
+    }
+
     /// The next line; `None` when the link ended in order.
     ///
     /// # Errors
@@ -101,6 +112,70 @@ impl LineReader {
             } => Err(io::Error::other(reason)),
             Incoming::Refused { reason } => Err(io::Error::other(crate::Refused(reason))),
         }
+    }
+}
+
+/// An in-memory link: what is sent goes out on one channel, and what the other
+/// end sends arrives on another. Its close is the other end dropping its sender.
+#[derive(Debug)]
+pub struct ChannelLink {
+    outgoing: mpsc::UnboundedSender<String>,
+    incoming: mpsc::UnboundedReceiver<String>,
+}
+
+impl ChannelLink {
+    /// A link sending on `outgoing` and yielding what `incoming` receives.
+    pub fn new(
+        outgoing: mpsc::UnboundedSender<String>,
+        incoming: mpsc::UnboundedReceiver<String>,
+    ) -> Self {
+        Self { outgoing, incoming }
+    }
+
+    /// Two links joined to each other: what one sends, the other yields.
+    pub fn pair() -> (Self, Self) {
+        let (to_second, from_first) = mpsc::unbounded_channel();
+        let (to_first, from_second) = mpsc::unbounded_channel();
+        (
+            Self::new(to_second, from_second),
+            Self::new(to_first, from_first),
+        )
+    }
+}
+
+impl Link for ChannelLink {
+    fn split(self: Box<Self>) -> (Box<dyn LineSink>, Box<dyn LineSource>) {
+        (
+            Box::new(ChannelSink(self.outgoing)),
+            Box::new(ChannelSource(self.incoming)),
+        )
+    }
+}
+
+#[derive(Debug)]
+struct ChannelSink(mpsc::UnboundedSender<String>);
+
+impl LineSink for ChannelSink {
+    fn send_line<'a>(&'a mut self, line: &'a str) -> Sending<'a> {
+        let sent = self
+            .0
+            .send(line.to_string())
+            .map_err(|_| io::Error::other("the other end hung up"));
+        Box::pin(async move { sent })
+    }
+}
+
+#[derive(Debug)]
+struct ChannelSource(mpsc::UnboundedReceiver<String>);
+
+impl LineSource for ChannelSource {
+    fn next_incoming(&mut self) -> Receiving<'_> {
+        Box::pin(async move {
+            match self.0.recv().await {
+                Some(line) => Incoming::Line(line),
+                None => Incoming::Closed { reason: None },
+            }
+        })
     }
 }
 
@@ -178,6 +253,11 @@ impl ChildLink {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn last_said(&self) -> Option<String> {
+        held(&self.last_error)
+    }
+
     /// Reads the child exiting with `code` as the backend refusing this client,
     /// its last stderr line the refusal.
     #[must_use]
@@ -187,6 +267,13 @@ impl ChildLink {
             ..self
         }
     }
+}
+
+fn held(last_error: &Mutex<Option<String>>) -> Option<String> {
+    last_error
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 impl Link for ChildLink {
@@ -254,6 +341,10 @@ impl LineSource for ChildSource {
                 other => other,
             }
         })
+    }
+
+    fn last_said(&self) -> Option<String> {
+        held(&self.last_error)
     }
 }
 

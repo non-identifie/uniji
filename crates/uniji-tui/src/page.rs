@@ -7,9 +7,9 @@ use uniji_protocol::entry::EntryId;
 
 use crate::markdown::{self, Block};
 use crate::marks::Marks;
+use crate::rows::{Body, DiffLine, Kind, Marked, Name, Row, Slot};
 use crate::text::{Fill, Ink, Run, cells, fit, fit_middle, fit_runs, runs_cells, wrap};
 use crate::theme::Role;
-use crate::transcript::{Body, DiffLine, Kind, Marked, Name, Row, Slot};
 
 /// The widest a line of prose runs.
 pub(crate) const MEASURE: usize = 88;

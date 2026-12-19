@@ -265,14 +265,17 @@ pub struct ElicitationBody {
     /// The id of the call the elicitation belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
-    /// ACP's mode; only `form` is raised.
+    /// ACP's mode.
     #[serde(default)]
     pub mode: RaisedMode,
-    /// The agent's framing of the form.
+    /// The agent's framing of the form or the page.
     pub message: String,
-    /// What was asked.
-    #[serde(default)]
+    /// What was asked; absent in URL mode.
+    #[serde(default, skip_serializing_if = "crate::elicitation::asks_no_form")]
     pub requested_schema: ElicitationSchema,
+    /// The page the person was asked to open, in URL mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     /// The elicitation's `_meta`, as the agent sent it.
     #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Meta>,
@@ -285,6 +288,31 @@ pub struct ElicitationBody {
     /// When it ended; absent while pending.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_at: Option<u64>,
+}
+
+impl ElicitationBody {
+    /// A form asked at `requested_at` and not yet answered, with no `_meta`.
+    #[must_use]
+    pub fn form(
+        elicitation_id: ElicitationId,
+        tool_call_id: Option<String>,
+        message: String,
+        requested_schema: ElicitationSchema,
+        requested_at: u64,
+    ) -> Self {
+        Self {
+            elicitation_id,
+            tool_call_id,
+            mode: RaisedMode::Form,
+            message,
+            requested_schema,
+            url: None,
+            meta: None,
+            response: None,
+            requested_at,
+            decided_at: None,
+        }
+    }
 }
 
 /// Something the agent reported failing.
@@ -316,6 +344,9 @@ pub struct SessionFailure {
     /// What the agent offers a person, such as `login` or `retry`: an open vocabulary.
     #[serde(default)]
     pub actions: Vec<String>,
+    /// When the limit that refused the turn resets, in Unix epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
 }
 
 /// The `_sh.uniji/error` code of a failure the agent typed.
@@ -326,6 +357,10 @@ pub const CONTEXT_LOST: &str = "context_lost";
 
 /// The `_sh.uniji/error` code for a resume that recut a session's deleted worktree branch.
 pub const WORKTREE_RECUT: &str = "worktree_recut";
+
+/// The `_sh.uniji/error` code for a resume that rebuilt a session's worktree without its
+/// archived changes.
+pub const WORKTREE_UNRESTORED: &str = "worktree_unrestored";
 
 /// Closes the turn it carries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -686,14 +721,17 @@ fn push<T>(content: &mut MaybeUndefined<Vec<T>>, next: T) {
 }
 
 /// A patch to an entry's body: a null member clears it, an absent one keeps it,
-/// and `_meta` patches one key at a time the same way, as ACP's metadata patches do.
+/// and `_meta` patches one key at a time the same way, as ACP's metadata patches do,
+/// except a plan's, which an update replaces whole.
 /// Always carries the tag and the item's ACP id, as ACP's item updates do.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct BodyPatch(pub Map<String, Value>);
 
 impl BodyPatch {
-    /// The patch turning `held` into `next`; `None` when nothing changed.
+    /// The patch turning `held` into `next`, both the same item; `None` when nothing changed.
+    /// A patch never changes an item's id, so a change to an [`EntryBody::acp_id`] alone is
+    /// `None`; a plan's `planId`, nested in `plan`, diffs as a change `patch` refuses.
     #[must_use]
     pub fn between(held: &EntryBody, next: &EntryBody) -> Option<Self> {
         let (held, next_members) = (object(held), object(next));
@@ -1447,6 +1485,34 @@ mod tests {
     }
 
     #[test]
+    fn a_patch_never_changes_an_items_id() {
+        let call = |id: &str| {
+            body(
+                json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": "pending"}),
+            )
+        };
+        let (held, next) = (call("c1"), call("c2"));
+        assert_eq!(BodyPatch::between(&held, &next), None);
+        assert!(matches!(
+            held.clone().patch(&BodyPatch::whole(&next)),
+            Err(MutationRefused::IdMismatch)
+        ));
+
+        let plan = |id: &str| {
+            body(json!({
+                "sessionUpdate": "plan_update",
+                "plan": {"type": "items", "planId": id, "entries": []}
+            }))
+        };
+        let (held, next) = (plan("p1"), plan("p2"));
+        let diff = BodyPatch::between(&held, &next).expect("a nested id diffs");
+        assert!(matches!(
+            held.clone().patch(&diff),
+            Err(MutationRefused::IdMismatch)
+        ));
+    }
+
+    #[test]
     fn between_identical_bodies_is_none() {
         let call = body(
             json!({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "pending"}),
@@ -1520,11 +1586,18 @@ mod tests {
         let raw = json!({
             "sessionUpdate": "_sh.uniji/elicitation", "elicitationId": "elicitation-1",
             "mode": "form", "message": "Which?",
-            "requestedSchema": {"type": "object", "properties": {}},
+            "requestedSchema": {"type": "object", "properties": {"ok": {"type": "boolean"}}},
             "_meta": {"vendor": 1}, "requestedAt": 7
         });
         let body: EntryBody = serde_json::from_value(raw.clone()).expect("decodes");
         assert_eq!(wire(&body), raw);
+        let page = json!({
+            "sessionUpdate": "_sh.uniji/elicitation", "elicitationId": "elicitation-2",
+            "mode": "url", "message": "Sign in", "url": "https://example.com/device",
+            "requestedAt": 7
+        });
+        let body: EntryBody = serde_json::from_value(page.clone()).expect("decodes");
+        assert_eq!(wire(&body), page, "a page carries no form");
 
         let mut earlier = raw;
         let earlier_object = earlier.as_object_mut().expect("an object");

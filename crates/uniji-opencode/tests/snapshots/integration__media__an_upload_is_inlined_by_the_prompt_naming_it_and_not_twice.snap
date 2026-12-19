@@ -1,0 +1,17 @@
+---
+source: crates/uniji-opencode/tests/media.rs
+---
+[
+  [
+    "ses_1",
+    {
+      "text": "",
+      "files": [
+        {
+          "uri": "data:text/plain;base64,aGkh",
+          "name": "notes.txt"
+        }
+      ]
+    }
+  ]
+]

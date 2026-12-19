@@ -9,39 +9,56 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use uniji_protocol::entry::v2::ToolCallStatus;
 use uniji_protocol::entry::{EntryBody, TranscriptEntry, TurnIndex};
+use uniji_protocol::session::SessionInfoMeta;
 
 use crate::calls::{self, Around};
 use crate::capabilities::Capabilities;
+use crate::draw::overlay;
 use crate::marks::Marks;
+use crate::rows::{Level, duration, step_clock};
 use crate::text::fit;
 use crate::theme::Role;
 use crate::theme::Scheme;
-use crate::transcript::{Level, duration, step_clock};
 
 const WIDTH: u16 = 76;
-/// The least of the panes worth leaving beside the view on each side.
-const LEDGE: u16 = 6;
 const SEPARATOR: &str = " · ";
 const WAKES: &str = "Running until each one ends. The agent wakes when they report.";
 const NONE: &str = "Nothing runs in the background.";
 
 pub(crate) const HINTS: [(&str, &str); 2] = [("up/down", "scroll"), ("esc", "close")];
 
-/// Whether the server's `background` counts running work, and not only the
-/// paused calls it includes.
-pub(crate) fn counts_running(entries: &[TranscriptEntry], background: u32) -> bool {
-    let paused = entries
-        .iter()
-        .filter(|entry| {
-            matches!(&entry.body, EntryBody::ToolCallUpdate(call)
-                if !calls::is_notice(call)
-                    && call.status.value() == Some(&ToolCallStatus::Paused))
-        })
-        .count();
-    usize::try_from(background).unwrap_or(usize::MAX) > paused
+/// The server's `background` and the paused share of it it reports.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Counts {
+    pub(crate) live: u32,
+    pub(crate) paused: u32,
+}
+
+impl Counts {
+    pub(crate) fn of(meta: &SessionInfoMeta) -> Self {
+        Self {
+            live: meta.background.unwrap_or(0),
+            paused: meta.background_paused.unwrap_or(0),
+        }
+    }
+
+    pub(crate) fn running(self) -> u32 {
+        self.live.saturating_sub(self.paused)
+    }
+
+    /// `N running` and `N paused`, each only where it counts any.
+    pub(crate) fn words(self) -> Vec<String> {
+        [
+            (self.running() > 0).then(|| format!("{} running", self.running())),
+            (self.paused > 0).then(|| format!("{} paused", self.paused)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
 }
 
 /// One piece of background work, read from the call that started it.
@@ -69,27 +86,27 @@ enum Ended {
     Cancelled,
 }
 
-/// What the view lists of a session: the server's count, every call of a closed
+/// What the view lists of a session: the server's counts, every call of a closed
 /// turn that ran on past its turn's end, and every paused call.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Work {
-    pub(crate) background: u32,
+    pub(crate) counts: Counts,
     pub(crate) tasks: Vec<Task>,
 }
 
 impl Work {
     /// Running work first, in the order it started, then paused work, then
     /// finished work, the latest to finish first. A call left `in_progress`
-    /// runs only while the server counts more than the paused calls, a call
-    /// left `pending` never ran, and a finished call is listed only where it
-    /// moved after its turn's end.
-    pub(crate) fn of(entries: &[TranscriptEntry], background: u32) -> Self {
+    /// runs only while the server counts running work, a call left `pending`
+    /// never ran, and a finished call is listed only where it moved after its
+    /// turn's end.
+    pub(crate) fn of(entries: &[TranscriptEntry], counts: Counts) -> Self {
         let ends: HashMap<TurnIndex, u64> = entries
             .iter()
             .filter(|entry| matches!(entry.body, EntryBody::TurnEnd(_)))
             .map(|entry| (entry.turn, entry.recorded_at))
             .collect();
-        let counts_running = counts_running(entries, background);
+        let counts_running = counts.running() > 0;
         let terminals = HashMap::new();
         let around = Around {
             terminals: &terminals,
@@ -137,43 +154,25 @@ impl Work {
         running.extend(paused);
         running.extend(finished.into_iter().map(|(_, task)| task));
         Self {
-            background,
+            counts,
             tasks: running,
         }
     }
 
     /// Whether there is anything to list.
     pub(crate) fn is_empty(&self) -> bool {
-        self.background == 0 && self.tasks.is_empty()
+        self.counts.live == 0 && self.tasks.is_empty()
     }
 
-    /// The server's count less the paused calls it includes.
-    fn running(&self) -> u32 {
-        let paused = self
+    /// The server's counts as `N running` and `N paused`, then what has finished.
+    fn header(&self) -> String {
+        let finished = self
             .tasks
             .iter()
-            .filter(|task| task.state == State::Paused)
+            .filter(|task| matches!(task.state, State::Finished(..)))
             .count();
-        self.background
-            .saturating_sub(u32::try_from(paused).unwrap_or(u32::MAX))
-    }
-
-    /// `N running` from the server's count rather than the calls, then what is
-    /// paused and what has finished.
-    fn header(&self) -> String {
-        let count = |wanted: fn(&State) -> bool| {
-            self.tasks.iter().filter(|task| wanted(&task.state)).count()
-        };
-        let paused = count(|state| *state == State::Paused);
-        let finished = count(|state| matches!(state, State::Finished(..)));
-        let said: Vec<String> = [
-            (self.running() > 0).then(|| format!("{} running", self.running())),
-            (paused > 0).then(|| format!("{paused} paused")),
-            (finished > 0).then(|| format!("{finished} finished")),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        let mut said = self.counts.words();
+        said.extend((finished > 0).then(|| format!("{finished} finished")));
         if said.is_empty() {
             return NONE.to_string();
         }
@@ -182,7 +181,7 @@ impl Work {
 
     fn lines(&self, now: u64, width: usize, marks: Marks, colour: Scheme) -> Vec<Line<'static>> {
         let style = |role: Role| role.style(colour);
-        let header = if self.running() > 0 {
+        let header = if self.counts.running() > 0 {
             Role::Working
         } else {
             Role::Dim
@@ -208,7 +207,7 @@ impl Work {
                 Span::styled(word, style(role)),
             ]));
         }
-        if self.running() > 0 {
+        if self.counts.running() > 0 {
             if !self.tasks.is_empty() {
                 lines.push(Line::default());
             }
@@ -285,21 +284,7 @@ impl View {
         now: u64,
         capabilities: Capabilities,
     ) {
-        let width = if body.width < WIDTH + 2 * LEDGE {
-            body.width
-        } else {
-            WIDTH
-        };
-        let area = Rect {
-            x: body.x + (body.width - width) / 2,
-            y: body.y,
-            width,
-            height: body.height,
-        };
-        let block = Block::bordered().title(" Background work ");
-        let inner = block.inner(area);
-        frame.render_widget(Clear, area);
-        frame.render_widget(block, area);
+        let inner = overlay(frame, body, WIDTH, " Background work ");
 
         let lines = work.lines(
             now,
@@ -350,6 +335,10 @@ mod tests {
         )
     }
 
+    fn counts(live: u32, paused: u32) -> Counts {
+        Counts { live, paused }
+    }
+
     fn said(work: &Work, now: u64) -> Vec<String> {
         work.tasks
             .iter()
@@ -382,7 +371,7 @@ mod tests {
             turn_end(7, end),
         ];
         let now = START + 200 * SECOND;
-        let work = Work::of(&entries, 2);
+        let work = Work::of(&entries, counts(2, 1));
         assert_eq!(
             said(&work, now),
             [
@@ -401,10 +390,10 @@ mod tests {
             call(1, (START, 0), &json!({"status": "in_progress"})),
             turn_end(2, START + SECOND),
         ];
-        let work = Work::of(&entries, 0);
+        let work = Work::of(&entries, counts(0, 0));
         assert_eq!(work.tasks, []);
         assert!(work.is_empty());
-        assert_eq!(Work::of(&entries, 2).header(), "2 running");
+        assert_eq!(Work::of(&entries, counts(2, 0)).header(), "2 running");
     }
 
     #[test]
@@ -414,16 +403,26 @@ mod tests {
             call(2, (START, 0), &json!({"status": "paused"})),
             turn_end(3, START + SECOND),
         ];
-        let work = Work::of(&entries, 1);
+        let work = Work::of(&entries, counts(1, 1));
         assert_eq!(said(&work, START), ["task 2: shell · paused"]);
         assert_eq!(work.header(), "1 paused");
-        assert_eq!(Work::of(&entries, 0).header(), "1 paused");
+    }
+
+    #[test]
+    fn the_paused_share_is_the_servers_when_the_page_holds_no_paused_call() {
+        let entries = [
+            call(1, (START, 0), &json!({"status": "in_progress"})),
+            turn_end(2, START + SECOND),
+        ];
+        let work = Work::of(&entries, counts(1, 1));
+        assert_eq!(work.tasks, []);
+        assert_eq!(work.header(), "1 paused");
     }
 
     #[test]
     fn a_paused_call_of_a_live_turn_is_listed() {
         let live = [call(1, (START, 0), &json!({"status": "paused"}))];
-        let work = Work::of(&live, 1);
+        let work = Work::of(&live, counts(1, 1));
         assert_eq!(said(&work, START), ["task 1: shell · paused"]);
         assert_eq!(work.header(), "1 paused");
     }
@@ -431,7 +430,7 @@ mod tests {
     #[test]
     fn a_live_turn_and_a_notice_hold_no_background_work() {
         let live = [call(1, (START, 0), &json!({"status": "in_progress"}))];
-        assert_eq!(Work::of(&live, 1).tasks, []);
+        assert_eq!(Work::of(&live, counts(1, 0)).tasks, []);
 
         let notice = [
             call(
@@ -441,6 +440,6 @@ mod tests {
             ),
             turn_end(2, START + SECOND),
         ];
-        assert_eq!(Work::of(&notice, 0).tasks, []);
+        assert_eq!(Work::of(&notice, counts(0, 0)).tasks, []);
     }
 }

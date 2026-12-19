@@ -64,6 +64,7 @@ impl From<SessionUpdate> for FoldUpdate {
                 compaction_id: chunk.compaction_id.to_string(),
                 block: lift_v1(&chunk.content).ok(),
             },
+            SessionUpdate::CursorUpdate(_) | SessionUpdate::SessionRewound(_) => Self::Cursor,
             other => Self::Unmapped {
                 variant: update_variant(&other),
             },

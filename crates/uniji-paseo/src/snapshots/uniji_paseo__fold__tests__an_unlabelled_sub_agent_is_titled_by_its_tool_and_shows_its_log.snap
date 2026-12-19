@@ -1,0 +1,27 @@
+---
+source: crates/uniji-paseo/src/fold.rs
+---
+{
+  "sessionUpdate": "tool_call_update",
+  "toolCallId": "toolu_01Dk",
+  "name": "Task",
+  "title": "Task",
+  "kind": "think",
+  "status": "completed",
+  "content": [
+    {
+      "type": "content",
+      "content": {
+        "type": "text",
+        "text": "[Bash] git -C ~/src/agent-client-protocol log -1 --format='%h %ci'; ls -d ~/.cargo/registry/src/*/agent-client-protocol-schema-*; which claude-agent-acp codex-acp pi-...\n[Bash] fd -H -t d -d 6 'claude-agent-acp|claude-code-acp|codex-acp|pi-acp' ~/.bun ~/.npm ~/.local ~/src ~/.cache ~/Library/pnpm /opt/homebrew/lib/node_modules ~/.loca..."
+      }
+    }
+  ],
+  "_meta": {
+    "sh.uniji/toolCall": {
+      "source": {
+        "type": "agent"
+      }
+    }
+  }
+}

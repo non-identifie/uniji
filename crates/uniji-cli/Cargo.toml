@@ -17,6 +17,10 @@ include = ["src/**/*.rs", "tests/**/*.rs", "tests/fixtures/**/*.json", "schema/*
 name = "uniji_cli"
 path = "src/lib.rs"
 
+[features]
+# The daemon serves through an embedded OpenTunnel client when `opentunnel.on` is set.
+opentunnel = ["uniji-daemon/opentunnel"]
+
 [[test]]
 name = "integration"
 path = "tests/integration.rs"
@@ -27,6 +31,7 @@ uniji-protocol = { workspace = true }
 jiff = { workspace = true }
 semver = { workspace = true }
 uniji-client = { workspace = true }
+uniji-adapter-host = { workspace = true }
 uniji-daemon = { workspace = true }
 uniji-server = { workspace = true }
 uniji-tui = { workspace = true }

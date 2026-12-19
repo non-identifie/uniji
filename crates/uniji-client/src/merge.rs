@@ -3,9 +3,11 @@
 //! The rules are every client's: the list is loaded once any backend has answered
 //! and failed only when every one has; a session is named by its backend and its id, the
 //! declared order picking where two backends hold one id; a link that goes down
-//! keeps its rows as last known; and a capability is offered only on a backend
-//! that advertises it. A backend still being dialled holds back no other, and
-//! one whose dial fails is a down link from the start. A backend reached with
+//! keeps its rows as last known; and a capability is offered only where the server
+//! running a session's agent advertises it, a server a backend relays read from its
+//! own entry, whose rows are last known too while that entry is not `live`. A backend
+//! still being dialled holds back no other, and one whose dial fails is a down link
+//! from the start. A backend reached with
 //! a redial is dialled again on a backoff each time its link is lost, until a
 //! dial is [`Refused`], and reads its list and the open session
 //! afresh once it is back. The accounts every backend reports are merged too,
@@ -15,6 +17,7 @@
 //! session's backend for its transcript, and folds what the backend pushes
 //! into it.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
@@ -31,10 +34,13 @@ use tokio::time::Instant;
 
 use uniji_protocol::account::{Account, AccountListResponse};
 use uniji_protocol::active::{self, ActiveSessions};
+use uniji_protocol::backend::AdvertisedBackend;
 use uniji_protocol::entry::v2::AvailableCommand;
 use uniji_protocol::envelope::{Envelope, RequestId, ResponsePayload};
 use uniji_protocol::event::Event;
-use uniji_protocol::initialize::{AccountsRole, AgentCapabilitiesExt as _, InitializeResponse};
+use uniji_protocol::initialize::{
+    AccountsRole, AgentCapabilities, AgentCapabilitiesExt as _, InitializeResponse,
+};
 use uniji_protocol::notification::{
     ELICITATION_REQUESTED, ELICITATION_RESOLVED, PERMISSION_REQUESTED, PERMISSION_RESOLVED,
     SESSION_CHANGED, SESSION_DELETED, SESSION_TRANSCRIPT_REPLACED, SESSION_UPDATE,
@@ -55,7 +61,12 @@ use crate::daemon::Connection;
 use crate::link::{Incoming, LineReader};
 use crate::questions::{self, Questions};
 use crate::transcript::Transcript;
-use crate::{DaemonWriter, Refused};
+use crate::{DaemonWriter, Refused, stamp::stamp_of};
+
+mod relayed;
+
+pub use relayed::Missing;
+use relayed::relayed_by;
 
 /// A backend's name, as `[servers]` declares it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -177,9 +188,9 @@ pub enum Capability {
     Rewind,
     /// `session/fork`, from the session's `capabilities`.
     Fork,
-    /// `session/delete`, from `initialize`'s `session` capabilities.
+    /// `session/delete`, from the `session` capabilities of the server running its agent.
     Delete,
-    /// `session/archive`, from `initialize`'s `session` capabilities.
+    /// `session/archive`, from the `session` capabilities of the server running its agent.
     Archive,
 }
 
@@ -281,6 +292,10 @@ struct Open {
     /// This link already asked to resume the session, so a list landing later does not ask
     /// again, whatever the answer was.
     resume_asked: bool,
+    /// The resume this open asked, until it is answered: only its refusal fails the open.
+    resuming: Option<RequestId>,
+    /// The server refused this open's resume, so an open asked after it is not sent.
+    resume_refused: bool,
 }
 
 impl Open {
@@ -298,6 +313,8 @@ impl Open {
             commands: Vec::new(),
             early_commands: None,
             resume_asked: false,
+            resuming: None,
+            resume_refused: false,
         }
     }
 
@@ -310,6 +327,8 @@ impl Open {
         self.commands.clear();
         self.early_commands = None;
         self.resume_asked = false;
+        self.resuming = None;
+        self.resume_refused = false;
     }
 }
 
@@ -333,6 +352,10 @@ enum Listing {
 struct Backend {
     id: BackendId,
     initialized: Option<InitializeResponse>,
+    /// The servers `initialized` lists after itself, as `_sh.uniji/backend/changed` last moved them.
+    relayed: Vec<AdvertisedBackend>,
+    /// Each agent run by one of `relayed`, by name, with that server's id.
+    relayed_agents: HashMap<String, String>,
     listing: Listing,
     link: LinkState,
     rows: Vec<SessionInfo>,
@@ -342,9 +365,19 @@ struct Backend {
     waiting: HashMap<RequestId, oneshot::Sender<ResponsePayload>>,
     /// The `session/set_config_option` requests waiting, by the session each names.
     option_sets: HashMap<RequestId, SessionId>,
+    /// What answering each waiting request does to `active`, applied as its answer is
+    /// read so an answer from a link since lost never reaches the next one's.
+    settles: HashMap<RequestId, Settle>,
     open: Option<Open>,
     /// The sessions a session-scoped request may name on the live link.
     active: ActiveSessions,
+}
+
+/// A request whose answer may change which sessions are active on the link.
+#[derive(Debug)]
+struct Settle {
+    method: &'static str,
+    named: Option<String>,
 }
 
 /// An account, and when it first arrived from any backend, which orders the merged set.
@@ -402,6 +435,7 @@ impl Backend {
     /// Takes a new link's handshake. An account held from the last link stays until
     /// this one lists its own.
     fn relinked(&mut self, initialized: InitializeResponse) {
+        (self.relayed, self.relayed_agents) = relayed_by(&initialized);
         self.initialized = Some(initialized);
         self.link = LinkState::Live;
         self.active = ActiveSessions::default();
@@ -428,9 +462,8 @@ impl Backend {
     fn offers(&self, row: &SessionInfo, capability: Capability) -> bool {
         let turn = &row.uniji.capabilities;
         let session = self
-            .initialized
-            .as_ref()
-            .map(|initialized| initialized.capabilities.session_capabilities());
+            .served(&row.uniji.adapter)
+            .map(|served| served.session_capabilities());
         match capability {
             Capability::Cancel => turn.cancel.is_some(),
             Capability::Steer => turn.steer.is_some(),
@@ -615,6 +648,7 @@ impl Backend {
         self.stale |= to.is_down();
         self.waiting.clear();
         self.option_sets.clear();
+        self.settles.clear();
         self.active = ActiveSessions::default();
         if let Some(open) = &mut self.open {
             open.forget();
@@ -652,6 +686,32 @@ impl Backend {
     fn open_to_resume(&self) -> Option<SessionId> {
         let open = self.open.as_ref().filter(|open| !open.resume_asked)?;
         self.resumes(&open.session).then(|| open.session.clone())
+    }
+
+    /// Takes the answer to request `id`, which may change which sessions are active. A refused
+    /// resume the open session asked for fails it, since its updates would never arrive.
+    /// Returns whether what a client reads changed.
+    fn settle(&mut self, id: &RequestId, settle: &Settle, payload: &ResponsePayload) -> bool {
+        if let ResponsePayload::Result(result) = payload {
+            self.active
+                .settle(settle.method, settle.named.as_deref(), Some(result));
+        }
+        let Some(open) = self
+            .open
+            .as_mut()
+            .filter(|open| open.resuming.as_ref() == Some(id))
+        else {
+            return false;
+        };
+        open.resuming = None;
+        let ResponsePayload::Error(error) = payload else {
+            return false;
+        };
+        open.forget();
+        open.resume_asked = true;
+        open.resume_refused = true;
+        open.state = Opened::Failed(format!("the server refused to resume the session: {error}"));
+        true
     }
 
     /// Readies the open session to be asked for again on a new link: a read
@@ -755,9 +815,13 @@ impl Merge {
                     ),
                     Err(dial) => (None, LinkState::Connecting, None, Lines::Dialled(dial)),
                 };
+                let (relayed, relayed_agents) =
+                    initialized.as_ref().map(relayed_by).unwrap_or_default();
                 let backend = Backend {
                     id,
                     initialized,
+                    relayed,
+                    relayed_agents,
                     listing: Listing::Pending,
                     link,
                     rows: Vec::new(),
@@ -765,6 +829,7 @@ impl Merge {
                     accounts: Vec::new(),
                     waiting: HashMap::new(),
                     option_sets: HashMap::new(),
+                    settles: HashMap::new(),
                     open: None,
                     active: ActiveSessions::default(),
                 };
@@ -843,17 +908,24 @@ impl Merge {
             .map(|held| held.link.clone())
     }
 
-    /// The backends whose link is down, reconnecting or not, in declared order.
-    pub fn down(&self) -> Vec<BackendId> {
-        self.lock()
-            .iter()
-            .filter(|backend| backend.link.is_down())
-            .map(|backend| backend.id.clone())
-            .collect()
+    /// The backends whose link is down, reconnecting or not, in declared order, each live one
+    /// followed by the servers it relays that are not `live`, in its order.
+    pub fn down(&self) -> Vec<Missing> {
+        self.lock().iter().flat_map(Backend::missing).collect()
     }
 
-    /// Whether `capability` may be offered on `session`: its backend
-    /// advertises it, and lists the session.
+    /// What the server running `agent` on `backend` serves, as [`Capability`] reads it: a
+    /// relayed server's from its entry, the connection's otherwise. `None` for a backend this
+    /// merge does not hold, or has not reached yet.
+    pub fn served(&self, backend: &BackendId, agent: &str) -> Option<AgentCapabilities> {
+        self.lock()
+            .iter()
+            .find(|held| held.id == *backend)
+            .and_then(|held| held.served(agent).map(Cow::into_owned))
+    }
+
+    /// Whether `capability` may be offered on `session`: the server running its agent
+    /// advertises it, and its backend lists the session.
     pub fn offers(&self, session: &SessionKey, capability: Capability) -> bool {
         self.lock()
             .iter()
@@ -1160,14 +1232,13 @@ fn merged(backends: &[&Backend]) -> Vec<MergedSession> {
     backends
         .iter()
         .flat_map(|backend| {
-            let last_known = backend.stale;
             backend.rows.iter().map(move |row| MergedSession {
                 key: SessionKey {
                     backend: backend.id.clone(),
                     id: row.id.clone(),
                 },
                 info: row.clone(),
-                last_known,
+                last_known: backend.last_known(row),
             })
         })
         .collect()
@@ -1285,11 +1356,13 @@ async fn ask_to_open(
         return;
     };
     if resumes {
-        resume(&shared, &notify, at, writer, &session).await;
+        resume(&shared, at, writer, &session).await;
     }
     let id = writer.next_id();
     let wanted = with_backend(&shared, at, |held| match &mut held.open {
-        Some(open) if open.session == session && held.link == LinkState::Live => {
+        Some(open)
+            if open.session == session && held.link == LinkState::Live && !open.resume_refused =>
+        {
             open.awaited = Some(id.clone());
             true
         }
@@ -1320,36 +1393,25 @@ async fn ask_to_open(
 }
 
 /// Sends `session/resume` for the open `session`, so its updates reach the link from here on;
-/// the answer settles it active without the reader waiting on it.
-async fn resume(
-    shared: &Shared,
-    notify: &Arc<watch::Sender<u64>>,
-    at: usize,
-    writer: &mut DaemonWriter,
-    session: &str,
-) {
+/// the reader settles it active, or fails the open, as it takes the answer.
+async fn resume(shared: &Shared, at: usize, writer: &mut DaemonWriter, session: &str) {
     let id = writer.next_id();
-    let (sent, answered) = oneshot::channel();
-    with_backend(shared, at, |held| held.waiting.insert(id.clone(), sent));
+    with_backend(shared, at, |held| {
+        if let Some(open) = held.open.as_mut().filter(|open| open.session == session) {
+            open.resuming = Some(id.clone());
+        }
+        held.settles.insert(
+            id.clone(),
+            Settle {
+                method: uniji_protocol::method::RESUME,
+                named: Some(session.to_owned()),
+            },
+        )
+    });
     let request = ClientRequest::Resume(ResumeSessionRequest::of(session));
     if writer.send(request).await.is_err() {
-        with_backend(shared, at, |held| held.waiting.remove(&id));
-        return;
+        with_backend(shared, at, |held| held.settles.remove(&id));
     }
-    let shared = Arc::clone(shared);
-    let notify = Arc::clone(notify);
-    let session = session.to_owned();
-    tokio::spawn(async move {
-        if let Ok(ResponsePayload::Result(result)) = answered.await {
-            update(&shared, &notify, at, &|held| {
-                held.active.settle(
-                    uniji_protocol::method::RESUME,
-                    Some(&session),
-                    Some(&result),
-                );
-            });
-        }
-    });
 }
 
 /// What a reader needs to read the open session's part of its link.
@@ -1468,6 +1530,22 @@ struct Lost {
     refused: bool,
     listed: bool,
     announced: Option<Instant>,
+}
+
+impl Lost {
+    fn new(
+        reason: Option<String>,
+        refused: bool,
+        listed: bool,
+        announced: Option<Instant>,
+    ) -> Self {
+        Self {
+            reason,
+            refused,
+            listed,
+            announced,
+        }
+    }
 }
 
 /// A restart a backend announced, whose link a task moves on as it goes unanswered.
@@ -1620,8 +1698,10 @@ impl Reader {
             };
             match incoming {
                 Incoming::Line(line) => {
-                    let Some(envelope) = self.unasked(&mut questions, &line).await else {
-                        continue;
+                    let envelope = match self.unasked(&mut questions, &line).await {
+                        Ok(Some(envelope)) => envelope,
+                        Ok(None) => continue,
+                        Err(reason) => return Lost::new(Some(reason), false, listed, announced),
                     };
                     let open = OpenReader {
                         shared: &self.shared,
@@ -1647,42 +1727,46 @@ impl Reader {
                         }
                         Some(Read::Account(change)) => self.account(&change),
                         Some(Read::Stopping) => announced = Some(Instant::now()),
+                        Some(Read::BackendChanged(changed)) => {
+                            self.update(&|backend| backend.backend_changed(&changed));
+                        }
                         None => {}
                     }
                 }
                 Incoming::Closed { reason } => {
-                    return Lost {
-                        reason,
-                        refused: false,
-                        listed,
-                        announced,
-                    };
+                    return Lost::new(reason, false, listed, announced);
                 }
                 Incoming::Refused { reason } => {
-                    return Lost {
-                        reason: Some(reason),
-                        refused: true,
-                        listed,
-                        announced: None,
-                    };
+                    return Lost::new(Some(reason), true, listed, None);
                 }
             }
         }
     }
 
     /// The envelope `line` carries, unless it is a request from the server or a withdrawal of
-    /// one, which is answered here when it owes a reply.
-    async fn unasked(&self, questions: &mut Questions, line: &str) -> Option<Envelope> {
-        let envelope = serde_json::from_str::<Envelope>(line).ok()?;
+    /// one, which is answered here when it owes a reply. A reply that cannot be written
+    /// ends the link and closes its writer, so the server is not left waiting on it.
+    async fn unasked(
+        &self,
+        questions: &mut Questions,
+        line: &str,
+    ) -> Result<Option<Envelope>, String> {
+        let Ok(envelope) = serde_json::from_str::<Envelope>(line) else {
+            return Ok(None);
+        };
         match questions.heard(&envelope) {
             questions::Heard::Reply(reply) => {
-                if let Some(writer) = self.writer.lock().await.as_mut() {
-                    let _ = writer.reply(&reply).await;
+                let mut writer = self.writer.lock().await;
+                if let Some(held) = writer.as_mut()
+                    && let Err(error) = held.reply(&reply).await
+                {
+                    *writer = None;
+                    return Err(format!("a reply to the server was not sent: {error:#}"));
                 }
-                None
+                Ok(None)
             }
-            questions::Heard::Held => None,
-            _ => Some(envelope),
+            questions::Heard::Held => Ok(None),
+            _ => Ok(Some(envelope)),
         }
     }
 
@@ -1841,14 +1925,13 @@ impl Link<'_> {
             backend,
         } = *self;
         let method = request.method();
-        let named = if active::changes_activity(method) {
-            request
+        let settle = active::changes_activity(method).then(|| Settle {
+            method,
+            named: request
                 .params()
                 .ok()
-                .and_then(|params| active::named(&params).map(str::to_owned))
-        } else {
-            None
-        };
+                .and_then(|params| active::named(&params).map(str::to_owned)),
+        });
         let sets_options = match &request {
             ClientRequest::SetConfigOption(set) => Some(set.session_id.0.to_string()),
             _ => None,
@@ -1867,6 +1950,9 @@ impl Link<'_> {
                     if let Some(session) = sets_options {
                         held.option_sets.insert(id.clone(), session);
                     }
+                    if let Some(settle) = settle {
+                        held.settles.insert(id.clone(), settle);
+                    }
                 }
                 live
             });
@@ -1877,18 +1963,14 @@ impl Link<'_> {
                 with_backend(shared, at, |held| {
                     held.waiting.remove(&id);
                     held.option_sets.remove(&id);
+                    held.settles.remove(&id);
                 });
                 return Err(error);
             }
             answered
         };
         match answered.await {
-            Ok(ResponsePayload::Result(result)) => {
-                with_backend(shared, at, |held| {
-                    held.active.settle(method, named.as_deref(), Some(&result));
-                });
-                Ok(result)
-            }
+            Ok(ResponsePayload::Result(result)) => Ok(result),
             Ok(ResponsePayload::Error(error)) => Err(Refusal {
                 code: error.code,
                 reason: error.reason().map(str::to_string),
@@ -1914,17 +1996,20 @@ fn with_backend<T>(
 }
 
 /// Hands an answer to the request waiting on `id`; an answer nothing waits on
-/// is dropped. A set's options are taken as the answer is read, so a set pushed
-/// after it on the link replaces it. Returns whether the open session's options
-/// changed.
+/// is dropped. A set's options, and what the answer does to the active sessions,
+/// are taken as the answer is read, so a set pushed after it on the link replaces
+/// it. Returns whether what a client reads of the open session changed.
 fn answer(shared: &Shared, at: usize, id: &RequestId, payload: ResponsePayload) -> bool {
     let (waiting, changed) = with_backend(shared, at, |held| {
-        let changed = match (held.option_sets.remove(id), &payload) {
+        let mut changed = match (held.option_sets.remove(id), &payload) {
             (Some(session), ResponsePayload::Result(result)) => {
                 held.fold_options(&session, None, read_options(result))
             }
             _ => false,
         };
+        if let Some(settle) = held.settles.remove(id) {
+            changed |= held.settle(id, &settle, &payload);
+        }
         (held.waiting.remove(id), changed)
     })
     .unwrap_or_default();
@@ -1941,6 +2026,7 @@ enum Read {
     Pushed(Push),
     Account(AccountChange),
     Stopping,
+    BackendChanged(Box<AdvertisedBackend>),
 }
 
 #[derive(Debug)]
@@ -1995,7 +2081,7 @@ fn read_account_change(
     params: &Value,
     ordering: &mut Ordering,
 ) -> Option<Read> {
-    let SeqMeta { seq, topic } = SeqMeta::of(params)?;
+    let SeqMeta { seq, topic } = stamp_of(params)?;
     if topic.parse() != Ok(Topic::Accounts) {
         return None;
     }
@@ -2119,9 +2205,12 @@ fn read_envelope(envelope: Envelope, asked: &Asked, ordering: &mut Ordering) -> 
                     return read_account_change(change, &params, ordering);
                 }
                 Some(Ok(Event::ServerStopping(_))) => return Some(Read::Stopping),
+                Some(Ok(Event::BackendChanged(changed))) => {
+                    return Some(Read::BackendChanged(Box::new(changed.backend)));
+                }
                 _ => {}
             }
-            let seq = SeqMeta::of(&params)?.seq;
+            let seq = stamp_of(&params)?.seq;
             let push = match method.as_str() {
                 SESSION_CHANGED => Push::Changed(Box::new(
                     serde_json::from_value::<SessionChangedNotification>(params)
@@ -2188,6 +2277,15 @@ fn apply(rows: &mut Vec<SessionInfo>, active: &ActiveSessions, push: &Push) {
 }
 
 #[cfg(test)]
+mod answer_tests;
+
+#[cfg(test)]
+mod ledger_tests;
+
+#[cfg(test)]
+mod relay_tests;
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
@@ -2202,7 +2300,7 @@ mod tests {
     use crate::link::{LineSink, LineSource, Receiving, Sending};
     use crate::{LineReader, WebSocketLink, handshake};
 
-    const SETTLE: Duration = Duration::from_secs(10);
+    pub(super) const SETTLE: Duration = Duration::from_secs(10);
 
     async fn connect(daemon: &WebSocketDaemon) -> Connection {
         let link = WebSocketLink::connect(&daemon.address(), None)
@@ -2299,7 +2397,7 @@ mod tests {
         )
     }
 
-    async fn settle(merge: &mut Merge, reached: impl Fn(&Merge) -> bool) {
+    pub(super) async fn settle(merge: &mut Merge, reached: impl Fn(&Merge) -> bool) {
         tokio::time::timeout(SETTLE, async {
             while !reached(merge) {
                 merge.changed().await;
@@ -2322,18 +2420,26 @@ mod tests {
         }
     }
 
-    fn is_loaded(merge: &Merge) -> bool {
+    pub(super) fn down_ids(merge: &Merge) -> Vec<BackendId> {
+        merge
+            .down()
+            .into_iter()
+            .map(|missing| missing.backend)
+            .collect()
+    }
+
+    pub(super) fn is_loaded(merge: &Merge) -> bool {
         matches!(merge.list(), ListState::Loaded(_))
     }
 
-    fn key(backend: &str, id: &str) -> SessionKey {
+    pub(super) fn key(backend: &str, id: &str) -> SessionKey {
         SessionKey {
             backend: backend.into(),
             id: id.to_string(),
         }
     }
 
-    fn row(status: &str) -> SessionInfo {
+    pub(super) fn row(status: &str) -> SessionInfo {
         serde_json::from_value(serde_json::json!({
             "sessionId": "s",
             "title": "Session",
@@ -2348,7 +2454,7 @@ mod tests {
         .expect("a row decodes")
     }
 
-    fn pushed(ordering: &mut Ordering, method: &str, params: &Value) -> Option<Read> {
+    pub(super) fn pushed(ordering: &mut Ordering, method: &str, params: &Value) -> Option<Read> {
         let envelope = Envelope::notification(method, params.clone());
         let asked = Asked {
             sessions: RequestId::Number(1),
@@ -2390,6 +2496,8 @@ mod tests {
         let mut backend = Backend {
             id: "local".into(),
             initialized: None,
+            relayed: Vec::new(),
+            relayed_agents: HashMap::new(),
             listing: Listing::Loaded,
             link: LinkState::Live,
             rows: Vec::new(),
@@ -2397,6 +2505,7 @@ mod tests {
             accounts: Vec::new(),
             waiting: HashMap::new(),
             option_sets: HashMap::new(),
+            settles: HashMap::new(),
             open: Some(Open::of("s".to_string(), Opened::Loaded(Arc::new(read)))),
             active: ActiveSessions::default(),
         };
@@ -2435,6 +2544,8 @@ mod tests {
         Backend {
             id: "local".into(),
             initialized: None,
+            relayed: Vec::new(),
+            relayed_agents: HashMap::new(),
             listing: Listing::Loaded,
             link: LinkState::Live,
             rows: Vec::new(),
@@ -2442,6 +2553,7 @@ mod tests {
             accounts: Vec::new(),
             waiting: HashMap::new(),
             option_sets: HashMap::new(),
+            settles: HashMap::new(),
             open: Some(Open::of("s".to_string(), Opened::Loaded(Arc::new(read)))),
             active: ActiveSessions::default(),
         }
@@ -2641,7 +2753,7 @@ mod tests {
             vec![key("answering", &id)],
         );
         assert!(!rows[0].last_known);
-        assert_eq!(merge.down(), Vec::<BackendId>::new());
+        assert_eq!(down_ids(&merge), Vec::<BackendId>::new());
     }
 
     #[tokio::test]
@@ -2665,7 +2777,7 @@ mod tests {
 
         assert_eq!(merge.link(&"late".into()), Some(LinkState::Connecting));
         assert_eq!(
-            merge.down(),
+            down_ids(&merge),
             Vec::<BackendId>::new(),
             "a first dial is silent"
         );
@@ -2719,7 +2831,7 @@ mod tests {
             ),
         ]);
         settle(&mut merge, |merge| {
-            is_loaded(merge) && merge.down() == vec!["unreached".into()]
+            is_loaded(merge) && down_ids(merge) == vec!["unreached".into()]
         })
         .await;
         assert_eq!(
@@ -2760,7 +2872,10 @@ mod tests {
             ("failing".into(), failing_link),
             ("stalling".into(), held),
         ]);
-        settle(&mut merge, |merge| merge.down() == vec!["failing".into()]).await;
+        settle(&mut merge, |merge| {
+            down_ids(merge) == vec!["failing".into()]
+        })
+        .await;
         assert_eq!(merge.list(), ListState::Loading);
 
         stalling_tap.send_replace(Flow::Cut);
@@ -2769,7 +2884,7 @@ mod tests {
         })
         .await;
         assert_eq!(
-            merge.down(),
+            down_ids(&merge),
             vec![BackendId::from("failing"), "stalling".into()]
         );
     }
@@ -2827,7 +2942,10 @@ mod tests {
         .await;
 
         leaving_tap.send_replace(Flow::Cut);
-        settle(&mut merge, |merge| merge.down() == vec!["leaving".into()]).await;
+        settle(&mut merge, |merge| {
+            down_ids(merge) == vec!["leaving".into()]
+        })
+        .await;
 
         assert!(matches!(
             merge.link(&"leaving".into()),
@@ -3082,7 +3200,7 @@ mod tests {
         settle(&mut merge, |merge| said(merge) == turn).await;
 
         tap.send_replace(Flow::Cut);
-        settle(&mut merge, |merge| merge.down() == vec!["local".into()]).await;
+        settle(&mut merge, |merge| down_ids(merge) == vec!["local".into()]).await;
         assert_eq!(said(&merge), turn, "the transcript is kept as last read");
 
         merge.open(Some(&key("local", &id)));
@@ -3152,7 +3270,7 @@ mod tests {
         );
 
         other_tap.send_replace(Flow::Cut);
-        settle(&mut merge, |merge| merge.down() == vec!["other".into()]).await;
+        settle(&mut merge, |merge| down_ids(merge) == vec!["other".into()]).await;
         let down = merge
             .request(&"other".into(), new_session())
             .await
@@ -3189,7 +3307,7 @@ mod tests {
             });
 
         tap.send_replace(Flow::Cut);
-        settle(&mut merge, |merge| merge.down() == vec!["one".into()]).await;
+        settle(&mut merge, |merge| down_ids(merge) == vec!["one".into()]).await;
         let down = merge
             .cancel(&"one".into(), cancel())
             .await
@@ -3243,7 +3361,7 @@ mod tests {
         drop(tap);
     }
 
-    fn account(id: &str, provider: &str, observed_at: u64) -> Account {
+    pub(super) fn account(id: &str, provider: &str, observed_at: u64) -> Account {
         serde_json::from_value(serde_json::json!({
             "accountId": id, "provider": provider, "providerName": provider,
             "agents": [provider],
@@ -3253,14 +3371,14 @@ mod tests {
         .expect("an account decodes")
     }
 
-    fn ids(accounts: &[Account]) -> Vec<(&str, u64)> {
+    pub(super) fn ids(accounts: &[Account]) -> Vec<(&str, u64)> {
         accounts
             .iter()
             .map(|account| (account.account_id.as_str(), account.observed_at))
             .collect()
     }
 
-    fn reporting(accounts: Option<Value>) -> Backend {
+    pub(super) fn reporting(accounts: Option<Value>) -> Backend {
         let mut capabilities = AgentCapabilities::new();
         if let Some(accounts) = accounts {
             capabilities.declare(uniji_protocol::meta::key::ACCOUNTS, accounts);
@@ -3275,6 +3393,8 @@ mod tests {
         Backend {
             id: "local".into(),
             initialized: Some(initialized),
+            relayed: Vec::new(),
+            relayed_agents: HashMap::new(),
             listing: Listing::Loaded,
             link: LinkState::Live,
             rows: Vec::new(),
@@ -3282,134 +3402,10 @@ mod tests {
             accounts: Vec::new(),
             waiting: HashMap::new(),
             option_sets: HashMap::new(),
+            settles: HashMap::new(),
             open: None,
             active: ActiveSessions::default(),
         }
-    }
-
-    #[test]
-    fn an_account_update_replaces_the_account_whole_and_a_removal_drops_it() {
-        let mut ordering = Ordering {
-            accounts: Some(0),
-            ..Ordering::default()
-        };
-        let mut backend = reporting(Some(serde_json::json!({})));
-        let mut heard = |method: &str, params: Value| {
-            let Some(Read::Account(change)) = pushed(&mut ordering, method, &params) else {
-                panic!("{method} is read as an account change");
-            };
-            backend.account(&change, 0);
-            backend
-                .accounts
-                .iter()
-                .map(|held| (held.account.account_id.clone(), held.account.observed_at))
-                .collect::<Vec<_>>()
-        };
-        let mut seq = 0;
-        let mut next = |mut params: Value| {
-            seq += 1;
-            params["_meta"] =
-                serde_json::json!({"sh.uniji/seq": {"seq": seq, "topic": "accounts"}});
-            params
-        };
-        let mut update = |account: Account| next(serde_json::json!({ "account": account }));
-        let owned = |held: &[(&str, u64)]| {
-            held.iter()
-                .map(|(id, at)| ((*id).to_string(), *at))
-                .collect::<Vec<_>>()
-        };
-
-        let first = heard(
-            uniji_protocol::notification::ACCOUNT_CHANGED,
-            update(account("a", "claude", 1)),
-        );
-        assert_eq!(first, owned(&[("a", 1)]));
-        heard(
-            uniji_protocol::notification::ACCOUNT_CHANGED,
-            update(account("b", "codex", 1)),
-        );
-        let replaced = heard(
-            uniji_protocol::notification::ACCOUNT_CHANGED,
-            update(account("a", "claude", 2)),
-        );
-        assert_eq!(replaced, owned(&[("a", 2), ("b", 1)]), "it keeps its place");
-        let removed = heard(
-            uniji_protocol::notification::ACCOUNT_REMOVED,
-            serde_json::json!({"accountId": "a",
-                "_meta": {"sh.uniji/seq": {"seq": 4, "topic": "accounts"}}}),
-        );
-        assert_eq!(removed, owned(&[("b", 1)]));
-    }
-
-    #[test]
-    fn an_account_from_a_backend_that_does_not_advertise_them_is_dropped() {
-        let mut backend = reporting(None);
-        backend.account(
-            &AccountChange::Updated(Box::new(account("a", "claude", 1))),
-            0,
-        );
-        assert!(backend.accounts.is_empty());
-        assert_eq!(backend.reads_for_others(), None);
-
-        let usage = reporting(Some(serde_json::json!({"role": "usage"})));
-        assert_eq!(usage.reads_for_others(), Some(true));
-        let unknown_role = reporting(Some(serde_json::json!({"role": "forecast"})));
-        assert_eq!(unknown_role.reads_for_others(), Some(false));
-    }
-
-    fn arrived(at: u64, account: Account) -> Heard {
-        Heard {
-            arrived: at,
-            account,
-        }
-    }
-
-    #[test]
-    fn two_readings_of_one_account_keep_the_newer() {
-        let older = [
-            arrived(0, account("a", "claude", 1)),
-            arrived(1, account("b", "codex", 5)),
-        ];
-        let newer = [
-            arrived(2, account("a", "claude", 3)),
-            arrived(3, account("b", "codex", 4)),
-        ];
-        let merged = ledger(&[(false, &older), (false, &newer)]);
-        assert_eq!(ids(&merged), [("a", 3), ("b", 5)]);
-    }
-
-    #[test]
-    fn a_usage_servers_account_yields_to_a_backends_own_for_its_provider() {
-        let own = [arrived(2, account("claude:other", "claude", 1))];
-        let read_for_others = [
-            arrived(0, account("claude:openusage", "claude", 9)),
-            arrived(1, account("codex:openusage", "codex", 9)),
-        ];
-        let merged = ledger(&[(true, &read_for_others), (false, &own)]);
-        assert_eq!(ids(&merged), [("codex:openusage", 9), ("claude:other", 1)]);
-        assert_eq!(ledger(&[(false, &[])]), []);
-    }
-
-    #[test]
-    fn accounts_keep_the_order_they_arrived_in_across_backends() {
-        let first = [arrived(1, account("late", "claude", 1))];
-        let second = [arrived(0, account("early", "codex", 1))];
-        let merged = ledger(&[(false, &first), (false, &second)]);
-        assert_eq!(ids(&merged), [("early", 1), ("late", 1)]);
-
-        let mut backend = reporting(Some(serde_json::json!({})));
-        backend.account(
-            &AccountChange::Updated(Box::new(account("a", "claude", 1))),
-            4,
-        );
-        backend.account(
-            &AccountChange::Updated(Box::new(account("a", "claude", 2))),
-            9,
-        );
-        assert_eq!(
-            backend.accounts[0].arrived, 4,
-            "a replaced account keeps its place"
-        );
     }
 
     /// A redial to `daemon` that fails while `flow` is cut, and whose links
@@ -3474,7 +3470,7 @@ mod tests {
             rows[0].last_known,
             "a lost link's rows are what was last known"
         );
-        assert_eq!(merge.down(), vec![BackendId::from("desk")]);
+        assert_eq!(down_ids(&merge), vec![BackendId::from("desk")]);
         assert!(
             matches!(merge.opened(), Some((_, Opened::Loaded(_)))),
             "the open transcript stays as last read"
@@ -3524,7 +3520,7 @@ mod tests {
         assert_eq!(dials.load(Counted::Relaxed), 1);
     }
 
-    const AT_ONCE: Duration = Duration::from_millis(50);
+    pub(super) const AT_ONCE: Duration = Duration::from_millis(50);
 
     /// The server's end of an in-memory link, which lists no session when asked, and
     /// answers nothing for its accounts.
@@ -3555,7 +3551,7 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct Scripted(mpsc::UnboundedReceiver<Incoming>);
+    pub(super) struct Scripted(pub(super) mpsc::UnboundedReceiver<Incoming>);
 
     impl LineSource for Scripted {
         fn next_incoming(&mut self) -> Receiving<'_> {
@@ -3602,80 +3598,6 @@ mod tests {
             }
             Box::pin(async { Ok(()) })
         }
-    }
-
-    /// The server's end of an in-memory link that lists no session and keeps every reply the
-    /// client sends it.
-    #[derive(Debug)]
-    struct Replied {
-        link: mpsc::UnboundedSender<Incoming>,
-        replies: Arc<Mutex<Vec<Value>>>,
-    }
-
-    impl LineSink for Replied {
-        fn send_line<'a>(&'a mut self, line: &'a str) -> Sending<'a> {
-            match serde_json::from_str(line) {
-                Ok(Envelope::Request { id, method, .. })
-                    if method == uniji_protocol::method::LIST_SESSIONS =>
-                {
-                    let listed = Envelope::result(
-                        id,
-                        serde_json::to_value(ListSessionsResponse::new(Vec::new(), 1))
-                            .expect("encodes"),
-                    );
-                    let _ = self.link.send(Incoming::Line(
-                        serde_json::to_string(&listed).expect("encodes"),
-                    ));
-                }
-                Ok(Envelope::Response { .. }) => {
-                    let reply = serde_json::from_str(line).expect("json");
-                    self.replies.lock().expect("not poisoned").push(reply);
-                }
-                _ => {}
-            }
-            Box::pin(async { Ok(()) })
-        }
-    }
-
-    /// `docs/protocol/permissions.md` § Asking every connection
-    #[tokio::test]
-    async fn a_withdrawn_question_is_answered_with_acps_dismissal() {
-        let (sent, received) = mpsc::unbounded_channel();
-        let replies = Arc::new(Mutex::new(Vec::new()));
-        let connection = Connection {
-            writer: DaemonWriter::new(Box::new(Replied {
-                link: sent.clone(),
-                replies: Arc::clone(&replies),
-            })),
-            lines: LineReader::new(Box::new(Scripted(received))),
-            initialized: reporting(None).initialized.expect("it answered"),
-        };
-        let mut merge = Merge::new(vec![("desk".into(), connection)]);
-        settle(&mut merge, |merge| merge.list() != ListState::Loading).await;
-
-        for frame in [
-            serde_json::json!({"jsonrpc": "2.0", "id": 9, "method": "session/request_permission",
-                "params": {"sessionId": "a", "title": "Write", "options": []}}),
-            serde_json::json!({"jsonrpc": "2.0", "id": 10, "method": "fs/read_text_file", "params": {}}),
-            serde_json::json!({"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": 9}}),
-        ] {
-            let _ = sent.send(Incoming::Line(frame.to_string()));
-        }
-        let answered = || replies.lock().expect("not poisoned").len() == 2;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !answered() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("both requests answered");
-        let replies = replies.lock().expect("not poisoned").clone();
-        assert_eq!(replies[0]["id"], 10);
-        assert_eq!(replies[0]["error"]["code"], -32601);
-        assert_eq!(
-            replies[1],
-            serde_json::json!({"jsonrpc": "2.0", "id": 9, "result": {"outcome": {"outcome": "cancelled"}}})
-        );
     }
 
     /// `docs/protocol/session-setup.md` § Applying a result
@@ -3808,11 +3730,11 @@ mod tests {
         backend.drop_link(true);
         tokio::time::sleep(Duration::from_millis(900)).await;
         assert_eq!(desk(&merge), LinkState::Restarting { said: false });
-        assert_eq!(merge.down(), Vec::<BackendId>::new());
+        assert_eq!(down_ids(&merge), Vec::<BackendId>::new());
 
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(desk(&merge), LinkState::Restarting { said: true });
-        assert_eq!(merge.down(), vec![BackendId::from("desk")]);
+        assert_eq!(down_ids(&merge), vec![BackendId::from("desk")]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3826,7 +3748,7 @@ mod tests {
         backend.set_up(true);
         for _ in 0..200 {
             tokio::time::sleep(Duration::from_millis(10)).await;
-            assert_eq!(merge.down(), Vec::<BackendId>::new());
+            assert_eq!(down_ids(&merge), Vec::<BackendId>::new());
         }
         assert_eq!(
             desk(&merge),
@@ -3904,7 +3826,7 @@ mod tests {
         backend.drop_link(false);
         tokio::time::sleep(AT_ONCE).await;
         assert!(matches!(desk(&merge), LinkState::Reconnecting { .. }));
-        assert_eq!(merge.down(), vec![BackendId::from("desk")]);
+        assert_eq!(down_ids(&merge), vec![BackendId::from("desk")]);
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert_eq!(backend.waits(), [500, 1000, 2000]);
     }

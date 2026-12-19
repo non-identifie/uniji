@@ -67,6 +67,30 @@ fn without_test_modules(source: &str) -> Vec<&str> {
     lines
 }
 
+/// The files of each out-of-line test module, `#[cfg(test)] mod name;`, under `src`.
+fn test_module_paths(src: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for file in rust_files(src) {
+        let source = fs::read_to_string(&file).expect("readable");
+        let lines: Vec<&str> = source.lines().collect();
+        let owner = match file.file_stem().and_then(|stem| stem.to_str()) {
+            Some("mod" | "lib") => file.parent().expect("a parent").to_path_buf(),
+            _ => file.with_extension(""),
+        };
+        for pair in lines.windows(2) {
+            if pair[0] == "#[cfg(test)]"
+                && let Some(name) = pair[1]
+                    .strip_prefix("mod ")
+                    .and_then(|rest| rest.strip_suffix(';'))
+            {
+                paths.push(owner.join(format!("{name}.rs")));
+                paths.push(owner.join(name));
+            }
+        }
+    }
+    paths
+}
+
 fn strays(relative: &str, source: &str) -> Vec<String> {
     without_test_modules(source)
         .into_iter()
@@ -87,7 +111,11 @@ fn every_air_name_goes_through_the_registry() {
     let daemon = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut found = Vec::new();
     for src in [daemon.join("src"), daemon.join("../uniji-server/src")] {
+        let tests = test_module_paths(&src);
         for file in rust_files(&src) {
+            if tests.iter().any(|test| file.starts_with(test)) {
+                continue;
+            }
             let relative = file
                 .strip_prefix(&src)
                 .expect("under src")

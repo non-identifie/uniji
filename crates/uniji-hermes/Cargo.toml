@@ -1,0 +1,73 @@
+[package]
+autotests = false
+name = "uniji-hermes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "A Uniji protocol server in front of a Hermes Agent dashboard"
+repository = "https://github.com/non-identifie/uniji"
+readme = false
+keywords = ["acp", "agent", "translator", "websocket"]
+categories = ["network-programming", "asynchronous"]
+include = ["src/**/*.rs", "src/snapshots/*.snap", "tests/**/*.rs", "tests/snapshots/*.snap", "tests/fixtures/*", "examples/*.rs", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[lib]
+name = "uniji_hermes"
+path = "src/lib.rs"
+
+[features]
+# Exposes `testing::FakeHermes`, a loopback Hermes dashboard, to other crates' tests
+# and to the Swift tests' `hermes-harness`.
+testing = []
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+required-features = ["testing"]
+
+[[example]]
+name = "hermes-harness"
+required-features = ["testing"]
+
+[dependencies]
+uniji-protocol = { workspace = true }
+uniji-server = { workspace = true }
+agent-client-protocol = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-webpki-roots"] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = { workspace = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+uuid = { version = "1", features = ["v4"] }
+sha2 = { workspace = true }
+data-encoding = { workspace = true }
+
+[dev-dependencies]
+insta = { workspace = true }
+proptest = { workspace = true }
+tempfile = { workspace = true }
+tokio ={ workspace = true, features = ["test-util", "io-std", "io-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+cargo_common_metadata = "warn"
+exhaustive_enums = "warn"
+unwrap_used = "warn"
+expect_used = "warn"

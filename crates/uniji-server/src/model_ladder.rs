@@ -14,11 +14,14 @@ use crate::provider_name::provider_name;
 
 const OTHER: &str = "other";
 
-/// Each vendor's families, cheapest and least capable first; codex-acp's own
-/// descriptions order the GPT ones.
+/// Each vendor's families, cheapest and least capable first.
 const RANKS: &[(Vendor, &[&str])] = &[
     (Vendor::Claude, &["haiku", "sonnet", "opus", "fable"]),
     (Vendor::Gpt, &["luna", "terra", "sol", "astra"]),
+    (Vendor::Gemini, &["hydrogen", "neon", "carbon"]),
+    (Vendor::Mistral, &["small", "medium", "large"]),
+    (Vendor::Qwen, &["flash", "plus", "max"]),
+    (Vendor::Muse, &["spark", "wonder"]),
 ];
 
 /// The family's place on its vendor's ladder, for a variant-free model.
@@ -97,7 +100,7 @@ pub(crate) fn arrange(select: &mut SessionConfigSelect) {
         &mut select.options,
         SessionConfigSelectOptions::Ungrouped(Vec::new()),
     );
-    let options = match by_provider(options) {
+    let options = match by_provider(options).or_else(by_vendor) {
         Ok(groups) => SessionConfigSelectOptions::Grouped(groups),
         Err(options) => options,
     };
@@ -207,6 +210,138 @@ fn by_provider(
     Ok(groups)
 }
 
+/// Past this many models a client folds a vendor's earlier versions under Older, so a list
+/// this long is grouped by vendor even when no vendor has a ladder.
+const FOLD_PAST: usize = 5;
+
+/// An ungrouped or tiered select without `provider:` routes whose choices span
+/// two or more vendors, grouped by vendor when one of them has a ladder or the
+/// list is long enough to fold.
+fn by_vendor(
+    options: SessionConfigSelectOptions,
+) -> Result<Vec<SessionConfigSelectGroup>, SessionConfigSelectOptions> {
+    let choices: Vec<SessionConfigSelectOption> = match &options {
+        SessionConfigSelectOptions::Ungrouped(choices) => choices.clone(),
+        SessionConfigSelectOptions::Grouped(groups) if is_tiered(groups) => {
+            groups.iter().flat_map(|g| g.options.clone()).collect()
+        }
+        _ => return Err(options),
+    };
+    if choices
+        .iter()
+        .any(|choice| choice.value.0.contains(':') || provider_of(choice).is_some())
+    {
+        return Err(options);
+    }
+    let long = choices.len() > FOLD_PAST;
+    let mut groups = Vec::new();
+    let mut other = Vec::new();
+    for (vendor, choices) in by_vendor_key(choices) {
+        if vendor.alias {
+            other.extend(choices);
+        } else {
+            groups.push(vendor_group(vendor.id, choices));
+        }
+    }
+    if groups.len() < 2 || !(long || groups.iter().any(|group| !stops(&group.options).is_empty())) {
+        return Err(options);
+    }
+    if !other.is_empty() {
+        groups.push(SessionConfigSelectGroup::new(OTHER, "Other", other));
+    }
+    Ok(groups)
+}
+
+/// `choices` as one group per vendor, in the order the models arrived, an alias's vendor
+/// included, so a catalogue's Auto (`default`) joins the vendor the table gives it.
+pub(crate) fn vendor_groups(
+    choices: Vec<SessionConfigSelectOption>,
+) -> Vec<SessionConfigSelectGroup> {
+    by_vendor_key(choices)
+        .into_iter()
+        .map(|(vendor, choices)| vendor_group(vendor.id, choices))
+        .collect()
+}
+
+/// A vendor is an alias only when every model in it reads its vendor off the table alone.
+fn by_vendor_key(
+    choices: Vec<SessionConfigSelectOption>,
+) -> Vec<(VendorKey, Vec<SessionConfigSelectOption>)> {
+    let mut vendors: Vec<(VendorKey, Vec<SessionConfigSelectOption>)> = Vec::new();
+    for choice in choices {
+        let key = vendor_of(&choice);
+        match vendors.iter_mut().find(|(vendor, _)| vendor.id == key.id) {
+            Some((vendor, group)) => {
+                vendor.alias &= key.alias;
+                group.push(choice);
+            }
+            None => vendors.push((key, vec![choice])),
+        }
+    }
+    vendors
+}
+
+fn vendor_group(id: String, choices: Vec<SessionConfigSelectOption>) -> SessionConfigSelectGroup {
+    let name = vendor_name(&id);
+    SessionConfigSelectGroup::new(id, name, choices)
+}
+
+struct VendorKey {
+    id: String,
+    /// Read from the vendor table off an id with no vendor word, so it forms no vendor alone.
+    alias: bool,
+}
+
+/// The vendor a model name parses to, from the id, a ranked label, or a
+/// description naming the model an alias stands for (claude-agent-acp's
+/// `default` reads *Fable 5.1*), else the vendor table's word for the id.
+fn vendor_of(choice: &SessionConfigSelectOption) -> VendorKey {
+    parsed(choice)
+        .or_else(|| {
+            choice
+                .description
+                .as_deref()
+                .and_then(ModelName::from_label)
+                .filter(|name| rank(name).is_some())
+        })
+        .map_or_else(
+            || VendorKey {
+                id: vendor_slug(&choice.value.0).to_string(),
+                alias: !choice.value.0.contains('-'),
+            },
+            |name| VendorKey {
+                id: name.vendor.id().to_string(),
+                alias: false,
+            },
+        )
+}
+
+/// Auto (`default`) and Composer are Cursor's own models.
+fn vendor_slug(id: &str) -> &str {
+    match id.split('-').next().filter(|slug| !slug.is_empty()) {
+        Some("default" | "composer") => "cursor",
+        Some(slug) if slug.starts_with("qwen") => "qwen",
+        Some(slug) => slug,
+        None => id,
+    }
+}
+
+fn vendor_name(slug: &str) -> String {
+    match slug {
+        "cursor" => "Cursor".to_string(),
+        "gpt" => "OpenAI".to_string(),
+        "glm" => "GLM".to_string(),
+        "deepseek" => "DeepSeek".to_string(),
+        other => {
+            let mut letters = other.chars();
+            match letters.next() {
+                Some(first) => first.to_uppercase().to_string() + letters.as_str(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
 fn is_tiered(groups: &[SessionConfigSelectGroup]) -> bool {
     groups
         .iter()
@@ -239,8 +374,8 @@ fn mark_default(select: &mut SessionConfigSelect) {
         return;
     }
     groups.sort_by_key(|choices| !choices.iter().any(|choice| choice.value == current));
-    for family in default_families() {
-        for choices in &mut groups {
+    for choices in &mut groups {
+        for family in default_families() {
             if mark_family_stop(choices, &family.id) {
                 return;
             }
@@ -249,7 +384,7 @@ fn mark_default(select: &mut SessionConfigSelect) {
 }
 
 /// One default per vendor group of a catalogue: each vendor lands on its own.
-/// `docs/protocol/session-config-options.md`.
+/// The protocol specification's *Session config options* page states the rule.
 fn mark_table_default(choices: &mut [SessionConfigSelectOption]) {
     for family in default_families() {
         if mark_family_stop(choices, &family.id) {
@@ -547,8 +682,7 @@ mod tests {
     /// A `pi` provider's models as a translator hands them to `present`: tiered first.
     fn pi_tiered_capture() -> SessionConfigSelect {
         let models: Vec<serde_json::Value> =
-            serde_json::from_str(include_str!("../tests/fixtures/pi-models-tiered.json"))
-                .expect("capture");
+            serde_json::from_str(crate::testing::PI_MODELS_TIERED).expect("capture");
         let choices = models
             .iter()
             .map(|model| {
@@ -728,6 +862,21 @@ mod tests {
     }
 
     #[test]
+    fn one_provider_offering_two_vendors_stays_ungrouped() {
+        let select = ungrouped(&[
+            "nous/claude-sonnet-5-5",
+            "nous/claude-opus-5-5",
+            "nous/gemini-4-neon",
+            "nous/gemini-4-carbon",
+        ]);
+        assert!(
+            matches!(select.options, SessionConfigSelectOptions::Ungrouped(_)),
+            "{:?}",
+            select.options
+        );
+    }
+
+    #[test]
     fn an_unprefixed_choice_joins_other() {
         let select = ungrouped(&["a/x", "b/y", "z"]);
         assert_eq!(ids(&select), ["a", "b", "other"]);
@@ -739,5 +888,194 @@ mod tests {
         let mut twice = once.clone();
         arrange(&mut twice);
         assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn gemini_climbs_hydrogen_neon_carbon_and_defaults_to_neon() {
+        let models = [
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "gemini-4-argon",
+            "gemini-3.8-flash",
+            "gemini-3.1-pro",
+        ];
+        let select = arranged(
+            "google:gemini-4-hydrogen",
+            vec![provider("google", &models)],
+        );
+        let group = &groups(&select)[0];
+        assert_eq!(
+            ladder(group),
+            (
+                pairs(&[
+                    ("google:gemini-4-hydrogen", "Hydrogen"),
+                    ("google:gemini-4-neon", "Neon"),
+                    ("google:gemini-4-carbon", "Carbon"),
+                ]),
+                Some("google:gemini-4-neon".to_string())
+            )
+        );
+        let older: Vec<_> = group.options[3..]
+            .iter()
+            .map(|choice| &*choice.value.0)
+            .collect();
+        assert_eq!(
+            older,
+            [
+                "google:gemini-4-argon",
+                "google:gemini-3.8-flash",
+                "google:gemini-3.1-pro"
+            ]
+        );
+    }
+
+    #[test]
+    fn mistral_qwen_and_muse_climb_their_ladders() {
+        let mistral = arranged(
+            "mistral:mistral-small-4-0-26-03",
+            vec![provider(
+                "mistral",
+                &[
+                    "mistral-large-4-0",
+                    "mistral-medium-3-5-26-04",
+                    "mistral-small-4-0-26-03",
+                    "mistral-large-3-0",
+                ],
+            )],
+        );
+        assert_eq!(
+            ladder(&groups(&mistral)[0]),
+            (
+                pairs(&[
+                    ("mistral:mistral-small-4-0-26-03", "Small"),
+                    ("mistral:mistral-medium-3-5-26-04", "Medium"),
+                    ("mistral:mistral-large-4-0", "Large"),
+                ]),
+                Some("mistral:mistral-large-4-0".to_string())
+            )
+        );
+
+        let qwen = arranged(
+            "qwen:qwen3.8-flash",
+            vec![provider(
+                "qwen",
+                &[
+                    "qwen4-max",
+                    "qwen3.8-max-0902",
+                    "qwen3.7-plus",
+                    "qwen3.8-flash",
+                    "qwen3.8-27b",
+                ],
+            )],
+        );
+        assert_eq!(
+            ladder(&groups(&qwen)[0]),
+            (
+                pairs(&[
+                    ("qwen:qwen3.8-flash", "Flash"),
+                    ("qwen:qwen3.7-plus", "Plus"),
+                    ("qwen:qwen4-max", "Max"),
+                ]),
+                Some("qwen:qwen4-max".to_string())
+            )
+        );
+
+        let muse = arranged(
+            "meta:muse-wonder-1.0",
+            vec![provider(
+                "meta",
+                &[
+                    "muse-wonder-1.0",
+                    "muse-spark-1.3",
+                    "muse-spark-1.2",
+                    "muse-wonder-1.0-full",
+                ],
+            )],
+        );
+        assert_eq!(
+            ladder(&groups(&muse)[0]),
+            (
+                pairs(&[
+                    ("meta:muse-spark-1.3", "Spark"),
+                    ("meta:muse-wonder-1.0", "Wonder"),
+                ]),
+                Some("meta:muse-spark-1.3".to_string())
+            )
+        );
+    }
+
+    #[test]
+    fn an_ungrouped_multi_vendor_list_groups_by_vendor_so_each_gets_a_ladder() {
+        let choices = [
+            ("claude-sonnet-5-5", "Sonnet 5.5"),
+            ("claude-opus-5-5", "Opus 5.5"),
+            ("gemini-4-neon", "Gemini 4 Neon"),
+            ("gemini-4-carbon", "Gemini 4 Carbon"),
+            ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+            ("orchestrator-neon", "Orchestrator (Neon)"),
+            ("orchestrator-carbon", "Orchestrator (Carbon)"),
+            ("orchestrator-argon", "Orchestrator (Argon)"),
+        ]
+        .map(|(value, name)| SessionConfigSelectOption::new(value, name))
+        .to_vec();
+        let mut select = SessionConfigSelect::new(
+            "gemini-4-neon",
+            SessionConfigSelectOptions::Ungrouped(choices),
+        );
+        arrange(&mut select);
+        assert_eq!(ids(&select), ["claude", "gemini", "orchestrator"]);
+        let names: Vec<_> = groups(&select).iter().map(|g| &*g.name).collect();
+        assert_eq!(names, ["Claude", "Gemini", "Orchestrator"]);
+        assert_eq!(
+            ladder(group(&select, "claude")).0,
+            pairs(&[("claude-sonnet-5-5", "Sonnet"), ("claude-opus-5-5", "Opus"),])
+        );
+        assert_eq!(
+            ladder(group(&select, "gemini")),
+            (
+                pairs(&[
+                    ("gemini-4-hydrogen", "Hydrogen"),
+                    ("gemini-4-neon", "Neon"),
+                    ("gemini-4-carbon", "Carbon"),
+                ]),
+                Some("gemini-4-neon".to_string())
+            )
+        );
+        assert_eq!(ladder(group(&select, "orchestrator")).0, Vec::new());
+
+        let mut twice = select.clone();
+        arrange(&mut twice);
+        assert_eq!(select, twice);
+    }
+
+    #[test]
+    fn aliased_gemini_and_claude_models_still_split_into_vendor_ladders() {
+        let choices = [
+            ("m-sonnet", "Sonnet 5.5"),
+            ("m-opus", "Opus 5.5"),
+            ("m-neon", "Gemini 4 Neon"),
+            ("m-carbon", "Gemini 4 Carbon"),
+            ("m-hydrogen", "Gemini 4 Hydrogen"),
+            ("orch", "Orchestrator (Neon)"),
+        ]
+        .map(|(value, name)| SessionConfigSelectOption::new(value, name))
+        .to_vec();
+        let mut select =
+            SessionConfigSelect::new("m-neon", SessionConfigSelectOptions::Ungrouped(choices));
+        arrange(&mut select);
+        assert_eq!(ids(&select), ["claude", "gemini", "other"]);
+        assert_eq!(
+            ladder(group(&select, "gemini")).0,
+            pairs(&[
+                ("m-hydrogen", "Hydrogen"),
+                ("m-neon", "Neon"),
+                ("m-carbon", "Carbon"),
+            ])
+        );
+        assert_eq!(
+            ladder(group(&select, "claude")).0,
+            pairs(&[("m-sonnet", "Sonnet"), ("m-opus", "Opus")])
+        );
     }
 }

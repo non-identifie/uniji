@@ -4,6 +4,7 @@ mod bindings;
 mod cipher;
 mod detail;
 mod presence;
+mod relayed;
 mod service;
 mod tracker;
 
@@ -25,6 +26,7 @@ pub(crate) use bindings::Bindings;
 pub use cipher::phone;
 pub(crate) use detail::Said;
 pub(crate) use presence::Presence;
+pub use relayed::follow_relays;
 pub use tracker::Timings;
 pub(crate) use tracker::{Observation, Waiting};
 

@@ -1,0 +1,7 @@
+---
+source: crates/uniji-hermes/tests/bots.rs
+---
+{
+  "session_id": "rt-1",
+  "subscription_id": "sub-1"
+}

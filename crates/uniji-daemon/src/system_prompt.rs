@@ -3,6 +3,7 @@
 //! The protocol specification's *Session setup* page states the rules.
 
 use agent_client_protocol::v1::schema as v1;
+use uniji_protocol::RpcError;
 use uniji_protocol::session::{
     SessionSystemPromptCapabilities, SessionSystemPromptModeCapabilities,
     SessionSystemPromptOverrideCapabilities, SystemPrompt,
@@ -29,6 +30,14 @@ pub(crate) fn for_agent(prompt: Option<&SystemPrompt>) -> Option<v1::SystemPromp
     serde_json::to_value(prompt?)
         .and_then(serde_json::from_value)
         .ok()
+}
+
+/// A restored session holds no `systemPrompt`, servers or roots, so any sent to a
+/// host's held session is a replacement its agent cannot take without a rebind.
+pub(crate) fn outlived_its_daemon() -> RpcError {
+    RpcError::system_prompt_bound(
+        "the session's agent outlived the daemon and keeps the systemPrompt it was bound with",
+    )
 }
 
 #[cfg(test)]

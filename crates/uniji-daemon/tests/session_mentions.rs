@@ -8,12 +8,11 @@ use agent_client_protocol::v1::schema::StopReason;
 use uniji_daemon::file_links::link_turn;
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::restore::restore;
+use uniji_daemon::session_file::{Transcript, record_entry};
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{
     PromptLog, agent_text, end_session_turn, harness_rooted_at, prompt_stub_runner,
 };
-use uniji_daemon::transcript::{Transcript, record_entry};
-use uniji_daemon::turn_end::Ending;
 use uniji_protocol::entry::{EntryBody, EntryId};
 use uniji_protocol::file_link::message_links;
 use uniji_protocol::request::ClientRequest;
@@ -69,7 +68,7 @@ impl Daemon {
     }
 
     async fn settle(&self, (id, _): &(String, Arc<Transcript>)) {
-        end_session_turn(&self.state, id, Ending::Stopped(StopReason::EndTurn)).await;
+        end_session_turn(&self.state, id, Ok(StopReason::EndTurn)).await;
     }
 }
 

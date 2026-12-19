@@ -1,0 +1,8 @@
+---
+source: crates/uniji-hermes/tests/prompt.rs
+---
+{
+  "session_id": "1526605b",
+  "content_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+  "ext": "png"
+}

@@ -75,7 +75,7 @@ fn named(frame: &Value) -> &str {
     }
 }
 
-/// `docs/protocol/permissions.md` § The life of a request
+/// The protocol specification's *Permissions* page, § The life of a request.
 #[tokio::test]
 async fn a_resolution_precedes_the_reply_to_the_answer_that_won_and_to_the_one_that_lost() {
     let (live, _) = broadcast::channel(8);
@@ -116,7 +116,7 @@ async fn a_resolution_precedes_the_reply_to_the_answer_that_won_and_to_the_one_t
     assert_eq!(heard[1], [resolved, "session/update", "error"]);
 }
 
-/// `docs/protocol/permissions.md` § Asking every connection
+/// The protocol specification's *Permissions* page, § Asking every connection.
 #[tokio::test]
 async fn a_question_is_asked_where_its_session_is_active_and_withdrawn_once_answered() {
     let (live, _) = broadcast::channel(8);
@@ -928,4 +928,130 @@ async fn a_notice_the_full_queue_refused_is_not_acknowledged() {
         !matches!(answered, Ok(Ok(()))),
         "a notice the queue refused was acknowledged"
     );
+}
+
+#[tokio::test]
+async fn an_answer_reaches_the_backend_while_a_request_outside_any_lane_waits_on_it() {
+    let (live, _) = broadcast::channel(8);
+    let stub = Arc::new(Stub {
+        live: Some(live.clone()),
+        delete_awaits_answer: true,
+        ..Stub::default()
+    });
+    let (outbound, mut lines) = Outbox::new();
+    let (received, inbound) = mpsc::channel(INBOUND_DEPTH);
+    tokio::spawn(answer_in_order(
+        Arc::clone(&stub),
+        inbound,
+        outbound,
+        Opening::default(),
+    ));
+    greeted(&received, &mut lines, &["a1"]).await;
+    let raised = Event::from_notification(
+        uniji_protocol::notification::PERMISSION_REQUESTED,
+        json!({"sessionId": "a1", "permissionId": "p1", "title": "Write",
+            "options": [{"optionId": "a", "name": "Allow", "kind": "allow_once"}]}),
+    )
+    .expect("known")
+    .expect("a permission");
+    let _ = live.send(Numbered {
+        number: 1,
+        emitted: (raised, None),
+        via: None,
+    });
+    let asked = quiet_frames(&mut lines)
+        .await
+        .into_iter()
+        .find(|frame| frame["method"] == "session/request_permission")
+        .expect("asked");
+
+    let delete = json!({"jsonrpc": "2.0", "id": 7, "method": "session/delete",
+        "params": {"sessionId": "a1"}});
+    let answer = json!({"jsonrpc": "2.0", "id": asked["id"],
+        "result": {"outcome": {"outcome": "selected", "optionId": "a"}}});
+    for frame in [delete, answer] {
+        received
+            .send(frame.to_string().into_bytes())
+            .await
+            .expect("answering");
+    }
+
+    let deleted = loop {
+        let frame = next_frame(&mut lines).await;
+        if frame["id"] == 7 {
+            break frame;
+        }
+    };
+    assert_eq!(deleted["result"], json!({}), "{deleted}");
+}
+
+#[tokio::test]
+async fn a_replay_cut_short_is_reported_and_covers_nothing() {
+    let (_live, events) = broadcast::channel::<Numbered>(8);
+    let events = events.into();
+    let (outbound, lines) = Outbox::new();
+    drop(lines);
+    let (held, _holding) = oneshot::channel();
+    let (go, going) = oneshot::channel();
+    let (done, written) = oneshot::channel();
+    go.send(true).expect("unread");
+    let mut covered = HashMap::new();
+
+    super::super::forward::replay(
+        &Stub::default(),
+        ReplayRequest {
+            session_id: "a1".into(),
+            replaying: Replaying::History,
+            held,
+            go: going,
+            done,
+        },
+        &Delivery::promoted(true),
+        &events,
+        &mut covered,
+        &outbound,
+    )
+    .await;
+
+    assert!(written.await.expect("answered").is_err());
+    assert!(covered.is_empty());
+}
+
+#[tokio::test]
+async fn a_replayed_cursor_offers_a_rewind_only_to_a_client_that_declared_one() {
+    for declared in [json!({}), json!({"rewind": {}})] {
+        let stub = Arc::new(Stub {
+            replays_cursor: Some(uniji_protocol::session::prompt_cursor(
+                "m1",
+                true,
+                &[RewindMode::Conversation],
+            )),
+            ..Stub::default()
+        });
+        let (received, mut lines) = answering_with(stub);
+        let mut initialize = initialize_frame(0);
+        initialize["params"]["capabilities"]["session"] = declared.clone();
+        let resume = json!({"jsonrpc": "2.0", "id": 1, "method": method::RESUME,
+            "params": {"sessionId": "a1", "replayFrom": {"type": "start"}}});
+        for frame in [initialize, resume] {
+            received
+                .send(frame.to_string().into_bytes())
+                .await
+                .expect("answering");
+        }
+
+        let cursor = loop {
+            let frame = next_frame(&mut lines).await;
+            if frame["params"]["update"]["sessionUpdate"] == "cursor_update" {
+                break frame;
+            }
+        };
+        let offered = &cursor["params"]["update"]["capabilities"];
+        assert!(offered["fork"].is_object(), "{cursor}");
+        assert_eq!(
+            offered["rewind"].is_object(),
+            declared["rewind"].is_object(),
+            "{cursor}"
+        );
+    }
 }

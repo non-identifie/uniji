@@ -1,0 +1,9 @@
+---
+source: crates/uniji-hermes/tests/lifecycle.rs
+---
+[
+  {
+    "session_id": "20260101_020000_69949b",
+    "archived": true
+  }
+]

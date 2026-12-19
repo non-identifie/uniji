@@ -1,0 +1,8 @@
+---
+source: crates/uniji-paseo/src/media.rs
+---
+{
+  "name": "a.png",
+  "uri": "uniji://media/m1",
+  "mimeType": "image/png"
+}
