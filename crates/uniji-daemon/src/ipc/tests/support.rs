@@ -5,12 +5,7 @@ use super::*;
 pub(super) fn test_state() -> Arc<SharedState> {
     let (state, _events) = harness(vec![(
         "stub".to_string(),
-        stub_runner(
-            "stub-session",
-            None,
-            TraceLog::new(),
-            Arc::new(AtomicUsize::new(0)),
-        ),
+        plain_stub_runner("stub-session", None),
     )]);
     state
 }
@@ -298,6 +293,7 @@ pub(super) fn entry_for(session_id: &str, transcript: Arc<Transcript>) -> Sessio
     SessionEntry {
         last_prompt_at: None,
         label_origin: LabelOrigin::Ordinal,
+        title_requests: crate::state::TitleRequests::default(),
         label: "Session 1".to_string(),
         label_n: 1,
         adapter: "stub".to_string(),
@@ -338,9 +334,10 @@ pub(super) fn entry_for(session_id: &str, transcript: Arc<Transcript>) -> Sessio
         pending_worktree_recut: None,
         pending_worktree_unrestored: None,
         mark: uniji_protocol::session::SessionMark::Unmarked,
-        archive_armed: false,
-        needs_user: None,
-        needs_user_after: None,
+        pending_archive: None,
+        archive_arm: 0,
+        attention: crate::attention::Attention::default(),
+        finish_notice: None,
         notify: true,
         scripted: false,
         unattended: false,
@@ -349,15 +346,7 @@ pub(super) fn entry_for(session_id: &str, transcript: Arc<Transcript>) -> Sessio
 }
 
 pub(super) fn stub_adapter() -> Vec<(String, crate::adapter::AdapterRunner)> {
-    vec![(
-        "stub".to_string(),
-        stub_runner(
-            "stub-session",
-            None,
-            TraceLog::new(),
-            Arc::new(AtomicUsize::new(0)),
-        ),
-    )]
+    vec![("stub".to_string(), plain_stub_runner("stub-session", None))]
 }
 
 pub(super) fn session_list_event() -> Event {
@@ -390,6 +379,8 @@ pub(super) fn session_list_event() -> Event {
                 unread_since: None,
                 mark: uniji_protocol::session::SessionMark::Unmarked,
                 needs_user: None,
+                attention: None,
+                pending_archive: None,
                 unattended: false,
                 parent: None,
                 subagent: false,

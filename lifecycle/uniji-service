@@ -132,7 +132,10 @@ if [ "$supervisor" = launchd ]; then
   job_dir="$HOME/Library/LaunchAgents"
   job_ext=plist
 else
-  job_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  case "${XDG_CONFIG_HOME:-}" in
+    /*) job_dir="$XDG_CONFIG_HOME/systemd/user" ;;
+    *) job_dir="$HOME/.config/systemd/user" ;;
+  esac
   job_ext=service
 fi
 
@@ -148,8 +151,10 @@ else
 fi
 
 # The formula's `service do` job: Homebrew names it, and writes its file beside ours.
-brew_label="homebrew.mxcl.uniji"
-[ "$supervisor" = systemd ] && brew_label="homebrew.uniji"
+# Homebrew 7 names it `sh.brew.uniji`; older releases write the legacy label.
+brew_labels=("sh.brew.uniji" "homebrew.mxcl.uniji")
+[ "$supervisor" = systemd ] && brew_labels=("sh.brew.uniji" "homebrew.uniji")
+brew_label=""
 
 self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 domain="gui/$(id -u)"
@@ -158,8 +163,17 @@ target() { echo "$domain/$1"; }
 job_file() { echo "$job_dir/$1.$job_ext"; }
 
 # Only the default instance is Homebrew's. Asked lazily: answering reads the supervisor.
+# Sets `brew_label` to the job found, so it runs in this shell, never in `$(…)`.
 homebrew_owns_daemon() {
-  [ "$stem" = uniji ] && [ "$(job_state "$brew_label")" != "not-loaded" ]
+  [ "$stem" = uniji ] || return 1
+  local label
+  for label in "${brew_labels[@]}"; do
+    if [ "$(job_state "$label")" != "not-loaded" ]; then
+      brew_label="$label"
+      return 0
+    fi
+  done
+  return 1
 }
 
 # A job file of ours outlives its bootout, so both supervisors would start a default daemon at the next login.

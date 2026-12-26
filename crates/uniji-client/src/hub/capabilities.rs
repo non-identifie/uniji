@@ -36,11 +36,11 @@ const THE_CORES: &[&str] = &[
     key::AGENTS,
     key::AUTH,
     key::BACKENDS,
-    "sh.uniji/home",
-    "sh.uniji/defaultCwd",
-    "sh.uniji/directories",
-    "sh.uniji/push",
-    "sh.uniji/upstream",
+    key::HOME,
+    key::DEFAULT_CWD,
+    key::DIRECTORIES,
+    key::PUSH,
+    key::UPSTREAM,
 ];
 
 /// The topic of what [`THE_CORES`] serves alone.

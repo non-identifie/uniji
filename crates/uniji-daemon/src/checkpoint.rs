@@ -319,7 +319,12 @@ pub(crate) async fn forget(repository: &Path, session_id: &str) {
     }
 }
 
+/// A path under a symlinked directory is left alone: unlinking it would remove a
+/// file outside the worktree, and `checkout-index` replaces the link anyway.
 async fn remove(worktree: &Path, path: &Path) -> Result<(), String> {
+    if passes_through_symlink(worktree, path).await {
+        return Ok(());
+    }
     match tokio::fs::remove_file(worktree.join(path)).await {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -335,6 +340,22 @@ async fn remove(worktree: &Path, path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+async fn passes_through_symlink(worktree: &Path, path: &Path) -> bool {
+    for parent in path
+        .ancestors()
+        .skip(1)
+        .filter(|dir| !dir.as_os_str().is_empty())
+    {
+        if tokio::fs::symlink_metadata(worktree.join(parent))
+            .await
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 async fn git(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<String, String> {
@@ -470,6 +491,55 @@ mod tests {
             whole || error.contains(&root.display().to_string()),
             "files went missing without the error naming the worktree: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_rewind_never_unlinks_through_a_symlinked_directory() {
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("f");
+        std::fs::write(&victim, "kept").unwrap();
+        let run = |args: &[&str]| {
+            let status = crate::testing::fixture_git(root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        run(&["init", "-q"]);
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch.path();
+        std::fs::create_dir(root.join("d")).unwrap();
+        std::fs::write(root.join("d/g"), "g").unwrap();
+        let checkpoint = snapshot(root, scratch).await.unwrap();
+        std::fs::write(root.join("d/f"), "added").unwrap();
+        run(&["add", "d/f"]);
+        std::fs::remove_dir_all(root.join("d")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("d")).unwrap();
+        std::fs::write(root.join(".gitignore"), "/d\n").unwrap();
+
+        eprintln!(
+            "before {:?} {:?}",
+            std::fs::read_to_string(&victim),
+            std::fs::read_dir(root)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect::<Vec<_>>()
+        );
+        restore(root, scratch, &checkpoint).await.unwrap();
+        eprintln!(
+            "after {:?} {:?} {:?}",
+            std::fs::read_to_string(&victim),
+            std::fs::symlink_metadata(root.join("d")).map(|m| m.file_type()),
+            std::fs::read_dir(outside.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect::<Vec<_>>()
+        );
+
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "kept");
+        assert_eq!(std::fs::read_to_string(root.join("d/g")).unwrap(), "g");
     }
 
     #[tokio::test]

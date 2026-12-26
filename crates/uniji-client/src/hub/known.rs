@@ -7,19 +7,62 @@
 
 use serde_json::Value;
 
+use uniji_protocol::initialize::AgentCapabilities;
 use uniji_protocol::meta::key;
+
+use crate::merge::Reaching;
 
 #[derive(Debug, Default)]
 pub(super) struct KnownRows {
     rows: Vec<Value>,
+    /// The listed servers behind its rows, from its handshake.
+    reaching: Reaching,
 }
 
 impl KnownRows {
-    /// A list answer's rows, under the params it was asked with. A list that filtered nothing
-    /// is the whole set; any other only adds and replaces.
-    pub(super) fn listed(&mut self, params: Option<&Value>, rows: &[Value]) {
-        if filters_nothing(params) {
+    /// The server's handshake, which says which listed server runs each of its sessions.
+    pub(super) fn greeted(&mut self, accepted: &Value) {
+        let capabilities = accepted["capabilities"].clone();
+        if let Ok(capabilities) = serde_json::from_value::<AgentCapabilities>(capabilities) {
+            self.reaching = Reaching::of(&capabilities);
+        }
+    }
+
+    /// A list answer, under the params it was asked with. A whole list that filtered nothing
+    /// is the whole set; a partial or filtered one only adds and replaces.
+    pub(super) fn listed(&mut self, params: Option<&Value>, answer: &Value) {
+        let Some(rows) = answer["sessions"].as_array() else {
+            return;
+        };
+        let partial = answer["_meta"][key::SESSION_LIST]["partial"] == Value::Bool(true);
+        if !partial && filters_nothing(params) {
             self.rows.clear();
+        }
+        if partial && let Some(named) = partial_backends(answer) {
+            let admitted: Vec<String> = self
+                .matching(params)
+                .iter()
+                .filter_map(id)
+                .map(str::to_string)
+                .collect();
+            let gone = |known: &Value| {
+                let session = id(known).unwrap_or_default();
+                let agent = state_of(known)
+                    .and_then(|meta| meta.get("agent"))
+                    .and_then(Value::as_str);
+                admitted.iter().any(|held| held == session)
+                    && !rows.iter().any(|row| id(row) == Some(session))
+                    && !self
+                        .reaching
+                        .may_yet_arrive(agent.unwrap_or_default(), Some(&named))
+            };
+            let kept: Vec<Value> = self
+                .rows
+                .iter()
+                .filter(|known| !gone(known))
+                .cloned()
+                .collect();
+            self.rows = kept;
         }
         for row in rows {
             self.put(row.clone(), false);
@@ -92,6 +135,11 @@ impl KnownRows {
     }
 }
 
+/// The listed servers a partial answer names partial; `None` when it names none.
+fn partial_backends(answer: &Value) -> Option<Vec<String>> {
+    serde_json::from_value(answer["_meta"][key::SESSION_LIST]["partialBackends"].clone()).ok()
+}
+
 fn id(row: &Value) -> Option<&str> {
     row.get("sessionId").and_then(Value::as_str)
 }
@@ -132,8 +180,43 @@ mod tests {
             "state": "running", "archivedAt": if archived { json!(1) } else { Value::Null }}}})
     }
 
+    fn answer(rows: &[Value]) -> Value {
+        json!({"sessions": rows})
+    }
+
     fn ids(rows: &[Value]) -> Vec<&str> {
         rows.iter().filter_map(id).collect()
+    }
+
+    #[test]
+    fn a_partial_answer_drops_only_what_its_whole_parts_left_out() {
+        let mut known = KnownRows::default();
+        known.greeted(&json!({"protocolVersion": 1, "capabilities": {"_meta": {
+            "sh.uniji/backends": [{"id": "own", "name": "Own", "kind": "uniji", "link": "live"},
+                {"id": "far", "name": "Far", "kind": "uniji", "link": "down"}],
+            "sh.uniji/agents": [{"name": "far/claude", "command": "c", "available": false,
+                "backend": "far"}]}}}));
+        let on = |id: &str, agent: &str| {
+            json!({"sessionId": id, "cwd": "/w", "_meta": {"sh.uniji/session": {
+                "state": "idle", "agent": agent}}})
+        };
+        let include = json!({"archived": "include"});
+        known.listed(
+            Some(&include),
+            &answer(&[
+                on("kept", "claude"),
+                on("gone", "claude"),
+                on("far-1", "far/claude"),
+            ]),
+        );
+
+        known.listed(
+            None,
+            &json!({"sessions": [on("kept", "claude")], "_meta": {
+            "sh.uniji/sessionList": {"partial": true, "partialBackends": ["far"]}}}),
+        );
+
+        assert_eq!(ids(&known.matching(Some(&include))), ["kept", "far-1"]);
     }
 
     #[test]
@@ -141,11 +224,11 @@ mod tests {
         let mut known = KnownRows::default();
         known.listed(
             Some(&json!({"archived": "include"})),
-            &[
+            &answer(&[
                 row("a", "/w", false),
                 row("b", "/w/x", true),
                 row("c", "/x", false),
-            ],
+            ]),
         );
         assert_eq!(ids(&known.matching(None)), ["a", "c"]);
         assert_eq!(
@@ -161,7 +244,7 @@ mod tests {
     #[test]
     fn a_pushed_row_joins_moves_and_leaves() {
         let mut known = KnownRows::default();
-        known.listed(None, &[row("a", "/w", false)]);
+        known.listed(None, &answer(&[row("a", "/w", false)]));
         known.changed(&row("new", "/w", false));
         known.changed(&row("a", "/w", true));
         assert_eq!(ids(&known.matching(None)), ["new"]);
@@ -176,7 +259,7 @@ mod tests {
     #[test]
     fn a_pushed_row_with_no_state_keeps_the_one_held_or_reads_idle() {
         let mut known = KnownRows::default();
-        known.listed(None, &[row("a", "/w", false)]);
+        known.listed(None, &answer(&[row("a", "/w", false)]));
         let stateless = |id: &str| {
             json!({"sessionId": id, "cwd": "/w",
             "_meta": {"sh.uniji/session": {"archivedAt": null}}})
@@ -194,8 +277,28 @@ mod tests {
     #[test]
     fn a_filtered_list_adds_without_dropping_the_rest() {
         let mut known = KnownRows::default();
-        known.listed(None, &[row("a", "/w", false), row("b", "/x", false)]);
-        known.listed(Some(&json!({"cwd": "/w"})), &[row("a", "/w", false)]);
+        known.listed(
+            None,
+            &answer(&[row("a", "/w", false), row("b", "/x", false)]),
+        );
+        known.listed(
+            Some(&json!({"cwd": "/w"})),
+            &answer(&[row("a", "/w", false)]),
+        );
+        assert_eq!(ids(&known.matching(None)), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_partial_list_adds_without_dropping_the_rest() {
+        let mut known = KnownRows::default();
+        let everything = json!({"archived": "include"});
+        known.listed(
+            Some(&everything),
+            &answer(&[row("a", "/w", false), row("b", "/x", false)]),
+        );
+        let partial = json!({"sessions": [row("a", "/w", false)],
+            "_meta": {"sh.uniji/sessionList": {"partial": true}}});
+        known.listed(Some(&everything), &partial);
         assert_eq!(ids(&known.matching(None)), ["a", "b"]);
     }
 }

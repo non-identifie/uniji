@@ -22,13 +22,14 @@ use crate::draw::FLOOR;
 use crate::keymap::{self, Action};
 use crate::marks::Marks;
 use crate::new_session::{self, NewSession, Opening, Start};
+use crate::option_set::Unconfirmed;
 use crate::page::{self, Anchor, Laid, Rest};
 use crate::palette::{Outcome, Palette};
 use crate::panes;
 use crate::reading;
-use uniji_protocol::session::TITLE_LIMIT;
 
 use crate::background::{self, Work};
+use crate::row_actions::Rename;
 use crate::rows::{self, Kind, Level, Live, Row, Slot};
 use crate::sessions::{self, Filed, Reading};
 use crate::stage::Stage;
@@ -105,6 +106,8 @@ pub enum Request {
         option: String,
         /// The choice's value.
         value: String,
+        /// What the refusal this pick confirms sent.
+        confirm: Option<String>,
     },
     /// Return the session to before one of its prompts.
     Rewind {
@@ -156,13 +159,6 @@ pub enum NotSteered {
     Failed(String),
 }
 
-/// The field a session's new title is typed in.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Rename {
-    session: SessionKey,
-    pub(crate) title: String,
-}
-
 /// One of the two panes. The one at the front has the keyboard, and is the one
 /// drawn where the window does not fit both.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -187,7 +183,7 @@ pub struct Shell {
     pub(crate) palette: Option<Palette>,
     pub(crate) search: Option<String>,
     pub(crate) archive: bool,
-    selected: Option<SessionKey>,
+    pub(crate) selected: Option<SessionKey>,
     open: Option<SessionKey>,
     pub(crate) transcript: Option<Opened>,
     pub(crate) level: Level,
@@ -209,7 +205,7 @@ pub struct Shell {
     pub(crate) sweep: Option<usize>,
     landed: bool,
     pub(crate) rename: Option<Rename>,
-    requests: Vec<Request>,
+    pub(crate) requests: Vec<Request>,
     quitting: bool,
     pub(crate) new_session: Option<NewSession>,
     pub(crate) usage: Option<usage::View>,
@@ -261,6 +257,8 @@ pub struct Shell {
     /// The open session's options, as its backend last sent them.
     pub(crate) options: Vec<SessionConfigOption>,
     pub(crate) chooser: Option<Chooser>,
+    /// The last pick its agent takes only once confirmed.
+    pub(crate) unconfirmed: Option<Unconfirmed>,
     /// The fork or the rewind each session's composer holds until Enter.
     pub(crate) staged: HashMap<SessionKey, Stage>,
     /// A fork its backend made and does not list yet, after its source.
@@ -353,11 +351,7 @@ impl Shell {
                     self.chooser = None;
                     if let Some(row) = self.open() {
                         let session = row.key.clone();
-                        self.requests.push(Request::SetOption {
-                            session,
-                            option,
-                            value,
-                        });
+                        self.set_choice(session, option, value);
                     }
                 }
             }
@@ -482,45 +476,8 @@ impl Shell {
         }
     }
 
-    fn press_in_the_rename(&mut self, key: KeyEvent) {
-        let Some(rename) = &mut self.rename else {
-            return;
-        };
-        let typing = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
-        match key.code {
-            KeyCode::Esc => self.rename = None,
-            KeyCode::Enter => {
-                let title = rename.title.trim();
-                let current = self
-                    .reading
-                    .rows()
-                    .iter()
-                    .find(|row| row.key == rename.session)
-                    .map(|row| row.info.title.as_str());
-                let changed = !title.is_empty() && current.is_some_and(|held| held != title);
-                if changed && title.chars().count() > TITLE_LIMIT {
-                    return;
-                }
-                if changed {
-                    self.requests.push(Request::Rename {
-                        session: rename.session.clone(),
-                        title: title.to_string(),
-                    });
-                }
-                self.rename = None;
-            }
-            KeyCode::Backspace => {
-                rename.title.pop();
-            }
-            KeyCode::Char(typed) if typing && rename.title.chars().count() < TITLE_LIMIT => {
-                rename.title.push(typed);
-            }
-            _ => {}
-        }
-    }
-
     /// Runs an action, as its chord and its palette entry both do. A row's
-    /// action the selected row is not offered does nothing.
+    /// action the session it would act on is not offered does nothing.
     pub fn run(&mut self, action: Action) {
         self.run_action(action);
         self.forget_the_walk_at_the_list();
@@ -530,9 +487,6 @@ impl Shell {
         if !self.offers(action) {
             return;
         }
-        let selected = self
-            .selected()
-            .map(|row| (row.key.clone(), row.info.title.clone()));
         match action {
             Action::Palette => {
                 self.palette = match self.palette {
@@ -591,15 +545,10 @@ impl Shell {
             }
             Action::Usage => self.toggle_usage(),
             Action::Background => self.toggle_background(),
-            Action::RenameSession => {
-                if let Some((session, title)) = selected {
-                    self.rename = Some(Rename { session, title });
-                    self.front = Pane::List;
-                }
-            }
-            Action::ArchiveSession => self.ask(selected, Request::Archive),
-            Action::RestoreSession => self.ask(selected, Request::Restore),
-            Action::DeleteSession => self.ask(selected, Request::Delete),
+            Action::RenameSession
+            | Action::ArchiveSession
+            | Action::RestoreSession
+            | Action::DeleteSession => self.act_on_the_session(action),
             Action::Mode | Action::Model | Action::ThinkingLevel => {
                 self.chooser =
                     Control::of(action).and_then(|control| Chooser::open(control, &self.options));
@@ -638,25 +587,15 @@ impl Shell {
         let next = Control::Mode.next(&self.options);
         if let (Some((option, value)), Some(row)) = (next, self.open()) {
             let session = row.key.clone();
-            self.requests.push(Request::SetOption {
-                session,
-                option,
-                value,
-            });
-        }
-    }
-
-    fn ask(&mut self, selected: Option<(SessionKey, String)>, request: fn(SessionKey) -> Request) {
-        if let Some((session, _)) = selected {
-            self.requests.push(request(session));
+            self.set_choice(session, option, value);
         }
     }
 
     /// Whether `action` may run now: always for the client's own actions but
     /// *Usage*, offered once a backend reports an account worth drawing, and
     /// *Background work*, once the open session has some to list, and for a
-    /// row's only on a selected row its backend still serves, that its backend
-    /// lets the action reach, and whose archiving it suits.
+    /// row's only on a session its backend still serves, that its backend lets
+    /// the action reach, and whose archiving it suits.
     pub fn offers(&self, action: Action) -> bool {
         if action == Action::NextWaiting {
             return self.next_waiting().is_some();
@@ -670,13 +609,6 @@ impl Shell {
         if let Some(offered) = self.offers_on_the_prompt(action) {
             return offered;
         }
-        let row_action = matches!(
-            action,
-            Action::RenameSession
-                | Action::ArchiveSession
-                | Action::RestoreSession
-                | Action::DeleteSession
-        );
         if action == Action::RecoverStart {
             return self.making.iter().any(|start| start.refused.is_some());
         }
@@ -698,20 +630,7 @@ impl Shell {
             return self.open().is_some_and(|row| !row.last_known)
                 && control.settable(&self.options);
         }
-        if !row_action {
-            return true;
-        }
-        let Some(row) = self.selected().filter(|row| !row.last_known) else {
-            return false;
-        };
-        let archived = sessions::archived(&row.info);
-        let archivable = self.reading.archivable.contains(&row.key);
-        match action {
-            Action::ArchiveSession => archivable && !archived,
-            Action::RestoreSession => archivable && archived,
-            Action::DeleteSession => archived && self.reading.deletable.contains(&row.key),
-            _ => true,
-        }
+        self.offers_on_the_session(action).unwrap_or(true)
     }
 
     /// The actions [`Self::offers`], in the palette's order.
@@ -726,11 +645,6 @@ impl Shell {
     /// Hands over what the shell asked of the backends since the last call.
     pub fn take_requests(&mut self) -> Vec<Request> {
         std::mem::take(&mut self.requests)
-    }
-
-    /// The title typed so far, or `None` while no rename is open.
-    pub fn renaming(&self) -> Option<&str> {
-        self.rename.as_ref().map(|rename| rename.title.as_str())
     }
 
     /// Takes what the merge reads now. A session that left the list is no
@@ -1142,7 +1056,7 @@ impl Shell {
     /// its control characters into a field of one line, and nowhere while the
     /// usage view is open.
     pub fn paste(&mut self, text: &str) {
-        if self.usage.is_some() {
+        if self.usage.is_some() || self.background.is_some() {
             return;
         }
         let field = self.palette.is_some()
@@ -1806,17 +1720,6 @@ impl Shell {
         self.chooser.is_some()
     }
 
-    /// Takes the answer to [`Request::SetOption`]: a refusal is said over its
-    /// session's draft. A set that took arrives as the session's options.
-    pub fn option_set(&mut self, session: &SessionKey, answer: Result<(), String>) {
-        if let Err(reason) = answer {
-            self.drafts.entry(session.clone()).or_default().said = Some(Said {
-                words: format!("Not set: {reason}"),
-                failed: true,
-            });
-        }
-    }
-
     /// The open session's pending asks, oldest first.
     pub fn asks(&self) -> &[Ask] {
         &self.asks
@@ -2060,10 +1963,13 @@ pub(crate) fn echoed(text: &str, spaced: bool) -> Vec<Row> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod tests {
+    use uniji_client::transcript::Transcript;
 
-    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+    use super::*;
+    use crate::option_set::NotSet;
+
+    pub(crate) fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
     }
 
@@ -2114,31 +2020,15 @@ mod tests {
         assert_eq!(shell, Shell::new());
     }
 
-    fn row(id: &str, closed: bool, last_known: bool) -> MergedSession {
-        let info = serde_json::from_value(serde_json::json!({
-            "sessionId": id,
-            "title": id,
-            "_meta": {"sh.uniji/session": {
-                "capabilities": {}, "promptCapabilities": {},
-                "agent": "claude",
-                "createdAt": 0,
-                "state": "idle",
-                "lastError": null,
-                "archivedAt": closed.then_some(1),
-            }},
-        }))
-        .expect("a row decodes");
+    pub(crate) fn row(id: &str, closed: bool, last_known: bool) -> MergedSession {
+        let meta = serde_json::json!({"archivedAt": closed.then_some(1)});
         MergedSession {
-            key: SessionKey {
-                backend: "local".into(),
-                id: id.to_string(),
-            },
-            info,
             last_known,
+            ..sessions::tests::row(id, &meta)
         }
     }
 
-    fn reading(rows: Vec<MergedSession>, archivable: bool, deletable: bool) -> Reading {
+    pub(crate) fn reading(rows: Vec<MergedSession>, archivable: bool, deletable: bool) -> Reading {
         let keys = |offered: bool| {
             rows.iter()
                 .filter(|_| offered)
@@ -2153,29 +2043,46 @@ mod tests {
         }
     }
 
-    const ROW_ACTIONS: [Action; 4] = [
-        Action::RenameSession,
-        Action::ArchiveSession,
-        Action::RestoreSession,
-        Action::DeleteSession,
-    ];
+    /// A shell whose one listed session, `row`, is open.
+    fn opened(row: MergedSession) -> (Shell, SessionKey) {
+        let mut shell = Shell::new();
+        shell.read(reading(vec![row], false, false));
+        shell.press(key(KeyCode::Enter, KeyModifiers::NONE));
+        let open = shell.open().expect("a session is open").key.clone();
+        (shell, open)
+    }
 
-    fn row_actions(shell: &Shell) -> Vec<Action> {
-        ROW_ACTIONS
-            .into_iter()
-            .filter(|action| shell.offers(*action))
-            .collect()
+    fn permission(open: &SessionKey) -> serde_json::Value {
+        serde_json::json!({"pendingPermissions": [{
+            "sessionId": open.id, "permissionId": "p-1", "title": "Write src/main.rs",
+            "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
+        }]})
+    }
+
+    fn question(open: &SessionKey) -> serde_json::Value {
+        serde_json::json!({"pendingElicitations": [{
+            "sessionId": open.id, "elicitationId": "q-1", "mode": "form",
+            "message": "Which store?",
+            "requestedSchema": {"type": "object", "properties": {}},
+        }]})
+    }
+
+    /// The open session read as `read`, with `pending` waiting on it.
+    fn ask(shell: &mut Shell, open: &SessionKey, read: &Transcript, pending: &serde_json::Value) {
+        shell.read_open(Some((open.clone(), Opened::Loaded(read.clone().into()))));
+        let asks = Asks::opened(&open.id, pending, read);
+        shell.read_asks(Some((open.clone(), asks)));
     }
 
     #[test]
     fn a_refused_set_is_said_over_the_draft() {
-        let mut shell = Shell::new();
-        shell.read(reading(vec![row("set", false, false)], false, false));
-        shell.press(key(KeyCode::Enter, KeyModifiers::NONE));
-        let open = shell.open().expect("a session is open").key.clone();
+        let (mut shell, open) = opened(row("set", false, false));
         shell.option_set(&open, Ok(()));
         assert_eq!(shell.said(), None);
-        shell.option_set(&open, Err("the agent offers no ultra".to_string()));
+        shell.option_set(
+            &open,
+            Err(NotSet::Refused("the agent offers no ultra".to_string())),
+        );
         assert_eq!(
             shell.said().as_deref(),
             Some("Not set: the agent offers no ultra")
@@ -2183,21 +2090,50 @@ mod tests {
     }
 
     #[test]
+    fn the_same_pick_again_confirms_a_set_the_agent_holds() {
+        let (mut shell, open) = opened(row("set", false, false));
+        let held = |shell: &mut Shell| {
+            let asked = Unconfirmed {
+                session: open.clone(),
+                option: "model".into(),
+                value: "opus".into(),
+                confirm: "token".into(),
+            };
+            shell.option_set(
+                &open,
+                Err(NotSet::Unconfirmed(asked, "LARGE\n\ncontext".into())),
+            );
+        };
+        let confirmed = |shell: &mut Shell, value: &str| {
+            shell.requests.clear();
+            shell.set_choice(open.clone(), "model".into(), value.into());
+            match shell.requests.as_slice() {
+                [Request::SetOption { confirm, .. }] => confirm.clone(),
+                other => panic!("one set, not {other:?}"),
+            }
+        };
+
+        held(&mut shell);
+        assert_eq!(
+            shell.said().as_deref(),
+            Some("Not set: pick it again to confirm. LARGE context")
+        );
+        assert_eq!(confirmed(&mut shell, "opus").as_deref(), Some("token"));
+        assert_eq!(confirmed(&mut shell, "opus"), None, "a token is sent once");
+        held(&mut shell);
+        assert_eq!(confirmed(&mut shell, "haiku"), None);
+        assert_eq!(confirmed(&mut shell, "opus"), None, "another pick drops it");
+    }
+
+    #[test]
     fn a_refused_answer_comes_back_on_the_card() {
-        let mut shell = Shell::new();
-        shell.read(reading(vec![row("asking", false, false)], false, false));
-        shell.press(key(KeyCode::Enter, KeyModifiers::NONE));
-        let open = shell.open().expect("a session is open").key.clone();
-        let read = uniji_client::transcript::Transcript::default();
-        let pending = serde_json::json!({"pendingPermissions": [{
-            "sessionId": "asking", "permissionId": "p-1", "title": "Write src/main.rs",
-            "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
-        }]});
-        shell.read_open(Some((open.clone(), Opened::Loaded(read.clone().into()))));
-        shell.read_asks(Some((
-            open.clone(),
-            Asks::opened("asking", &pending, &read),
-        )));
+        let (mut shell, open) = opened(row("asking", false, false));
+        ask(
+            &mut shell,
+            &open,
+            &Transcript::default(),
+            &permission(&open),
+        );
 
         shell.press(key(KeyCode::Tab, KeyModifiers::NONE));
         shell.press(key(KeyCode::Enter, KeyModifiers::NONE));
@@ -2225,24 +2161,9 @@ mod tests {
 
     #[test]
     fn a_refused_decline_gives_the_prompt_back() {
-        let mut shell = Shell::new();
-        shell.read(reading(vec![row("asking", false, false)], false, false));
-        shell.press(key(KeyCode::Enter, KeyModifiers::NONE));
-        let open = shell.open().expect("a session is open").key.clone();
-        let read = uniji_client::transcript::Transcript::default();
-        let pending = serde_json::json!({"pendingElicitations": [{
-            "sessionId": "asking", "elicitationId": "q-1", "mode": "form",
-            "message": "Which store?",
-            "requestedSchema": {"type": "object", "properties": {}},
-        }]});
-        shell.read_open(Some((open.clone(), Opened::Loaded(read.clone().into()))));
-        shell.read_asks(Some((
-            open.clone(),
-            Asks::opened("asking", &pending, &read),
-        )));
-        for typed in "Use SQLite".chars() {
-            shell.press(key(KeyCode::Char(typed), KeyModifiers::NONE));
-        }
+        let (mut shell, open) = opened(row("asking", false, false));
+        ask(&mut shell, &open, &Transcript::default(), &question(&open));
+        write(&mut shell, "Use SQLite");
         shell.press(key(KeyCode::Enter, KeyModifiers::NONE));
         assert!(shell.sending());
         assert_eq!(shell.docked(), None);
@@ -2274,11 +2195,8 @@ mod tests {
 
     #[test]
     fn the_card_and_the_transcripts_reading_keep_their_own_keys() {
-        let mut shell = Shell::new();
-        shell.read(reading(vec![row("asking", false, false)], false, false));
-        shell.press(key(KeyCode::Enter, KeyModifiers::NONE));
-        let open = shell.open().expect("a session is open").key.clone();
-        let read = uniji_client::transcript::Transcript::opened(&serde_json::json!({
+        let (mut shell, open) = opened(row("asking", false, false));
+        let read = Transcript::opened(&serde_json::json!({
             "seq": 1, "state": "idle", "pendingPermissions": [], "pendingElicitations": [],
             "transcript": [{"id": 1, "turn": 0, "recordedAt": 0, "updatedAt": 0, "body": {
                 "sessionUpdate": "user_message", "messageId": "m1",
@@ -2286,12 +2204,7 @@ mod tests {
             }}],
         }))
         .expect("a transcript");
-        let pending = serde_json::json!({"pendingPermissions": [{
-            "sessionId": "asking", "permissionId": "p-1", "title": "Write src/main.rs",
-            "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
-        }]});
-        shell.read_open(Some((open.clone(), Opened::Loaded(read.clone().into()))));
-        shell.read_asks(Some((open, Asks::opened("asking", &pending, &read))));
+        ask(&mut shell, &open, &read, &permission(&open));
 
         shell.run(Action::BlockAbove);
         assert!(shell.cursor.is_some(), "the transcript's cursor rests");
@@ -2319,147 +2232,26 @@ mod tests {
     }
 
     #[test]
-    fn a_rows_actions_are_offered_where_they_apply() {
-        let mut shell = Shell::new();
-        assert_eq!(row_actions(&shell), [], "no row is selected");
-        assert!(shell.offered().contains(&Action::Quit));
+    fn the_pager_reads_an_ask_the_card_cuts() {
+        let (mut shell, open) = opened(row("asking", false, false));
+        shell.resize(Size::new(80, 24));
+        let script = |steps: usize| {
+            (1..=steps)
+                .map(|step| format!("echo {step}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let mut pending = permission(&open);
+        let read = Transcript::default();
+        pending["pendingPermissions"][0]["title"] = script(40).into();
+        ask(&mut shell, &open, &read, &pending);
+        shell.press(key(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(shell.take_page(), Some(format!("{}\n", script(40))));
 
-        shell.read(reading(vec![row("active", false, false)], true, true));
-        assert_eq!(
-            row_actions(&shell),
-            [Action::RenameSession, Action::ArchiveSession]
-        );
-
-        shell.read(reading(vec![row("archived", true, false)], true, true));
-        shell.run(Action::Archive);
-        assert_eq!(
-            row_actions(&shell),
-            [
-                Action::RenameSession,
-                Action::RestoreSession,
-                Action::DeleteSession
-            ]
-        );
-
-        shell.read(reading(vec![row("archived", true, false)], false, false));
-        assert_eq!(row_actions(&shell), [Action::RenameSession]);
-
-        shell.read(reading(vec![row("archived", true, true)], true, true));
-        assert_eq!(row_actions(&shell), [], "its link is down");
-        shell.run(Action::RenameSession);
-        shell.run(Action::DeleteSession);
-        assert_eq!(shell.renaming(), None);
-        assert_eq!(shell.take_requests(), []);
-    }
-
-    #[test]
-    fn a_rows_action_asks_its_backend() {
-        let mut shell = Shell::new();
-        shell.read(reading(vec![row("active", false, false)], true, true));
-        let session = shell.selected().map(|row| row.key.clone()).expect("a row");
-        shell.run(Action::ArchiveSession);
-        assert_eq!(shell.take_requests(), [Request::Archive(session.clone())]);
-        assert_eq!(shell.take_requests(), [], "handed over once");
-
-        shell.read(reading(vec![row("active", true, false)], true, true));
-        shell.run(Action::Archive);
-        shell.run(Action::RestoreSession);
-        shell.run(Action::DeleteSession);
-        assert_eq!(
-            shell.take_requests(),
-            [Request::Restore(session.clone()), Request::Delete(session)]
-        );
-    }
-
-    #[test]
-    fn the_rename_field_sends_a_changed_title_on_enter() {
-        let mut shell = Shell::new();
-        shell.read(reading(vec![row("draft", false, false)], false, false));
-        let session = shell.selected().map(|row| row.key.clone()).expect("a row");
-
-        shell.run(Action::RenameSession);
-        assert_eq!(shell.renaming(), Some("draft"));
-        shell.press(key(KeyCode::Down, KeyModifiers::NONE));
-        shell.press(key(KeyCode::Esc, KeyModifiers::NONE));
-        assert_eq!(shell.renaming(), None);
-        assert_eq!(shell.take_requests(), []);
-
-        shell.run(Action::RenameSession);
-        shell.press(key(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(shell.take_requests(), [], "an unchanged title is not sent");
-
-        shell.run(Action::RenameSession);
-        for _ in 0.."draft".len() {
-            shell.press(key(KeyCode::Backspace, KeyModifiers::NONE));
-        }
-        shell.press(key(KeyCode::Char(' '), KeyModifiers::NONE));
-        shell.press(key(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(shell.take_requests(), [], "a blank title is not sent");
-
-        shell.run(Action::RenameSession);
-        for typed in " Plan ".chars() {
-            shell.press(key(KeyCode::Char(typed), KeyModifiers::SHIFT));
-        }
-        shell.press(key(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(shell.renaming(), None);
-        assert_eq!(
-            shell.take_requests(),
-            [Request::Rename {
-                session,
-                title: "draft Plan".to_string()
-            }]
-        );
-    }
-
-    #[test]
-    fn the_rename_field_holds_no_more_than_a_backend_takes() {
-        let mut shell = Shell::new();
-        shell.read(reading(vec![row("draft", false, false)], false, false));
-        shell.run(Action::RenameSession);
-        for _ in 0..TITLE_LIMIT {
-            shell.press(key(KeyCode::Char('x'), KeyModifiers::NONE));
-        }
-        assert_eq!(
-            shell.renaming().map(|title| title.chars().count()),
-            Some(TITLE_LIMIT),
-            "typing stops at the limit"
-        );
-        shell.press(key(KeyCode::Enter, KeyModifiers::NONE));
-        let session = shell.selected().map(|row| row.key.clone()).expect("a row");
-        assert_eq!(
-            shell.take_requests(),
-            [Request::Rename {
-                session,
-                title: "draft"
-                    .chars()
-                    .chain("x".repeat(TITLE_LIMIT - 5).chars())
-                    .collect()
-            }]
-        );
-    }
-
-    #[test]
-    fn search_takes_the_keyboard_from_the_rename_field() {
-        let mut shell = Shell::new();
-        shell.read(reading(vec![row("draft", false, false)], false, false));
-        shell.run(Action::RenameSession);
-        shell.run(Action::Search);
-        assert_eq!(shell.renaming(), None);
-        shell.press(key(KeyCode::Char('d'), KeyModifiers::NONE));
-        shell.press(key(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(shell.query(), Some("d"));
-        assert_eq!(shell.take_requests(), []);
-    }
-
-    #[test]
-    fn the_rename_field_closes_when_its_row_leaves() {
-        let mut shell = Shell::new();
-        shell.read(reading(vec![row("draft", false, false)], false, false));
-        shell.run(Action::RenameSession);
-        shell.read(reading(vec![row("draft", false, false)], false, false));
-        assert_eq!(shell.renaming(), Some("draft"));
-        shell.read(reading(vec![row("other", false, false)], false, false));
-        assert_eq!(shell.renaming(), None);
+        pending["pendingPermissions"][0]["title"] = script(4).into();
+        ask(&mut shell, &open, &read, &pending);
+        shell.press(key(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(shell.take_page(), None, "the card holds it whole");
     }
 
     #[test]
@@ -2477,11 +2269,6 @@ mod tests {
             ..Reading::default()
         });
         let enter = key(KeyCode::Enter, KeyModifiers::NONE);
-        let write = |shell: &mut Shell, text: &str| {
-            for typed in text.chars() {
-                shell.press(key(KeyCode::Char(typed), KeyModifiers::NONE));
-            }
-        };
 
         shell.run(Action::NewSession);
         shell.press(enter);
@@ -2648,11 +2435,7 @@ mod tests {
             serde_json::from_value(serde_json::json!(status)).expect("a status");
         turn.info.uniji.capabilities =
             serde_json::from_value(capabilities.clone()).expect("capabilities");
-        let mut shell = Shell::new();
-        shell.read(reading(vec![turn], false, false));
-        shell.press(key(KeyCode::Enter, KeyModifiers::NONE));
-        let open = shell.open().expect("a session is open").key.clone();
-        (shell, open)
+        opened(turn)
     }
 
     fn settle(shell: &mut Shell) {
@@ -2752,14 +2535,7 @@ mod tests {
     fn a_declined_questions_reply_is_steered_where_the_turn_takes_one() {
         let steering = serde_json::json!({"steer": {}, "cancel": {}});
         let (mut shell, open) = open_turn("requires_action", &steering);
-        let read = uniji_client::transcript::Transcript::default();
-        let pending = serde_json::json!({"pendingElicitations": [{
-            "sessionId": "turn", "elicitationId": "q-1", "mode": "form",
-            "message": "Which store?",
-            "requestedSchema": {"type": "object", "properties": {}},
-        }]});
-        shell.read_open(Some((open.clone(), Opened::Loaded(read.clone().into()))));
-        shell.read_asks(Some((open.clone(), Asks::opened("turn", &pending, &read))));
+        ask(&mut shell, &open, &Transcript::default(), &question(&open));
 
         write(&mut shell, "Use SQLite");
         shell.press(key(KeyCode::Enter, KeyModifiers::NONE));
@@ -2796,14 +2572,7 @@ mod tests {
 
         let (mut shell, open) = open_turn("requires_action", &serde_json::json!({"cancel": {}}));
         assert!(shell.offers(Action::CancelTurn));
-        let read = uniji_client::transcript::Transcript::default();
-        let pending = serde_json::json!({"pendingElicitations": [{
-            "sessionId": "turn", "elicitationId": "q-1", "mode": "form",
-            "message": "Which store?",
-            "requestedSchema": {"type": "object", "properties": {}},
-        }]});
-        shell.read_open(Some((open.clone(), Opened::Loaded(read.clone().into()))));
-        shell.read_asks(Some((open.clone(), Asks::opened("turn", &pending, &read))));
+        ask(&mut shell, &open, &Transcript::default(), &question(&open));
         write(&mut shell, "Use SQLite");
         shell.press(key(KeyCode::Enter, KeyModifiers::NONE));
         shell.take_requests();

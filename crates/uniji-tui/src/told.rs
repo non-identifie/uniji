@@ -164,30 +164,10 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     use super::*;
-
-    fn row(id: &str, meta: &Value) -> MergedSession {
-        let mut held = json!({
-            "agent": "a", "createdAt": 0, "state": "idle",
-            "capabilities": {}, "promptCapabilities": {},
-        });
-        for (key, value) in meta.as_object().expect("an object") {
-            held[key] = value.clone();
-        }
-        MergedSession {
-            key: SessionKey {
-                backend: "local".into(),
-                id: id.to_string(),
-            },
-            info: serde_json::from_value(
-                json!({"sessionId": id, "title": id, "_meta": {"sh.uniji/session": held}}),
-            )
-            .expect("a row decodes"),
-            last_known: false,
-        }
-    }
+    use crate::sessions::tests::row;
 
     fn started(told: &mut Told, rows: &[MergedSession]) -> Vec<String> {
         told.read(rows, &["local".into()])

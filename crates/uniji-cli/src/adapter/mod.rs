@@ -15,6 +15,8 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use uniji_config::UserConfig;
 use uniji_daemon::probe::Answer;
+use uniji_daemon::shim::{Agent, Written};
+use uniji_protocol::daemon::ReloadAgentsResponse;
 
 use crate::document::{self, AdapterSource};
 use config_edit::{NewAdapter, lock_config, upsert_adapter, write_config};
@@ -30,7 +32,11 @@ pub type Check<'a> = &'a (dyn Fn(&str) -> Result<Answer> + Sync);
 
 /// Asks the running daemon to reread its agents' commands, answering the ones that changed;
 /// `None` when no daemon runs.
-pub type Reload<'a> = &'a (dyn Fn() -> Result<Option<Vec<String>>> + Sync);
+pub type Reload<'a> = &'a (dyn Fn() -> Result<Option<ReloadAgentsResponse>> + Sync);
+
+/// Adds Uniji's hook to the configuration of the agent an id names, answering what it wrote;
+/// `None` when Uniji has no hook for that agent.
+pub type InstallHooks<'a> = &'a (dyn Fn(&str) -> Result<Option<(Agent, Vec<Written>)>> + Sync);
 
 /// What the commands that install reach: the network, the configuration file, the
 /// instance, this machine's platform and `PATH`, and the adapter check.
@@ -47,8 +53,10 @@ pub struct AdapterContext<'a> {
     pub on_path: &'a dyn Fn(&str) -> Option<std::path::PathBuf>,
     /// Starts a command and reads its answer to `initialize`.
     pub check: Check<'a>,
-    /// Hands the running daemon a command written to the configuration file.
+    /// Hands the running daemon the agents written to the configuration file.
     pub reload: Reload<'a>,
+    /// Adds Uniji's hook to an agent's own configuration.
+    pub install_hooks: InstallHooks<'a>,
 }
 
 impl std::fmt::Debug for AdapterContext<'_> {
@@ -71,6 +79,8 @@ pub struct AddRequest<'a> {
     pub replace: bool,
     /// Write the command without checking it.
     pub no_check: bool,
+    /// Do not add Uniji's hook to the agent's own configuration. One already there stays.
+    pub no_hooks: bool,
 }
 
 pub(crate) fn fetch_registry(fetch: &dyn Fetch) -> Result<Registry> {
@@ -149,7 +159,7 @@ pub fn list(
 /// # Errors
 ///
 /// When no command resolves, a download or the check fails, or the file cannot be read or
-/// written; nothing is written then.
+/// written; nothing is written then. Also when the agent is written and its hook is not.
 pub fn add(
     registry: &Registry,
     request: &AddRequest<'_>,
@@ -195,19 +205,88 @@ pub fn add(
         }
     }
 
-    let _lock = lock_config(ctx.config_path)
+    let lock = lock_config(ctx.config_path)
         .with_context(|| format!("locking {}", ctx.config_path.display()))?;
     let current = read_for_add(request, ctx.config_path)?;
+    let unchanged =
+        declared_command(&current, ctx.config_path, &agent.id).as_ref() == Some(&command);
     let written = upsert_adapter(&current, &entry(&command), ctx.config_path)?;
     write_config(ctx.config_path, &written)
         .with_context(|| format!("writing {}", ctx.config_path.display()))?;
+    drop(lock);
 
     writeln!(out, "added {}: {command}", agent.id)?;
-    writeln!(
-        out,
-        "written to {}; restart the daemon to apply it",
-        ctx.config_path.display()
-    )?;
+    let hooked = if request.no_hooks {
+        Ok(())
+    } else {
+        add_hooks(&agent.id, ctx, out)
+    };
+    apply_added(&agent.id, unchanged, ctx, out)?;
+    hooked
+}
+
+fn add_hooks(id: &str, ctx: &AdapterContext<'_>, out: &mut impl Write) -> Result<()> {
+    let installed = (ctx.install_hooks)(id).with_context(|| {
+        format!(
+            "{id} is added without Uniji's hook, so `[[hooks]]` on tool calls do not reach it; \
+             `uniji hooks install {id}` tries again"
+        )
+    })?;
+    match installed {
+        Some((agent, written)) => crate::shim::report(agent, &written, true, out),
+        None => Ok(writeln!(
+            out,
+            "note: Uniji has no hook for {id} yet, so `[[hooks]]` on tool calls do not reach it"
+        )?),
+    }
+}
+
+fn declares(source: &str, path: &std::path::Path, id: &str) -> bool {
+    declared_command(source, path, id).is_some()
+}
+
+fn declared_command(source: &str, path: &std::path::Path, id: &str) -> Option<String> {
+    UserConfig::parse(source, path)
+        .ok()?
+        .adapters
+        .remove(id)
+        .map(|adapter| adapter.command)
+}
+
+/// Hands the agent `id` to the running daemon, which offers it from its next session on.
+/// One `--replace` wrote with the command it already had, `unchanged`, moves nothing.
+fn apply_added(
+    id: &str,
+    unchanged: bool,
+    ctx: &AdapterContext<'_>,
+    out: &mut impl Write,
+) -> Result<()> {
+    let path = ctx.config_path.display();
+    let taken = |reloaded: &ReloadAgentsResponse| {
+        unchanged
+            || reloaded
+                .added
+                .iter()
+                .chain(&reloaded.changed)
+                .any(|taken| taken == id)
+    };
+    match (ctx.reload)() {
+        Ok(Some(reloaded)) if taken(&reloaded) => {
+            writeln!(
+                out,
+                "written to {path}; the running daemon starts {id}'s next session with it"
+            )?;
+        }
+        Ok(Some(_)) => bail!(
+            "written to {path}, but the running daemon did not take {id}: it runs other agents \
+             than the file declares, as `--agent` or `--config` sets\n\
+             restart the daemon to apply it"
+        ),
+        Ok(None) => writeln!(out, "written to {path}; the daemon reads it when it starts")?,
+        Err(error) => bail!(
+            "written to {path}, but the running daemon did not take it: {error:#}\nrestart the daemon to apply it"
+        ),
+    }
     Ok(())
 }
 
@@ -220,9 +299,7 @@ fn read_for_add(request: &AddRequest<'_>, path: &std::path::Path) -> Result<Stri
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
     };
-    if !request.replace
-        && UserConfig::parse(&current, path).is_ok_and(|config| config.adapters.contains_key(id))
-    {
+    if !request.replace && declares(&current, path, id) {
         bail!(
             "{id:?} is already configured: `{}` upgrades it as it is installed, and `--replace` writes it anew",
             upgrade::upgrade_verb(id)

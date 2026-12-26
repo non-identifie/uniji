@@ -50,6 +50,7 @@ impl ForeignHost {
             cancelled: Vec::new(),
             asking,
             overflowed: false,
+            acked: 0,
         };
         let ended = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (live, _) = tokio::sync::broadcast::channel(16);

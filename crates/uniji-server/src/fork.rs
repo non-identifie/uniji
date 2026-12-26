@@ -42,6 +42,21 @@ pub fn at_cursor(mut params: ForkSessionRequest) -> Result<ForkSessionRequest, R
     Ok(params.with_message_id(prompt))
 }
 
+/// `refused`, naming the fork it leaves behind when `deleted`, the cleanup that should have
+/// left no session, failed too.
+pub fn discarded<T>(refused: RpcError, forked: &str, deleted: Result<T, RpcError>) -> RpcError {
+    match deleted {
+        Ok(_) => refused,
+        Err(left) => RpcError {
+            message: format!(
+                "{}; the fork {forked} it made is left behind, since deleting it failed: {}",
+                refused.message, left.message
+            ),
+            ..refused
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use uniji_protocol::prompt::ContentBlock;
@@ -88,5 +103,24 @@ mod tests {
         for history in [ForkHistory::Verbatim, ForkHistory::Summary] {
             assert!(admit(&fork(None), Some(&grant(&[history, ForkHistory::Context]))).is_ok());
         }
+    }
+
+    #[test]
+    fn a_discarded_fork_keeps_the_refusal_and_names_one_left_behind() {
+        let refused = || RpcError::agent_failed("the agent refused", None);
+        let kept = discarded(refused(), "f1", Ok(()));
+        assert_eq!(kept, refused());
+
+        let left = discarded(
+            refused(),
+            "f1",
+            Err::<(), _>(RpcError::internal_error("delete refused")),
+        );
+        assert_eq!((left.code, &left.data), (refused().code, &refused().data));
+        assert_eq!(
+            left.message,
+            "the agent refused; the fork f1 it made is left behind, since deleting it failed: \
+             delete refused"
+        );
     }
 }

@@ -70,7 +70,8 @@ fn the_released_build_has_no_translator_verb() {
             "{printed}"
         );
     }
-    let (_, reference) = uniji(home.path(), &["docs"]);
+    let (succeeded, reference) = uniji(home.path(), &["docs", "--all"]);
+    assert!(succeeded, "{reference}");
     assert!(!reference.contains("uniji translator"), "{reference}");
 }
 
@@ -109,17 +110,23 @@ fn kind_fields<'a>(value: &'a serde_json::Value, found: &mut Vec<&'a serde_json:
 /// The released build ships no translator, so it offers the `uniji` and `ssh`
 /// kinds only.
 #[test]
-fn the_released_build_offers_the_uniji_and_ssh_kinds_only() {
+fn the_released_build_offers_the_uniji_ahp_and_ssh_kinds_only() {
     let home = tempfile::tempdir().expect("a home");
     let (_, docs) = uniji(home.path(), &["config", "docs"]);
     assert!(
-        docs.contains("  kind  (uniji, ssh, required, read by daemon, client)"),
+        docs.contains("  kind  (uniji, ahp, ssh, required, read by daemon, client)"),
         "{docs}"
     );
     let (_, help) = uniji(home.path(), &["server", "add", "--help"]);
-    assert!(help.contains("[possible values: uniji, ssh]"), "{help}");
-    let (_, reference) = uniji(home.path(), &["docs"]);
-    assert!(reference.contains("(one of `uniji`, `ssh`)"), "{reference}");
+    assert!(
+        help.contains("[possible values: uniji, ahp, ssh]"),
+        "{help}"
+    );
+    let (_, reference) = uniji(home.path(), &["docs", "--all"]);
+    assert!(
+        reference.contains("(one of `uniji`, `ahp`, `ssh`)"),
+        "{reference}"
+    );
     let schemas: Vec<serde_json::Value> = reference
         .split("```json\n")
         .skip(1)
@@ -136,7 +143,7 @@ fn the_released_build_offers_the_uniji_and_ssh_kinds_only() {
         assert!(
             kind["description"]
                 .as_str()
-                .is_some_and(|text| text.contains("connects to uniji and ssh;")),
+                .is_some_and(|text| text.contains("connects to uniji, ahp and ssh;")),
             "{schema}"
         );
         assert!(
@@ -158,9 +165,41 @@ fn the_released_build_offers_the_uniji_and_ssh_kinds_only() {
         assert!(!succeeded, "{printed}");
         assert!(
             printed.contains(&format!(
-                "this uniji connects to uniji and ssh servers only, not {kind}"
+                "this uniji connects to uniji, ahp and ssh servers only, not {kind}"
             )),
             "{printed}"
         );
     }
+}
+
+#[test]
+fn a_reader_closing_the_pipe_early_ends_the_run_quietly() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let home = tempfile::tempdir().expect("a home");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_uniji"))
+        .args(["docs", "--all", "--data-dir"])
+        .arg(home.path().join("data"))
+        .env("HOME", home.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the binary runs");
+    let mut first = String::new();
+    BufReader::new(child.stdout.take().expect("stdout"))
+        .read_line(&mut first)
+        .expect("a line");
+    let output = child.wait_with_output().expect("it exits");
+    assert_eq!(first, "# The `uniji` command line\n");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+}
+
+#[test]
+fn a_limit_without_archived_is_wrong_usage() {
+    let home = tempfile::tempdir().expect("a home");
+    let (code, printed) = uniji_exiting(home.path(), &["session", "list", "--limit", "3"]);
+    assert_eq!(code, Some(2), "{printed}");
+    assert!(printed.contains("--archived"), "{printed}");
 }

@@ -1,13 +1,14 @@
 //! A server kind a build connects to, and what `uniji server add` and the terminal client
-//! do for it. Every build registers `uniji` and `ssh`; a build that links more passes its own
-//! through [`crate::Extras::kinds`].
+//! do for it. Every build registers `uniji`, `ahp` and `ssh`; a build that links more passes
+//! its own through [`crate::Extras::kinds`].
 
 use std::collections::BTreeMap;
 
 use anyhow::{Result, bail};
 use uniji_client::backends::{Declared, Linking};
-use uniji_config::{BackendKind, Credential};
+use uniji_config::{BackendKind, Credential, Instance, UserConfig};
 
+use crate::ahp::RESOURCE_TOKEN;
 use crate::tui::Translator;
 
 /// Opens a link to a declared backend of the kind.
@@ -36,6 +37,15 @@ pub struct ServerKind {
     /// The keys its `[servers.<id>.<name>]` sub-table reads, each with its doc: a string each,
     /// which `uniji config docs` lists.
     pub keys: &'static [(&'static str, &'static str)],
+    /// How its agents call the daemon's session tools when the daemon relays it; without
+    /// one, they get none.
+    pub session_tools: Option<uniji_daemon::relay_callers::ToolCaller>,
+    /// How `uniji server discover` tells its server from a stranger on this machine; without
+    /// one, it is never found.
+    pub recognise: Option<crate::discover::Recognise>,
+    /// Whether the default instance's daemon relays a server of the kind whose `relay` is
+    /// unset.
+    pub relayed_by_default: bool,
 }
 
 /// An address [`ServerKind::read_address`] read.
@@ -104,6 +114,49 @@ impl ServerKind {
             login: None,
             translator_dir: None,
             keys: &[],
+            session_tools: None,
+            recognise: None,
+            relayed_by_default: false,
+        }
+    }
+
+    /// An Agent Host Protocol host, reached over a WebSocket by the translator this build
+    /// links, with the token the host prints.
+    #[must_use]
+    pub fn ahp() -> Self {
+        Self {
+            name: "ahp",
+            connect: Some(|_, declared| Box::pin(crate::ahp::connect(declared))),
+            read_address: None,
+            login: Some(|asking| {
+                let held = asking.held;
+                let token = match &held.token {
+                    Some(held) => held.clone(),
+                    None => asking.ask("AHP host token (empty when the host prints none)")?,
+                };
+                let resource_token = match held.field(RESOURCE_TOKEN) {
+                    Some(given) => given.to_string(),
+                    None if held.token.is_some() => String::new(),
+                    None => asking.ask(
+                        "token for the agents' sign-in, such as a GitHub token for Copilot (empty for none)",
+                    )?,
+                };
+                let mut credential = Credential {
+                    token: Some(token).filter(|token| !token.is_empty()),
+                    ..Credential::default()
+                };
+                if !resource_token.is_empty() {
+                    credential
+                        .fields
+                        .insert(RESOURCE_TOKEN.into(), resource_token.into());
+                }
+                Ok(credential)
+            }),
+            translator_dir: None,
+            keys: &[],
+            session_tools: None,
+            recognise: None,
+            relayed_by_default: false,
         }
     }
 
@@ -117,6 +170,9 @@ impl ServerKind {
             login: None,
             translator_dir: None,
             keys: &[],
+            session_tools: None,
+            recognise: None,
+            relayed_by_default: false,
         }
     }
 
@@ -127,14 +183,90 @@ impl ServerKind {
     }
 }
 
-/// `uniji`, then `extra`, then `ssh`, in the order a build lists them.
+/// `uniji`, `ahp`, then `extra`, then `ssh`, in the order a build lists them.
 pub(crate) fn every(extra: &[ServerKind]) -> Vec<ServerKind> {
-    let mut kinds = vec![ServerKind::uniji()];
+    let mut kinds = vec![ServerKind::uniji(), ServerKind::ahp()];
     kinds.extend_from_slice(extra);
     kinds.push(ServerKind::ssh());
     kinds
 }
 
+/// Settles every unset `relay` in `config` for `instance`: only the default instance relays a
+/// kind registered as relayed by default.
+pub fn settle_relays(config: &mut UserConfig, instance: &Instance, kinds: &[ServerKind]) {
+    let by_default = instance.relays_by_default();
+    config.relay_by_default(|kind| {
+        by_default
+            && kinds
+                .iter()
+                .any(|registered| registered.relayed_by_default && registered.name == kind.as_str())
+    });
+}
+
+/// The configuration with `flags` over it, its relays settled as [`settle_relays`] does.
+pub(crate) fn load_settled(
+    flags: &[uniji_config::layers::Setting],
+    instance: &Instance,
+    kinds: &[ServerKind],
+) -> Result<UserConfig, uniji_config::UserConfigError> {
+    let config = uniji_config::layers::Layered::load(flags)?.config;
+    Ok(settled(config, instance, kinds))
+}
+
+/// `config` with its relays settled as [`settle_relays`] does.
+pub(crate) fn settled(
+    mut config: UserConfig,
+    instance: &Instance,
+    kinds: &[ServerKind],
+) -> UserConfig {
+    settle_relays(&mut config, instance, kinds);
+    config
+}
+
 pub(crate) fn names(kinds: &[ServerKind]) -> Vec<BackendKind> {
     kinds.iter().map(ServerKind::kind).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relaying_kind() -> ServerKind {
+        ServerKind {
+            name: "relaying",
+            relayed_by_default: true,
+            ..ServerKind::ssh()
+        }
+    }
+
+    fn settled(instance: &Instance) -> UserConfig {
+        let mut config = UserConfig::parse(
+            "[servers.unset]\nkind = \"relaying\"\naddress = \"a\"\n\
+             [servers.marked]\nkind = \"relaying\"\naddress = \"b\"\nrelay = true\n\
+             [servers.direct]\nkind = \"ahp\"\naddress = \"c\"\n",
+            std::path::Path::new("config.toml"),
+        )
+        .expect("parses");
+        let kinds = every(&[relaying_kind()]);
+        settle_relays(&mut config, instance, &kinds);
+        config
+    }
+
+    #[test]
+    fn another_instance_relays_only_what_says_relay_true() {
+        let fixtures = Instance::resolve(Some("fixtures"), None).expect("resolves");
+        let config = settled(&fixtures);
+        assert!(!config.backends["unset"].relays());
+        assert!(config.backends["marked"].relays());
+        assert!(!config.backends["direct"].relays());
+    }
+
+    #[test]
+    fn a_data_dir_outside_the_default_instance_relays_nothing_unasked() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let elsewhere =
+            Instance::resolve(None, Some(&home.path().join(".uniji"))).expect("resolves");
+        assert!(!settled(&elsewhere).backends["unset"].relays());
+        assert!(settled(&elsewhere).backends["marked"].relays());
+    }
 }

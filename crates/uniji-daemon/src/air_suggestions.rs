@@ -5,12 +5,12 @@
 use std::sync::Arc;
 
 use agent_client_protocol::v1::schema::{SessionNotification, SessionUpdate};
-use uniji_protocol::entry::{EntryBody, TranscriptEntry};
 use uniji_protocol::{
     event::Event,
     prompt::{PromptSuggestion, SessionPromptSuggestionsUpdateNotification},
 };
 use uniji_server::air::AirName;
+use uniji_server::suggestions::{fresh, last_prompt};
 
 use crate::session_file::Transcript;
 use crate::state::SharedState;
@@ -42,8 +42,6 @@ impl Predicted {
 }
 
 /// The suggestions `update` carries, or `None` when it carries no readable list.
-/// A suggestion repeating `last_prompt` is dropped: after a turn the agent took
-/// on its own, the CLI can predict the person's previous prompt verbatim.
 fn read(update: &SessionUpdate, last_prompt: Option<&str>) -> Option<Vec<PromptSuggestion>> {
     let SessionUpdate::SessionInfoUpdate(info) = update else {
         return None;
@@ -53,15 +51,7 @@ fn read(update: &SessionUpdate, last_prompt: Option<&str>) -> Option<Vec<PromptS
         .as_ref()?
         .get(AirName::PromptSuggestions.as_str())?;
     let read = uniji_server::air::prompt_suggestions(value)?;
-    Some(
-        read.iter()
-            .filter_map(|suggestion| {
-                let text = suggestion.trim();
-                (!text.is_empty() && Some(text) != last_prompt)
-                    .then(|| PromptSuggestion::new(vec![text.into()]))
-            })
-            .collect(),
-    )
+    Some(fresh(read.iter().map(String::as_str), last_prompt))
 }
 
 /// Holds and announces the suggestions `notification` carries, leaving it
@@ -83,13 +73,6 @@ pub(crate) async fn take(
         })
         .await;
     }
-}
-
-fn last_prompt(entries: &[TranscriptEntry]) -> Option<String> {
-    entries.iter().rev().find_map(|entry| match &entry.body {
-        EntryBody::UserMessage(_) => entry.body.text().map(|text| text.trim().to_string()),
-        _ => None,
-    })
 }
 
 /// Drops the prediction: the conversation it followed from is gone.

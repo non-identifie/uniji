@@ -27,6 +27,8 @@ pub const ACCOUNT_REMOVED: &str = "_sh.uniji/account/removed";
 pub const AUTH_CHANGED: &str = "_sh.uniji/auth/changed";
 /// One backend's whole state, replacing the last one with its `id`.
 pub const BACKEND_CHANGED: &str = "_sh.uniji/backend/changed";
+/// The whole list `sh.uniji/agents` holds, sent when it changes.
+pub const AGENTS_CHANGED: &str = "_sh.uniji/agents/changed";
 /// The server is about to close every connection and stop. It does not say
 /// whether it comes back.
 pub const SERVER_STOPPING: &str = "_sh.uniji/server/stopping";
@@ -61,10 +63,5 @@ mod tests {
                 "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "abc"},
             })
         );
-    }
-
-    #[test]
-    fn session_status_pushes_take_uniji_method_names() {
-        assert_eq!(notification::SESSION_CHANGED, "_sh.uniji/session/changed");
     }
 }

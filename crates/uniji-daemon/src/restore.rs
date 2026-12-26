@@ -18,10 +18,11 @@ use uniji_protocol::entry::{EntryBody, TranscriptEntry, v2};
 use uniji_protocol::{
     entry::EntryId,
     sequence::Seq,
-    session::{SessionId, SessionMark},
+    session::{PendingArchive, SessionId, SessionMark},
 };
 use uniji_server::repo::RestoredRepos;
 
+use crate::attention::Attention;
 use crate::config::SessionConfig;
 #[cfg(test)]
 use crate::sequence::SequencedEvent;
@@ -30,6 +31,7 @@ use crate::session_file::read::{Change, Read, ReadRecord, records};
 use crate::session_file::{Entries, Record, SessionHeader, Transcript, append_chunk};
 use crate::state::{LabelOrigin, RESTORED_GENERATION, SessionEntry};
 use crate::stored::FORMAT_VERSION;
+use crate::worktree::KeptTree;
 
 mod cut_off;
 mod files;
@@ -105,7 +107,7 @@ pub async fn restore(sessions_dir: &Path) -> Restored {
             *seq = log.current().await;
         }
         if let Some(entry) = restored.sessions.get_mut(&session_id) {
-            entry.archive_armed = false;
+            entry.pending_archive = None;
         }
     }
     restored
@@ -260,6 +262,7 @@ impl ReplayedFile {
             last_prompt_at: self.last_prompt_at,
             label: header.label,
             label_origin: self.label_origin,
+            title_requests: crate::state::TitleRequests::default(),
             label_n: header.label_n,
             adapter: header.adapter,
             notify: header.notify,
@@ -305,9 +308,10 @@ impl ReplayedFile {
             message_hops: 0,
             unread_since: standing.unread_since,
             mark: standing.mark,
-            archive_armed: standing.archive_armed,
-            needs_user: standing.needs_user,
-            needs_user_after: None,
+            pending_archive: standing.archive_armed.then_some(PendingArchive::Armed),
+            archive_arm: 0,
+            attention: standing.attention,
+            finish_notice: standing.finish_notice,
             pending_context_lost: self.pending_context_lost,
             pending_worktree_recut: None,
             pending_worktree_unrestored: None,
@@ -496,7 +500,8 @@ fn replay(contents: &str, path: &str) -> Option<Replay> {
                 | Record::WorktreeSource(_)
                 | Record::Background { .. }
                 | Record::ChildReport(_)
-                | Record::ArchiveArmed { .. }) => {
+                | Record::ArchiveArmed { .. }
+                | Record::FinishNotice { .. }) => {
                     standing.apply(record);
                 }
                 // Either a newer daemon's kind or a known kind that failed to decode (corruption).
@@ -561,7 +566,7 @@ struct Standing {
     declared: Option<SessionConfig>,
     archived_at: Option<u64>,
     mark: SessionMark,
-    needs_user: Option<String>,
+    attention: Attention,
     unread_since: Option<u64>,
     worktree: WorktreeStanding,
     source_worktree: Option<crate::worktree::SourceWorktree>,
@@ -569,6 +574,8 @@ struct Standing {
     background: Vec<crate::air_tasks::KeptTask>,
     /// Kept across a restart because an adapter host keeps the turn it waits on.
     archive_armed: bool,
+    /// Kept until a record withdraws it: the parent is owed the notice whatever ended the turn.
+    finish_notice: Option<crate::finish_notice::FinishNotice>,
     /// The last entry was written in the current shape, not lifted from an older one.
     tail_is_current: bool,
 }
@@ -592,22 +599,32 @@ impl Standing {
             Record::Archived { archived_at } => {
                 self.archived_at = Some(archived_at);
                 self.mark = SessionMark::Unmarked;
-                self.needs_user = None;
+                self.attention.withdraw();
                 self.unread_since = None;
                 self.background.clear();
                 self.archive_armed = false;
             }
             Record::Unarchived => self.archived_at = None,
             Record::Marked { mark } => self.mark = mark.read(),
-            Record::NeedsUser { reason } => self.needs_user = reason,
+            Record::NeedsUser {
+                reason,
+                details,
+                dismissed,
+            } => self.attention = Attention::stored(reason, details, dismissed),
             Record::Unread { since } => self.unread_since = since,
-            Record::WorktreeReleased => self.worktree.released = true,
+            Record::WorktreeReleased => {
+                self.worktree.released = true;
+                self.worktree.kept = None;
+            }
             Record::WorktreeBranch { branch } => self.worktree.last_seen_branch = Some(branch),
-            Record::WorktreeKept { reason } => self.worktree.kept = reason,
+            Record::WorktreeKept { reason, passes } => {
+                self.worktree.kept = reason.map(|why| KeptTree { why, passes });
+            }
             Record::WorktreeSource(source) => self.source_worktree = Some(source),
             Record::Background { tasks } => self.background = tasks,
             Record::ChildReport(chunk) => chunk.add_to(&mut self.background),
             Record::ArchiveArmed { armed } => self.archive_armed = armed,
+            Record::FinishNotice { owed } => self.finish_notice = owed,
             _ => {}
         }
     }
@@ -618,7 +635,7 @@ impl Standing {
 struct WorktreeStanding {
     released: bool,
     last_seen_branch: Option<String>,
-    kept: Option<String>,
+    kept: Option<KeptTree>,
 }
 
 impl WorktreeStanding {
@@ -694,9 +711,13 @@ fn relabel(
     line: usize,
 ) {
     let (origin, label) = match record {
-        Record::Renamed { label } => (LabelOrigin::Renamed, label),
+        Record::Renamed { label, .. } => (LabelOrigin::Renamed, label),
         Record::Generated { title } => (LabelOrigin::Generated, title),
-        Record::Titled { title } => (LabelOrigin::Titled, title),
+        Record::Titled {
+            title,
+            prompt: true,
+        } => (LabelOrigin::Prompt, title),
+        Record::Titled { title, .. } => (LabelOrigin::Titled, title),
         _ => return,
     };
     if held.yields_to(origin) {
@@ -763,7 +784,8 @@ mod daemon_tests {
     use crate::testing::{
         CHUNKS, Gate, LifecycleLog, LoadLog, MODES, ModeLog, NewSessionLog, Speaker, agent_text,
         dies_once_runner, harness_at, lifecycle_stub_runner, loadable_modes_stub_runner,
-        loadable_stub_runner, logging_stub_runner, modes_stub_runner, said, stub_runner, user_text,
+        loadable_stub_runner, logging_stub_runner, modes_stub_runner, plain_stub_runner, said,
+        stub_runner, user_text,
     };
 
     const RESTORED_ID: &str = "claude:1:acp-7";
@@ -925,17 +947,7 @@ mod daemon_tests {
 
     /// A daemon booted over `dir`, with one `claude` adapter backed by a stub.
     async fn daemon_over(dir: &TempDir) -> (Arc<SharedState>, broadcast::Receiver<SequencedEvent>) {
-        boot(
-            dir,
-            "claude",
-            stub_runner(
-                "stub-session",
-                None,
-                TraceLog::new(),
-                Arc::new(AtomicUsize::new(0)),
-            ),
-        )
-        .await
+        boot(dir, "claude", plain_stub_runner("stub-session", None)).await
     }
 
     /// The startup sequence `main` runs: restore the session list, then seed the
@@ -1012,6 +1024,8 @@ mod daemon_tests {
             if n % 2 == 0 {
                 lines.push(line(&Record::NeedsUser {
                     reason: Some("a choice".to_string()),
+                    details: None,
+                    dismissed: None,
                 }));
             }
             tokio::fs::write(
@@ -1025,6 +1039,8 @@ mod daemon_tests {
 
         crate::ipc::seed_push_with_restored(&state).await;
         let listed = session_list(&state).await;
+        assert_eq!(state.lists_answered.take(), (1, 20));
+        assert_eq!(state.lists_answered.take(), (0, 0), "each line starts over");
         let unlinked = uniji_protocol::prompt::media_uri(&crate::media::path_media_id(Path::new(
             "/tmp/linked-by-nobody",
         )));
@@ -1249,17 +1265,7 @@ mod daemon_tests {
     #[tokio::test]
     async fn a_delete_whose_adapter_cannot_start_still_deletes() {
         let dir = seeded_dir().await;
-        let (state, _events) = boot(
-            &dir,
-            "elsewhere",
-            stub_runner(
-                "acp",
-                None,
-                TraceLog::new(),
-                Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            ),
-        )
-        .await;
+        let (state, _events) = boot(&dir, "elsewhere", plain_stub_runner("acp", None)).await;
 
         let answer = handle_request(
             ClientRequest::Delete(uniji_protocol::session::DeleteSessionRequest::new(
@@ -2272,15 +2278,7 @@ mod daemon_tests {
         let restored = restore(dir.path()).await;
         let (state, _events) = harness_at(
             PathBuf::from(dir.path()),
-            vec![(
-                "codex".to_string(),
-                stub_runner(
-                    "stub-session",
-                    None,
-                    TraceLog::new(),
-                    Arc::new(AtomicUsize::new(0)),
-                ),
-            )],
+            vec![("codex".to_string(), plain_stub_runner("stub-session", None))],
         );
         *state.sessions.lock().await = restored.sessions;
 

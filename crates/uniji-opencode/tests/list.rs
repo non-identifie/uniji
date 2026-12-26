@@ -10,7 +10,7 @@ use uniji_protocol::session::{
 };
 use uniji_protocol::session_options::SessionConfigOptionCategory;
 
-use crate::common::connected;
+use crate::common::{connected, list_all, open, streaming, until};
 
 const ROOT: &str = "ses_01JCAAAAAAAAAAAAAAAAAAAAAA";
 
@@ -26,12 +26,7 @@ async fn until_status(
     ready: impl Fn(SessionState) -> bool,
 ) -> SessionState {
     for _ in 0..200 {
-        let result = listed(
-            hub,
-            ListSessionsRequest::default()
-                .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-        )
-        .await;
+        let result = list_all(hub).await;
         let status = result
             .sessions
             .iter()
@@ -45,16 +40,6 @@ async fn until_status(
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("timed out waiting for {what}");
-}
-
-async fn streaming(fake: &FakeOpenCode) {
-    for _ in 0..200 {
-        if fake.event_streams() == 1 {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("timed out waiting for the event stream");
 }
 
 /// A session nobody has opened still reflects what the server's one global event stream says,
@@ -91,16 +76,6 @@ async fn an_unopened_session_lists_requires_action_for_a_pending_permission() {
     assert_eq!(status, SessionState::RequiresAction);
 }
 
-async fn until_streams(fake: &FakeOpenCode, count: usize) {
-    for _ in 0..200 {
-        if fake.event_streams() == count {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("timed out waiting for {count} event streams");
-}
-
 /// A session nobody holds open has no transcript to rebuild a turn's end from across a gap, so a
 /// running mark the stream cannot vouch for must not survive the reconnect that follows a drop.
 #[tokio::test]
@@ -116,7 +91,7 @@ async fn an_unheld_sessions_running_mark_does_not_survive_a_stream_drop() {
     .await;
 
     fake.drop_event_streams();
-    until_streams(&fake, 2).await;
+    until("the reconnect", || fake.event_streams() == 2).await;
 
     let status = until_status(&hub, ROOT, "asleep after the drop", |status| {
         status == SessionState::Asleep
@@ -129,12 +104,7 @@ async fn an_unheld_sessions_running_mark_does_not_survive_a_stream_drop() {
 async fn a_session_never_mentioned_by_an_event_still_lists_asleep() {
     let (_fake, hub) = connected().await;
 
-    let result = listed(
-        &hub,
-        ListSessionsRequest::default()
-            .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-    )
-    .await;
+    let result = list_all(&hub).await;
 
     let session = result
         .sessions
@@ -148,12 +118,7 @@ async fn a_session_never_mentioned_by_an_event_still_lists_asleep() {
 async fn the_list_follows_the_cursor_across_every_project() {
     let (fake, hub) = connected().await;
 
-    let result = listed(
-        &hub,
-        ListSessionsRequest::default()
-            .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-    )
-    .await;
+    let result = list_all(&hub).await;
 
     let mut cwds: Vec<_> = result
         .sessions
@@ -214,20 +179,10 @@ async fn a_second_listing_does_not_read_a_seeded_sessions_requests_again() {
     let (fake, hub) = connected().await;
     streaming(&fake).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    listed(
-        &hub,
-        ListSessionsRequest::default()
-            .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-    )
-    .await;
+    list_all(&hub).await;
     let after_first = fake.targets().len();
 
-    listed(
-        &hub,
-        ListSessionsRequest::default()
-            .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-    )
-    .await;
+    list_all(&hub).await;
 
     let second: Vec<_> = fake.targets()[after_first..].to_vec();
     assert!(
@@ -247,12 +202,7 @@ async fn a_session_names_its_git_projects_root_not_its_directory() {
         json!({"id": "prj_notes", "canonical": "/Users/demo/notes"}),
     ]);
 
-    let result = listed(
-        &hub,
-        ListSessionsRequest::default()
-            .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-    )
-    .await;
+    let result = list_all(&hub).await;
 
     let mut repos: Vec<_> = result
         .sessions
@@ -297,12 +247,7 @@ async fn acps_archived_filter_answers_its_rows_and_absent_is_exclude() {
 async fn a_subagents_child_is_left_out_and_an_archived_session_is_listed_closed() {
     let (_fake, hub) = connected().await;
 
-    let result = listed(
-        &hub,
-        ListSessionsRequest::default()
-            .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-    )
-    .await;
+    let result = list_all(&hub).await;
 
     let ids: Vec<_> = result.sessions.iter().map(|s| s.id.as_str()).collect();
     assert!(!ids.contains(&"ses_01JCBBBBBBBBBBBBBBBBBBBBBB"));
@@ -336,12 +281,7 @@ async fn rows_are_most_recently_active_first_and_asleep_with_their_titles() {
     docs["time"]["updated"] = 1_762_650_000_000_u64.into();
     fake.set_pages(pages);
 
-    let result = listed(
-        &hub,
-        ListSessionsRequest::default()
-            .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-    )
-    .await;
+    let result = list_all(&hub).await;
 
     let ids: Vec<_> = result.sessions.iter().map(|s| s.id.as_str()).collect();
     assert_eq!(
@@ -380,14 +320,7 @@ async fn a_permission_raised_while_a_session_is_being_seeded_is_not_lost() {
     fake.hold_form_reads();
     let listing = tokio::spawn({
         let hub = hub.clone();
-        async move {
-            listed(
-                &hub,
-                ListSessionsRequest::default()
-                    .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-            )
-            .await
-        }
+        async move { list_all(&hub).await }
     });
     while fake.parked_form_reads() == 0 {
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -460,12 +393,7 @@ async fn quiet(events: &mut Events) {
 async fn a_listed_unopened_session_publishes_its_turn_start_and_end() {
     let (fake, hub) = connected().await;
     streaming(&fake).await;
-    listed(
-        &hub,
-        ListSessionsRequest::default()
-            .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-    )
-    .await;
+    list_all(&hub).await;
     let mut events = hub.events();
     let reads = row_reads(&fake);
 
@@ -489,12 +417,7 @@ async fn a_pushed_running_row_is_corrected_after_a_stream_drop() {
     let (fake, hub) = connected().await;
     hub.set_reconnect_delay(Duration::from_millis(20));
     streaming(&fake).await;
-    listed(
-        &hub,
-        ListSessionsRequest::default()
-            .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-    )
-    .await;
+    list_all(&hub).await;
     let mut events = hub.events();
     fake.emit("session.execution.started", json!({"sessionID": ROOT}));
     assert_eq!(
@@ -539,12 +462,7 @@ fn create_elsewhere(fake: &FakeOpenCode, parent: Option<&str>) -> Value {
 async fn a_session_created_elsewhere_is_pushed_and_its_turns_after_it() {
     let (fake, hub) = connected().await;
     streaming(&fake).await;
-    listed(
-        &hub,
-        ListSessionsRequest::default()
-            .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-    )
-    .await;
+    list_all(&hub).await;
     let mut events = hub.events();
 
     let created = create_elsewhere(&fake, None);
@@ -568,21 +486,9 @@ async fn a_listing_in_flight_keeps_a_session_created_meanwhile() {
     fake.hold_next_project_read();
     let listing = tokio::spawn({
         let hub = std::sync::Arc::clone(&hub);
-        async move {
-            listed(
-                &hub,
-                ListSessionsRequest::default()
-                    .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-            )
-            .await
-        }
+        async move { list_all(&hub).await }
     });
-    for _ in 0..200 {
-        if fake.parked_project_reads() == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    until("the parked listing", || fake.parked_project_reads() == 1).await;
     assert_eq!(fake.parked_project_reads(), 1, "the listing is parked");
 
     let created = create_elsewhere(&fake, None);
@@ -613,19 +519,9 @@ async fn a_subagents_child_created_elsewhere_publishes_nothing() {
 async fn a_session_gone_from_the_server_is_no_longer_tracked() {
     let (fake, hub) = connected().await;
     streaming(&fake).await;
-    listed(
-        &hub,
-        ListSessionsRequest::default()
-            .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-    )
-    .await;
+    list_all(&hub).await;
     fake.set_pages(vec![vec![]]);
-    listed(
-        &hub,
-        ListSessionsRequest::default()
-            .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-    )
-    .await;
+    list_all(&hub).await;
     let mut events = hub.events();
 
     fake.emit("session.execution.started", json!({"sessionID": ROOT}));
@@ -670,12 +566,7 @@ async fn an_unopened_row_carries_its_models_name() {
         None,
     );
 
-    let result = listed(
-        &hub,
-        ListSessionsRequest::default()
-            .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-    )
-    .await;
+    let result = list_all(&hub).await;
 
     let model = |id: &str| {
         model_reading(
@@ -700,12 +591,7 @@ async fn an_unopened_sessions_model_change_republishes_its_row() {
     let (fake, hub) = connected().await;
     stocked(&fake);
     streaming(&fake).await;
-    listed(
-        &hub,
-        ListSessionsRequest::default()
-            .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-    )
-    .await;
+    list_all(&hub).await;
     let mut events = hub.events();
     let model = json!({"providerID": "local", "id": "tiny"});
 
@@ -730,15 +616,6 @@ fn catalogue_reads_of(fake: &FakeOpenCode, directory: &str) -> usize {
         .filter(|target| target.starts_with("/api/model") || target.starts_with("/api/agent"))
         .filter(|target| target.ends_with(&query))
         .count()
-}
-
-async fn list_all(hub: &uniji_opencode::Hub) {
-    listed(
-        hub,
-        ListSessionsRequest::default()
-            .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-    )
-    .await;
 }
 
 /// A removed worktree answers 404 to every catalogue read, so listings stop asking.
@@ -768,15 +645,7 @@ async fn opening_a_session_in_a_gone_location_reads_it_again() {
     list_all(&hub).await;
     let before = catalogue_reads_of(&fake, NOTES);
 
-    hub.open_session(
-        uniji_protocol::session::OpenSessionRequest {
-            session_id: IN_NOTES.into(),
-            limit: None,
-        },
-        &uniji_server::snapshot::SnapshotHold::none(),
-    )
-    .await
-    .expect("opened");
+    open(&hub, IN_NOTES).await;
 
     assert!(catalogue_reads_of(&fake, NOTES) > before);
 }
@@ -840,4 +709,24 @@ async fn a_gone_location_no_listing_names_is_forgotten() {
     list_all(&hub).await;
 
     assert!(catalogue_reads_of(&fake, NOTES) > before);
+}
+
+/// A deleted worktree takes `OpenCode` seconds to refuse, so only a returned row's location is read.
+#[tokio::test]
+async fn a_listing_reads_the_catalogues_of_the_rows_it_returns_only() {
+    let (fake, hub) = connected().await;
+
+    let result = listed(
+        &hub,
+        ListSessionsRequest::default().cwd(std::path::PathBuf::from("/Users/demo/Code/app")),
+    )
+    .await;
+
+    assert_ne!(
+        result.sessions,
+        [] as [uniji_protocol::session::SessionInfo; 0]
+    );
+    assert_eq!(catalogue_reads_of(&fake, "/Users/demo/Code/app"), 3);
+    assert_eq!(catalogue_reads_of(&fake, "/Users/demo/Code/site"), 0);
+    assert_eq!(catalogue_reads_of(&fake, NOTES), 0);
 }

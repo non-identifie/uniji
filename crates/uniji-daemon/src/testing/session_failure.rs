@@ -1,7 +1,5 @@
 //! A stub agent whose every turn reports a typed failure.
 
-use std::sync::Arc;
-
 use agent_client_protocol::util::MatchDispatch;
 use agent_client_protocol::v1;
 use agent_client_protocol::v1::schema::{
@@ -10,13 +8,9 @@ use agent_client_protocol::v1::schema::{
     SessionUpdate, StopReason,
 };
 use agent_client_protocol::{Agent, Client, ConnectTo};
-use anyhow::Result;
-use futures::future::BoxFuture;
 
-use super::stub_meta;
-use crate::acp::run_agent_connection;
-use crate::adapter::{AdapterCtx, AdapterRunner};
-use crate::proxy::TraceLog;
+use super::{agent_runner, stub_meta};
+use crate::adapter::AdapterRunner;
 
 /// How a stub reports a typed failure: as a `session_info_update` before an
 /// ordinary end, or as the `_meta` of the prompt response that ends the turn.
@@ -115,18 +109,5 @@ fn session_failure_stub_agent(delivery: FailureDelivery) -> impl ConnectTo<Clien
 /// A runner whose agent ends each turn with a limit failure, delivered as
 /// `delivery` says.
 pub fn session_failure_stub_runner(delivery: FailureDelivery) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                session_failure_stub_agent(delivery),
-                TraceLog::new(),
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
-    })
+    agent_runner(move || session_failure_stub_agent(delivery))
 }

@@ -112,3 +112,24 @@ async fn a_session_in_a_directory_hydra_cannot_start_in_says_so() {
     let message = reply["error"]["message"].as_str().unwrap_or_default();
     assert!(message.contains("does not exist"), "{reply}");
 }
+
+#[tokio::test]
+async fn a_session_with_no_agent_on_an_unreachable_hydra_says_unreachable() {
+    let (hydra, hub) = connected("/srv/home").await;
+    let mut client = handshaken(Arc::clone(&hub)).await;
+    hydra.go_down();
+
+    let reply = call(&mut client, 1, "session/new", json!({})).await;
+
+    assert_eq!(reply["error"]["data"]["reason"], "unreachable", "{reply}");
+}
+
+#[tokio::test]
+async fn a_session_with_no_agent_on_a_failing_config_is_not_answered_no_default() {
+    let (hydra, hub) = connected("/srv/home").await;
+    hydra.fail_config();
+
+    let reply = ask(&hub, "session/new", json!({})).await;
+
+    assert_eq!(reply["error"]["data"]["reason"], "agentFailed", "{reply}");
+}

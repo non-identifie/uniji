@@ -1,5 +1,6 @@
 //! What the daemon serves beyond the protocol: the methods its own session tools call, the
-//! `trusted` profile they connect as, `_sh.uniji/shutdown` and `_sh.uniji/agents/reload`.
+//! `trusted` profile they connect as, `_sh.uniji/shutdown`, `_sh.uniji/agents/reload` and
+//! `_sh.uniji/hook/run`.
 
 use crate::envelope::{RpcError, error_code};
 use crate::initialize::{Implementation, InitializeRequest, InitializeRequestExt as _};
@@ -13,8 +14,13 @@ use serde_json::Value;
 pub mod method {
     /// Stop the daemon once the answer is written.
     pub const SHUTDOWN: &str = "_sh.uniji/shutdown";
-    /// Reread the agents' commands from the configuration the daemon was started with.
+    /// Reread the agents from the configuration the daemon was started with.
     pub const RELOAD_AGENTS: &str = "_sh.uniji/agents/reload";
+    /// List the servers running on the daemon's machine that its configuration does not
+    /// declare.
+    pub const DISCOVER_SERVERS: &str = "_sh.uniji/server/discover";
+    /// Run the hooks the configuration declares for an event an agent's own hook raised.
+    pub const RUN_HOOKS: &str = "_sh.uniji/hook/run";
     /// Archive the session a token is bound to once its turn ends. The token is the authority.
     pub const SELF_ARCHIVE: &str = "_sh.uniji/self/archive";
     /// Say a person is what the session bound to a token waits on.
@@ -34,6 +40,9 @@ pub mod method {
     pub const SELF_SEND: &str = "_sh.uniji/self/send";
     /// Attach a file to the turn of the session a token is bound to.
     pub const SELF_ATTACH: &str = "_sh.uniji/self/attach";
+    /// Ask the person on the calling session's card for a mode a start scheduled for later
+    /// names, when it asks less than the caller's.
+    pub const SELF_ASK_MODE: &str = "_sh.uniji/self/ask_mode";
 }
 
 /// The capabilities, under `capabilities._meta`, that announce [`method`].
@@ -42,6 +51,10 @@ pub mod key {
     pub const SHUTDOWN: &str = "sh.uniji/shutdown";
     /// The daemon serves [`super::method::RELOAD_AGENTS`].
     pub const RELOAD_AGENTS: &str = "sh.uniji/reloadAgents";
+    /// The daemon serves [`super::method::DISCOVER_SERVERS`].
+    pub const DISCOVER_SERVERS: &str = "sh.uniji/discoverServers";
+    /// The daemon serves [`super::method::RUN_HOOKS`].
+    pub const RUN_HOOKS: &str = "sh.uniji/runHooks";
     /// The daemon serves the `_sh.uniji/self/*` methods.
     pub const SESSION_TOOLS: &str = "sh.uniji/sessionTools";
 }
@@ -97,7 +110,20 @@ pub fn initialize_as(info: Implementation, profile: Profile) -> InitializeReques
     request
 }
 
-const TRUSTED_GRANTED: [&str; 27] = [
+const SELF_METHODS: [&str; 10] = [
+    method::SELF_ARCHIVE,
+    method::SELF_NEEDS_USER,
+    method::SELF_SET_TITLE,
+    method::SELF_FORK,
+    method::SELF_START,
+    method::SELF_LIST,
+    method::SELF_CLOSE,
+    method::SELF_SEND,
+    method::SELF_ATTACH,
+    method::SELF_ASK_MODE,
+];
+
+const TRUSTED_GRANTED: [&str; 18] = [
     protocol::INITIALIZE,
     protocol::LIST_SESSIONS,
     protocol::NEW_SESSION,
@@ -112,39 +138,23 @@ const TRUSTED_GRANTED: [&str; 27] = [
     protocol::SET_TITLE,
     protocol::FORK,
     protocol::RESUME,
-    method::SELF_ARCHIVE,
-    method::SELF_NEEDS_USER,
-    method::SELF_SET_TITLE,
-    method::SELF_FORK,
-    method::SELF_START,
-    method::SELF_LIST,
-    method::SELF_CLOSE,
-    method::SELF_SEND,
-    method::SELF_ATTACH,
     protocol::SET_CONFIG_OPTION,
     protocol::SUBSCRIBE,
     protocol::LIST_DIRECTORY,
     protocol::LIST_AGENTS,
 ];
 
-const OWN: [&str; 11] = [
+const OWN: [&str; 4] = [
     method::SHUTDOWN,
     method::RELOAD_AGENTS,
-    method::SELF_ARCHIVE,
-    method::SELF_NEEDS_USER,
-    method::SELF_SET_TITLE,
-    method::SELF_FORK,
-    method::SELF_START,
-    method::SELF_LIST,
-    method::SELF_CLOSE,
-    method::SELF_SEND,
-    method::SELF_ATTACH,
+    method::DISCOVER_SERVERS,
+    method::RUN_HOOKS,
 ];
 
 /// Whether `method` is one only the daemon serves.
 #[must_use]
 pub fn owns(method: &str) -> bool {
-    OWN.contains(&method)
+    OWN.contains(&method) || SELF_METHODS.contains(&method)
 }
 
 /// Whether `profile` is granted `method`. A method nobody defines is granted to a client,
@@ -153,7 +163,7 @@ pub fn owns(method: &str) -> bool {
 pub fn granted(profile: Profile, method: &str) -> bool {
     match profile {
         Profile::Client => true,
-        Profile::Trusted => TRUSTED_GRANTED.contains(&method),
+        Profile::Trusted => TRUSTED_GRANTED.contains(&method) || SELF_METHODS.contains(&method),
     }
 }
 
@@ -161,7 +171,7 @@ pub fn granted(profile: Profile, method: &str) -> bool {
 /// to every profile.
 #[must_use]
 pub fn withheld(method: &str) -> RpcError {
-    if protocol::ALL.contains(&method) || OWN.contains(&method) {
+    if protocol::ALL.contains(&method) || owns(method) {
         refused_to(Profile::Trusted, method)
     } else {
         RpcError::method_not_found(method)
@@ -261,10 +271,29 @@ pub fn is_scripted(row: &SessionInfo) -> bool {
 pub struct ArchiveSelfRequest {
     /// The token bound to the calling session.
     pub token: String,
-    /// Another session to archive at once. Absent, or naming the calling session, archives the
-    /// caller as before.
+    /// Another session to archive at once, unless a `PreArchive` hook refuses or asks to check
+    /// first. Absent, or naming the calling session, archives the caller as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
+    /// What the agent checked, for a guard to read. Absent when it checked nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Skips the guards of `PreArchive`. Absent means false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force: Option<bool>,
+}
+
+impl ArchiveSelfRequest {
+    /// A request naming no note and no force.
+    #[must_use]
+    pub fn new(token: impl Into<String>, session_id: Option<SessionId>) -> Self {
+        Self {
+            token: token.into(),
+            session_id,
+            note: None,
+            force: None,
+        }
+    }
 }
 
 /// What became of an agent's request to archive its session.
@@ -277,6 +306,9 @@ pub enum ArchiveSelfOutcome {
     Armed,
     /// No turn was running: the session is archived.
     Archived,
+    /// A guard asked the caller to check first: nothing is archived, and the response's
+    /// `prompt` says what to check.
+    Checking,
     /// An outcome this build does not know, kept as received. Read as neither.
     #[serde(untagged)]
     Other(String),
@@ -287,6 +319,9 @@ pub enum ArchiveSelfOutcome {
 pub struct ArchiveSelfResponse {
     /// What became of the request.
     pub outcome: ArchiveSelfOutcome,
+    /// What a guard asked the caller to check, when the outcome is `checking`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
 }
 
 /// `_sh.uniji/self/needs_user`'s params: an agent says nothing moves until a person acts.
@@ -297,21 +332,32 @@ pub struct NeedsUserRequest {
     pub token: String,
     /// What a person has to do, one line of 1 to 200 characters.
     pub reason: String,
+    /// What to read before acting: Markdown, 1 to 2,000 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
 }
 
 /// The answer to `_sh.uniji/self/needs_user`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NeedsUserResponse {}
+pub struct NeedsUserResponse {
+    /// The person dismissed this reason and has not written since, so nothing shows.
+    /// Absent when the request shows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dismissed: bool,
+}
 
 /// `_sh.uniji/self/set_title`'s params: the session a token is bound to names itself, as a
-/// person's `session/set_title` would. Answered with the title stored.
+/// person's `session/set_title` would, or asks for a generated title. Answered with the title
+/// stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetSelfTitleRequest {
     /// The token bound to the calling session.
     pub token: String,
-    /// The title, checked as `session/set_title` checks one.
-    pub title: String,
+    /// The title, checked as `session/set_title` checks one. Absent asks for one to be
+    /// generated, which leaves a person's title in place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// `_sh.uniji/self/fork`'s params: the session a token is bound to is forked. Answered as
@@ -358,6 +404,10 @@ pub struct StartSelfRequest {
     /// Starts the session unattended, as `session/new`'s `unattended` does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unattended: Option<bool>,
+    /// Sends the calling session a message once the turn `prompt` starts has ended. Needs a
+    /// `prompt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_on_finish: Option<bool>,
 }
 
 /// `_sh.uniji/self/list`'s params: every session the daemon holds, for a token still bound.
@@ -421,15 +471,136 @@ pub struct AttachSelfResponse {
     pub link: crate::entry::v2::ResourceLink,
 }
 
+/// `_sh.uniji/self/ask_mode`'s params: the starting values of a session the calling session
+/// schedules for later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskModeRequest {
+    /// The token bound to the calling session.
+    pub token: String,
+    /// The starting values the scheduled session will name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_options: Vec<crate::session_options::InitialSessionConfigOption>,
+}
+
+/// `_sh.uniji/self/ask_mode`'s result, answered once the mode needs no asking or the person
+/// allowed it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskModeResponse {}
+
 /// `_sh.uniji/shutdown`'s result, written before the daemon stops.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShutdownResponse {}
 
-/// `_sh.uniji/agents/reload`'s result: the agents now declared with another command.
+/// `_sh.uniji/agents/reload`'s result: what the reread changed, each list in declaration order.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReloadAgentsResponse {
-    /// Their ids, in declaration order; empty when no command changed.
+    /// The agents still declared, now with another command.
     pub changed: Vec<String>,
+    /// The agents declared now and not before.
+    #[serde(default)]
+    pub added: Vec<String>,
+    /// The agents declared before and not now, in the order they were declared.
+    #[serde(default)]
+    pub removed: Vec<String>,
+}
+
+/// `_sh.uniji/server/discover`'s result.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoverServersResponse {
+    /// The servers found, none of them declared; empty when nothing was found.
+    pub servers: Vec<DiscoveredServer>,
+}
+
+/// A server running on the daemon's machine that its configuration does not declare.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredServer {
+    /// The kind it answered as, as `[servers.<id>] kind` reads.
+    pub kind: String,
+    /// Where the daemon's machine reaches it, as `[servers.<id>] address` reads.
+    pub address: String,
+    /// The `uniji server add` command that declares it, run on the daemon's machine.
+    pub command: String,
+}
+
+/// What [`key::RUN_HOOKS`] carries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunHooksCapability {
+    /// The seconds the hooks of one event may take together, the longest of the events': what
+    /// a caller waits before it gives up on an answer.
+    pub timeout: u64,
+}
+
+/// `_sh.uniji/hook/run`'s params.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunHooksRequest {
+    /// The event as a hook reads it, `hook_event_name` included, in the hooks' own
+    /// `snake_case`.
+    pub input: serde_json::Map<String, Value>,
+    /// The adapter the caller runs under, which a daemon names in the environment of every
+    /// agent it starts. Absent from an agent no daemon started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
+    /// The directory the agent's own process runs in, for a plugin's hook alone, which has to
+    /// be told of one: what it reads where `input` names no directory of the session's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The seconds the caller waits for the answer. The hooks of plugins, which run last, end
+    /// before that, so what the others answered still reaches it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+}
+
+/// `_sh.uniji/hook/run`'s result.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunHooksResponse {
+    /// What the hooks answered together; empty when none had an opinion.
+    pub answer: HookAnswer,
+    /// The hooks that failed, in the order they ran, whatever their failure was read as.
+    #[serde(default)]
+    pub failures: Vec<HookFailure>,
+}
+
+/// The object a hook answers with, in the hooks' own `snake_case`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HookAnswer {
+    /// Absent when no hook had an opinion, which is not an `allow`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<HookDecision>,
+    /// Why; always there on a `deny`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// What replaces the tool's input, or the prompt's text, when it goes ahead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_input: Option<Value>,
+    /// Text for the agent's model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additional_context: Option<String>,
+}
+
+/// What a guard or a follow-up decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HookDecision {
+    /// The action goes ahead.
+    Allow,
+    /// The action is refused.
+    Deny,
+    /// The person decides.
+    Ask,
+    /// The session's agent is sent the `reason`.
+    Continue,
+}
+
+/// A hook that crashed, timed out or answered badly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookFailure {
+    /// What the hook runs, as declared: a command, a text, a skill or an MCP tool's name. `side-chat`
+    /// for a side chat, and a plugin's name for a hook it registered.
+    pub hook: String,
+    /// What went wrong, to read after the hook's name.
+    pub detail: String,
 }
 
 /// A method only the daemon serves, decoded.
@@ -455,10 +626,16 @@ pub enum DaemonRequest {
     SendSelf(SendSelfRequest),
     /// The calling session attaches a file to its turn.
     AttachSelf(AttachSelfRequest),
+    /// The calling session asks for a mode it schedules a session in.
+    AskMode(AskModeRequest),
     /// The daemon stops.
     Shutdown,
-    /// The daemon rereads its agents' commands.
+    /// The daemon rereads its agents.
     ReloadAgents,
+    /// The daemon lists the servers beside it that it does not declare.
+    DiscoverServers,
+    /// The daemon runs an event's hooks.
+    RunHooks(RunHooksRequest),
 }
 
 impl DaemonRequest {
@@ -481,8 +658,11 @@ impl DaemonRequest {
             method::SELF_CLOSE => params_of(params).map(Self::CloseSelf),
             method::SELF_SEND => params_of(params).map(Self::SendSelf),
             method::SELF_ATTACH => params_of(params).map(Self::AttachSelf),
+            method::SELF_ASK_MODE => params_of(params).map(Self::AskMode),
             method::SHUTDOWN => Ok(Self::Shutdown),
             method::RELOAD_AGENTS => Ok(Self::ReloadAgents),
+            method::DISCOVER_SERVERS => Ok(Self::DiscoverServers),
+            method::RUN_HOOKS => params_of(params).map(Self::RunHooks),
             unknown => Err(RpcError::method_not_found(unknown)),
         }
     }
@@ -500,8 +680,11 @@ impl DaemonRequest {
             Self::CloseSelf(_) => method::SELF_CLOSE,
             Self::SendSelf(_) => method::SELF_SEND,
             Self::AttachSelf(_) => method::SELF_ATTACH,
+            Self::AskMode(_) => method::SELF_ASK_MODE,
             Self::Shutdown => method::SHUTDOWN,
             Self::ReloadAgents => method::RELOAD_AGENTS,
+            Self::DiscoverServers => method::DISCOVER_SERVERS,
+            Self::RunHooks(_) => method::RUN_HOOKS,
         }
     }
 
@@ -518,7 +701,9 @@ impl DaemonRequest {
             Self::CloseSelf(params) => serde_json::to_value(params),
             Self::SendSelf(params) => serde_json::to_value(params),
             Self::AttachSelf(params) => serde_json::to_value(params),
-            Self::Shutdown | Self::ReloadAgents => Ok(Value::Null),
+            Self::AskMode(params) => serde_json::to_value(params),
+            Self::RunHooks(params) => serde_json::to_value(params),
+            Self::Shutdown | Self::ReloadAgents | Self::DiscoverServers => Ok(Value::Null),
         };
         encoded.unwrap_or(Value::Null)
     }
@@ -573,9 +758,13 @@ mod tests {
         for (wire, outcome) in [
             ("armed", ArchiveSelfOutcome::Armed),
             ("archived", ArchiveSelfOutcome::Archived),
+            ("checking", ArchiveSelfOutcome::Checking),
             ("held", ArchiveSelfOutcome::Other("held".to_string())),
         ] {
-            let answer = ArchiveSelfResponse { outcome };
+            let answer = ArchiveSelfResponse {
+                outcome,
+                prompt: None,
+            };
             let encoded = serde_json::to_value(&answer).expect("encodes");
             assert_eq!(encoded, json!({"outcome": wire}));
             let decoded: ArchiveSelfResponse = serde_json::from_value(encoded).expect("decodes");
@@ -603,7 +792,7 @@ mod tests {
     }
 
     #[test]
-    fn the_trusted_profile_is_refused_seventeen_client_methods_and_no_other() {
+    fn the_trusted_profile_is_refused_twenty_one_methods_and_no_other() {
         let mut expected = vec![
             protocol::ARCHIVE,
             protocol::AUTH_LOGIN,
@@ -611,6 +800,8 @@ mod tests {
             protocol::AUTH_STATUS,
             protocol::CLOSE,
             protocol::DELETE,
+            protocol::DISARM_ARCHIVE,
+            protocol::DISMISS_ATTENTION,
             protocol::LIST_ACCOUNTS,
             protocol::MARK_READ,
             protocol::PUSH_REGISTER,
@@ -622,10 +813,13 @@ mod tests {
             protocol::UNARCHIVE,
             method::SHUTDOWN,
             method::RELOAD_AGENTS,
+            method::DISCOVER_SERVERS,
+            method::RUN_HOOKS,
         ];
         let mut refused: Vec<&str> = protocol::ALL
             .iter()
             .chain(OWN.iter())
+            .chain(SELF_METHODS.iter())
             .copied()
             .filter(|name| !granted(Profile::Trusted, name))
             .collect();
@@ -652,6 +846,14 @@ mod tests {
     }
 
     #[test]
+    fn a_reload_answered_by_an_older_daemon_still_reads() {
+        let answer: ReloadAgentsResponse =
+            serde_json::from_value(json!({"changed": ["sample"]})).expect("decodes");
+        assert_eq!(answer.changed, ["sample"]);
+        assert!(answer.added.is_empty() && answer.removed.is_empty());
+    }
+
+    #[test]
     fn a_daemon_request_round_trips_through_its_method_and_params() {
         for request in [
             DaemonRequest::ForkSelf(ForkSelfRequest {
@@ -664,6 +866,14 @@ mod tests {
                 message: "hi".to_string(),
             }),
             DaemonRequest::ReloadAgents,
+            DaemonRequest::RunHooks(RunHooksRequest {
+                input: [("hook_event_name".to_string(), json!("PreToolUse"))]
+                    .into_iter()
+                    .collect(),
+                adapter: Some("sample".to_string()),
+                cwd: None,
+                timeout: Some(25),
+            }),
         ] {
             let decoded =
                 DaemonRequest::decode(request.method(), request.params()).expect("decodes");

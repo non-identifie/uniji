@@ -70,17 +70,10 @@ impl SessionList {
         }
     }
 
-    pub(crate) fn rewinding(mut self, served: bool) -> Self {
-        self.rewind = rewind_capability(served);
-        self
-    }
-
-    pub(crate) fn forking(
-        mut self,
-        grant: Option<uniji_protocol::session::ForkCapability>,
-    ) -> Self {
-        self.fork = grant;
-        self
+    /// Each row's rewind and fork, as the connection's `initialize` advertised them.
+    pub(crate) fn serving(&mut self, hello: &crate::upstream::Hello) {
+        self.rewind = rewind_capability(hello.rewinds);
+        self.fork = crate::fork::grant(hello.fork);
     }
 
     pub(crate) fn query(&self) -> String {
@@ -101,7 +94,7 @@ impl SessionList {
             .iter()
             .filter_map(|row| row.get("sessionId").and_then(Value::as_str))
             .collect();
-        let mut out = self.merge(page);
+        let mut out = self.merge(page)?;
         self.archive.retain(&listed);
         let gone: Vec<String> = self
             .rows
@@ -116,13 +109,12 @@ impl SessionList {
     /// hydra's merge rule: the page's warm rows replace the warm set, its cold
     /// rows are upserted, and `removed` is deleted.
     /// `PROTOCOL.md` § `GET /v1/sessions`, `since=`
-    pub(crate) fn merge(&mut self, page: &Value) -> Vec<Emitted> {
+    pub(crate) fn merge(&mut self, page: &Value) -> anyhow::Result<Vec<Emitted>> {
         let mut out = Vec::new();
         let rows = page
             .get("sessions")
             .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+            .context("a page with no `sessions` array")?;
         let removed: HashSet<&str> = page
             .get("removed")
             .and_then(Value::as_array)
@@ -164,7 +156,7 @@ impl SessionList {
         if let Some(cursor) = page.get("cursor").filter(|cursor| cursor.is_number()) {
             self.cursor = Some(cursor.to_string());
         }
-        out
+        Ok(out)
     }
 
     pub(crate) fn remove(&mut self, session_id: &str) -> Option<Emitted> {
@@ -558,6 +550,8 @@ fn row_summary(row: &Value) -> Option<SessionInfo> {
             unread_since: unread_since(row),
             mark: uniji_protocol::session::SessionMark::Unmarked,
             needs_user: needs_user(None, flag(row, "awaitingInput") && !flag(row, "busy")),
+            attention: None,
+            pending_archive: None,
             unattended: false,
             parent: None,
             subagent: false,
@@ -626,13 +620,31 @@ mod tests {
         let mut list = SessionList::default();
         list.merge(
             &json!({"sessions": [{"sessionId": "kept", "status": "cold", "interactive": true}]}),
-        );
+        )
+        .expect("a page");
 
         for page in [Value::Null, json!({}), json!({"sessions": "none"})] {
             assert!(list.replace(&page).is_err(), "{page}");
         }
 
         assert_eq!(list.closed("kept"), Some(true));
+    }
+
+    #[test]
+    fn an_incremental_page_with_no_sessions_array_cools_nothing() {
+        let mut list = SessionList::default();
+        list.merge(&page("warm", &json!({"busy": true})))
+            .expect("a page");
+
+        for page in [
+            Value::Null,
+            json!({"cursor": 7}),
+            json!({"sessions": "none"}),
+        ] {
+            assert!(list.merge(&page).is_err(), "{page}");
+        }
+
+        assert_eq!(*held(&list).status(), SessionState::Running);
     }
 
     const UPDATED_AT_MS: u64 = 1_792_173_683_000;
@@ -662,9 +674,9 @@ mod tests {
     #[test]
     fn a_recorded_cold_row_is_asleep_without_archived_at() {
         let mut list = SessionList::default();
-        list.merge(&page("warm", &json!({})));
+        list.merge(&page("warm", &json!({}))).expect("a page");
 
-        list.merge(&page("cold", &json!({})));
+        list.merge(&page("cold", &json!({}))).expect("a page");
 
         assert_eq!(*held(&list).status(), SessionState::Asleep);
         assert_eq!(held(&list).uniji.archived_at, None);
@@ -674,9 +686,9 @@ mod tests {
     #[test]
     fn a_session_that_cools_out_of_the_warm_set_is_asleep_when_recorded() {
         let mut list = SessionList::default();
-        list.merge(&page("warm", &json!({})));
+        list.merge(&page("warm", &json!({}))).expect("a page");
 
-        list.merge(&json!({"sessions": []}));
+        list.merge(&json!({"sessions": []})).expect("a page");
 
         assert_eq!(*held(&list).status(), SessionState::Asleep);
         assert_eq!(list.closed("s"), Some(false));
@@ -686,7 +698,7 @@ mod tests {
     fn an_unrecorded_cold_row_is_still_closed() {
         let mut list = SessionList::default();
 
-        list.merge(&page("cold", &json!({})));
+        list.merge(&page("cold", &json!({}))).expect("a page");
 
         assert_eq!(list.closed("s"), Some(true));
         assert_eq!(list.take_archive_change(), None);
@@ -695,11 +707,11 @@ mod tests {
     #[test]
     fn a_closed_row_stays_closed_until_activity_after_the_close() {
         let mut list = SessionList::default();
-        list.merge(&page("warm", &json!({})));
+        list.merge(&page("warm", &json!({}))).expect("a page");
         let at = now_ms() + 1_000;
 
         list.close("s", at);
-        list.merge(&page("cold", &json!({})));
+        list.merge(&page("cold", &json!({}))).expect("a page");
 
         assert_eq!(held(&list).uniji.archived_at, Some(at));
         assert_eq!(
@@ -707,7 +719,8 @@ mod tests {
             json!({"at": at, "closed": true})
         );
 
-        list.merge(&page("cold", &json!({"lastTurnEndedAt": at + 1})));
+        list.merge(&page("cold", &json!({"lastTurnEndedAt": at + 1})))
+            .expect("a page");
 
         assert_eq!(held(&list).uniji.archived_at, None);
         assert_eq!(archived(&mut list)["sessions"]["s"].get("closed"), None);
@@ -718,14 +731,14 @@ mod tests {
         let workspace =
             json!({"workspace": {"provider": "git", "vcs": {"branch": "hydra/uniji-1"}}});
         let mut list = SessionList::default();
-        list.merge(&page("warm", &workspace));
+        list.merge(&page("warm", &workspace)).expect("a page");
         let kept =
             |list: &SessionList| held(list).uniji.checkout.and_then(|checkout| checkout.kept);
 
         assert_eq!(kept(&list), None);
 
         list.close("s", now_ms() + 1_000);
-        list.merge(&page("cold", &workspace));
+        list.merge(&page("cold", &workspace)).expect("a page");
 
         assert_eq!(kept(&list).as_deref(), Some(HYDRA_KEEPS));
     }
@@ -736,7 +749,8 @@ mod tests {
         list.merge(&page(
             "cold",
             &json!({"lastTurnEndedAt": UPDATED_AT_MS + 60_000}),
-        ));
+        ))
+        .expect("a page");
 
         list.close("s", UPDATED_AT_MS);
 
@@ -746,7 +760,7 @@ mod tests {
     #[test]
     fn reopening_clears_the_close() {
         let mut list = SessionList::default();
-        list.merge(&page("cold", &json!({})));
+        list.merge(&page("cold", &json!({}))).expect("a page");
 
         let events = list.reopen("s");
 
@@ -758,7 +772,7 @@ mod tests {
     #[test]
     fn an_arrived_archive_rederives_held_rows() {
         let mut list = SessionList::default();
-        list.merge(&page("cold", &json!({})));
+        list.merge(&page("cold", &json!({}))).expect("a page");
 
         let events =
             list.merge_archive(Archive::parse(r#"{"sessions":{"s":{"at":1}}}"#).expect("parses"));
@@ -770,7 +784,7 @@ mod tests {
     #[test]
     fn an_arrived_archive_keeps_ids_only_this_side_recorded() {
         let mut list = SessionList::default();
-        list.merge(&page("warm", &json!({})));
+        list.merge(&page("warm", &json!({}))).expect("a page");
         let _ = list.take_archive_change();
 
         list.merge_archive(
@@ -788,7 +802,7 @@ mod tests {
     #[test]
     fn a_full_page_without_a_recorded_id_forgets_it() {
         let mut list = SessionList::default();
-        list.merge(&page("warm", &json!({})));
+        list.merge(&page("warm", &json!({}))).expect("a page");
         let _ = list.take_archive_change();
 
         list.replace(&json!({"sessions": []})).expect("a full page");
@@ -801,10 +815,11 @@ mod tests {
     #[test]
     fn a_rename_of_a_closed_cold_session_keeps_it_closed() {
         let mut list = SessionList::default();
-        list.merge(&page("warm", &json!({})));
+        list.merge(&page("warm", &json!({}))).expect("a page");
         list.close("s", UPDATED_AT_MS + 1_000);
 
-        list.merge(&page("cold", &json!({"updatedAt": LONG_AFTER_ANY_CLOSE})));
+        list.merge(&page("cold", &json!({"updatedAt": LONG_AFTER_ANY_CLOSE})))
+            .expect("a page");
 
         assert_eq!(list.closed("s"), Some(true));
     }
@@ -812,10 +827,11 @@ mod tests {
     #[test]
     fn a_warm_row_active_after_the_close_reopens_it() {
         let mut list = SessionList::default();
-        list.merge(&page("warm", &json!({})));
+        list.merge(&page("warm", &json!({}))).expect("a page");
         list.close("s", UPDATED_AT_MS + 1_000);
 
-        list.merge(&page("warm", &json!({"updatedAt": LONG_AFTER_ANY_CLOSE})));
+        list.merge(&page("warm", &json!({"updatedAt": LONG_AFTER_ANY_CLOSE})))
+            .expect("a page");
 
         assert_eq!(list.closed("s"), Some(false));
     }
@@ -835,10 +851,11 @@ mod tests {
     #[test]
     fn a_signalled_close_stands_against_the_turn_it_was_stamped_with() {
         let mut list = SessionList::default();
-        list.merge(&page("warm", &json!({})));
+        list.merge(&page("warm", &json!({}))).expect("a page");
         let signal_at = now_ms() + 1_000;
         let ended = signal_at + 1_170;
-        list.merge(&page("cold", &json!({"lastTurnEndedAt": ended})));
+        list.merge(&page("cold", &json!({"lastTurnEndedAt": ended})))
+            .expect("a page");
 
         list.signalled_archive("s", ended, signal_at);
 
@@ -852,10 +869,11 @@ mod tests {
     #[test]
     fn a_signal_is_judged_against_the_record_as_it_stands_after_the_fetch() {
         let mut list = SessionList::default();
-        list.merge(&page("warm", &json!({})));
+        list.merge(&page("warm", &json!({}))).expect("a page");
         let signal_at = now_ms() + 1_000;
         let ended = signal_at + 1;
-        list.merge(&page("cold", &json!({"lastTurnEndedAt": ended})));
+        list.merge(&page("cold", &json!({"lastTurnEndedAt": ended})))
+            .expect("a page");
         assert_eq!(list.take_unread_turns(), vec![("s".to_string(), ended)]);
 
         list.archive.reopen("s", signal_at);

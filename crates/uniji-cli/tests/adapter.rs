@@ -11,6 +11,8 @@ use uniji_cli::adapter::registry::Registry;
 use uniji_cli::adapter::{AdapterContext, AddRequest, Check, REGISTRY_URL, add, list};
 use uniji_config::UserConfig;
 use uniji_daemon::probe::Answer;
+use uniji_daemon::shim::{Agent, Written};
+use uniji_protocol::daemon::ReloadAgentsResponse;
 
 const FIXTURE: &str = include_str!("fixtures/registry.json");
 const CLAUDE_LINUX: &str = "https://example.com/claude-linux-x64.tar.gz";
@@ -73,12 +75,23 @@ fn registry_json(version: &str, archive: &[u8], declared_sha: Option<&str>) -> V
 
 struct Setup {
     dir: tempfile::TempDir,
+    /// What the instance's daemon answers a reload with; none runs when `None`.
+    daemon: Option<ReloadAgentsResponse>,
 }
 
 impl Setup {
     fn new() -> Self {
         Self {
             dir: tempfile::tempdir().expect("dir"),
+            daemon: None,
+        }
+    }
+
+    /// A daemon running whose reload answers `reloaded`.
+    fn running(reloaded: ReloadAgentsResponse) -> Self {
+        Self {
+            daemon: Some(reloaded),
+            ..Self::new()
         }
     }
     fn config(&self) -> PathBuf {
@@ -128,7 +141,8 @@ fn run_checked(
             platform: &platform,
             on_path,
             check: check.unwrap_or(&unchecked),
-            reload: &|| Ok(None),
+            reload: &|| Ok(setup.daemon.clone()),
+            install_hooks: &|_| Ok(None),
         },
         &mut out,
     )?;
@@ -177,7 +191,52 @@ fn add_with_no_node_installs_the_binary_and_writes_an_absolute_command() {
     assert_eq!(command, &expected.display().to_string());
     let parts: Vec<String> = command.split_whitespace().map(String::from).collect();
     uniji_daemon::preflight::check(&parts).expect("the command resolves");
-    assert!(printed.contains("restart the daemon"), "{printed}");
+    assert!(
+        printed.contains("the daemon reads it when it starts"),
+        "{printed}"
+    );
+}
+
+fn add_kimi(setup: &Setup) -> anyhow::Result<String> {
+    run(
+        setup,
+        &registry("0.107.0", b"", None),
+        &Fake(HashMap::new()),
+        "kimi",
+        None,
+        &|program| (program == "kimi").then(|| PathBuf::from("/opt/bin/kimi")),
+    )
+}
+
+#[test]
+fn add_hands_the_agent_to_the_running_daemon_without_a_restart() {
+    let setup = Setup::running(ReloadAgentsResponse {
+        added: vec!["kimi".to_string()],
+        ..ReloadAgentsResponse::default()
+    });
+
+    let printed = add_kimi(&setup).expect("adds");
+
+    assert!(
+        printed.contains("the running daemon starts kimi's next session with it"),
+        "{printed}"
+    );
+    assert!(!printed.contains("restart"), "{printed}");
+}
+
+#[test]
+fn add_on_a_daemon_that_does_not_take_the_agent_asks_for_a_restart() {
+    let setup = Setup::running(ReloadAgentsResponse::default());
+
+    let error = add_kimi(&setup).expect_err("not taken").to_string();
+
+    assert!(error.contains("did not take kimi"), "{error}");
+    assert!(error.contains("restart the daemon to apply it"), "{error}");
+    assert_eq!(
+        adapters(&setup.config()),
+        [("kimi".to_string(), "/opt/bin/kimi acp".to_string())],
+        "the file is written all the same"
+    );
 }
 
 #[test]
@@ -418,6 +477,7 @@ fn add_an_unknown_id_or_an_unsupported_platform_writes_nothing() {
             on_path: &|_| None,
             check: &unchecked,
             reload: &|| Ok(None),
+            install_hooks: &|_| Ok(None),
         },
         &mut Vec::new(),
     )
@@ -463,6 +523,7 @@ fn add_on_a_configured_id_writes_nothing_without_replace() {
             on_path: &npx_only,
             check: &unchecked,
             reload: &|| Ok(None),
+            install_hooks: &|_| Ok(None),
         },
         &mut Vec::new(),
     )
@@ -646,6 +707,7 @@ fn spaced_setup() -> Setup {
             .prefix("uniji agent ")
             .tempdir()
             .expect("dir"),
+        daemon: None,
     }
 }
 
@@ -726,4 +788,125 @@ fn a_package_runner_keeps_every_argument_boundary() {
         written_words(&setup),
         expected("/usr/local/my bin/npx", &["-y", &claude_npx_package()])
     );
+}
+
+/// `add kimi --replace` over a file declaring it as `/opt/bin/old acp`.
+fn replace_kimi(setup: &Setup) -> anyhow::Result<String> {
+    std::fs::create_dir_all(setup.config().parent().expect("parent")).expect("dir");
+    std::fs::write(
+        setup.config(),
+        "[agents.kimi]\ncommand = \"/opt/bin/old acp\"\n",
+    )
+    .expect("writes");
+    let mut out = Vec::new();
+    add(
+        &registry("0.107.0", b"", None),
+        &AddRequest {
+            id: "kimi",
+            replace: true,
+            no_check: true,
+            ..AddRequest::default()
+        },
+        &AdapterContext {
+            fetch: &Fake(HashMap::new()),
+            config_path: &setup.config(),
+            instance: &uniji_config::Instance::at(setup.data()),
+            platform: &["linux-x86_64".to_string()],
+            on_path: &|program| (program == "kimi").then(|| PathBuf::from("/opt/bin/kimi")),
+            check: &unchecked,
+            reload: &|| Ok(setup.daemon.clone()),
+            install_hooks: &|_| Ok(None),
+        },
+        &mut out,
+    )?;
+    Ok(String::from_utf8(out).expect("utf-8"))
+}
+
+#[test]
+fn a_replaced_agent_the_daemon_takes_needs_no_restart() {
+    let setup = Setup::running(ReloadAgentsResponse {
+        changed: vec!["kimi".to_string()],
+        ..ReloadAgentsResponse::default()
+    });
+
+    let printed = replace_kimi(&setup).expect("replaces");
+
+    assert!(printed.contains("starts kimi's next session"), "{printed}");
+}
+
+#[test]
+fn a_replaced_agent_the_daemon_does_not_take_asks_for_a_restart() {
+    let setup = Setup::running(ReloadAgentsResponse::default());
+
+    let error = replace_kimi(&setup).expect_err("not taken").to_string();
+
+    assert!(error.contains("did not take kimi"), "{error}");
+    assert!(error.contains("restart the daemon to apply it"), "{error}");
+}
+
+type Installed = anyhow::Result<Option<(Agent, Vec<Written>)>>;
+
+/// Adds kimi as an agent whose hook installs with `installed`.
+fn add_hooked(
+    setup: &Setup,
+    no_hooks: bool,
+    installed: &(dyn Fn(&str) -> Installed + Sync),
+) -> (anyhow::Result<()>, String) {
+    let mut out = Vec::new();
+    let added = add(
+        &registry("0.107.0", b"", None),
+        &AddRequest {
+            id: "kimi",
+            no_check: true,
+            no_hooks,
+            ..AddRequest::default()
+        },
+        &AdapterContext {
+            fetch: &Fake(HashMap::new()),
+            config_path: &setup.config(),
+            instance: &uniji_config::Instance::at(setup.data()),
+            platform: &["linux-x86_64".to_string()],
+            on_path: &|program| (program == "kimi").then(|| PathBuf::from("/opt/bin/kimi")),
+            check: &unchecked,
+            reload: &|| Ok(None),
+            install_hooks: installed,
+        },
+        &mut out,
+    );
+    (added, String::from_utf8(out).expect("utf-8"))
+}
+
+#[test]
+fn add_installs_the_hook_unless_told_not_to() {
+    let wrote = |id: &str| {
+        assert_eq!(id, "kimi");
+        let file = Written {
+            path: PathBuf::from("/Users/demo/settings.json"),
+            entry: "the entry".to_string(),
+            changed: true,
+        };
+        Ok(Some((Agent::Claude, vec![file])))
+    };
+    let (added, said) = add_hooked(&Setup::new(), false, &wrote);
+    added.expect("adds");
+    assert!(
+        said.contains("/Users/demo/settings.json: the entry"),
+        "{said}"
+    );
+
+    let (added, _) = add_hooked(&Setup::new(), true, &|_| panic!("installed"));
+    added.expect("adds");
+}
+
+#[test]
+fn add_says_when_hooks_do_not_reach_the_agent() {
+    let (added, said) = add_hooked(&Setup::new(), false, &|_| Ok(None));
+    added.expect("adds");
+    assert!(said.contains("no hook for kimi yet"), "{said}");
+
+    let setup = Setup::new();
+    let (added, _) = add_hooked(&setup, false, &|_| anyhow::bail!("read-only"));
+    let error = format!("{:#}", added.expect_err("the hook is not there"));
+    assert!(error.contains("uniji hooks install kimi"), "{error}");
+    assert_eq!(adapters(&setup.config()).len(), 1, "the agent is added");
 }

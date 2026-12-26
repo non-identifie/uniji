@@ -3,8 +3,10 @@
 use crate::common;
 
 use serde_json::{Value, json};
+use uniji_protocol::envelope::{RpcError, error_code};
 use uniji_protocol::session::{
-    ListSessionsRequest, ListSessionsResponse, MarkReadRequest, SessionMark, SetMarkRequest,
+    ListSessionsRequest, ListSessionsResponse, MarkReadRequest, NewSessionRequest, SessionMark,
+    SetMarkRequest,
 };
 
 use common::{connected, session};
@@ -52,6 +54,74 @@ async fn pinning_writes_a_fenced_patch() {
             .as_str()
             .is_some_and(|id| !id.is_empty())
     );
+}
+
+#[tokio::test]
+async fn pinning_a_session_the_dashboard_holds_no_row_for_is_unknown_session() {
+    let (_fake, hub) = connected().await;
+    listed(&hub).await;
+
+    let error = hub.set_mark(pin()).await.expect_err("refused");
+
+    assert_eq!(error, RpcError::unknown_session(&session()));
+}
+
+async fn drafted(fake: &uniji_hermes::testing::FakeHermes, hub: &uniji_hermes::Hub) -> String {
+    fake.answer_next(
+        "session.create",
+        Ok(json!({
+            "session_id": "0a5e7f00", "stored_session_id": DRAFT, "message_count": 0,
+            "messages": [], "info": {"cwd": "/Users/demo/project", "lazy": true}
+        })),
+    );
+    hub.new_session(NewSessionRequest::default())
+        .await
+        .expect("created");
+    DRAFT.to_string()
+}
+
+const DRAFT: &str = "20260101_060000_ee52b0";
+
+#[tokio::test]
+async fn marking_a_draft_read_is_answered_with_nothing_written() {
+    let (fake, hub) = connected().await;
+    let draft = drafted(&fake, &hub).await;
+
+    hub.mark_read(MarkReadRequest { session_id: draft })
+        .await
+        .expect("nothing unread");
+
+    assert_eq!(fake.patches(), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn pinning_a_draft_is_refused_until_its_first_turn_stores_it() {
+    let (fake, hub) = connected().await;
+    let draft = drafted(&fake, &hub).await;
+
+    let error = hub
+        .set_mark(SetMarkRequest {
+            session_id: draft,
+            mark: SessionMark::Pinned,
+        })
+        .await
+        .expect_err("refused");
+
+    assert_eq!(error.code, error_code::INVALID_PARAMS);
+    assert_eq!(fake.patches(), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn pinning_while_the_dashboard_is_down_is_not_unknown_session() {
+    let (fake, hub) = connected().await;
+    listed(&hub).await;
+    fake.session_row(seeded());
+    fake.set_down(true);
+
+    let error = hub.set_mark(pin()).await.expect_err("refused");
+
+    assert_ne!(error, RpcError::unknown_session(&session()));
+    assert_eq!(fake.patches(), Vec::<Value>::new());
 }
 
 #[tokio::test]

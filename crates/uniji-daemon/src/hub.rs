@@ -2,6 +2,7 @@
 //! through [`uniji_client::hub`]. With nothing relayed, a connection is served by the core
 //! alone, as it always was.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
@@ -10,25 +11,125 @@ use anyhow::Result;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinSet;
 use uniji_client::hub::Relays;
+use uniji_client::merge::{BackendId, Merge};
 use uniji_client::{Incoming, Link};
+use uniji_protocol::initialize::Implementation;
 use uniji_server::serve::{Lifetime, Origin};
 
+use crate::discover::Discoverer;
+use crate::relay_callers::{RelayCallers, ToolCallers};
+use crate::session_token::SessionTokens;
 use crate::state::SharedState;
 use crate::transport::{LineSink, LineStream};
 
-/// The servers this daemon relays, set once.
+/// The servers this daemon relays, set once, and the one watch link to each that push and the
+/// session tools share.
 #[derive(Debug, Default)]
-pub struct Relayed(OnceLock<Arc<Relays>>);
+pub struct Relayed {
+    relays: OnceLock<Arc<Relays>>,
+    watched: OnceLock<Arc<Merge>>,
+    callers: OnceLock<RelayCallers>,
+    discoverer: OnceLock<Discoverer>,
+    declared: OnceLock<BTreeSet<String>>,
+}
 
 impl Relayed {
     /// Relays `relays` on every connection made from now on; `false` when already set.
     pub fn relay(&self, relays: Relays) -> bool {
-        self.0.set(Arc::new(relays)).is_ok()
+        self.relays.set(Arc::new(relays)).is_ok()
     }
 
     pub(crate) fn get(&self) -> Option<Arc<Relays>> {
-        self.0.get().filter(|relays| !relays.is_empty()).cloned()
+        self.relays
+            .get()
+            .filter(|relays| !relays.is_empty())
+            .cloned()
     }
+
+    /// Keeps the id of every server the configuration declares, relayed or not; `false` when
+    /// already set.
+    pub fn declare(&self, ids: BTreeSet<String>) -> bool {
+        self.declared.set(ids).is_ok()
+    }
+
+    pub(crate) fn declares(&self, id: &str) -> bool {
+        self.declared.get().is_some_and(|ids| ids.contains(id))
+    }
+
+    /// Hands the relayed servers' agents the session tools, by the tokens `callers` holds;
+    /// `false` when already set.
+    pub fn serve_tools(&self, callers: RelayCallers, tokens: &SessionTokens) -> bool {
+        for token in callers.tokens() {
+            tokens.hold(token);
+        }
+        self.callers.set(callers).is_ok()
+    }
+
+    /// Serves `_sh.uniji/server/discover` by `discoverer`; `false` when already set.
+    pub fn discover_with(&self, discoverer: Discoverer) -> bool {
+        self.discoverer.set(discoverer).is_ok()
+    }
+
+    /// How the build looks for the servers beside the daemon, when it does.
+    pub(crate) fn discoverer(&self) -> Option<&Discoverer> {
+        self.discoverer.get()
+    }
+
+    /// The relayed servers whose agents reach the session tools.
+    pub(crate) fn callers(&self) -> Option<&RelayCallers> {
+        self.callers.get()
+    }
+
+    /// The watch link to every relayed server, opened on the first call announcing the daemon
+    /// at `version`; `None` while nothing is relayed.
+    ///
+    /// Must be called within a Tokio runtime.
+    pub(crate) fn watched(&self, version: &str) -> Option<Arc<Merge>> {
+        let relays = self.get()?;
+        Some(Arc::clone(self.watched.get_or_init(|| {
+            let client = Implementation::new("uniji-daemon", version.to_string());
+            Arc::new(relays.watch(&client))
+        })))
+    }
+}
+
+/// The servers a daemon relays, and the kinds whose agents get the session tools.
+#[derive(Debug)]
+pub struct Relaying {
+    /// The servers relayed.
+    pub relays: Relays,
+    /// The id of every server the configuration declares, which the daemon does not list
+    /// itself under.
+    pub declared: BTreeSet<String>,
+    /// How each kind's agents call the session tools; a kind not listed gets none.
+    pub tool_callers: ToolCallers,
+    /// How the build finds the servers beside the daemon not yet declared; without one,
+    /// `_sh.uniji/server/discover` is not served.
+    pub discoverer: Option<Discoverer>,
+}
+
+/// Relays `relaying` from `state`, handing their agents the session tools by the tokens
+/// `instance` keeps for them.
+pub(crate) fn relay(state: &SharedState, relaying: Relaying, instance: &uniji_config::Instance) {
+    let Relaying {
+        relays,
+        declared,
+        tool_callers,
+        discoverer,
+    } = relaying;
+    state.relays.declare(declared);
+    if let Some(discoverer) = discoverer {
+        state.relays.discover_with(discoverer);
+    }
+    let callers = RelayCallers::keep(
+        &instance.relay_tokens_file(),
+        relays.declared(),
+        &tool_callers,
+    );
+    state.relays.relay(relays.nested_as(state.own_id.clone()));
+    state
+        .relays
+        .serve_tools(callers, state.extensions.session_tokens());
 }
 
 /// Serves one connection from the core, through the hub when anything is relayed.
@@ -72,6 +173,10 @@ async fn serve<R, W, E>(
     W: LineSink + 'static,
     E: Future<Output = ()> + Send + 'static,
 {
+    let guarded = Arc::clone(&state);
+    let refuse_start = move |agent: &str, server: &BackendId| {
+        crate::shim::relayed_refusal(&guarded, agent, &server.0)
+    };
     let mut tasks = JoinSet::new();
     let (cut, mut cut_off) = oneshot::channel();
     let ended = lifetime.ended;
@@ -112,7 +217,7 @@ async fn serve<R, W, E>(
         source: Box::new(Queue(from_core)),
     };
     tokio::select! {
-        () = uniji_client::hub::serve(Box::new(client), Box::new(core), &relays) => {}
+        () = uniji_client::hub::serve(Box::new(client), Box::new(core), &relays, Box::new(refuse_start)) => {}
         Ok(()) = &mut cut_off => {}
     }
     tasks.abort_all();
@@ -205,5 +310,38 @@ impl LineSink for CoreSink {
 
     fn close(&mut self) -> impl Future<Output = Result<()>> + Send {
         std::future::ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use uniji_client::backends::Connectors;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn the_hub_is_told_the_id_a_peer_nests_this_daemon_under() {
+        let (state, _events) = crate::testing::harness(Vec::new());
+        let data_dir = tempfile::tempdir().expect("a directory");
+        let relaying = Relaying {
+            relays: Relays::new(Arc::new(Connectors::new()), Vec::new()),
+            declared: [state.own_id.clone()].into(),
+            tool_callers: ToolCallers::default(),
+            discoverer: None,
+        };
+
+        relay(
+            &state,
+            relaying,
+            &uniji_config::Instance::at(data_dir.path()),
+        );
+
+        let told = state
+            .relays
+            .relays
+            .get()
+            .and_then(|relays| relays.nested_id());
+        assert_eq!(told, Some(state.own_id.as_str()));
+        assert_eq!(state.listed_id(), format!("{}-daemon", state.own_id));
     }
 }

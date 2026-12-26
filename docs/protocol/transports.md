@@ -10,8 +10,9 @@ takes ACP's extension form throughout
 There is no binary encoding.
 
 ACP's standard transport is the stdio of a spawned agent, which a peer on
-another device cannot use. The Uniji protocol runs over two transports of its own,
-which ACP admits as
+another device cannot use, and which a client reaches a server over through a
+[bridge](#stdio) it launches as its agent. The Uniji protocol itself runs over
+two transports, which ACP admits as
 [custom transports](https://agentclientprotocol.com/protocol/v2/transports#custom-transports):
 
 | Transport | Carries | Framing | Served by |
@@ -74,6 +75,10 @@ connection is closed: a refused peer never holds a protocol connection. A
 client MUST treat a `401` or `403` answer to its upgrade as a refusal, not as a
 server that is down, and MUST NOT retry it until the person does.
 
+A client MUST NOT send its token over `ws://` to a host that is not loopback,
+on a tailnet or a private address; it refuses before dialling, and sends it to
+any other host only over `wss://`.
+
 How a client comes by its token is the server's to decide, and outside the
 protocol.
 
@@ -93,6 +98,145 @@ newline, and nothing written that is not a protocol message. The deltas:
 - The server ignores a line that is empty or whitespace only.
 - A line that is not valid UTF-8 is a malformed message; see
   [Malformed messages](#malformed-messages).
+
+## stdio
+
+A server outlives its clients and serves several at once, so no client can
+launch it as its agent over
+[ACP's stdio transport](https://agentclientprotocol.com/protocol/v2/transports#stdio).
+A client that only launches its agent, as an editor does, launches a
+**bridge** instead: a program that plays a one-client ACP agent on its standard
+input and output, and is a client of a server already running. The Uniji
+daemon's bridge is `uniji acp`, which connects to the instance's
+[Unix domain socket](#unix-domain-socket).
+
+Editors speak ACP v1, and the Uniji protocol is v2's, so `uniji acp` does not
+relay: its editor side speaks ACP v1, with ACP's stdio framing, and it lowers
+each session's stream to v1 as it goes.
+
+- It answers `initialize` at `protocolVersion: 1`, and refuses a newer version
+  with `-32022`, its `data.supported` naming `[1]`.
+- It serves `session/new`, `session/load`, `session/list`, `session/prompt`,
+  `session/set_config_option`, `session/cancel`, `session/resume`, `session/fork`,
+  `session/close`, `session/delete` and `session/set_title`. It advertises `loadSession`,
+  `promptCapabilities.image` and `embeddedContext`, and
+  `sessionCapabilities.list`, `resume`, `fork`, `close`, `delete` and `title`.
+- `session/resume`, `fork`, `close`, `delete` and `set_title` are the server's method of
+  the same name, and a resume opens the session with no replay. A `session/close` ends
+  the client's hold on the session, and the server's rules for a close do the rest: the
+  agent stops for every client, and the session stays listed. `session/delete` is the
+  server's, and no archive maps onto it. A close or a delete answers a prompt still
+  waiting on its turn `cancelled`.
+- `session/load` is the server's `session/resume`,
+  replayed from the start. A server that replays no history refuses that with
+  `-32602`, so the bridge resumes the session without a replay, reads its
+  transcript with `_sh.uniji/session/open`, and sends it as v1 updates before
+  answering. It drops an update the transcript already holds, by the
+  snapshot's `seq` and its reply
+  ([subscriptions.md](./subscriptions.md#reconciling-a-snapshot-with-the-live-stream)),
+  and sends the rest after the transcript.
+- A prompt is answered when its turn ends: with the turn's stop reason, `end_turn` for
+  one v1 does not name, or with the turn's error when it failed. One sent while a turn
+  runs is queued by the server and answered at the end of its own turn, and one the
+  server drops before the agent has it is answered `cancelled`.
+  Loading a session leaves its running prompt waiting on that turn, and replays the
+  prompt with the rest of the transcript.
+- It exits 0 when the client closes its input, and fails naming the reason on standard
+  error when the server closes the connection.
+- `session/list` sends each session's title and `updatedAt`. It leaves out a
+  sub-agent's row, and a row with no directory, which v1 requires
+  ([D1](./departures.md#d1)).
+- It sends a session's configuration options on the answers to `session/new`,
+  `session/load`, `session/resume` and `session/fork` and as `config_option_update`, and serves
+  `session/set_config_option` through the server's, sending a value with no
+  `type` as an `id`. v1 names an option's id `id`, where v2 names it
+  `configId`. A boolean option goes only to a client declaring
+  `session.configOptions.boolean`.
+- It sends messages and thoughts as their chunks, and a tool call as `tool_call` and
+  `tool_call_update`, resending a call's content whole when it grows. A change's patch
+  becomes v1's `diff`, its two texts read from the hunks.
+- It sends the session's commands as `available_commands_update`, after the answer that
+  opens the session and on each change, skills left out, and its usage as
+  `usage_update`, each reading merged into the last and sent once `used` and `size` are
+  both known.
+- It fetches an image a message, a call or a compaction summary links as
+  `uniji://media/` and sends it as an `image` block. One the server does not return
+  within 30 seconds stays a link.
+- To a client declaring `_meta.terminal_output`, it sends an agent's terminal on the
+  call that names it: the terminal as the call's content, announced by
+  `_meta.terminal_info`, its output and end as `_meta.terminal_output` and
+  `_meta.terminal_exit`. A terminal the session does not hold is left off the call. Any
+  other client reads the output as a `console` code block in the call's content, which
+  past 8 KiB is resent each time the output grows by an eighth.
+- To a client declaring `subagents`, it announces each sub-agent on its parent with
+  `subagent_update` and sends the sub-agent's updates under its own `sessionId`, its
+  transcript included when the parent is loaded. It sends a call's `session` content,
+  and a message from another session as `session_message` and
+  `session_message_chunk`. A request naming a sub-agent's session is refused `-32602`,
+  `session/cancel` apart. A client that does not declare it is sent none of this.
+- It sends a plan as v1's `plan_update`, markdown included, and its removal as
+  `plan_removed` to a client declaring `plan`; to any other, a plan of items
+  as v1's older `plan`, the whole list, and nothing for the rest. It sends a
+  compaction as `compaction_update` and `compaction_summary_chunk` to a client
+  declaring `session.compaction`, and a notice to one declaring
+  `session.notices`.
+- It sends a session's new title and its `updatedAt` as `session_info_update`, read
+  from the `_sh.uniji/session/changed` row of a session the client has open.
+- It starts a client's new sessions on the server's default agent, or on the
+  one its `--agent` names. v1 has no slot for choosing an agent, so a client
+  offering several runs one `uniji acp` per agent.
+- It ignores the `mcpServers` a client names: the session's agent runs on the server's host, with the MCP
+  servers the server hands it.
+- It does not echo the client's own prompt back as a `user_message_chunk`.
+- It asks the client the server's questions, as v1's
+  `session/request_permission` and `elicitation/create`, and returns the
+  client's answer ([permissions.md](./permissions.md#asking-every-connection)).
+  It asks one pending on a session the client loads after answering the
+  `session/load`. A permission about something other than a tool call names a
+  tool call of its own, and leaves out an option of a kind v1 lacks. An
+  elicitation goes only to a client declaring its mode, `elicitation.form` or
+  `elicitation.url`; one it cannot show stays with the other clients. A URL
+  elicitation the server completes is completed with `elicitation/complete`, and a
+  sub-agent's question is asked on the sub-agent's session.
+- When the server withdraws a question, it withdraws the client's request with
+  `$/cancel_request`, and sends the client's reply to it, a `-32800` error or a
+  dismissal, nowhere.
+- It writes nothing but ACP messages to its standard output. With no server to
+  reach, it starts none, writes nothing, and exits with a failure.
+- It exits when either side closes. Closing its input ends the connection and
+  nothing else: the server, its sessions and their running turns continue
+  ([Connection lifecycle](#connection-lifecycle)).
+
+### What a v1 client does not see
+
+Read from ACP v1 as the schema release the protocol is specified against
+defines it ([overview.md](./overview.md#the-uniji-protocol-and-acp)). What v1
+has no slot for is dropped, never sent as v2:
+
+- **An entry replaced.** v1's messages and thoughts only grow by chunks, so a
+  patch to a `user_message`, `agent_message` or `agent_thought` is dropped. A
+  tool call's and a plan's patches have v1 slots and are sent.
+- **Background work.** v1's tool call has no `paused` status, no
+  `capabilities.cancel` and no `tool_call/cancel`, so a client can neither tell
+  that a call is paused nor stop it.
+- **Turns another client started.** v1 has no `state_update`: a turn ends by
+  answering the prompt that started it, so a client learns the end of its own
+  turns only. Their stream still reaches it.
+- **A terminal no tool call names.** v1 has no update for a terminal, so one
+  reaches the client only through a call.
+- **Uniji's own kinds**: a reported error, a turn's end, the record of a
+  permission or of a question, and a kind the server kept as
+  `_sh.uniji/unknown`. A pending one is still asked.
+
+The bridge also leaves some of v1 unserved. It serves no session cursors and no
+rewind: v1 has both only behind unstable features of its schema, and ACP's
+schema release `1.26.0` makes rewind v2-only. A client therefore forks a session
+at its latest position, and a rewind another client makes is not shown: the
+removed entries stay on screen until the session is loaded again. It serves
+neither v1's sign-in (`authMethods`, `authenticate`, `logout` and `auth/status`),
+so an agent keeps the login it has on the server's host, nor
+`additionalDirectories`, nor `session/options`. It serves none of the unstable
+`session/archive` and prompt suggestions.
 
 ## Message size
 
@@ -208,6 +352,8 @@ addresses that:
 - The `_sh.uniji/auth/*` methods wait on an agent, and a login on a person, so the
   server serves each alongside every other request on the connection, and no later
   one waits for it ([accounts.md](./accounts.md#an-agents-sign-in)).
+- A `session/options` naming no session changes nothing and reads no session, so a
+  server MAY serve it alongside every other request on the connection too.
 - The server writes each response when its request finishes, in whatever order
   they finish. A client matches responses by `id`.
 - A notification a peer sends is acted on when it is read, ahead of requests

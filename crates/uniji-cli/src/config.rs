@@ -8,6 +8,7 @@ use anyhow::{Result, bail};
 use uniji_config::config_keys::{ConfigKey, config_keys};
 use uniji_config::layers::Layered;
 use uniji_config::{BackendKind, Instance};
+use uniji_daemon::agent_plugins::{AgentPlugins, Found};
 use uniji_daemon::browse::Roots;
 
 use crate::document;
@@ -199,6 +200,8 @@ pub fn check_layered(
     let config = &layered.config;
     let catalog = config.resolve(path)?;
     let roots = Roots::resolve(&config.files.roots, instance)?;
+    let plugins = AgentPlugins::configured(&config.plugins);
+    let found = plugins.read();
     let unserved: Vec<(&String, &BackendKind)> = config
         .backends
         .iter()
@@ -213,6 +216,7 @@ pub fn check_layered(
                 config,
                 unknown_keys: config.unknown_keys(),
                 unserved_servers: unserved.iter().map(|(id, _)| (*id).clone()).collect(),
+                agent_plugins: document::AgentPluginFolder::of(&plugins, &found),
             },
             out,
         );
@@ -254,6 +258,7 @@ pub fn check_layered(
             writeln!(out, "  {}", directory.display())?;
         }
     }
+    list_plugins(&plugins, &found, out)?;
     writeln!(
         out,
         "worktrees.exclude-from-backups: {}",
@@ -282,8 +287,41 @@ pub fn check_layered(
         writeln!(
             out,
             "skipped, servers.{id}: this uniji connects to {} servers only, not {kind}",
-            crate::kinds::spelled(served, " and ")
+            crate::kinds::listed(served)
         )?;
     }
     Ok(())
+}
+
+/// The plugins with hooks, listed since another tool may have put them there.
+fn list_plugins(plugins: &AgentPlugins, found: &Found, out: &mut impl Write) -> Result<()> {
+    let Some(folder) = plugins.folder() else {
+        return Ok(writeln!(out, "plugins.folder: false")?);
+    };
+    let count = match found.plugins.len() {
+        0 => "no plugin has hooks",
+        1 => "1 plugin has hooks",
+        _ => "several plugins have hooks",
+    };
+    writeln!(out, "plugins.folder: {} ({count})", folder.display())?;
+    for plugin in &found.plugins {
+        let handlers = plugin.handlers.iter();
+        let hooks: Vec<String> = handlers
+            .map(|one| format!("{} {}", one.event, one.command))
+            .collect();
+        writeln!(out, "  {}: {}", plugin.directory, hooks.join(", "))?;
+    }
+    for problem in &found.problems {
+        writeln!(out, "  not run, {}: {}", problem.of, problem.detail)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn listen_addr(
+    config: &uniji_config::UserConfig,
+) -> Result<Option<std::net::SocketAddr>> {
+    if config.listener.address.is_none() {
+        return Ok(None);
+    }
+    Ok(config.listener_address(&config_file()?)?)
 }

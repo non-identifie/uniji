@@ -660,7 +660,7 @@ async fn show_inside_a_session_reports_it_and_outside_refuses_an_omitted_id() {
     for refused in [
         session::show(&socket, &Which::Calling, &outside, false, &mut Vec::new()).await,
         session::rename(&socket, &Which::Calling, &outside, "t").await,
-        session::archive(&socket, &Which::Calling, &outside).await,
+        session::archive(&socket, &Which::Calling, &outside, &mut Vec::new()).await,
     ] {
         let error = refused.expect_err("no session to act on");
         assert_eq!(code_of(&error), 2, "{error:#}");
@@ -683,7 +683,10 @@ async fn every_verb_naming_a_session_the_daemon_lacks_exits_ten() {
             "rename",
             session::rename(&socket, &named, &outside, "t").await,
         ),
-        ("archive", session::archive(&socket, &named, &outside).await),
+        (
+            "archive",
+            session::archive(&socket, &named, &outside, &mut Vec::new()).await,
+        ),
         ("cancel", session::cancel(&socket, ghost).await),
         ("close", session::close(&socket, ghost).await),
         (
@@ -721,11 +724,13 @@ async fn archive_by_id_and_from_inside() {
     let by_id = start_in(&daemon, dir.path(), None).await;
     let calling = start_in(&daemon, dir.path(), None).await;
 
-    session::archive(&socket, &Which::Id(by_id.clone()), &outside)
+    let mut said = Vec::new();
+    session::archive(&socket, &Which::Id(by_id.clone()), &outside, &mut said)
         .await
         .expect("archived");
+    assert_eq!(String::from_utf8_lossy(&said), "");
     let row = row_of(&daemon, &calling).await;
-    session::archive(&socket, &Which::Calling, &inside(&row))
+    session::archive(&socket, &Which::Calling, &inside(&row), &mut Vec::new())
         .await
         .expect("archived");
 
@@ -735,6 +740,39 @@ async fn archive_by_id_and_from_inside() {
     );
     assert_eq!(row_of(&daemon, &by_id).await.archived, Some(true));
     assert_eq!(row_of(&daemon, &calling).await.archived, Some(true));
+}
+
+#[tokio::test]
+async fn an_archive_a_hook_holds_says_the_session_is_not_archived_yet() {
+    let guard = uniji_config::Hook {
+        event: uniji_config::HookEvent::PreArchive,
+        tool: None,
+        source: None,
+        command: Some(r#"echo '{"decision":"continue","reason":"Check."}'"#.to_string()),
+        followup: None,
+        skill: None,
+        side_chat: None,
+        mcp_tool: None,
+        timeout: None,
+        on_failure: None,
+    };
+    let daemon = common::start_daemon_hooked(plain(None), vec![guard]).await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let id = start_in(&daemon, dir.path(), None).await;
+
+    let mut said = Vec::new();
+    session::archive(
+        &daemon.instance.socket(),
+        &Which::Id(id.clone()),
+        &outside,
+        &mut said,
+    )
+    .await
+    .expect("accepted");
+
+    let said = String::from_utf8(said).expect("utf-8");
+    assert!(said.starts_with("not archived yet: "), "{said}");
+    assert_ne!(row_of(&daemon, &id).await.archived, Some(true));
 }
 
 #[tokio::test]
@@ -1013,6 +1051,8 @@ struct Restartable {
     socket: PathBuf,
     accepting: tokio::task::JoinHandle<()>,
     links: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    /// What the daemon said, once the client has been handed it.
+    relayed: tokio::sync::watch::Receiver<Vec<u8>>,
 }
 
 impl Restartable {
@@ -1020,13 +1060,30 @@ impl Restartable {
         let listener = tokio::net::UnixListener::bind(&socket).expect("binds");
         let links = Arc::new(std::sync::Mutex::new(Vec::new()));
         let held = Arc::clone(&links);
+        let (told, relayed) = tokio::sync::watch::channel(Vec::new());
         let accepting = tokio::spawn(async move {
-            while let Ok((mut client, _)) = listener.accept().await {
-                let mut upstream = tokio::net::UnixStream::connect(&daemon)
+            while let Ok((client, _)) = listener.accept().await {
+                let upstream = tokio::net::UnixStream::connect(&daemon)
                     .await
                     .expect("the daemon accepts");
+                let told = told.clone();
                 held.lock().expect("links").push(tokio::spawn(async move {
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    let (mut asking, mut answered) = client.into_split();
+                    let (mut answering, mut asked) = upstream.into_split();
+                    let down = async {
+                        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                        let mut chunk = [0; 4096];
+                        while let Ok(read @ 1..) = answering.read(&mut chunk).await {
+                            if answered.write_all(&chunk[..read]).await.is_err() {
+                                break;
+                            }
+                            told.send_modify(|said| said.extend_from_slice(&chunk[..read]));
+                        }
+                    };
+                    tokio::select! {
+                        () = down => {}
+                        _ = tokio::io::copy(&mut asking, &mut asked) => {}
+                    }
                 }));
             }
         });
@@ -1034,7 +1091,25 @@ impl Restartable {
             socket,
             accepting,
             links,
+            relayed,
         }
+    }
+
+    async fn until_listing(&self, id: &str) {
+        let mut relayed = self.relayed.clone();
+        tokio::time::timeout(
+            SOON,
+            relayed.wait_for(|said| {
+                String::from_utf8_lossy(said)
+                    .split_inclusive('\n')
+                    .any(|line| {
+                        line.ends_with('\n') && line.contains("\"sessions\":") && line.contains(id)
+                    })
+            }),
+        )
+        .await
+        .expect("in time")
+        .expect("the relay runs");
     }
 
     fn go_away(&self) -> PathBuf {
@@ -1056,7 +1131,7 @@ async fn wait_redials_a_daemon_that_restarts_mid_turn() {
     until_running(&daemon, &id).await;
     let front = Restartable::open(dir.path().join("front.sock"), daemon.instance.socket());
     let waiting = waiting_on(front.socket.clone(), &id);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    front.until_listing(&id).await;
 
     let socket = front.go_away();
     tokio::time::sleep(Duration::from_millis(300)).await;

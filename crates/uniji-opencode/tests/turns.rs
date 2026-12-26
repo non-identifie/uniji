@@ -6,6 +6,7 @@ use std::time::Duration;
 use insta::assert_json_snapshot;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
 use uniji_opencode::Hub;
 use uniji_opencode::testing::FakeOpenCode;
 use uniji_protocol::entry::EntryBody;
@@ -16,25 +17,15 @@ use uniji_protocol::session::{
     ListSessionsRequest, ListSessionsResponse, OpenSessionRequest, OpenSessionResponse,
     SessionState,
 };
-use uniji_server::backend::{Emitted, Withdrawal};
+use uniji_server::backend::{Emitted, Reply, Withdrawal};
 use uniji_server::snapshot::SnapshotHold;
 
-use crate::common::{connected, snapshots};
-
-const SESSION: &str = "ses_1";
+use crate::common::{
+    self, SESSION, connected, followed, snapshots, streaming, until, until_running,
+};
 
 async fn opened(hub: &Hub) -> OpenSessionResponse {
-    let reply = hub
-        .open_session(
-            OpenSessionRequest {
-                session_id: SESSION.into(),
-                limit: None,
-            },
-            &SnapshotHold::none(),
-        )
-        .await
-        .expect("opened");
-    serde_json::from_value(reply).expect("an opened session")
+    common::opened(hub, SESSION).await
 }
 
 async fn entries(hub: &Hub) -> Vec<EntryBody> {
@@ -100,16 +91,6 @@ fn with(mut base: Value, extra: Value) -> Value {
     base
 }
 
-async fn until<F: Fn() -> bool>(what: &str, ready: F) {
-    for _ in 0..200 {
-        if ready() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("timed out waiting for {what}");
-}
-
 async fn until_entries(
     hub: &Hub,
     what: &str,
@@ -123,15 +104,6 @@ async fn until_entries(
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("timed out waiting for {what}");
-}
-
-async fn followed() -> (FakeOpenCode, Arc<Hub>) {
-    let (fake, hub) = connected().await;
-    hub.set_reconnect_delay(Duration::from_millis(20));
-    fake.set_messages(SESSION, Vec::new());
-    opened(&hub).await;
-    until("the event stream", || fake.event_streams() == 1).await;
-    (fake, hub)
 }
 
 #[tokio::test]
@@ -193,25 +165,12 @@ async fn a_prompt_streams_its_turn_and_shows_once() {
         .prompt(PromptRequest::text(SESSION, "hello"), Withdrawal::never())
         .await
         .expect("accepted");
-    fake.emit(
-        "session.inbox.enqueued",
-        json!({"sessionID": SESSION, "inboxID": "msg_sent_1",
-               "item": {"type": "user", "payload": {"text": "hello"}, "delivery": "steer"}}),
-    );
+    enqueue(&fake, "msg_sent_1", "hello", "steer");
     fake.emit("session.execution.started", json!({"sessionID": SESSION}));
     fake.emit("session.text.started", part("msg_a", 0));
-    fake.emit(
-        "session.text.delta",
-        with(part("msg_a", 0), json!({"delta": "Hel"})),
-    );
-    fake.emit(
-        "session.text.delta",
-        with(part("msg_a", 0), json!({"delta": "lo"})),
-    );
-    fake.emit(
-        "session.text.ended",
-        with(part("msg_a", 0), json!({"text": "Hello"})),
-    );
+    text_delta(&fake, "msg_a", "Hel");
+    text_delta(&fake, "msg_a", "lo");
+    text_ended(&fake, "msg_a", "Hello");
     fake.emit("session.execution.succeeded", json!({"sessionID": SESSION}));
 
     let held = until_entries(&hub, "the turn's end", |held| turn_ends(held) == 1).await;
@@ -269,18 +228,9 @@ async fn a_tool_call_follows_its_events_to_completion() {
 #[tokio::test]
 async fn cancelling_a_running_turn_interrupts_the_session() {
     let (fake, hub) = followed().await;
-    fake.emit(
-        "session.inbox.enqueued",
-        json!({"sessionID": SESSION, "inboxID": "msg_1",
-               "item": {"type": "user", "payload": {"text": "go"}, "delivery": "steer"}}),
-    );
+    enqueue(&fake, "msg_1", "go", "steer");
     fake.emit("session.execution.started", json!({"sessionID": SESSION}));
-    for _ in 0..200 {
-        if opened(&hub).await.state.has_turn() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    until_running(&hub, SESSION).await;
 
     hub.cancel(CancelSessionNotification::new(SESSION))
         .await
@@ -315,16 +265,9 @@ async fn cancelling_an_idle_session_is_refused() {
 async fn a_dropped_stream_loses_and_repeats_no_message() {
     let (fake, hub) = followed().await;
     fake.emit("session.execution.started", json!({"sessionID": SESSION}));
-    fake.emit(
-        "session.inbox.enqueued",
-        json!({"sessionID": SESSION, "inboxID": "msg_1",
-               "item": {"type": "user", "payload": {"text": "go"}, "delivery": "steer"}}),
-    );
+    enqueue(&fake, "msg_1", "go", "steer");
     fake.emit("session.text.started", part("msg_a", 0));
-    fake.emit(
-        "session.text.delta",
-        with(part("msg_a", 0), json!({"delta": "Hel"})),
-    );
+    text_delta(&fake, "msg_a", "Hel");
     until_entries(&hub, "the first delta", |held| {
         texts(held, is_agent_message) == ["Hel"]
     })
@@ -362,12 +305,7 @@ async fn followed_within(silence: Duration) -> (FakeOpenCode, Arc<Hub>) {
 async fn a_stream_gone_silent_is_reconnected_and_the_turn_it_missed_is_read() {
     let (fake, hub) = followed_within(Duration::from_millis(200)).await;
     fake.emit("session.execution.started", json!({"sessionID": SESSION}));
-    for _ in 0..200 {
-        if opened(&hub).await.state.has_turn() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    until_running(&hub, SESSION).await;
     assert_eq!(
         opened(&hub).await.state,
         uniji_protocol::session::SessionState::Running,
@@ -410,10 +348,7 @@ async fn heartbeats_keep_a_quiet_stream_open() {
 async fn deltas_after_a_reconnect_wait_for_the_parts_ended_text() {
     let (fake, hub) = followed().await;
     fake.emit("session.text.started", part("msg_a", 0));
-    fake.emit(
-        "session.text.delta",
-        with(part("msg_a", 0), json!({"delta": "Hel"})),
-    );
+    text_delta(&fake, "msg_a", "Hel");
     until_entries(&hub, "the first delta", |held| {
         texts(held, is_agent_message) == ["Hel"]
     })
@@ -421,14 +356,8 @@ async fn deltas_after_a_reconnect_wait_for_the_parts_ended_text() {
 
     fake.drop_event_streams();
     until("the reconnect", || fake.event_streams() == 2).await;
-    fake.emit(
-        "session.text.delta",
-        with(part("msg_a", 0), json!({"delta": "wor"})),
-    );
-    fake.emit(
-        "session.text.ended",
-        with(part("msg_a", 0), json!({"text": "Hello world"})),
-    );
+    text_delta(&fake, "msg_a", "wor");
+    text_ended(&fake, "msg_a", "Hello world");
 
     let held = until_entries(&hub, "the ended text", |held| {
         texts(held, is_agent_message) == ["Hello world"]
@@ -441,16 +370,9 @@ async fn deltas_after_a_reconnect_wait_for_the_parts_ended_text() {
 async fn a_message_from_another_client_reaches_an_open_session_live() {
     let (fake, hub) = followed().await;
 
-    fake.emit(
-        "session.inbox.enqueued",
-        json!({"sessionID": SESSION, "inboxID": "msg_tui",
-               "item": {"type": "user", "payload": {"text": "from the TUI"}, "delivery": "steer"}}),
-    );
+    enqueue(&fake, "msg_tui", "from the TUI", "steer");
     fake.emit("session.text.started", part("msg_b", 0));
-    fake.emit(
-        "session.text.ended",
-        with(part("msg_b", 0), json!({"text": "Answer"})),
-    );
+    text_ended(&fake, "msg_b", "Answer");
 
     let held = until_entries(&hub, "the other client's turn", |held| {
         texts(held, is_agent_message) == ["Answer"]
@@ -469,24 +391,12 @@ async fn opened_mid_stream_then_finished(running_text: &str) -> Vec<EntryBody> {
         ],
     );
     opened(&hub).await;
-    until("the event stream", || fake.event_streams() == 1).await;
+    streaming(&fake).await;
     fake.emit("session.text.started", part("msg_a", 0));
-    fake.emit(
-        "session.text.delta",
-        with(part("msg_a", 0), json!({"delta": "Hel"})),
-    );
-    fake.emit(
-        "session.text.delta",
-        with(part("msg_a", 0), json!({"delta": "lo wor"})),
-    );
-    fake.emit(
-        "session.text.delta",
-        with(part("msg_a", 0), json!({"delta": "ld"})),
-    );
-    fake.emit(
-        "session.text.ended",
-        with(part("msg_a", 0), json!({"text": "Hello world"})),
-    );
+    text_delta(&fake, "msg_a", "Hel");
+    text_delta(&fake, "msg_a", "lo wor");
+    text_delta(&fake, "msg_a", "ld");
+    text_ended(&fake, "msg_a", "Hello world");
     until_entries(&hub, "the ended text", |held| {
         texts(held, is_agent_message) == ["Hello world"]
     })
@@ -509,10 +419,7 @@ async fn a_session_read_mid_stream_finishes_the_empty_part() {
 async fn a_partly_filled_part_read_on_reconnect_waits_for_its_ended_text() {
     let (fake, hub) = followed().await;
     fake.emit("session.text.started", part("msg_a", 0));
-    fake.emit(
-        "session.text.delta",
-        with(part("msg_a", 0), json!({"delta": "Hel"})),
-    );
+    text_delta(&fake, "msg_a", "Hel");
     until_entries(&hub, "the first delta", |held| {
         texts(held, is_agent_message) == ["Hel"]
     })
@@ -528,14 +435,8 @@ async fn a_partly_filled_part_read_on_reconnect_waits_for_its_ended_text() {
         texts(held, is_agent_message) == ["Hello wo"]
     })
     .await;
-    fake.emit(
-        "session.text.delta",
-        with(part("msg_a", 0), json!({"delta": "lo wo"})),
-    );
-    fake.emit(
-        "session.text.ended",
-        with(part("msg_a", 0), json!({"text": "Hello world"})),
-    );
+    text_delta(&fake, "msg_a", "lo wo");
+    text_ended(&fake, "msg_a", "Hello world");
 
     let held = until_entries(&hub, "the ended text", |held| {
         texts(held, is_agent_message) != ["Hello wo"]
@@ -548,10 +449,7 @@ async fn a_partly_filled_part_read_on_reconnect_waits_for_its_ended_text() {
 async fn a_stored_placeholder_does_not_finish_a_part_still_streaming() {
     let (fake, hub) = followed().await;
     fake.emit("session.text.started", part("msg_a", 0));
-    fake.emit(
-        "session.text.delta",
-        with(part("msg_a", 0), json!({"delta": "Hel"})),
-    );
+    text_delta(&fake, "msg_a", "Hel");
     until_entries(&hub, "the first delta", |held| {
         texts(held, is_agent_message) == ["Hel"]
     })
@@ -560,10 +458,7 @@ async fn a_stored_placeholder_does_not_finish_a_part_still_streaming() {
     fake.set_messages(SESSION, vec![assistant("msg_a", vec![text_part("")])]);
     fake.drop_event_streams();
     until("the reconnect", || fake.event_streams() == 2).await;
-    fake.emit(
-        "session.text.ended",
-        with(part("msg_a", 0), json!({"text": "Hello"})),
-    );
+    text_ended(&fake, "msg_a", "Hello");
 
     let held = until_entries(&hub, "the ended text", |held| {
         texts(held, is_agent_message) == ["Hello"]
@@ -584,7 +479,7 @@ async fn re_reading_an_earlier_turns_end_does_not_close_the_running_one() {
     ];
     fake.set_messages(SESSION, messages.clone());
     opened(&hub).await;
-    until("the event stream", || fake.event_streams() == 1).await;
+    streaming(&fake).await;
     assert_eq!(
         opened(&hub).await.state,
         uniji_protocol::session::SessionState::Running
@@ -610,11 +505,7 @@ async fn re_reading_an_earlier_turns_end_does_not_close_the_running_one() {
 #[tokio::test]
 async fn a_turn_that_ends_before_the_prompt_is_answered_stays_ended() {
     let (fake, hub) = followed().await;
-    fake.emit(
-        "session.inbox.enqueued",
-        json!({"sessionID": SESSION, "inboxID": "msg_sent_1",
-               "item": {"type": "user", "payload": {"text": "hi"}, "delivery": "steer"}}),
-    );
+    enqueue(&fake, "msg_sent_1", "hi", "steer");
     fake.emit("session.execution.succeeded", json!({"sessionID": SESSION}));
     until_entries(&hub, "the turn's end", |held| turn_ends(held) == 1).await;
 
@@ -667,18 +558,9 @@ fn stream_reasoning_then_text(fake: &FakeOpenCode) {
         with(part("msg_a", 0), json!({"text": "Looking"})),
     );
     fake.emit("session.text.started", part("msg_a", 0));
-    fake.emit(
-        "session.text.delta",
-        with(part("msg_a", 0), json!({"delta": "Do"})),
-    );
-    fake.emit(
-        "session.text.delta",
-        with(part("msg_a", 0), json!({"delta": "ne."})),
-    );
-    fake.emit(
-        "session.text.ended",
-        with(part("msg_a", 0), json!({"text": "Done."})),
-    );
+    text_delta(fake, "msg_a", "Do");
+    text_delta(fake, "msg_a", "ne.");
+    text_ended(fake, "msg_a", "Done.");
 }
 
 #[tokio::test]
@@ -833,20 +715,38 @@ async fn next_changed(events: &mut broadcast::Receiver<Emitted>) -> Emitted {
 }
 
 async fn turn_running(fake: &FakeOpenCode, hub: &Hub) {
-    fake.emit("session.inbox.enqueued", enqueued("msg_0", "go", "steer"));
+    enqueue(fake, "msg_0", "go", "steer");
     fake.emit("session.execution.started", json!({"sessionID": SESSION}));
-    for _ in 0..200 {
-        if opened(hub).await.state.has_turn() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("timed out waiting for the turn to run");
+    until_running(hub, SESSION).await;
 }
 
 fn enqueued(id: &str, text: &str, delivery: &str) -> Value {
     json!({"sessionID": SESSION, "inboxID": id,
            "item": {"type": "user", "payload": {"text": text}, "delivery": delivery}})
+}
+
+fn text_delta(fake: &FakeOpenCode, message: &str, text: &str) {
+    let delta = with(part(message, 0), json!({"delta": text}));
+    fake.emit("session.text.delta", delta);
+}
+
+fn text_ended(fake: &FakeOpenCode, message: &str, text: &str) {
+    let ended = with(part(message, 0), json!({"text": text}));
+    fake.emit("session.text.ended", ended);
+}
+
+fn enqueue(fake: &FakeOpenCode, id: &str, text: &str, delivery: &str) {
+    fake.emit("session.inbox.enqueued", enqueued(id, text, delivery));
+}
+
+fn sending(hub: &Arc<Hub>, request: PromptRequest, withdrawal: Withdrawal) -> JoinHandle<Reply> {
+    let hub = Arc::clone(hub);
+    tokio::spawn(async move { hub.prompt(request, withdrawal).await })
+}
+
+fn steering(hub: &Arc<Hub>, request: PromptRequest, withdrawal: Withdrawal) -> JoinHandle<Reply> {
+    let hub = Arc::clone(hub);
+    tokio::spawn(async move { hub.steer(request, withdrawal).await })
 }
 
 fn inbox_ref(id: &str) -> Value {
@@ -890,20 +790,11 @@ async fn a_prompt_mid_turn_queues_and_waits_to_be_handed_over() {
     let (fake, hub) = followed().await;
     turn_running(&fake, &hub).await;
     let (_withdraw, queued, withdrawal) = Withdrawal::new();
-    let sending = tokio::spawn({
-        let hub = Arc::clone(&hub);
-        async move {
-            hub.prompt(PromptRequest::text(SESSION, "next"), withdrawal)
-                .await
-        }
-    });
+    let sending = sending(&hub, PromptRequest::text(SESSION, "next"), withdrawal);
 
     queued.await.expect("the prompt queued");
     assert_eq!(fake.prompts()[0].1["delivery"], "queue");
-    fake.emit(
-        "session.inbox.enqueued",
-        enqueued("msg_sent_1", "next", "queue"),
-    );
+    enqueue(&fake, "msg_sent_1", "next", "queue");
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!sending.is_finished());
     assert_eq!(
@@ -926,19 +817,10 @@ async fn a_queued_prompt_the_server_cancels_is_answered_cancelled() {
     let (fake, hub) = followed().await;
     turn_running(&fake, &hub).await;
     let (_withdraw, queued, withdrawal) = Withdrawal::new();
-    let sending = tokio::spawn({
-        let hub = Arc::clone(&hub);
-        async move {
-            hub.prompt(PromptRequest::text(SESSION, "next"), withdrawal)
-                .await
-        }
-    });
+    let sending = sending(&hub, PromptRequest::text(SESSION, "next"), withdrawal);
 
     queued.await.expect("the prompt queued");
-    fake.emit(
-        "session.inbox.enqueued",
-        enqueued("msg_sent_1", "next", "queue"),
-    );
+    enqueue(&fake, "msg_sent_1", "next", "queue");
     fake.emit("session.inbox.cancelled", inbox_ref("msg_sent_1"));
 
     let error = sending.await.expect("joined").expect_err("cancelled");
@@ -951,18 +833,9 @@ async fn a_withdrawn_queued_prompt_is_cancelled_in_the_inbox() {
     let (fake, hub) = followed().await;
     turn_running(&fake, &hub).await;
     let (withdraw, queued, withdrawal) = Withdrawal::new();
-    let sending = tokio::spawn({
-        let hub = Arc::clone(&hub);
-        async move {
-            hub.prompt(PromptRequest::text(SESSION, "next"), withdrawal)
-                .await
-        }
-    });
+    let sending = sending(&hub, PromptRequest::text(SESSION, "next"), withdrawal);
     queued.await.expect("accepted");
-    fake.emit(
-        "session.inbox.enqueued",
-        enqueued("msg_sent_1", "next", "queue"),
-    );
+    enqueue(&fake, "msg_sent_1", "next", "queue");
 
     withdraw.send(()).expect("still waiting");
     until("the cancel", || fake.inbox_cancels() == [cancelled_item()]).await;
@@ -983,15 +856,9 @@ async fn a_withdrawn_steer_is_cancelled_in_the_inbox() {
     let (fake, hub) = followed().await;
     turn_running(&fake, &hub).await;
     let (withdraw, accepted, withdrawal) = Withdrawal::new();
-    let steering = tokio::spawn({
-        let hub = Arc::clone(&hub);
-        async move { hub.steer(steer_params("never mind"), withdrawal).await }
-    });
+    let steering = steering(&hub, steer_params("never mind"), withdrawal);
     accepted.await.expect("accepted");
-    fake.emit(
-        "session.inbox.enqueued",
-        enqueued("msg_sent_1", "never mind", "steer"),
-    );
+    enqueue(&fake, "msg_sent_1", "never mind", "steer");
 
     withdraw.send(()).expect("still waiting");
     until("the cancel", || fake.inbox_cancels() == [cancelled_item()]).await;
@@ -1015,18 +882,9 @@ async fn a_withdrawal_that_loses_to_the_delivery_is_answered_with_its_message_id
     turn_running(&fake, &hub).await;
     fake.hold(INBOX_CANCEL_ROUTE);
     let (withdraw, queued, withdrawal) = Withdrawal::new();
-    let sending = tokio::spawn({
-        let hub = Arc::clone(&hub);
-        async move {
-            hub.prompt(PromptRequest::text(SESSION, "next"), withdrawal)
-                .await
-        }
-    });
+    let sending = sending(&hub, PromptRequest::text(SESSION, "next"), withdrawal);
     queued.await.expect("accepted");
-    fake.emit(
-        "session.inbox.enqueued",
-        enqueued("msg_sent_1", "next", "queue"),
-    );
+    enqueue(&fake, "msg_sent_1", "next", "queue");
 
     withdraw.send(()).expect("still waiting");
     until("the cancel", || fake.parked(INBOX_CANCEL_ROUTE) == 1).await;
@@ -1049,15 +907,9 @@ async fn a_withdrawn_steer_that_loses_to_the_delivery_joins_the_turn() {
     let (fake, hub) = followed().await;
     turn_running(&fake, &hub).await;
     let (withdraw, accepted, withdrawal) = Withdrawal::new();
-    let steering = tokio::spawn({
-        let hub = Arc::clone(&hub);
-        async move { hub.steer(steer_params("and the tests"), withdrawal).await }
-    });
+    let steering = steering(&hub, steer_params("and the tests"), withdrawal);
     accepted.await.expect("accepted");
-    fake.emit(
-        "session.inbox.enqueued",
-        enqueued("msg_sent_1", "and the tests", "steer"),
-    );
+    enqueue(&fake, "msg_sent_1", "and the tests", "steer");
 
     withdraw.send(()).expect("still waiting");
     until("the cancel", || fake.inbox_cancels() == [cancelled_item()]).await;
@@ -1075,18 +927,9 @@ async fn a_withdrawal_the_server_refuses_leaves_the_prompt_queued() {
     turn_running(&fake, &hub).await;
     fake.refuse_inbox_cancels(500);
     let (withdraw, queued, withdrawal) = Withdrawal::new();
-    let sending = tokio::spawn({
-        let hub = Arc::clone(&hub);
-        async move {
-            hub.prompt(PromptRequest::text(SESSION, "next"), withdrawal)
-                .await
-        }
-    });
+    let sending = sending(&hub, PromptRequest::text(SESSION, "next"), withdrawal);
     queued.await.expect("accepted");
-    fake.emit(
-        "session.inbox.enqueued",
-        enqueued("msg_sent_1", "next", "queue"),
-    );
+    enqueue(&fake, "msg_sent_1", "next", "queue");
 
     withdraw.send(()).expect("still waiting");
     until("the cancel", || fake.inbox_cancels() == [cancelled_item()]).await;
@@ -1111,19 +954,13 @@ async fn a_steer_withdrawn_as_its_turn_ends_is_not_recorded() {
     let (fake, hub) = followed().await;
     turn_running(&fake, &hub).await;
     let (withdraw, accepted, withdrawal) = Withdrawal::new();
-    let steering = tokio::spawn({
-        let hub = Arc::clone(&hub);
-        async move { hub.steer(steer_params("never mind"), withdrawal).await }
-    });
+    let steering = steering(&hub, steer_params("never mind"), withdrawal);
     accepted.await.expect("accepted");
 
     withdraw.send(()).expect("still waiting");
     until("the cancel", || fake.inbox_cancels() == [cancelled_item()]).await;
     fake.emit("session.execution.succeeded", json!({"sessionID": SESSION}));
-    fake.emit(
-        "session.inbox.enqueued",
-        enqueued("msg_sent_1", "never mind", "steer"),
-    );
+    enqueue(&fake, "msg_sent_1", "never mind", "steer");
     fake.emit("session.inbox.cancelled", inbox_ref("msg_sent_1"));
 
     let error = steering.await.expect("joined").expect_err("cancelled");
@@ -1138,13 +975,7 @@ async fn a_withdrawal_received_before_the_stream_drops_is_still_sent() {
     turn_running(&fake, &hub).await;
     fake.hold(PROMPT_ROUTE);
     let (withdraw, _queued, withdrawal) = Withdrawal::new();
-    let sending = tokio::spawn({
-        let hub = Arc::clone(&hub);
-        async move {
-            hub.prompt(PromptRequest::text(SESSION, "next"), withdrawal)
-                .await
-        }
-    });
+    let sending = sending(&hub, PromptRequest::text(SESSION, "next"), withdrawal);
     until("the prompt", || fake.parked(PROMPT_ROUTE) == 1).await;
 
     withdraw.send(()).expect("still waiting");
@@ -1193,20 +1024,11 @@ async fn a_steer_with_no_turn_running_is_a_prompt() {
 async fn a_steer_delivered_before_the_turn_ends_joins_it() {
     let (fake, hub) = followed().await;
     turn_running(&fake, &hub).await;
-    let steering = tokio::spawn({
-        let hub = Arc::clone(&hub);
-        async move {
-            hub.steer(steer_params("and the tests"), Withdrawal::never())
-                .await
-        }
-    });
+    let steering = steering(&hub, steer_params("and the tests"), Withdrawal::never());
 
     until("the steer", || !fake.prompts().is_empty()).await;
     assert_eq!(fake.prompts()[0].1["delivery"], "steer");
-    fake.emit(
-        "session.inbox.enqueued",
-        enqueued("msg_sent_1", "and the tests", "steer"),
-    );
+    enqueue(&fake, "msg_sent_1", "and the tests", "steer");
     fake.emit("session.inbox.delivered", inbox_ref("msg_sent_1"));
 
     let reply = steering.await.expect("joined").expect("answered");
@@ -1227,20 +1049,14 @@ async fn an_accepted_steer_says_so_before_it_is_delivered() {
     let (fake, hub) = followed().await;
     turn_running(&fake, &hub).await;
     let (_withdraw, accepted, withdrawal) = Withdrawal::new();
-    let steering = tokio::spawn({
-        let hub = Arc::clone(&hub);
-        async move { hub.steer(steer_params("and the tests"), withdrawal).await }
-    });
+    let steering = steering(&hub, steer_params("and the tests"), withdrawal);
 
     tokio::time::timeout(Duration::from_secs(5), accepted)
         .await
         .expect("accepted before delivery")
         .expect("signalled");
     assert!(!steering.is_finished());
-    fake.emit(
-        "session.inbox.enqueued",
-        enqueued("msg_sent_1", "and the tests", "steer"),
-    );
+    enqueue(&fake, "msg_sent_1", "and the tests", "steer");
     fake.emit("session.inbox.delivered", inbox_ref("msg_sent_1"));
 
     let reply = steering.await.expect("joined").expect("answered");
@@ -1253,30 +1069,16 @@ async fn an_accepted_steer_says_so_before_it_is_delivered() {
 async fn a_steer_whose_turn_ends_first_passes_the_queued_prompt() {
     let (fake, hub) = followed().await;
     turn_running(&fake, &hub).await;
-    let queued = tokio::spawn({
-        let hub = Arc::clone(&hub);
-        async move {
-            hub.prompt(PromptRequest::text(SESSION, "queued"), Withdrawal::never())
-                .await
-        }
-    });
+    let queued = sending(
+        &hub,
+        PromptRequest::text(SESSION, "queued"),
+        Withdrawal::never(),
+    );
     until("the queued prompt", || fake.prompts().len() == 1).await;
-    fake.emit(
-        "session.inbox.enqueued",
-        enqueued("msg_sent_1", "queued", "queue"),
-    );
-    let steering = tokio::spawn({
-        let hub = Arc::clone(&hub);
-        async move {
-            hub.steer(steer_params("instead"), Withdrawal::never())
-                .await
-        }
-    });
+    enqueue(&fake, "msg_sent_1", "queued", "queue");
+    let steering = steering(&hub, steer_params("instead"), Withdrawal::never());
     until("the steer", || fake.prompts().len() == 2).await;
-    fake.emit(
-        "session.inbox.enqueued",
-        enqueued("msg_sent_2", "instead", "steer"),
-    );
+    enqueue(&fake, "msg_sent_2", "instead", "steer");
 
     fake.emit(
         "session.execution.interrupted",
@@ -1316,19 +1118,10 @@ async fn a_listed_session_can_be_steered() {
 async fn a_steer_the_server_cancels_is_not_recorded() {
     let (fake, hub) = followed().await;
     turn_running(&fake, &hub).await;
-    let steering = tokio::spawn({
-        let hub = Arc::clone(&hub);
-        async move {
-            hub.steer(steer_params("never mind"), Withdrawal::never())
-                .await
-        }
-    });
+    let steering = steering(&hub, steer_params("never mind"), Withdrawal::never());
 
     until("the steer", || !fake.prompts().is_empty()).await;
-    fake.emit(
-        "session.inbox.enqueued",
-        enqueued("msg_sent_1", "never mind", "steer"),
-    );
+    enqueue(&fake, "msg_sent_1", "never mind", "steer");
     fake.emit("session.inbox.cancelled", inbox_ref("msg_sent_1"));
 
     let error = steering.await.expect("joined").expect_err("cancelled");
@@ -1341,13 +1134,7 @@ async fn a_queued_prompt_is_answered_unreachable_when_the_stream_drops() {
     let (fake, hub) = followed().await;
     turn_running(&fake, &hub).await;
     let (_withdraw, queued, withdrawal) = Withdrawal::new();
-    let sending = tokio::spawn({
-        let hub = Arc::clone(&hub);
-        async move {
-            hub.prompt(PromptRequest::text(SESSION, "next"), withdrawal)
-                .await
-        }
-    });
+    let sending = sending(&hub, PromptRequest::text(SESSION, "next"), withdrawal);
 
     queued.await.expect("the prompt queued");
     fake.drop_event_streams();
@@ -1436,10 +1223,7 @@ async fn a_steer_naming_a_sender_records_it() {
     turn_running(&fake, &hub).await;
     let mut steer = steer_params("and the tests");
     uniji_protocol::prompt::name_sender(&mut steer.meta, SENDER.into());
-    let steering = tokio::spawn({
-        let hub = Arc::clone(&hub);
-        async move { hub.steer(steer, Withdrawal::never()).await }
-    });
+    let steering = steering(&hub, steer, Withdrawal::never());
 
     until("the steer", || !fake.prompts().is_empty()).await;
     let sent = fake.prompts()[0].1.clone();
@@ -1478,13 +1262,11 @@ const PROMPT_ROUTE: &str = "POST /api/session/ses_1/prompt";
 async fn a_cancel_while_opencode_takes_a_prompt_stops_the_turn_it_opens() {
     let (fake, hub) = followed().await;
     fake.hold(PROMPT_ROUTE);
-    let sending = tokio::spawn({
-        let hub = Arc::clone(&hub);
-        async move {
-            hub.prompt(PromptRequest::text(SESSION, "go"), Withdrawal::never())
-                .await
-        }
-    });
+    let sending = sending(
+        &hub,
+        PromptRequest::text(SESSION, "go"),
+        Withdrawal::never(),
+    );
     tokio::time::timeout(Duration::from_secs(5), async {
         while fake.parked(PROMPT_ROUTE) == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;

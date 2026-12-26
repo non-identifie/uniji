@@ -237,7 +237,8 @@ fn persisted_entries(state: &SharedState, session_id: &str) -> usize {
 
 fn created(hooks: &mut tokio::sync::broadcast::Receiver<Lifecycle>, session_id: &str) -> bool {
     while let Ok(hook) = hooks.try_recv() {
-        if matches!(&hook, Lifecycle::SessionCreated { session } if session.id == session_id) {
+        if matches!(&hook, Lifecycle::SessionStarted(started) if started.envelope.session_id.as_deref() == Some(session_id))
+        {
             return true;
         }
     }
@@ -272,7 +273,7 @@ async fn a_fork_from_now_copies_the_whole_transcript_through_the_adapter() {
         [(acp_session_id(&state, &source).await, Some(air_cut("am-2")))]
     );
     assert_eq!(acp_session_id(&state, &forked).await, "acp-2");
-    assert!(created(&mut hooks, &forked), "session.created for the fork");
+    assert!(created(&mut hooks, &forked), "session.start for the fork");
     let copied = transcript(&state, &source).await;
     assert_eq!(transcript(&state, &forked).await, copied);
     assert_eq!(persisted_entries(&state, &forked), copied.len());
@@ -816,7 +817,8 @@ fn first_title(
     }
     let mut hooked = None;
     while let Ok(hook) = hooks.try_recv() {
-        if let Lifecycle::SessionCreated { session } = hook
+        if let Lifecycle::SessionStarted(started) = hook
+            && let Some(session) = started.session
             && session.id == session_id
         {
             hooked = Some(session.title);

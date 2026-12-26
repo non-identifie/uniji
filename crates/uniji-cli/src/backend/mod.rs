@@ -112,7 +112,9 @@ impl Pairing for UreqPairing {
 ///
 /// # Errors
 ///
-/// When `address` is not a `ws://` or `wss://` address with a host.
+/// When `address` is not a `ws://` or `wss://` address with a host, or is a `ws://` one to a
+/// host that is not loopback, on a tailnet or private: the code, and the token it trades for,
+/// would cross in cleartext.
 pub fn pair_url(address: &str) -> Result<String> {
     let (scheme, rest) = address
         .split_once("://")
@@ -126,6 +128,7 @@ pub fn pair_url(address: &str) -> Result<String> {
     if authority.is_empty() {
         bail!("{address} names no host");
     }
+    uniji_protocol::credential::refuse_cleartext(scheme == "https", crate::pair::host_of(rest))?;
     Ok(format!(
         "{scheme}://{authority}{}",
         uniji_server::pair::PAIR_PATH
@@ -150,8 +153,9 @@ pub struct AddRequest {
     pub username: Option<String>,
     /// `--command`: the `uniji` binary on an `ssh` backend's host.
     pub command: Option<String>,
-    /// `--relay`: the daemon connects to it and serves its sessions.
-    pub relay: bool,
+    /// `--relay` or `--no-relay`: whether the daemon connects to it and serves its sessions.
+    /// Neither keeps what a declared server's table says, else the instance's default.
+    pub relay: Option<bool>,
     /// `--password-stdin`: a secret was handed over, so none held is moved in its place.
     pub secret_given: bool,
 }
@@ -177,6 +181,9 @@ pub struct AddContext<'a> {
     pub ssh: &'a dyn SshProbe,
     /// The kinds this build connects to; any other is refused.
     pub kinds: &'a [ServerKind],
+    /// Whether this instance relays a kind registered as relayed by default when `relay` is
+    /// unset: [`uniji_config::Instance::relays_by_default`].
+    pub relays_by_default: bool,
 }
 
 impl std::fmt::Debug for AddContext<'_> {
@@ -198,7 +205,8 @@ struct Draft {
     fields: BTreeMap<String, String>,
     host_names_it: bool,
     command: Option<String>,
-    relay: bool,
+    /// The `relay` to write: `None` writes none.
+    relay: Option<bool>,
     secret_given: bool,
 }
 
@@ -285,7 +293,10 @@ pub fn add(request: AddRequest, context: &AddContext<'_>, out: &mut impl Write) 
     if draft.username.is_none() {
         draft.username = declared.and_then(|declared| declared.username().map(str::to_string));
     }
-    draft.relay |= declared.is_some_and(|declared| declared.relay);
+    let relayed = uniji_config::settled_relay(
+        draft.relay.or(declared.and_then(|declared| declared.relay)),
+        context.relays_by_default && registered.relayed_by_default,
+    );
     plan(&config, &id, &draft)?.apply(&source, &id, &draft, path)?;
     if !draft.kind.needs_credential() {
         let said = probed(&draft, context)?;
@@ -293,11 +304,19 @@ pub fn add(request: AddRequest, context: &AddContext<'_>, out: &mut impl Write) 
         let added = prepare(&id, &draft, path)?.write(path)?;
         return added_line(out, added, &id, &draft, Some(said));
     }
-    if draft.relay {
+    if relayed {
         return add_relayed(&id, &draft, declared.is_some(), registered, context, out);
     }
     let held = context.credentials.get(&id)?;
-    let (credential, said, traded) = secret(&draft, held, registered, context)?;
+    let relayed_before = match &held {
+        None if declared.is_some() => context.secrets.servers()?.remove(&id),
+        _ => None,
+    };
+    let moved = relayed_before.is_some();
+    let (credential, said, traded) = match relayed_before {
+        Some(kept) if draft.fields.is_empty() && !draft.secret_given => (kept, None, false),
+        kept => secret(&draft, held.or(kept), registered, context)?,
+    };
     let kept = |err: anyhow::Error| {
         err.context(format!(
             "the credential is kept in {} under {id}; once the file is fixed, run `uniji server add --kind {} --address {} --id {id}` to declare it",
@@ -325,6 +344,9 @@ pub fn add(request: AddRequest, context: &AddContext<'_>, out: &mut impl Write) 
         prepared
     };
     let added = prepared.write(path).map_err(kept)?;
+    if moved {
+        context.secrets.remove_server(&id)?;
+    }
     added_line(out, added, &id, &draft, said)
 }
 
@@ -484,10 +506,10 @@ impl Edit {
             )?),
             Self::Keep => None,
         };
-        if !draft.relay {
+        let Some(relay) = draft.relay else {
             return Ok(edited);
-        }
-        let relayed = set_relay(edited.as_deref().unwrap_or(source), id, path)?;
+        };
+        let relayed = set_relay(edited.as_deref().unwrap_or(source), id, relay, path)?;
         Ok((relayed != source).then_some(relayed))
     }
 }
@@ -574,7 +596,7 @@ fn blank(kind: BackendKind, address: String) -> Draft {
         fields: BTreeMap::new(),
         host_names_it: true,
         command: None,
-        relay: false,
+        relay: None,
         secret_given: false,
     }
 }
@@ -635,6 +657,20 @@ fn secret(
     let held = held.unwrap_or_default();
     if draft.kind == BackendKind::UNIJI {
         return uniji_secret(draft, &held, context);
+    }
+    if let Some(token) = &draft.token {
+        let mut credential = Credential {
+            token: Some(token.clone()),
+            fields: held.fields.clone(),
+            ..Credential::default()
+        };
+        credential.fields.extend(
+            draft
+                .fields
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone().into())),
+        );
+        return Ok((credential, None, false));
     }
     let Some(login) = registered.login else {
         return Ok((Credential::default(), None, false));
@@ -708,7 +744,7 @@ pub fn list(
     out: &mut impl Write,
 ) -> Result<()> {
     let held = credentials.all()?;
-    let relayed = if config.backends.values().any(|backend| backend.relay) {
+    let relayed = if config.backends.values().any(UserBackend::relays) {
         secrets.servers()?
     } else {
         BTreeMap::new()
@@ -722,8 +758,8 @@ pub fn list(
             name: backend.name_or(id),
             address: &backend.address,
             off: backend.off,
-            relay: backend.relay,
-            credential: if backend.relay { &relayed } else { &held }.contains_key(id),
+            relay: backend.relays(),
+            credential: if backend.relays() { &relayed } else { &held }.contains_key(id),
         })
         .collect();
     if json {
@@ -775,6 +811,16 @@ pub fn list(
             yes(row.credential)
         )?;
     }
+    for row in listed
+        .iter()
+        .filter(|row| row.relay && !row.credential && held.contains_key(row.id))
+    {
+        writeln!(
+            out,
+            "{0}: its credential is kept for clients, not the daemon: `uniji server add {0}` moves it",
+            row.id
+        )?;
+    }
     Ok(())
 }
 
@@ -788,14 +834,17 @@ pub fn remove(
     config_path: &Path,
     credentials: &CredentialStore,
     secrets: &SecretStore,
+    settle: &dyn Fn(&mut UserConfig),
     out: &mut impl Write,
 ) -> Result<()> {
     let lock = lock(config_path)?;
     let source = read_source(config_path)?;
-    let kind = UserConfig::parse(&source, config_path)?
+    let mut config = UserConfig::parse(&source, config_path)?;
+    settle(&mut config);
+    let kind = config
         .backends
         .get(id)
-        .map(|backend| (backend.kind.clone(), backend.relay));
+        .map(|backend| (backend.kind.clone(), backend.relays()));
     let (written, removed) = remove_backend(&source, id, config_path)?;
     if written != source {
         write_config(config_path, &written)
@@ -873,7 +922,7 @@ pub(crate) fn declared(
     if backend.off {
         bail!("server {id} is off: set `off = false` under [servers.{id}] to connect to it");
     }
-    if backend.relay {
+    if backend.relays() {
         bail!(
             "server {id} is relayed by the daemon: its sessions are in this instance's own list, so leave out --server and sessions.server"
         );
@@ -888,6 +937,24 @@ pub(crate) fn declared(
         backend: backend.clone(),
         credential,
     })
+}
+
+/// Prints the token the daemon keeps in `file` for relayed server `id`.
+pub(crate) fn relay_token(id: &str, file: &Path, out: &mut dyn Write) -> Result<()> {
+    let kept: BTreeMap<String, String> = match std::fs::read(file) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .with_context(|| format!("{} is not readable", file.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::default(),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", file.display())),
+    };
+    let Some(token) = kept.get(id) else {
+        bail!(
+            "the daemon holds no token for {id}: declare it with `uniji server add` as a \
+             server whose kind takes the session tools, then restart the daemon"
+        );
+    };
+    writeln!(out, "{token}")?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -907,6 +974,35 @@ mod tests {
         assert_eq!(pair_url("WSS://work").expect("reads"), "https://work/pair");
         assert!(pair_url("https://work").is_err());
         assert!(pair_url("ws://").is_err());
+    }
+
+    #[test]
+    fn a_code_is_never_traded_in_cleartext_with_a_host_that_is_not_near() {
+        for address in [
+            "ws://work:8450",
+            "ws://work.local:8450",
+            "ws://example.com",
+            "ws://203.0.113.7:8450",
+            "ws://user@work:8450/ws",
+        ] {
+            let refused = pair_url(address).expect_err(address);
+            assert!(
+                refused
+                    .downcast_ref::<uniji_protocol::credential::CleartextCredential>()
+                    .is_some(),
+                "{address}: {refused:#}"
+            );
+        }
+        for address in [
+            "ws://localhost:8450",
+            "ws://100.64.0.7:8450",
+            "ws://[::1]:8450",
+            "ws://[fd7a:115c:a1e0::1]:8450/ws",
+            "ws://work.example.ts.net:8450",
+            "wss://work:8450",
+        ] {
+            assert!(pair_url(address).is_ok(), "{address}");
+        }
     }
 
     #[test]

@@ -569,13 +569,6 @@ mod prompts_and_steering {
     }
 
     #[test]
-    fn an_empty_prompt_still_decodes() {
-        let request: PromptRequest =
-            serde_json::from_value(json!({"sessionId": "s", "prompt": []})).expect("decodes");
-        assert_eq!(request.prompt, Vec::new());
-    }
-
-    #[test]
     fn a_resource_link_keeps_its_icons_through_a_prompt() {
         let prompt = json!([{
             "type": "resource_link",

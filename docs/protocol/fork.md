@@ -89,9 +89,12 @@ ACP stabilise either, ACP's logic wins.
   `noForkPoint`, and no session is made.
 - An agent that fails to fork is `AGENT_UNAVAILABLE` (-31004), and no session
   is made: reason `notConfigured` when the server no longer declares the
-  source's agent, `cannotRun` when it cannot start, `unreachable` when it did
-  not answer, and `agentFailed` when it refused.
-- A refused fork makes no session and publishes nothing.
+  source's agent, `cannotRun` when it cannot start, `hooksNotLoaded` when it
+  would run none of the hooks the server holds its tool calls to, `unreachable` when
+  it did not answer, and `agentFailed` when it refused.
+- A refused fork makes no session and publishes nothing, except one whose
+  `prompt` a check on the server denies: the fork is made by then and stays,
+  without the prompt, and the refusal has reason `promptDenied`.
 
 ### History kinds
 

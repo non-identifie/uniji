@@ -32,16 +32,22 @@ fn prefix_string(server: &BackendId, value: Option<&mut Value>) {
     }
 }
 
-/// An array of advertised agents, each `{name, …}`: renamed, and on the backend `server`. One
-/// with no `label` is shown by its own name, not the prefixed one.
-pub(super) fn prefix_agents(server: &BackendId, agents: &mut Value) {
+/// An array of advertised agents, each `{name, …}`: renamed, and on the backend `backend_of`
+/// reads from the one it named. One with no `label` is shown by its own name, not the prefixed
+/// one.
+pub(super) fn prefix_agents(
+    server: &BackendId,
+    backend_of: impl Fn(Option<&str>) -> String,
+    agents: &mut Value,
+) {
     for agent in agents.as_array_mut().into_iter().flatten() {
-        let own = agent.get("name").cloned();
+        let name = agent.get("name").cloned();
         prefix_string(server, agent.get_mut("name"));
+        let backend = backend_of(agent.get("backend").and_then(Value::as_str));
         if let Some(agent) = agent.as_object_mut() {
-            agent.insert("backend".to_string(), server.0.clone().into());
-            if let Some(own) = own {
-                agent.entry("label").or_insert(own);
+            agent.insert("backend".to_string(), backend.into());
+            if let Some(name) = name {
+                agent.entry("label").or_insert(name);
             }
         }
     }
@@ -122,15 +128,39 @@ mod tests {
     #[test]
     fn advertised_agents_name_their_server() {
         let mut agents = json!([{"name": "claude", "command": "c", "backend": "uniji-beta"}]);
-        prefix_agents(&beta(), &mut agents);
+        prefix_agents(&beta(), |_| "beta".to_string(), &mut agents);
         assert_eq!(agents[0]["name"], "beta/claude");
         assert_eq!(agents[0]["backend"], "beta");
     }
 
     #[test]
+    fn a_relayed_daemons_agents_carry_both_prefixes_and_name_the_nested_server() {
+        let mut agents = json!([
+            {"name": "claude", "command": "c", "backend": "far"},
+            {"name": "bld/build", "command": "b", "backend": "bld"},
+        ]);
+        prefix_agents(
+            &beta(),
+            |theirs| match theirs {
+                Some("bld") => "beta/bld".to_string(),
+                _ => "beta".to_string(),
+            },
+            &mut agents,
+        );
+        assert_eq!(
+            (&agents[0]["name"], &agents[0]["backend"]),
+            (&json!("beta/claude"), &json!("beta"))
+        );
+        assert_eq!(
+            (&agents[1]["name"], &agents[1]["backend"]),
+            (&json!("beta/bld/build"), &json!("beta/bld"))
+        );
+    }
+
+    #[test]
     fn a_relayed_agent_is_shown_by_its_label_or_its_own_name() {
         let mut agents = json!([{"name": "example"}, {"name": "claude", "label": "Claude Code"}]);
-        prefix_agents(&beta(), &mut agents);
+        prefix_agents(&beta(), |_| "beta".to_string(), &mut agents);
         assert_eq!(agents[0]["label"], "example");
         assert_eq!(agents[1]["label"], "Claude Code");
     }

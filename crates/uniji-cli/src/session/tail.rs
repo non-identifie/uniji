@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use tokio::io::AsyncWrite;
+use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 
 use uniji_protocol::entry::{EntryBody, TranscriptEntry};
 use uniji_protocol::request::ClientRequest;
@@ -66,6 +66,7 @@ pub async fn tail(
     err: &mut (impl AsyncWrite + Unpin),
 ) -> Result<()> {
     let mut connection = connect(socket).await?;
+    super::learn_routes(&mut connection).await?;
     let opened = OpenSessionRequest {
         session_id: id.to_string(),
         limit: Some(PAGE),
@@ -105,7 +106,9 @@ pub async fn tail(
         })?
     } else {
         if opened.state.has_turn() {
-            write(err, &format!("{}\n", running_note(printed_is_running))).await?;
+            let note = format!("{}\n", running_note(printed_is_running));
+            err.write_all(note.as_bytes()).await?;
+            err.flush().await?;
         }
         format!("{}\n", reply_text(&turn).trim_end())
     };

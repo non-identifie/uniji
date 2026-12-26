@@ -2,8 +2,6 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-mod support;
-
 use std::io::Read as _;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -46,7 +44,7 @@ async fn startup_log(config: &str) -> String {
     })
     .await;
     let up = answered.is_ok();
-    support::stop(&mut daemon);
+    crate::support::stop(&mut daemon);
     let mut log = String::new();
     daemon
         .stderr

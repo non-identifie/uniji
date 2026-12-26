@@ -1,9 +1,15 @@
 //! The translator's state and verbs: Hermes' sessions as Uniji protocol sessions,
 //! over one gateway connection to the dashboard.
 
+mod config;
 mod files;
+mod fork;
+mod marks;
+mod older;
 mod redial;
+mod reread;
 
+use self::older::{Newest, Older, omitted};
 use self::redial::reconnect;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -25,13 +31,13 @@ use uniji_protocol::entry::{EntryBody, TranscriptEntry, v2};
 use uniji_protocol::entry::{EntryId, TranscriptReplacedNotification};
 use uniji_protocol::envelope::RpcError;
 use uniji_protocol::event::Event;
-use uniji_protocol::file::{FetchFileRequest, UploadFileRequest};
+use uniji_protocol::file::UploadFileRequest;
 use uniji_protocol::initialize::AdvertisedAgent;
 use uniji_protocol::permission::{PermissionRequestedNotification, RespondPermissionRequest};
-use uniji_protocol::prompt::{BlobResourceContents, PromptRequestExt, file_path, upload_id};
 use uniji_protocol::prompt::{
     CancelSessionNotification, ContentBlock, PromptRequest, PromptResponse, STOP_CANCELLED,
 };
+use uniji_protocol::prompt::{PromptRequestExt, upload_id};
 use uniji_protocol::push::{
     ClientPresenceNotification, PushEvent, PushRegisterRequest, PushRegisterResponse,
 };
@@ -39,24 +45,21 @@ use uniji_protocol::sequence::Seq;
 use uniji_protocol::session::ListSessionsRequestExt;
 use uniji_protocol::session::{
     ArchiveSessionRequest, DeleteSessionRequest, ForkHistory, ForkSessionRequest,
-    ListSessionsRequest, ListSessionsResponse, MarkReadRequest, MarkReadResponse,
-    NewSessionRequest, NewSessionResponse, OpenSessionRequest, OpenSessionResponse, PageRequest,
-    PageResponse, ResumeSessionRequest, ResumeSessionResponse, RewindRequest,
-    SessionChangedNotification, SessionDeletedNotification, SessionMark, SetMarkRequest,
+    ListSessionsRequest, ListSessionsResponse, NewSessionRequest, NewSessionResponse,
+    OpenSessionRequest, OpenSessionResponse, PageRequest, PageResponse, ResumeSessionRequest,
+    ResumeSessionResponse, RewindRequest, SessionChangedNotification, SessionDeletedNotification,
     SetSessionTitleRequest, UnarchiveSessionRequest,
 };
-use uniji_protocol::session_options::SessionConfigOptionValue;
 use uniji_protocol::session_options::{
     InitialSessionConfigOption, SessionOptionsRequest, SessionOptionsResponse,
-    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
 };
-use uniji_server::asks::AskScope;
-use uniji_server::asks::Asks;
+use uniji_server::asks::{AskScope, Asks};
 use uniji_server::backend::{Emitted, Reply, Withdraw, Withdrawal};
 use uniji_server::fold;
 use uniji_server::hand_over::{HandOver, HandOvers};
-use uniji_server::held::{Upload, Uploads, fetch_answer};
+use uniji_server::held::{Upload, Uploads};
 use uniji_server::pipe::{Refused, TooOld, Unreachable};
+use uniji_server::prompt_text::text_with_links;
 use uniji_server::questions::Pending;
 use uniji_server::sink::{SessionChange, TranscriptSink};
 use uniji_server::snapshot::SnapshotHold;
@@ -73,9 +76,9 @@ use uuid::Uuid;
 use crate::bots;
 use crate::clarify::{self, Question};
 use crate::commands::{self, Directive};
-use crate::gateway::{self, Gateway, GatewayError, GatewayEvent, Inbound};
+use crate::gateway::{self, Gateway, GatewayError, GatewayEvent, Inbound, UNKNOWN_METHOD};
 use crate::list::{self, Standing};
-use crate::login::{Login, LoginError, PatchAnswer, PluginAnswer, RouteAnswer};
+use crate::login::{Login, LoginError, PluginAnswer, RouteAnswer};
 use crate::options;
 use crate::profiles::{self, Profile};
 use crate::shared_session::{SharedSession, SignedIn};
@@ -89,16 +92,12 @@ const NOT_FOUND: &str = "not_found";
 const STALE: &str = "stale_generation";
 /// A `session.mutate` refusal naming fences that moved: the refusal's `data` names the current ones.
 const MOVED: &[&str] = &["revision_conflict", STALE];
-/// What the gateway's socket answers a method only the dashboard's own socket serves.
-const UNKNOWN_METHOD: &str = "unknown_method";
 /// Hermes' own title rules: empty, and what `set_session_title` raises (taken, too long).
 const TITLE_REFUSED: &[i64] = &[4021, 4022];
 /// Hermes' `MAX_TITLE_LENGTH`, counted after it collapses whitespace; the gateway's socket answers
 /// a longer title `-32603`. Hermes `persistence/sqlite/conversation/_store/titles.py`
 const TITLE_LIMIT: usize = 100;
 const STILL_OPEN: i64 = 4023;
-/// `config.set`'s refusal of a value its key does not take.
-const UNKNOWN_VALUE: i64 = 4002;
 const UNPLACED_CAP: usize = 256;
 /// The resume key the dashboard's own socket refuses by name, as it refuses any key it does not know.
 const DISPLAY_PROJECTION: &str = "display_projection";
@@ -131,9 +130,6 @@ fn query_escaped(value: &str) -> String {
         })
         .collect()
 }
-
-/// How many times a write reads the row again after its revision moved.
-const WRITE_ATTEMPTS: usize = 3;
 
 /// `GET /api/sessions` refuses a `limit` above 100.
 const DASHBOARD_PAGE: usize = 100;
@@ -174,6 +170,8 @@ struct Live {
     /// Prompts Hermes queued behind a running turn, recorded as that turn starts.
     waiting: StdMutex<VecDeque<Waiting>>,
     submits: watch::Sender<Submits>,
+    /// Where the rows before the transcript's first are read from; `None` once it holds them all.
+    older: Mutex<Option<Older>>,
     /// The newest stored user row the transcript holds, so a turn's prompt is recorded once.
     last_user_row: StdMutex<u64>,
     admissions: StdMutex<Admissions>,
@@ -253,6 +251,15 @@ struct Read {
 }
 
 impl Read {
+    /// The rows held before the first of `newest`, a later read that may start further on.
+    fn ahead_of(&self, newest: &[Value]) -> Vec<Value> {
+        let start = newest
+            .first()
+            .and_then(|first| self.rows.iter().rposition(|row| row == first))
+            .unwrap_or_default();
+        self.rows[..start].to_vec()
+    }
+
     fn of(rows: Vec<Value>, transcript: &Transcript, todo_state: &Value) -> Self {
         Self {
             rows,
@@ -302,8 +309,9 @@ impl Read {
 #[derive(Debug, Clone)]
 struct Cut {
     row: u64,
-    /// How many prompts it keeps, and what the first one it drops says: a fork finds it there.
-    kept: usize,
+    /// How many prompts Hermes still stores from the first one it drops, and what that one says:
+    /// a fork finds it there.
+    from_end: usize,
     dropped: Option<String>,
     /// No prompt is kept, which Hermes asks `confirm_empty_truncate` for.
     everything: bool,
@@ -486,6 +494,9 @@ pub struct Hub {
     queued: AtomicU64,
     /// A client may still show a session held once before, so holding it again replaces it.
     held_before: StdMutex<HashSet<String>>,
+    /// The stored row of each prompt a session let go of was showing: a dated transcript read
+    /// again gives a prompt recorded live another id.
+    rows_let_go: StdMutex<HashMap<String, HashMap<String, u64>>>,
     /// Sessions a dropped socket let go of, re-read by their clients once a new one is open.
     let_go: StdMutex<HashSet<String>>,
     runtimes: StdMutex<HashMap<String, Route>>,
@@ -1158,6 +1169,7 @@ impl Opening {
             Self::Login(LoginError::Unreachable(_))
             | Self::Gateway(GatewayError::Unreachable(_)) => Unreachable(reason).into(),
             Self::TooOld(too_old) => too_old.into(),
+            Self::Login(LoginError::Cleartext(cleartext)) => cleartext.into(),
             _ => anyhow::anyhow!(reason),
         }
     }
@@ -1207,6 +1219,7 @@ impl Hub {
             submissions: Submissions::remembering(),
             queued: AtomicU64::new(0),
             held_before: StdMutex::new(HashSet::new()),
+            rows_let_go: StdMutex::new(HashMap::new()),
             let_go: StdMutex::new(HashSet::new()),
             runtimes: StdMutex::new(HashMap::new()),
             rows: StdMutex::new(HashMap::new()),
@@ -1331,7 +1344,7 @@ impl Hub {
         self.listing(params).await.map(|(listed, _)| listed)
     }
 
-    /// The `session/list` answer, and why it is partial when a named profile was left out.
+    /// The `session/list` answer, and why it is partial: a profile or the bots' roster unread.
     async fn listing(
         &self,
         params: ListSessionsRequest,
@@ -1339,7 +1352,18 @@ impl Hub {
         uniji_server::check_list_sessions(&params)?;
         let gateway = self.gateway().await?;
         let seq = self.list_seq.load(Ordering::Acquire);
-        let roster = self.read_roster(&gateway).await;
+        let (roster, unread) = match self.read_roster(&gateway).await {
+            Ok(roster) => (Some(roster), None),
+            // A Hermes that serves no roster has no bots to miss.
+            Err(GatewayError::Rpc {
+                code: uniji_protocol::envelope::error_code::METHOD_NOT_FOUND,
+                ..
+            }) => (None, None),
+            Err(error) => {
+                tracing::warn!("listing without the bots' roster: {error}");
+                (None, Some(error))
+            }
+        };
         let stored = self.dashboard_rows().await;
         let (listed, left_out) = self
             .listed_rows(&gateway, &stored)
@@ -1354,16 +1378,12 @@ impl Hub {
                 row
             })
             .collect();
-        match self.bot_rows(&gateway, roster.as_ref()).await {
-            Some(bots) => rows.extend(bots),
-            None => rows.extend(
-                locked(&self.rows)
-                    .values()
-                    .filter(|row| bots::is_bot(row))
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            ),
-        }
+        let bots = match self.bot_rows(&gateway, roster.as_ref()).await {
+            Some(bots) => bots,
+            None => bots::held(&locked(&self.rows)),
+        };
+        bots::drop_listed(&mut rows, &bots);
+        rows.extend(bots);
         {
             let mut drafts = locked(&self.drafts);
             drafts.retain(|id, _| !rows.iter().any(|row| row["id"] == id.as_str()));
@@ -1388,7 +1408,8 @@ impl Hub {
             sessions.extend(list::summary(row, standing).filter(|row| admits(row)));
         }
         uniji_server::most_recent_first(&mut sessions);
-        let result = ListSessionsResponse::new(sessions, seq);
+        let left_out = left_out.or(unread);
+        let result = ListSessionsResponse::new(sessions, seq).with_partial(left_out.is_some());
         let result = serde_json::to_value(result)
             .map_err(|error| RpcError::internal_error(error.to_string()))?;
         Ok((result, left_out))
@@ -1423,6 +1444,10 @@ impl Hub {
         let id = params.session_id;
         let was_held = self.sessions.lock().await.contains_key(id.as_str());
         let live = self.live(&id).await?;
+        if params.limit.is_none() {
+            self.read_older(&id, &live, |_| false).await?;
+        }
+        let unread = live.older.lock().await;
         let transcript = live.transcript.lock().await;
         hold.begin();
         if was_held {
@@ -1443,7 +1468,9 @@ impl Hub {
             config_options: uniji_server::model_config::present(&transcript.config_options),
             available_commands: transcript.commands.clone(),
             prompt_suggestions: Vec::new(),
-            earlier: page.earlier,
+            earlier: page
+                .earlier
+                .or_else(|| older::marker(transcript.entries(), unread.as_ref())),
         };
         serde_json::to_value(opened).map_err(|error| RpcError::internal_error(error.to_string()))
     }
@@ -1456,6 +1483,13 @@ impl Hub {
     pub async fn page(&self, params: PageRequest, hold: &SnapshotHold) -> Reply {
         uniji_server::page::refuse_empty(Some(params.limit))?;
         let live = self.live(&params.session_id).await?;
+        self.read_older(&params.session_id, &live, |entries| {
+            entries
+                .first()
+                .is_some_and(|first| first.id < params.before)
+        })
+        .await?;
+        let unread = live.older.lock().await;
         let transcript = live.transcript.lock().await;
         hold.begin();
         let page = uniji_server::page::before(transcript.entries(), params.before, params.limit);
@@ -1463,7 +1497,9 @@ impl Hub {
             cursors: Vec::new(),
             session_id: params.session_id,
             transcript: page.entries,
-            earlier: page.earlier,
+            earlier: page
+                .earlier
+                .or_else(|| older::marker(transcript.entries(), unread.as_ref())),
             seq: transcript.seq(),
         };
         serde_json::to_value(paged).map_err(|error| RpcError::internal_error(error.to_string()))
@@ -1487,7 +1523,7 @@ impl Hub {
         files: Vec<File>,
         withdrawal: Withdrawal,
     ) -> Reply {
-        let text = params.text_of();
+        let text = text_with_links(&params.prompt);
         let text_only = params
             .prompt
             .iter()
@@ -1498,7 +1534,7 @@ impl Hub {
                 return self.run_command(&params, &live, text, withdrawal).await;
             }
         }
-        self.submit(&params, text.clone(), text, &files, withdrawal)
+        self.submit(&params, text, params.text_of(), &files, withdrawal)
             .await
     }
 
@@ -1811,7 +1847,7 @@ impl Hub {
                     serde_json::from_value(link).ok()
                 }
                 ContentBlock::ResourceLink(link)
-                    if upload_id(&link.uri).is_some_and(|id| ids.iter().any(|sent| sent == id)) =>
+                    if upload_id(&link.uri).is_none_or(|id| ids.iter().any(|sent| sent == id)) =>
                 {
                     Some(block.clone())
                 }
@@ -1871,8 +1907,7 @@ impl Hub {
             ));
         }
         let gateway = self.gateway().await?;
-        let text = params.text_of();
-        steer["text"] = json!(text);
+        steer["text"] = json!(text_with_links(&params.prompt));
         let steering = Steering::new(&live);
         let answered = gateway.call("session.steer", steer).await;
         let answered = match answered {
@@ -1901,7 +1936,8 @@ impl Hub {
             ));
         }
         let sink = self.sink(&id, &live, Origin::default());
-        let entry = translate::user(&sink, &mut turn, text, Vec::new()).await;
+        let links = self.prompt_links(&id, &params.prompt, &[]);
+        let entry = translate::user(&sink, &mut turn, params.text_of(), links).await;
         drop(turn);
         drop(steering);
         accepted(entry)
@@ -1960,13 +1996,14 @@ impl Hub {
 
     /// Cuts the transcript before the prompt `message_id`, and holds the cut for the next submit.
     async fn cut(&self, id: &str, live: &Live, message_id: &str) -> Result<(), RpcError> {
+        let message_id = &self.shown_prompt(id, live, message_id).await?;
         {
             let mut turn = live.turn.lock().await;
             let mut transcript = live.transcript.lock().await;
             let prompts = prompts(transcript.entries());
             let Some(at) = prompts
                 .iter()
-                .position(|prompt| prompt.message_id == message_id)
+                .position(|prompt| prompt.message_id == *message_id)
             else {
                 return Err(RpcError::no_fork_point(
                     format!("no prompt {message_id} in this session's transcript"),
@@ -1979,9 +2016,10 @@ impl Hub {
                     None,
                 ));
             };
+            let already = locked(&live.cut).as_ref().map_or(0, |cut| cut.from_end);
             let cut = Cut {
                 row,
-                kept: at,
+                from_end: prompts.len() - at + already,
                 dropped: prompts[at].text.clone(),
                 everything: at == 0,
                 deep: prompts.len() - at > 1,
@@ -2011,7 +2049,8 @@ impl Hub {
 
     /// Hermes branches the whole stored session, so a fork before a prompt is rewound there
     /// after, at the branch's prompt of the same place and text. A fork that fails past the
-    /// branch deletes it, so a refused fork leaves no session.
+    /// branch deletes it, so a refused fork leaves no session, or the refusal names the one it
+    /// leaves.
     ///
     /// # Errors
     ///
@@ -2067,8 +2106,8 @@ impl Hub {
         let live = match opened {
             Ok(live) => live,
             Err(error) => {
-                let _ = self.delete(DeleteSessionRequest::new(id.clone())).await;
-                return Err(error);
+                let deleted = self.delete(DeleteSessionRequest::new(id.clone())).await;
+                return Err(uniji_server::fork::discarded(error, &id, deleted));
             }
         };
         let transcript = live.transcript.lock().await;
@@ -2110,8 +2149,8 @@ impl Hub {
         }
     }
 
-    /// Which prompt of the source a fork starts before, by place and text: the one named, or
-    /// the first one a rewind not yet sent to Hermes dropped, since Hermes still stores it.
+    /// Which prompt of the source a fork starts before, by place from the end and text: the one
+    /// named, or the first one a rewind not yet sent to Hermes dropped, since Hermes still stores it.
     async fn fork_point(
         &self,
         source: &str,
@@ -2122,11 +2161,13 @@ impl Hub {
             return Ok(held.and_then(|live| {
                 locked(&live.cut)
                     .as_ref()
-                    .map(|cut| (cut.kept, cut.dropped.clone()))
+                    .map(|cut| (cut.from_end, cut.dropped.clone()))
             }));
         };
         let live = self.live(source).await?;
+        let message_id = self.shown_prompt(source, &live, message_id).await?;
         let transcript = live.transcript.lock().await;
+        let dropped = locked(&live.cut).as_ref().map_or(0, |cut| cut.from_end);
         let prompts = prompts(transcript.entries());
         let at = prompts
             .iter()
@@ -2137,57 +2178,8 @@ impl Hub {
                     None,
                 )
             })?;
-        Ok(Some((at, prompts[at].text.clone())))
-    }
-
-    /// A branch on the gateway's socket keeps its source's directory, so a fork into another one
-    /// moves it once held. A branch it cannot move is deleted unpublished, as a refused fork must
-    /// be.
-    async fn move_relayed_branch(
-        &self,
-        gateway: &Gateway,
-        id: &str,
-        cwd: &str,
-    ) -> Result<(), RpcError> {
-        let live = match self.live(id).await {
-            Ok(live) if live.relayed() => live,
-            Ok(_) => return Ok(()),
-            Err(error) => {
-                let _ = self.delete(DeleteSessionRequest::new(id.to_string())).await;
-                return Err(error);
-            }
-        };
-        let cwd = lexical(Path::new(cwd));
-        let moved = self
-            .mutate_held(gateway, id, &live, "workspace", json!({"cwd": cwd}))
-            .await;
-        match moved {
-            Ok(moved) => {
-                for rows in [&self.rows, &self.drafts] {
-                    if let Some(row) = locked(rows).get_mut(id) {
-                        row["cwd"] = moved["cwd"].clone();
-                    }
-                }
-                Ok(())
-            }
-            Err(error) => {
-                self.release(gateway, id, &live).await;
-                let _ = self.mutated_away(gateway, id, &live).await;
-                locked(&self.drafts).remove(id);
-                locked(&self.rows).remove(id);
-                Err(match error {
-                    GatewayError::Rpc {
-                        reason: Some(reason),
-                        ..
-                    } if reason == "invalid_params" => RpcError::cwd_unavailable(
-                        cwd.display(),
-                        format!("Hermes cannot run a session in {}", cwd.display()),
-                        None,
-                    ),
-                    error => refusal(id, error),
-                })
-            }
-        }
+        let from_end = prompts.len() - at + dropped;
+        Ok(Some((from_end, prompts[at].text.clone())))
     }
 
     async fn open_fork(
@@ -2198,12 +2190,14 @@ impl Hub {
         prompt: Option<(Vec<ContentBlock>, Vec<File>)>,
     ) -> Result<Held, RpcError> {
         let live = self.live(id).await?;
-        if let Some((at, text)) = before {
+        if let Some((from_end, text)) = before {
+            self.read_older(id, &live, |entries| prompts(entries).len() >= from_end)
+                .await?;
             let target = {
                 let transcript = live.transcript.lock().await;
                 prompts(transcript.entries())
                     .into_iter()
-                    .nth(at)
+                    .nth_back(from_end - 1)
                     .filter(|prompt| prompt.text == text)
                     .map(|prompt| prompt.message_id)
             };
@@ -2237,7 +2231,7 @@ impl Hub {
     ) {
         for value in values {
             if let Err(error) = self
-                .configure(id, live, &value.config_id.0, &value.value)
+                .configure(id, live, &value.config_id.0, &value.value, None)
                 .await
             {
                 tracing::warn!(%id, config_id = %value.config_id.0, "a starting value Hermes did not take: {error:?}");
@@ -2321,7 +2315,8 @@ impl Hub {
                 info: &created["info"],
                 ..History::EMPTY
             };
-            self.hold(&gateway, id, runtime.to_string(), history, &[])
+            let empty = (Transcript::default(), None);
+            self.hold(&gateway, id, runtime.to_string(), history, empty, &[])
                 .await?
         };
         live.subscribed(&created);
@@ -2337,109 +2332,6 @@ impl Hub {
                 .available_commands(transcript.commands.clone()),
         )
         .map_err(|error| RpcError::internal_error(error.to_string()))
-    }
-
-    ///
-    /// # Errors
-    ///
-    /// The request's refusal, as an [`RpcError`].
-    pub async fn set_config_option(&self, params: SetSessionConfigOptionRequest) -> Reply {
-        let id = params.session_id.0.to_string();
-        let live = self.live(&id).await?;
-        if self
-            .configure(&id, &live, &params.config_id.0, &params.value)
-            .await?
-        {
-            self.changed(&id).await;
-        }
-        let options = live.transcript.lock().await.config_options.clone();
-        serde_json::to_value(SetSessionConfigOptionResponse::new(
-            uniji_server::model_config::present(&options),
-        ))
-        .map_err(|error| RpcError::internal_error(error.to_string()))
-    }
-
-    async fn configure(
-        &self,
-        id: &str,
-        live: &Live,
-        config_id: &str,
-        value: &SessionConfigOptionValue,
-    ) -> Result<bool, RpcError> {
-        let Some(set) = locked(&live.settings).set(config_id, value)? else {
-            return Ok(false);
-        };
-        let gateway = self.gateway().await?;
-        let answer = gateway
-            .call(
-                "config.set",
-                json!({"session_id": live.runtime, "key": set.key, "value": set.value}),
-            )
-            .await
-            .map_err(|error| match error {
-                GatewayError::Rpc { code, message, .. } if code == UNKNOWN_VALUE => {
-                    RpcError::option_refused(message.clone(), Some(&message))
-                }
-                error => refusal(id, error),
-            })?;
-        if answer["confirm_required"].as_bool() == Some(true) {
-            return Err(RpcError::option_refused(
-                answer["confirm_message"]
-                    .as_str()
-                    .unwrap_or("Hermes asks for a confirmation Uniji cannot give")
-                    .to_string(),
-                answer["confirm_message"].as_str(),
-            ));
-        }
-        locked(&live.settings).chose(config_id, value);
-        Ok(self.reconfigured(id, live).await)
-    }
-
-    /// Re-reads a held session's catalogue off the open: Hermes lists account-gated models
-    /// (Astra) only once it has checked the account. Only `session/open`, whose snapshot hold
-    /// delivers the update after its answer; a resume's set-up drops it. Publishes under the
-    /// turn lock, so a hold `wind_down` ended publishes nothing.
-    fn recatalogue_later(&self, id: &str, live: &Held) {
-        let (hub, id, live) = (self.me.clone(), id.to_string(), Arc::clone(live));
-        tokio::spawn(async move {
-            let Some(hub) = hub.upgrade() else { return };
-            let Ok(gateway) = hub.gateway().await else {
-                return;
-            };
-            let read = catalogue(&gateway, json!({"session_id": live.runtime})).await;
-            let opening = hub.opening(&id);
-            let _opening = opening.lock().await;
-            let current = hub
-                .sessions
-                .lock()
-                .await
-                .get(&id)
-                .is_some_and(|held| Arc::ptr_eq(held, &live));
-            let _turn = live.turn.lock().await;
-            if !current || live.gone.load(Ordering::Acquire) {
-                return;
-            }
-            locked(&live.settings).recatalogue(&read);
-            if hub.reconfigured(&id, &live).await {
-                hub.changed(&id).await;
-            }
-        });
-    }
-
-    /// Republishes `live`'s options when what it runs on changed them, saying whether it did.
-    async fn reconfigured(&self, id: &str, live: &Live) -> bool {
-        let options = locked(&live.settings).options();
-        {
-            let mut transcript = live.transcript.lock().await;
-            if transcript.config_options == options {
-                return false;
-            }
-            transcript.config_options.clone_from(&options);
-        }
-        let _ = self
-            .events
-            .send((config_changed(id.to_string(), &options), None));
-        true
     }
 
     ///
@@ -2943,8 +2835,12 @@ impl Hub {
             let _ = self.list_sessions(ListSessionsRequest::default()).await;
         }
         let profile = self.profile_of(id);
-        let resumed = self
-            .resume_stored(&gateway, id)
+        let Newest {
+            resumed,
+            rows: messages,
+            older,
+        } = self
+            .resume_newest(&gateway, id)
             .await
             .map_err(|error| refusal(id, error))?;
         let runtime = resumed["session_id"]
@@ -2952,7 +2848,6 @@ impl Hub {
             .ok_or_else(|| RpcError::agent_failed("Hermes resumed a session without an id", None))?
             .to_string();
         let running = resumed["running"].as_bool().unwrap_or(false);
-        let messages = translate::resumed_rows(&resumed);
         let open_requests = resumed["open_requests"]
             .as_array()
             .cloned()
@@ -2963,11 +2858,23 @@ impl Hub {
             running,
             info: &resumed["info"],
         };
+        let transcript = if older.is_some() || omitted(&resumed) {
+            Transcript::read_from_the_end()
+        } else {
+            Transcript::default()
+        };
         if let Some(profile) = profile.filter(|_| relayed(&resumed)) {
             gateway.route(&runtime, &profile);
         }
         let held = self
-            .hold(&gateway, id, runtime, history, &open_requests)
+            .hold(
+                &gateway,
+                id,
+                runtime,
+                history,
+                (transcript, older),
+                &open_requests,
+            )
             .await?;
         held.subscribed(&resumed);
         if locked(&self.rows).get(id).is_some_and(bots::is_bot) {
@@ -2993,6 +2900,7 @@ impl Hub {
         id: &str,
         runtime: String,
         history: History<'_>,
+        (mut transcript, older): (Transcript, Option<Older>),
         open_requests: &[Value],
     ) -> Result<Held, RpcError> {
         let History {
@@ -3006,7 +2914,6 @@ impl Hub {
         let commands = command_catalog(gateway, json!({"session_id": runtime}))
             .await
             .unwrap_or_default();
-        let mut transcript = Transcript::default();
         transcript.config_options = settings.options();
         transcript.commands = commands.offered().to_vec();
         let live = Arc::new(Live {
@@ -3015,6 +2922,7 @@ impl Hub {
             turn: Mutex::new(translate::Turn::default()),
             waiting: StdMutex::new(VecDeque::new()),
             submits: watch::Sender::new(Submits::default()),
+            older: Mutex::new(older),
             last_user_row: StdMutex::new(newest_user_row(messages)),
             admissions: StdMutex::new(Admissions::default()),
             gone: AtomicBool::new(false),
@@ -3500,6 +3408,7 @@ impl Hub {
         let mut turn = live.turn.lock().await;
         live.gone.store(true, Ordering::Release);
         let sink = self.sink(id, live, Origin::default());
+        translate::settle(&sink, &mut turn).await;
         for (asking, outcome) in
             self.withdraw_permissions(|asking, _| asking.asked.session_id == id)
         {
@@ -3518,6 +3427,7 @@ impl Hub {
         }
         *turn = translate::Turn::default();
         drop(turn);
+        locked(&self.rows_let_go).insert(id.to_string(), locked(&live.prompt_rows).clone());
         locked_queue(&live.waiting).clear();
     }
 
@@ -3641,6 +3551,15 @@ impl Hub {
                 }
                 return;
             }
+            "session.updated" => {
+                if let Some(kept) = options::kept_model(&event.payload) {
+                    tracing::warn!(%id, status = %event.payload["status"], "Hermes did not apply a model picked during a turn");
+                    locked(&live.settings).update(&kept);
+                    if self.reconfigured(id, live).await {
+                        self.changed(id).await;
+                    }
+                }
+            }
             _ => {}
         }
         let _ = live
@@ -3682,6 +3601,7 @@ impl Hub {
                     item,
                     translate::Translated::TurnEnd { .. } | translate::Translated::Failed(_)
                 ) {
+                    translate::settle(&sink, &mut turn).await;
                     self.link_open_turn(live, &sink).await;
                 }
                 translate::apply(&sink, &mut turn, item, true).await;
@@ -3855,7 +3775,10 @@ impl Hub {
             let Some(page) = self.dashboard_get(&path).await else {
                 return false;
             };
-            let read = page["sessions"].as_array().cloned().unwrap_or_default();
+            let Some(read) = page["sessions"].as_array().cloned() else {
+                tracing::warn!("{path} answered no sessions array");
+                return false;
+            };
             let count = read.len();
             for mut row in read {
                 if let Some(name) = profile {
@@ -3898,10 +3821,7 @@ impl Hub {
                 events,
                 origin,
             };
-            let row = match &item {
-                translate::Translated::User { row, .. } => *row,
-                _ => None,
-            };
+            let row = item.row();
             let entry = translate::apply(&sink, turn, item, false).await;
             if let (Some(entry), Some(row)) = (entry, row) {
                 live.remember_row(entry, row);
@@ -3931,89 +3851,6 @@ impl Hub {
             origin: Origin::default(),
         };
         self.relink(&sink).await;
-    }
-
-    /// A delivery names no turn and a compression changes rows, so an open bot's chat is read
-    /// whole again delivery. A turn this client runs is folded
-    /// live, and the row moves again when it ends; so does a turn the resume reports running or
-    /// waiting on a request. Only rows extending the last read are folded as heard; a whole
-    /// re-read is folded unheard, since the client reads it whole on `transcript_replaced`.
-    /// Whether the chat is now what Hermes holds; `false` leaves it for the next change to retry.
-    async fn reread_bot(&self, gateway: &Gateway, id: &str) -> bool {
-        let rereading = {
-            let opening = self.opening(id);
-            let _opening = opening.lock().await;
-            self.sessions
-                .lock()
-                .await
-                .get(id)
-                .cloned()
-                .map(Rereading::new)
-        };
-        let Some(rereading) = rereading else {
-            self.replaced(id);
-            return true;
-        };
-        let live = Arc::clone(&rereading.0);
-        let before = {
-            let transcript = live.transcript.lock().await;
-            if transcript.running {
-                return false;
-            }
-            transcript.entries().len()
-        };
-        let Ok(resumed) = self.resume_stored(gateway, id).await else {
-            return false;
-        };
-        live.subscribed(&resumed);
-        let waiting = resumed["open_requests"]
-            .as_array()
-            .is_some_and(|requests| !requests.is_empty());
-        if resumed["running"] == true || waiting {
-            return false;
-        }
-        let messages = translate::resumed_rows(&resumed);
-        let todo_state = &resumed["todo_state"];
-        let history = History {
-            messages: &messages,
-            todo_state,
-            running: false,
-            info: &Value::Null,
-        };
-        let mut turn = live.turn.lock().await;
-        let unshown = {
-            let mut transcript = live.transcript.lock().await;
-            if transcript.running || transcript.entries().len() != before {
-                return false;
-            }
-            let unshown = locked(&live.read).as_ref().and_then(|read| {
-                read.unshown(
-                    &transcript,
-                    &locked(&live.prompt_rows),
-                    &messages,
-                    todo_state,
-                )
-            });
-            if unshown.is_none() {
-                transcript.truncate(0);
-            }
-            unshown.map(<[Value]>::len)
-        };
-        *locked(&live.last_user_row) = newest_user_row(&messages);
-        if let Some(unshown) = unshown {
-            let from = messages.len() - unshown;
-            self.fold_stored(id, &live, &mut turn, &history, from, &self.events)
-                .await;
-        } else {
-            *turn = translate::Turn::default();
-            locked(&live.prompt_rows).clear();
-            self.fold_unheard(id, &live, &mut turn, &history).await;
-        }
-        drop(turn);
-        if unshown.is_none() {
-            self.replaced(id);
-        }
-        true
     }
 
     fn replaced(&self, id: &str) {
@@ -4182,9 +4019,9 @@ impl Hub {
         params
     }
 
-    /// Reads `profiles.list` and keeps its roster; `None` when Hermes cannot answer it.
-    async fn read_roster(&self, gateway: &Gateway) -> Option<Value> {
-        let answer = gateway.call("profiles.list", json!({})).await.ok()?;
+    /// Reads `profiles.list` and keeps its roster.
+    async fn read_roster(&self, gateway: &Gateway) -> Result<Value, GatewayError> {
+        let answer = gateway.call("profiles.list", json!({})).await?;
         self.stamp_avatars(gateway, &answer).await;
         let stamps = locked(&self.avatar_stamps).clone();
         let mut roster = profiles::read(&answer);
@@ -4192,7 +4029,7 @@ impl Hub {
             profile.avatar_stamp = stamps.get(&profile.name).cloned();
         }
         *locked(&self.roster) = roster;
-        Some(answer)
+        Ok(answer)
     }
 
     /// `profiles.list` carries no avatar mtime or hash, so each read hashes the asset itself.
@@ -4230,7 +4067,7 @@ impl Hub {
     /// One agent per profile, read fresh, so a client connecting after a profile changed sees it.
     pub async fn agents(&self) -> Vec<AdvertisedAgent> {
         if let Ok(gateway) = self.gateway().await {
-            self.read_roster(&gateway).await;
+            let _ = self.read_roster(&gateway).await;
         }
         profiles::advertised(&self.roster())
     }
@@ -4242,7 +4079,9 @@ impl Hub {
             return Ok(profile.clone());
         }
         let gateway = self.gateway().await?;
-        self.read_roster(&gateway).await;
+        self.read_roster(&gateway)
+            .await
+            .map_err(|error| gateway_failure(&error))?;
         let roster = self.roster();
         profiles::resolve(&roster, agent).cloned().ok_or_else(|| {
             let known: Vec<String> = roster.iter().map(Profile::agent_id).collect();
@@ -4343,118 +4182,9 @@ impl Hub {
                 .is_some_and(|stored| bots::is_canonical(&stored)),
         };
         if is_bot {
-            return Err(crate::bot::session_is_bot(format!(
-                "a bot's chat cannot be {action}: it is the bot's own"
-            )));
+            return Err(uniji_server::bot::session_is_bot(action));
         }
         Ok(())
-    }
-
-    /// The protocol specification's *Files* page, § Fetching a file: a bot's avatar, an image a prompt carried, or
-    /// a text file under the dashboard's default directory.
-    ///
-    /// # Errors
-    ///
-    /// The request's refusal, as an [`RpcError`].
-    pub async fn fetch(&self, params: FetchFileRequest) -> Reply {
-        if let Some(path) = file_path(&params.uri) {
-            return self.fetch_path(&params, &path).await;
-        }
-        let Some(profile) = bots::avatar_profile(&params.uri) else {
-            let held = locked(&self.uploads).fetched(&params.uri)?;
-            let fetched = fetch_answer(&params.uri, held, params.preview, MAX_UPLOAD)?;
-            return serde_json::to_value(fetched)
-                .map_err(|error| RpcError::internal_error(error.to_string()));
-        };
-        let gateway = self.gateway().await?;
-        let asset = gateway
-            .call(
-                "profiles.get_asset",
-                json!({"name": profile, "asset": "avatar"}),
-            )
-            .await
-            .map_err(|error| gateway_failure(&error))?;
-        let (mime, blob) = asset["data"]
-            .as_str()
-            .and_then(bots::data_url)
-            .ok_or_else(|| RpcError::invalid_params(format!("{profile} has no avatar")))?;
-        serde_json::to_value(BlobResourceContents::new(blob, &params.uri).mime_type(mime))
-            .map_err(|error| RpcError::internal_error(error.to_string()))
-    }
-
-    /// The protocol specification's *Session setup* page, § Pinning or parking a session
-    ///
-    /// # Errors
-    ///
-    /// The request's refusal, as an [`RpcError`].
-    pub async fn set_mark(&self, params: SetMarkRequest) -> Reply {
-        let pinned = match params.mark {
-            SessionMark::Pinned => true,
-            SessionMark::Unmarked => false,
-            other => {
-                return Err(RpcError::invalid_params(format!(
-                    "Hermes holds no {other:?} mark"
-                )));
-            }
-        };
-        self.write_flags(&params.session_id, json!({"pinned": pinned}))
-            .await?;
-        Ok(json!({}))
-    }
-
-    /// The protocol specification's *Session setup* page, § Marking a session read
-    ///
-    /// # Errors
-    ///
-    /// The request's refusal, as an [`RpcError`].
-    pub async fn mark_read(&self, params: MarkReadRequest) -> Reply {
-        self.write_flags(&params.session_id, json!({"unread": false}))
-            .await?;
-        serde_json::to_value(MarkReadResponse::default())
-            .map_err(|error| RpcError::internal_error(error.to_string()))
-    }
-
-    /// A fenced write of the row's flags, then the row as it reads now:
-    async fn write_flags(&self, id: &str, flags: Value) -> Result<(), RpcError> {
-        let profile = self.profile_of(id);
-        let read = row_path(id, profile.as_deref());
-        let path = format!("/api/sessions/{id}");
-        for _ in 0..WRITE_ATTEMPTS {
-            let row = self
-                .dashboard_get(&read)
-                .await
-                .ok_or_else(|| RpcError::unknown_session(id))?;
-            let mut body = flags.clone();
-            if let Some(profile) = &profile {
-                body["profile"] = json!(profile);
-            }
-            body["request_id"] = json!(Uuid::new_v4().to_string());
-            body["expected_revision"] = row["runtime_revision"].clone();
-            body["expected_generation"] = row["runtime_generation"].clone();
-            match self.dashboard_patch(&path, &body).await? {
-                PatchAnswer::Done(_) => {
-                    let Some(now) = self.dashboard_get(&read).await else {
-                        return Ok(());
-                    };
-                    if let Some(row) = locked(&self.rows).get_mut(id) {
-                        list::place(row, &now);
-                    }
-                    self.changed(id).await;
-                    return Ok(());
-                }
-                PatchAnswer::Conflict => {}
-                PatchAnswer::Refused(status) => {
-                    return Err(RpcError::agent_failed(
-                        format!("Hermes answered {status} to a session write"),
-                        None,
-                    ));
-                }
-            }
-        }
-        Err(RpcError::agent_failed(
-            "Hermes kept moving the session under the write",
-            None,
-        ))
     }
 
     /// The dashboard's access cookie, logging in for one when none is held.
@@ -4463,26 +4193,6 @@ impl Hub {
             .cookie(&self.login)
             .await
             .map_err(|error| RpcError::agent_failed(error.to_string(), None))
-    }
-
-    /// A dashboard REST write, logging in again once when the cookie has lapsed.
-    async fn dashboard_patch(&self, path: &str, body: &Value) -> Result<PatchAnswer, RpcError> {
-        let failed = |error: String| RpcError::agent_failed(error, None);
-        for _ in 0..2 {
-            let current = self.access_cookie().await?;
-            match self
-                .login
-                .patch(path, &current, body)
-                .await
-                .map_err(|error| failed(format!("{error:#}")))?
-            {
-                PatchAnswer::Refused(401 | 403) => {
-                    self.dashboard.forget(&current).await;
-                }
-                answer => return Ok(answer),
-            }
-        }
-        Ok(PatchAnswer::Refused(401))
     }
 
     /// The push plugin's version, when its routes answer.
@@ -4513,7 +4223,7 @@ impl Hub {
     /// The request's refusal, as an [`RpcError`].
     pub async fn install_push(&self) -> Reply {
         let gateway = self.gateway().await?;
-        self.read_roster(&gateway).await;
+        let _ = self.read_roster(&gateway).await;
         for profile in self.roster() {
             install_in(&gateway, &profile).await?;
         }
@@ -4702,9 +4412,9 @@ impl Hub {
         let Some(gateway) = self.link.lock().await.clone().filter(|link| link.is_open()) else {
             return;
         };
-        let roster = self.read_roster(&gateway).await;
+        let roster = self.read_roster(&gateway).await.ok();
         let stored = self.dashboard_rows().await;
-        let Ok((listed, _)) = self.listed_rows(&gateway, &stored).await else {
+        let Ok((mut listed, _)) = self.listed_rows(&gateway, &stored).await else {
             return;
         };
         let bots_now = self.bot_rows(&gateway, roster.as_ref()).await;
@@ -4715,6 +4425,11 @@ impl Hub {
         let mut rewritten = Vec::new();
         {
             let mut cache = locked(&self.rows);
+            if roster_read {
+                bots::drop_listed(&mut listed, &bots_now);
+            } else {
+                bots::drop_listed(&mut listed, &bots::held(&cache));
+            }
             for mut row in listed {
                 let Some(id) = row["id"].as_str().map(ToString::to_string) else {
                     continue;
@@ -5032,7 +4747,14 @@ mod tests {
         .await
         .expect("the socket closes");
         let held = hub
-            .hold(&gateway, "s1", "r1".into(), History::EMPTY, &[])
+            .hold(
+                &gateway,
+                "s1",
+                "r1".into(),
+                History::EMPTY,
+                (Transcript::default(), None),
+                &[],
+            )
             .await;
 
         assert!(held.is_err());

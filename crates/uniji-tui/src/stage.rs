@@ -475,29 +475,13 @@ mod tests {
     use uniji_client::transcript::Transcript;
 
     use super::*;
-    use crate::sessions::Reading;
+    use crate::sessions::{self, Reading};
 
     fn row(id: &str, status: &str, capabilities: &Value, last_known: bool) -> MergedSession {
-        let info = serde_json::from_value(json!({
-            "sessionId": id,
-            "title": id,
-            "_meta": {"sh.uniji/session": {
-                "agent": "claude",
-                "createdAt": 0,
-                "state": status,
-                "lastError": null,
-                "capabilities": capabilities,
-                "promptCapabilities": {},
-            }},
-        }))
-        .expect("a row decodes");
+        let meta = json!({"state": status, "capabilities": capabilities});
         MergedSession {
-            key: SessionKey {
-                backend: "local".into(),
-                id: id.to_string(),
-            },
-            info,
             last_known,
+            ..sessions::tests::row(id, &meta)
         }
     }
 

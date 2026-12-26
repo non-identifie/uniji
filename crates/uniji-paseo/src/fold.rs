@@ -2126,6 +2126,41 @@ mod tests {
         serde_json::to_value(body).expect("a body serialises")
     }
 
+    fn bodies(transcript: &Transcript) -> Vec<Value> {
+        transcript
+            .entries()
+            .iter()
+            .map(|entry| wire(&entry.body))
+            .collect()
+    }
+
+    fn prompt(
+        transcript: &mut Transcript,
+        text: &str,
+        turn: Option<&str>,
+        at: u64,
+    ) -> Vec<Emitted> {
+        transcript.apply(&item(json!({"type":"user_message","text":text})), turn, at)
+    }
+
+    fn reply(transcript: &mut Transcript, text: &str, turn: Option<&str>, at: u64) -> Vec<Emitted> {
+        transcript.apply(
+            &item(json!({"type":"assistant_message","text":text})),
+            turn,
+            at,
+        )
+    }
+
+    fn folded_unnamed(call: &TimelineItem) -> Value {
+        let mut transcript = Transcript::new("a".into(), None);
+        transcript.apply(call, Some("t1"), 1);
+        wire(&transcript.entries()[0].body)
+    }
+
+    fn text_content(text: &str) -> Value {
+        json!([{"type": "content", "content": {"type": "text", "text": text}}])
+    }
+
     fn edit_call(path: &str, status: &str) -> TimelineItem {
         item(
             json!({"type":"tool_call","callId":"c1","name":"Edit","status":status,"error":null,
@@ -2154,6 +2189,7 @@ mod tests {
         let body = wire(&transcript.entries()[0].body);
         assert_eq!(body["sessionUpdate"], "tool_call_update");
         assert_eq!(body["kind"], "edit");
+        assert_eq!(body["name"], "Edit");
         let content = body["content"].as_array().expect("content");
         assert_eq!(content.len(), 1);
         assert_eq!(content[0]["type"], "diff");
@@ -2230,9 +2266,7 @@ mod tests {
     }
 
     fn read_body(detail: &Value) -> Value {
-        let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(&claude_read_call(detail), Some("t1"), 1);
-        wire(&transcript.entries()[0].body)
+        folded_unnamed(&claude_read_call(detail))
     }
 
     #[test]
@@ -2309,25 +2343,15 @@ mod tests {
 
     #[test]
     fn a_failed_read_shows_why() {
-        let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(
-            &item(
-                json!({"type":"tool_call","callId":"toolu_01Sg","name":"Read","status":"failed",
+        let call = folded_unnamed(&item(
+            json!({"type":"tool_call","callId":"toolu_01Sg","name":"Read","status":"failed",
                 "error":{"type":"tool_result","content":"File does not exist.","is_error":true,
                     "tool_use_id":"toolu_01Sg"},
                 "metadata":null,
                 "detail":{"type":"read","filePath":"/tmp/placeholder","content":null}}),
-            ),
-            Some("t1"),
-            1,
-        );
-
-        let call = wire(&transcript.entries()[0].body);
+        ));
         assert_eq!(call["status"], "failed");
-        assert_eq!(
-            call["content"],
-            json!([{"type": "content", "content": {"type": "text", "text": "File does not exist."}}])
-        );
+        assert_eq!(call["content"], text_content("File does not exist."));
     }
 
     /// Sampled verbatim from a Claude agent's timeline under Paseo, paths shortened.
@@ -2348,21 +2372,14 @@ mod tests {
 
     #[test]
     fn an_edit_diffs_its_snippets_as_whole_lines_not_the_files_end() {
-        let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(
-            &claude_file_call(
-                "Edit",
-                "completed",
-                &Value::Null,
-                &json!({"type":"edit","filePath":"/repo/src/backends.ts",
+        let call = folded_unnamed(&claude_file_call(
+            "Edit",
+            "completed",
+            &Value::Null,
+            &json!({"type":"edit","filePath":"/repo/src/backends.ts",
                     "oldString":"        messages: [",
                     "newString":"        max_tokens: 400,\n        messages: ["}),
-            ),
-            Some("t1"),
-            1,
-        );
-
-        let call = wire(&transcript.entries()[0].body);
+        ));
         assert_eq!(call["title"], "Edit /repo/src/backends.ts");
         assert_eq!(
             patch_of(&call),
@@ -2374,20 +2391,13 @@ mod tests {
 
     #[test]
     fn an_edit_that_deletes_its_snippet_diffs_against_nothing() {
-        let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(
-            &claude_file_call(
-                "Edit",
-                "completed",
-                &Value::Null,
-                &json!({"type":"edit","filePath":"/repo/apple/App/TranscriptView.swift",
+        let call = folded_unnamed(&claude_file_call(
+            "Edit",
+            "completed",
+            &Value::Null,
+            &json!({"type":"edit","filePath":"/repo/apple/App/TranscriptView.swift",
                     "oldString":"import OSLog\n"}),
-            ),
-            Some("t1"),
-            1,
-        );
-
-        let call = wire(&transcript.entries()[0].body);
+        ));
         let path = "/repo/apple/App/TranscriptView.swift";
         assert_eq!(
             call["content"][0]["changes"][0],
@@ -2404,20 +2414,13 @@ mod tests {
 
     #[test]
     fn a_write_is_titled_as_one_and_adds_its_file() {
-        let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(
-            &claude_file_call(
-                "Write",
-                "completed",
-                &Value::Null,
-                &json!({"type":"write","filePath":"/repo/packages/digest/src/cli.ts",
+        let call = folded_unnamed(&claude_file_call(
+            "Write",
+            "completed",
+            &Value::Null,
+            &json!({"type":"write","filePath":"/repo/packages/digest/src/cli.ts",
                     "content":"if (import.meta.main) {\n  process.exit(2);\n}\n"}),
-            ),
-            Some("t1"),
-            1,
-        );
-
-        let call = wire(&transcript.entries()[0].body);
+        ));
         assert_eq!(call["title"], "Write /repo/packages/digest/src/cli.ts");
         assert_eq!(call["kind"], "edit");
         assert_eq!(call["content"][0]["changes"][0]["operation"], json!("add"));
@@ -2430,23 +2433,16 @@ mod tests {
 
     #[test]
     fn a_failed_edit_shows_why_beside_the_change_it_proposed() {
-        let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(
-            &claude_file_call(
-                "Edit",
-                "failed",
-                &json!({"type":"tool_result",
+        let call = folded_unnamed(&claude_file_call(
+            "Edit",
+            "failed",
+            &json!({"type":"tool_result",
                     "content":"<tool_use_error>String to replace not found in file.\nString:     UploadFileRequest,\n};</tool_use_error>",
                     "is_error":true,"tool_use_id":"toolu_01Ng"}),
-                &json!({"type":"edit","filePath":"/repo/crates/uniji-paseo/src/map.rs",
+            &json!({"type":"edit","filePath":"/repo/crates/uniji-paseo/src/map.rs",
                     "oldString":"    UploadFileRequest,\n};",
                     "newString":"    UploadFileRequest, upload_uri,\n};\nuse uniji_protocol::prompt::ResourceLink;"}),
-            ),
-            Some("t1"),
-            1,
-        );
-
-        let call = wire(&transcript.entries()[0].body);
+        ));
         assert_eq!(call["status"], "failed");
         assert_eq!(
             call["content"][0]["content"]["text"],
@@ -2460,16 +2456,10 @@ mod tests {
     }
 
     fn search_call(name: &str, detail: &Value) -> Value {
-        let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(
-            &item(
-                json!({"type":"tool_call","callId":"toolu_01Dk","name":name,"status":"completed",
+        folded_unnamed(&item(
+            json!({"type":"tool_call","callId":"toolu_01Dk","name":name,"status":"completed",
                 "error":null,"detail":detail}),
-            ),
-            Some("t1"),
-            1,
-        );
-        wire(&transcript.entries()[0].body)
+        ))
     }
 
     #[test]
@@ -2540,8 +2530,7 @@ mod tests {
         );
         assert_eq!(
             found["content"],
-            json!([{"type": "content", "content": {"type": "text",
-                "text": "Found 2 files\nsrc/foo.tsx\nsrc/bar.tsx"}}])
+            text_content("Found 2 files\nsrc/foo.tsx\nsrc/bar.tsx")
         );
         assert_eq!(found.get("locations"), None);
     }
@@ -2612,10 +2601,7 @@ mod tests {
                 "result":"Summary text","code":200,"codeText":"OK","bytes":1024,"durationMs":15}),
         );
 
-        assert_eq!(
-            call["content"],
-            json!([{"type": "content", "content": {"type": "text", "text": "Summary text"}}])
-        );
+        assert_eq!(call["content"], text_content("Summary text"));
         assert_eq!(call.get("locations"), None);
     }
 
@@ -2627,8 +2613,7 @@ mod tests {
 
         assert_eq!(
             call["content"],
-            json!([{"type": "content", "content": {"type": "text",
-                "text": "partial result\nRequest failed"}}])
+            text_content("partial result\nRequest failed")
         );
     }
 
@@ -2691,10 +2676,7 @@ mod tests {
         let call = folded_call(call);
 
         assert!(steps_of(&call).is_some());
-        assert_eq!(
-            call["content"],
-            json!([{"type": "content", "content": {"type": "text", "text": "Interrupted"}}])
-        );
+        assert_eq!(call["content"], text_content("Interrupted"));
     }
 
     #[test]
@@ -2711,10 +2693,7 @@ mod tests {
         let call = folded_call(sub_agent(log));
 
         assert_eq!(steps_of(&call), None);
-        assert_eq!(
-            call["content"],
-            json!([{"type": "content", "content": {"type": "text", "text": log}}])
-        );
+        assert_eq!(call["content"], text_content(log));
     }
 
     #[test]
@@ -2723,10 +2702,7 @@ mod tests {
         let call = folded_call_on("codex", sub_agent(log));
 
         assert_eq!(steps_of(&call), None);
-        assert_eq!(
-            call["content"],
-            json!([{"type": "content", "content": {"type": "text", "text": log}}])
-        );
+        assert_eq!(call["content"], text_content(log));
     }
 
     #[test]
@@ -3118,8 +3094,7 @@ mod tests {
         assert_eq!(call["status"], "failed");
         assert_eq!(
             call["content"],
-            json!([{"type": "content", "content": {"type": "text",
-                "text": "## Plan\n\n1. Reply with the word done.\n\nRefused for the test."}}])
+            text_content("## Plan\n\n1. Reply with the word done.\n\nRefused for the test.")
         );
     }
 
@@ -3172,8 +3147,7 @@ mod tests {
 
         assert_eq!(
             call["content"],
-            json!([{"type": "content", "content": {"type": "text",
-                "text": "```json\n{\n  \"success\": true\n}\n```"}}])
+            text_content("```json\n{\n  \"success\": true\n}\n```")
         );
         assert_eq!(call["rawOutput"], json!({"success": true}));
     }
@@ -3202,10 +3176,7 @@ mod tests {
                 "tool_use_id":"toolu_01AU88HTcAJGGHgeSVW2kBYA"}}),
         );
 
-        assert_eq!(
-            call["content"],
-            json!([{"type": "content", "content": {"type": "text", "text": "Refused for the test."}}])
-        );
+        assert_eq!(call["content"], text_content("Refused for the test."));
         assert_eq!(call["rawInput"], json!({}));
         assert_eq!(call.get("rawOutput"), None);
     }
@@ -3443,11 +3414,7 @@ mod tests {
             &map::permission("a", &shell_request, Some(Path::new("/repo"))),
             6,
         );
-        live.resolve_permission(
-            "a/7f0c",
-            &v2::RequestPermissionOutcome::Selected(v2::SelectedPermissionOutcome::new("deny")),
-            7,
-        );
+        live.resolve_permission("a/7f0c", &uniji_server::permission::selected("deny"), 7);
         live.apply(&item(refused), Some("t1"), 8);
         live.apply(&item(refused_by_claude), Some("t1"), 9);
 
@@ -3523,13 +3490,7 @@ mod tests {
             let asked = request(json!({"id":"p1","name":"Edit","kind":"tool",
                 "detail":detail,"metadata":metadata}));
             live.record_permission(&map::permission("a", &asked, Some(Path::new("/repo"))), 2);
-            live.resolve_permission(
-                "a/p1",
-                &v2::RequestPermissionOutcome::Selected(v2::SelectedPermissionOutcome::new(
-                    "allow",
-                )),
-                3,
-            );
+            live.resolve_permission("a/p1", &uniji_server::permission::selected("allow"), 3);
 
             assert_eq!(
                 call_rows(&live),
@@ -3547,11 +3508,7 @@ mod tests {
                 "detail":{"type":"write","filePath":"/repo/a.txt","content":"a\n"},
                 "metadata":{"toolUseId":"op_1"}}));
             live.record_permission(&map::permission("a", &asked, None), 1);
-            live.resolve_permission(
-                "a/p1",
-                &v2::RequestPermissionOutcome::Selected(v2::SelectedPermissionOutcome::new(choice)),
-                2,
-            );
+            live.resolve_permission("a/p1", &uniji_server::permission::selected(choice), 2);
 
             assert_eq!(call_rows(&live), [("op_1".to_string(), json!(status))]);
         }
@@ -3563,11 +3520,7 @@ mod tests {
         let asked = request(json!({"id":"p1","name":"Write","kind":"tool",
             "detail":{"type":"write","filePath":"/repo/a.txt","content":"a\n"}}));
         live.record_permission(&map::permission("a", &asked, None), 1);
-        live.resolve_permission(
-            "a/p1",
-            &v2::RequestPermissionOutcome::Selected(v2::SelectedPermissionOutcome::new("deny")),
-            2,
-        );
+        live.resolve_permission("a/p1", &uniji_server::permission::selected("deny"), 2);
 
         assert_eq!(call_rows(&live), [("a/p1".to_string(), json!("cancelled"))]);
     }
@@ -3881,10 +3834,7 @@ mod tests {
 
         let call = wire(&transcript.entries()[0].body);
         assert_eq!(call["title"], "Which database?");
-        assert_eq!(
-            call["content"],
-            json!([{"type": "content", "content": {"type": "text", "text": text}}])
-        );
+        assert_eq!(call["content"], text_content(text));
         assert_eq!(role_of(&call), Some(&json!({"type": "question"})));
         assert_eq!(asks(&transcript).0.len(), 0);
     }
@@ -3909,17 +3859,14 @@ mod tests {
             "<task-notification>\n<task-id>bqq7hbjic</task-id>\n<summary>Monitor event: \"iCloud placeholders\"</summary>\n<event>dataless=2594</event>\n</task-notification>",
         );
         assert_eq!(event["title"], "Monitor event: \"iCloud placeholders\"");
-        assert_eq!(
-            event["content"],
-            json!([{"type": "content", "content": {"type": "text", "text": "dataless=2594"}}])
-        );
+        assert_eq!(event["content"], text_content("dataless=2594"));
 
         let result = notification(
             "<task-notification>\n<task-id>a579653dbf33ea2f0</task-id>\n<status>completed</status>\n<summary>Agent finished</summary>\n<note>It may notify more than once.</note>\n<result>## 1. Methods\n\nThe report.</result>\n<usage>tokens: 1</usage>\n</task-notification>",
         );
         assert_eq!(
             result["content"],
-            json!([{"type": "content", "content": {"type": "text", "text": "## 1. Methods\n\nThe report."}}])
+            text_content("## 1. Methods\n\nThe report.")
         );
 
         let bare = notification("Monitor event: \"iCloud placeholders\"");
@@ -3949,8 +3896,7 @@ mod tests {
         );
         assert_eq!(
             notice["content"],
-            json!([{"type": "content", "content": {"type": "text",
-                "text": "<ok> \"12 passed\" '0 failed' '1 skipped' &gt;"}}])
+            text_content("<ok> \"12 passed\" '0 failed' '1 skipped' &gt;")
         );
     }
 
@@ -3982,10 +3928,7 @@ mod tests {
         );
 
         assert_eq!(call["title"], "Skill");
-        assert_eq!(
-            call["content"],
-            json!([{"type": "content", "content": {"type": "text", "text": "Launching skill: close"}}])
-        );
+        assert_eq!(call["content"], text_content("Launching skill: close"));
     }
 
     #[test]
@@ -4088,13 +4031,6 @@ mod tests {
     }
 
     #[test]
-    fn every_call_carries_its_tool_name() {
-        let mut transcript = Transcript::new("a".into(), Some(PathBuf::from("/repo")));
-        transcript.apply(&edit_call("src/lib.rs", "completed"), Some("t1"), 1);
-        assert_eq!(wire(&transcript.entries()[0].body)["name"], "Edit");
-    }
-
-    #[test]
     fn a_relative_path_without_a_cwd_loses_its_diff_and_location() {
         let mut transcript = Transcript::new("a".into(), None);
         transcript.apply(&edit_call("src/lib.rs", "completed"), Some("t1"), 1);
@@ -4130,16 +4066,8 @@ mod tests {
     #[test]
     fn an_image_is_a_link_block_inside_its_message() {
         let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(
-            &item(json!({"type":"assistant_message","text":"see "})),
-            Some("t1"),
-            1,
-        );
-        let linked = transcript.apply(
-            &item(json!({"type":"assistant_message","text":"![Image](file:///t/a.png)"})),
-            Some("t1"),
-            2,
-        );
+        reply(&mut transcript, "see ", Some("t1"), 1);
+        let linked = reply(&mut transcript, "![Image](file:///t/a.png)", Some("t1"), 2);
 
         assert!(matches!(
             linked.as_slice(),
@@ -4156,8 +4084,9 @@ mod tests {
     #[test]
     fn an_image_not_on_this_disk_is_sized_once_read_elsewhere() {
         let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(
-            &item(json!({"type":"assistant_message","text":"see ![Image](file:///t/a.png)"})),
+        reply(
+            &mut transcript,
+            "see ![Image](file:///t/a.png)",
             Some("t1"),
             1,
         );
@@ -4190,11 +4119,7 @@ mod tests {
     #[test]
     fn an_image_alone_opens_a_message_holding_only_its_link() {
         let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(
-            &item(json!({"type":"assistant_message","text":"![Image](file:///t/a.png)"})),
-            Some("t1"),
-            1,
-        );
+        reply(&mut transcript, "![Image](file:///t/a.png)", Some("t1"), 1);
         assert_eq!(
             texts(&transcript),
             [format!("Agent:[{}]", media("/t/a.png"))]
@@ -4318,11 +4243,7 @@ mod tests {
 
     fn system_error_row(text: &str) -> Vec<ErrorBody> {
         let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(
-            &item(json!({"type":"assistant_message","text":text})),
-            None,
-            1,
-        );
+        reply(&mut transcript, text, None, 1);
         errors(&transcript)
     }
 
@@ -4353,9 +4274,9 @@ mod tests {
     #[test]
     fn a_multi_paragraph_error_keeps_its_code_and_folds_once() {
         let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(
-            &item(json!({"type":"assistant_message",
-                "text":"[System Error] Request failed\n\nDetails\n\ncode: 429"})),
+        reply(
+            &mut transcript,
+            "[System Error] Request failed\n\nDetails\n\ncode: 429",
             None,
             1,
         );
@@ -4373,11 +4294,7 @@ mod tests {
     #[test]
     fn a_failed_turn_ends_with_acps_error_carrying_paseos_code() {
         let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(
-            &item(json!({"type":"user_message","text":"go"})),
-            Some("t1"),
-            1,
-        );
+        prompt(&mut transcript, "go", Some("t1"), 1);
         let ended: Vec<StateUpdateNotification> = transcript
             .record_turn_failure("Rate limit reached", Some("429"), 2)
             .iter()
@@ -4400,18 +4317,10 @@ mod tests {
     #[test]
     fn a_turn_failure_after_its_turn_closed_does_not_fail_the_next() {
         let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(
-            &item(json!({"type":"user_message","text":"go"})),
-            Some("t1"),
-            1,
-        );
+        prompt(&mut transcript, "go", Some("t1"), 1);
         transcript.close_open_turn(END_TURN, 2);
         transcript.record_turn_failure("late", None, 3);
-        transcript.apply(
-            &item(json!({"type":"user_message","text":"again"})),
-            Some("t2"),
-            4,
-        );
+        prompt(&mut transcript, "again", Some("t2"), 4);
         transcript.close_open_turn(END_TURN, 5);
         assert_eq!(
             texts(&transcript).last().map(String::as_str),
@@ -4422,11 +4331,7 @@ mod tests {
     #[test]
     fn a_turn_failure_without_its_system_error_row_still_records_the_error() {
         let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(
-            &item(json!({"type":"user_message","text":"go"})),
-            Some("t1"),
-            1,
-        );
+        prompt(&mut transcript, "go", Some("t1"), 1);
         transcript.record_turn_failure("Rate limit reached", Some(" 429 "), 2);
         transcript.record_turn_failure("Rate limit reached", Some("429"), 3);
         assert_eq!(
@@ -4570,21 +4475,9 @@ mod tests {
     #[test]
     fn assistant_deltas_append_to_one_entry() {
         let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(
-            &item(json!({"type":"user_message","text":"hi"})),
-            Some("t1"),
-            1,
-        );
-        let first = transcript.apply(
-            &item(json!({"type":"assistant_message","text":"Hel"})),
-            Some("t1"),
-            2,
-        );
-        let second = transcript.apply(
-            &item(json!({"type":"assistant_message","text":"lo"})),
-            Some("t1"),
-            3,
-        );
+        prompt(&mut transcript, "hi", Some("t1"), 1);
+        let first = reply(&mut transcript, "Hel", Some("t1"), 2);
+        let second = reply(&mut transcript, "lo", Some("t1"), 3);
         assert!(matches!(first[0].0, Event::TranscriptEntry(_)));
         assert!(matches!(second[0].0, Event::TranscriptAppend(_)));
         assert_eq!(texts(&transcript), ["User:hi", "Agent:Hello"]);
@@ -4619,11 +4512,7 @@ mod tests {
     fn merged_history_and_live_stream_fold_alike() {
         let mut live = Transcript::new("a".into(), None);
         for text in ["see ", "![Image](file:///t/a.png)", " done"] {
-            live.apply(
-                &item(json!({"type":"assistant_message","text":text})),
-                Some("t1"),
-                1,
-            );
+            reply(&mut live, text, Some("t1"), 1);
         }
         let mut seeded = Transcript::new("a".into(), None);
         let history: Vec<TimelineEntry> = serde_json::from_value(json!([
@@ -4643,11 +4532,7 @@ mod tests {
     fn an_image_streamed_in_pieces_is_linked_live() {
         let mut live = Transcript::new("a".into(), None);
         for text in ["see ![be", "fore](/t/a", ".png) done"] {
-            live.apply(
-                &item(json!({"type":"assistant_message","text":text})),
-                Some("t1"),
-                1,
-            );
+            reply(&mut live, text, Some("t1"), 1);
         }
         assert_eq!(
             texts(&live),
@@ -4658,18 +4543,10 @@ mod tests {
     #[test]
     fn an_unclosed_image_is_released_by_the_next_item_or_turn_end() {
         let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(
-            &item(json!({"type":"assistant_message","text":"a ![b"})),
-            Some("t1"),
-            1,
-        );
+        reply(&mut transcript, "a ![b", Some("t1"), 1);
         assert_eq!(texts(&transcript), ["Agent:a "]);
         transcript.apply(&item(read_call("c1")), Some("t1"), 2);
-        transcript.apply(
-            &item(json!({"type":"assistant_message","text":"c ![d"})),
-            Some("t1"),
-            3,
-        );
+        reply(&mut transcript, "c ![d", Some("t1"), 3);
         transcript.close_open_turn(END_TURN, 4);
         assert_eq!(texts(&transcript)[0], "Agent:a ![b");
         assert_eq!(texts(&transcript)[2], "Agent:c ![d");
@@ -4696,11 +4573,15 @@ mod tests {
             .collect()
     }
 
+    fn claude_thinking(progress_updates: bool) -> Transcript {
+        Transcript::new("a".into(), None)
+            .with_provider("claude")
+            .with_progress_updates(progress_updates)
+    }
+
     #[test]
     fn a_progress_update_is_marked_on_claudes_default_display() {
-        let mut transcript = Transcript::new("a".into(), None)
-            .with_provider("claude")
-            .with_progress_updates(true);
+        let mut transcript = claude_thinking(true);
         transcript.apply(&item(reasoning("Found it; editing next")), Some("t1"), 1);
         transcript.apply(&item(read_call("c1")), Some("t1"), 2);
         assert_eq!(progress_marks(&transcript), [true]);
@@ -4708,9 +4589,7 @@ mod tests {
 
     #[test]
     fn reasoning_stays_a_plain_thought_under_summarized_display() {
-        let mut transcript = Transcript::new("a".into(), None)
-            .with_provider("claude")
-            .with_progress_updates(false);
+        let mut transcript = claude_thinking(false);
         transcript.apply(&item(reasoning("Weighing the two reads")), Some("t1"), 1);
         transcript.apply(&item(reasoning("Found it; editing next")), Some("t1"), 2);
         transcript.apply(&item(read_call("c1")), Some("t1"), 3);
@@ -4724,9 +4603,7 @@ mod tests {
 
     #[test]
     fn each_update_before_its_call_is_its_own_marked_thought() {
-        let mut transcript = Transcript::new("a".into(), None)
-            .with_provider("claude")
-            .with_progress_updates(true);
+        let mut transcript = claude_thinking(true);
         transcript.apply(&item(reasoning("Reading the fold")), Some("t1"), 1);
         transcript.apply(&item(read_call("c1")), Some("t1"), 2);
         transcript.apply(&item(reasoning("Now the hub")), Some("t1"), 3);
@@ -4741,9 +4618,7 @@ mod tests {
 
     #[test]
     fn a_changed_thinking_option_waits_for_the_next_turn() {
-        let mut transcript = Transcript::new("a".into(), None)
-            .with_provider("claude")
-            .with_progress_updates(true);
+        let mut transcript = claude_thinking(true);
         transcript.apply(&item(reasoning("Reading the fold")), Some("t1"), 1);
         transcript.apply(&item(read_call("c1")), Some("t1"), 2);
         transcript.set_progress_updates(false);
@@ -4755,9 +4630,7 @@ mod tests {
 
     #[test]
     fn a_thinking_option_changed_between_turns_applies_at_once() {
-        let mut transcript = Transcript::new("a".into(), None)
-            .with_provider("claude")
-            .with_progress_updates(false);
+        let mut transcript = claude_thinking(false);
         transcript.apply(&item(reasoning("Weighing it")), Some("t1"), 1);
         transcript.close_open_turn(END_TURN, 2);
         transcript.set_progress_updates(true);
@@ -4772,34 +4645,14 @@ mod tests {
             read_call("c1"),
             reasoning("Now the hub"),
         ];
-        let mut live = Transcript::new("a".into(), None)
-            .with_provider("claude")
-            .with_progress_updates(true);
+        let mut live = claude_thinking(true);
         for (seq, value) in (1..).zip(&items) {
             live.apply(&item(value.clone()), Some("t1"), seq);
         }
-        let mut seeded = Transcript::new("a".into(), None)
-            .with_provider("claude")
-            .with_progress_updates(true);
-        let history: Vec<TimelineEntry> = serde_json::from_value(Value::Array(
-            (1..)
-                .zip(&items)
-                .map(|(seq, value)| {
-                    json!({"item":value,"turnId":"t1","timestamp":"2026-10-08T00:00:00Z","seqEnd":seq})
-                })
-                .collect(),
-        ))
-        .expect("history");
-        seeded.seed(&history, true);
+        let mut seeded = claude_thinking(true);
+        seeded.seed(&timeline(&items, "t1"), true);
 
         assert_eq!(progress_marks(&live), [true, true]);
-        let bodies = |transcript: &Transcript| -> Vec<Value> {
-            transcript
-                .entries()
-                .iter()
-                .map(|entry| wire(&entry.body))
-                .collect()
-        };
         assert_eq!(bodies(&live), bodies(&seeded));
     }
 
@@ -4816,16 +4669,8 @@ mod tests {
     #[test]
     fn a_turn_id_change_closes_the_previous_turn() {
         let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(
-            &item(json!({"type":"assistant_message","text":"a"})),
-            Some("t1"),
-            1,
-        );
-        let out = transcript.apply(
-            &item(json!({"type":"assistant_message","text":"b"})),
-            Some("t2"),
-            2,
-        );
+        reply(&mut transcript, "a", Some("t1"), 1);
+        let out = reply(&mut transcript, "b", Some("t2"), 2);
         assert!(
             out.iter()
                 .any(|(event, seq)| event.turn_end().is_some() && seq.is_none())
@@ -4914,7 +4759,7 @@ mod tests {
     #[test]
     fn a_call_that_finished_keeps_its_status_when_the_turn_closes() {
         let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(&item(json!({"type":"user_message","text":"q"})), None, 1);
+        prompt(&mut transcript, "q", None, 1);
         transcript.apply(&edit_call("/x.rs", "completed"), None, 2);
         let closed = transcript.close_open_turn(CANCELLED, 3);
         assert_eq!(closed.len(), 2);
@@ -4931,22 +4776,10 @@ mod tests {
     #[test]
     fn text_leaking_after_a_cancel_opens_no_new_turn() {
         let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(
-            &item(json!({"type":"user_message","text":"recap"})),
-            Some("t14"),
-            1,
-        );
-        transcript.apply(
-            &item(json!({"type":"assistant_message","text":"Sess"})),
-            Some("t14"),
-            2,
-        );
+        prompt(&mut transcript, "recap", Some("t14"), 1);
+        reply(&mut transcript, "Sess", Some("t14"), 2);
         transcript.close_open_turn(CANCELLED, 3);
-        let leaked = transcript.apply(
-            &item(json!({"type":"assistant_message","text":"ion"})),
-            None,
-            4,
-        );
+        let leaked = reply(&mut transcript, "ion", None, 4);
         assert_eq!(
             leaked,
             [] as [(uniji_protocol::event::Event, Option<u64>); 0]
@@ -4960,11 +4793,7 @@ mod tests {
     #[test]
     fn a_call_leaking_after_a_cancel_opens_no_new_turn() {
         let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(
-            &item(json!({"type":"user_message","text":"recap"})),
-            Some("t14"),
-            1,
-        );
+        prompt(&mut transcript, "recap", Some("t14"), 1);
         transcript.close_open_turn(CANCELLED, 2);
         let leaked = transcript.apply(
             &item(
@@ -4986,11 +4815,7 @@ mod tests {
     #[test]
     fn a_known_call_settling_after_a_cancel_still_lands() {
         let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(
-            &item(json!({"type":"user_message","text":"q"})),
-            Some("t1"),
-            1,
-        );
+        prompt(&mut transcript, "q", Some("t1"), 1);
         transcript.apply(&edit_call("/x.rs", "running"), Some("t1"), 2);
         transcript.close_open_turn(CANCELLED, 3);
         let settled = transcript.apply(&edit_call("/x.rs", "failed"), None, 4);
@@ -5009,11 +4834,7 @@ mod tests {
             )
         };
         let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(
-            &item(json!({"type":"user_message","text":"q"})),
-            Some("t1"),
-            1,
-        );
+        prompt(&mut transcript, "q", Some("t1"), 1);
         transcript.apply(&call(json!({"type":"unknown"})), Some("t1"), 2);
         transcript.close_open_turn(CANCELLED, 3);
         let late = transcript.apply(&call(json!({"type":"shell","command":"ls"})), None, 4);
@@ -5074,11 +4895,7 @@ mod tests {
                 sender: None,
             },
         );
-        transcript.apply(
-            &item(json!({"type":"user_message","text":"first"})),
-            Some("t0"),
-            1,
-        );
+        prompt(&mut transcript, "first", Some("t0"), 1);
         transcript.apply(
             &item(json!({"type":"user_message","text":"","clientMessageId":"uniji-1-1"})),
             Some("t1"),
@@ -5116,16 +4933,8 @@ mod tests {
     #[test]
     fn an_agent_without_turn_ids_still_streams() {
         let mut transcript = Transcript::new("a".into(), None);
-        transcript.apply(
-            &item(json!({"type":"assistant_message","text":"a"})),
-            None,
-            1,
-        );
-        transcript.apply(
-            &item(json!({"type":"assistant_message","text":"b"})),
-            None,
-            2,
-        );
+        reply(&mut transcript, "a", None, 1);
+        reply(&mut transcript, "b", None, 2);
         assert_eq!(texts(&transcript), ["Agent:ab"]);
     }
 
@@ -5195,30 +5004,14 @@ mod tests {
         }
         let mut seeded = Transcript::new("a".into(), None).with_provider("claude");
         seeded.seed(&timeline(&items, "t1"), true);
-
-        let bodies = |transcript: &Transcript| -> Vec<Value> {
-            transcript
-                .entries()
-                .iter()
-                .map(|entry| wire(&entry.body))
-                .collect()
-        };
         assert_eq!(bodies(&live), bodies(&seeded));
     }
 
     #[test]
     fn an_agent_message_during_a_turn_is_a_steer() {
         let mut transcript = Transcript::new("a".into(), None).with_provider("claude");
-        transcript.apply(
-            &item(json!({"type":"user_message","text":"q"})),
-            Some("t1"),
-            1,
-        );
-        transcript.apply(
-            &item(json!({"type":"assistant_message","text":"a"})),
-            Some("t1"),
-            2,
-        );
+        prompt(&mut transcript, "q", Some("t1"), 1);
+        reply(&mut transcript, "a", Some("t1"), 2);
         transcript.apply(&item(agent_message("message", None)), Some("t1"), 3);
 
         assert_eq!(
@@ -5226,34 +5019,19 @@ mod tests {
             ["User:q", "Agent:a", "From:/start-task fix-login"]
         );
         let last = transcript.entries().last().expect("the steer");
-        assert!(sender_of(&last.body).is_some());
+        assert_eq!(sender_of(&last.body).as_deref(), Some("a-parent"));
     }
 
     #[test]
     fn a_turnless_agent_message_after_a_cancel_is_kept() {
         let mut transcript = Transcript::new("a".into(), None).with_provider("claude");
-        transcript.apply(
-            &item(json!({"type":"user_message","text":"recap"})),
-            Some("t14"),
-            1,
-        );
+        prompt(&mut transcript, "recap", Some("t14"), 1);
         transcript.close_open_turn(CANCELLED, 2);
         transcript.apply(&item(agent_message("message", None)), None, 3);
 
         assert_eq!(
             texts(&transcript),
             ["User:recap", "end:cancelled", "From:/start-task fix-login"]
-        );
-    }
-
-    #[test]
-    fn an_agent_message_without_a_title_names_its_session() {
-        let mut transcript = Transcript::new("a".into(), None).with_provider("claude");
-        transcript.apply(&item(agent_message("message", None)), Some("t1"), 1);
-
-        assert_eq!(
-            sender_of(&transcript.entries()[0].body).as_deref(),
-            Some("a-parent")
         );
     }
 

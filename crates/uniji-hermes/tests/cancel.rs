@@ -2,7 +2,6 @@
 
 use crate::common;
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
@@ -12,8 +11,8 @@ use uniji_protocol::prompt::{PromptRequest, PromptRequestExt};
 use uniji_server::backend::Withdrawal;
 
 use common::{
-    TAPE, cancel_params, connected, interruptible, opened, prompt, prompt_and_finish, session,
-    tape_without, until, until_tool_call, until_turn_end,
+    TAPE, cancel_params, connected, interruptible, opened, prompt, prompt_and_finish, sent,
+    session, spawn_prompt, tape_without, until, until_tool_call, until_turn_end,
 };
 
 #[tokio::test]
@@ -27,12 +26,10 @@ async fn cancel_sends_interrupt_and_the_turn_ends_cancelled() {
     let ended = until(&mut events, |event| event.turn_end()?.stop_reason.clone()).await;
 
     assert_eq!(ended, "cancelled");
-    let interrupt = fake
-        .requests()
-        .into_iter()
-        .find(|request| request["method"] == "session.interrupt")
-        .expect("an interrupt");
-    assert_ne!(interrupt["params"]["session_id"], json!(common::session()));
+    assert_eq!(
+        sent(&fake, "session.interrupt")[0]["session_id"],
+        json!(common::runtime())
+    );
 }
 
 #[tokio::test]
@@ -87,11 +84,7 @@ async fn cancel_on_an_idle_session_is_refused_and_not_sent() {
     let error = hub.cancel(cancel_params()).await.expect_err("refused");
 
     assert_eq!(error.code, error_code::NO_TURN_RUNNING);
-    assert!(
-        fake.requests()
-            .iter()
-            .all(|request| request["method"] != "session.interrupt")
-    );
+    assert_eq!(sent(&fake, "session.interrupt").len(), 0);
 }
 
 #[tokio::test]
@@ -103,13 +96,7 @@ async fn a_prompt_hermes_drops_with_the_interrupted_turn_is_answered_cancelled()
         .await
         .expect("accepted");
     let (_withdraw, queued, withdrawal) = Withdrawal::new();
-    let second = {
-        let hub = Arc::clone(&hub);
-        tokio::spawn(async move {
-            hub.prompt(PromptRequest::text(session(), "second"), withdrawal)
-                .await
-        })
-    };
+    let second = spawn_prompt(&hub, "second", withdrawal);
     queued.await.expect("queued behind the first");
     tokio::time::sleep(Duration::from_millis(50)).await;
     fake.answer_next("session.interrupt", Ok(json!({"status": "interrupted"})));
@@ -133,13 +120,7 @@ async fn a_cancel_request_on_a_queued_prompt_sends_nothing_and_the_prompt_stays_
         .await
         .expect("accepted");
     let (withdraw, queued, withdrawal) = Withdrawal::new();
-    let second = {
-        let hub = Arc::clone(&hub);
-        tokio::spawn(async move {
-            hub.prompt(PromptRequest::text(session(), "second"), withdrawal)
-                .await
-        })
-    };
+    let second = spawn_prompt(&hub, "second", withdrawal);
     queued.await.expect("queued behind the first");
     let sent = fake.requests().len();
 
@@ -152,11 +133,7 @@ async fn a_cancel_request_on_a_queued_prompt_sends_nothing_and_the_prompt_stays_
 }
 
 fn interrupts(fake: &uniji_hermes::testing::FakeHermes) -> Vec<serde_json::Value> {
-    fake.requests()
-        .into_iter()
-        .filter(|request| request["method"] == "session.interrupt")
-        .map(|request| request["params"].clone())
-        .collect()
+    sent(fake, "session.interrupt")
 }
 
 async fn cancelled_mid_call(hub: &uniji_hermes::Hub) -> Result<serde_json::Value, RpcError> {

@@ -14,7 +14,7 @@ use uniji_protocol::elicitation::{ElicitationRequestedNotification, RespondElici
 use uniji_protocol::event::Event;
 use uniji_server::backend::Emitted;
 
-use common::{TAPE, connected, event_frame, opened, runtime, session, until};
+use common::{TAPE, connected, event_frame, opened, push_turn_end, runtime, session, until};
 
 /// The tape's clarify request and the answer it was given, in that order.
 fn taped_clarify() -> (Value, Value) {
@@ -217,11 +217,7 @@ async fn a_turn_end_withdraws_a_clarify_nobody_answered() {
     let _unanswered = asked_by(&fake, "srq-1", one_question());
     requested(&mut events).await;
 
-    fake.push(event_frame(
-        "message.complete",
-        &json!({"status": "complete"}),
-        2,
-    ));
+    push_turn_end(&fake, 2);
 
     assert_eq!(resolved_action(&mut events).await, "cancel");
 }

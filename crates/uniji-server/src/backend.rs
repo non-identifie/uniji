@@ -11,7 +11,7 @@ use uniji_protocol::auth::{AgentAuthStatusRequest, AgentLoginRequest, AgentLogou
 use uniji_protocol::backend::AdvertisedBackend;
 use uniji_protocol::directory::ListDirectoryRequest;
 use uniji_protocol::elicitation::RespondElicitationRequest;
-use uniji_protocol::envelope::{Envelope, RpcError};
+use uniji_protocol::envelope::{Envelope, RequestId, ResponsePayload, RpcError};
 use uniji_protocol::event::Event;
 use uniji_protocol::file::{FetchFileRequest, UploadFileRequest};
 use uniji_protocol::initialize::{
@@ -28,7 +28,8 @@ use uniji_protocol::push::{ClientPresenceNotification, PushRegisterRequest};
 use uniji_protocol::sequence::{Seq, Topic};
 use uniji_protocol::session::{
     ArchiveSessionRequest, CloseSessionRequest, CloseSessionResponse, DeleteSessionRequest,
-    ForkCapability, ForkSessionRequest, ListSessionsRequest, MarkReadRequest, NewSessionRequest,
+    DisarmArchiveRequest, DismissAttentionRequest, ForkCapability, ForkSessionRequest,
+    GenerateTitleRequest, ListSessionsRequest, MarkReadRequest, NewSessionRequest,
     OpenSessionRequest, PageRequest, ResumeSessionRequest, RewindRequest, SessionId,
     SetMarkRequest, SetSessionTitleRequest, UnarchiveSessionRequest, UnarchiveSessionResponse,
 };
@@ -121,7 +122,7 @@ impl Withdraw {
 /// An event as a backend emits it, with the sequence number it carries, if any.
 pub type Emitted = (Event, Option<Seq>);
 
-/// A notification for one connection alone, as [`Backend::notices`] hands it on.
+/// A notification or a request for one connection alone, as [`Backend::notices`] hands it on.
 #[derive(Debug)]
 pub struct Notice {
     /// What the connection is sent.
@@ -258,6 +259,11 @@ pub trait Backend: Send + Sync + 'static {
     }
     /// Inserted before `adapters`, in the order given.
     fn capabilities(&self) -> AgentCapabilities;
+    /// [`Self::capabilities`] as declared to a peer admitted as `origin`, for a backend that
+    /// serves some peers more than others; the same for every peer by default.
+    fn capabilities_for(&self, _origin: &Origin) -> AgentCapabilities {
+        self.capabilities()
+    }
     /// The transcript entry kinds the backend emits. Not on the wire: the backends table
     /// reads it ([`crate::features`]).
     fn entry_kinds(&self) -> &'static [&'static str] {
@@ -312,10 +318,21 @@ pub trait Backend: Send + Sync + 'static {
         None
     }
 
-    /// The notifications meant for `client`'s connection alone, taken once when it is greeted;
+    /// The notifications and requests meant for `client`'s connection alone, taken once when it is greeted;
     /// none by default.
     fn notices(&self, _client: &Self::Client) -> Option<mpsc::UnboundedReceiver<Notice>> {
         None
+    }
+
+    /// Takes the response to a request one of `client`'s [`Notice`]s carried, and hands back one
+    /// to any other; every one by default.
+    fn take_response(
+        &self,
+        _client: &Self::Client,
+        _id: &RequestId,
+        response: ResponsePayload,
+    ) -> Option<ResponsePayload> {
+        Some(response)
     }
 
     /// Work that waits until the reply to `client`'s `method`, a success or not, has been
@@ -342,6 +359,13 @@ pub trait Backend: Send + Sync + 'static {
     /// closed. Never resolves by default.
     fn stopping(&self) -> impl Future<Output = ()> + Send {
         std::future::pending()
+    }
+
+    /// Whether `method`, one the protocol does not define or a `session/options` this backend
+    /// serves for no session, waits on none of the connection's requests and holds none of them: it is served alongside them, and dropped when its
+    /// `$/cancel_request` arrives or the connection ends. False by default.
+    fn serves_beside(&self, _method: &str) -> bool {
+        false
     }
 
     /// Whether `client` may send `method`, asked of every request and notification once the
@@ -548,6 +572,13 @@ pub trait Backend: Send + Sync + 'static {
     }
     /// Answers `session/set_title`.
     fn rename(&self, params: SetSessionTitleRequest) -> impl Future<Output = Reply> + Send;
+    /// Answers `session/set_title` with no `title`, by generating one. A server that does not
+    /// declare `sh.uniji/generateTitle` keeps this default, ACP's `-32602` for the missing member.
+    fn generate_title(&self, _params: GenerateTitleRequest) -> impl Future<Output = Reply> + Send {
+        std::future::ready(Err(RpcError::invalid_params(
+            "missing `title`: this server generates none",
+        )))
+    }
     /// Answers `_sh.uniji/permission/respond` with the client's choice for a pending request, once
     /// the agent has accepted it. Whatever the answer, a request that has resolved by then has
     /// had its resolution sent to the live events.
@@ -570,9 +601,14 @@ pub trait Backend: Send + Sync + 'static {
     fn new_session(&self, params: NewSessionRequest) -> impl Future<Output = Reply> + Send;
     /// A preview of a new session: `session/options` naming no `sessionId`.
     fn session_options(&self, params: SessionOptionsRequest) -> impl Future<Output = Reply> + Send;
-    /// `session/options` naming `session_id`: that session's current set and commands.
-    /// The default refuses.
-    fn current_options(&self, session_id: SessionId) -> impl Future<Output = Reply> + Send {
+    /// `session/options` naming `session_id`: that session's current set and commands, with
+    /// `roots` the request's `additionalDirectories`. The default refuses.
+    fn current_options(
+        &self,
+        session_id: SessionId,
+        roots: Vec<std::path::PathBuf>,
+    ) -> impl Future<Output = Reply> + Send {
+        let _ = roots;
         async move {
             self.known_session(&session_id).await?;
             Err(RpcError::invalid_params(format!(
@@ -594,7 +630,8 @@ pub trait Backend: Send + Sync + 'static {
             acknowledged(&CloseSessionResponse::new())
         }
     }
-    /// Answers `session/resume`, which brings an archived session back and binds no agent.
+    /// Answers `session/resume`, which brings an archived session back and binds no agent unless
+    /// it carries `configOptions`.
     fn resume(&self, params: ResumeSessionRequest) -> impl Future<Output = Reply> + Send;
     /// Answers `session/delete`.
     fn delete(&self, params: DeleteSessionRequest) -> impl Future<Output = Reply> + Send;
@@ -604,6 +641,19 @@ pub trait Backend: Send + Sync + 'static {
     /// Answers `_sh.uniji/session/set_mark`, which pins or parks a session; not served by default.
     fn set_mark(&self, _params: SetMarkRequest) -> impl Future<Output = Reply> + Send {
         not_served(uniji_protocol::method::SET_MARK)
+    }
+
+    /// Answers `_sh.uniji/session/dismiss_attention`; not served by default.
+    fn dismiss_attention(
+        &self,
+        _params: DismissAttentionRequest,
+    ) -> impl Future<Output = Reply> + Send {
+        not_served(uniji_protocol::method::DISMISS_ATTENTION)
+    }
+
+    /// Answers `_sh.uniji/session/disarm_archive`; not served by default.
+    fn disarm_archive(&self, _params: DisarmArchiveRequest) -> impl Future<Output = Reply> + Send {
+        not_served(uniji_protocol::method::DISARM_ARCHIVE)
     }
 
     /// Whether an agent is signed in, and how it can be. Served with the two below where
@@ -627,22 +677,33 @@ pub trait Backend: Send + Sync + 'static {
     /// Answers `session/archive`.
     fn archive(&self, params: ArchiveSessionRequest) -> impl Future<Output = Reply> + Send;
 
-    /// Resuming is the way back for a backend with no unarchive of its own,
-    /// though it binds the agent as well.
+    /// Resuming is the way back for a backend with no unarchive of its own, so this binds an
+    /// agent only where that backend's `resume` does.
     fn unarchive(&self, params: UnarchiveSessionRequest) -> impl Future<Output = Reply> + Send {
-        async move {
-            self.resume(ResumeSessionRequest {
-                system_prompt: None,
-                mcp_servers: None,
-                additional_directories: None,
-                session_id: params.session_id.to_string(),
-                replay_from: None,
-                config_options: Vec::new(),
-            })
-            .await?;
-            acknowledged(&UnarchiveSessionResponse::new())
-        }
+        unarchive_by_resume(self, params)
     }
+}
+
+/// [`Backend::unarchive`]'s default, for a backend that refuses some sessions before it.
+///
+/// # Errors
+///
+/// The refusal of the resume it makes, as an [`RpcError`].
+pub async fn unarchive_by_resume<B: Backend + ?Sized>(
+    backend: &B,
+    params: UnarchiveSessionRequest,
+) -> Reply {
+    backend
+        .resume(ResumeSessionRequest {
+            system_prompt: None,
+            mcp_servers: None,
+            additional_directories: None,
+            session_id: params.session_id.to_string(),
+            replay_from: None,
+            config_options: Vec::new(),
+        })
+        .await?;
+    acknowledged(&UnarchiveSessionResponse::new())
 }
 
 /// The client of a [`Backend`] that tells no connection apart: `()`, which every `initialize`

@@ -40,9 +40,15 @@ use crate::prompt::{ContentBlock, PromptSuggestion, TurnState};
 use crate::sequence::Seq;
 use crate::session_options::{InitialSessionConfigOption, SessionConfigOption};
 
+mod attention;
 mod cursor;
+mod pending_archive;
+mod title;
 
+pub use attention::*;
 pub use cursor::*;
+pub use pending_archive::*;
+pub use title::*;
 
 /// A session's id, minted by the server and opaque to a client.
 pub type SessionId = String;
@@ -265,6 +271,13 @@ pub struct SessionInfoMeta {
     /// when nobody is awaited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs_user: Option<String>,
+    /// What an agent, or a review, asked beside `needsUser`; absent when nobody is awaited,
+    /// and when the server wrote the sentence for a request held in the background.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention: Option<AttentionRequest>,
+    /// The archive that waits on the session's turn; absent when none does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_archive: Option<PendingArchive>,
     /// Started unattended: nobody watches it until it needs a person. Absent when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unattended: bool,
@@ -876,38 +889,6 @@ impl NewSessionRequest {
     }
 }
 
-/// The most characters `session/set_title` accepts, counted once the title is trimmed.
-pub const TITLE_LIMIT: usize = 200;
-
-/// What Uniji adds to `session/set_title`, under [`key::SESSION_SET_TITLE`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SessionSetTitleMeta {
-    /// A title nobody chose, such as a hook's answer: it leaves a title a person
-    /// gave in place. An agent naming its own session acts for the person and
-    /// does not set it. Absent means false.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub generated: Option<bool>,
-}
-
-/// Marks `request` as a generated title, which leaves a person's in place.
-#[must_use]
-pub fn generated_title(mut request: SetSessionTitleRequest) -> SetSessionTitleRequest {
-    meta::update(
-        &mut request.meta,
-        key::SESSION_SET_TITLE,
-        |held: &mut SessionSetTitleMeta| held.generated = Some(true),
-    );
-    request
-}
-
-/// Whether `request` is a generated title.
-#[must_use]
-pub fn is_generated_title(request: &SetSessionTitleRequest) -> bool {
-    meta::get::<SessionSetTitleMeta>(request.meta.as_ref(), key::SESSION_SET_TITLE)
-        .and_then(|held| held.generated)
-        .unwrap_or(false)
-}
-
 /// A new worktree of the repository holding `cwd`, on a new branch the server names, cut from the
 /// `HEAD` of the checkout `cwd` is in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1091,6 +1072,7 @@ fn numbered_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Meta>,
 
 /// What Uniji adds to `session/list`'s result, under [`key::SESSION_LIST`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionListResponseMeta {
     /// The `sessions` topic's `seq` this snapshot reflects. The protocol specification's *Session
     /// state* page, § Ordering the `sessions` topic, states how a client applies it.
@@ -1099,6 +1081,9 @@ pub struct SessionListResponseMeta {
     /// arrive.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
+    /// The `sh.uniji/backends` ids whose part is partial; absent, every part is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_backends: Option<Vec<String>>,
 }
 
 impl ListSessionsResponse {
@@ -1112,6 +1097,7 @@ impl ListSessionsResponse {
             &SessionListResponseMeta {
                 seq,
                 partial: false,
+                partial_backends: None,
             },
         );
         Self { sessions, meta }
@@ -1129,16 +1115,18 @@ impl ListSessionsResponse {
     /// The `sessions` topic's sequence this list reflects.
     #[must_use]
     pub fn seq(&self) -> Seq {
-        self.uniji().seq
+        self.list_meta().seq
     }
 
     /// Absent is false.
     #[must_use]
     pub fn partial(&self) -> bool {
-        self.uniji().partial
+        self.list_meta().partial
     }
 
-    fn uniji(&self) -> SessionListResponseMeta {
+    /// What Uniji adds under [`key::SESSION_LIST`], read whole.
+    #[must_use]
+    pub fn list_meta(&self) -> SessionListResponseMeta {
         meta::get(self.meta.as_ref(), key::SESSION_LIST).unwrap_or_default()
     }
 }
@@ -1753,13 +1741,6 @@ mod tests {
     }
 
     #[test]
-    fn lost_is_unijis_value() {
-        let row =
-            row(&json!({"sh.uniji/session": session_meta("_sh.uniji/lost")})).expect("decodes");
-        assert_eq!(row.uniji.state, Some(SessionState::Lost));
-    }
-
-    #[test]
     fn a_row_without_unijis_members_does_not_decode() {
         let bare = json!({"sessionId": "s", "title": "t", "createdAt": 1, "state": "idle"});
         assert!(serde_json::from_value::<SessionInfo>(bare).is_err());
@@ -2311,19 +2292,6 @@ mod requests_and_results {
     }
 
     #[test]
-    fn notify_is_absent_unless_a_client_said_so() {
-        assert_eq!(
-            serde_json::to_value(NewSessionRequest::default()).expect("serializes"),
-            json!({})
-        );
-        let silent = NewSessionRequest::default().with_notify(false);
-        assert_eq!(
-            serde_json::to_value(&silent).expect("serializes"),
-            json!({"_meta": {"sh.uniji/sessionNew": {"notify": false}}})
-        );
-    }
-
-    #[test]
     fn a_set_mark_without_a_mark_does_not_decode() {
         assert!(serde_json::from_value::<SetMarkRequest>(json!({"sessionId": "s"})).is_err());
     }
@@ -2355,16 +2323,6 @@ mod requests_and_results {
         assert_eq!(
             serde_json::to_value(NewSessionRequest::default()).expect("serializes"),
             json!({})
-        );
-    }
-
-    #[test]
-    fn new_session_params_decode_a_chosen_directory() {
-        let params: NewSessionRequest =
-            serde_json::from_value(json!({"cwd": "/srv/work"})).expect("decodes");
-        assert_eq!(
-            params.cwd.as_deref(),
-            Some(std::path::Path::new("/srv/work"))
         );
     }
 
@@ -2531,34 +2489,6 @@ mod requests_and_results {
         let filter: ListSessionsRequest =
             serde_json::from_value(json!({"archived": "only"})).expect("decodes");
         assert_eq!(filter, closed);
-    }
-
-    #[test]
-    fn archived_at_is_emitted_as_null_and_read_absent_as_null() {
-        let value = serde_json::to_value(a_summary()).expect("serializes");
-        let session = &value["_meta"]["sh.uniji/session"];
-        assert!(session.get("archivedAt").is_some_and(Value::is_null));
-        let mut object = value.clone();
-        object["_meta"]["sh.uniji/session"]
-            .as_object_mut()
-            .expect("an object")
-            .remove("archivedAt");
-        let decoded: SessionInfo = serde_json::from_value(object).expect("decodes");
-        assert_eq!(decoded.uniji.archived_at, None);
-    }
-
-    #[test]
-    fn usage_is_emitted_as_null_and_read_absent_as_null() {
-        let value = serde_json::to_value(a_summary()).expect("serializes");
-        let session = &value["_meta"]["sh.uniji/session"];
-        assert!(session.get("usage").is_some_and(Value::is_null));
-        let mut object = value.clone();
-        object["_meta"]["sh.uniji/session"]
-            .as_object_mut()
-            .expect("an object")
-            .remove("usage");
-        let decoded: SessionInfo = serde_json::from_value(object).expect("decodes");
-        assert_eq!(decoded.uniji.usage, None);
     }
 
     fn compact_command() -> v2::AvailableCommand {

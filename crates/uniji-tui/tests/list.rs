@@ -1,7 +1,7 @@
 //! The session list against a daemon: what the merge reads is filed in
 //! sections, narrowed by the search, and the archive is reached.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::KeyCode;
 
 use uniji_protocol::session::{SessionId, SessionMark};
 use uniji_tui::keymap::Action;
@@ -9,6 +9,7 @@ use uniji_tui::sessions::Section;
 use uniji_tui::{Pane, Shell};
 
 use crate::daemon::{ASKING, HELD, PLAIN, start_daemon};
+use crate::frames::{press, write};
 use crate::support::settle;
 
 fn filed(shell: &Shell) -> Vec<(Section, Vec<SessionId>)> {
@@ -26,16 +27,6 @@ fn under(section: Section, ids: &[&SessionId]) -> (Section, Vec<SessionId>) {
     (section, ids.iter().map(|id| (*id).clone()).collect())
 }
 
-fn press(shell: &mut Shell, code: KeyCode) {
-    shell.press(KeyEvent::new(code, KeyModifiers::NONE));
-}
-
-fn type_in(shell: &mut Shell, text: &str) {
-    for typed in text.chars() {
-        press(shell, KeyCode::Char(typed));
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn sections_order_the_rows() {
     let daemon = start_daemon().await;
@@ -51,7 +42,7 @@ async fn sections_order_the_rows() {
     let parked = daemon.session(PLAIN, "parked").await;
     daemon.mark(&parked, SessionMark::Parked).await;
 
-    let mut client = daemon.connect().await;
+    let mut client = daemon.served.connect().await;
     let drawn = vec![
         under(Section::Pinned, &[&pinned]),
         under(Section::NeedsYou, &[&blocked]),
@@ -126,7 +117,7 @@ async fn search_narrows_the_list() {
     let archived = daemon.titled(PLAIN, "attic", "Old PARSER plan").await;
     daemon.archive(&archived).await;
 
-    let mut client = daemon.connect().await;
+    let mut client = daemon.served.connect().await;
     settle(&mut client, |shell| {
         filed(shell).first() == Some(&under(Section::NeedsYou, &[&in_parser]))
             && shell.reading().rows().len() == 4
@@ -140,7 +131,7 @@ async fn search_narrows_the_list() {
     shell.run(Action::Search);
     assert_eq!(shell.query(), Some(""));
     assert_eq!(filed(shell).len(), 2, "a blank query keeps everything");
-    type_in(shell, " pArSeR ");
+    write(shell, " pArSeR ");
     let narrowed = vec![
         under(Section::NeedsYou, &[&in_parser]),
         under(Section::Idle, &[&about_parser]),
@@ -181,7 +172,7 @@ async fn search_narrows_the_list() {
     for _ in 0..3 {
         press(shell, KeyCode::Backspace);
     }
-    type_in(shell, "x");
+    write(shell, "x");
     assert_eq!(shell.query(), Some(" pArSx"));
     assert_eq!(filed(shell), [], "a query no session holds lists none");
 
@@ -200,7 +191,7 @@ async fn the_archive_is_reached() {
     let filed_away = daemon.session(PLAIN, "filed-away").await;
     daemon.archive(&filed_away).await;
 
-    let mut client = daemon.connect().await;
+    let mut client = daemon.served.connect().await;
     settle(&mut client, |shell| shell.reading().rows().len() == 2).await;
     assert_eq!(filed(client.shell()), [under(Section::Idle, &[&kept])]);
     assert!(!client.shell().archive_listed());

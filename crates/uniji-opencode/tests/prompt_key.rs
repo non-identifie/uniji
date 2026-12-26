@@ -9,18 +9,13 @@ use tokio::io::{
     AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
 };
 use uniji_opencode::Hub;
-use uniji_opencode::testing::FakeOpenCode;
 use uniji_protocol::entry::EntryBody;
 use uniji_protocol::initialize::{InitializeRequest, InitializeRequestExt as _};
-use uniji_protocol::session::{
-    ArchiveSessionRequest, OpenSessionRequest, OpenSessionResponse, ResumeSessionRequest,
-};
-use uniji_server::snapshot::SnapshotHold;
+use uniji_protocol::session::{ArchiveSessionRequest, ResumeSessionRequest};
 use uniji_server::transport::{ByteLines, ByteSink};
 
-use crate::common::connected;
+use crate::common::{SESSION, followed, opened};
 
-const SESSION: &str = "ses_1";
 const KEY: &str = "0c4ab1f2-the-key";
 const SOON: Duration = Duration::from_secs(10);
 
@@ -106,18 +101,8 @@ impl Peer {
 }
 
 async fn message_ids(hub: &Hub) -> Vec<String> {
-    let reply = hub
-        .open_session(
-            OpenSessionRequest {
-                session_id: SESSION.into(),
-                limit: None,
-            },
-            &SnapshotHold::none(),
-        )
+    opened(hub, SESSION)
         .await
-        .expect("opened");
-    let opened: OpenSessionResponse = serde_json::from_value(reply).expect("an opened session");
-    opened
         .transcript
         .iter()
         .filter_map(|entry| match &entry.body {
@@ -125,20 +110,6 @@ async fn message_ids(hub: &Hub) -> Vec<String> {
             _ => None,
         })
         .collect()
-}
-
-async fn followed() -> (FakeOpenCode, Arc<Hub>) {
-    let (fake, hub) = connected().await;
-    hub.set_reconnect_delay(Duration::from_millis(20));
-    fake.set_messages(SESSION, Vec::new());
-    message_ids(&hub).await;
-    for _ in 0..200 {
-        if fake.event_streams() == 1 {
-            return (fake, hub);
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("timed out waiting for the event stream");
 }
 
 #[tokio::test]

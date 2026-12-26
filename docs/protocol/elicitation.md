@@ -123,6 +123,7 @@ that come and go.
 | [`deadlineAt`](#_shunijielicitationrequested), advisory | ACP has no deadline |
 | [`_meta["sh.uniji/form"].order`](#the-order-a-form-asks-in), the order of the form's properties | ACP's form is an object, and many decoders keep no member order |
 | [`_meta["sh.uniji/property"].freeTextFor`](#pairing-a-typed-answer-with-options), pairing a typed answer with options | ACP's form has no way to say that one property is another's "type your own" field |
+| [`_meta["sh.uniji/enumOption"].preview`](#an-options-preview), a preview shown under an option | ACP's `EnumOption` has a title and a description, and no slot for content to compare options by |
 | [`_sh.uniji/elicitation/respond`](#_shunijielicitationrespond), an answer from any connection, holding the request or not; a later answer is refused with `UNKNOWN_ELICITATION` | ACP's answer is the response to its own request, and only the client that received it can send it |
 | [The server validates a response against the form](#_shunijielicitationrespond) | ACP's client builds the response from the form it rendered itself |
 | [Who answered](#who-answered): only a client's own successful respond counts as answered here | With one client, the answerer is always that client |
@@ -266,7 +267,8 @@ params, with Uniji's `sessionId` in place of the agent's and Uniji's
 `requestedSchema`, `url` and `_meta` are relayed as the agent sent them, except that
 `requestedSchema` carries
 [`_meta["sh.uniji/form"].order`](#the-order-a-form-asks-in), and may carry
-[`_meta["sh.uniji/property"].freeTextFor`](#pairing-a-typed-answer-with-options).
+[`_meta["sh.uniji/property"].freeTextFor`](#pairing-a-typed-answer-with-options) and
+[`_meta["sh.uniji/enumOption"].preview`](#an-options-preview).
 
 | `_sh.uniji/elicitation/requested` | In | Type | Default | Limit | |
 | --- | --- | --- | --- | --- | --- |
@@ -352,6 +354,31 @@ under the marked property, beside or instead of a pick from the options.
 - Typed text under the marked property answers the named property for
   `required`: a required property with no pick but with typed text is
   answered.
+
+## An option's preview
+
+An option of a choice property whose `_meta["sh.uniji/enumOption"].preview` is set
+carries content shown under it, so the person can compare it with the others: a
+mockup, a snippet, a draft.
+
+```json
+{ "const": "drafted", "title": "Publish as drafted",
+  "_meta": { "sh.uniji/enumOption": { "preview": "Title: Watch a tree…" } } }
+```
+
+| `sh.uniji/enumOption` | Type | Default | Limit |
+| --- | --- | --- | --- |
+| `preview` | string, Markdown | absent: no preview | |
+
+- A server that recognises an agent's own way of attaching a preview to an
+  option MUST also write `_meta["sh.uniji/enumOption"].preview` on it, and MUST
+  keep the option's other `_meta` keys.
+- A client SHOULD show the preview with its option, in a monospace face, and
+  MAY clip a long one as long as the whole of it can be reached. A client that
+  ignores the key still reads the form correctly, though an agent's message
+  may refer to a preview it does not show.
+- A preview answers nothing: the answer is the option's `const`, as for any
+  option.
 
 ## `_sh.uniji/elicitation/respond`
 
@@ -492,6 +519,10 @@ Nothing on the wire says which connection answered an elicitation:
 
 However it resolved:
 
+- `response` MUST leave out the answer to a property whose `_meta` the agent
+  marked secret: only the agent receives it. So does the
+  [entry](#the-elicitation-entry), and the `data.response` a late answer is
+  refused with.
 - The server MUST publish `_sh.uniji/elicitation/resolved` exactly once per
   elicitation, to every connection that receives the
   session's events, the answering connection included.

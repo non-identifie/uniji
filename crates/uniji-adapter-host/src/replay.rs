@@ -15,6 +15,8 @@ pub(crate) enum Pushed {
     Kept(Vec<u8>),
     /// The buffer held too much and now keeps nothing; the line is still relayed.
     Overflowed(Vec<u8>),
+    /// Its `params` or `_meta` is no object to stamp, so it is relayed as is and not kept.
+    Unstamped(Vec<u8>),
 }
 
 struct Held {
@@ -28,6 +30,7 @@ struct Held {
 
 pub(crate) struct ReplayBuffer {
     next_seq: u64,
+    acked: u64,
     held: VecDeque<Held>,
     bytes: usize,
     cap: usize,
@@ -45,6 +48,7 @@ impl ReplayBuffer {
     pub(crate) fn with_cap(cap: usize) -> Self {
         Self {
             next_seq: 0,
+            acked: 0,
             held: VecDeque::new(),
             bytes: 0,
             cap,
@@ -80,19 +84,19 @@ impl ReplayBuffer {
         unprompted_ended: Option<String>,
         cancelled: bool,
     ) -> Pushed {
-        self.next_seq += 1;
-        let seq = self.next_seq;
         let turn_ended = (frame.get("method").and_then(Value::as_str) == Some(TURN_ENDED_METHOD))
             .then(|| session_of(&frame))
             .flatten();
-        stamp(
-            frame
-                .entry("params")
-                .or_insert_with(|| Value::Object(serde_json::Map::new())),
-            seq,
-        );
-        let mut line = Value::Object(frame).to_string().into_bytes();
-        line.push(b'\n');
+        let params = frame
+            .entry("params")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if !stampable(params) {
+            return Pushed::Unstamped(line_of(frame));
+        }
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        stamp(params, seq);
+        let line = line_of(frame);
         if self.overflowed {
             return Pushed::Overflowed(line);
         }
@@ -121,6 +125,7 @@ impl ReplayBuffer {
     }
 
     pub(crate) fn ack(&mut self, seq: u64) {
+        self.acked = self.acked.max(seq);
         while let Some(front) = self.held.front()
             && front.seq <= seq
         {
@@ -134,6 +139,12 @@ impl ReplayBuffer {
             .iter()
             .filter(move |held| held.seq > acked)
             .map(|held| held.line.as_slice())
+    }
+
+    /// The highest sequence acknowledged.
+    #[must_use]
+    pub(crate) fn acked(&self) -> u64 {
+        self.acked
     }
 
     #[must_use]
@@ -168,6 +179,18 @@ pub(crate) fn session_of(frame: &serde_json::Map<String, Value>) -> Option<Strin
         .get("sessionId")?
         .as_str()
         .map(str::to_owned)
+}
+
+fn line_of(frame: serde_json::Map<String, Value>) -> Vec<u8> {
+    let mut line = Value::Object(frame).to_string().into_bytes();
+    line.push(b'\n');
+    line
+}
+
+pub(crate) fn stampable(holder: &Value) -> bool {
+    holder
+        .as_object()
+        .is_some_and(|fields| fields.get("_meta").is_none_or(Value::is_object))
 }
 
 pub(crate) fn stamp(holder: &mut Value, seq: u64) {
@@ -206,7 +229,20 @@ mod tests {
         match pushed {
             Pushed::Kept(line) => line,
             Pushed::Overflowed(_) => panic!("overflowed"),
+            Pushed::Unstamped(_) => panic!("unstamped"),
         }
+    }
+
+    #[test]
+    fn a_frame_with_nothing_to_stamp_takes_no_sequence_number() {
+        let mut buffer = ReplayBuffer::default();
+        for params in [json!(["a"]), json!({"sessionId": "a", "_meta": 1})] {
+            let mut frame = update("a");
+            frame.insert("params".to_owned(), params);
+            assert!(matches!(buffer.push(frame), Pushed::Unstamped(_)));
+        }
+        assert_eq!(seq_of(&kept(buffer.push(update("a")))), 1);
+        assert_eq!(buffer.after(0).count(), 1);
     }
 
     #[test]
@@ -217,6 +253,8 @@ mod tests {
         buffer.ack(1);
         let left: Vec<u64> = buffer.after(0).map(seq_of).collect();
         assert_eq!(left, vec![2]);
+        buffer.ack(0);
+        assert_eq!(buffer.acked(), 1);
     }
 
     #[test]

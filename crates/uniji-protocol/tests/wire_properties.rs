@@ -26,6 +26,9 @@ use uniji_protocol::session::{
 };
 use uniji_protocol::{Envelope, RequestId, ResponsePayload, RpcError};
 
+#[path = "support/frames.rs"]
+mod frame_files;
+
 fn runner() -> TestRunner {
     TestRunner::new(Config {
         source_file: Some(file!()),
@@ -233,27 +236,14 @@ fn read_for(name: &str) -> Option<Read> {
 
 static FRAMES: LazyLock<Vec<Frame>> = LazyLock::new(|| {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("frames");
-    let mut frames: Vec<Frame> = std::fs::read_dir(dir)
-        .expect("frames/ lists")
-        .map(|entry| entry.expect("frames/ lists").path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "json")
+    frame_files::committed(&dir)
+        .into_iter()
+        .map(|(name, text)| Frame {
+            raw: serde_json::from_str(&text).expect("a frame is JSON"),
+            read: read_for(&name),
+            name,
         })
-        .map(|path| {
-            let name = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .expect("frame names are UTF-8")
-                .to_string();
-            let text = std::fs::read_to_string(&path).expect("a frame reads");
-            let raw = serde_json::from_str(&text).expect("a frame is JSON");
-            let read = read_for(&name);
-            Frame { name, raw, read }
-        })
-        .collect();
-    frames.sort_by(|a, b| a.name.cmp(&b.name));
-    frames
+        .collect()
 });
 
 fn method_and_payload(read: &Read, envelope: Envelope) -> Option<(String, Value)> {

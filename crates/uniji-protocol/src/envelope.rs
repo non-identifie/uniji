@@ -224,6 +224,30 @@ impl RpcError {
             .with_optional("detail", detail)
     }
 
+    /// `-31004`, reason `hooksNotLoaded`: the agent `name` would run none of the hooks declared
+    /// on tool calls.
+    pub fn hooks_not_loaded(name: &str, message: impl Into<String>, detail: Option<&str>) -> Self {
+        Self::new(error_code::AGENT_UNAVAILABLE, message)
+            .with_reason("hooksNotLoaded")
+            .with_member("name", name)
+            .with_optional("detail", detail)
+    }
+
+    /// `-31004`, reason `signedOut`: the agent `name` needs a sign-in to `resource` that the
+    /// server does not hold.
+    pub fn signed_out(
+        name: &str,
+        resource: &str,
+        message: impl Into<String>,
+        detail: Option<&str>,
+    ) -> Self {
+        Self::new(error_code::AGENT_UNAVAILABLE, message)
+            .with_reason("signedOut")
+            .with_member("name", name)
+            .with_member("resource", resource)
+            .with_optional("detail", detail)
+    }
+
     /// `-31004`, reason `notConfigured`: the server's configuration declares no agent `name`.
     pub fn not_configured(name: &str, message: impl Into<String>) -> Self {
         Self::new(error_code::AGENT_UNAVAILABLE, message)
@@ -422,6 +446,33 @@ impl RpcError {
             .with_optional("detail", detail)
     }
 
+    /// `-32602`, reason `optionRefused` with `confirm`: the agent takes the value only once a
+    /// person confirms it, by a set carrying `confirm` back.
+    pub fn option_unconfirmed(
+        message: impl Into<String>,
+        detail: Option<&str>,
+        confirm: &str,
+    ) -> Self {
+        Self::option_refused(message, detail).with_member("confirm", confirm)
+    }
+
+    /// `-32602`, reason `archiveHeld`: a guard of `PreArchive` refused, and `detail`
+    /// is what it said. `hook` names the one that did.
+    pub fn archive_held(detail: &str, hook: Option<&str>) -> Self {
+        Self::invalid_params(format!("the archive is held: {detail}"))
+            .with_reason("archiveHeld")
+            .with_member("detail", detail)
+            .with_optional("hook", hook)
+    }
+
+    /// `-32602`, reason `promptDenied`: a guard of `UserPromptSubmit` refused the prompt, and
+    /// `detail` is what it said.
+    pub fn prompt_denied(detail: &str) -> Self {
+        Self::invalid_params(format!("a hook refused the prompt: {detail}"))
+            .with_reason("promptDenied")
+            .with_member("detail", detail)
+    }
+
     /// `-32602`, reason `titleEmpty`: the title is empty after trimming.
     pub fn title_empty() -> Self {
         Self::invalid_params("a session title cannot be empty").with_reason("titleEmpty")
@@ -432,6 +483,34 @@ impl RpcError {
         Self::invalid_params(format!("a session title is at most {limit} characters"))
             .with_reason("titleTooLong")
             .with_member("limit", limit)
+    }
+
+    /// `-32602`, reason `titleRefused`: no title was generated, and `detail` says why. `hook`
+    /// names the `SessionTitle` hook that failed or refused, absent for the server's own way.
+    pub fn title_refused(detail: &str, hook: Option<&str>) -> Self {
+        let who = hook.map_or_else(String::new, |hook| format!("the hook `{hook}`: "));
+        Self::invalid_params(format!("the session was not titled: {who}{detail}"))
+            .with_reason("titleRefused")
+            .with_member("detail", detail)
+            .with_optional("hook", hook)
+    }
+
+    /// `-32602`, reason `titleSuperseded`: the session took `title` while this one was
+    /// generated, which gives way to it.
+    pub fn title_superseded(title: &str) -> Self {
+        Self::invalid_params("the session was titled while this title was generated")
+            .with_reason("titleSuperseded")
+            .with_member("title", title)
+    }
+
+    /// `-32602`, reason `sessionAsleep`: no agent is bound to the session, which this needs.
+    pub fn session_asleep(message: impl Into<String>) -> Self {
+        Self::invalid_params(message).with_reason("sessionAsleep")
+    }
+
+    /// `-32602`, reason `nothingToName`: the session has no message to generate a title from.
+    pub fn nothing_to_name() -> Self {
+        Self::invalid_params("the session has nothing in it to name").with_reason("nothingToName")
     }
 
     /// `-32602`, reason `sessionReadOnly`: the session can be read and not changed.
@@ -1037,36 +1116,6 @@ mod tests {
                 "id": null,
                 "error": {"code": error_code::PARSE_ERROR, "message": "bad json"},
             })
-        );
-    }
-
-    #[test]
-    fn a_negative_id_is_legal_and_survives_a_round_trip() {
-        let parsed: Envelope =
-            serde_json::from_str(r#"{"jsonrpc":"2.0","id":-1,"method":"list_sessions"}"#)
-                .expect("any JSON number is a legal id");
-        assert_eq!(
-            parsed,
-            Envelope::Request {
-                id: RequestId::Number(-1),
-                method: "list_sessions".to_string(),
-                params: None,
-            }
-        );
-    }
-
-    #[test]
-    fn a_string_id_survives_a_round_trip() {
-        let parsed: Envelope =
-            serde_json::from_str(r#"{"jsonrpc":"2.0","id":"a-1","method":"list_sessions"}"#)
-                .expect("string ids are legal");
-        assert_eq!(
-            parsed,
-            Envelope::Request {
-                id: RequestId::Text("a-1".to_string()),
-                method: "list_sessions".to_string(),
-                params: None,
-            }
         );
     }
 

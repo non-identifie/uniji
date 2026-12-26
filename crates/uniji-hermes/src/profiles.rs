@@ -35,7 +35,7 @@ impl Profile {
         let mut adapter = AdvertisedAgent::new(self.agent_id(), ADAPTER);
         adapter.label = Some(self.label.clone());
         if self.has_avatar {
-            let src = crate::bots::avatar_uri(&self.name, self.avatar_stamp.as_deref());
+            let src = uniji_server::bot::avatar_uri(&self.name, self.avatar_stamp.as_deref());
             adapter.icons = vec![Icon::new(src)];
         }
         adapter

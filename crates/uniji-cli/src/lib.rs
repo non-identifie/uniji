@@ -41,25 +41,32 @@
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 
+pub mod acp;
 pub mod adapter;
+mod ahp;
 pub mod backend;
 pub mod config;
 pub mod connect;
 pub mod daemon_link;
+pub mod discover;
 pub(crate) mod document;
 pub mod exit;
 pub mod generate;
+mod instance_args;
 mod kinds;
 pub mod list;
+mod logging;
 pub mod mcp_endpoints;
 pub mod pair;
 mod pair_route;
 pub mod print;
 pub mod reference;
+mod relaying;
 mod secret_prompt;
 pub mod server_kind;
 pub mod session;
 pub(crate) mod session_mcp;
+mod shim;
 pub mod start;
 pub mod terminal;
 mod tool;
@@ -73,10 +80,12 @@ mod ephemeral_tape_tests;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use crate::instance_args::InstanceArgs;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use uniji_config::DeclaredAdapter;
 
+pub use logging::{log_filter, start_logging};
 pub use secret_prompt::device_name;
 pub use server_kind::ServerKind;
 pub use session::SessionContext;
@@ -107,8 +116,9 @@ pub(crate) fn client_implementation() -> uniji_protocol::initialize::Implementat
     mut_arg("backend", |arg| arg.value_name("ID|HOST").help(CLIENT_BACKEND_HELP).long_help(None)),
     version = VERSION,
     about = "Drive ACP agents from one terminal client",
-    after_help = "An agent driving this command line reads `uniji docs`: every verb, its \
-                  output and exit codes, and recipes, as Markdown."
+    after_help = "An agent driving this command line reads `uniji docs`: recipes, an index of \
+                  the verbs and the exit codes, as Markdown. `uniji docs <verb>` prints one \
+                  verb's arguments and output."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -125,20 +135,6 @@ struct Cli {
 
     #[command(flatten)]
     client: ConnectArgs,
-}
-
-/// Which Uniji every command acts on.
-#[derive(Args)]
-struct InstanceArgs {
-    /// Run in the named instance, whose data lives in `~/.uniji-<NAME>`.
-    /// Defaults to `UNIJI_INSTANCE`, else the default instance in `~/.uniji`.
-    #[arg(long, global = true, value_name = "NAME")]
-    instance: Option<String>,
-
-    /// Run in the instance whose data lives in this directory; wins over
-    /// `--instance` and `UNIJI_INSTANCE`.
-    #[arg(long, global = true, value_name = "DIR")]
-    data_dir: Option<PathBuf>,
 }
 
 const SETTINGS: &str = "settings";
@@ -184,7 +180,7 @@ pub struct Extras {
     pub daemon: Option<fn() -> DaemonExtras>,
     /// Verbs beside the core ones. A name a core verb already has is refused.
     pub commands: Vec<ExtraCommand>,
-    /// Server kinds beside `uniji` and `ssh`, which every build connects to.
+    /// Server kinds beside `uniji`, `ahp` and `ssh`, which every build connects to.
     pub kinds: Vec<server_kind::ServerKind>,
 }
 
@@ -250,14 +246,19 @@ fn offering(command: clap::Command, kinds: &[server_kind::ServerKind]) -> clap::
     })
 }
 
-/// Prints `uniji docs` as the public build, with no extras, prints it.
+/// Prints `uniji docs --all` as the public build, with no extras, prints it.
 ///
 /// # Errors
 ///
 /// When `out` cannot be written.
 pub fn public_reference(out: &mut impl std::io::Write) -> Result<()> {
     let kinds = server_kind::every(&[]);
-    reference::write(&command_with(&[], &kinds), &server_kind::names(&kinds), out)
+    reference::write(
+        &command_with(&[], &kinds),
+        &server_kind::names(&kinds),
+        reference::Part::All,
+        out,
+    )
 }
 
 /// Writes the completion script `uniji completions` prints for the public build.
@@ -338,15 +339,6 @@ impl Cli {
     }
 }
 
-impl InstanceArgs {
-    fn resolve(&self) -> Result<uniji_config::Instance> {
-        Ok(uniji_config::Instance::resolve(
-            self.instance.as_deref(),
-            self.data_dir.as_deref(),
-        )?)
-    }
-}
-
 #[derive(Subcommand)]
 enum Command {
     /// Run the daemon that spawns ACP agents and holds live sessions.
@@ -383,13 +375,25 @@ enum Command {
     /// otherwise exits naming `uniji-service install`.
     Connect,
 
+    /// (experimental) Serve an ACP v1 editor that starts its agent over stdio: it lists,
+    /// opens and prompts this instance's sessions, those of the servers it relays included.
+    ///
+    /// Plays the agent toward the editor and a client toward the daemon, and never starts
+    /// one: it waits for a launchd or systemd job when one runs this instance's daemon, and
+    /// otherwise exits naming `uniji-service install`. The MCP servers an editor names on
+    /// `session/new` or `session/load` are ignored, since the agent runs on the daemon's
+    /// host. Exits when the editor or the daemon closes; sessions and their turns run on.
+    Acp(acp::AcpArgs),
+
     /// The sessions the running daemon holds.
     #[command(subcommand, subcommand_required = true, arg_required_else_help = true)]
     Session(SessionAction),
 
-    /// Print this command line's reference as Markdown, for an agent that drives it:
-    /// every verb, its arguments, what its `--json` prints, the exit codes and recipes.
-    Docs,
+    /// Print this command line's reference as Markdown, for an agent that drives it.
+    ///
+    /// Bare, an overview: recipes, an index of the verbs and the exit codes. With a verb, its
+    /// arguments and what its `--json` prints; with a group such as `session`, each of its verbs.
+    Docs(reference::DocsArgs),
 
     /// Print the completion script for a shell.
     ///
@@ -419,7 +423,7 @@ enum Command {
 
     /// Declare the servers this machine's clients connect to, and keep their
     /// secrets.
-    Server(BackendArgs),
+    Server(backend::command::BackendArgs),
 
     /// (experimental) The MCP servers the daemon declares for every session, and
     /// the secrets their configuration names.
@@ -434,10 +438,19 @@ enum Command {
         stage: HostCmd,
     },
 
+    /// (experimental) Uniji's hook in agents' own configuration.
+    #[command(subcommand, subcommand_required = true, arg_required_else_help = true)]
+    Hooks(shim::HooksAction),
+
     /// The session tools the daemon hands each session; reads `UNIJI_SOCKET` and
     /// `UNIJI_SESSION_TOKEN`.
     #[command(hide = true)]
     SessionMcp,
+
+    /// What an agent's own hook runs, its payload on standard input. Asks the daemon of the
+    /// instance `--instance` or `--data-dir` names, else of `UNIJI_SOCKET`, else this instance's.
+    #[command(hide = true)]
+    Hook(shim::HookArgs),
 }
 
 const CLIENT_BACKEND_HELP: &str = "Connect to this server alone: the id of one the configuration \
@@ -459,9 +472,8 @@ enum SessionAction {
         /// or as the `STATE` column prints it.
         #[arg(long, value_name = "S", value_parser = session::state_parser())]
         state: Option<String>,
-        /// List archived sessions too.
-        #[arg(long)]
-        archived: bool,
+        #[command(flatten)]
+        archived: session::ArchivedArgs,
         #[command(flatten)]
         backend: BackendArg,
         #[command(flatten)]
@@ -690,6 +702,9 @@ enum AdapterAction {
         /// `initialize`.
         #[arg(long)]
         no_check: bool,
+        /// Do not run `uniji hooks install` for the agent.
+        #[arg(long)]
+        no_hooks: bool,
     },
     /// List the configured agents: the installed version, the latest, and how
     /// each is installed. Starts each one to ask its version.
@@ -702,67 +717,6 @@ enum AdapterAction {
         #[arg(value_name = "ID")]
         ids: Vec<String>,
     },
-}
-
-#[derive(Args)]
-struct BackendArgs {
-    #[command(subcommand)]
-    action: BackendAction,
-}
-
-#[derive(clap::Subcommand)]
-enum BackendAction {
-    /// Declare a server in the configuration file and keep its secret: from a
-    /// `uniji://server/add` link, from `--kind` and `--address`, or again for a
-    /// server already declared. A `uniji` link's code is traded for this
-    /// machine's device token, re-keying the device when it already has one.
-    /// An `ssh` server keeps no secret: one attended `ssh` settles the host key
-    /// and asks the host for `uniji --version`.
-    Add {
-        /// A `uniji://server/add` link, an `ssh://` address, or the id of a
-        /// server already declared.
-        #[arg(value_name = "LINK|ID", required_unless_present_all = ["kind", "address"])]
-        source: Option<String>,
-        /// What answers at `--address`, for a server no link describes.
-        #[arg(
-            long,
-            value_parser = kinds::parser(&[]),
-            conflicts_with = "source",
-            requires = "address"
-        )]
-        kind: Option<uniji_config::BackendKind>,
-        /// Where it answers, as `[servers.<id>] address` takes it.
-        #[arg(long, conflicts_with = "source", requires = "kind")]
-        address: Option<String>,
-        /// The id to declare it under; defaults to the address's host.
-        #[arg(long)]
-        id: Option<String>,
-        /// The name a client lists it under.
-        #[arg(long)]
-        name: Option<String>,
-        /// The login, for a server that signs in with a password.
-        #[arg(long)]
-        username: Option<String>,
-        /// The `uniji` binary on the host, for `ssh`, when a non-interactive
-        /// login's `PATH` does not find it.
-        #[arg(long)]
-        command: Option<String>,
-        /// Read the password or token from the first line of stdin instead of
-        /// asking on the terminal.
-        #[arg(long)]
-        password_stdin: bool,
-        /// Have this instance's daemon connect to it and serve its sessions beside its own.
-        /// Sets `relay = true` and keeps the credential in the daemon's `secrets.json`,
-        /// moving there the one a server already declared has. Not for `uniji` or `ssh`.
-        #[arg(long)]
-        relay: bool,
-    },
-    /// Print each server's id, kind, name, address, whether it is off, whether the
-    /// daemon relays it and whether it has a credential; never a secret.
-    List(JsonArg),
-    /// Delete a server's table and credential. The device stays paired on the
-    /// host until `uniji device revoke` there.
-    Remove { id: String },
 }
 
 #[derive(clap::Subcommand)]
@@ -829,9 +783,9 @@ struct RunArgs {
     #[arg(long, value_enum, default_value_t = OnPermission::Fail, conflicts_with = "detach")]
     on_permission: OnPermission,
 
-    /// Answer permission requests with the agent's allow-once option, or its
-    /// first allowing one, which may be allow-always, when it offers no
-    /// allow-once; the agent's questions are cancelled. A detached run refuses this.
+    /// Answer permission requests with the agent's allow-once option, never
+    /// allow-always: a request offering no allow-once fails the run unanswered.
+    /// The agent's questions are cancelled. A detached run refuses this.
     #[arg(long, conflicts_with_all = ["detach", "on_permission"])]
     dangerously_allow_all: bool,
 
@@ -1002,6 +956,7 @@ impl Server {
                 let translator = tui::Translator {
                     program: translator::program(),
                     data_dir: instance.data_dir().to_path_buf(),
+                    open_within: None,
                 };
                 let dial = tui::connectors(&translator, &[server_kind::ServerKind::ssh()])
                     .dial((**declared).clone(), client_implementation());
@@ -1071,13 +1026,6 @@ impl DaemonArgs {
     }
 }
 
-fn listen_addr(config: &uniji_config::UserConfig) -> Result<Option<SocketAddr>> {
-    if config.listener.address.is_none() {
-        return Ok(None);
-    }
-    Ok(config.listener_address(&config::config_file()?)?)
-}
-
 /// Resolves `--listen` to an address to bind, by the rule `listener.address` follows.
 ///
 /// # Errors
@@ -1086,14 +1034,6 @@ fn listen_addr(config: &uniji_config::UserConfig) -> Result<Option<SocketAddr>> 
 pub fn parse_listen_addr(value: &str) -> Result<SocketAddr> {
     uniji_config::parse_listener_address(value)
         .map_err(|detail| anyhow::anyhow!("parsing --listen: {detail}"))
-}
-
-/// `RUST_LOG`, or warnings and errors when it is unset: the services run under
-/// launchd, where nobody sets it.
-pub fn log_filter() -> tracing_subscriber::EnvFilter {
-    tracing_subscriber::EnvFilter::builder()
-        .with_default_directive(tracing_subscriber::filter::LevelFilter::WARN.into())
-        .from_env_lossy()
 }
 
 /// Exits 2 on a missing variable: the agent started this, and its log is where
@@ -1121,12 +1061,14 @@ async fn serve_daemon(
     adapter_env: uniji_daemon::adapter_env::AdapterEnv,
     roots: uniji_daemon::browse::Roots,
     worktrees: uniji_config::Worktrees,
+    hooks: Vec<uniji_config::Hook>,
+    agent_plugins: uniji_daemon::agent_plugins::AgentPlugins,
     instance: uniji_config::Instance,
     listen_addr: Option<SocketAddr>,
     tools_off: std::collections::BTreeSet<String>,
     declared_setup: uniji_daemon::declared_setup::DeclaredSetup,
     opentunnel: uniji_config::OpenTunnel,
-    relays: uniji_client::hub::Relays,
+    relays: uniji_daemon::hub::Relaying,
     reread: uniji_daemon::agent_reload::Reread,
 ) -> Result<()> {
     let DaemonExtras {
@@ -1144,6 +1086,8 @@ async fn serve_daemon(
         adapter_env,
         roots,
         worktrees,
+        hooks,
+        agent_plugins,
         instance,
         listen_addr,
         extensions,
@@ -1175,32 +1119,26 @@ async fn run_daemon(
     daemon: DaemonExtras,
     kinds: &[server_kind::ServerKind],
 ) -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(log_filter())
-        .with_writer(std::io::stderr)
-        .init();
+    start_logging();
 
     // Loaded once: a second load could read a different file than the adapters came from.
-    let config = uniji_config::layers::Layered::load(&args.settings()?)?.config;
+    let config = server_kind::load_settled(&args.settings()?, &instance, kinds)?;
     // Resolved before anything consumes `args` or the daemon sets up, so a bad `--agent`,
     // root or `--listen` fails before a session list is restored or a socket opens.
     let specs = args.adapter_specs(&config)?;
     let reread = rereading(&args)?;
     uniji_daemon::warn_if_none_declared(&specs, &config);
     let roots = uniji_daemon::browse::Roots::resolve(&config.files.roots, &instance)?;
-    let listen_addr = listen_addr(&config)?;
+    let listen_addr = config::listen_addr(&config)?;
     uniji_daemon::redact_adapter_stderr(config.redaction.adapter_stderr);
     let declared_setup =
         uniji_daemon::declared_setup::DeclaredSetup::from_config(&config, &instance.secrets());
     let translator = tui::Translator {
         program: translator::program(),
         data_dir: instance.data_dir().to_path_buf(),
+        open_within: Some(uniji_client::hub::RELAYED_OPEN_WITHIN),
     };
-    let relays = uniji_client::hub::Relays::read(
-        std::sync::Arc::new(tui::connectors(&translator, kinds)),
-        &config.backends,
-        &instance.secrets(),
-    );
+    let relays = relaying::relaying(&config, &instance, &translator, kinds, args.settings()?);
 
     serve_daemon(
         daemon,
@@ -1211,6 +1149,8 @@ async fn run_daemon(
         ),
         roots,
         config.worktrees.clone(),
+        config.hooks.clone(),
+        uniji_daemon::agent_plugins::AgentPlugins::configured(&config.plugins),
         instance,
         listen_addr,
         config.tools_off(),
@@ -1269,6 +1209,7 @@ fn run_adapter(action: AdapterAction, instance: &uniji_config::Instance) -> Resu
         on_path: &uniji_daemon::preflight::resolve_program,
         check: &initialize_adapter,
         reload: &|| adapter::reload::running_daemon(instance),
+        install_hooks: &shim::install_for,
     };
     match action {
         AdapterAction::List(output) => adapter::list(
@@ -1282,6 +1223,7 @@ fn run_adapter(action: AdapterAction, instance: &uniji_config::Instance) -> Resu
             command,
             replace,
             no_check,
+            no_hooks,
         } => adapter::add(
             &adapter::fetch_registry(&fetch)?,
             &adapter::AddRequest {
@@ -1289,6 +1231,7 @@ fn run_adapter(action: AdapterAction, instance: &uniji_config::Instance) -> Resu
                 command: command.as_deref(),
                 replace,
                 no_check,
+                no_hooks,
             },
             &ctx,
             out,
@@ -1350,6 +1293,7 @@ async fn run_ephemeral(
             config.forcing_prompt_suggestions(),
         ),
         semver::Version::parse(env!("CARGO_PKG_VERSION"))?,
+        config.hooks,
     )?;
     print_on_core(core, &wanted.client, request, out, seen).await
 }
@@ -1547,7 +1491,8 @@ async fn run_session_with(
                 agent,
                 cwd,
                 state,
-                archived,
+                archived: archived.archived,
+                limit: Some(archived.limit as usize),
             };
             match backend.server(instance)? {
                 Server::Local => session::list(socket, &filters, output.json, out).await,
@@ -1603,7 +1548,9 @@ async fn run_session_with(
             let title = words.pop().unwrap_or_default();
             session::rename(socket, &words.pop().into(), env, &title).await
         }
-        SessionAction::Archive { id, .. } => session::archive(socket, &id.into(), env).await,
+        SessionAction::Archive { id, .. } => {
+            session::archive(socket, &id.into(), env, &mut tokio::io::stderr()).await
+        }
         SessionAction::Send {
             id, prompt, steer, ..
         } => {
@@ -1626,11 +1573,12 @@ async fn run_client(
     instance: uniji_config::Instance,
     kinds: &[server_kind::ServerKind],
 ) -> Result<()> {
-    let config = uniji_config::layers::Layered::load(&[])?.config;
+    let config = server_kind::load_settled(&[], &instance, kinds)?;
     let flag = connect.backend.backend.as_deref();
     let translator = tui::Translator {
         program: translator::program(),
         data_dir: instance.data_dir().to_path_buf(),
+        open_within: None,
     };
     let credentials = instance.credentials();
     if let Some(named) = flag {
@@ -1641,6 +1589,11 @@ async fn run_client(
         let reaching = tui::reach(server, connectors, &client, declared);
         return uniji_tui::run(reaching, &config.terminal, &mut tui::keep_list).await;
     }
+    let config = if discover::offer_at_launch(&config, &instance, kinds).await {
+        server_kind::load_settled(&[], &instance, kinds)?
+    } else {
+        config
+    };
     let backends = tui::backends(&config, &credentials, &translator, kinds)?;
     let wanted = uniji_client::daemon::Wanted::configured(client_implementation())?;
     let reaching = uniji_tui::Client::reaching(&instance, &wanted, backends);
@@ -1703,20 +1656,21 @@ where
         Some(Command::Connect) => {
             connect::splice(&instance()?, connect::detached_stdin(), tokio::io::stdout()).await
         }
-        Some(Command::Docs) => reference::write(
-            &command_with(&extras.commands, &kinds),
-            &server_kind::names(&kinds),
-            &mut std::io::stdout().lock(),
-        ),
-        Some(Command::Completions { shell }) => generate::completions(
-            command_with(&extras.commands, &kinds),
-            shell,
-            &mut std::io::stdout().lock(),
-        ),
-        Some(Command::Man) => generate::man_page(
-            command_with(&extras.commands, &kinds),
-            &mut std::io::stdout().lock(),
-        ),
+        Some(Command::Acp(args)) => acp::run(args, &instance()?).await,
+        Some(Command::Docs(args)) => exit::printed(|out| {
+            reference::write(
+                &command_with(&extras.commands, &kinds),
+                &server_kind::names(&kinds),
+                args.part(),
+                out,
+            )
+        }),
+        Some(Command::Completions { shell }) => exit::printed(|out| {
+            generate::completions(command_with(&extras.commands, &kinds), shell, out)
+        }),
+        Some(Command::Man) => {
+            exit::printed(|out| generate::man_page(command_with(&extras.commands, &kinds), out))
+        }
         Some(Command::Device(action)) => {
             pair::run_device(action, &pair::devices_path(&instance()?)?)
         }
@@ -1735,6 +1689,11 @@ where
         }
         Some(Command::Tool(action)) => tool::run(action, &instance()?).await,
         Some(Command::SessionMcp) => serve_session_tools().await,
+        Some(Command::Hooks(action)) => shim::run(action, &mut std::io::stdout().lock()),
+        Some(Command::Hook(args)) => {
+            let socket = cli.instance.socket()?;
+            Box::pin(shim::relay(args, &socket)).await
+        }
         Some(Command::AgentHost { stage }) => match stage {
             HostCmd::Launch(args) => {
                 uniji_adapter_host::run(uniji_adapter_host::HostStage::Launch(args.into())).await
@@ -2056,7 +2015,8 @@ mod tests {
         );
     }
 
-    /// Only `uniji daemon` declares agents, and only `uniji run` and `session` select one.
+    /// Only `uniji daemon` declares agents, and only `uniji run` and `session` select one;
+    /// `uniji hook` says which agent runs it.
     #[test]
     fn only_the_daemon_declares_and_only_run_selects() {
         fn longs_by_command(command: &clap::Command, path: &str, out: &mut Vec<(String, String)>) {
@@ -2089,8 +2049,10 @@ mod tests {
             [
                 "uniji daemon",
                 "uniji run",
+                "uniji acp",
                 "uniji session list",
-                "uniji session start"
+                "uniji session start",
+                "uniji hook"
             ]
         );
         assert_eq!(owners("agent-cmd"), [] as [&str; 0]);
@@ -2192,7 +2154,7 @@ mod tests {
                 ..Default::default()
             },
         )?;
-        listen_addr(&layered.config)
+        config::listen_addr(&layered.config)
     }
 
     #[test]
@@ -2659,7 +2621,7 @@ mod tests {
         )
         .expect("resolves");
         assert_eq!(
-            listen_addr(&layered.config).expect("reads"),
+            config::listen_addr(&layered.config).expect("reads"),
             Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 9000)))
         );
         let changed = layered.changed();

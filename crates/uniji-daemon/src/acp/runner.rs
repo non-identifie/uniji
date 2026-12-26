@@ -13,6 +13,7 @@ use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent, ByteStreams, Client, ConnectTo, LineDirection,
 };
+use agent_client_protocol_conductor::ConductorImpl;
 use anyhow::{Context, Result, anyhow};
 use futures::future::BoxFuture;
 use tokio::sync::mpsc;
@@ -53,20 +54,21 @@ pub fn command_runners(
     socket: &Path,
     spawn: &AdapterSpawn,
 ) -> Vec<(String, AdapterRunner)> {
+    let runner_for = runner_by_name(env.clone(), socket.to_path_buf(), spawn.clone());
     specs
         .iter()
-        .map(|spec| {
-            (
-                spec.name.clone(),
-                runner_with_env(
-                    None,
-                    env.of(&spec.name),
-                    socket.to_path_buf(),
-                    spawn.clone(),
-                ),
-            )
-        })
+        .map(|spec| (spec.name.clone(), runner_for(&spec.name)))
         .collect()
+}
+
+/// [`command_runners`]' runner for any adapter, by its name.
+#[must_use]
+pub fn runner_by_name(
+    env: AdapterEnv,
+    socket: PathBuf,
+    spawn: AdapterSpawn,
+) -> crate::agent_reload::Runners {
+    Arc::new(move |name: &str| runner_with_env(None, env.of(name), socket.clone(), spawn.clone()))
 }
 
 fn runner_with_env(
@@ -157,22 +159,29 @@ async fn run_hosted(
     ]);
     let redact = |text: &str| crate::redact::redactor().redact(text);
     let stream = launch_host(program, &paths, &parts, &env, idle_timeout, redact).await?;
-    run_on_host(ctx, stream, &paths.socket).await
+    run_on_host(ctx, stream, &paths.socket, 0).await
 }
 
-/// Drives a connection to a host that outlived the daemon that started it.
+/// Drives a connection to a host that outlived the daemon that started it, whose
+/// attach reply put its acknowledgement `floor`.
 pub(crate) async fn run_attached(
     ctx: AdapterCtx,
     stream: tokio::net::UnixStream,
     socket: PathBuf,
+    floor: u64,
 ) -> Result<()> {
-    run_on_host(ctx, stream, &socket).await
+    run_on_host(ctx, stream, &socket, floor).await
 }
 
 /// The connection ending while this daemon lives is not a restart, so the
 /// host is stopped rather than left to idle out beside a respawned adapter.
-async fn run_on_host(ctx: AdapterCtx, stream: tokio::net::UnixStream, socket: &Path) -> Result<()> {
-    let (result, exit) = run_host_connection(ctx, stream, socket).await;
+async fn run_on_host(
+    ctx: AdapterCtx,
+    stream: tokio::net::UnixStream,
+    socket: &Path,
+    floor: u64,
+) -> Result<()> {
+    let (result, exit) = run_host_connection(ctx, stream, socket, floor).await;
     let last_lines = stop_host_taking_log(socket);
     let exit = AdapterExit::new(result.err().as_ref(), exit, &last_lines);
     Err(exit.into())
@@ -184,9 +193,10 @@ pub(crate) async fn run_host_connection(
     ctx: AdapterCtx,
     stream: tokio::net::UnixStream,
     socket: &Path,
+    floor: u64,
 ) -> (Result<()>, Option<HostExit>) {
     let (read, write) = stream.into_split();
-    let acks = HostAcks::new(socket.to_path_buf());
+    let acks = HostAcks::resuming(socket.to_path_buf(), floor);
     let agent = ByteStreams::new(write.compat_write(), acks.watching(read).compat());
     let state = ctx.state.clone();
     state
@@ -269,21 +279,30 @@ pub(crate) fn agent_config(mut parts: Vec<String>) -> Result<AcpAgentConfig> {
 /// # Errors
 ///
 /// The connection failed to initialize, or ended with an error.
-pub async fn run_agent_connection<A>(
+pub async fn run_agent_connection(
     adapter: String,
     generation: u64,
-    agent: A,
+    agent: impl ConnectTo<Client> + 'static,
     trace: TraceLog,
+    cmd_rx: mpsc::UnboundedReceiver<DaemonCommand>,
+    state: Arc<SharedState>,
+    ready: ReadySignal,
+) -> Result<()> {
+    // Built per connection so every adapter gets its own proxy chain, not only the first.
+    let chain = agent_chain(agent, trace);
+    drive_connection(adapter, generation, chain, cmd_rx, state, ready).await
+}
+
+/// Not generic over the agent: the handlers' types would hold its type, and each
+/// agent would compile the whole connection again.
+async fn drive_connection(
+    adapter: String,
+    generation: u64,
+    chain: ConductorImpl<Agent>,
     mut cmd_rx: mpsc::UnboundedReceiver<DaemonCommand>,
     state: Arc<SharedState>,
     ready: ReadySignal,
-) -> Result<()>
-where
-    A: ConnectTo<Client> + 'static,
-{
-    // Built per connection so every adapter gets its own proxy chain, not only the first.
-    let chain = agent_chain(agent, trace);
-
+) -> Result<()> {
     // Cloned for the permission handler before `connect_with` takes the
     // originals: the handler runs per request, for the life of the connection.
     let (asking_state, asking_adapter) = (state.clone(), adapter.clone());

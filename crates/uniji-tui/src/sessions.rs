@@ -547,7 +547,7 @@ impl Walk {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use serde_json::{Value, json};
     use uniji_client::merge::SessionKey;
 
@@ -555,7 +555,7 @@ mod tests {
 
     const NOW: u64 = 1_800_000_000_000;
 
-    fn row(id: &str, meta: &Value) -> MergedSession {
+    pub(crate) fn row(id: &str, meta: &Value) -> MergedSession {
         row_on("local", id, None, meta)
     }
 

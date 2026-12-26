@@ -1,11 +1,11 @@
 //! The archive tool as the daemon serves it: a turn really held open, so "armed
 //! during the turn" and "archived at its end" are staged rather than raced.
-//! The daemon hooks design § Arming
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+use crate::support::started;
 use serde_json::Value;
 use uniji_daemon::ipc::{handle_daemon_request, handle_request};
 use uniji_daemon::proxy::TraceLog;
@@ -20,13 +20,14 @@ use uniji_protocol::daemon::DaemonRequest;
 use uniji_protocol::daemon::{ArchiveSelfOutcome, ArchiveSelfRequest, ArchiveSelfResponse};
 use uniji_protocol::{
     RpcError,
+    event::Event,
     prompt::{
         CancelSessionNotification, ContentBlock, ImageContent, PromptRequest, PromptRequestExt,
     },
     request::ClientRequest,
     session::{
-        ArchiveSessionRequest, ListSessionsRequest, ListSessionsResponse, NewSessionRequest,
-        NewSessionResponse, SessionId, SessionInfo,
+        ArchiveSessionRequest, DisarmArchiveRequest, ListSessionsRequest, ListSessionsResponse,
+        PendingArchive, SessionInfo,
     },
 };
 
@@ -34,23 +35,6 @@ const SOON: Duration = Duration::from_secs(5);
 
 async fn call(state: &Arc<SharedState>, request: ClientRequest) -> Result<Value, RpcError> {
     handle_request(request, state).await
-}
-
-async fn started(state: &Arc<SharedState>) -> (SessionId, String) {
-    let created = call(
-        state,
-        ClientRequest::NewSession(NewSessionRequest::default()),
-    )
-    .await
-    .expect("starts");
-    let session_id = serde_json::from_value::<NewSessionResponse>(created)
-        .expect("decodes")
-        .session_id
-        .to_string();
-    let tokens = state.extensions.session_tokens();
-    let token = tokens.mint().expect("mints");
-    tokens.bind(&token, session_id.clone());
-    (session_id, token)
 }
 
 async fn prompt(state: &Arc<SharedState>, session_id: &str, text: &str) {
@@ -68,9 +52,22 @@ async fn prompt(state: &Arc<SharedState>, session_id: &str, text: &str) {
 /// A prompt behind a running turn is answered only when handed over, so nothing
 /// can wait on it here.
 async fn queue_prompt(state: &Arc<SharedState>, session_id: &str, text: &str) {
-    let (state, session_id, text) = (state.clone(), session_id.to_string(), text.to_string());
-    tokio::spawn(async move { prompt(&state, &session_id, &text).await });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let ahead = accepted_turns(state, session_id).await;
+    let (queuing, session, text) = (state.clone(), session_id.to_string(), text.to_string());
+    tokio::spawn(async move { prompt(&queuing, &session, &text).await });
+    tokio::time::timeout(SOON, async {
+        while accepted_turns(state, session_id).await == ahead {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the queued prompt is admitted");
+}
+
+async fn accepted_turns(state: &Arc<SharedState>, session_id: &str) -> usize {
+    let sessions = state.sessions.lock().await;
+    let turn = sessions[session_id].turn.as_ref();
+    turn.expect("a bound session").accepted_turns()
 }
 
 async fn arm(state: &Arc<SharedState>, token: &str) -> Result<ArchiveSelfResponse, RpcError> {
@@ -86,6 +83,8 @@ async fn archive_naming(
         DaemonRequest::ArchiveSelf(ArchiveSelfRequest {
             token: token.to_string(),
             session_id: session_id.map(str::to_string),
+            note: None,
+            force: None,
         }),
         state,
     )
@@ -117,7 +116,7 @@ async fn is_armed(state: &Arc<SharedState>, session_id: &str) -> bool {
         .lock()
         .await
         .get(session_id)
-        .is_some_and(|entry| entry.archive_armed)
+        .is_some_and(uniji_daemon::state::SessionEntry::is_archive_armed)
 }
 
 async fn until_disarmed(state: &Arc<SharedState>, session_id: &str) {
@@ -252,6 +251,89 @@ async fn a_cancel_disarms() {
 
     assert!(!is_armed(&state, &session_id).await);
     stays_open(&state, &session_id).await;
+}
+
+async fn keep(state: &Arc<SharedState>, session_id: &str) -> Result<Value, RpcError> {
+    let params = DisarmArchiveRequest {
+        session_id: session_id.to_string(),
+    };
+    call(state, ClientRequest::DisarmArchive(params)).await
+}
+
+#[tokio::test]
+async fn an_armed_row_says_so_and_a_person_keeping_it_lets_the_turn_run_on() {
+    let gate = Gate::closed();
+    let state = held(&gate);
+    let (session_id, token) = started(&state).await;
+    prompt(&state, &session_id, "work").await;
+    arm(&state, &token).await.expect("arms");
+    let armed = summary(&state, &session_id).await;
+    assert_eq!(armed.uniji.pending_archive, Some(PendingArchive::Armed));
+
+    let answer = keep(&state, &session_id).await.expect("keeps");
+
+    assert_eq!(answer, serde_json::json!({}));
+    let kept = summary(&state, &session_id).await;
+    assert_eq!(kept.uniji.pending_archive, None);
+    assert!(is_running(&kept), "{kept:?}");
+    gate.open();
+    stays_open(&state, &session_id).await;
+}
+
+#[tokio::test]
+async fn keeping_a_session_that_is_not_armed_changes_nothing() {
+    let state = idle();
+    let (session_id, _token) = started(&state).await;
+    let before = summary(&state, &session_id).await;
+
+    let answer = keep(&state, &session_id).await.expect("answers");
+
+    assert_eq!(answer, serde_json::json!({}));
+    assert_eq!(summary(&state, &session_id).await, before);
+    let unknown = keep(&state, "claude:1:nobody").await.expect_err("unknown");
+    assert_eq!(unknown.code, RpcError::unknown_session("x").code);
+}
+
+/// Every change to the row's archive reaches a client that only listens.
+#[tokio::test]
+async fn arming_and_keeping_are_each_published() {
+    let gate = Gate::closed();
+    let (state, mut events) = harness(vec![(
+        "claude".to_string(),
+        steering_stub_runner(
+            "acp",
+            Some(gate.clone()),
+            SteerLog::answering(SteerAnswer::Injected),
+            PromptLog::new(),
+        ),
+    )]);
+    let (session_id, token) = started(&state).await;
+    prompt(&state, &session_id, "work").await;
+    let mut published = async || {
+        let mut last = None;
+        while let Ok(sent) = events.try_recv() {
+            if let Event::SessionChanged(changed) = sent.event {
+                last = Some(changed.session.uniji.pending_archive);
+            }
+        }
+        last
+    };
+    published().await;
+
+    arm(&state, &token).await.expect("arms");
+    assert_eq!(published().await, Some(Some(PendingArchive::Armed)));
+
+    keep(&state, &session_id).await.expect("keeps");
+    assert_eq!(published().await, Some(None));
+
+    arm(&state, &token).await.expect("arms");
+    published().await;
+    let steer = PromptRequest::text(session_id.clone(), "and run the tests").steering();
+    call(&state, ClientRequest::Prompt(steer))
+        .await
+        .expect("steers");
+    assert_eq!(published().await, Some(None));
+    gate.open();
 }
 
 #[tokio::test]
@@ -568,7 +650,7 @@ async fn an_arm_survives_a_restart() {
 
     let (restored, _unsettled) = restore_unsettled(dir.path()).await;
 
-    assert!(restored.sessions[&session_id].archive_armed);
+    assert!(restored.sessions[&session_id].is_archive_armed());
     gate.open();
 }
 
@@ -588,6 +670,25 @@ async fn a_disarm_survives_a_restart() {
 
     let (restored, _unsettled) = restore_unsettled(dir.path()).await;
 
-    assert!(!restored.sessions[&session_id].archive_armed);
+    assert!(!restored.sessions[&session_id].is_archive_armed());
+    gate.open();
+}
+
+#[tokio::test]
+async fn a_person_keeping_a_session_survives_a_restart() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let gate = Gate::closed();
+    let session_id = {
+        let state = held_at(dir.path(), &gate);
+        let (session_id, token) = started(&state).await;
+        prompt(&state, &session_id, "work").await;
+        arm(&state, &token).await.expect("arms");
+        keep(&state, &session_id).await.expect("keeps");
+        session_id
+    };
+
+    let (restored, _unsettled) = restore_unsettled(dir.path()).await;
+
+    assert!(!restored.sessions[&session_id].is_archive_armed());
     gate.open();
 }

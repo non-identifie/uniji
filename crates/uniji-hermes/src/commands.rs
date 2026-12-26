@@ -77,15 +77,15 @@ impl Catalog {
     }
 }
 
-/// `/name args` as `command.dispatch`'s `name` and `arg`, `None` when there are no arguments.
+/// `/name args` as `command.dispatch`'s `name` and `arg`, which is empty rather than absent
+/// because Hermes' session owner refuses a null one as `invalid_params`.
 #[must_use]
-pub(crate) fn split(command: &str) -> (&str, Option<&str>) {
+pub(crate) fn split(command: &str) -> (&str, &str) {
     let command = command.strip_prefix('/').unwrap_or(command);
-    match command.split_once(char::is_whitespace) {
-        Some((name, arg)) if !arg.trim().is_empty() => (name, Some(arg.trim())),
-        Some((name, _)) => (name, None),
-        None => (command, None),
-    }
+    let (name, arg) = command
+        .split_once(char::is_whitespace)
+        .unwrap_or((command, ""));
+    (name, arg.trim())
 }
 
 /// `command.dispatch`'s refusal of a name that is no quick, plugin, bundle or skill command,
@@ -234,9 +234,9 @@ mod tests {
 
     #[test]
     fn a_command_splits_into_dispatch_s_name_and_arg() {
-        assert_eq!(split("/work fix the leak "), ("work", Some("fix the leak")));
-        assert_eq!(split("/work"), ("work", None));
-        assert_eq!(split("/work   "), ("work", None));
+        assert_eq!(split("/work fix the leak "), ("work", "fix the leak"));
+        assert_eq!(split("/work"), ("work", ""));
+        assert_eq!(split("/work   "), ("work", ""));
     }
 
     #[test]

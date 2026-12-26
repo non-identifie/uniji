@@ -8,12 +8,14 @@ use uniji_protocol::initialize::AgentCapabilitiesExt;
 use uniji_protocol::initialize::CapabilitiesExt;
 use uniji_protocol::initialize::InitializeRequestExt;
 
+use uniji_protocol::envelope::{RpcError, error_code};
 use uniji_protocol::initialize::{
     AgentCapabilities, Implementation, InitializeRequest, InitializeResponse, MarkKind,
     SessionCapabilitiesExt,
 };
 use uniji_protocol::meta::key;
-use uniji_protocol::session::{ListSessionsRequest, ListSessionsResponse};
+use uniji_protocol::prompt::PromptCapabilities;
+use uniji_protocol::session::{ListSessionsRequest, ListSessionsResponse, ResumeSessionRequest};
 
 /// The capability key review advertises under. Review is linked above this crate,
 /// so the crate repeats the key to read it.
@@ -38,13 +40,29 @@ pub trait Advertises: Sync {
     fn sessions(&self) -> impl Future<Output = Result<ListSessionsResponse, String>> + Send;
     /// The transcript entry kinds the translator emits, which no capability announces.
     fn entry_kinds(&self) -> &'static [&'static str];
+    /// Whether `session/resume` is served, which no capability announces: a session's updates
+    /// reach only the connections it was resumed on.
+    ///
+    /// # Errors
+    ///
+    /// When the request cannot be sent or its reply read.
+    fn follows(&self) -> impl Future<Output = Result<bool, String>> + Send;
 }
+
+/// Whether a `session/resume` answered `reply`: refusing an unknown session is serving it.
+#[must_use]
+pub fn resume_served(reply: &Result<serde_json::Value, RpcError>) -> bool {
+    !matches!(reply, Err(error) if error.code == error_code::METHOD_NOT_FOUND)
+}
+
+/// The session a [`Advertises::follows`] probe resumes, which no backend lists.
+pub const UNKNOWN_SESSION: &str = "features-probe-unknown-session";
 
 impl<B: Backend> Advertises for B {
     async fn capabilities(&self) -> Result<AgentCapabilities, String> {
         let params = InitializeRequest::uniji_client(Implementation::new("features", "0"));
         let params = serde_json::to_value(params).map_err(|error| error.to_string())?;
-        let result = crate::serve::handshake(self, params)
+        let result = crate::serve::handshake(self, &crate::serve::Origin::default(), params)
             .await
             .map_err(|error| error.to_string())?;
         let result: InitializeResponse =
@@ -63,27 +81,47 @@ impl<B: Backend> Advertises for B {
     fn entry_kinds(&self) -> &'static [&'static str] {
         Backend::entry_kinds(self)
     }
+
+    async fn follows(&self) -> Result<bool, String> {
+        let probe = ResumeSessionRequest {
+            session_id: UNKNOWN_SESSION.into(),
+            replay_from: None,
+            config_options: Vec::new(),
+            system_prompt: None,
+            mcp_servers: None,
+            additional_directories: None,
+        };
+        Ok(resume_served(&Box::pin(self.resume(probe)).await))
+    }
 }
 
 const KEYS: &[&str] = &[
     "prompt.image",
+    "prompt.audio",
+    "prompt.embeddedContext",
     "prompt.skill",
     "turn.cancel",
     "turn.steer",
     "turn.rewind",
     "turn.fork",
     "session.options",
+    "session.follow",
     "session.delete",
     "session.archive",
     "session.worktree",
     "session.pin",
     "session.park",
+    "session.dismissAttention",
+    "session.disarmArchive",
     "session.startKey",
+    "session.generateTitle",
     "session.page",
     "session.mcp",
     "session.additionalDirectories",
+    "session.systemPrompt",
     "entry/agent_thought",
     "entry/plan_update",
+    "entry/compaction_update",
     "entry/terminal_update",
     "entry/_sh.uniji/elicitation",
     "upload",
@@ -241,6 +279,15 @@ fn cells(row: &str) -> Vec<&str> {
         .collect()
 }
 
+fn prompt_rows(prompt: &PromptCapabilities) -> [(&'static str, bool); 4] {
+    [
+        ("prompt.image", prompt.image.is_some()),
+        ("prompt.audio", prompt.audio.is_some()),
+        ("prompt.embeddedContext", prompt.embedded_context.is_some()),
+        ("prompt.skill", prompt.skill.is_some()),
+    ]
+}
+
 async fn advertised<A: Advertises>(translator: &A) -> Result<BTreeSet<String>, String> {
     let mut advertised = BTreeSet::new();
     let mut read = |key: &str, served: bool| {
@@ -266,7 +313,10 @@ async fn advertised<A: Advertises>(translator: &A) -> Result<BTreeSet<String>, S
         ("worktree", session.worktree()),
         ("pin", marks.contains(&MarkKind::Pinned)),
         ("park", marks.contains(&MarkKind::Parked)),
+        ("dismissAttention", session.attention()),
+        ("disarmArchive", session.pending_archive()),
         ("startKey", session.start_key()),
+        ("generateTitle", session.generate_title()),
         ("page", session.page()),
         ("options", session.options.is_some()),
         ("mcp", session.mcp.is_some()),
@@ -274,13 +324,16 @@ async fn advertised<A: Advertises>(translator: &A) -> Result<BTreeSet<String>, S
             "additionalDirectories",
             session.additional_directories.is_some(),
         ),
+        ("systemPrompt", session.system_prompt.is_some()),
     ] {
         read(&format!("session.{field}"), served);
     }
+    read("session.follow", translator.follows().await?);
     let kinds = translator.entry_kinds();
     for kind in [
         "agent_thought",
         "plan_update",
+        "compaction_update",
         "terminal_update",
         "_sh.uniji/elicitation",
     ] {
@@ -292,8 +345,9 @@ async fn advertised<A: Advertises>(translator: &A) -> Result<BTreeSet<String>, S
     read("auth", declared(key::AUTH));
 
     if let Some(prompt) = capabilities.session_capabilities().prompt {
-        read("prompt.image", prompt.image.is_some());
-        read("prompt.skill", prompt.skill.is_some());
+        for (key, granted) in prompt_rows(&prompt) {
+            read(key, granted);
+        }
     }
     let listed = translator.sessions().await?;
     if listed.sessions.is_empty() {
@@ -306,14 +360,9 @@ async fn advertised<A: Advertises>(translator: &A) -> Result<BTreeSet<String>, S
         read("turn.rewind", turn.rewind.is_some());
         read("turn.fork", turn.fork.is_some());
         if session.status().is_bound() {
-            read(
-                "prompt.image",
-                session.uniji.prompt_capabilities.image.is_some(),
-            );
-            read(
-                "prompt.skill",
-                session.uniji.prompt_capabilities.skill.is_some(),
-            );
+            for (key, granted) in prompt_rows(&session.uniji.prompt_capabilities) {
+                read(key, granted);
+            }
         }
     }
     Ok(advertised)

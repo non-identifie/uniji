@@ -9,6 +9,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
 use crate::backend::Backend;
+use crate::credential::CleartextCredential;
 use crate::serve::{self, EVENT_BACKLOG};
 use crate::transport::{ByteLines, LineSink, LineStream};
 
@@ -52,6 +53,9 @@ pub enum OpenError {
     /// The backend runs a version older than this build serves.
     #[error(transparent)]
     TooOld(TooOld),
+    /// This side would not send its credential in cleartext, so only another address opens it.
+    #[error(transparent)]
+    Cleartext(CleartextCredential),
     /// Anything else, with its message.
     #[error("{0}")]
     Failed(String),
@@ -92,6 +96,9 @@ impl From<anyhow::Error> for OpenError {
         }
         if let Some(too_old) = error.downcast_ref::<TooOld>() {
             return Self::TooOld(too_old.clone());
+        }
+        if let Some(cleartext) = error.downcast_ref::<CleartextCredential>() {
+            return Self::Cleartext(cleartext.clone());
         }
         Self::Failed(format!("{error:#}"))
     }

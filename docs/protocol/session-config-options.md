@@ -193,6 +193,7 @@ and the result is ACP's: the session's **whole** option set after the change.
 | `configId` | params | string | required | |
 | `type` | params | string | required | `id` for a select, `boolean`, or an unknown shape's own |
 | `value` | params | any | required | |
+| `_meta["sh.uniji/sessionSetConfigOption"]` | params | object | every member absent | [below](#a-set-the-agent-holds) |
 | `configOptions` | result | array of `SessionConfigOption` | required | |
 
 Uniji adds these rules:
@@ -220,6 +221,7 @@ Errors:
 | --- | --- |
 | `sessionId` is not in the session list | `RESOURCE_NOT_FOUND` (-32002) |
 | No agent could be bound: the server no longer declares it, or it cannot start | `AGENT_UNAVAILABLE` (-31004), reason `notConfigured` or `cannotRun` |
+| The agent bound would run none of the hooks the server holds its tool calls to | `AGENT_UNAVAILABLE` (-31004), reason `hooksNotLoaded` |
 | The agent's connection closed before it answered | `AGENT_UNAVAILABLE` (-31004), reason `unreachable` |
 | The agent needs a login | `AUTH_REQUIRED` (-32000), relayed |
 | The agent refuses the set | `INVALID_PARAMS` (-32602), reason `optionRefused` |
@@ -235,6 +237,39 @@ A client MAY set an option of an [unknown shape](#unknown-shapes) that it
 understands, with the `type` that shape takes, which ACP's request carries as
 a custom value. A server relays `type` and `value` without inspecting them,
 whatever JSON type `value` has. An agent that cannot take it refuses the set.
+
+### A set the agent holds
+
+An agent may take a value only once a person has confirmed it: a model that
+costs more, or one that re-reads a long session uncached. The server refuses
+the set as `optionRefused`, with the agent's words in `detail` and a `confirm`
+beside it:
+
+```json
+{ "code": -32602, "message": "…",
+  "data": { "reason": "optionRefused", "detail": "This session holds ~144,307 tokens…",
+            "confirm": "9f2c" } }
+```
+
+A client that has shown `detail` to a person, and had their yes, sends the same
+set again with that `confirm`:
+
+```json
+{ "jsonrpc": "2.0", "id": 2, "method": "session/set_config_option",
+  "params": { "sessionId": "s1", "configId": "model", "type": "id", "value": "large",
+              "_meta": { "sh.uniji/sessionSetConfigOption": { "confirm": "9f2c" } } } }
+```
+
+| `sh.uniji/sessionSetConfigOption` | Type | Default | Limit |
+| --- | --- | --- | --- |
+| `confirm` | string | absent: nothing is confirmed | the refusal's own, opaque |
+
+- A client MUST NOT send a `confirm` no person agreed to, and MUST send it only
+  with the `configId` and `value` it was given for.
+- A server MAY refuse the second set with a new `confirm`, when what was
+  confirmed no longer stands. The client asks again.
+- A client that does not read `confirm` shows a refusal, and the option stays
+  where it was.
 
 ### Options a session cannot change
 
@@ -271,8 +306,7 @@ A set naming a read-only option is the agent's to refuse, as any other set is.
 ## Before a session exists
 
 A person picks a model or a mode while creating a session, before any agent
-has declared anything. A client asks with ACP's `session/options`, an unstable
-ACP request, and starts the session with ACP's `configOptions` on
+has declared anything. A client asks with ACP's `session/options` and starts the session with ACP's `configOptions` on
 [`session/new`](./session-setup.md#creating-a-session), as
 [starting values](#starting-values). Uniji adds one thing to
 each: the agent, and on the preview the starting values, which let a preview

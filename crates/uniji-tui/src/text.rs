@@ -316,6 +316,30 @@ pub(crate) fn one_line(text: &str) -> String {
     printable(text).replace('\n', " ")
 }
 
+/// `text` with each control character drawn as a mark and nothing left out, for what a person
+/// approves: [`printable`] drops whatever an escape sequence takes with it.
+pub(crate) fn marked(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for letter in text.chars() {
+        match letter {
+            '\t' => shown.push_str("    "),
+            '\n' => shown.push('\n'),
+            '\u{7f}' => shown.push('␡'),
+            control if control.is_control() => shown.push(control_picture(control)),
+            other => shown.push(other),
+        }
+    }
+    shown
+}
+
+fn control_picture(control: char) -> char {
+    match u32::from(control) {
+        code @ 0..=0x1f => char::from_u32(0x2400 + code),
+        _ => None,
+    }
+    .unwrap_or(char::REPLACEMENT_CHARACTER)
+}
+
 /// A CSI sequence runs to its final byte, an OSC string to its terminator, and
 /// any other escape takes one character.
 fn skip_escape(letters: &mut std::iter::Peekable<std::str::Chars<'_>>) {

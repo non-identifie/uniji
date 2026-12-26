@@ -136,9 +136,11 @@ pub(crate) async fn summary_of(
             unread_since: entry.unread_since,
             mark: entry.mark.clone(),
             needs_user: uniji_server::state::needs_user(
-                entry.needs_user.clone(),
+                entry.attention.reason().map(str::to_string),
                 state.has_background_ask(id),
             ),
+            attention: entry.attention.on_row(),
+            pending_archive: entry.pending_archive.clone(),
             unattended: entry.unattended,
             parent: entry.parent.clone(),
             subagent: false,
@@ -216,12 +218,14 @@ fn observe_for_push(state: &SharedState, summary: &SessionInfo, entry: &SessionE
         notify: entry.notify,
         unattended: entry.unattended,
         needs_user: summary.uniji.needs_user.clone(),
+        silenced: entry.attention.is_silenced(),
         last_prompt_at: summary.uniji.last_prompt_at,
         said: crate::push::Said {
             title: summary.title.clone(),
             headline: summary.uniji.headline.clone(),
             last_error: summary.uniji.last_error.clone(),
             permission: state
+                .asks
                 .permissions
                 .pending_for(&summary.id)
                 .into_iter()

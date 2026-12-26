@@ -267,20 +267,14 @@ mod tests {
         }
     }
 
+    /// A session id carries colons of its own (`<adapter>:<generation>:<acp>`),
+    /// so the prefix is stripped once rather than split on.
     #[test]
     fn session_topics_round_trip_through_their_string() {
         let topic: Topic = "session:agent:1:abc".parse().expect("a session topic");
         assert_eq!(topic, Topic::Session("agent:1:abc".to_string()));
         assert_eq!(topic.to_string(), "session:agent:1:abc");
         assert_eq!(topic.session_id(), Some("agent:1:abc"));
-    }
-
-    /// A session id carries colons of its own (`<adapter>:<generation>:<acp>`),
-    /// so the prefix is stripped once rather than split on.
-    #[test]
-    fn a_session_id_keeps_its_own_colons() {
-        let topic: Topic = "session:a:b:c".parse().expect("a session topic");
-        assert_eq!(topic.session_id(), Some("a:b:c"));
     }
 
     #[test]

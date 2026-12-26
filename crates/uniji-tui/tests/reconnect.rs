@@ -306,7 +306,9 @@ async fn a_remote_backend_is_never_shut_down() {
     );
     remote_session(&desk).await;
     assert!(
-        UnixStream::connect(local.instance.socket()).await.is_ok(),
+        UnixStream::connect(local.served.instance.socket())
+            .await
+            .is_ok(),
         "the local daemon this client did not start is left running"
     );
 }

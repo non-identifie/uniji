@@ -18,28 +18,22 @@ pub(super) async fn adopt_agent_title(session_id: &str, title: &str, state: &Arc
     if title.is_empty() || title.chars().count() > crate::session_view::LABEL_LIMIT {
         return;
     }
-    adopt_title(session_id, title, state, |origin| {
-        origin.yields_to(LabelOrigin::Titled)
-    })
-    .await;
+    adopt_title(session_id, title, state, LabelOrigin::Titled).await;
 }
 
 pub(super) const PROMPT_TITLE_LIMIT: usize = 80;
 
-/// Adopts a prompt's first line as the label of a session that has no title
-/// yet.
-pub(super) async fn adopt_prompt_title(
-    session_id: &str,
-    prompt: &HandedPrompt,
-    state: &Arc<SharedState>,
-) {
-    let Some(title) = prompt_title(&prompt.prompt, prompt.sender.as_ref()) else {
-        return;
-    };
-    adopt_title(session_id, &title, state, |origin| {
-        origin == LabelOrigin::Ordinal
-    })
-    .await;
+/// The label a prompt gives a session that has no title yet: its first line. A hook's prompt
+/// names nothing.
+pub(super) fn title_from(prompt: &HandedPrompt) -> Option<String> {
+    if prompt.extension_meta.contains_key(crate::hooks::HOOK_META) {
+        return None;
+    }
+    prompt_title(&prompt.prompt, prompt.sender.as_ref())
+}
+
+pub(super) async fn adopt_prompt_title(session_id: &str, title: &str, state: &Arc<SharedState>) {
+    adopt_title(session_id, title, state, LabelOrigin::Prompt).await;
 }
 
 pub(super) fn prompt_title(
@@ -69,20 +63,21 @@ async fn adopt_title(
     session_id: &str,
     title: &str,
     state: &Arc<SharedState>,
-    may_replace: impl FnOnce(LabelOrigin) -> bool,
+    incoming: LabelOrigin,
 ) {
     {
         let mut sessions = state.sessions.lock().await;
         let Some(entry) = sessions.get_mut(session_id) else {
             return;
         };
-        let unchanged = entry.label == title && entry.label_origin == LabelOrigin::Titled;
-        if !may_replace(entry.label_origin) || unchanged {
+        let unchanged = entry.label == title && entry.label_origin == incoming;
+        if !entry.label_origin.yields_to(incoming) || unchanged {
             return;
         }
+        entry.title_requests.set(incoming);
         entry.label = title.to_string();
-        entry.label_origin = LabelOrigin::Titled;
-        record_title(state, session_id, title).await;
+        entry.label_origin = incoming;
+        record_title(state, session_id, title, incoming == LabelOrigin::Prompt).await;
     }
 
     publish_session_changed(state, &session_id.to_string()).await;

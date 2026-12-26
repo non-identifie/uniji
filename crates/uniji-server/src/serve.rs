@@ -37,9 +37,9 @@ use uniji_protocol::prompt::{IdempotencyKey, PromptRequest, PromptRequestExt as 
 use uniji_protocol::question::Answer;
 use uniji_protocol::sequence::{Seq, SubscribeRequest, SubscribeResponse, Topic};
 use uniji_protocol::session::{
-    AgentList, DeleteSessionRequest, McpServer, NewSessionRequest, ResumeSessionRequest,
-    ServerStoppingNotification, SetupOffer, SystemPrompt, check_additional_directories,
-    check_mcp_servers, check_system_prompt,
+    AgentList, DeleteSessionRequest, GenerateTitleRequest, McpServer, NewSessionRequest,
+    ResumeSessionRequest, ServerStoppingNotification, SetupOffer, SystemPrompt,
+    check_additional_directories, check_mcp_servers, check_system_prompt,
 };
 use uniji_protocol::session_options::SessionOptionsRequest;
 
@@ -323,6 +323,8 @@ where
 pub struct Origin {
     /// The paired device a gated listener admitted, `None` on a local or ungated transport.
     pub device: Option<DeviceId>,
+    /// Whether the peer came in on a socket of this machine that only its user can open.
+    pub local: bool,
 }
 
 /// What ends a connection besides its peer.
@@ -616,7 +618,7 @@ async fn answer_in_order<B: Backend>(
             send(&outbound, &Envelope::error(id, refused));
             continue;
         }
-        if served_beside(&method) {
+        if served_beside(&method) || backend.serves_beside(&method) {
             let request = (id, method, params);
             queued.run_beside(request, Arc::clone(&backend), greeting, &outbound);
             continue;
@@ -911,7 +913,7 @@ impl Queued {
         });
     }
 
-    /// Answers a [`served_beside`] request, or a login through what it asks the client.
+    /// Answers a request served beside the others, or a login through what it asks the client.
     fn run_beside<B: Backend>(
         &mut self,
         (id, method, params): (RequestId, String, Value),
@@ -962,14 +964,15 @@ async fn answer_initialize<B: Backend>(
     outbound: &Outbox,
     opening: &mut Opening,
 ) {
-    let reply = match handshake(&**backend, Envelope::params_or_null(params)).await {
+    let params = || Envelope::params_or_null(params);
+    let reply = match handshake(&**backend, &opening.origin, params()).await {
         Ok(answered) => answered,
         Err(error) => {
             send(outbound, &Envelope::error(id, error));
             return;
         }
     };
-    let request = match read_request(Envelope::params_or_null(params)) {
+    let request = match read_request(params()) {
         Ok(request) => request,
         Err(error) => {
             send(outbound, &Envelope::error(id, error));
@@ -1333,12 +1336,15 @@ impl<C> Greeted<C> {
 
     /// Serves a client's response to a question it was asked as the respond method it stands
     /// for. The client is told nothing of the outcome: a response has no response.
-    fn answer_question<B: Backend>(
+    fn answer_question<B: Backend<Client = C>>(
         &self,
         backend: &Arc<B>,
         id: &RequestId,
         payload: ResponsePayload,
     ) {
+        let Some(payload) = backend.take_response(&self.client, id, payload) else {
+            return;
+        };
         let answer = lock(&self.asked).answered(id, payload);
         let backend = Arc::clone(backend);
         let served = async move {
@@ -1568,12 +1574,16 @@ async fn advertised_agents(backend: &impl Backend) -> Vec<AdvertisedAgent> {
     agents
 }
 
-pub(crate) async fn handshake(backend: &impl Backend, params: Value) -> Result<Value, RpcError> {
+pub(crate) async fn handshake(
+    backend: &impl Backend,
+    origin: &Origin,
+    params: Value,
+) -> Result<Value, RpcError> {
     let adapters = advertised_agents(backend).await;
     let mut result = initialize(
         params,
         backend.implementation(),
-        backend.capabilities(),
+        backend.capabilities_for(origin),
         &adapters,
         backend.advertises_accounts(),
     )?;
@@ -1721,6 +1731,9 @@ async fn dispatch_serving<B: Backend>(
         }
         method::TOOL_CALL_CANCEL => backend.cancel_tool_call(decode(params)?).await,
         method::TERMINAL_CANCEL => backend.cancel_terminal(decode(params)?).await,
+        method::SET_TITLE if GenerateTitleRequest::is_asked_by(&params) => {
+            backend.generate_title(decode(params)?).await
+        }
         method::SET_TITLE => backend.rename(decode(params)?).await,
         method::PERMISSION_RESPOND => backend.respond_permission(decode(params)?).await,
         method::ELICITATION_RESPOND => backend.respond_elicitation(decode(params)?).await,
@@ -1736,7 +1749,11 @@ async fn dispatch_serving<B: Backend>(
             let params: SessionOptionsRequest = decode_optional(params)?;
             offers_setup(backend, &[], &params.additional_directories)?;
             match params.session_id {
-                Some(session_id) => backend.current_options(session_id).await,
+                Some(session_id) => {
+                    backend
+                        .current_options(session_id, params.additional_directories)
+                        .await
+                }
                 None => backend.session_options(params).await,
             }
         }
@@ -1772,6 +1789,8 @@ async fn dispatch_serving<B: Backend>(
         method::UNARCHIVE => backend.unarchive(decode(params)?).await,
         method::MARK_READ => backend.mark_read(decode(params)?).await,
         method::SET_MARK => backend.set_mark(decode(params)?).await,
+        method::DISMISS_ATTENTION => backend.dismiss_attention(decode(params)?).await,
+        method::DISARM_ARCHIVE => backend.disarm_archive(decode(params)?).await,
         method::PUSH_REGISTER => backend.push_register(client, decode(params)?).await,
         other => backend.extension(client, other, params).await,
     }

@@ -161,6 +161,7 @@ async fn connected_sees_the_origin_and_initialize() {
     let phone: DeviceId = serde_json::from_value(json!("phone")).expect("an id");
     let origin = Origin {
         device: Some(phone.clone()),
+        local: false,
     };
     let (_task, mut lines, mut write) =
         served(Arc::clone(&stub), origin, std::future::pending(), None);
@@ -294,10 +295,7 @@ async fn an_admission_refusal_is_the_reply_and_the_backend_is_not_asked() {
     greeted(&received, &mut lines, &[]).await;
     let archive = json!({"jsonrpc": "2.0", "id": 1, "method": method::ARCHIVE,
         "params": {"sessionId": "a1"}});
-    received
-        .send(archive.to_string().into_bytes())
-        .await
-        .expect("answering");
+    feed(&received, &archive).await;
 
     let frame = next_frame(&mut lines).await;
     assert_eq!(frame["id"], 1);
@@ -319,10 +317,7 @@ async fn admission_gates_subscribe() {
     greeted(&received, &mut lines, &[]).await;
     let subscribe = json!({"jsonrpc": "2.0", "id": 1, "method": method::SUBSCRIBE,
         "params": {"topic": "accounts"}});
-    received
-        .send(subscribe.to_string().into_bytes())
-        .await
-        .expect("answering");
+    feed(&received, &subscribe).await;
 
     let frame = next_frame(&mut lines).await;
     assert_eq!(
@@ -339,10 +334,7 @@ async fn a_presence_the_backend_does_not_admit_is_not_reported() {
     let presence = json!({"jsonrpc": "2.0",
         "method": uniji_protocol::notification::CLIENT_PRESENCE,
         "params": {"visible": true, "sinceActivity": 0}});
-    received
-        .send(presence.to_string().into_bytes())
-        .await
-        .expect("answering");
+    feed(&received, &presence).await;
     resume_a1(&received, &mut lines).await;
 
     assert_eq!(stub.presences.load(Ordering::SeqCst), 0);
@@ -356,10 +348,7 @@ async fn an_admitted_presence_is_reported() {
     let presence = json!({"jsonrpc": "2.0",
         "method": uniji_protocol::notification::CLIENT_PRESENCE,
         "params": {"visible": true, "sinceActivity": 0}});
-    received
-        .send(presence.to_string().into_bytes())
-        .await
-        .expect("answering");
+    feed(&received, &presence).await;
     resume_a1(&received, &mut lines).await;
 
     assert_eq!(stub.presences.load(Ordering::SeqCst), 1);
@@ -375,18 +364,7 @@ async fn a_connection_that_may_not_answer_a_permission_is_asked_none() {
     });
     let (received, mut lines) = answering_with(stub);
     greeted(&received, &mut lines, &["a1"]).await;
-    let raised = Event::from_notification(
-        uniji_protocol::notification::PERMISSION_REQUESTED,
-        json!({"sessionId": "a1", "permissionId": "p1", "title": "Write",
-            "options": [{"optionId": "a", "name": "Allow", "kind": "allow_once"}]}),
-    )
-    .expect("known")
-    .expect("a permission");
-    let _ = live.send(Numbered {
-        number: 1,
-        emitted: (raised, None),
-        via: None,
-    });
+    publish(&live, 1, (permission_raised(), None));
 
     let frames = quiet_frames(&mut lines).await;
     assert!(
@@ -428,10 +406,7 @@ async fn after_reply_waits_for_the_reply_to_be_written() {
     let (received, mut lines) = answering_with(Arc::clone(&stub));
     greeted(&received, &mut lines, &[]).await;
     let ask = json!({"jsonrpc": "2.0", "id": 1, "method": "test/after"});
-    received
-        .send(ask.to_string().into_bytes())
-        .await
-        .expect("answering");
+    feed(&received, &ask).await;
 
     assert_eq!(next_frame(&mut lines).await["id"], 1);
     let Some(Outbound::Flushed(written)) = lines.recv().await else {
@@ -455,10 +430,7 @@ async fn after_reply_runs_when_the_reply_could_not_be_written() {
     let (received, mut lines) = answering_with(Arc::clone(&stub));
     greeted(&received, &mut lines, &[]).await;
     let ask = json!({"jsonrpc": "2.0", "id": 1, "method": "test/after"});
-    received
-        .send(ask.to_string().into_bytes())
-        .await
-        .expect("answering");
+    feed(&received, &ask).await;
 
     assert_eq!(next_frame(&mut lines).await["id"], 1);
     let Some(Outbound::Flushed(written)) = lines.recv().await else {
@@ -597,11 +569,7 @@ async fn a_client_declaring_suggestions_in_its_initialize_hears_them() {
             suggestions: Vec::new(),
         },
     );
-    let _ = live.send(Numbered {
-        number: 1,
-        emitted: (suggested, None),
-        via: None,
-    });
+    publish(&live, 1, (suggested, None));
 
     let frames = quiet_frames(&mut lines).await;
     assert!(
@@ -624,21 +592,14 @@ async fn a_topic_the_backend_serves_is_subscribed_from_its_seq() {
     greeted(&received, &mut lines, &[]).await;
     let subscribe = json!({"jsonrpc": "2.0", "id": 1, "method": method::SUBSCRIBE,
         "params": {"topic": "sessions"}});
-    received
-        .send(subscribe.to_string().into_bytes())
-        .await
-        .expect("answering");
+    feed(&received, &subscribe).await;
     assert_eq!(
         next_frame(&mut lines).await["result"],
         json!({"topic": "sessions", "seq": 5})
     );
 
     for (number, seq) in [(1, 5), (2, 6)] {
-        let _ = live.send(Numbered {
-            number,
-            emitted: (row("idle"), Some(seq)),
-            via: None,
-        });
+        publish(&live, number, (row("idle"), Some(seq)));
     }
 
     let frames = quiet_frames(&mut lines).await;
@@ -665,24 +626,26 @@ async fn an_event_published_as_a_topics_seq_is_read_reaches_the_subscriber() {
     let (received, mut lines) = answering_with(stub);
     let bare = json!({"protocolVersion": 2, "info": {"name": "zed", "version": "0.0.0"}});
     let initialize = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": bare});
-    received
-        .send(initialize.to_string().into_bytes())
-        .await
-        .expect("answering");
+    feed(&received, &initialize).await;
     assert_eq!(next_frame(&mut lines).await["id"], 0);
     let subscribe = json!({"jsonrpc": "2.0", "id": 1, "method": method::SUBSCRIBE,
         "params": {"topic": "sessions"}});
-    received
-        .send(subscribe.to_string().into_bytes())
-        .await
-        .expect("answering");
+    feed(&received, &subscribe).await;
 
-    let frames = quiet_frames(&mut lines).await;
-    let seqs: Vec<&Value> = frames
-        .iter()
-        .map(|frame| &frame["params"]["_meta"]["sh.uniji/seq"]["seq"])
-        .collect();
-    assert_eq!(seqs, [&Value::Null, &json!(6)], "{frames:?}");
+    let subscribed = next_frame(&mut lines).await;
+    assert_eq!(
+        subscribed["result"],
+        json!({"topic": "sessions", "seq": 5}),
+        "{subscribed}"
+    );
+    let published = next_frame(&mut lines).await;
+    assert_eq!(
+        published["params"]["_meta"]["sh.uniji/seq"]["seq"],
+        json!(6),
+        "{published}"
+    );
+    let after = quiet_frames(&mut lines).await;
+    assert!(after.is_empty(), "{after:?}");
 }
 
 #[tokio::test]
@@ -695,10 +658,7 @@ async fn a_session_topic_is_refused_with_the_reason() {
     greeted(&received, &mut lines, &[]).await;
     let subscribe = json!({"jsonrpc": "2.0", "id": 1, "method": method::SUBSCRIBE,
         "params": {"topic": "session:a1"}});
-    received
-        .send(subscribe.to_string().into_bytes())
-        .await
-        .expect("answering");
+    feed(&received, &subscribe).await;
 
     let frame = next_frame(&mut lines).await;
     let message = frame["error"]["message"].as_str().expect("refused");
@@ -721,7 +681,9 @@ async fn initialize_declares_the_backends_topics_and_accounts_role() {
     )))
     .expect("serialises");
 
-    let greeting = handshake(&stub, initialize).await.expect("greeted");
+    let greeting = handshake(&stub, &Origin::default(), initialize)
+        .await
+        .expect("greeted");
 
     let meta = &greeting["capabilities"]["_meta"];
     assert_eq!(
@@ -738,10 +700,7 @@ async fn admission_is_asked_before_a_session_is_found_inactive() {
     greeted(&received, &mut lines, &[]).await;
     let cancel = json!({"jsonrpc": "2.0", "id": 1, "method": method::TOOL_CALL_CANCEL,
         "params": {"sessionId": "a9", "toolCallId": "c"}});
-    received
-        .send(cancel.to_string().into_bytes())
-        .await
-        .expect("answering");
+    feed(&received, &cancel).await;
 
     let frame = next_frame(&mut lines).await;
     assert_eq!(
@@ -789,4 +748,21 @@ async fn a_connection_whose_writer_stopped_is_closed_while_its_peer_still_sends(
         .await
         .expect("the connection ends")
         .expect("the session did not panic");
+}
+
+#[tokio::test]
+async fn a_server_that_generates_no_title_refuses_a_set_title_without_one() {
+    for params in [
+        json!({"sessionId": "a1"}),
+        json!({"sessionId": "nope"}),
+        json!({"sessionId": "a1", "title": null}),
+    ] {
+        let refused = dispatch(&Stub::default(), &(), method::SET_TITLE, params)
+            .await
+            .expect_err("refused");
+        assert_eq!(
+            refused.code,
+            uniji_protocol::envelope::error_code::INVALID_PARAMS
+        );
+    }
 }

@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 use std::time::Duration;
-use uniji_server::snapshot::SnapshotHold;
 
 use serde_json::{Value, json};
 use uniji_opencode::Hub;
@@ -14,13 +13,11 @@ use uniji_protocol::event::Event;
 use uniji_protocol::file::UploadFileRequest;
 use uniji_protocol::prompt::{ContentBlock, PromptRequest, PromptRequestExt};
 use uniji_protocol::session::{
-    ForkHistory, ForkSessionRequest, ListSessionsRequest, ListSessionsResponse, OpenSessionRequest,
+    ForkHistory, ForkSessionRequest, ListSessionsRequest, ListSessionsResponse,
     OpenSessionResponse, RewindMode, RewindRequest,
 };
 
-use crate::common::connected;
-
-const SESSION: &str = "ses_1";
+use crate::common::{SESSION, connected, opened, streaming, until_running};
 
 fn user(id: &str, text: &str) -> Value {
     json!({"id": id, "type": "user", "text": text, "time": {"created": 1}})
@@ -44,20 +41,6 @@ fn two_turns() -> Vec<Value> {
         assistant("msg_5", "two"),
         idle("msg_6"),
     ]
-}
-
-async fn opened(hub: &Hub, session: &str) -> OpenSessionResponse {
-    let reply = hub
-        .open_session(
-            OpenSessionRequest {
-                session_id: session.into(),
-                limit: None,
-            },
-            &SnapshotHold::none(),
-        )
-        .await
-        .expect("opened");
-    serde_json::from_value(reply).expect("an opened session")
 }
 
 fn prompts(opened: &OpenSessionResponse) -> Vec<(String, String)> {
@@ -95,12 +78,7 @@ async fn held() -> (FakeOpenCode, Arc<Hub>, OpenSessionResponse) {
     hub.set_reconnect_delay(Duration::from_millis(20));
     fake.set_messages(SESSION, two_turns());
     let opened = opened(&hub, SESSION).await;
-    for _ in 0..200 {
-        if fake.event_streams() == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    streaming(&fake).await;
     (fake, hub, opened)
 }
 
@@ -299,12 +277,7 @@ async fn a_rewind_during_a_running_turn_is_refused() {
     let (fake, hub, opened) = held().await;
     let second = &prompts(&opened)[1].0;
     fake.emit("session.execution.started", json!({"sessionID": SESSION}));
-    for _ in 0..200 {
-        if self::opened(&hub, SESSION).await.state.has_turn() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    until_running(&hub, SESSION).await;
 
     let error = hub
         .rewind(rewind(second, RewindMode::Conversation))

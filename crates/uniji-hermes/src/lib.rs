@@ -25,7 +25,6 @@
 //! ```
 
 mod backend;
-pub mod bot;
 mod bots;
 mod clarify;
 mod commands;
@@ -33,6 +32,7 @@ mod gateway;
 pub mod hub;
 mod list;
 pub mod login;
+mod media;
 mod options;
 mod pipe;
 mod profiles;

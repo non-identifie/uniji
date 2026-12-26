@@ -16,7 +16,7 @@ use crate::browse::Refusal;
 use crate::session_view::summary_of;
 use crate::state::SharedState;
 
-pub(super) async fn list_sessions(
+pub(crate) async fn list_sessions(
     params: ListSessionsRequest,
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {
@@ -24,14 +24,14 @@ pub(super) async fn list_sessions(
     let sessions = state.sessions.lock().await;
     let mut list = Vec::with_capacity(sessions.len());
     let admits = params.admits();
-    for (id, entry) in sessions.iter() {
+    for (id, entry) in sessions.iter().filter(|(id, _)| !state.is_side_chat(id)) {
         let summary = summary_of(state, id, entry).await;
         if admits(&summary) {
             list.push(summary);
         }
     }
     for summary in crate::subagent_sessions::listed(state, &sessions).await {
-        if admits(&summary) {
+        if admits(&summary) && !state.is_side_chat(&summary.id) {
             list.push(summary);
         }
     }
@@ -44,6 +44,7 @@ pub(super) async fn list_sessions(
     #[cfg(test)]
     state.stalls.list.wait().await;
     drop(sessions);
+    state.lists_answered.note(list.len());
     encode_result(&ListSessionsResponse::new(list, seq))
 }
 
@@ -53,7 +54,7 @@ pub(super) async fn list_sessions(
 /// refusals into the wire's errors. Deliberately thin: any branching added here
 /// on *why* a browsable-looking path was refused would reintroduce exactly the
 /// disclosure the roots exist to prevent.
-pub(super) async fn list_directory(
+pub(crate) async fn list_directory(
     params: uniji_protocol::directory::ListDirectoryRequest,
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {

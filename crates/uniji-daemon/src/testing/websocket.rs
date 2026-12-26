@@ -2,13 +2,11 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 
 use anyhow::Result;
 use uniji_server::devices::{DEVICES_FILE, DeviceStore};
 
 use crate::adapter::AdapterRunner;
-use crate::proxy::TraceLog;
 use crate::state::SharedState;
 
 /// A daemon with one stub adapter, serving its WebSocket listener on a free
@@ -17,6 +15,7 @@ use crate::state::SharedState;
 pub struct WebSocketDaemon {
     addr: SocketAddr,
     state: Arc<SharedState>,
+    devices: Option<DeviceStore>,
     _dir: tempfile::TempDir,
 }
 
@@ -29,6 +28,15 @@ impl WebSocketDaemon {
     /// When the device store or the port cannot be set up.
     pub async fn admitting(token: &str) -> Result<Self> {
         Self::start(Some(token), stock_runner()).await
+    }
+
+    /// [`Self::admitting`] in front of a daemon the test already built.
+    ///
+    /// # Errors
+    ///
+    /// When the device store or the port cannot be set up.
+    pub async fn admitting_to(token: &str, state: Arc<SharedState>) -> Result<Self> {
+        Self::serving(Some(token), state).await
     }
 
     /// A listener that asks for no token, as `uniji fixtures` serves.
@@ -58,15 +66,20 @@ impl WebSocketDaemon {
 
     async fn start(token: Option<&str>, runner: AdapterRunner) -> Result<Self> {
         let (state, _events) = super::harness(vec![("stub".to_string(), runner)]);
+        Self::serving(token, state).await
+    }
+
+    async fn serving(token: Option<&str>, state: Arc<SharedState>) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let gate = match token {
             Some(token) => {
                 let devices = DeviceStore::open(&dir.path().join(DEVICES_FILE))?;
-                devices.provision("test", token)?;
+                devices.provision(PAIRED, token)?;
                 Some(devices)
             }
             None => None,
         };
+        let devices = gate.clone();
         let listener = crate::ws::bind(([127, 0, 0, 1], 0).into()).await?;
         let addr = listener.local_addr()?;
         tokio::spawn({
@@ -78,8 +91,29 @@ impl WebSocketDaemon {
         Ok(Self {
             addr,
             state,
+            devices,
             _dir: dir,
         })
+    }
+
+    /// Revokes the device [`Self::admitting`] paired, as `uniji device revoke` does.
+    ///
+    /// # Errors
+    ///
+    /// When the listener asks for no token, or the device store cannot be written.
+    pub fn revoke(&self) -> Result<()> {
+        let devices = self
+            .devices
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("this listener paired no device"))?;
+        devices.revoke(PAIRED)?;
+        Ok(())
+    }
+
+    /// The id the daemon lists itself under in `sh.uniji/backends`.
+    #[must_use]
+    pub fn own_id(&self) -> &str {
+        &self.state.own_id
     }
 
     /// Stops the daemon as its supervisor's signal does.
@@ -93,13 +127,11 @@ impl WebSocketDaemon {
     }
 }
 
+/// The name the paired device is kept under.
+const PAIRED: &str = "test";
+
 fn stock_runner() -> AdapterRunner {
-    super::stub_runner(
-        "stub-session",
-        None,
-        TraceLog::new(),
-        Arc::new(AtomicUsize::new(0)),
-    )
+    super::plain_stub_runner("stub-session", None)
 }
 
 impl Drop for WebSocketDaemon {

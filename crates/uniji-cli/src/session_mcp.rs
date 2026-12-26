@@ -2,6 +2,9 @@
 //! tools that act on the session itself, speaking MCP to the agent on stdio and
 //! uniji-protocol to the daemon.
 
+mod listing;
+mod wording;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,7 +16,7 @@ use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConf
 use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 use uniji_protocol::daemon::{
-    ArchiveSelfOutcome, ArchiveSelfRequest, ArchiveSelfResponse, AttachSelfRequest,
+    ArchiveSelfOutcome, ArchiveSelfRequest, ArchiveSelfResponse, AskModeRequest, AttachSelfRequest,
     AttachSelfResponse, CloseSelfRequest, DaemonRequest, ForkSelfRequest, ListSelfRequest,
     NeedsUserRequest, SendSelfRequest, SendSelfResponse, SetSelfTitleRequest, StartSelfRequest,
 };
@@ -31,61 +34,14 @@ use crate::daemon_link::{Link, Refusal, SOCKET_ENV, answered};
 use crate::exit::{ExitKind, exit_kind};
 use crate::session::{Preview, Until};
 use crate::tool_schema::slimmed;
+use listing::{listing, started_in};
+use wording::{
+    ARCHIVE, ATTACH, ATTENTION_REQUESTED, CLOSE, FORK, LIST, NOTICE_COMING, READ_REPLY, RENAME,
+    REQUEST_ATTENTION, SEND, SESSION_INSTRUCTIONS, START, WAIT,
+};
 
 /// Below the tool-call limit of the clients that set one shortest.
 const DEFAULT_WAIT_SECS: u64 = 50;
-
-pub(crate) const SESSION_INSTRUCTIONS: &str = "attach_file hands the person a file to open: use \
-    it, not just a path. request_attention: last call of a turn that waits on them. \
-    archive_session: only when asked. The rest work with other sessions. `uniji docs` prints the \
-    CLI.";
-
-pub(crate) const ARCHIVE: &str = "Archive this session when the current turn ends. Call it \
-    last, and only when the person asked. A cancelled or failed turn, or a new prompt, keeps \
-    the session.";
-
-pub(crate) const CLOSE: &str = "Stop another session's agent and any running turn. The session \
-    stays listed, and its next prompt starts the agent again. Call it when the person asks, or \
-    when a session this one started has finished its work.";
-
-pub(crate) const REQUEST_ATTENTION: &str = "Tell the person this session is waiting on them. \
-    Call it as the last tool call of a turn that ends on something only they can do (a review, \
-    a merge, a command, an open question), once checks have settled, then end with the message \
-    saying what they need to do. Do not call it in a live back-and-forth, for a choice the \
-    question tool asks, or for a question their newest message answered. A later tool call in \
-    the turn clears it, though a running watcher may continue. The next turn clears it too, so \
-    call it again if it still holds.";
-
-pub(crate) const RENAME: &str = "Title this session in a few words saying what it is about, \
-    replacing any title. Answers the title kept.";
-
-pub(crate) const FORK: &str = "Start a new session from this session's history and answer its \
-    id. Call it only when the person asked for a fork.";
-
-pub(crate) const START: &str = "Start a new session, with this one as its parent, and answer \
-    its id. Call it when the person asks for work in another session or on another agent. It \
-    runs under its agent's own settings, not this session's.";
-
-pub(crate) const WAIT: &str = "Wait for another session's turn to end, and answer how it ended. \
-    Call it again when the answer says the timeout passed.";
-
-pub(crate) const READ_REPLY: &str = "Read another session's last reply. While a turn runs, the \
-    answer says whether this is its reply so far or the previous turn's.";
-
-pub(crate) const LIST: &str = "List the daemon's sessions as JSON: id, agent, state, title, \
-    cwd, and parent, the session that started it. Call it to find a session's id.";
-
-pub(crate) const SEND: &str = "Send another session its next prompt, without waiting for its \
-    reply. Call it when the person asks, or to answer a message from another session, which \
-    names its id. It runs under that session's own settings, and a long exchange with no person \
-    writing is refused.";
-
-pub(crate) const ATTACH: &str = "Hand the person a file you made or found, such as a video, a \
-    screenshot or a PDF: it joins this turn's media and stays with the session. Call it when \
-    the file is something to look at; a path in text is not attached.";
-
-const ATTENTION_REQUESTED: &str =
-    "The person is notified. End the turn now with the message saying what they need to do.";
 
 #[derive(Debug)]
 pub(crate) struct Environment {
@@ -124,7 +80,7 @@ pub(crate) async fn run(environment: Environment) -> Result<()> {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub(crate) struct RenameArgs {
     /// At most 200 characters.
-    pub(crate) title: String,
+    pub(crate) title: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -137,12 +93,18 @@ pub(crate) struct ForkArgs {
 pub(crate) struct ArchiveArgs {
     /// Another session's, from `list_sessions`: archived at once, its running turn stopped.
     pub(crate) id: Option<String>,
+    /// What you checked.
+    pub(crate) note: Option<String>,
+    /// Skips the checks, only when the person dismissed them.
+    pub(crate) force: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub(crate) struct ListArgs {
     /// Include archived sessions.
     pub(crate) archived: Option<bool>,
+    /// Absolute; only sessions there.
+    pub(crate) cwd: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -182,9 +144,11 @@ pub(crate) struct StartArgs {
     pub(crate) effort: Option<String>,
     /// The approval and sandboxing preset, such as read-only.
     pub(crate) mode: Option<String>,
-    /// Automation starts it and nobody watches: it is listed apart and reaches the person
-    /// only when it needs them.
+    /// For automation nobody watches: listed apart, and reaches the person only when it needs
+    /// them.
     pub(crate) unattended: Option<bool>,
+    /// Message this session when that turn ends: no need to wait.
+    pub(crate) notify_on_finish: Option<bool>,
     /// Experimental: start it then, with no parent: `+2h`, `tomorrow 07:00` or RFC 3339.
     /// Needs a prompt.
     pub(crate) at: Option<String>,
@@ -342,6 +306,17 @@ impl SessionServer {
         if !cwd.is_absolute() {
             return Err(format!("cwd {} is not absolute", cwd.display()));
         }
+        if let Some(mode) = args.mode.as_deref() {
+            let config_options = self.scheduled_mode(args.agent.clone(), mode, &cwd).await;
+            let ask = DaemonRequest::AskMode(AskModeRequest {
+                token: self.token.clone(),
+                config_options,
+            });
+            self.link
+                .call_refusable(ask.method(), ask.params())
+                .await
+                .map_err(|refusal| refusal.message)?;
+        }
         let request = crate::session::StartRequest {
             agent: args.agent,
             cwd,
@@ -364,8 +339,46 @@ impl SessionServer {
             .map_err(|error| format!("{error:#}"))
     }
 
+    /// The mode as the agent's preview names it, or as given when the preview cannot say.
+    async fn scheduled_mode(
+        &self,
+        agent: Option<String>,
+        mode: &str,
+        cwd: &Path,
+    ) -> Vec<InitialSessionConfigOption> {
+        let asked = crate::session::Asked {
+            model: None,
+            effort: None,
+            mode: Some(mode),
+        };
+        let previewed = crate::session::starting_values(
+            asked,
+            &mut Previewing {
+                link: &self.link,
+                agent,
+                cwd: Some(cwd.to_path_buf()),
+            },
+        )
+        .await;
+        match previewed {
+            Ok(Some(chosen)) => crate::session::starting_options(&chosen),
+            _ => vec![InitialSessionConfigOption::new(
+                "mode",
+                uniji_protocol::session_options::SessionConfigOptionValue::id(mode),
+            )],
+        }
+    }
+
     async fn start(&self, mut args: StartArgs) -> Result<String, String> {
+        let notify = args.notify_on_finish == Some(true);
         if let Some(at) = args.at.take() {
+            if notify {
+                return Err(
+                    "a session started later has no parent to notify: leave out \
+                            notify_on_finish or at"
+                        .to_string(),
+                );
+            }
             return self.start_later(&at, args).await;
         }
         let config_options = self.starting_values(&args).await?;
@@ -378,6 +391,7 @@ impl SessionServer {
             prompt: args.prompt,
             config_options,
             unattended: args.unattended,
+            notify_on_finish: args.notify_on_finish,
         });
         let answer = self
             .link
@@ -386,16 +400,11 @@ impl SessionServer {
             .map_err(start_refused)?;
         let started: NewSessionResponse =
             serde_json::from_value(answer).map_err(|error| error.to_string())?;
-        let id = started.session_id.to_string();
-        let cwd = self
-            .sessions(false)
-            .await?
-            .into_iter()
-            .find(|session| session.id == id)
-            .and_then(|session| session.cwd);
-        Ok(match cwd {
-            Some(cwd) => format!("Started session {id} in {}.", cwd.display()),
-            None => format!("Started session {id}."),
+        let answer = started_in(&started.session_id.to_string(), self.sessions(false).await);
+        Ok(if notify {
+            format!("{answer} {NOTICE_COMING}")
+        } else {
+            answer
         })
     }
 }
@@ -468,23 +477,6 @@ fn start_refused(refusal: Refusal) -> String {
     }
 }
 
-fn listing(sessions: &[SessionInfo]) -> Result<String, String> {
-    let rows: Vec<serde_json::Value> = sessions
-        .iter()
-        .map(|session| {
-            serde_json::json!({
-                "id": session.id,
-                "agent": session.uniji.adapter,
-                "state": crate::session::state_of(session),
-                "title": session.title,
-                "cwd": session.cwd,
-                "parent": session.uniji.parent,
-            })
-        })
-        .collect();
-    serde_json::to_string(&rows).map_err(|error| error.to_string())
-}
-
 #[tool_router]
 impl SessionServer {
     #[tool(description = ARCHIVE)]
@@ -493,6 +485,8 @@ impl SessionServer {
         let request = DaemonRequest::ArchiveSelf(ArchiveSelfRequest {
             token: self.token.clone(),
             session_id: args.id,
+            note: args.note,
+            force: args.force,
         });
         answered(self.call(&request).await.and_then(|value| {
             let result: ArchiveSelfResponse =
@@ -505,6 +499,11 @@ impl SessionServer {
                     Some(id) => format!("Archived session {id}."),
                     None => "This session is archived.".to_string(),
                 },
+                ArchiveSelfOutcome::Checking => format!(
+                    "Nothing is archived yet. Check this first, then call archive_session \
+                     again with a note saying what you found: {}",
+                    result.prompt.unwrap_or_default()
+                ),
                 ArchiveSelfOutcome::Other(outcome) => {
                     format!("The archive was answered {outcome}.")
                 }
@@ -650,7 +649,7 @@ impl SessionServer {
         answered(
             self.sessions(args.archived.unwrap_or(false))
                 .await
-                .and_then(|sessions| listing(&sessions)),
+                .and_then(|sessions| listing(sessions, args.cwd.as_deref())),
         )
     }
 
@@ -662,6 +661,7 @@ impl SessionServer {
         let request = DaemonRequest::NeedsUser(NeedsUserRequest {
             token: self.token.clone(),
             reason: args.reason,
+            details: None,
         });
         answered(
             self.call(&request)
@@ -700,6 +700,7 @@ mod tests {
         SessionId, SessionInfo, SettingValue,
     };
 
+    use super::listing::LISTED;
     use super::*;
     use crate::session::later::tests::StubCroniji;
 
@@ -843,7 +844,7 @@ mod tests {
         assert_eq!(text(&result), "This session archives when this turn ends.");
         let armed = summary(&daemon.state, &daemon.session_id).await;
         assert!(
-            daemon.state.sessions.lock().await[&daemon.session_id].archive_armed,
+            daemon.state.sessions.lock().await[&daemon.session_id].is_archive_armed(),
             "{armed:?}"
         );
         assert!(armed.uniji.archived_at.is_none());
@@ -977,6 +978,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rename_session_with_no_title_answers_the_persons_title_it_leaves() {
+        let daemon = daemon().await;
+        let tokens = daemon.state.extensions.session_tokens();
+        let token = tokens.mint().expect("mints");
+        tokens.bind(&token, daemon.session_id.clone());
+        let agent = agent(&daemon.socket, &token).await;
+        let ask = || CallToolRequestParams::new("rename_session");
+
+        let refused = agent.call_tool(ask()).await.expect("answered");
+        assert_eq!(refused.is_error, Some(true), "{refused:?}");
+        assert!(text(&refused).contains("nothing in it"), "{refused:?}");
+
+        uniji_daemon::ipc::handle_request(
+            ClientRequest::SetTitle(uniji_protocol::session::SetSessionTitleRequest::new(
+                daemon.session_id.clone(),
+                "Mine",
+            )),
+            &daemon.state,
+        )
+        .await
+        .expect("a person renames");
+        let kept = agent.call_tool(ask()).await.expect("answered");
+        assert_eq!(text(&kept), "This session is titled Mine.");
+    }
+
+    #[tokio::test]
     async fn fork_session_forks_the_session_bound_to_its_token() {
         let gate = Gate::closed();
         gate.open();
@@ -1077,12 +1104,30 @@ mod tests {
     }
 
     async fn listed(agent: &RunningService<RoleClient, Agent>) -> Vec<serde_json::Value> {
+        rows(&list_answer(agent, serde_json::json!({})).await)
+    }
+
+    async fn list_answer(
+        agent: &RunningService<RoleClient, Agent>,
+        arguments: serde_json::Value,
+    ) -> serde_json::Value {
         let result = agent
-            .call_tool(CallToolRequestParams::new("list_sessions"))
+            .call_tool(call("list_sessions", &arguments))
             .await
             .expect("answered");
         assert_ne!(result.is_error, Some(true), "{result:?}");
-        serde_json::from_str(&text(&result)).expect("a JSON array")
+        serde_json::from_str(&text(&result)).expect("a JSON object")
+    }
+
+    fn rows(answer: &serde_json::Value) -> Vec<serde_json::Value> {
+        answer["sessions"].as_array().expect("rows").clone()
+    }
+
+    fn ids(answer: &serde_json::Value) -> Vec<String> {
+        rows(answer)
+            .iter()
+            .map(|row| row["id"].as_str().expect("an id").to_string())
+            .collect()
     }
 
     #[tokio::test]
@@ -1121,6 +1166,64 @@ mod tests {
     fn call(name: &'static str, arguments: &serde_json::Value) -> CallToolRequestParams {
         CallToolRequestParams::new(name)
             .with_arguments(arguments.as_object().expect("an object").clone())
+    }
+
+    #[tokio::test]
+    async fn start_session_asked_to_notify_says_a_message_will_come_and_sends_it() {
+        let daemon = daemon().await;
+        let agent = bound_agent(&daemon).await;
+
+        let result = agent
+            .call_tool(call(
+                "start_session",
+                &serde_json::json!({
+                    "title": "Review the parser", "prompt": "review it", "notify_on_finish": true
+                }),
+            ))
+            .await
+            .expect("answered");
+
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert!(text(&result).ends_with(super::NOTICE_COMING), "{result:?}");
+        daemon.gate.open();
+        let transcript =
+            Arc::clone(&daemon.state.sessions.lock().await[&daemon.session_id].transcript);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let told = transcript.lock().await.iter().any(|entry| {
+                    entry
+                        .body
+                        .text()
+                        .is_some_and(|text| text.contains("“Review the parser”"))
+                });
+                if told {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the notice lands in the calling session");
+    }
+
+    #[tokio::test]
+    async fn start_session_at_a_time_refuses_a_notice() {
+        let croniji = StubCroniji::taking_the_job();
+        let daemon = daemon().await;
+        let token = bound_token(&daemon);
+        let agent = agent_in(&daemon.socket, &token, Arc::new(croniji.env())).await;
+
+        let result = agent
+            .call_tool(call(
+                "start_session",
+                &serde_json::json!({"at": "+2h", "prompt": "go", "notify_on_finish": true}),
+            ))
+            .await
+            .expect("answered");
+
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(text(&result).contains("no parent to notify"), "{result:?}");
+        daemon.gate.open();
     }
 
     #[tokio::test]
@@ -1191,6 +1294,25 @@ mod tests {
                 .arguments()
                 .contains(&format!("--cwd={}", directory.display()))
         );
+    }
+
+    #[tokio::test]
+    async fn start_session_at_a_time_in_a_stricter_mode_schedules_without_asking() {
+        let croniji = StubCroniji::taking_the_job();
+        let daemon = daemon().await;
+        let token = bound_token(&daemon);
+        let agent = agent_in(&daemon.socket, &token, Arc::new(croniji.env())).await;
+
+        let result = agent
+            .call_tool(call(
+                "start_session",
+                &serde_json::json!({"at": "+2h", "cwd": "/src/repo", "prompt": "go", "mode": "plan"}),
+            ))
+            .await
+            .expect("answered");
+
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert!(croniji.arguments().contains(&"--mode=plan".to_string()));
     }
 
     #[test]
@@ -1665,7 +1787,7 @@ mod tests {
 
         let result = agent.call_tool(archive()).await.expect("answered");
         assert_eq!(text(&result), "This session archives when this turn ends.");
-        assert!(daemon.state.sessions.lock().await[&daemon.session_id].archive_armed);
+        assert!(daemon.state.sessions.lock().await[&daemon.session_id].is_archive_armed());
         daemon.gate.open();
     }
 
@@ -1682,20 +1804,58 @@ mod tests {
         .await
         .expect("archives");
         let agent = bound_agent(&daemon).await;
-        let archived = CallToolRequestParams::new("list_sessions").with_arguments(
-            serde_json::json!({"archived": true})
-                .as_object()
-                .expect("an object")
-                .clone(),
-        );
-
         let active = listed(&agent).await;
-        let result = agent.call_tool(archived).await.expect("answered");
+        let every = rows(&list_answer(&agent, serde_json::json!({"archived": true})).await);
 
         assert!(!active.iter().any(|row| row["id"] == other.as_str()));
-        let every: Vec<serde_json::Value> =
-            serde_json::from_str(&text(&result)).expect("a JSON array");
         assert!(every.iter().any(|row| row["id"] == other.as_str()));
+        daemon.gate.open();
+    }
+
+    #[tokio::test]
+    async fn a_session_the_capped_list_left_out_is_still_reached_by_its_id() {
+        let daemon = daemon().await;
+        let mut held = vec![daemon.session_id.clone()];
+        for _ in 0..LISTED {
+            held.push(other_session(&daemon).await);
+        }
+        let newest = held.last().expect("a session").clone();
+        let tokens = daemon.state.extensions.session_tokens();
+        let token = tokens.mint().expect("mints");
+        tokens.bind(&token, newest);
+        let agent = agent(&daemon.socket, &token).await;
+
+        let active = list_answer(&agent, serde_json::json!({})).await;
+        assert_eq!(ids(&active).len(), LISTED);
+        assert_eq!(active["left_out"], 1);
+        let shown = ids(&active);
+        let missing = held
+            .iter()
+            .find(|id| !shown.contains(id))
+            .expect("one is left out")
+            .clone();
+
+        let waited = agent
+            .call_tool(with_id("wait_session", &missing))
+            .await
+            .expect("answered");
+        assert_ne!(waited.is_error, Some(true), "{waited:?}");
+        assert!(text(&waited).contains("turn ended"), "{waited:?}");
+
+        uniji_daemon::ipc::handle_request(
+            ClientRequest::Archive(uniji_protocol::session::ArchiveSessionRequest::new(
+                missing.clone(),
+            )),
+            &daemon.state,
+        )
+        .await
+        .expect("archives");
+        let active = list_answer(&agent, serde_json::json!({})).await;
+        assert_eq!(active["left_out"], 0);
+        let every = list_answer(&agent, serde_json::json!({"archived": true})).await;
+        assert_eq!(ids(&every).len(), LISTED);
+        assert_eq!(every["left_out"], 1);
+        assert!(!ids(&every).contains(&missing), "the archived one is last");
         daemon.gate.open();
     }
 
@@ -1801,7 +1961,7 @@ mod tests {
         let tools = super::slimmed(SessionServer::tool_router()).list_all();
         assert_eq!(tools.len(), 11);
         let definitions = serde_json::to_string(&tools).expect("encodes");
-        assert!(definitions.len() < 5_500, "{} bytes", definitions.len());
+        assert!(definitions.len() < 6_000, "{} bytes", definitions.len());
         assert!(!definitions.contains("$schema"), "{definitions}");
         assert!(!definitions.contains("null"), "{definitions}");
     }

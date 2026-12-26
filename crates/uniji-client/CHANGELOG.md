@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `hub::serve` takes a `hub::RefuseStart`, asked before a `session/new` goes to a relayed server
+  (**breaking**).
+- `WebSocketLink::connect` fails with `Refused` for a device token `ws://` would carry in
+  cleartext, so `Merge` and `hub::serve` no longer dial that server again.
+- `questions::Questions::holds` tells whether a question still waits for an answer.
+- `Merge::send` resolves once a request is written, to a future of its answer.
 - `hub::serve` labels a relayed agent that has no `label` with the name its own server gives it,
   since its `name` carries the server's id.
 - `hub::serve` lists each relayed server under `sh.uniji/backends` after the core's own

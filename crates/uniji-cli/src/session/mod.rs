@@ -2,7 +2,7 @@
 //! steer them.
 
 mod act;
-mod caller;
+pub(crate) mod caller;
 pub(crate) mod later;
 mod start;
 mod tail;
@@ -72,6 +72,24 @@ impl From<Option<String>> for Which {
     }
 }
 
+/// `uniji session list`'s say over archived sessions.
+#[derive(Debug, clap::Args)]
+pub(crate) struct ArchivedArgs {
+    /// List archived sessions too.
+    #[arg(long)]
+    pub(crate) archived: bool,
+    /// With `--archived`, list at most this many archived sessions, the most recently
+    /// archived. Live sessions are always listed.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 50,
+        requires = "archived",
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    pub(crate) limit: u32,
+}
+
 /// What `uniji session list` keeps. Every filter given must hold.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filters {
@@ -83,6 +101,8 @@ pub struct Filters {
     pub state: Option<String>,
     /// Archived sessions are listed too; without it they are left out.
     pub archived: bool,
+    /// At most this many archived sessions, the most recently archived.
+    pub limit: Option<usize>,
 }
 
 impl Filters {
@@ -131,25 +151,56 @@ pub async fn list_on(
     json: bool,
     out: &mut (impl AsyncWrite + Unpin),
 ) -> Result<()> {
-    let sessions: Vec<SessionInfo> = rows(&mut connection)
+    let admitted: Vec<SessionInfo> = rows(&mut connection)
         .await?
         .into_iter()
         .filter(|row| filters.admits(row))
         .collect();
+    let (sessions, left_out) = bounded(admitted, filters.limit);
     let text = if json {
         document::render(&document::SessionList {
             sessions: &sessions,
+            archived_left_out: (left_out > 0).then_some(left_out),
         })?
     } else {
         render(&sessions)
     };
-    write(out, &text).await
+    write(out, &text).await?;
+    if left_out > 0 && !json {
+        eprintln!("{left_out} archived sessions left out; `--limit <N>` lists more");
+    }
+    Ok(())
+}
+
+/// Keeps the `limit` most recently archived of `rows`' archived sessions, in `rows`' order,
+/// and says how many it left out.
+fn bounded(rows: Vec<SessionInfo>, limit: Option<usize>) -> (Vec<SessionInfo>, usize) {
+    let mut archived: Vec<(usize, &SessionInfo)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| is_archived(row))
+        .collect();
+    let Some(limit) = limit.filter(|limit| archived.len() > *limit) else {
+        return (rows, 0);
+    };
+    archived.sort_by(|(_, a), (_, b)| {
+        (b.uniji.archived_at, &b.updated_at).cmp(&(a.uniji.archived_at, &a.updated_at))
+    });
+    let dropped: std::collections::HashSet<usize> =
+        archived[limit..].iter().map(|(at, _)| *at).collect();
+    let left_out = dropped.len();
+    let kept = rows
+        .into_iter()
+        .enumerate()
+        .filter(|(at, _)| !dropped.contains(at))
+        .map(|(_, row)| row)
+        .collect();
+    (kept, left_out)
 }
 
 pub(crate) async fn write(out: &mut (impl AsyncWrite + Unpin), text: &str) -> Result<()> {
-    out.write_all(text.as_bytes()).await?;
-    out.flush().await?;
-    Ok(())
+    crate::exit::closed_or(out.write_all(text.as_bytes()).await)?;
+    crate::exit::closed_or(out.flush().await)
 }
 
 /// The daemon that runs at `socket`; none is started.
@@ -223,6 +274,12 @@ pub(crate) async fn rows(connection: &mut Connection) -> Result<Vec<SessionInfo>
     Ok(serde_json::from_value::<ListSessionsResponse>(listed)
         .context("reading the daemon's session list")?
         .sessions)
+}
+
+/// A relaying daemon routes a session's request only after a list on this connection names it.
+/// The list omits side chats, so the request, not the list, decides whether a session exists.
+pub(crate) async fn learn_routes(connection: &mut Connection) -> Result<()> {
+    rows(connection).await.map(drop)
 }
 
 /// `session/list` for every session, archived ones included where the server serves archive.

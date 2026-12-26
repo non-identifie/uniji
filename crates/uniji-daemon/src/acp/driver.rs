@@ -23,7 +23,7 @@ use super::between_turns::{
     announce_unprompted_turn, end_own_turn, ends_own_turn, fold_between_turns, opens_own_turn,
 };
 use super::sink::DaemonSink;
-use super::titles::adopt_prompt_title;
+use super::titles::{adopt_prompt_title, title_from};
 use super::turn::{Inbox, asked, run_turn, take_in};
 use super::unknown_updates::take_idle_unknown;
 use crate::air_skill::SkillFile;
@@ -76,8 +76,11 @@ pub(crate) fn drive_turns(
     if inherited == Some(InheritedTurn::Cancelled) {
         turn.inherit_cancel();
     }
-    tokio::spawn(async move {
-        while let Some(prompt) = next_prompt(
+    tokio::spawn(crate::session_file::keeping_writes(async move {
+        if inherited.is_some() && crate::hooks::last_prompt_was_a_hooks(&transcript).await {
+            driving.mark_hook_chain();
+        }
+        while let Some(mut prompt) = next_prompt(
             &session_id,
             &mut inbox,
             session.as_mut(),
@@ -104,9 +107,13 @@ pub(crate) fn drive_turns(
                 driving.turn_ended();
                 continue;
             }
+            let title = title_from(&prompt);
+            state.hooks.tell_of_start(&session_id, &mut prompt.prompt);
             let id = record_handed(&state, &session_id, &transcript, &prompt).await;
             let message_id = minted_message_id(id);
-            adopt_prompt_title(&session_id, &prompt, &state).await;
+            if let Some(title) = title {
+                adopt_prompt_title(&session_id, &title, &state).await;
+            }
             // A client that hung up drops its receiver; the prompt still runs.
             let _ = reply.send(Ok(message_id.clone().into()));
             crate::turn_notice::record_pending(&state, &session_id, &transcript).await;
@@ -145,7 +152,7 @@ pub(crate) fn drive_turns(
             )
             .await;
         }
-    });
+    }));
 
     Driver { prompt_tx, turn }
 }
@@ -248,6 +255,9 @@ pub(super) async fn publish_config(
     state: &Arc<SharedState>,
     change: impl FnOnce(&mut SessionConfig),
 ) {
+    if state.subagents.holds(session_id) {
+        return crate::subagent_sessions::configure(state, session_id, change).await;
+    }
     let row_moved = {
         let mut sessions = state.sessions.lock().await;
         let Some(entry) = sessions.get_mut(session_id) else {

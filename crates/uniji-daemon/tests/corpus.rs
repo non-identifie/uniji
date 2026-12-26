@@ -100,7 +100,7 @@ impl Frozen {
         json!({
             "session": kept(&listed["sessions"][0]),
             "notify": entry.notify,
-            "archiveArmed": entry.archive_armed,
+            "archiveArmed": entry.is_archive_armed(),
             "sourceWorktree": entry.source_worktree,
             "background": entry.async_tasks.background(),
             "seq": opened["seq"],

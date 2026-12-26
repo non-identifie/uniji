@@ -29,7 +29,7 @@ pub(crate) async fn fork_capability(
         .fork)
 }
 
-pub(super) async fn rewind(
+pub(crate) async fn rewind(
     params: RewindRequest,
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {
@@ -39,7 +39,7 @@ pub(super) async fn rewind(
     Box::pin(crate::rewind::serve(params, state)).await
 }
 
-pub(super) async fn fork(
+pub(crate) async fn fork(
     params: ForkSessionRequest,
     title: Option<String>,
     state: &Arc<SharedState>,

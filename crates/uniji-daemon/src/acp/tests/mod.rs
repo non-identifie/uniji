@@ -39,36 +39,6 @@ mod tool_calls;
 mod turn_ends;
 mod updates;
 
-/// A turn no cancel stops and whose agent never goes away.
-struct Ungated;
-
-impl TurnGate for Ungated {
-    fn hand_over_then(
-        &self,
-        send: &mut dyn FnMut() -> Result<(), agent_client_protocol::Error>,
-    ) -> Result<Handoff, agent_client_protocol::Error> {
-        send().map(|()| Handoff::Sent)
-    }
-
-    fn gone(&self) -> BoxFuture<'_, ()> {
-        Box::pin(std::future::pending())
-    }
-
-    fn answered(&self) {}
-
-    fn hand_steer(&self, _: &QueuedReply) -> Option<PromptAnswer> {
-        None
-    }
-
-    fn steer_settled(&self) -> bool {
-        true
-    }
-
-    fn steer_handed_back(&self, _: &QueuedReply, _: PromptAnswer) -> bool {
-        false
-    }
-}
-
 fn no_steers() -> PendingSteers {
     PendingSteers::new(mpsc::unbounded_channel().1)
 }
@@ -110,6 +80,25 @@ fn wire(entry: &TranscriptEntry) -> Value {
 
 fn is_call(entry: &TranscriptEntry) -> bool {
     matches!(entry.body, entry::EntryBody::ToolCallUpdate(_))
+}
+
+/// The session updates of a committed tape, in order.
+fn updates_of(tape: &str) -> Vec<SessionUpdate> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/acp")
+        .join(tape);
+    std::fs::read_to_string(path)
+        .expect("the fixture is checked in")
+        .lines()
+        .skip(1)
+        .map(|line| serde_json::from_str::<Value>(line).expect("a tape line is JSON"))
+        .filter(|line| line["method"] == "session/update")
+        .map(|line| {
+            serde_json::from_value::<SessionNotification>(line["payload"]["params"].clone())
+                .expect("the SDK decodes the recorded update")
+                .update
+        })
+        .collect()
 }
 
 /// Drives a list of ACP updates through the fold and hands back the
@@ -227,7 +216,7 @@ impl SessionChannel for HungUp {
     }
 }
 
-/// [`Ungated`], noting whether the turn was answered.
+/// A turn no cancel stops and whose agent never goes away, noting whether it was answered.
 #[derive(Default)]
 struct Answering(std::sync::atomic::AtomicBool);
 
@@ -236,7 +225,7 @@ impl TurnGate for Answering {
         &self,
         send: &mut dyn FnMut() -> Result<(), agent_client_protocol::Error>,
     ) -> Result<Handoff, agent_client_protocol::Error> {
-        Ungated.hand_over_then(send)
+        send().map(|()| Handoff::Sent)
     }
 
     fn gone(&self) -> BoxFuture<'_, ()> {
@@ -280,7 +269,7 @@ async fn turns(script: Vec<TurnUpdate>) -> Vec<TranscriptEntry> {
             &[v2::ContentBlock::from("go")],
             &mut no_steers(),
             &mut OwnTurns::default(),
-            &Ungated,
+            &Answering::default(),
             state.shutdown.admitting(),
         )
         .await

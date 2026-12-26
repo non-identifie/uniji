@@ -15,7 +15,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use uniji_server::backend::Backend;
@@ -276,6 +277,11 @@ impl Daemon {
 async fn serve(stream: TcpStream, daemon: Daemon) {
     let mut offered = None;
     let echo_protocol = |request: &Request, mut response: Response| {
+        if request.uri().path() != "/ws" {
+            let mut refused = ErrorResponse::new(None);
+            *refused.status_mut() = StatusCode::NOT_FOUND;
+            return Err(refused);
+        }
         if let Some(protocol) = request.headers().get("Sec-WebSocket-Protocol") {
             offered = protocol.to_str().ok().map(str::to_string);
             response

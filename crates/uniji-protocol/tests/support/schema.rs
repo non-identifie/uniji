@@ -313,7 +313,7 @@ pub(crate) fn extension_documents(
 
 /// Whether `reference`, as an extension's document writes it, names an entry of its own
 /// `$defs`, the protocol's schema.json or acp.json.
-pub(crate) fn extension_ref_resolves(
+fn extension_ref_resolves(
     reference: &str,
     own: &Map<String, Value>,
     protocol_ref: &str,
@@ -334,4 +334,50 @@ pub(crate) fn extension_ref_resolves(
     } else {
         false
     }
+}
+
+/// Every distinct reference a schema and its meta document write.
+pub(crate) fn references(schema: &Value, meta: &Value) -> BTreeSet<String> {
+    let mut references = all_refs(schema);
+    references.extend(all_refs(&meta["meta_keys"]));
+    for table in ["methods", "notifications"] {
+        for sig in meta[table].as_object().expect("a table of names").values() {
+            references.extend(
+                ["params", "result"]
+                    .iter()
+                    .filter_map(|k| sig[*k].as_str())
+                    .map(str::to_owned),
+            );
+        }
+    }
+    references
+}
+
+/// The [`references`] of an extension's documents, each checked to resolve.
+pub(crate) fn resolved_references(
+    schema: &Value,
+    meta: &Value,
+    protocol_dir: &Path,
+    protocol_ref: &str,
+) -> BTreeSet<String> {
+    let own = schema["$defs"].as_object().expect("a $defs object");
+    let protocol = defs_of(&protocol_dir.join("schema.json"));
+    let acp = defs_of(&protocol_dir.join("acp.json"));
+    let references = references(schema, meta);
+    for reference in &references {
+        assert!(
+            extension_ref_resolves(reference, own, protocol_ref, &protocol, &acp),
+            "`{reference}` does not resolve"
+        );
+    }
+    references
+}
+
+/// The names a module of `pub const` strings declares.
+pub(crate) fn declared_names(source: &str) -> Vec<&str> {
+    source
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("pub const "))
+        .filter_map(|decl| decl.split('"').nth(1))
+        .collect()
 }

@@ -36,6 +36,7 @@ mod adapter_exit;
 pub mod adapter_upgrade;
 pub mod agent_auth;
 pub mod agent_cursors;
+pub mod agent_plugins;
 pub(crate) mod agent_refusal;
 pub mod agent_reload;
 pub(crate) mod air_failure;
@@ -45,7 +46,9 @@ pub(crate) mod air_subagents;
 pub mod air_suggestions;
 pub mod air_tasks;
 pub(crate) mod archive_tool;
+pub mod asks;
 pub(crate) mod attach_tool;
+pub mod attention;
 mod backend;
 pub mod browse;
 pub(crate) mod chain;
@@ -56,18 +59,21 @@ pub mod client_setup;
 pub mod config;
 pub(crate) mod cursors;
 pub mod declared_setup;
+pub mod discover;
 pub mod drain;
 pub(crate) mod elicitation;
 pub mod elicitation_lease;
 pub mod ephemeral;
 pub mod extension;
 pub mod file_links;
+pub mod finish_notice;
 pub mod fixtures;
 pub(crate) mod fork;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) mod fork_fixture;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) mod held_fixture;
+pub mod hooks;
 pub mod hub;
 pub(crate) mod instance;
 pub mod ipc;
@@ -80,6 +86,7 @@ pub mod message_hops;
 pub(crate) mod needs_user_tool;
 mod new_session;
 mod opentunnel;
+mod peer_requests;
 mod pending_steers;
 pub mod permission;
 pub mod pre_acp;
@@ -90,6 +97,7 @@ pub mod proxy;
 pub mod push;
 pub mod reattach;
 mod redact;
+pub mod relay_callers;
 pub mod restart;
 pub mod restore;
 pub(crate) mod resume_replay;
@@ -103,6 +111,8 @@ pub(crate) mod session_mentions;
 pub mod session_meta;
 pub mod session_token;
 pub(crate) mod session_view;
+pub mod shim;
+mod side_chat;
 #[cfg(test)]
 pub(crate) mod stall;
 pub mod start_keys;
@@ -126,6 +136,7 @@ pub mod vault;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) mod withheld_fixture;
 pub mod worktree;
+mod worktree_include;
 pub mod worktree_removal;
 pub mod ws;
 
@@ -180,22 +191,25 @@ fn log_adapters(adapters: &AdapterRegistry) {
     }
 }
 
+/// The adapters the daemon starts with, and how it starts one a reload adds.
 fn hosted_adapters(
     specs: &[AdvertisedAgent],
     adapter_env: &adapter_env::AdapterEnv,
     instance: &uniji_config::Instance,
-) -> Result<AdapterRegistry> {
+) -> Result<(AdapterRegistry, agent_reload::Runners)> {
     let spawn = uniji_adapter_host::hosted::AdapterSpawn::Hosted {
         program: std::env::current_exe().context("locating the uniji binary")?,
         hosts_dir: instance.hosts_dir(),
         idle_timeout: uniji_adapter_host::DEFAULT_IDLE_TIMEOUT,
     };
-    AdapterRegistry::new(acp::command_runners(
-        specs,
-        adapter_env,
-        &instance.socket(),
-        &spawn,
-    ))
+    let runner_for = acp::runner_by_name(adapter_env.clone(), instance.socket(), spawn);
+    let adapters = AdapterRegistry::new(
+        specs
+            .iter()
+            .map(|spec| (spec.name.clone(), runner_for(&spec.name)))
+            .collect(),
+    )?;
+    Ok((adapters, runner_for))
 }
 
 /// Brings the daemon up and serves it until shutdown.
@@ -220,6 +234,8 @@ pub async fn run(
     adapter_env: adapter_env::AdapterEnv,
     roots: Roots,
     worktrees: uniji_config::Worktrees,
+    hooks: Vec<uniji_config::Hook>,
+    agent_plugins: agent_plugins::AgentPlugins,
     instance: uniji_config::Instance,
     listen_addr: Option<SocketAddr>,
     extensions: Vec<extension::Factory>,
@@ -228,7 +244,7 @@ pub async fn run(
     declared_setup: declared_setup::DeclaredSetup,
     product_version: semver::Version,
     opentunnel: uniji_config::OpenTunnel,
-    relays: uniji_client::hub::Relays,
+    relays: hub::Relaying,
     reread: agent_reload::Reread,
 ) -> Result<()> {
     let specs = advertised(declared);
@@ -240,7 +256,7 @@ pub async fn run(
         worktree::apply_backup_choice(&worktree_root, worktrees.exclude_from_backups);
     }
 
-    let adapters = hosted_adapters(&specs, &adapter_env, &instance)?;
+    let (adapters, runner_for) = hosted_adapters(&specs, &adapter_env, &instance)?;
     log_adapters(&adapters);
 
     // Restored before the socket opens, so the first client sees the restored sessions.
@@ -269,9 +285,14 @@ pub async fn run(
         ),
         session_meta,
         roots,
+        hooks: hooks::Hooks::new(hooks, Some(socket_path.clone()))
+            .calling(&declared_setup)
+            .with_agent_plugins(agent_plugins),
+        shims: Some(Arc::new(shim::Shims::of_this_process())),
         worktrees_excluded_from_backups: worktrees.exclude_from_backups,
         worktree_idle_grace: state::idle_grace(&worktrees),
         persistence: state::Persistence::Required,
+        own_id: instance.daemon_id(&rustix::system::uname().nodename().to_string_lossy()),
         ..state::Parts::new(
             sessions_dir,
             adapters,
@@ -282,7 +303,8 @@ pub async fn run(
     });
     state.subagents.seed(restored_subagents);
     state.agent_source.set(reread);
-    state.relays.relay(relays);
+    state.agent_source.start_added_with(runner_for);
+    hub::relay(&state, relays, &instance);
     state.extensions.turn_off(tools_off);
     state.extensions.declare(declared_setup);
     state.extensions.link(
@@ -297,10 +319,7 @@ pub async fn run(
     let devices_file = instance
         .data_dir()
         .join(uniji_server::devices::DEVICES_FILE);
-    match uniji_server::devices::DeviceStore::open(&devices_file) {
-        Ok(devices) => state.push.follow_devices(devices),
-        Err(err) => tracing::warn!("revoked devices keep their push bindings: {err:#}"),
-    }
+    follow_devices(&state, &devices_file);
 
     let listener = ipc::bind(&socket_path)?;
     state.extensions.serve_at(socket_path.clone());
@@ -310,24 +329,29 @@ pub async fn run(
         Some(addr) => Some(ws::bind_gated(addr, &devices_file).await?),
         None => None,
     };
+    let mcp_listener = match listen_addr {
+        Some(addr) => mcp_http::bind_beside(addr).await,
+        None => None,
+    };
     state.extensions.revoke_tokens_turned_off();
     state
         .extensions
         .mount(mounts(&socket_path, state.extensions.session_tokens()));
-    if let Some(base) = ws_listener
-        .as_ref()
-        .and_then(|(listener, _)| listener.local_addr().ok())
-        .and_then(mcp_base)
-    {
+    if let Some(base) = mcp_listener.as_ref().and_then(mcp_http::base) {
         state.extensions.serve_http_at(base);
     }
     tracing::info!(socket = %socket_path.display(), "Uniji daemon listening");
 
     state.extensions.started(&socket_path).await;
+    // After the listeners: binding a parent hands its agent their addresses.
+    finish_notice::deliver_owed(&state).await;
 
     let served = opentunnel::serve_all(
-        listener,
-        ws_listener,
+        Listeners {
+            unix: listener,
+            ws: ws_listener,
+            mcp: mcp_listener,
+        },
         state,
         &opentunnel,
         &instance,
@@ -338,18 +362,11 @@ pub async fn run(
     served
 }
 
-/// Where an agent on this machine reaches the listener; `None` for any address
-/// but `127.0.0.1`, `::1` or every interface, since rmcp's default `Host`
-/// allowlist names only those.
-fn mcp_base(bound: SocketAddr) -> Option<String> {
-    let v4 = std::net::Ipv4Addr::LOCALHOST;
-    let v6 = std::net::Ipv6Addr::LOCALHOST;
-    let ip: std::net::IpAddr = match bound.ip() {
-        std::net::IpAddr::V4(ip) if ip == v4 || ip.is_unspecified() => v4.into(),
-        std::net::IpAddr::V6(ip) if ip == v6 || ip.is_unspecified() => v6.into(),
-        _ => return None,
-    };
-    Some(format!("http://{}", SocketAddr::new(ip, bound.port())))
+fn follow_devices(state: &SharedState, file: &std::path::Path) {
+    match uniji_server::devices::DeviceStore::open(file) {
+        Ok(devices) => state.push.follow_devices(devices),
+        Err(err) => tracing::warn!("revoked devices keep their push bindings: {err:#}"),
+    }
 }
 
 fn start_watchers(state: &Arc<SharedState>) {
@@ -359,11 +376,13 @@ fn start_watchers(state: &Arc<SharedState>) {
     push::follow_relays(state);
     restart::guard(state);
     worktree_removal::watch(state);
+    tokio::spawn(shim::warn_of_unhooked(state.clone()));
 }
 
-/// Serves the Uniji protocol on every transport this daemon was asked for.
+/// Serves the Uniji protocol on every transport this daemon was asked for, and
+/// the MCP endpoints beside the WebSocket listener.
 ///
-/// Both listeners arrive already **bound**, never as an address or a path to
+/// Every listener arrives already **bound**, never as an address or a path to
 /// bind here: an extension starts between the bind and the first accept, and
 /// may start a process whose first act is to connect ([`ipc::bind`],
 /// [`ws::bind`]). It also means a `--listen` that cannot be bound fails before
@@ -373,12 +392,12 @@ fn start_watchers(state: &Arc<SharedState>) {
 /// address to fall back to and nothing to default, so a daemon that was handed
 /// none cannot serve TCP.
 pub(crate) async fn serve_all(
-    listener: UnixListener,
-    ws_listener: Option<(TcpListener, uniji_server::devices::DeviceStore)>,
+    listeners: Listeners,
     state: Arc<state::SharedState>,
 ) -> anyhow::Result<()> {
-    let Some((ws_listener, gate)) = ws_listener else {
-        return ipc::serve_on(listener, state).await;
+    let Listeners { unix, ws, mcp } = listeners;
+    let Some((ws_listener, gate)) = ws else {
+        return ipc::serve_on(unix, state).await;
     };
 
     if ws_listener
@@ -390,32 +409,26 @@ pub(crate) async fn serve_all(
              anyone but a paired device",
         );
     }
-    // Both listeners share one shutdown signal; `try_join!` so either one failing stops the
+    let serve_mcp = async {
+        if let Some(listener) = mcp {
+            mcp_http::serve_on(listener, state.clone()).await;
+        }
+        Ok(())
+    };
+    // Every listener shares one shutdown signal; `try_join!` so one failing stops the
     // daemon rather than leaving it half-served.
     tokio::try_join!(
-        ipc::serve_on(listener, state.clone()),
-        ws::serve_on(ws_listener, state, Some(gate)),
+        ipc::serve_on(unix, state.clone()),
+        ws::serve_on(ws_listener, state.clone(), Some(gate)),
+        serve_mcp,
     )?;
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::mcp_base;
-
-    #[test]
-    fn the_mcp_endpoints_are_offered_only_where_their_host_is_allowed() {
-        let base = |addr: &str| mcp_base(addr.parse().expect("an address"));
-        assert_eq!(
-            base("127.0.0.1:8450").as_deref(),
-            Some("http://127.0.0.1:8450")
-        );
-        assert_eq!(
-            base("0.0.0.0:8450").as_deref(),
-            Some("http://127.0.0.1:8450")
-        );
-        assert_eq!(base("[::]:8450").as_deref(), Some("http://[::1]:8450"));
-        assert_eq!(base("127.0.0.2:8450"), None);
-        assert_eq!(base("100.64.0.7:8450"), None);
-    }
+/// What a daemon serves on, each already bound ([`serve_all`]).
+pub(crate) struct Listeners {
+    pub(crate) unix: UnixListener,
+    pub(crate) ws: Option<(TcpListener, uniji_server::devices::DeviceStore)>,
+    /// Bound only beside a WebSocket listener, and only ever on loopback.
+    pub(crate) mcp: Option<TcpListener>,
 }

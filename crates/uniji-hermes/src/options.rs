@@ -2,7 +2,7 @@
 //! reasoning effort, fast mode and the approval mode, read from `SessionLiveInfo`
 //! and set with `config.set`.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use uniji_protocol::envelope::RpcError;
 use uniji_protocol::session_options::{
     SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
@@ -48,6 +48,33 @@ pub(crate) struct Settings {
 pub(crate) struct Set {
     pub key: &'static str,
     pub value: String,
+}
+
+/// The `session.mutate` `model` payload a model choice is on the gateway's socket, which refuses
+/// it as a `config.set`.
+pub(crate) fn model_mutation(config_id: &str, value: &SessionConfigOptionValue) -> Option<Value> {
+    let (MODEL, SessionConfigOptionValue::Id { value }) = (config_id, value) else {
+        return None;
+    };
+    Some(match value.0.split_once(':') {
+        Some((provider, model)) => json!({"model": model, "provider": provider}),
+        None => json!({"model": &*value.0}),
+    })
+}
+
+/// The model a session stays on, from the `session.updated` of a pick Hermes deferred past a turn
+/// and then did not apply.
+pub(crate) fn kept_model(updated: &Value) -> Option<Value> {
+    if updated["operation"] != "model" {
+        return None;
+    }
+    match updated["status"].as_str()? {
+        "refused" => Some(json!({"model": updated["model"], "provider": updated["provider"]})),
+        "confirmation_required" => Some(json!({
+            "model": updated["committed_model"], "provider": updated["committed_provider"],
+        })),
+        _ => None,
+    }
 }
 
 impl Settings {
@@ -145,7 +172,7 @@ impl Settings {
         let mode = SessionConfigOption::select(
             MODE,
             "Mode",
-            if yolo { YOLO } else { ASK },
+            if yolo || fixed { YOLO } else { ASK },
             SessionConfigSelectOptions::Ungrouped(choices),
         )
         .category(SessionConfigOptionCategory::Mode);
@@ -676,6 +703,15 @@ mod tests {
             "the profile approves everything"
         );
         assert!(settings.set(MODE, &id(YOLO)).is_ok());
+    }
+
+    #[test]
+    fn a_profile_that_approves_everything_reads_as_bypass_whatever_the_session_flag() {
+        let mut settings = Settings::read(&info(), &catalogue());
+        settings.update(&json!({"yolo": false, "approval_mode": "off"}));
+        let options = settings.options();
+        assert_eq!(choices(&options), [YOLO]);
+        assert_eq!(&*select(&options, MODE).current_value.0, YOLO);
     }
 
     #[test]

@@ -43,11 +43,12 @@ pub enum Action {
     /// Takes the open session's queued prompt back into the draft, ahead of what
     /// was typed since.
     TakeBackQueued,
-    /// Gives the keyboard to a field holding the selected session's title.
+    /// Gives the keyboard to a field holding the title of the session at the
+    /// front: the open one, or the list's selected row.
     RenameSession,
-    /// Files the selected session in the archive.
+    /// Files the session at the front in the archive.
     ArchiveSession,
-    /// Brings the selected archived session back to the list.
+    /// Brings the archived session at the front back to the list.
     RestoreSession,
     /// Opens the choices of the open session's mode, and sets the one picked.
     Mode,
@@ -59,7 +60,7 @@ pub enum Action {
     /// Opens the choices of the open session's thinking level, and sets the
     /// one picked.
     ThinkingLevel,
-    /// Removes the selected archived session from every list.
+    /// Removes the archived session at the front from every list.
     DeleteSession,
     /// Gives the keyboard to a search of the open transcript, or closes it.
     SearchTranscript,
@@ -70,7 +71,8 @@ pub enum Action {
     BlockBelow,
     /// Copies the block the transcript's cursor is on to the clipboard.
     CopyBlock,
-    /// Hands the whole transcript to the person's pager.
+    /// Hands the whole transcript to the person's pager, or the ask the card
+    /// cuts.
     Pager,
     /// Puts the prompt the transcript's cursor is on back in the composer,
     /// where Enter returns the session to before it; on a prompt already

@@ -13,7 +13,7 @@ use super::close::{Release, an_open_session_runs_in, release, send_if_running};
 use super::dispatch::encode_result;
 use crate::state::{DaemonCommand, SharedState, TurnControl};
 
-pub(super) async fn delete(
+pub(crate) async fn delete(
     params: DeleteSessionRequest,
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {
@@ -41,6 +41,7 @@ pub(super) async fn delete(
     let removed = {
         let mut sessions = state.sessions.lock().await;
         let removed = sessions.remove(&session_id);
+        state.hooks.forget_start(&session_id);
         // Published under the lock, for `publish_session_changed`'s reason: a
         // `session/list` snapshot and its `seq` must agree on this row.
         if removed.is_some() {

@@ -9,6 +9,7 @@ use image::ImageReader;
 use percent_encoding::percent_decode_str;
 use serde_json::json;
 use uniji_protocol::prompt::{ResourceLink, media_uri};
+use uniji_server::upload::mime_for;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Segment<'a> {
@@ -143,22 +144,6 @@ fn unescape_until(text: &str, close: char) -> Option<(String, usize)> {
         }
     }
     None
-}
-
-pub(crate) fn mime_for(path: &Path) -> &'static str {
-    let extension = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase);
-    match extension.as_deref() {
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("bmp") => "image/bmp",
-        Some("tif" | "tiff") => "image/tiff",
-        _ => "application/octet-stream",
-    }
 }
 
 /// Derived from the path, not minted, so a link outlives a translator restart.
@@ -354,13 +339,6 @@ mod tests {
     fn urls_and_plain_text_stay_text() {
         let text = "![x](https://e.com/a.png) ![d](data:image/png,x) and ![ unclosed";
         assert_eq!(split(text), [Segment::Text(text)]);
-    }
-
-    #[test]
-    fn mime_follows_the_extension() {
-        assert_eq!(mime_for(Path::new("/t/a.PNG")), "image/png");
-        assert_eq!(mime_for(Path::new("/t/a.jpeg")), "image/jpeg");
-        assert_eq!(mime_for(Path::new("/t/a")), "application/octet-stream");
     }
 
     #[test]

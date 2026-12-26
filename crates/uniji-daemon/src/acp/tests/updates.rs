@@ -99,6 +99,124 @@ async fn a_terminal_is_recorded_before_the_call_naming_it_and_its_output_appende
     assert_eq!(bodies.len(), 3, "{bodies:#?}");
 }
 
+/// codex-acp's own updates, forged from a recording of 2.17.0 declared to as the daemon declares
+/// itself: a shell command that fails, a listing, then a file read, whose text it never sends.
+#[tokio::test]
+async fn codexs_command_output_is_kept_on_the_calls_that_ran_it() {
+    let entries = folded(updates_of("codex-commands.tape.jsonl")).await;
+    let reloaded: Vec<Value> = entries
+        .iter()
+        .map(|entry| {
+            let stored = serde_json::to_string(entry).expect("serializes");
+            let back: TranscriptEntry = serde_json::from_str(&stored).expect("decodes");
+            assert_eq!(&back, entry);
+            wire(&back)
+        })
+        .collect();
+
+    assert_eq!(
+        reloaded[0],
+        json!({
+            "sessionUpdate": "terminal_update", "terminalId": "exec-1", "cwd": "/Users/demo/garden",
+            "output": {"data": "YmVkIDEgd2F0ZXJlZApiZWQgMiB3YXRlcmVkCg=="},
+            "exitStatus": {"exitCode": 3}
+        })
+    );
+    assert_eq!(reloaded[1]["toolCallId"], "exec-1");
+    assert_eq!(reloaded[1]["status"], "failed");
+    assert_eq!(
+        reloaded[1]["content"],
+        json!([{"type": "terminal", "terminalId": "exec-1"}])
+    );
+    assert_eq!(reloaded[2]["toolCallId"], "exec-2");
+    assert_eq!(
+        reloaded[2]["content"],
+        json!([{"type": "content", "content": {"type": "text", "text": "```console\nplants.txt\n```"}}])
+    );
+    assert_eq!(reloaded[3]["toolCallId"], "exec-3");
+    assert!(reloaded[3].get("content").is_none(), "{reloaded:#?}");
+    assert_eq!(reloaded.len(), 5, "{reloaded:#?}");
+}
+
+/// codex-acp 2.18's answer to a chunk it missed: the whole output as the ended call's text.
+#[tokio::test]
+async fn a_whole_output_sent_at_a_commands_end_replaces_what_its_terminal_held() {
+    let update = |update: Value| serde_json::from_value(update).expect("an ACP update");
+    let entries = folded(vec![
+        update(
+            json!({"sessionUpdate": "tool_call", "toolCallId": "exec-1", "title": "water",
+            "name": "exec_command", "content": [{"type": "terminal", "terminalId": "exec-1"}],
+            "_meta": {"terminal_info": {"terminal_id": "exec-1", "cwd": "/Users/demo/garden"}}}),
+        ),
+        update(
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "exec-1",
+            "_meta": {"terminal_output": {"terminal_id": "exec-1", "data": "two\n"}}}),
+        ),
+        update(
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "exec-1",
+            "status": "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": "one\ntwo\n"}}],
+            "_meta": {"terminal_exit": {"terminal_id": "exec-1", "exit_code": 0, "signal": null}}}),
+        ),
+    ])
+    .await;
+
+    assert_eq!(wire(&entries[0])["output"], json!({"data": "b25lCnR3bwo="}));
+    assert_eq!(
+        wire(&entries[1])["content"],
+        json!([{"type": "terminal", "terminalId": "exec-1"}])
+    );
+}
+
+/// Another agent's closing text is its own, and each `_meta` key names the terminal it is about.
+#[tokio::test]
+async fn an_unnamed_calls_closing_text_and_each_keys_terminal_are_kept_apart() {
+    let update = |update: Value| serde_json::from_value(update).expect("an ACP update");
+    let entries = folded(vec![
+        update(
+            json!({"sessionUpdate": "tool_call", "toolCallId": "call-1", "title": "water",
+            "_meta": {"terminal_info": {"terminal_id": "b"}}}),
+        ),
+        update(
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "call-1",
+            "content": [{"type": "content", "content": {"type": "text", "text": "Stopped"}}],
+            "_meta": {"terminal_output": {"terminal_id": "a", "data": "one\n"},
+                "terminal_exit": {"terminal_id": "b", "exit_code": 1, "signal": null}}}),
+        ),
+    ])
+    .await;
+
+    let bodies: Vec<Value> = entries.iter().map(wire).collect();
+    let of = |id: &str| bodies.iter().find(|body| body["terminalId"] == id);
+    let (a, b) = (of("a").expect("a is held"), of("b").expect("b is held"));
+    assert_eq!(a["output"], json!({"data": "b25lCg=="}));
+    assert!(a.get("exitStatus").is_none(), "{a}");
+    assert_eq!(b["exitStatus"], json!({"exitCode": 1}));
+    assert!(b.get("output").is_none(), "{b}");
+    let call = bodies.iter().find(|body| body["toolCallId"] == "call-1");
+    assert_eq!(
+        call.expect("the call is held")["content"],
+        json!([
+            {"type": "content", "content": {"type": "text", "text": "Stopped"}},
+            {"type": "terminal", "terminalId": "a"},
+            {"type": "terminal", "terminalId": "b"}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn a_commands_terminal_stops_growing_at_a_mebibyte() {
+    let grow = json!({"sessionUpdate": "tool_call_update", "toolCallId": "exec-1",
+        "_meta": {"terminal_output": {"terminal_id": "exec-1", "data": "x".repeat(700 * 1024)}}});
+    let updates = (0..3)
+        .map(|_| serde_json::from_value(grow.clone()).expect("an ACP update"))
+        .collect();
+    let held = wire(&folded(updates).await[0]);
+    let data = held["output"]["data"].as_str().expect("output is held");
+    let bytes = data_encoding::BASE64.decode(data.as_bytes());
+    assert_eq!(bytes.expect("base64").len(), 1 << 20);
+}
+
 /// Every entry the translation produces must survive a round trip through
 /// the daemon's own wire — the property a client on the other end depends on.
 #[tokio::test]

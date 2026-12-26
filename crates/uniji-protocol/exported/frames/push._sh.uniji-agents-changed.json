@@ -1,0 +1,19 @@
+{
+  "jsonrpc": "2.0",
+  "method": "_sh.uniji/agents/changed",
+  "params": {
+    "agents": [
+      {
+        "name": "agent-a",
+        "command": "agent-a-acp",
+        "backend": "example-server"
+      },
+      {
+        "name": "agent-a",
+        "command": "relay:agent-a",
+        "label": "Agent A",
+        "backend": "example-server"
+      }
+    ]
+  }
+}

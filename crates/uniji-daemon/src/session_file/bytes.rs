@@ -9,11 +9,12 @@ use uniji_protocol::session_options::SessionConfigOption;
 use super::{
     Record, SessionHeader, Transcript, append_entry, persist_entries, persist_header,
     persist_rebound, persist_rewound, record_archive_armed, record_background, record_child_report,
-    record_closed, record_config, record_entry, record_generated, record_mark, record_needs_user,
-    record_prompt, record_rename, record_title, record_unread, record_worktree_branch,
-    record_worktree_kept, record_worktree_released, record_worktree_source, transcript_file_name,
-    update_entry,
+    record_closed, record_config, record_entry, record_finish_notice, record_generated,
+    record_mark, record_needs_user, record_prompt, record_rename, record_title, record_unread,
+    record_worktree_branch, record_worktree_kept, record_worktree_released, record_worktree_source,
+    transcript_file_name, update_entry,
 };
+use crate::attention::{Attention, Request};
 use crate::config::SessionConfig;
 use crate::state::SharedState;
 use crate::stored::FORMAT_VERSION;
@@ -187,8 +188,8 @@ async fn write_the_rest(state: &SharedState) {
     }))
     .expect("an entry decodes");
     persist_rewound(state, SESSION, "acp-3", &dropped).await;
-    record_rename(state, SESSION, "Mine").await;
-    record_title(state, SESSION, "Its own").await;
+    record_rename(state, SESSION, "Mine", false).await;
+    record_title(state, SESSION, "Its own", false).await;
     record_generated(state, SESSION, "Generated").await;
     record_closed(state, SESSION, Some(7)).await;
     record_closed(state, SESSION, None).await;
@@ -200,12 +201,23 @@ async fn write_the_rest(state: &SharedState) {
     ] {
         record_mark(state, SESSION, &mark).await;
     }
-    record_needs_user(state, SESSION, Some("Sign in".to_string())).await;
-    record_needs_user(state, SESSION, None).await;
+    let mut attention = Attention::default();
+    attention.raise(Request::new("Sign in", None), 0);
+    record_needs_user(state, SESSION, &attention).await;
+    attention.withdraw();
+    record_needs_user(state, SESSION, &attention).await;
+    attention.raise(Request::new("Merge", Some("Checks are green".into())), 0);
+    record_needs_user(state, SESSION, &attention).await;
+    attention.dismiss("Merge");
+    record_needs_user(state, SESSION, &attention).await;
     record_unread(state, SESSION, Some(11)).await;
     record_worktree_released(state, SESSION).await;
     record_worktree_branch(state, SESSION, "feat/a".to_string()).await;
-    record_worktree_kept(state, SESSION, Some("dirty".to_string())).await;
+    let dirty = crate::worktree::KeptTree {
+        why: "dirty".to_string(),
+        passes: false,
+    };
+    record_worktree_kept(state, SESSION, Some(dirty)).await;
     let source = serde_json::from_value(json!({
         "owner": "stub:1:a", "lastSeenBranch": "feat/b",
         "worktree": {"path": "/w", "branch": "feat/a", "mainCheckout": "/r"},
@@ -227,6 +239,13 @@ async fn write_the_rest(state: &SharedState) {
         seq: Some(7),
     };
     record_child_report(state, SESSION, chunk).await;
+    let notice = crate::finish_notice::FinishNotice {
+        title: Some("Review the parser".to_string()),
+        hops: 1,
+        how: Some("finished its turn.".to_string()),
+        sending: false,
+    };
+    record_finish_notice(state, SESSION, Some(&notice)).await;
 }
 
 fn normalized(contents: &str) -> String {

@@ -120,6 +120,7 @@ mod tests {
             notify: true,
             unattended: false,
             needs_user: Some("PR #57 is green".to_string()),
+            silenced: false,
             last_prompt_at: None,
             said: said.clone(),
         }

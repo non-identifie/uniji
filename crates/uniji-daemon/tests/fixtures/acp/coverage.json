@@ -7,9 +7,7 @@
   "AvailableCommandsUpdate.availableCommands": "read",
   "PromptSuggestion.prompt": {"drop": "no adapter sends ACP's draft update yet; the daemon reads claude-agent-acp's suggestions from session_info_update._meta (crates/uniji-daemon/src/air_suggestions.rs)"},
   "PromptSuggestionsUpdate.suggestions": {"drop": "no adapter sends ACP's draft update yet; the daemon reads claude-agent-acp's suggestions from session_info_update._meta (crates/uniji-daemon/src/air_suggestions.rs)"},
-  "SessionRewound.cursorId": "read",
   "SessionUpdate::cursor_update": "read",
-  "SessionUpdate::session_rewound": "read",
   "SessionUpdate::prompt_suggestions_update": {"drop": "no adapter sends ACP's draft update yet; the daemon reads claude-agent-acp's suggestions from session_info_update._meta (crates/uniji-daemon/src/air_suggestions.rs)"},
   "UnstructuredCommandInput.hint": "read",
 
@@ -71,8 +69,7 @@
   "RequestPermissionResponse.outcome": "read",
   "SelectedPermissionOutcome.optionId": "read",
 
-  "CursorCapabilities.fork": {"drop": "the daemon forks at the AIR cut point, after an agent message it holds, so it never passes an agent's cursor to session/fork"},
-  "CursorCapabilities.rewind": "read",
+  "CursorCapabilities.fork": "read",
   "CursorCompactionAnchor.compactionId": "read",
   "CursorCompactionAnchor.position": "read",
   "CursorMessageAnchor.messageId": "read",

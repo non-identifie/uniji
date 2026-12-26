@@ -6,8 +6,6 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-mod support;
-
 use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::os::fd::OwnedFd;
@@ -175,7 +173,7 @@ struct Client(Child);
 
 impl Drop for Client {
     fn drop(&mut self) {
-        support::stop(&mut self.0);
+        crate::support::stop(&mut self.0);
     }
 }
 

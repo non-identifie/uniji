@@ -14,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
+use uniji_server::credential::CleartextCredential;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCESS_COOKIE: &str = "hermes_session_at";
@@ -75,9 +76,21 @@ pub enum LoginError {
     /// Any other status, which is its number.
     #[error("the dashboard answered {0}")]
     Unexpected(u16),
+    /// The password would cross to the dashboard in cleartext, so nothing was sent.
+    #[error(transparent)]
+    Cleartext(CleartextCredential),
     /// The dashboard could not be reached or its answer could not be read.
     #[error("{0}")]
     Unreachable(anyhow::Error),
+}
+
+impl LoginError {
+    fn of_origin(error: anyhow::Error) -> Self {
+        match error.downcast() {
+            Ok(cleartext) => Self::Cleartext(cleartext),
+            Err(error) => Self::Unreachable(error),
+        }
+    }
 }
 
 /// A fenced write's refusals that a fresh read of the row clears and read state
@@ -99,7 +112,7 @@ impl Login {
     ///
     /// [`LoginError::Unreachable`] when the dashboard does not answer.
     pub async fn version(&self) -> Result<Option<String>, LoginError> {
-        let origin = Origin::parse(&self.url).map_err(LoginError::Unreachable)?;
+        let origin = Origin::parse(&self.url).map_err(LoginError::of_origin)?;
         let status = origin
             .request(hyper::Method::GET, "/api/status", None, None)
             .await
@@ -107,7 +120,7 @@ impl Login {
         Ok(status
             .status
             .is_success()
-            .then(|| status.body["version"].as_str().map(ToString::to_string))
+            .then(|| status.body()["version"].as_str().map(ToString::to_string))
             .flatten())
     }
 
@@ -123,7 +136,7 @@ impl Login {
 
     /// A single-use ticket for the gateway socket, for the session `cookie` names.
     pub(crate) async fn ticket_with(&self, cookie: &str) -> Result<String, LoginError> {
-        let origin = Origin::parse(&self.url).map_err(LoginError::Unreachable)?;
+        let origin = Origin::parse(&self.url).map_err(LoginError::of_origin)?;
         let ticket = origin
             .post("/api/auth/ws-ticket", Some(cookie), &json!({}))
             .await
@@ -132,7 +145,7 @@ impl Login {
             return Err(LoginError::Unexpected(ticket.status.as_u16()));
         }
         ticket
-            .body
+            .body()
             .get("ticket")
             .and_then(Value::as_str)
             .map(ToString::to_string)
@@ -146,7 +159,7 @@ impl Login {
     /// [`LoginError::Refused`], [`LoginError::Throttled`] or [`LoginError::NoSession`] when the login
     /// does not pass, and [`LoginError::Unreachable`] when the dashboard does not answer.
     pub async fn cookie(&self) -> Result<String, LoginError> {
-        let origin = Origin::parse(&self.url).map_err(LoginError::Unreachable)?;
+        let origin = Origin::parse(&self.url).map_err(LoginError::of_origin)?;
         let login = origin
             .post(
                 "/auth/password-login",
@@ -192,9 +205,9 @@ impl Login {
             .request(hyper::Method::PATCH, path, Some(cookie), Some(body))
             .await?;
         Ok(match response.status {
-            status if status.is_success() => PatchAnswer::Done(response.body),
+            status if status.is_success() => PatchAnswer::Done(response.json(path)?),
             StatusCode::CONFLICT
-                if MOVED.contains(&response.body["detail"].as_str().unwrap_or("")) =>
+                if MOVED.contains(&response.body()["detail"].as_str().unwrap_or("")) =>
             {
                 PatchAnswer::Conflict
             }
@@ -214,7 +227,7 @@ impl Login {
             .await?;
         match response.status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Ok(None),
-            status if status.is_success() => Ok(Some(response.body)),
+            status if status.is_success() => Ok(Some(response.json(path)?)),
             status => bail!("the dashboard answered {status} to {path}"),
         }
     }
@@ -269,9 +282,9 @@ impl Login {
         let origin = Origin::parse(&self.url)?;
         let response = origin.request(method, path, Some(cookie), body).await?;
         Ok(match response.status {
-            status if status.is_success() => RouteAnswer::Done(response.body),
+            status if status.is_success() => RouteAnswer::Done(response.json(path)?),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => RouteAnswer::Unauthorized,
-            status => RouteAnswer::Failed(status, response.body),
+            status => RouteAnswer::Failed(status, response.body()),
         })
     }
 }
@@ -286,7 +299,23 @@ pub(crate) struct Origin {
 struct Response {
     status: StatusCode,
     set_cookies: Vec<String>,
-    body: Value,
+    bytes: Bytes,
+}
+
+impl Response {
+    /// The body as JSON, `Null` when it is not.
+    fn body(&self) -> Value {
+        serde_json::from_slice(&self.bytes).unwrap_or(Value::Null)
+    }
+
+    /// The body as JSON, refused when it is not: an empty answer is `Null`.
+    fn json(&self, path: &str) -> anyhow::Result<Value> {
+        if self.bytes.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&self.bytes)
+            .with_context(|| format!("the dashboard's answer to {path} is not JSON"))
+    }
 }
 
 impl Origin {
@@ -405,7 +434,7 @@ impl Origin {
         Ok(Response {
             status,
             set_cookies,
-            body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            bytes,
         })
     }
 }
@@ -584,6 +613,31 @@ mod tests {
             login_to(url).ticket().await,
             Err(LoginError::Throttled)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_rest_answer_that_is_not_json_is_refused_not_read_as_null() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = read_request(&mut stream).await;
+                let answer = http::response(200, "OK", "text/html", b"<html>proxy</html>");
+                let _ = stream.write_all(&answer).await;
+            }
+        });
+        let login = login_to(url);
+
+        let read = login.get("/api/sessions", "c=1").await;
+        let routed = login
+            .route(hyper::Method::GET, "/api/sessions", "c=1", None)
+            .await;
+        let patched = login.patch("/api/sessions/s", "c=1", &json!({})).await;
+
+        for refused in [read.map(|_| ()), routed.map(|_| ()), patched.map(|_| ())] {
+            let error = refused.expect_err("an HTML body read as an answer");
+            assert!(format!("{error:#}").contains("not JSON"), "{error:#}");
+        }
     }
 
     #[tokio::test]

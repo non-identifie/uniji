@@ -27,10 +27,7 @@ fn message_ids(entries: &[TranscriptEntry]) -> Vec<String> {
 }
 
 fn submits(fake: &FakeHermes) -> usize {
-    fake.requests()
-        .iter()
-        .filter(|request| request["method"] == "prompt.submit")
-        .count()
+    common::sent(fake, "prompt.submit").len()
 }
 
 /// Sends the prompt `key` names, its turn answered `row`, and waits for the turn's end.

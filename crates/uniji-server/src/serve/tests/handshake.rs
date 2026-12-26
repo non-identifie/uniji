@@ -1,18 +1,13 @@
 use super::*;
 
-fn initialize_with(params: &Value) -> Vec<u8> {
+fn initialize_with(params: &Value) -> Value {
     json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params})
-        .to_string()
-        .into_bytes()
 }
 
 #[tokio::test]
 async fn an_acp_version_below_the_one_served_is_refused_and_the_connection_stays_open() {
     let (received, mut lines) = answering();
-    received
-        .send(initialize_with(&json!({"protocolVersion": 1})))
-        .await
-        .expect("answering");
+    feed(&received, &initialize_with(&json!({"protocolVersion": 1}))).await;
     let refused = next_frame(&mut lines).await;
     assert_eq!(
         refused["error"]["code"],
@@ -26,20 +21,14 @@ async fn an_acp_version_below_the_one_served_is_refused_and_the_connection_stays
 
     let resume = json!({"jsonrpc": "2.0", "id": 2, "method": "session/resume",
         "params": {"sessionId": "a1"}});
-    received
-        .send(resume.to_string().into_bytes())
-        .await
-        .expect("answering");
+    feed(&received, &resume).await;
     assert_eq!(
         next_frame(&mut lines).await["error"],
         json!(RpcError::initialize_required(method::RESUME)),
         "a refused initialize promotes nothing"
     );
 
-    received
-        .send(initialize_frame(3).to_string().into_bytes())
-        .await
-        .expect("answering");
+    feed(&received, &initialize_frame(3)).await;
     let greeted = next_frame(&mut lines).await;
     assert_eq!(greeted["result"]["protocolVersion"], 2, "{greeted}");
 }
@@ -75,10 +64,7 @@ async fn answer_to(
     (received, lines): &mut (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Outbound>),
     frame: Value,
 ) -> Value {
-    received
-        .send(frame.to_string().into_bytes())
-        .await
-        .expect("answering");
+    feed(received, &frame).await;
     let answered = next_frame(lines).await;
     assert_eq!(answered["id"], frame["id"], "{answered}");
     answered
@@ -87,15 +73,7 @@ async fn answer_to(
 #[tokio::test]
 async fn a_repeated_initialize_sets_what_the_stream_carries() {
     let (live, _) = broadcast::channel(8);
-    let say = |number| {
-        let emitted = (on_no_topic(), None);
-        live.send(Numbered {
-            number,
-            emitted,
-            via: None,
-        })
-        .expect("subscribed");
-    };
+    let say = |number| publish(&live, number, (on_no_topic(), None));
     let mut peer = answering_with(Arc::new(Stub {
         live: Some(live.clone()),
         ..Stub::default()
@@ -164,10 +142,7 @@ async fn initialize_is_refused_after_the_first_other_request() {
     answer_to(&mut peer, initialize_frame(1)).await;
     let notification = json!({"jsonrpc": "2.0", "method": "session/cancel",
         "params": {"sessionId": "a1"}});
-    peer.0
-        .send(notification.to_string().into_bytes())
-        .await
-        .expect("answering");
+    feed(&peer.0, &notification).await;
     let repeated = answer_to(&mut peer, initialize_frame(2)).await;
     assert!(repeated.get("result").is_some(), "{repeated}");
 
@@ -197,10 +172,7 @@ async fn an_acp_version_above_the_one_served_is_answered_with_it() {
         json!({"protocolVersion": 65535, "info": 4, "capabilities": [], "_meta": 5}),
     ] {
         let (received, mut lines) = answering();
-        received
-            .send(initialize_with(&params))
-            .await
-            .expect("answering");
+        feed(&received, &initialize_with(&params)).await;
         let greeted = next_frame(&mut lines).await;
         assert_eq!(greeted["result"]["protocolVersion"], 2, "{greeted}");
     }
@@ -215,10 +187,7 @@ async fn a_malformed_acp_version_is_invalid_params() {
         json!({"protocolVersion": "2", "info": info}),
         json!({"protocolVersion": 65536, "info": info}),
     ] {
-        received
-            .send(initialize_with(&params))
-            .await
-            .expect("answering");
+        feed(&received, &initialize_with(&params)).await;
         let refused = next_frame(&mut lines).await;
         assert_eq!(
             refused["error"]["code"],
@@ -241,26 +210,15 @@ fn assert_refuses_a_batch(answer: &Value) {
 
 #[tokio::test]
 async fn a_batch_is_refused_once_and_the_connection_stays() {
-    let (outbound, mut lines) = Outbox::new();
-    let (received, inbound) = mpsc::channel(INBOUND_DEPTH);
-    tokio::spawn(answer_in_order(
-        Arc::new(Stub::default()),
-        inbound,
-        outbound,
-        Opening::default(),
-    ));
+    let (received, mut lines) = answering();
     let resume = json!({"jsonrpc": "2.0", "id": 7, "method": "session/resume",
         "params": {"sessionId": "a1"}});
-    let send = async |frame: &Value| {
-        let line = frame.to_string().into_bytes();
-        received.send(line).await.expect("answering");
-    };
 
     for batch in [json!([]), json!([initialize_frame(0)])] {
-        send(&batch).await;
+        feed(&received, &batch).await;
         assert_refuses_a_batch(&next_frame(&mut lines).await);
     }
-    send(&resume).await;
+    feed(&received, &resume).await;
     let unpromoted = next_frame(&mut lines).await;
     assert_eq!(
         unpromoted["error"],
@@ -268,7 +226,7 @@ async fn a_batch_is_refused_once_and_the_connection_stays() {
         "an initialize in a batch promotes nothing: {unpromoted}"
     );
 
-    send(&initialize_frame(1)).await;
+    feed(&received, &initialize_frame(1)).await;
     assert_eq!(next_frame(&mut lines).await["id"], 1);
     for batch in [
         json!([resume, resume]),
@@ -277,10 +235,10 @@ async fn a_batch_is_refused_once_and_the_connection_stays() {
         json!([1]),
         json!([]),
     ] {
-        send(&batch).await;
+        feed(&received, &batch).await;
         assert_refuses_a_batch(&next_frame(&mut lines).await);
     }
-    send(&resume).await;
+    feed(&received, &resume).await;
     assert_hears_the_current_state(&mut lines).await;
     let served = next_frame(&mut lines).await;
     assert_eq!(served["id"], 7, "{served}");
@@ -289,14 +247,7 @@ async fn a_batch_is_refused_once_and_the_connection_stays() {
 
 #[tokio::test]
 async fn a_null_id_is_refused_and_the_next_request_is_served() {
-    let (outbound, mut lines) = Outbox::new();
-    let (received, inbound) = mpsc::channel(INBOUND_DEPTH);
-    tokio::spawn(answer_in_order(
-        Arc::new(Stub::default()),
-        inbound,
-        outbound,
-        Opening::default(),
-    ));
+    let (received, mut lines) = answering();
     for frame in [
         initialize_frame(0),
         json!({"jsonrpc": "2.0", "id": null, "method": "session/resume",
@@ -304,8 +255,7 @@ async fn a_null_id_is_refused_and_the_next_request_is_served() {
         json!({"jsonrpc": "2.0", "id": 1, "method": "session/resume",
             "params": {"sessionId": "a1"}}),
     ] {
-        let line = frame.to_string().into_bytes();
-        received.send(line).await.expect("answering");
+        feed(&received, &frame).await;
     }
     assert_eq!(next_frame(&mut lines).await["id"], 0);
     let refused = next_frame(&mut lines).await;
@@ -320,14 +270,7 @@ async fn a_null_id_is_refused_and_the_next_request_is_served() {
 #[tokio::test]
 async fn a_batch_behind_an_unanswered_request_is_refused_without_waiting_on_it() {
     let stub = Arc::new(Stub::default());
-    let (outbound, mut lines) = Outbox::new();
-    let (received, inbound) = mpsc::channel(INBOUND_DEPTH);
-    tokio::spawn(answer_in_order(
-        Arc::clone(&stub),
-        inbound,
-        outbound,
-        Opening::default(),
-    ));
+    let (received, mut lines) = answering_with(Arc::clone(&stub));
     greeted(&received, &mut lines, &["a1"]).await;
     for frame in [
         json!({"jsonrpc": "2.0", "id": 1, "method": "session/prompt",
@@ -335,8 +278,7 @@ async fn a_batch_behind_an_unanswered_request_is_refused_without_waiting_on_it()
         json!([{"jsonrpc": "2.0", "id": 2, "method": "session/resume",
             "params": {"sessionId": "a1"}}]),
     ] {
-        let line = frame.to_string().into_bytes();
-        received.send(line).await.expect("answering");
+        feed(&received, &frame).await;
     }
     assert_refuses_a_batch(&next_frame(&mut lines).await);
     while stub.lock.try_lock().is_ok() {

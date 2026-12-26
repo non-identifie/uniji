@@ -28,6 +28,15 @@ enum Feed {
     Drop,
 }
 
+struct Feeds(broadcast::Sender<Feed>);
+
+impl Default for Feeds {
+    fn default() -> Self {
+        Self(broadcast::channel(256).0)
+    }
+}
+
+#[derive(Default)]
 struct Shared {
     token: Mutex<String>,
     version: Mutex<String>,
@@ -82,8 +91,9 @@ struct Shared {
     staged: Mutex<HashMap<String, String>>,
     busy: AtomicBool,
     lost: Mutex<Option<String>>,
-    feed: broadcast::Sender<Feed>,
+    feed: Feeds,
     streams: AtomicUsize,
+    message_reads: AtomicUsize,
     holding_forms: AtomicBool,
     parked_forms: AtomicUsize,
     parking_project: AtomicBool,
@@ -102,6 +112,16 @@ fn take_failure(failing: &Mutex<usize>) -> bool {
     let fails = *left > 0;
     *left = left.saturating_sub(1);
     fails
+}
+
+fn param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+}
+
+fn located(query: &str) -> Option<String> {
+    param(query, "location%5Bdirectory%5D").map(decoded)
 }
 
 /// A loopback `opencode serve` answering from what a test sets, for tests of this and other crates.
@@ -148,64 +168,9 @@ impl FakeOpenCode {
             version: Mutex::new(crate::KNOWN_VERSION.to_string()),
             hostname: Mutex::new("localhost".to_string()),
             message_page_size: AtomicUsize::new(50),
-            pages: Mutex::new(Vec::new()),
             location: Mutex::new(Some("/Users/demo".to_string())),
-            projects: Mutex::new(Vec::new()),
-            directories: Mutex::new(HashMap::new()),
-            files: Mutex::new(HashMap::new()),
-            learned: Mutex::new(HashMap::new()),
-            creates: Mutex::new(Vec::new()),
-            worktrees: Mutex::new(Vec::new()),
-            worktree_refusal: Mutex::new(None),
-            removals: Mutex::new(Vec::new()),
-            removal_refusal: Mutex::new(None),
-            creating_fails: Mutex::new(false),
-            targets: Mutex::new(Vec::new()),
-            messages: Mutex::new(HashMap::new()),
-            prompts: Mutex::new(Vec::new()),
-            commands: Mutex::new(Vec::new()),
-            command_runs: Mutex::new(Vec::new()),
-            commands_read: AtomicUsize::new(0),
-            failing_command_reads: Mutex::new(0),
-            interrupts: Mutex::new(Vec::new()),
-            inbox_cancels: Mutex::new(Vec::new()),
-            inbox_cancel_refusal: Mutex::new(None),
-            updates: Mutex::new(Vec::new()),
-            deletions: Mutex::new(Vec::new()),
-            views: Mutex::new(Vec::new()),
-            permissions: Mutex::new(HashMap::new()),
-            forms: Mutex::new(HashMap::new()),
-            jobs: Mutex::new(HashMap::new()),
-            shell_output: Mutex::new(HashMap::new()),
             shell_page: AtomicUsize::new(64 * 1024),
-            shell_removals: Mutex::new(Vec::new()),
-            failing_shell_reads: Mutex::new(0),
-            failing_session_reads: Mutex::new(0),
-            permission_replies: Mutex::new(Vec::new()),
-            reply_status: Mutex::new(None),
-            form_replies: Mutex::new(Vec::new()),
-            form_cancels: Mutex::new(Vec::new()),
-            models: Mutex::new(Vec::new()),
-            default_model: Mutex::new(Value::Null),
-            agents: Mutex::new(Vec::new()),
-            removed_locations: Mutex::new(HashSet::new()),
-            failing_catalogue_reads: Mutex::new(0),
-            chosen: Mutex::new(HashMap::new()),
-            choices: Mutex::new(Vec::new()),
-            forks: Mutex::new(Vec::new()),
-            reverts: Mutex::new(Vec::new()),
-            staged: Mutex::new(HashMap::new()),
-            busy: AtomicBool::new(false),
-            lost: Mutex::new(None),
-            feed: broadcast::channel(256).0,
-            streams: AtomicUsize::new(0),
-            holding_forms: AtomicBool::new(false),
-            parked_forms: AtomicUsize::new(0),
-            parking_project: AtomicBool::new(false),
-            holding_project: AtomicBool::new(false),
-            parked_project: AtomicUsize::new(0),
-            held_routes: Mutex::new(HashSet::new()),
-            parked_routes: Mutex::new(Vec::new()),
+            ..Shared::default()
         });
         let served = Arc::clone(&shared);
         let listening = tokio::spawn(async move {
@@ -330,14 +295,14 @@ impl FakeOpenCode {
     pub fn emit(&self, kind: &str, data: Value) {
         let mut event = json!({"id": "evt_1", "type": kind, "created": 0});
         event["data"] = data;
-        let _ = self.shared.feed.send(Feed::Event(event));
+        let _ = self.shared.feed.0.send(Feed::Event(event));
     }
 
     /// Sends one event of the location `directory` to every open `/api/event` stream.
     pub fn emit_in(&self, directory: &str, kind: &str) {
         let event = json!({"id": "evt_1", "type": kind, "created": 0,
             "location": {"directory": directory}, "data": {}});
-        let _ = self.shared.feed.send(Feed::Event(event));
+        let _ = self.shared.feed.0.send(Feed::Event(event));
     }
 
     /// Holds back the answers of `route`, a method and a path, until [`FakeOpenCode::release`].
@@ -361,18 +326,18 @@ impl FakeOpenCode {
 
     /// Closes every open `/api/event` stream, as a lost connection would.
     pub fn drop_event_streams(&self) {
-        let _ = self.shared.feed.send(Feed::Drop);
+        let _ = self.shared.feed.0.send(Feed::Drop);
     }
 
     /// Sends every open `/api/event` stream the comment frame `OpenCode` sends every 15 seconds.
     pub fn heartbeat(&self) {
-        let _ = self.shared.feed.send(Feed::Heartbeat);
+        let _ = self.shared.feed.0.send(Feed::Heartbeat);
     }
 
     /// Leaves every open `/api/event` stream connected and silent, as a half-open connection is:
     /// nothing more reaches it, and this side never closes it.
     pub fn stall_event_streams(&self) {
-        let _ = self.shared.feed.send(Feed::Stall);
+        let _ = self.shared.feed.0.send(Feed::Stall);
     }
 
     /// Parks each `GET /api/session/{id}/form` until [`FakeOpenCode::release_form_reads`], so a
@@ -411,6 +376,11 @@ impl FakeOpenCode {
     /// How many `/api/event` streams have been opened, including closed ones.
     pub fn event_streams(&self) -> usize {
         self.shared.streams.load(Ordering::Acquire)
+    }
+
+    /// How many pages of a session's messages have been read.
+    pub fn message_reads(&self) -> usize {
+        self.shared.message_reads.load(Ordering::Acquire)
     }
 
     /// Each prompt body the server admitted, with the session it named.
@@ -675,7 +645,7 @@ impl Shared {
 
     async fn stream_events(&self, stream: &mut tokio::net::TcpStream, head: &str) {
         locked(&self.targets).push(target_of(head).0.to_string());
-        let mut feed = self.feed.subscribe();
+        let mut feed = self.feed.0.subscribe();
         self.streams.fetch_add(1, Ordering::AcqRel);
         let opening =
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
@@ -787,11 +757,7 @@ impl Shared {
     }
 
     fn read(&self, head: &str, relative: &str, query: &str) -> Vec<u8> {
-        let directory = query
-            .split('&')
-            .find_map(|pair| pair.strip_prefix("location%5Bdirectory%5D="))
-            .map(decoded)
-            .unwrap_or_default();
+        let directory = located(query).unwrap_or_default();
         let path = format!("{}/{}", directory.trim_end_matches('/'), decoded(relative));
         let Some(bytes) = locked(&self.files).get(&path).cloned() else {
             return json_response(404, "Not Found", &json!({"_tag": "FileNotFoundError"}));
@@ -824,11 +790,7 @@ impl Shared {
     }
 
     fn list(&self, query: &str) -> Vec<u8> {
-        let directory = query
-            .split('&')
-            .find_map(|pair| pair.strip_prefix("location%5Bdirectory%5D="))
-            .map(decoded)
-            .unwrap_or_default();
+        let directory = located(query).unwrap_or_default();
         if let Some(project) = locked(&self.learned).remove(&directory) {
             locked(&self.projects).push(project);
         }
@@ -848,14 +810,8 @@ impl Shared {
 
     /// Cuts a worktree as 2.2.6 does: answers its directory, under the server's data directory.
     fn jobs(&self, query: &str) -> Vec<u8> {
-        let wanted = |name: &str| {
-            query.split('&').find_map(|pair| {
-                pair.strip_prefix(name)
-                    .and_then(|rest| rest.strip_prefix('='))
-                    .map(decoded)
-            })
-        };
-        let (session, status) = (wanted("sessionID"), wanted("status"));
+        let session = param(query, "sessionID").map(decoded);
+        let status = param(query, "status").map(decoded);
         let jobs: Vec<Value> = locked(&self.jobs)
             .iter()
             .filter(|(id, _)| session.as_ref().is_none_or(|session| session == *id))
@@ -883,25 +839,13 @@ impl Shared {
             }
             return no_content();
         }
-        let failing = {
-            let mut left = locked(&self.failing_shell_reads);
-            let failing = *left > 0;
-            *left = left.saturating_sub(1);
-            failing
-        };
-        if failing {
+        if take_failure(&self.failing_shell_reads) {
             return json_response(500, "Internal Server Error", &json!({}));
         }
         let Some(output) = locked(&self.shell_output).get(&id).cloned() else {
             return json_response(404, "Not Found", &json!({"_tag": "ShellNotFoundError"}));
         };
-        let number = |name: &str| {
-            query.split('&').find_map(|pair| {
-                pair.strip_prefix(name)
-                    .and_then(|rest| rest.strip_prefix('='))
-                    .and_then(|value| value.parse::<usize>().ok())
-            })
-        };
+        let number = |name: &str| param(query, name)?.parse::<usize>().ok();
         let size = output.len();
         let start = number("cursor").unwrap_or(0).min(size);
         let limit = number("limit")
@@ -939,10 +883,7 @@ impl Shared {
         if take_failure(&self.failing_catalogue_reads) {
             return Some(json_response(500, "Internal Server Error", &json!({})));
         }
-        let directory = query
-            .split('&')
-            .find_map(|pair| pair.strip_prefix("location%5Bdirectory%5D="))
-            .map(decoded)?;
+        let directory = located(query)?;
         locked(&self.removed_locations)
             .contains(&directory)
             .then(|| json_response(404, "Not Found", &json!({})))
@@ -996,13 +937,9 @@ impl Shared {
 
     /// The cursor is the index of the next page's first message.
     fn messages_page(&self, id: &str, query: &str) -> Vec<u8> {
-        let param = |name: &str| {
-            query
-                .split('&')
-                .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
-        };
-        let cursor = param("cursor");
-        if cursor.is_some() && param("order").is_some() {
+        self.message_reads.fetch_add(1, Ordering::AcqRel);
+        let cursor = param(query, "cursor");
+        if cursor.is_some() && param(query, "order").is_some() {
             return json_response(
                 400,
                 "Bad Request",
@@ -1305,10 +1242,8 @@ impl Shared {
 
     fn page(&self, query: &str) -> Value {
         let pages = locked(&self.pages);
-        let at = query
-            .split('&')
-            .find_map(|pair| pair.strip_prefix("cursor=page"))
-            .and_then(|index| index.parse::<usize>().ok())
+        let at = param(query, "cursor")
+            .and_then(|cursor| cursor.strip_prefix("page")?.parse::<usize>().ok())
             .unwrap_or(0);
         let next = (at + 1 < pages.len()).then(|| format!("page{}", at + 1));
         let mut rows = pages.get(at).cloned().unwrap_or_default();

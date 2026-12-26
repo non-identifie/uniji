@@ -6,12 +6,7 @@ use super::*;
 async fn set_title_on_an_archived_session_answers_the_trimmed_title_and_does_not_resume() {
     let (state, _events) = harness(vec![(
         "stub".to_string(),
-        stub_runner(
-            "stub-session",
-            None,
-            TraceLog::new(),
-            Arc::new(AtomicUsize::new(0)),
-        ),
+        plain_stub_runner("stub-session", None),
     )]);
     let session_id = mint(&state).await;
     handle_request(
@@ -450,12 +445,7 @@ async fn a_dropped_continuation_moves_no_stamp() {
 async fn renaming_sets_the_label_and_broadcasts_it() {
     let (state, mut events) = harness(vec![(
         "stub".to_string(),
-        stub_runner(
-            "stub-session",
-            None,
-            TraceLog::new(),
-            Arc::new(AtomicUsize::new(0)),
-        ),
+        plain_stub_runner("stub-session", None),
     )]);
     let session_id = mint(&state).await;
 
@@ -579,7 +569,7 @@ async fn an_exited_adapter_outranks_a_permission_left_pending() {
 
     // A real registration, since `has_pending_for` reads the registry. The receiver is held:
     // dropping it is how an answered permission goes away.
-    let (_params, _answer) = state.permissions.register(
+    let (_params, _answer) = state.asks.permissions.register(
         None,
         session_id.clone(),
         RequestedPermission::default(),
@@ -587,7 +577,7 @@ async fn an_exited_adapter_outranks_a_permission_left_pending() {
         |_| Ok(()),
     );
     assert!(
-        state.permissions.has_pending_for(&session_id, None),
+        state.asks.permissions.has_pending_for(&session_id, None),
         "the fixture is wrong if nothing is pending"
     );
 

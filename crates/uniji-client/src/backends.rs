@@ -86,7 +86,7 @@ impl Declarations {
             };
             if backend.off {
                 sorted.left_out.push(left_out(Why::Off));
-            } else if backend.relay {
+            } else if backend.relays() {
                 sorted.left_out.push(left_out(Why::Relayed));
             } else if let Some(credential) = kept
                 .remove(id)
@@ -212,11 +212,13 @@ pub async fn uniji(declared: Declared) -> Result<Box<dyn Link>> {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use uniji_config::UserConfig;
     use uniji_daemon::testing::WebSocketDaemon;
 
     use super::*;
+    use crate::merge::{LinkState, Merge, Reach};
 
     const DEVICE_TOKEN: &str = "device-token-for-the-test";
 
@@ -309,6 +311,40 @@ mod tests {
             format!("{refused:#}").contains("uniji server add"),
             "{refused:#}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_refused_for_cleartext_is_not_repeated() {
+        let dials = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&dials);
+        let connectors = Arc::new(Connectors::new().with(
+            BackendKind::UNIJI,
+            move |declared: Declared| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                uniji(declared)
+            },
+        ));
+        let backends = declared("[servers.work]\nkind = \"uniji\"\naddress = \"ws://work:9\"\n");
+        let (_dir, store) = credentials(&[("work", DEVICE_TOKEN)]);
+        let mut sorted = Declarations::read(&backends, &store).expect("reads");
+        let merge = Merge::reaching(vec![(
+            "work".into(),
+            Reach::Redialled {
+                connected: None,
+                redial: connectors.redial(sorted.reached.remove(0), client()),
+            },
+        )]);
+
+        tokio::time::sleep(Duration::from_secs(60)).await;
+
+        let Some(LinkState::Down {
+            reason: Some(reason),
+        }) = merge.link(&"work".into())
+        else {
+            panic!("down with a reason; got {:?}", merge.link(&"work".into()));
+        };
+        assert!(reason.contains("to work in cleartext"), "{reason}");
+        assert_eq!(dials.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

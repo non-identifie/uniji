@@ -10,7 +10,7 @@ use crate::exit::{ExitKind, Failure};
 /// set in a test.
 pub type Env<'a> = &'a (dyn Fn(&str) -> Option<String> + Sync);
 
-const ADAPTER: &str = "UNIJI_ADAPTER";
+pub(crate) const ADAPTER: &str = "UNIJI_ADAPTER";
 const GENERATION: &str = "UNIJI_GENERATION";
 /// One adapter process hosts many sessions, so only the agent knows which one
 /// is its own.

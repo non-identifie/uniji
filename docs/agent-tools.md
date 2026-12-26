@@ -14,10 +14,10 @@ session each time the daemon starts or resumes its agent.
 | --- | --- |
 | `attach_file` | Puts a file it made or found in the turn, for you to open |
 | `request_attention` | Marks the session as waiting on you, with a one-line reason |
-| `rename_session` | Titles its session |
+| `rename_session` | Titles its session; with no title, has one generated, which leaves a title of yours alone |
 | `archive_session` | Archives its session when the turn ends, or another one at once |
 | `fork_session` | Starts a session from its own history |
-| `start_session` | Starts a session: agent, directory, worktree, model, effort, mode, first prompt, and experimentally a later time |
+| `start_session` | Starts a session: agent, directory, worktree, model, effort, mode, first prompt, whether to be told when it finishes, and experimentally a later time |
 | `list_sessions` | Lists the daemon's sessions |
 | `send_message` | Sends another session its next prompt, naming the sender |
 | `wait_session` | Waits for another session's turn to end, or for it to need you |
@@ -51,6 +51,9 @@ when you want to.
 
 > Start one session per package to move it to the new logger, each in its own worktree.
 > Tell me when they are all done, and which ones need me.
+
+The agent asks to be notified by each one (`notify_on_finish`), ends its turn, and is woken by a
+message as each finishes.
 
 **A result you can look at.**
 
@@ -98,8 +101,9 @@ cached-input price.
 the server on a one-line prompt: Claude Code 2.1.347 with Claude Opus 5.5, and Codex CLI
 0.177.4 with its default model. Other models count tokens differently.*
 
-A result costs tokens too. `list_sessions` is the one that grows, by about 200 characters
-per session.
+A result costs tokens too. `list_sessions` answers at most 100 sessions, about 200 characters
+each, and says how many it left out. An agent reaches those by naming a directory, or with
+`uniji session list`, which takes `--archived --limit <N>` for archived ones.
 
 ## Turning them off
 

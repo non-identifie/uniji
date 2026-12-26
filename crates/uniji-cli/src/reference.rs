@@ -127,7 +127,11 @@ fn documents(verb: &str, offered: &[BackendKind]) -> Vec<(Option<&'static str>, 
         "pair" => vec![(None, schema(schema_for!(document::Pairing)))],
         "session list" => vec![(
             None,
-            Document::Wire("`{\"sessions\": [...]}`, each a session row (below)."),
+            Document::Wire(
+                "`{\"sessions\": [...], \"archivedLeftOut\"}`: each a session row (below), \
+                 and how many archived sessions `--limit` left out, a member present only \
+                 when it left one out.",
+            ),
         )],
         "session show" | "session wait" => {
             vec![(None, Document::Wire("The session row (below)."))]
@@ -153,6 +157,7 @@ fn documents(verb: &str, offered: &[BackendKind]) -> Vec<(Option<&'static str>, 
         "agent outdated" => vec![(None, schema(schema_for!(document::OutdatedList)))],
         "agent-host list" => vec![(None, schema(schema_for!(document::AdapterHostList)))],
         "server list" => vec![(None, schema(schema_for!(document::BackendList)))],
+        "server discover" => vec![(None, schema(schema_for!(document::DiscoveredList)))],
         "config list" => vec![(None, schema(schema_for!(document::ConfigList)))],
         "config check" => vec![(None, schema(schema_for!(document::ConfigCheck)))],
         _ => Vec::new(),
@@ -183,6 +188,15 @@ fn write_session_row(out: &mut impl Write) -> Result<()> {
 enum Tier {
     Public,
     Experimental,
+}
+
+impl Tier {
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Experimental => "experimental",
+        }
+    }
 }
 
 const EXPERIMENTAL: &str = "(experimental)";
@@ -237,12 +251,76 @@ fn about(command: &clap::Command) -> String {
         .unwrap_or_default()
 }
 
-/// Prints the reference.
+/// `uniji docs`'s arguments.
+#[derive(Debug, clap::Args)]
+pub struct DocsArgs {
+    /// The verb, or group of verbs, to print, as words: `session list`.
+    #[arg(value_name = "VERB")]
+    verb: Vec<String>,
+    /// Print every verb, the whole reference.
+    #[arg(long, conflicts_with = "verb")]
+    all: bool,
+}
+
+impl DocsArgs {
+    /// The part these arguments ask for.
+    #[must_use]
+    pub fn part(&self) -> Part<'_> {
+        match (self.verb.as_slice(), self.all) {
+            (_, true) => Part::All,
+            ([], false) => Part::Overview,
+            (words, false) => Part::Verbs(words),
+        }
+    }
+}
+
+/// Which part of the reference `uniji docs` prints.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub enum Part<'a> {
+    /// The overview: what every verb shares, the recipes, an index of the verbs and the exit
+    /// codes.
+    Overview,
+    /// The verbs whose path is these words or starts with them.
+    Verbs(&'a [String]),
+    /// All of it.
+    All,
+}
+
+/// Prints `part` of the reference.
 ///
 /// # Errors
 ///
-/// When `out` cannot be written.
-pub fn write(root: &clap::Command, offered: &[BackendKind], out: &mut impl Write) -> Result<()> {
+/// When `out` cannot be written, or exits `2` when no verb is named by `Part::Verbs`' words.
+pub fn write(
+    root: &clap::Command,
+    offered: &[BackendKind],
+    part: Part<'_>,
+    out: &mut impl Write,
+) -> Result<()> {
+    match part {
+        Part::Overview => {
+            write_preamble(root, out)?;
+            write_index(root, out)?;
+            write_exit_codes(out)
+        }
+        Part::Verbs(words) => {
+            let words = words.strip_prefix(&["uniji".to_string()]).unwrap_or(words);
+            write_verbs(root, offered, &words.join(" "), out)
+        }
+        Part::All => {
+            write_preamble(root, out)?;
+            writeln!(out, "## Verbs\n")?;
+            for verb in verbs(root) {
+                write_verb(&verb, offered, out)?;
+            }
+            write_session_row(out)?;
+            write_exit_codes(out)
+        }
+    }
+}
+
+fn write_preamble(root: &clap::Command, out: &mut impl Write) -> Result<()> {
     writeln!(out, "# The `uniji` command line\n")?;
     writeln!(
         out,
@@ -253,18 +331,80 @@ pub fn write(root: &clap::Command, offered: &[BackendKind], out: &mut impl Write
     )?;
     writeln!(
         out,
+        "Bare `uniji docs` prints an overview with an index of the verbs. `uniji docs <verb>` \
+         prints a verb's arguments and what its `--json` prints, as `uniji docs session list` \
+         does, and `uniji docs session` prints every `session` verb. `uniji docs --all` prints \
+         the whole reference.\n"
+    )?;
+    writeln!(
+        out,
         "Standard output is the result and standard error everything else. Human output is not \
          a contract: a script passes `--json`, which prints one object per run with camelCase \
-         members. Adding a member is not a break; removing or renaming one is.\n"
+         members. A failed run prints none, only its line on standard error, except \
+         `run --json` without `--detach`, whose object carries the failure in `error`, and \
+         `session wait --json`, which prints the row it stopped on before exiting non-zero. \
+         Adding a member is not a break; removing or renaming one is.\n"
     )?;
     write_globals(root, out)?;
-    write_recipes(out)?;
+    write_recipes(out)
+}
+
+fn write_index(root: &clap::Command, out: &mut impl Write) -> Result<()> {
     writeln!(out, "## Verbs\n")?;
     for verb in verbs(root) {
-        write_verb(&verb, offered, out)?;
+        let name = format!("uniji {}", verb.path);
+        let summary = first_sentence(&about(&verb.command));
+        writeln!(out, "- `{}` ({}): {summary}", name.trim(), verb.tier.word())?;
     }
-    write_session_row(out)?;
-    write_exit_codes(out)
+    writeln!(out)?;
+    Ok(())
+}
+
+fn first_sentence(about: &str) -> String {
+    let text = about
+        .trim_start_matches(EXPERIMENTAL)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    match text.find(". ") {
+        Some(end) => text[..=end].to_string(),
+        None => text,
+    }
+}
+
+const PRINTS_THE_ROW: [&str; 3] = ["session list", "session show", "session wait"];
+
+fn write_verbs(
+    root: &clap::Command,
+    offered: &[BackendKind],
+    named: &str,
+    out: &mut impl Write,
+) -> Result<()> {
+    let chosen: Vec<Verb> = verbs(root)
+        .into_iter()
+        .filter(|verb| {
+            verb.path == named
+                || verb
+                    .path
+                    .strip_prefix(named)
+                    .is_some_and(|rest| rest.starts_with(' '))
+        })
+        .collect();
+    if chosen.is_empty() {
+        return Err(crate::exit::usage(format!(
+            "no verb `uniji {named}`; `uniji docs` lists them"
+        )));
+    }
+    for verb in &chosen {
+        write_verb(verb, offered, out)?;
+    }
+    if chosen
+        .iter()
+        .any(|verb| PRINTS_THE_ROW.contains(&verb.path.as_str()))
+    {
+        write_session_row(out)?;
+    }
+    Ok(())
 }
 
 fn write_globals(root: &clap::Command, out: &mut impl Write) -> Result<()> {
@@ -307,11 +447,12 @@ pub fn render_step(step: &Step) -> String {
 
 fn write_verb(verb: &Verb, offered: &[BackendKind], out: &mut impl Write) -> Result<()> {
     let name = format!("uniji {}", verb.path);
-    let tier = match verb.tier {
-        Tier::Public => "public",
-        Tier::Experimental => "experimental",
-    };
-    writeln!(out, "### `{}`\n\nTier: {tier}.\n", name.trim())?;
+    writeln!(
+        out,
+        "### `{}`\n\nTier: {}.\n",
+        name.trim(),
+        verb.tier.word()
+    )?;
     let about = about(&verb.command);
     let about = about.trim_start_matches(EXPERIMENTAL).trim();
     if !about.is_empty() {
@@ -339,6 +480,9 @@ fn write_verb(verb: &Verb, offered: &[BackendKind], out: &mut impl Write) -> Res
     if !own.is_empty() {
         writeln!(out)?;
     }
+    if let Some(setup) = editor_setup(&verb.path) {
+        writeln!(out, "{setup}\n")?;
+    }
     for (when, document) in documents(&verb.path, offered) {
         match when {
             Some(when) => writeln!(out, "{when}, `--json` prints:\n")?,
@@ -356,6 +500,37 @@ fn write_verb(verb: &Verb, offered: &[BackendKind], out: &mut impl Write) -> Res
         }
     }
     Ok(())
+}
+
+/// How an editor is told to start the verb as its agent.
+fn editor_setup(verb: &str) -> Option<&'static str> {
+    match verb {
+        "acp" => Some(
+            "In Zed 1.32 or later, `~/.config/zed/settings.json` names it under \
+             `agent_servers`, and the **uniji** agent is then picked from **+** in the Agent \
+             panel. The `command` is the absolute path `command -v uniji` prints, since Zed \
+             starts an agent without a login shell's `PATH`. Each entry starts its new \
+             sessions on one agent, so a second agent is a second entry naming it with \
+             `--agent`:\n\n\
+             ```json\n\
+             {\n  \
+             \"agent_servers\": {\n    \
+             \"uniji\": {\n      \
+             \"type\": \"custom\",\n      \
+             \"command\": \"/opt/homebrew/bin/uniji\",\n      \
+             \"args\": [\"acp\"]\n    \
+             },\n    \
+             \"uniji codex\": {\n      \
+             \"type\": \"custom\",\n      \
+             \"command\": \"/opt/homebrew/bin/uniji\",\n      \
+             \"args\": [\"acp\", \"--agent\", \"codex\"]\n    \
+             }\n  \
+             }\n\
+             }\n\
+             ```",
+        ),
+        _ => None,
+    }
 }
 
 fn one_paragraph_per_blank_line(text: &str) -> String {
@@ -456,15 +631,75 @@ fn write_exit_codes(out: &mut impl Write) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn printed() -> String {
+    fn part(part: Part<'_>) -> Result<String> {
         let mut out = Vec::new();
         write(
             &crate::command_with(&[], &crate::server_kind::every(&[])),
             &crate::server_kind::names(&crate::server_kind::every(&[])),
+            part,
             &mut out,
-        )
-        .expect("prints");
-        String::from_utf8(out).expect("utf-8")
+        )?;
+        Ok(String::from_utf8(out).expect("utf-8"))
+    }
+
+    fn printed() -> String {
+        part(Part::All).expect("prints")
+    }
+
+    fn words(named: &str) -> Vec<String> {
+        named.split(' ').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn the_overview_indexes_every_verb_without_its_arguments() {
+        let overview = part(Part::Overview).expect("prints");
+        for verb in verbs(&crate::command_with(&[], &crate::server_kind::every(&[]))) {
+            let name = format!("uniji {}", verb.path);
+            assert!(
+                overview.contains(&format!("- `{}` ({})", name.trim(), verb.tier.word())),
+                "{name}"
+            );
+        }
+        assert!(!overview.contains(&heading("session list")), "{overview}");
+        assert!(overview.contains("## Recipes"), "{overview}");
+        assert!(overview.contains("## Exit codes"), "{overview}");
+        assert!(overview.len() * 4 < printed().len(), "{}", overview.len());
+    }
+
+    #[test]
+    fn a_verb_prints_its_part_and_the_row_it_prints() {
+        let list = part(Part::Verbs(&words("session list"))).expect("prints");
+        assert!(list.starts_with(&heading("session list")), "{list}");
+        assert!(!list.contains(&heading("session show")), "{list}");
+        assert!(list.contains("## The session row"), "{list}");
+        let pair = part(Part::Verbs(&words("pair"))).expect("prints");
+        assert!(!pair.contains("## The session row"), "{pair}");
+    }
+
+    #[test]
+    fn the_bare_command_is_named_as_the_index_names_it() {
+        let bare = part(Part::Verbs(&words("uniji"))).expect("prints");
+        assert!(bare.starts_with(&heading("")), "{bare}");
+        let list = part(Part::Verbs(&words("uniji session list"))).expect("prints");
+        assert!(list.starts_with(&heading("session list")), "{list}");
+    }
+
+    #[test]
+    fn a_group_prints_each_of_its_verbs() {
+        let session = part(Part::Verbs(&words("session"))).expect("prints");
+        for verb in ["session list", "session show", "session archive"] {
+            assert!(session.contains(&heading(verb)), "{verb}");
+        }
+        assert!(!session.contains(&heading("pair")), "{session}");
+    }
+
+    #[test]
+    fn an_unknown_verb_is_wrong_usage_naming_the_index() {
+        for named in ["nope", "sess"] {
+            let error = part(Part::Verbs(&words(named))).expect_err(named);
+            assert_eq!(crate::exit::code_of(&error), 2, "{error:#}");
+            assert!(format!("{error:#}").contains("`uniji docs` lists them"));
+        }
     }
 
     fn heading(path: &str) -> String {

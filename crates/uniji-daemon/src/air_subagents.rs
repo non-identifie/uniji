@@ -12,7 +12,7 @@ use std::sync::Arc;
 use agent_client_protocol::v1::schema as v1;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use uniji_protocol::entry::{lift_v1, v2};
+use uniji_protocol::entry::{EntryBody, lift_v1, v2};
 use uniji_protocol::meta::key;
 use uniji_protocol::tool_call::ToolCallStep;
 use uniji_server::air::AirName;
@@ -21,6 +21,7 @@ use uniji_server::sink::TranscriptSink;
 use uniji_server::source::named_call_source;
 
 use crate::air_tasks::ReportChunk;
+use crate::session_file::{Transcript, amend_entry};
 use crate::session_view::publish_session_changed;
 use crate::state::{SharedState, TurnControl};
 use uniji_adapter_host::host_ack::{HostAcks, Route};
@@ -86,6 +87,7 @@ impl SubagentUpdate {
                 .as_ref()
                 .and_then(|granted| granted.get("cancel"))
                 .is_some_and(|cancel| !cancel.is_null());
+            let task = title_of(&name, task, prompt.as_deref());
             match (kind, state) {
                 (AirName::SubagentSpawned, _) => Ok(Self::Spawned {
                     child,
@@ -105,6 +107,17 @@ impl SubagentUpdate {
         match self {
             Self::Spawned { child, .. } | Self::Ended { child, .. } => child,
         }
+    }
+}
+
+/// claude-agent-acp sends the whole prompt as `task` when it has one, and the call's short
+/// description as `name` (0.119.0, `src/native-subagents.ts` `subagentDescription`).
+fn title_of(name: &str, task: String, prompt: Option<&str>) -> String {
+    let is_prompt = prompt.is_some_and(|prompt| prompt.trim() == task.trim());
+    if is_prompt && !name.trim().is_empty() {
+        name.to_string()
+    } else {
+        task
     }
 }
 
@@ -233,7 +246,7 @@ pub(crate) async fn fold<S: TranscriptSink>(
             crate::subagent_sessions::end(state, &session_id, child, *end).await;
         }
     }
-    let (applied, report) = {
+    let (applied, report, last_steps) = {
         let mut sessions = state.sessions.lock().await;
         let Some(entry) = sessions.get_mut(&session_id) else {
             return true;
@@ -245,7 +258,11 @@ pub(crate) async fn fold<S: TranscriptSink>(
             SubagentUpdate::Ended { child, end } => entry.async_tasks.end_subagent(child, *end),
         };
         let report = entry.async_tasks.report(update.child()).map(str::to_string);
-        (applied, report)
+        let last_steps = match &update {
+            SubagentUpdate::Spawned { .. } => Vec::new(),
+            SubagentUpdate::Ended { child, .. } => entry.async_tasks.last_steps(child),
+        };
+        (applied, report, last_steps)
     };
     if let (SubagentUpdate::Spawned { name, task, .. }, Some(turn)) = (&update, turn)
         && !uniji_server::fold::holds_call(sink, &tool_call_id).await
@@ -258,7 +275,7 @@ pub(crate) async fn fold<S: TranscriptSink>(
     }
     if let Some(reading) = applied.call {
         amend_held_call(sink, &reading.tool_call_id, |held| {
-            let held = reading.applied_to(held);
+            let held = with_steps(reading.applied_to(held), &last_steps);
             match &report {
                 Some(report) => held.content(vec![
                     session_reference(&child_session),
@@ -370,8 +387,16 @@ pub(crate) async fn fold_child<S: TranscriptSink>(
     crate::subagent_sessions::take_update(state, root, &from, &notification).await;
     match notification.update {
         v1::SessionUpdate::ToolCall(call) => {
-            let step = step_of(&call);
-            amend_held_call(sink, &call_id(top), |held| with_step(held, &step)).await;
+            let steps = {
+                let mut sessions = state.sessions.lock().await;
+                let Some(entry) = sessions.get_mut(root) else {
+                    return;
+                };
+                entry.async_tasks.note_step(top, step_of(&call))
+            };
+            if !steps.is_empty() {
+                amend_held_call(sink, &call_id(top), |held| with_steps(held, &steps)).await;
+            }
         }
         v1::SessionUpdate::AgentMessageChunk(chunk)
             if notification.session_id.0.as_ref() == top =>
@@ -414,10 +439,14 @@ fn step_of(call: &v1::ToolCall) -> ToolCallStep {
     step
 }
 
-fn with_step(held: v2::ToolCallUpdate, step: &ToolCallStep) -> v2::ToolCallUpdate {
-    let Ok(step) = serde_json::to_value(step) else {
+fn with_steps(held: v2::ToolCallUpdate, taken: &[ToolCallStep]) -> v2::ToolCallUpdate {
+    let taken: Vec<Value> = taken
+        .iter()
+        .filter_map(|step| serde_json::to_value(step).ok())
+        .collect();
+    if taken.is_empty() {
         return held;
-    };
+    }
     let mut meta = held.meta.value().cloned().unwrap_or_default();
     let ours = meta
         .entry(key::TOOL_CALL.to_string())
@@ -426,10 +455,68 @@ fn with_step(held: v2::ToolCallUpdate, step: &ToolCallStep) -> v2::ToolCallUpdat
         return held;
     };
     match ours.entry("steps").or_insert_with(|| json!([])) {
-        Value::Array(steps) => steps.push(step),
-        other => *other = json!([step]),
+        Value::Array(steps) => steps.extend(taken),
+        other => *other = Value::Array(taken),
     }
     held.meta(Some(meta))
+}
+
+/// Gives a session's calls the steps still held back for them, before its sub-agents are given up.
+pub(crate) async fn send_owed_steps(
+    state: &SharedState,
+    session_id: &str,
+    transcript: &Arc<Transcript>,
+) {
+    let owed = {
+        let mut sessions = state.sessions.lock().await;
+        let Some(entry) = sessions.get_mut(session_id) else {
+            return;
+        };
+        entry.async_tasks.owed_steps()
+    };
+    add_steps(state, session_id, transcript, owed).await;
+}
+
+/// [`send_owed_steps`] for every session, before the daemon leaves.
+pub(crate) async fn send_all_owed_steps(state: &SharedState) {
+    let owing: Vec<_> = state
+        .sessions
+        .lock()
+        .await
+        .iter_mut()
+        .map(|(id, entry)| {
+            let owed = entry.async_tasks.owed_steps();
+            (id.clone(), Arc::clone(&entry.transcript), owed)
+        })
+        .filter(|(_, _, owed)| !owed.is_empty())
+        .collect();
+    for (session_id, transcript, owed) in owing {
+        add_steps(state, &session_id, &transcript, owed).await;
+    }
+}
+
+async fn add_steps(
+    state: &SharedState,
+    session_id: &str,
+    transcript: &Arc<Transcript>,
+    owed: Vec<(String, Vec<ToolCallStep>)>,
+) {
+    for (child, steps) in owed {
+        let call = call_id(&child);
+        let shown_on = transcript.lock().await.iter().rev().find_map(|entry| {
+            matches!(&entry.body, EntryBody::ToolCallUpdate(held) if held.tool_call_id.0.as_ref() == call)
+                .then_some(entry.id)
+        });
+        let Some(entry_id) = shown_on else { continue };
+        // Amended under the transcript's lock: the session's own task may still be folding.
+        amend_entry(state, session_id, transcript, entry_id, |body| match body {
+            EntryBody::ToolCallUpdate(held) => {
+                Some(EntryBody::ToolCallUpdate(with_steps(held.clone(), &steps)))
+            }
+            _ => None,
+        })
+        .await;
+    }
 }
 
 /// The call an adapter's Agent call would have been, which it does not send once
@@ -441,7 +528,11 @@ fn rebuilt_call(
     child_session: &str,
 ) -> v2::ToolCallUpdate {
     let title = if task.trim().is_empty() { name } else { task };
-    let meta = json!({key::TOOL_CALL: {"source": {"type": "agent", "agentType": name}}});
+    let mut source = json!({"type": "agent"});
+    if name != title {
+        source["agentType"] = json!(name);
+    }
+    let meta = json!({key::TOOL_CALL: {"source": source}});
     v2::ToolCallUpdate::new(tool_call_id.to_string())
         .title(title.to_string())
         .kind(v2::ToolKind::Think)

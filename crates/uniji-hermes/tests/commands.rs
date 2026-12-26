@@ -4,13 +4,12 @@
 use crate::common;
 
 use serde_json::{Value, json};
-use uniji_hermes::testing::FakeHermes;
 use uniji_protocol::entry::{EntryBody, v2};
 use uniji_protocol::event::Event;
 use uniji_protocol::prompt::{PromptRequest, PromptRequestExt};
 use uniji_server::backend::Withdrawal;
 
-use common::{connected, opened, runtime, session, until, until_turn_end};
+use common::{connected, opened, runtime, sent, session, spawn_prompt, until, until_turn_end};
 
 fn catalog(skill: &str) -> Value {
     json!({
@@ -43,14 +42,6 @@ fn names(commands: &[v2::AvailableCommand]) -> Vec<String> {
                 .expect("a name")
                 .to_string()
         })
-        .collect()
-}
-
-fn sent(fake: &FakeHermes, method: &str) -> Vec<Value> {
-    fake.requests()
-        .into_iter()
-        .filter(|request| request["method"] == method)
-        .map(|request| request["params"].clone())
         .collect()
 }
 
@@ -205,6 +196,32 @@ async fn a_skill_is_submitted_as_hermes_expands_it_and_shown_as_typed() {
 }
 
 #[tokio::test]
+async fn a_skill_typed_alone_is_dispatched_with_an_empty_arg() {
+    let (fake, hub) = connected().await;
+    fake.answer_next("commands.catalog", Ok(catalog("work")));
+    opened(&hub).await;
+    fake.answer_next(
+        "slash.exec",
+        Err((4018, "skill command: use command.dispatch for /work")),
+    );
+    fake.answer_next(
+        "command.dispatch",
+        Ok(
+            json!({"type": "skill", "name": "work", "message": "[the work skill]",
+                  "display": "/work"}),
+        ),
+    );
+
+    prompted(&hub, "/work").await;
+
+    assert_eq!(
+        sent(&fake, "command.dispatch"),
+        [json!({"session_id": runtime(), "name": "work", "arg": ""})]
+    );
+    assert_eq!(sent(&fake, "prompt.submit")[0]["text"], "[the work skill]");
+}
+
+#[tokio::test]
 async fn a_slash_that_names_no_command_is_a_prompt() {
     let (fake, hub) = connected().await;
     fake.answer_next("commands.catalog", Ok(catalog("work")));
@@ -258,24 +275,9 @@ async fn a_prompt_sent_while_a_command_runs_starts_after_its_turn() {
     fake.delay("slash.exec");
     let mut events = hub.events();
 
-    let command = tokio::spawn({
-        let hub = std::sync::Arc::clone(&hub);
-        async move {
-            hub.prompt(
-                PromptRequest::text(session(), "/compress"),
-                Withdrawal::never(),
-            )
-            .await
-        }
-    });
-    common::until_requested(&fake, "slash.exec").await;
-    let prompt = tokio::spawn({
-        let hub = std::sync::Arc::clone(&hub);
-        async move {
-            hub.prompt(PromptRequest::text(session(), "hello"), Withdrawal::never())
-                .await
-        }
-    });
+    let command = spawn_prompt(&hub, "/compress", Withdrawal::never());
+    common::seen(&fake, "slash.exec", 1).await;
+    let prompt = spawn_prompt(&hub, "hello", Withdrawal::never());
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(sent(&fake, "prompt.submit"), [] as [Value; 0]);
 

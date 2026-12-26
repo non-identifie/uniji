@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use data_encoding::BASE64URL_NOPAD;
 use uniji_protocol::{
-    entry::{EntryBody, TranscriptEntry},
+    entry::{EntryBody, TranscriptEntry, v2},
     file_link::{FileLink, message_links},
     prompt::{file_uri, media_id, media_uri},
 };
@@ -102,10 +102,39 @@ pub fn lexical(path: &Path) -> Option<PathBuf> {
     Some(normal)
 }
 
-/// The absolute path a [`host_media_id`] names, `None` for an id no path gave.
-pub fn host_media_path(id: &str) -> Option<PathBuf> {
+/// The path a [`host_media_id`] names, as written, which may be another host's.
+pub fn host_media_name(id: &str) -> Option<String> {
     let bytes = BASE64URL_NOPAD.decode(id.as_bytes()).ok()?;
-    Some(PathBuf::from(String::from_utf8(bytes).ok()?)).filter(|path| path.is_absolute())
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|path| !path.is_empty())
+}
+
+/// The absolute path a [`host_media_id`] names on this host, `None` for an id no such path gave.
+pub fn host_media_path(id: &str) -> Option<PathBuf> {
+    host_media_name(id)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+/// The `resource_link` block under `uri` in a message's or a tool call's content among `entries`.
+pub fn content_link<'a>(entries: &'a [TranscriptEntry], uri: &str) -> Option<&'a v2::ResourceLink> {
+    let named = |block: &'a v2::ContentBlock| match block {
+        v2::ContentBlock::ResourceLink(link) if link.uri == uri => Some(link),
+        _ => None,
+    };
+    entries.iter().find_map(|entry| match &entry.body {
+        EntryBody::UserMessage(message) => message.content.value()?.iter().find_map(named),
+        EntryBody::AgentMessage(message) => message.content.value()?.iter().find_map(named),
+        EntryBody::AgentThought(thought) => thought.content.value()?.iter().find_map(named),
+        EntryBody::ToolCallUpdate(call) => {
+            call.content.value()?.iter().find_map(|item| match item {
+                v2::ToolCallContent::Content(content) => named(&content.content),
+                _ => None,
+            })
+        }
+        _ => None,
+    })
 }
 
 /// The host file a `uniji://media/` `uri` names, and its type, when an agent message among

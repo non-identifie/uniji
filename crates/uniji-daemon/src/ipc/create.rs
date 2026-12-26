@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use uniji_config::StartSource;
 use uniji_protocol::{
     RpcError,
     session::{NewSessionRequest, NewSessionResponse, SessionId, SessionNewMeta},
@@ -15,6 +16,7 @@ use super::options::take_starting_values;
 use super::title::checked_title;
 use crate::adapter::adapter_sender;
 use crate::client_setup::ClientSetup;
+use crate::hooks::Opened;
 use crate::preview::PreviewKey;
 use crate::state::{DaemonCommand, SharedState};
 
@@ -57,7 +59,24 @@ pub(crate) async fn make_session(
     parent: Option<SessionId>,
     state: Arc<SharedState>,
 ) -> Result<Value, RpcError> {
-    let state = &state;
+    let source = StartSource::New;
+    let (answer, opened) = create_session(params, uniji, parent, &state, source).await?;
+    state
+        .hooks
+        .session_started(&state, &opened.session_id, source, opened.place)
+        .await;
+    Ok(answer)
+}
+
+/// Opens a session and answers it as `session/new` does. Its start is the caller's to say, once
+/// it has set what else the session begins with.
+pub(crate) async fn create_session(
+    params: NewSessionRequest,
+    uniji: SessionNewMeta,
+    parent: Option<SessionId>,
+    state: &Arc<SharedState>,
+    source: StartSource,
+) -> Result<(Value, Opened), RpcError> {
     let title = uniji_protocol::daemon::asked_title(&params)
         .map_err(|error| RpcError::invalid_params(format!("a session title is text: {error}")))?
         .as_deref()
@@ -67,22 +86,27 @@ pub(crate) async fn make_session(
     // Before the adapter is asked for: starting one, only to refuse the
     // session it was started for, leaves a process running for nothing.
     let cwd = validated_cwd(params.cwd.clone()).await?;
-    let key = PreviewKey::new(
-        uniji.adapter.as_deref(),
-        cwd.as_deref(),
-        &params.config_options,
-    );
     if uniji.worktree.is_none() {
-        return start_session(params, &uniji, parent, cwd, None, key, state).await;
+        return start_session(params, &uniji, parent, cwd, None, state, source).await;
     }
-    let source = match cwd {
+    let checkout = match cwd.clone() {
         Some(cwd) => cwd,
         None => std::env::current_dir().map_err(|error| {
             RpcError::internal_error(format!("resolving the working directory: {error}"))
         })?,
     };
     let root = state.sessions_dir.with_file_name("worktrees");
-    let worktree = crate::worktree::create(&source, &root, state.worktrees_excluded_from_backups)
+    let agent = uniji
+        .adapter
+        .clone()
+        .or_else(|| state.adapters.default_name())
+        .unwrap_or_default();
+    let preparing = crate::worktree::Preparing {
+        hooks: &state.hooks,
+        agent: &agent,
+    };
+    let excluded = state.worktrees_excluded_from_backups;
+    let worktree = crate::worktree::create_prepared(&checkout, &root, excluded, preparing)
         .await
         .map_err(|error| match error {
             crate::worktree::CreateError::NotARepository(ref cwd) => {
@@ -92,36 +116,46 @@ pub(crate) async fn make_session(
                 RpcError::no_commits(cwd.display(), error.to_string())
             }
             crate::worktree::CreateError::Git(ref said)
-            | crate::worktree::CreateError::RemovalUnfinished(ref said) => {
-                RpcError::worktree_failed(source.display(), error.to_string(), Some(said))
+            | crate::worktree::CreateError::MadeThenFailed(ref said)
+            | crate::worktree::CreateError::RemovalUnfinished(ref said)
+            | crate::worktree::CreateError::Refused(ref said) => {
+                RpcError::worktree_failed(checkout.display(), error.to_string(), Some(said))
             }
         })?;
     let made = worktree.clone();
-    let started = start_session(
-        params,
-        &uniji,
-        parent,
-        Some(worktree.path.clone()),
-        Some(worktree),
-        key,
-        state,
-    )
-    .await;
+    let started = start_session(params, &uniji, parent, cwd, Some(worktree), state, source).await;
     if started.is_err() {
         crate::worktree::remove(&made).await;
     }
     started
 }
 
+/// Starts the session in `worktree` where there is one, else in `cwd`.
 async fn start_session(
     params: NewSessionRequest,
     uniji: &SessionNewMeta,
     parent: Option<SessionId>,
     cwd: Option<PathBuf>,
     worktree: Option<crate::worktree::ManagedWorktree>,
-    key: PreviewKey,
     state: &Arc<SharedState>,
-) -> Result<Value, RpcError> {
+    source: StartSource,
+) -> Result<(Value, Opened), RpcError> {
+    let key = PreviewKey::new(
+        uniji.adapter.as_deref(),
+        cwd.as_deref(),
+        &params.config_options,
+    );
+    let cwd = worktree.as_ref().map(|made| made.path.clone()).or(cwd);
+    if let Some(adapter) = uniji
+        .adapter
+        .clone()
+        .or_else(|| state.adapters.default_name())
+    {
+        let meta = state
+            .session_meta
+            .for_adapter(&adapter, uniji.is_unattended());
+        crate::shim::refuse_unhooked(state, &adapter, cwd.as_deref(), meta).await?;
+    }
     // An unknown adapter name is refused, never routed to the default adapter's vendor.
     let cmd_tx = adapter_sender(state, uniji.adapter.as_deref())
         .await
@@ -135,6 +169,8 @@ async fn start_session(
             notify: uniji.notifies(),
             scripted: uniji_protocol::daemon::asks_scripted(&params),
             unattended: uniji.is_unattended(),
+            side_chat: false,
+            source,
             parent,
             title: uniji_protocol::daemon::asked_title(&params).ok().flatten(),
             config: params.config_options.clone(),
@@ -150,7 +186,8 @@ async fn start_session(
         return Err(RpcError::unreachable("adapter connection is not running"));
     }
     match reply_rx.await {
-        Ok(Ok(session_id)) => {
+        Ok(Ok(opened)) => {
+            let session_id = opened.session_id.clone();
             let started_with_config = state
                 .sessions
                 .lock()
@@ -195,6 +232,7 @@ async fn start_session(
                     .config_options(config_options)
                     .available_commands(available_commands),
             )
+            .map(|answer| (answer, opened))
         }
         Ok(Err(refusal)) => Err(refusal),
         Err(_) => Err(RpcError::unreachable(

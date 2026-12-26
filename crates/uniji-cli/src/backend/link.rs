@@ -253,4 +253,14 @@ mod tests {
         let link = reads("uniji://server/add?kind=uniji&address=desk&token=secret-token");
         assert!(!format!("{link:?}").contains("secret-token"));
     }
+
+    #[test]
+    fn an_agent_token_in_a_link_is_dropped() {
+        let link = reads("uniji://server/add?kind=ahp&address=desk&resource-token=ghp_secret");
+        assert!(!format!("{link:?}").contains("ghp_secret"));
+        assert_eq!(
+            read("uniji://server/add?kind=ahp&address=desk&resource-token=a%0D%0AX-Foo%3A%201"),
+            read("uniji://server/add?kind=ahp&address=desk")
+        );
+    }
 }

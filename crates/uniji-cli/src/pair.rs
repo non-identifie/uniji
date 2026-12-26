@@ -235,7 +235,7 @@ fn check_address(address: &str) -> Result<()> {
 }
 
 /// The host of what follows a URL's scheme, without its brackets, user or port.
-fn host_of(after_scheme: &str) -> &str {
+pub(crate) fn host_of(after_scheme: &str) -> &str {
     let authority = after_scheme
         .split(['/', '?', '#'])
         .next()
@@ -332,13 +332,23 @@ pub(crate) fn devices_path(instance: &uniji_config::Instance) -> Result<PathBuf>
 ///
 /// When the daemon has not brought the tunnel up yet, or the file cannot be read.
 pub fn tunnel_address(address_file: &Path) -> Result<String> {
-    match std::fs::read_to_string(address_file) {
-        Ok(address) if !address.trim().is_empty() => Ok(address.trim().to_owned()),
-        Ok(_) => bail!("{} is empty", address_file.display()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => bail!(
+    match written_tunnel_address(address_file)? {
+        Some(address) => Ok(address),
+        None if address_file.exists() => bail!("{} is empty", address_file.display()),
+        None => bail!(
             "the daemon has not brought its tunnel up yet; is it running with `opentunnel.on` set? \
              Its log says why"
         ),
+    }
+}
+
+/// The tunnel's address, or `None` while the daemon has not written one. Only a missing or
+/// empty file means that; any other failure to read it is an error.
+pub(crate) fn written_tunnel_address(address_file: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(address_file) {
+        Ok(address) if !address.trim().is_empty() => Ok(Some(address.trim().to_owned())),
+        Ok(_) => Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err).with_context(|| format!("reading {}", address_file.display())),
     }
 }

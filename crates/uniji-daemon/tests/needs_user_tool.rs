@@ -17,18 +17,18 @@ use uniji_daemon::testing::{
     harness, harness_at, steering_stub_runner, stoppable_runner, stub_runner, waking_stub_runner,
 };
 use uniji_protocol::daemon::DaemonRequest;
-use uniji_protocol::daemon::NeedsUserRequest;
+use uniji_protocol::daemon::{NeedsUserRequest, NeedsUserResponse};
 use uniji_protocol::entry::{EntryBody, v2};
 use uniji_protocol::{
     RpcError, error_code,
     event::Event,
     permission::RespondPermissionRequest,
-    prompt::{CancelSessionNotification, PromptRequest, PromptRequestExt},
+    prompt::{CancelSessionNotification, PromptRequest, PromptRequestExt, name_sender},
     request::ClientRequest,
     session::{
-        ArchiveSessionRequest, CloseSessionRequest, ListSessionsRequest, ListSessionsResponse,
-        MarkReadRequest, NewSessionRequest, NewSessionResponse, SessionArchiveFilter, SessionId,
-        SessionInfo, SessionState,
+        ArchiveSessionRequest, AttentionRequest, CloseSessionRequest, DismissAttentionRequest,
+        ListSessionsRequest, ListSessionsResponse, MarkReadRequest, NewSessionRequest,
+        NewSessionResponse, SessionArchiveFilter, SessionId, SessionInfo, SessionState,
     },
 };
 
@@ -84,16 +84,62 @@ async fn prompt_and_start(state: &Arc<SharedState>, session_id: &str, text: &str
     tokio::time::sleep(Duration::from_millis(50)).await;
 }
 
-async fn needs_user(state: &Arc<SharedState>, token: &str, reason: &str) -> Result<(), RpcError> {
-    handle_daemon_request(
+async fn ask(
+    state: &Arc<SharedState>,
+    token: &str,
+    reason: &str,
+    details: Option<&str>,
+) -> Result<NeedsUserResponse, RpcError> {
+    let answer = handle_daemon_request(
         DaemonRequest::NeedsUser(NeedsUserRequest {
             token: token.to_string(),
             reason: reason.to_string(),
+            details: details.map(str::to_string),
         }),
         state,
     )
+    .await?;
+    Ok(serde_json::from_value(answer).expect("decodes"))
+}
+
+async fn needs_user(state: &Arc<SharedState>, token: &str, reason: &str) -> Result<(), RpcError> {
+    ask(state, token, reason, None).await.map(|_| ())
+}
+
+async fn dismiss(state: &Arc<SharedState>, session_id: &str, reason: &str) {
+    let answer = call(
+        state,
+        ClientRequest::DismissAttention(DismissAttentionRequest {
+            session_id: session_id.to_string(),
+            reason: reason.to_string(),
+        }),
+    )
     .await
-    .map(|_| ())
+    .expect("answers");
+    assert_eq!(answer, serde_json::json!({}));
+}
+
+/// What the row says a person is asked: the reason, and the details beside it.
+async fn asked(
+    state: &Arc<SharedState>,
+    session_id: &str,
+) -> (Option<String>, Option<AttentionRequest>) {
+    let row = summary(state, session_id).await.uniji;
+    (row.needs_user, row.attention)
+}
+
+fn request(reason: &str, details: Option<&str>) -> (Option<String>, Option<AttentionRequest>) {
+    let attention = AttentionRequest {
+        details: details.map(str::to_string),
+    };
+    (Some(reason.to_string()), Some(attention))
+}
+
+async fn is_silenced(state: &Arc<SharedState>, token: &str, reason: &str) -> bool {
+    ask(state, token, reason, None)
+        .await
+        .expect("answers")
+        .dismissed
 }
 
 async fn summary(state: &Arc<SharedState>, session_id: &str) -> SessionInfo {
@@ -520,7 +566,7 @@ async fn answering_an_ask_in_the_calling_turn_clears_it() {
     prompt(&state, &session_id, "merge it").await;
     let permission_id = tokio::time::timeout(SOON, async {
         loop {
-            if let Some(asked) = state.permissions.pending_for(&session_id).pop() {
+            if let Some(asked) = state.asks.permissions.pending_for(&session_id).pop() {
                 return asked.permission_id;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -641,7 +687,7 @@ async fn it_survives_a_restart() {
     let restored = restore(dir.path()).await;
 
     assert_eq!(
-        restored.sessions[&session_id].needs_user.as_deref(),
+        restored.sessions[&session_id].attention.reason(),
         Some(REASON)
     );
 }
@@ -660,5 +706,279 @@ async fn a_clear_survives_a_restart() {
 
     let restored = restore(dir.path()).await;
 
-    assert_eq!(restored.sessions[&session_id].needs_user, None);
+    assert_eq!(restored.sessions[&session_id].attention.reason(), None);
+}
+
+#[tokio::test]
+async fn details_sit_beside_the_reason_and_a_repeat_replaces_both() {
+    let state = idle();
+    let (session_id, token) = started(&state).await;
+    ask(&state, &token, REASON, Some("**Two** titles are left"))
+        .await
+        .expect("declares");
+    assert_eq!(
+        asked(&state, &session_id).await,
+        request(REASON, Some("**Two** titles are left"))
+    );
+
+    needs_user(&state, &token, "Pick a title")
+        .await
+        .expect("replaces");
+
+    assert_eq!(
+        asked(&state, &session_id).await,
+        request("Pick a title", None)
+    );
+}
+
+#[tokio::test]
+async fn refuses_empty_and_overlong_details() {
+    let state = idle();
+    let (session_id, token) = started(&state).await;
+    let overlong = "é".repeat(2_001);
+
+    for details in ["", " \n ", overlong.as_str()] {
+        let refused = ask(&state, &token, REASON, Some(details))
+            .await
+            .expect_err("refused");
+        assert_eq!(refused.code, error_code::INVALID_PARAMS);
+    }
+    assert_eq!(asked(&state, &session_id).await, (None, None));
+
+    ask(&state, &token, REASON, Some(&"é".repeat(2_000)))
+        .await
+        .expect("2,000 characters fit, counted in characters");
+}
+
+#[tokio::test]
+async fn a_dismissal_clears_the_row_and_tells_every_client() {
+    let (state, mut events) = harness(vec![(
+        "claude".to_string(),
+        stub_runner("acp", None, TraceLog::new(), Arc::new(AtomicUsize::new(0))),
+    )]);
+    let (session_id, token) = started(&state).await;
+    ask(&state, &token, REASON, Some("Read it"))
+        .await
+        .expect("declares");
+    while events.try_recv().is_ok() {}
+
+    dismiss(&state, &session_id, REASON).await;
+
+    assert_eq!(asked(&state, &session_id).await, (None, None));
+    let Event::SessionChanged(changed) = events.try_recv().expect("published").event else {
+        panic!("the row is published");
+    };
+    assert_eq!(changed.session.uniji.needs_user, None);
+    assert_eq!(changed.session.uniji.attention, None);
+}
+
+#[tokio::test]
+async fn a_dismissal_naming_another_reason_changes_nothing() {
+    let state = idle();
+    let (session_id, token) = started(&state).await;
+    dismiss(&state, &session_id, REASON).await;
+    needs_user(&state, &token, REASON).await.expect("declares");
+
+    dismiss(&state, &session_id, "Pick a title").await;
+
+    assert_eq!(asked(&state, &session_id).await, request(REASON, None));
+    assert!(!is_silenced(&state, &token, "Pick a title").await);
+}
+
+#[tokio::test]
+async fn dismissing_in_an_unknown_session_is_refused() {
+    let refused = call(
+        &idle(),
+        ClientRequest::DismissAttention(DismissAttentionRequest {
+            session_id: "nope".to_string(),
+            reason: REASON.to_string(),
+        }),
+    )
+    .await
+    .expect_err("refused");
+
+    assert_eq!(refused.code, error_code::RESOURCE_NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_dismissed_reason_repeated_stays_silent_and_says_so() {
+    let state = idle();
+    let (session_id, token) = started(&state).await;
+    needs_user(&state, &token, REASON).await.expect("declares");
+    dismiss(&state, &session_id, REASON).await;
+
+    let answer = ask(&state, &token, REASON, Some("Now with details"))
+        .await
+        .expect("answers");
+
+    assert!(answer.dismissed);
+    assert_eq!(asked(&state, &session_id).await, (None, None));
+}
+
+#[tokio::test]
+async fn a_new_reason_shows_and_replaces_the_dismissal() {
+    let state = idle();
+    let (session_id, token) = started(&state).await;
+    needs_user(&state, &token, REASON).await.expect("declares");
+    dismiss(&state, &session_id, REASON).await;
+
+    assert!(!is_silenced(&state, &token, "Pick a title").await);
+    assert_eq!(
+        asked(&state, &session_id).await,
+        request("Pick a title", None)
+    );
+    assert!(!is_silenced(&state, &token, REASON).await);
+}
+
+#[tokio::test]
+async fn a_persons_prompt_ends_the_dismissal() {
+    let state = idle();
+    let (session_id, token) = started(&state).await;
+    needs_user(&state, &token, REASON).await.expect("declares");
+    dismiss(&state, &session_id, REASON).await;
+
+    prompt(&state, &session_id, "go on").await;
+    until_summary(&state, &session_id, is_idle).await;
+
+    assert!(!is_silenced(&state, &token, REASON).await);
+    assert_eq!(asked(&state, &session_id).await, request(REASON, None));
+}
+
+fn steerable(gate: &Gate) -> Arc<SharedState> {
+    let (state, _events) = harness(vec![(
+        "claude".to_string(),
+        steering_stub_runner(
+            "acp",
+            Some(gate.clone()),
+            SteerLog::answering(SteerAnswer::Injected),
+            PromptLog::new(),
+        ),
+    )]);
+    state
+}
+
+#[tokio::test]
+async fn a_persons_steer_ends_the_dismissal() {
+    let gate = Gate::closed();
+    let state = steerable(&gate);
+    let (session_id, token) = started(&state).await;
+    prompt_and_start(&state, &session_id, "work").await;
+    needs_user(&state, &token, REASON).await.expect("declares");
+    dismiss(&state, &session_id, REASON).await;
+    assert!(is_silenced(&state, &token, REASON).await);
+
+    call(
+        &state,
+        ClientRequest::Prompt(PromptRequest::text(session_id, "and run the tests").steering()),
+    )
+    .await
+    .expect("steers");
+
+    assert!(!is_silenced(&state, &token, REASON).await);
+    gate.open();
+}
+
+#[tokio::test]
+async fn another_sessions_message_keeps_the_dismissal() {
+    let gate = Gate::closed();
+    let state = steerable(&gate);
+    let (session_id, token) = started(&state).await;
+    let (other, _) = started(&state).await;
+    needs_user(&state, &token, REASON).await.expect("declares");
+    dismiss(&state, &session_id, REASON).await;
+
+    for steering in [false, true] {
+        let mut message = PromptRequest::text(session_id.clone(), "any news?");
+        if steering {
+            message = message.steering();
+        }
+        name_sender(&mut message.meta, other.clone());
+        call(&state, ClientRequest::Prompt(message))
+            .await
+            .expect("delivers");
+        until_summary(&state, &session_id, is_running).await;
+        assert!(is_silenced(&state, &token, REASON).await, "{steering}");
+    }
+    gate.open();
+}
+
+#[tokio::test]
+async fn a_dismissal_survives_a_restart() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let session_id = {
+        let state = stub_at(dir.path());
+        let (session_id, token) = started(&state).await;
+        ask(&state, &token, REASON, Some("Read it"))
+            .await
+            .expect("declares");
+        dismiss(&state, &session_id, REASON).await;
+        session_id
+    };
+    let state = stub_at(dir.path());
+    let restored = restore(dir.path()).await;
+    state.sessions.lock().await.extend(restored.sessions);
+    let tokens = state.extensions.session_tokens();
+    let token = tokens.mint().expect("mints");
+    tokens.bind(&token, session_id.clone());
+
+    assert!(is_silenced(&state, &token, REASON).await);
+
+    assert_eq!(asked(&state, &session_id).await, (None, None));
+}
+
+#[tokio::test]
+async fn details_survive_a_restart() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let session_id = {
+        let state = stub_at(dir.path());
+        let (session_id, token) = started(&state).await;
+        ask(&state, &token, REASON, Some("Read it"))
+            .await
+            .expect("declares");
+        session_id
+    };
+
+    let restored = restore(dir.path()).await;
+
+    let request = restored.sessions[&session_id]
+        .attention
+        .request()
+        .expect("still open");
+    assert_eq!(request.details.as_deref(), Some("Read it"));
+}
+
+fn set_read_only(path: &std::path::Path, read_only: bool) {
+    let mut permissions = std::fs::metadata(path)
+        .expect("the session file")
+        .permissions();
+    permissions.set_readonly(read_only);
+    std::fs::set_permissions(path, permissions).expect("permissions change");
+}
+
+#[tokio::test]
+async fn a_dismissal_that_cannot_be_saved_is_refused_and_leaves_the_request() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let state = stub_at(dir.path());
+    let (session_id, token) = started(&state).await;
+    needs_user(&state, &token, REASON).await.expect("declares");
+    let file = dir
+        .path()
+        .join(uniji_daemon::session_file::transcript_file_name(
+            &session_id,
+        ));
+
+    set_read_only(&file, true);
+    let refused = call(
+        &state,
+        ClientRequest::DismissAttention(DismissAttentionRequest {
+            session_id: session_id.clone(),
+            reason: REASON.to_string(),
+        }),
+    )
+    .await
+    .expect_err("refused");
+    set_read_only(&file, false);
+
+    assert_eq!(refused.code, error_code::INTERNAL_ERROR);
+    assert_eq!(asked(&state, &session_id).await, request(REASON, None));
 }

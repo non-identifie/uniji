@@ -32,6 +32,8 @@ fn docs_name_every_key_with_its_meaning() {
                 uniji_cli::ServerKind {
                     name: "dashboard",
                     keys: &[("username", "The dashboard login.")],
+                    session_tools: None,
+                    recognise: None,
                     ..uniji_cli::ServerKind::ssh()
                 },
                 uniji_cli::ServerKind::ssh(),
@@ -397,6 +399,25 @@ fn config_check_as_json_prints_the_file_as_its_own_tree() {
     assert_eq!(printed["servers"], serde_json::json!({}));
     assert_eq!(printed["unknownKeys"], serde_json::json!(["bogus"]));
     assert!(printed.get("bogus").is_none(), "{printed}");
+}
+
+#[test]
+fn config_check_as_json_carries_a_server_s_own_kind_table() {
+    let (_, printed) = check_json(
+        "[servers.dash]\nkind = \"dashboard\"\naddress = \"dash\"\n[servers.dash.dashboard]\nusername = \"operator\"\n[servers.dash.other]\nx = 1\n",
+    );
+    assert_eq!(
+        printed["servers"]["dash"]["dashboard"],
+        serde_json::json!({"username": "operator"})
+    );
+    assert!(
+        printed["servers"]["dash"].get("other").is_none(),
+        "{printed}"
+    );
+    assert_eq!(
+        printed["unknownKeys"],
+        serde_json::json!(["servers.dash.other"])
+    );
 }
 
 #[test]

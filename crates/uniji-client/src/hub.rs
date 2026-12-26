@@ -19,8 +19,12 @@
 //! name it knows.
 //!
 //! Each relayed server is a backend the handshake lists after the core (`hub/links.rs`), and a
-//! move of its link is pushed as `_sh.uniji/backend/changed`. The hub never redials: a link
-//! that closed stays down until the client connects again.
+//! move of its link is pushed as `_sh.uniji/backend/changed`. A relayed daemon's own servers
+//! follow its entry, nested under its id; one that already lists this daemon is refused, since
+//! relaying it would loop. A link that closes is
+//! `reconnecting` and dialled again on a backoff, sent nothing but the client's handshake until
+//! it answers, then handed the client's subscriptions, its sessions active on this connection
+//! and its presence; one refused is `down` until the client connects again.
 //!
 //! The relayed servers are greeted only once the core has accepted a client's handshake, and
 //! only for the client profile: a connection the daemon trusts is served by the core alone, and
@@ -30,15 +34,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Deserialize as _;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 
 use uniji_config::{Credential, SecretStore, UserBackend};
 use uniji_protocol::backend::{BackendChangedNotification, BackendLink};
 use uniji_protocol::envelope::{Envelope, RequestId, ResponsePayload, RpcError};
-use uniji_protocol::initialize::{AgentCapabilities, Implementation, InitializeRequestMeta};
+use uniji_protocol::initialize::Implementation;
 use uniji_protocol::meta::key;
 use uniji_protocol::question::{CANCEL_REQUEST, CREATE_ELICITATION};
 use uniji_protocol::{error_code, method, notification};
@@ -47,15 +50,23 @@ use crate::Refused;
 use crate::backends::{Connectors, Declared, Linking};
 use crate::link::{Incoming, LineSink, LineSource, Link};
 use crate::merge::{BackendId, Merge, Reach};
+use frames::{
+    agents_of, declares_capabilities, declares_uniji, greeting, listed_backends, offers_one,
+    resuming, set_list_meta, unavailable,
+};
 use known::KnownRows;
 use links::RelayedBackend;
 use sequence::{Sequencer, Topic};
 
 mod capabilities;
+mod frames;
 mod known;
 mod links;
 mod names;
+mod routing;
 mod sequence;
+
+pub use routing::RefuseStart;
 
 /// How long a relayed server has to be reached, and to answer its part of a list.
 const WITHIN: Duration = Duration::from_secs(10);
@@ -64,8 +75,24 @@ const WITHIN: Duration = Duration::from_secs(10);
 /// client's own deadline for it, [`crate::HANDSHAKE_TIMEOUT`].
 const GREETED_WITHIN: Duration = Duration::from_secs(5);
 
+/// How long the relayed servers have to answer a connection's first `session/list`: with
+/// [`GREETED_WITHIN`], inside the app's 8 s connect attempt, which reads that list. A later
+/// list, such as the reread a partial one prompts, waits [`WITHIN`].
+const FIRST_LISTED_WITHIN: Duration = Duration::from_secs(2);
+
 /// How many events wait for the hub before a server's or the client's reader waits too.
 const QUEUED: usize = 256;
+
+/// How long a translator the daemon starts for a relayed server waits for its backend. The
+/// hub answers the client's handshake without a server still opening, and pushes it live
+/// once it answers, so this is bounded by no client deadline.
+pub const RELAYED_OPEN_WITHIN: Duration = Duration::from_secs(60);
+
+/// The first wait before a lost relayed link is dialled again; each failure doubles it.
+const REDIAL_FIRST: Duration = Duration::from_secs(1);
+
+/// The longest wait between two redials, so a server that comes back is found within it.
+const REDIAL_CEILING: Duration = Duration::from_secs(30);
 
 /// The servers a daemon relays, opened afresh for each client connection through their
 /// kind's connector.
@@ -75,6 +102,8 @@ pub struct Relays {
     declared: Vec<Declared>,
     /// Why a declared server is not reached at all, by id.
     unreachable: HashMap<BackendId, String>,
+    redial_first: Duration,
+    nested_as: Option<String>,
 }
 
 impl Relays {
@@ -84,7 +113,16 @@ impl Relays {
             connectors,
             declared,
             unreachable: HashMap::new(),
+            redial_first: REDIAL_FIRST,
+            nested_as: None,
         }
+    }
+
+    /// Waits `first` before the first redial of a lost link, rather than a second.
+    #[must_use]
+    pub fn redialling_after(mut self, first: Duration) -> Self {
+        self.redial_first = first;
+        self
     }
 
     /// Relays the servers `backends` marks for it, each with the credential `secrets` keeps.
@@ -111,7 +149,7 @@ impl Relays {
                 Ok(kept) => kept.remove(&id.0).ok_or_else(|| {
                     format!(
                         "{id} has no credential in the daemon's secrets: run `uniji server add \
-                         {id} --relay` on its machine, then restart the daemon"
+                         {id}` on its machine to move or ask for it, then restart the daemon"
                     )
                 }),
                 Err(()) => Err("the daemon cannot read its secrets.json".to_string()),
@@ -128,6 +166,11 @@ impl Relays {
             });
         }
         relays
+    }
+
+    /// The relayed servers, in declared order.
+    pub fn declared(&self) -> &[Declared] {
+        &self.declared
     }
 
     /// Whether nothing is relayed.
@@ -160,24 +203,44 @@ impl Relays {
         )
     }
 
-    /// Opens a link to `declared` once the returned function is called, and not before: a
+    /// Opens a link to `declared` each time the returned function is called, and not before: a
     /// connector may start a process.
     fn opener(&self, declared: &Declared) -> Opener {
         if let Some(reason) = self.unreachable.get(&declared.id) {
             let refused = Refused(reason.clone());
-            return Box::new(|| Box::pin(async move { Err(refused.into()) }));
+            return Arc::new(move || {
+                let refused = refused.clone();
+                Box::pin(async move { Err(refused.into()) })
+            });
         }
         let connectors = Arc::clone(&self.connectors);
         let declared = declared.clone();
-        Box::new(move || connectors.link(declared))
+        Arc::new(move || connectors.link(declared.clone()))
     }
 }
 
-type Opener = Box<dyn FnOnce() -> Linking + Send>;
+type Opener = Arc<dyn Fn() -> Linking + Send + Sync>;
+type OpenOnce = Box<dyn FnOnce() -> Linking + Send>;
+
+/// How a lost relayed link is made again.
+#[derive(Clone)]
+struct Reopen(Opener);
+
+impl std::fmt::Debug for Reopen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Reopen")
+    }
+}
 
 /// Serves `client` from `core` and every server `relays` names, until the core closes or the
-/// client does and every request it sent is answered.
-pub async fn serve(client: Box<dyn Link>, core: Box<dyn Link>, relays: &Relays) {
+/// client does and every request it sent is answered. A `session/new` bound for a relayed
+/// server is sent there when `refuse_start` returns `None`, else answered with the error it returns.
+pub async fn serve(
+    client: Box<dyn Link>,
+    core: Box<dyn Link>,
+    relays: &Relays,
+    refuse_start: RefuseStart,
+) {
     let (events, mut incoming) = mpsc::channel(QUEUED);
     let mut tasks = JoinSet::new();
     let (to_client, client_source) = client.split();
@@ -192,27 +255,34 @@ pub async fn serve(client: Box<dyn Link>, core: Box<dyn Link>, relays: &Relays) 
         &mut tasks,
     )];
     for (index, declared) in relays.declared.iter().enumerate() {
-        servers.push(Server::open(
+        let opener = relays.opener(declared);
+        let mut server = Server::open(
             declared.id.clone(),
-            Some(RelayedBackend::new(declared)),
-            relays.opener(declared),
+            Some(RelayedBackend::new(declared).nesting(relays.nested_as.as_ref())),
+            once(&opener),
             index + 1,
             &events,
             &mut tasks,
-        ));
+        );
+        server.reopen = Some(Reopen(opener));
+        servers.push(server);
     }
 
-    let mut hub = Hub::new(to_client, servers, events, tasks);
+    let mut hub = Hub::new(to_client, servers, events, tasks, refuse_start);
+    hub.redial_first = relays.redial_first;
     while let Some((from, arrived)) = incoming.recv().await {
         let goes_on = match (from, arrived) {
             (From::Client, Incoming::Line(line)) => hub.client_line(&line).await,
             (From::Client, _) => hub.client_closed(),
             (From::Server(index), Incoming::Line(line)) => hub.server_line(index, &line).await,
-            (From::Server(index), Incoming::Closed { reason }) => hub.closed(index, reason).await,
+            (From::Server(index), Incoming::Closed { reason }) => {
+                hub.closed(index, reason, false).await
+            }
             (From::Server(index), Incoming::Refused { reason }) => {
-                hub.closed(index, Some(reason)).await
+                hub.closed(index, Some(reason), true).await
             }
             (From::Deadline(gathering), _) => hub.deadline(gathering).await,
+            (From::Redial(index), _) => hub.redial(index),
             (From::Drain, _) => false,
         };
         if !goes_on || hub.drained() {
@@ -225,38 +295,13 @@ pub async fn serve(client: Box<dyn Link>, core: Box<dyn Link>, relays: &Relays) 
 const CORE: &str = "core";
 const CORE_INDEX: usize = 0;
 
-/// Methods that go to the server whose list holds the session their `sessionId` names.
-const BY_SESSION: &[&str] = &[
-    method::OPEN_SESSION,
-    method::PAGE,
-    method::PROMPT,
-    method::FILE_UPLOAD,
-    method::SET_TITLE,
-    method::TOOL_CALL_CANCEL,
-    method::TERMINAL_CANCEL,
-    method::REWIND,
-    method::FORK,
-    method::CLOSE,
-    method::RESUME,
-    method::DELETE,
-    method::ARCHIVE,
-    method::UNARCHIVE,
-    method::MARK_READ,
-    method::SET_MARK,
-    method::SET_CONFIG_OPTION,
-    method::FILE_FETCH,
-    method::SESSION_OPTIONS,
-];
-
-/// The members of `_meta["sh.uniji/initialize"]` a relayed server is handed; the rest, a
-/// credential the daemon issued among them, stay with the core.
-const GREETING_MEMBERS: &[&str] = &["profile", "version"];
-
 #[derive(Debug, Clone, Copy)]
 enum From {
     Client,
     Server(usize),
     Deadline(u64),
+    /// Time to dial a lost relayed server again.
+    Redial(usize),
     /// Past it, a client that closed its input waits no longer on the relayed servers.
     Drain,
 }
@@ -283,23 +328,56 @@ struct Server {
     /// The topics it advertises; `None` until it answers a handshake.
     topics: Option<Vec<String>>,
     lines: Option<mpsc::UnboundedSender<String>>,
+    /// What reads and writes the link, which ends it when aborted.
+    link_task: Option<AbortHandle>,
+    /// `None` for the core.
+    reopen: Option<Reopen>,
+    /// The redials since the link was last live.
+    redials: u32,
+    /// Dialled again and not greeted yet: it is sent nothing but its handshake.
+    greeting_back: bool,
+}
+
+fn once(opener: &Opener) -> OpenOnce {
+    let opener = Arc::clone(opener);
+    Box::new(move || opener())
 }
 
 impl Server {
-    /// The link is made when the first line is sent, and lines wait for it. Once the hub stops sending, the link's
-    /// sending end closes and its replies are still read.
     fn open(
         id: BackendId,
         backend: Option<RelayedBackend>,
-        opener: Opener,
+        opener: OpenOnce,
         index: usize,
         events: &Events,
         tasks: &mut JoinSet<()>,
     ) -> Self {
+        let (lines, link_task) = Self::connect(id.clone(), opener, index, events, tasks);
+        Self {
+            id,
+            backend,
+            agents: None,
+            topics: None,
+            lines: Some(lines),
+            link_task: Some(link_task),
+            reopen: None,
+            redials: 0,
+            greeting_back: false,
+        }
+    }
+
+    /// The link is made when the first line is sent, and lines wait for it. Once the hub stops sending, the link's
+    /// sending end closes and its replies are still read.
+    fn connect(
+        named: BackendId,
+        opener: OpenOnce,
+        index: usize,
+        events: &Events,
+        tasks: &mut JoinSet<()>,
+    ) -> (mpsc::UnboundedSender<String>, AbortHandle) {
         let (lines, mut outgoing) = mpsc::unbounded_channel::<String>();
         let events = events.clone();
-        let named = id.clone();
-        tasks.spawn(async move {
+        let link_task = tasks.spawn(async move {
             let Some(first) = outgoing.recv().await else {
                 let closed = Incoming::Closed { reason: None };
                 let _ = events.send((From::Server(index), closed)).await;
@@ -317,7 +395,13 @@ impl Server {
                 Ok(Ok(link)) => link,
                 Ok(Err(error)) => {
                     tracing::warn!(server = %named, "could not reach a relayed server: {error:#}");
-                    let _ = events.send(closed(format!("{error:#}"))).await;
+                    let reason = format!("{error:#}");
+                    let ended = if Refused::within(&error) {
+                        (From::Server(index), Incoming::Refused { reason })
+                    } else {
+                        closed(reason)
+                    };
+                    let _ = events.send(ended).await;
                     return;
                 }
                 Err(_) => {
@@ -347,13 +431,7 @@ impl Server {
                 }
             }
         });
-        Self {
-            id,
-            backend,
-            agents: None,
-            topics: None,
-            lines: Some(lines),
-        }
+        (lines, link_task)
     }
 
     fn send(&self, envelope: &Envelope) -> bool {
@@ -361,9 +439,11 @@ impl Server {
     }
 
     fn send_line(&self, line: String) -> bool {
-        self.lines
-            .as_ref()
-            .is_some_and(|lines| lines.send(line).is_ok())
+        !self.greeting_back
+            && self
+                .lines
+                .as_ref()
+                .is_some_and(|lines| lines.send(line).is_ok())
     }
 
     fn is_open(&self) -> bool {
@@ -387,11 +467,12 @@ impl Server {
 
 #[derive(Debug)]
 enum Pending {
-    /// A client's request. `routes` when its answer names a session the server just made;
-    /// `greets` holds the handshake the relayed servers get once the core accepts the client.
+    /// A client's request. `routes` holds what resumes the session its answer names, when the
+    /// server just made one; `greets` holds the handshake the relayed servers get once the core
+    /// accepts the client.
     Forward {
         client: RequestId,
-        routes: bool,
+        routes: Option<Value>,
         greets: Option<Value>,
     },
     Part {
@@ -402,6 +483,18 @@ enum Pending {
     Greeting {
         gathering: u64,
     },
+    /// A redialled server's handshake, which no client request waits on.
+    Regreeting,
+    /// A subscription or resume made again on a redialled link, whose answer the client
+    /// already had.
+    Restored,
+}
+
+impl Pending {
+    /// Whether the client waits on its answer.
+    fn awaited(&self) -> bool {
+        matches!(self, Self::Forward { .. } | Self::Part { .. })
+    }
 }
 
 #[derive(Debug)]
@@ -481,8 +574,8 @@ enum Greeted {
     Settled,
 }
 
-#[derive(Debug)]
 struct Hub {
+    refuse_start: RefuseStart,
     to_client: Box<dyn LineSink>,
     servers: Vec<Server>,
     events: Events,
@@ -505,9 +598,22 @@ struct Hub {
     questions: HashMap<String, usize>,
     next_gathering: u64,
     gatherings: HashMap<u64, Gathering>,
+    /// A `session/list` was gathered on this connection.
+    listed: bool,
     greeted: Greeted,
+    /// What the relayed servers were greeted with, for one dialled again.
+    greeting: Option<Value>,
+    /// The topics the client subscribed to, with its params, for a server dialled again.
+    subscriptions: Vec<(String, Option<Value>)>,
+    /// The client's last presence, for a server dialled again.
+    presence: Option<Envelope>,
+    /// What resumes each session active on this connection, for a server dialled again.
+    active: HashMap<String, Value>,
+    redial_first: Duration,
     /// The client holds the backends its handshake listed, and is told when one changes.
     tells_backends: bool,
+    /// The core's own `id` in `sh.uniji/backends`, by which a list names the core's part partial.
+    own_backend: Option<String>,
     /// The client closed its input: the hub ends once what it sent is answered.
     ending: bool,
 }
@@ -518,8 +624,10 @@ impl Hub {
         servers: Vec<Server>,
         events: Events,
         tasks: JoinSet<()>,
+        refuse_start: RefuseStart,
     ) -> Self {
         Self {
+            refuse_start,
             to_client,
             servers,
             events,
@@ -535,8 +643,15 @@ impl Hub {
             known: HashMap::new(),
             next_gathering: 1,
             gatherings: HashMap::new(),
+            listed: false,
             greeted: Greeted::No,
+            greeting: None,
+            subscriptions: Vec::new(),
+            presence: None,
+            active: HashMap::new(),
+            redial_first: REDIAL_FIRST,
             tells_backends: false,
+            own_backend: None,
             ending: false,
         }
     }
@@ -594,10 +709,7 @@ impl Hub {
     fn drained(&self) -> bool {
         self.ending
             && self.gatherings.is_empty()
-            && self
-                .pending
-                .values()
-                .all(|pending| matches!(pending, Pending::Greeting { .. }))
+            && self.pending.values().all(|pending| !pending.awaited())
     }
 
     async fn client_line(&mut self, line: &str) -> bool {
@@ -658,6 +770,11 @@ impl Hub {
             .map(|topic| Gathered::Subscribe(topic.to_string())),
             _ => None,
         };
+        if let Some(Gathered::Subscribe(topic)) = &gathered
+            && !self.subscriptions.iter().any(|(held, _)| held == topic)
+        {
+            self.subscriptions.push((topic.clone(), params.clone()));
+        }
         if let Some(kind) = gathered {
             self.gather(id, kind, method, params.as_ref());
             return true;
@@ -669,9 +786,17 @@ impl Hub {
             Some(server) => server,
             None => self.route(method, params.as_ref()),
         };
+        if method == method::NEW_SESSION
+            && let Some(refused) = self.refused_start(server, params.as_ref())
+        {
+            return self.tell_client(&Envelope::error(id, refused)).await;
+        }
+        self.track_activity(method, params.as_ref());
+        let routes = (method == method::NEW_SESSION || method == method::FORK)
+            .then(|| resuming(params.as_ref()));
         let pending = Pending::Forward {
             client: id.clone(),
-            routes: method == method::NEW_SESSION || method == method::FORK,
+            routes,
             greets,
         };
         if let Some(sent) = self.request(server, method, params, pending) {
@@ -682,63 +807,25 @@ impl Hub {
         self.tell_client(&Envelope::error(id, refused)).await
     }
 
-    /// The server holding the request's session or question, else the core.
-    fn route(&self, method: &str, params: Option<&Value>) -> usize {
-        let named = |field: &str| {
-            params
-                .and_then(|params| params.get(field))
-                .and_then(Value::as_str)
-        };
-        let held = if BY_SESSION.contains(&method) {
-            named("sessionId").and_then(|session| self.routes.get(session))
-        } else if method == method::PERMISSION_RESPOND {
-            named("permissionId").and_then(|asked| self.questions.get(asked))
-        } else if method == method::ELICITATION_RESPOND {
-            named("elicitationId").and_then(|asked| self.questions.get(asked))
-        } else {
-            None
-        };
-        held.copied().unwrap_or(CORE_INDEX)
-    }
-
-    /// The relayed server whose agent a request naming no session asks for by its prefixed name,
-    /// which is cut back to the server's own. A session started or previewed on no agent asks for
-    /// the default, which may be a relayed server's; a listing or a fetch naming none is the
-    /// core's.
-    fn route_by_agent(&self, method: &str, params: &mut Option<Value>) -> Option<usize> {
-        let names_a_session = params
-            .as_ref()
+    /// Keeps what makes a session active on this connection, and forgets what ends it.
+    fn track_activity(&mut self, method: &str, params: Option<&Value>) {
+        let Some(session) = params
             .and_then(|params| params.get("sessionId"))
-            .is_some_and(|session| !session.is_null());
-        let (member, unnamed) = match method {
-            method::NEW_SESSION => (Some(key::SESSION_NEW), self.default_server),
-            method::SESSION_OPTIONS if !names_a_session => {
-                (Some(key::SESSION_OPTIONS), self.default_server)
+            .and_then(Value::as_str)
+        else {
+            return;
+        };
+        match method {
+            method::RESUME => {
+                let mut resumes = resuming(params);
+                resumes["sessionId"] = json!(session);
+                self.active.insert(session.to_string(), resumes);
             }
-            method::LIST_DIRECTORY => (None, CORE_INDEX),
-            method::FILE_FETCH if !names_a_session => (None, CORE_INDEX),
-            _ => return None,
-        };
-        let holder = match member {
-            Some(member) => params
-                .as_mut()
-                .and_then(|params| params.get_mut("_meta"))
-                .and_then(|meta| meta.get_mut(member)),
-            None => params.as_mut(),
-        };
-        let agent = holder
-            .and_then(|holder| holder.get_mut("agent"))
-            .filter(|agent| !agent.is_null());
-        let Some(agent) = agent else {
-            return (unnamed != CORE_INDEX).then_some(unnamed);
-        };
-        let relayed = self
-            .reached()
-            .skip(1)
-            .map(|server| (server, &self.servers[server].id));
-        let (server, bare) = names::split(relayed, agent.as_str()?)?;
-        *agent = Value::String(bare);
-        Some(server)
+            method::CLOSE | method::ARCHIVE | method::DELETE => {
+                self.active.remove(session);
+            }
+            _ => {}
+        }
     }
 
     fn client_notification(&mut self, method: &str, params: Option<Value>) {
@@ -775,6 +862,7 @@ impl Hub {
             for server in self.reached() {
                 self.servers[server].send(&envelope);
             }
+            self.presence = Some(envelope);
         } else {
             self.servers[server].send(&envelope);
         }
@@ -786,6 +874,13 @@ impl Hub {
         self.next_gathering += 1;
         if let Some(topic) = kind.topic() {
             self.sequencer.hold(topic);
+        }
+        let within = match kind {
+            Gathered::Sessions(_) if !self.listed => FIRST_LISTED_WITHIN,
+            _ => WITHIN,
+        };
+        if matches!(kind, Gathered::Sessions(_)) {
+            self.listed = true;
         }
         let mut parts = Vec::with_capacity(self.servers.len());
         for server in 0..self.servers.len() {
@@ -807,7 +902,7 @@ impl Hub {
                 parts,
             },
         );
-        self.after(WITHIN, From::Deadline(gathering));
+        self.after(within, From::Deadline(gathering));
     }
 
     fn after(&self, within: Duration, from: From) {
@@ -931,9 +1026,12 @@ impl Hub {
                     }
                 }
                 if let ResponsePayload::Result(result) = &payload {
-                    if routes && let Some(session) = result.get("sessionId").and_then(Value::as_str)
+                    if let Some(mut resumes) = routes
+                        && let Some(session) = result.get("sessionId").and_then(Value::as_str)
                     {
                         self.claims(server, session);
+                        resumes["sessionId"] = json!(session);
+                        self.active.insert(session.to_string(), resumes);
                     }
                     self.learn_questions(server, result);
                     if let Some(greeting) = greets {
@@ -955,13 +1053,12 @@ impl Hub {
                         if let Gathered::Sessions(params) = kind
                             && server != CORE_INDEX
                             && !self.is_unlive(server)
-                            && let Some(rows) = result["sessions"].as_array()
                         {
                             let params = params.clone();
                             self.known
                                 .entry(server)
                                 .or_default()
-                                .listed(params.as_ref(), rows);
+                                .listed(params.as_ref(), &result);
                         }
                         Part::Answered(result)
                     }
@@ -978,38 +1075,176 @@ impl Hub {
                 self.part(gathering, server, part).await
             }
             Pending::Greeting { gathering } => {
-                let part = match payload {
-                    ResponsePayload::Result(mut result) if declares_capabilities(&result) => {
-                        let answered = &mut self.servers[server];
-                        answered.agents = agents_of(&mut result).cloned();
-                        answered.topics = Some(capabilities::topics(&result["capabilities"]));
-                        if let Some(backend) = &mut answered.backend
-                            && let Some(served) = capabilities::relayed(&result["capabilities"])
-                        {
-                            backend.serves(served);
-                        }
-                        Part::Answered(result)
-                    }
-                    ResponsePayload::Error(error) => Part::Failed(error),
-                    _ => Part::Failed(RpcError::new(
-                        error_code::INTERNAL_ERROR,
-                        format!("{} answered with no capabilities", self.servers[server].id),
-                    )),
-                };
-                let moved = match &part {
-                    Part::Failed(refused) => {
-                        self.moved(server, BackendLink::Down, Some(refused.message.clone()))
-                    }
-                    _ => self.moved(server, BackendLink::Live, None),
-                };
-                if let Some(changed) = moved
-                    && !self.tell_client(&changed).await
-                {
+                let (part, _) = self.greeted_by(server, payload);
+                if !self.tell_greeted(server, &part).await {
                     return false;
                 }
                 self.part(gathering, server, part).await
             }
+            Pending::Regreeting => {
+                self.servers[server].greeting_back = false;
+                let (part, moved) = self.greeted_by(server, payload);
+                if matches!(part, Part::Answered(_)) {
+                    self.servers[server].redials = 0;
+                    self.restore(server);
+                }
+                if !self.tell_greeted(server, &part).await {
+                    return false;
+                }
+                for changed in moved {
+                    if self.tells_backends && !self.tell_client(&changed).await {
+                        return false;
+                    }
+                }
+                true
+            }
+            Pending::Restored => {
+                if let ResponsePayload::Error(error) = payload {
+                    tracing::debug!(
+                        server = %self.servers[server].id,
+                        "a redialled server refused what the client held on it: {}",
+                        error.message
+                    );
+                }
+                true
+            }
         }
+    }
+
+    /// A relayed server's answer to its handshake, learning what it advertises from one that
+    /// greets, with a change for each server behind it that moved. One that lists this
+    /// daemon among its servers is refused and its link ended, since relaying it would loop.
+    fn greeted_by(&mut self, server: usize, payload: ResponsePayload) -> (Part, Vec<Envelope>) {
+        match payload {
+            ResponsePayload::Result(mut result) if declares_capabilities(&result) => {
+                let listed = listed_backends(&result);
+                if let Some(own) = &self.own_backend
+                    && let Some(backend) = &self.servers[server].backend
+                    && backend.reaches_hub(&listed, own)
+                {
+                    let refused = RpcError::new(
+                        error_code::INTERNAL_ERROR,
+                        format!(
+                            "{} already reaches this daemon ({own}), so relaying it would loop",
+                            self.servers[server].id
+                        ),
+                    );
+                    self.end_link(server);
+                    return (Part::Failed(refused), Vec::new());
+                }
+                self.known.entry(server).or_default().greeted(&result);
+                let answered = &mut self.servers[server];
+                let moved = answered
+                    .backend
+                    .as_mut()
+                    .map(|backend| backend.listed(&listed))
+                    .unwrap_or_default();
+                answered.agents = agents_of(&mut result).cloned();
+                answered.topics = Some(capabilities::topics(&result["capabilities"]));
+                if let Some(backend) = &mut answered.backend
+                    && let Some(served) = capabilities::relayed(&result["capabilities"])
+                {
+                    backend.serves(served);
+                }
+                (Part::Answered(result), moved)
+            }
+            ResponsePayload::Error(error) => (Part::Failed(error), Vec::new()),
+            _ => (
+                Part::Failed(RpcError::new(
+                    error_code::INTERNAL_ERROR,
+                    format!("{} answered with no capabilities", self.servers[server].id),
+                )),
+                Vec::new(),
+            ),
+        }
+    }
+
+    /// Ends a relayed server's link for good: it is sent nothing and not dialled again.
+    fn end_link(&mut self, server: usize) {
+        let ended = &mut self.servers[server];
+        ended.lines = None;
+        ended.reopen = None;
+        if let Some(link_task) = ended.link_task.take() {
+            link_task.abort();
+        }
+    }
+
+    /// Moves a greeted server live, or down with its refusal, and tells the client.
+    async fn tell_greeted(&mut self, server: usize, part: &Part) -> bool {
+        let moved = match part {
+            Part::Failed(refused) => {
+                self.moved(server, BackendLink::Down, Some(refused.message.clone()))
+            }
+            _ => self.moved(server, BackendLink::Live, None),
+        };
+        match moved {
+            Some(changed) => self.tell_client(&changed).await,
+            None => true,
+        }
+    }
+
+    /// Hands a redialled server what the client held on the lost link: each topic it
+    /// subscribed to that the server publishes, each of the server's sessions active on this
+    /// connection, and its presence.
+    fn restore(&mut self, server: usize) {
+        let topics: Vec<_> = self
+            .subscriptions
+            .iter()
+            .filter(|(topic, _)| self.servers[server].publishes(topic))
+            .cloned()
+            .collect();
+        for (_, params) in topics {
+            self.request(server, method::SUBSCRIBE, params, Pending::Restored);
+        }
+        let resumed: Vec<_> = self
+            .active
+            .iter()
+            .filter(|(session, _)| self.routes.get(*session) == Some(&server))
+            .map(|(_, resumes)| resumes.clone())
+            .collect();
+        for resumes in resumed {
+            self.request(server, method::RESUME, Some(resumes), Pending::Restored);
+        }
+        if let Some(presence) = &self.presence {
+            self.servers[server].send(presence);
+        }
+    }
+
+    /// Dials a lost relayed server again and greets it as the client was greeted.
+    fn redial(&mut self, server: usize) -> bool {
+        let Some(reopen) = self.servers[server].reopen.as_ref() else {
+            return true;
+        };
+        if self.ending || self.servers[server].is_open() {
+            return true;
+        }
+        let Some(greeting) = self.greeting.clone() else {
+            return true;
+        };
+        let opener = once(&reopen.0);
+        let named = self.servers[server].id.clone();
+        let attempt = self.servers[server].redials;
+        tracing::info!(server = %named, attempt, "redialling a relayed server");
+        let (lines, link_task) =
+            Server::connect(named, opener, server, &self.events, &mut self.tasks);
+        self.servers[server].lines = Some(lines);
+        self.servers[server].link_task = Some(link_task);
+        self.request(
+            server,
+            method::INITIALIZE,
+            Some(greeting),
+            Pending::Regreeting,
+        );
+        self.servers[server].greeting_back = true;
+        true
+    }
+
+    /// How long to wait before the `attempt`th redial in a row.
+    fn redial_wait(&self, attempt: u32) -> Duration {
+        let doublings = attempt.saturating_sub(1).min(16);
+        self.redial_first
+            .saturating_mul(1 << doublings)
+            .min(REDIAL_CEILING.max(self.redial_first))
     }
 
     /// Moves a relayed server's link, and answers what to tell a client that holds its last
@@ -1033,11 +1268,15 @@ impl Hub {
             .is_some_and(|backend| !backend.is_live())
     }
 
-    fn is_down(&self, server: usize) -> bool {
-        self.servers[server]
-            .backend
-            .as_ref()
-            .is_some_and(RelayedBackend::is_down)
+    /// A relayed server down, or whose link is lost while it is dialled again: none of its
+    /// agents can run.
+    fn is_cut_off(&self, server: usize) -> bool {
+        !self.servers[server].is_open()
+            || self.servers[server].greeting_back
+            || self.servers[server]
+                .backend
+                .as_ref()
+                .is_some_and(RelayedBackend::is_down)
     }
 
     /// Keeps the agents each server answered with, and answers for one whose link is down with
@@ -1052,7 +1291,7 @@ impl Hub {
                     self.servers[server].agents = answer.get("agents").cloned();
                 }
                 match &self.servers[server].agents {
-                    Some(agents) if self.is_down(server) => {
+                    Some(agents) if self.is_cut_off(server) => {
                         Part::Answered(json!({"agents": unavailable(agents.clone())}))
                     }
                     Some(agents) if matches!(part, Part::Failed(_)) => {
@@ -1067,7 +1306,12 @@ impl Hub {
     /// The core accepted the client: the relayed servers follow the connection from here, and
     /// the client is answered once each has, so their agents join the core's.
     async fn greet(&mut self, client: RequestId, accepted: Value, greeting: &Value) -> bool {
+        self.own_backend = listed_backends(&accepted)
+            .into_iter()
+            .next()
+            .map(|own| own.id);
         self.greeted = Greeted::Repeatable;
+        self.greeting = Some(greeting.clone());
         let gathering = self.next_gathering;
         self.next_gathering += 1;
         let mut parts = vec![Part::Absent];
@@ -1146,9 +1390,17 @@ impl Hub {
             }
             Gathered::Agents => {
                 let parts = self.last_known_agents(done.parts);
-                self.union(parts, "agents", names::prefix_agents)
+                self.union(parts, "agents", |server, relayed, agents| {
+                    names::prefix_agents(
+                        relayed,
+                        |theirs| self.agent_backend(server, theirs),
+                        agents,
+                    );
+                })
             }
-            Gathered::Accounts => self.union(done.parts, "accounts", names::prefix_accounts),
+            Gathered::Accounts => self.union(done.parts, "accounts", |_, relayed, accounts| {
+                names::prefix_accounts(relayed, accounts);
+            }),
             Gathered::Initialize { accepted, uniji } => {
                 self.tells_backends = uniji;
                 Ok(self.handshake(accepted, done.parts, uniji))
@@ -1237,7 +1489,7 @@ impl Hub {
         &self,
         parts: Vec<Part>,
         member: &str,
-        prefix: fn(&BackendId, &mut Value),
+        prefix: impl Fn(usize, &BackendId, &mut Value),
     ) -> Result<Value, RpcError> {
         let mut merged: Option<Value> = None;
         let mut items = Vec::new();
@@ -1253,7 +1505,7 @@ impl Hub {
             };
             let mut held = answer.get_mut(member).map(Value::take).unwrap_or_default();
             if let Some(relayed) = self.relayed_id(server) {
-                prefix(&relayed, &mut held);
+                prefix(server, &relayed, &mut held);
             }
             if let Value::Array(held) = held {
                 items.extend(held);
@@ -1277,6 +1529,12 @@ impl Hub {
         self.default_server = CORE_INDEX;
         let mut defaulted = agents_of(&mut accepted).is_some_and(|own| offers_one(own));
         let mut served = Vec::new();
+        let relayed: Vec<Value> = self
+            .servers
+            .iter_mut()
+            .filter_map(|server| server.backend.as_mut())
+            .flat_map(RelayedBackend::tell)
+            .collect();
         for (server, part) in parts.into_iter().enumerate() {
             let Some(relayed) = self.relayed_id(server) else {
                 continue;
@@ -1290,7 +1548,7 @@ impl Hub {
             };
             let known = self.servers[server].agents.clone();
             let mut held = match known {
-                Some(agents) if self.is_down(server) => unavailable(agents),
+                Some(agents) if self.is_cut_off(server) => unavailable(agents),
                 Some(agents) if answered => agents,
                 _ => continue,
             };
@@ -1298,7 +1556,11 @@ impl Hub {
                 self.default_server = server;
                 defaulted = true;
             }
-            names::prefix_agents(&relayed, &mut held);
+            names::prefix_agents(
+                &relayed,
+                |theirs| self.agent_backend(server, theirs),
+                &mut held,
+            );
             if let Value::Array(held) = held {
                 agents.extend(held);
             }
@@ -1310,15 +1572,10 @@ impl Hub {
                 capabilities::meet(capabilities, &served);
             }
         }
-        let relayed = self
-            .servers
-            .iter()
-            .filter_map(|server| server.backend.as_ref())
-            .map(RelayedBackend::advertised);
         let backends = &mut accepted["capabilities"]["_meta"][key::BACKENDS];
         match backends.as_array_mut() {
             Some(own) => own.extend(relayed),
-            None => *backends = relayed.collect(),
+            None => *backends = Value::Array(relayed),
         }
         if agents.is_empty() {
             return accepted;
@@ -1362,7 +1619,9 @@ impl Hub {
         let mut rows = Vec::new();
         let mut listed = HashSet::new();
         let mut partial = false;
+        let mut partial_backends = Some(Vec::new());
         let mut first_error = None;
+        let mut answered = false;
         let mut parts: Vec<(usize, Part)> = parts.into_iter().enumerate().collect();
         parts.sort_by_key(|(server, _)| !self.servers[*server].is_open());
         for (server, part) in parts {
@@ -1370,20 +1629,26 @@ impl Hub {
                 Part::Answered(answer) => answer,
                 Part::Failed(error) => {
                     partial = true;
+                    self.name_partial(server, &mut partial_backends);
                     first_error.get_or_insert(error);
                     continue;
                 }
                 Part::Absent | Part::Waiting => continue,
             };
-            partial |= answer
+            let part_partial = answer
                 .get("_meta")
                 .and_then(|meta| meta.get(key::SESSION_LIST))
                 .and_then(|list| list.get("partial"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            if part_partial {
+                partial = true;
+                self.name_partial(server, &mut partial_backends);
+            }
             let Some(Value::Array(held)) = answer.get_mut("sessions").map(Value::take) else {
                 continue;
             };
+            answered = true;
             for row in held {
                 let Some(session) = row.get("sessionId").and_then(Value::as_str) else {
                     continue;
@@ -1403,18 +1668,37 @@ impl Hub {
                 merged = Some(answer);
             }
         }
-        if rows.is_empty()
-            && merged.is_none()
-            && let Some(error) = first_error
-        {
+        if !answered && let Some(error) = first_error {
             return Err(error);
         }
         let mut merged = merged.unwrap_or_else(|| json!({}));
         merged["sessions"] = Value::Array(rows);
         if partial {
             set_list_meta(&mut merged, "partial", Value::Bool(true));
+            if let Some(named) = partial_backends {
+                set_list_meta(&mut merged, "partialBackends", named.into());
+            }
         }
         Ok(merged)
+    }
+
+    /// Names `server`'s part partial; `None` when the core's own `id` is unknown.
+    fn name_partial(&self, server: usize, named: &mut Option<Vec<String>>) {
+        let id = self.relayed_id(server).map(|relayed| relayed.to_string());
+        let id = id.or_else(|| self.own_backend.clone());
+        match (id, named.as_mut()) {
+            (Some(id), Some(held)) if !held.contains(&id) => held.push(id),
+            (None, _) => *named = None,
+            _ => {}
+        }
+    }
+
+    /// The `backend` a relayed server's agent on `theirs` reads.
+    fn agent_backend(&self, server: usize, theirs: Option<&str>) -> String {
+        match &self.servers[server].backend {
+            Some(backend) => backend.backend_of(theirs),
+            None => self.servers[server].id.0.clone(),
+        }
     }
 
     /// The id a relayed server's names carry; `None` for the core, whose names stay bare.
@@ -1445,16 +1729,24 @@ impl Hub {
                 .map(str::to_string)
         };
         match method {
+            // One server's part of the list, which a client would take for the whole of it.
+            notification::AGENTS_CHANGED => return None,
             notification::SERVER_STOPPING if server != CORE_INDEX => {
                 return self.moved(server, BackendLink::Restarting, None);
             }
-            // A relayed server's word on its own link to what it speaks to; it names no other.
+            // A relayed server's word on its own link to what it speaks to, or on a server
+            // behind it, which a relayed daemon lists.
             notification::BACKEND_CHANGED if server != CORE_INDEX => {
                 let reported = params
                     .and_then(|params| {
                         serde_json::from_value::<BackendChangedNotification>(params).ok()
                     })
                     .map(|changed| changed.backend)?;
+                let backend = self.servers[server].backend.as_mut()?;
+                if !backend.is_own(&reported.id) {
+                    let changed = backend.moved_behind(&reported);
+                    return changed.filter(|_| self.tells_backends);
+                }
                 return self.moved(server, reported.link, reported.reason);
             }
             notification::SESSION_CHANGED => {
@@ -1485,6 +1777,7 @@ impl Hub {
                     return None;
                 }
                 self.routes.remove(&session);
+                self.active.remove(&session);
                 self.forget_listed(server, &session);
             }
             notification::PERMISSION_REQUESTED => {
@@ -1559,22 +1852,34 @@ impl Hub {
     }
 
     /// Answers what waits on a server whose link closed, withdraws its questions, and sends
-    /// it nothing more. The core closing ends the connection unless the client already did.
-    async fn closed(&mut self, server: usize, reason: Option<String>) -> bool {
+    /// it nothing more until it is dialled again. The core closing ends the connection unless
+    /// the client already did.
+    async fn closed(&mut self, server: usize, reason: Option<String>, refused: bool) -> bool {
         let name = self.servers[server].id.clone();
         if server == CORE_INDEX && !self.ending {
             tracing::debug!(?reason, "the daemon core closed the connection");
             return false;
         }
-        tracing::info!(server = %name, ?reason, "a server's link closed");
+        tracing::info!(server = %name, ?reason, refused, "a server's link closed");
         self.servers[server].lines = None;
+        self.servers[server].greeting_back = false;
         let why = reason.unwrap_or_else(|| "the connection closed".to_string());
+        let redials = !refused && self.servers[server].reopen.is_some() && self.greeting.is_some();
         // The hub hung up itself on a client that closed its input.
-        if !self.ending
-            && let Some(changed) = self.moved(server, BackendLink::Down, Some(why))
-            && !self.tell_client(&changed).await
-        {
-            return false;
+        if !self.ending {
+            let link = if redials {
+                let attempt = self.servers[server].redials + 1;
+                self.servers[server].redials = attempt;
+                self.after(self.redial_wait(attempt), From::Redial(server));
+                BackendLink::Reconnecting
+            } else {
+                BackendLink::Down
+            };
+            if let Some(changed) = self.moved(server, link, Some(why))
+                && !self.tell_client(&changed).await
+            {
+                return false;
+            }
         }
         let waiting: Vec<_> = self
             .pending
@@ -1598,6 +1903,7 @@ impl Hub {
                 Pending::Part { gathering } | Pending::Greeting { gathering } => {
                     self.part(gathering, server, Part::Failed(refused)).await
                 }
+                Pending::Regreeting | Pending::Restored => true,
             };
             if !goes_on {
                 return false;
@@ -1618,79 +1924,6 @@ impl Hub {
         }
         true
     }
-}
-
-/// Sets `member` of a list answer's `_meta["sh.uniji/sessionList"]`, making each level an
-/// object whatever a server put there.
-fn set_list_meta(answer: &mut Value, member: &str, value: Value) {
-    if !answer.is_object() {
-        *answer = json!({});
-    }
-    if !answer["_meta"].is_object() {
-        answer["_meta"] = json!({});
-    }
-    if !answer["_meta"][key::SESSION_LIST].is_object() {
-        answer["_meta"][key::SESSION_LIST] = json!({});
-    }
-    answer["_meta"][key::SESSION_LIST][member] = value;
-}
-
-fn unavailable(mut agents: Value) -> Value {
-    for agent in agents.as_array_mut().into_iter().flatten() {
-        if let Some(agent) = agent.as_object_mut() {
-            agent.insert("available".to_string(), false.into());
-        }
-    }
-    agents
-}
-
-/// Whether any of `agents` can run, so the first of them is the server's default.
-fn offers_one(agents: &Value) -> bool {
-    agents.as_array().is_some_and(|agents| {
-        agents
-            .iter()
-            .any(|agent| agent.get("available") != Some(&Value::Bool(false)))
-    })
-}
-
-fn agents_of(handshake: &mut Value) -> Option<&mut Value> {
-    handshake
-        .get_mut("capabilities")?
-        .get_mut("_meta")?
-        .get_mut(key::AGENTS)
-}
-
-fn declares_capabilities(handshake: &Value) -> bool {
-    handshake
-        .get("capabilities")
-        .is_some_and(|declared| AgentCapabilities::deserialize(declared).is_ok())
-}
-
-fn declares_uniji(greeting: &Value) -> bool {
-    greeting
-        .get("_meta")
-        .and_then(|meta| meta.get(key::INITIALIZE))
-        .is_some_and(|members| InitializeRequestMeta::deserialize(members).is_ok())
-}
-
-/// What the relayed servers are greeted with: the client's handshake, for the client profile
-/// only, its Uniji members cut to [`GREETING_MEMBERS`].
-fn greeting(params: Option<&Value>) -> Option<Value> {
-    let mut greeting = params?.clone();
-    if let Some(members) = greeting
-        .get_mut("_meta")
-        .and_then(|meta| meta.get_mut(key::INITIALIZE))
-        .and_then(Value::as_object_mut)
-    {
-        if members
-            .get("profile")
-            .is_some_and(|profile| profile != "client")
-        {
-            return None;
-        }
-        members.retain(|member, _| GREETING_MEMBERS.contains(&member.as_str()));
-    }
-    Some(greeting)
 }
 
 #[cfg(test)]

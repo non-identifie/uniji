@@ -15,12 +15,14 @@ use std::path::PathBuf;
 
 use agent_client_protocol_schema::v2;
 use schema_doc::{
-    LOCAL, Shape, all_refs, def, empty_object, generator, meta_key, owned_by, paramless_request,
-    push, render, repoint, repoint_meta_keys, request, sort_meta_keys, table,
+    LOCAL, Shape, all_refs, declared_names, def, empty_object, generator, meta_key, owned_by,
+    paramless_request, push, references, render, repoint, repoint_meta_keys, request,
+    sort_meta_keys, table,
 };
 use schemars::SchemaGenerator;
 use serde_json::{Map, Value, json};
 use uniji_protocol::account::*;
+use uniji_protocol::archive::*;
 use uniji_protocol::auth::*;
 use uniji_protocol::backend::*;
 use uniji_protocol::directory::*;
@@ -65,6 +67,8 @@ fn methods(g: &mut SchemaGenerator) -> Vec<Shape> {
         request::<UnarchiveSessionRequest, UnarchiveSessionResponse>(g, verbs::UNARCHIVE),
         request::<MarkReadRequest, MarkReadResponse>(g, verbs::MARK_READ),
         request::<SetMarkRequest, SetMarkResponse>(g, verbs::SET_MARK),
+        request::<DismissAttentionRequest, DismissAttentionResponse>(g, verbs::DISMISS_ATTENTION),
+        request::<DisarmArchiveRequest, DisarmArchiveResponse>(g, verbs::DISARM_ARCHIVE),
         request::<PushRegisterRequest, PushRegisterResponse>(g, verbs::PUSH_REGISTER),
         request::<PromptRequest, PromptResponse>(g, verbs::PROMPT),
         request::<UploadFileRequest, ContentBlock>(g, verbs::FILE_UPLOAD),
@@ -117,6 +121,7 @@ fn notifications(g: &mut SchemaGenerator) -> Vec<Shape> {
         push::<Sequenced<AccountRemovedNotification>>(g, pushes::ACCOUNT_REMOVED),
         push::<Sequenced<AgentAuthChangedNotification>>(g, pushes::AUTH_CHANGED),
         push::<BackendChangedNotification>(g, pushes::BACKEND_CHANGED),
+        push::<AgentList>(g, pushes::AGENTS_CHANGED),
         push::<ServerStoppingNotification>(g, pushes::SERVER_STOPPING),
         push::<PermissionRequestedNotification>(g, pushes::PERMISSION_REQUESTED),
         push::<PermissionResolvedNotification>(g, pushes::PERMISSION_RESOLVED),
@@ -136,6 +141,33 @@ fn rewind_keys(g: &mut SchemaGenerator) -> [Value; 2] {
             &["CursorRewindCapabilities"],
             "_meta",
         ),
+    ]
+}
+
+fn option_keys(g: &mut SchemaGenerator) -> [Value; 2] {
+    use uniji_protocol::meta::key;
+    [
+        meta_key::<SessionOptionsMeta>(
+            g,
+            key::SESSION_OPTIONS,
+            &["SessionOptionsRequest"],
+            "_meta",
+        ),
+        meta_key::<SessionSetConfigOptionMeta>(
+            g,
+            key::SESSION_SET_CONFIG_OPTION,
+            &["SetSessionConfigOptionRequest"],
+            "_meta",
+        ),
+    ]
+}
+
+fn form_keys(g: &mut SchemaGenerator) -> Vec<Value> {
+    use uniji_protocol::meta::key;
+    vec![
+        meta_key::<FormMeta>(g, key::FORM, &["ElicitationSchema"], "_meta"),
+        meta_key::<PropertyMeta>(g, key::PROPERTY, &["StringPropertySchema"], "_meta"),
+        meta_key::<EnumOptionMeta>(g, key::ENUM_OPTION, &["EnumOption"], "_meta"),
     ]
 }
 
@@ -174,13 +206,9 @@ fn meta_keys(g: &mut SchemaGenerator) -> Vec<Value> {
         empty_object(key::START_KEY, RESULT, SESSION),
         empty_object(key::PAGE, RESULT, SESSION),
         meta_key::<MarkCapability>(g, key::MARK, RESULT, SESSION),
+        empty_object(key::ATTENTION, RESULT, SESSION),
+        empty_object(key::PENDING_ARCHIVE, RESULT, SESSION),
         empty_object(key::SESSION_OPTIONS, RESULT, SESSION),
-        meta_key::<SessionOptionsMeta>(
-            g,
-            key::SESSION_OPTIONS,
-            &["SessionOptionsRequest"],
-            "_meta",
-        ),
         meta_key::<SessionInfoMeta>(g, key::SESSION, &["SessionInfo"], "_meta"),
         meta_key::<SessionNewMeta>(g, key::SESSION_NEW, &["NewSessionRequest"], "_meta"),
         meta_key::<SessionForkMeta>(g, key::SESSION_FORK, &["ForkSessionRequest"], "_meta"),
@@ -194,9 +222,10 @@ fn meta_keys(g: &mut SchemaGenerator) -> Vec<Value> {
         meta_key::<SessionSetTitleMeta>(
             g,
             key::SESSION_SET_TITLE,
-            &["SetSessionTitleRequest"],
+            &["SetSessionTitleRequest", "GenerateTitleRequest"],
             "_meta",
         ),
+        empty_object(key::GENERATE_TITLE, RESULT, SESSION),
         meta_key::<SessionListResponseMeta>(
             g,
             key::SESSION_LIST,
@@ -219,8 +248,6 @@ fn meta_keys(g: &mut SchemaGenerator) -> Vec<Value> {
         meta_key::<ResourceMeta>(g, key::RESOURCE, &["BlobResourceContents"], "_meta"),
         meta_key::<LocationMeta>(g, key::LOCATION, &["ToolCallLocation"], "_meta"),
         meta_key::<DiffChangeMeta>(g, key::DIFF_CHANGE, &["DiffChange"], "_meta"),
-        meta_key::<FormMeta>(g, key::FORM, &["ElicitationSchema"], "_meta"),
-        meta_key::<PropertyMeta>(g, key::PROPERTY, &["StringPropertySchema"], "_meta"),
         meta_key::<ChoiceMeta>(g, key::CHOICE, &["SessionConfigSelectOption"], "_meta"),
         meta_key::<OptionMeta>(g, key::OPTION, &["SessionConfigOption"], "_meta"),
         meta_key::<MediaMeta>(g, key::MEDIA, &["ResourceLink"], "_meta"),
@@ -237,9 +264,36 @@ fn meta_keys(g: &mut SchemaGenerator) -> Vec<Value> {
             "_meta",
         ),
     ];
+    keys.extend(form_keys(g));
     keys.extend(rewind_keys(g));
+    keys.extend(option_keys(g));
+    keys.extend(archive_keys(g));
     sort_meta_keys(&mut keys);
     keys
+}
+
+fn archive_keys(g: &mut SchemaGenerator) -> Vec<Value> {
+    use uniji_protocol::meta::key;
+    let _ = g.subschema_for::<GenerateTitleRequest>();
+    vec![
+        empty_object(
+            key::ARCHIVE_FORCE,
+            &["InitializeResponse"],
+            "capabilities.session._meta",
+        ),
+        meta_key::<SessionArchiveMeta>(
+            g,
+            key::SESSION_ARCHIVE,
+            &["ArchiveSessionRequest"],
+            "_meta",
+        ),
+        meta_key::<SessionArchiveResponseMeta>(
+            g,
+            key::SESSION_ARCHIVE,
+            &["ArchiveSessionResponse"],
+            "_meta",
+        ),
+    ]
 }
 
 fn acp_definitions() -> BTreeMap<String, Value> {
@@ -588,11 +642,7 @@ fn meta_names_every_method_and_notification() {
         ),
     ] {
         let table = meta[table].as_object().expect("a table of names");
-        let declared: Vec<&str> = source
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix("pub const "))
-            .filter_map(|decl| decl.split('"').nth(1))
-            .collect();
+        let declared = declared_names(source);
         assert!(
             declared.len() >= 10,
             "read only {} `{module}` names",
@@ -626,6 +676,7 @@ fn meta_lists_every_declared_uniji_key() {
 /// Uniji's own types for ACP's `initialize`, `session/new` and `session/options`.
 const ACP_MIRRORS: &[&str] = &[
     "ForkSessionRequest",
+    "GenerateTitleRequest",
     "InitializeRequest",
     "InitializeResponse",
     "ListSessionsResponse",
@@ -673,18 +724,7 @@ fn every_reference_resolves() {
     let (schema, meta) = generate();
     let defs = schema["$defs"].as_object().expect("a $defs object");
     let acp = acp_definitions();
-    let mut references = all_refs(&schema);
-    references.extend(all_refs(&meta["meta_keys"]));
-    for table in ["methods", "notifications"] {
-        for sig in meta[table].as_object().expect("a table of names").values() {
-            references.extend(
-                ["params", "result"]
-                    .iter()
-                    .filter_map(|k| sig[*k].as_str())
-                    .map(str::to_owned),
-            );
-        }
-    }
+    let references = references(&schema, &meta);
     for reference in &references {
         assert!(
             resolves(reference, defs, &acp),

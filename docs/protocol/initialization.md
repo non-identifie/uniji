@@ -223,7 +223,7 @@ always present:
 | `delete` | `{}` | absent: not served | | ACP's. `session/delete` is served ([session-setup.md](./session-setup.md#deleting-a-session)) |
 | `archive` | `{}` | absent: not served | | ACP's, unstable. `session/archive` and `session/unarchive` are served, `session/list` takes `archived`, and each listed session carries `archived` ([session-setup.md](./session-setup.md#archiving-a-session)) |
 | `title` | `{}` | absent: not served | | ACP's. `session/set_title` is served ([session-setup.md](./session-setup.md#setting-a-sessions-title)) |
-| `options` | `{}` | absent: not served | | ACP's, unstable. `session/options` is served and `session/new` takes `configOptions` ([session-config-options.md](./session-config-options.md#before-a-session-exists)) |
+| `options` | `{}` | absent: not served | | ACP's. `session/options` is served and `session/new` takes `configOptions` ([session-config-options.md](./session-config-options.md#before-a-session-exists)) |
 | `fork` | `{}` | absent: not served | | ACP's, unstable. The server implements `session/fork`. Which sessions fork is each one's `capabilities.fork` ([fork.md](./fork.md#which-sessions-can-fork)) |
 | `mcp` | `{stdio?, http?}` | absent: no transport | | ACP's. `session/new`, `session/resume` and `session/fork` take `mcpServers` of each transport named ([session-setup.md](./session-setup.md#mcp-servers-and-directories)) |
 | `additionalDirectories` | `{}` | absent: not taken | | ACP's. The same for `additionalDirectories`, which `session/options` takes too |
@@ -231,8 +231,12 @@ always present:
 | `sh.uniji/sessionOptions` | `{}`, under `_meta` | absent: not taken | | `session/options` takes an agent and starting values ([session-config-options.md](./session-config-options.md#before-a-session-exists)) |
 | `sh.uniji/worktree` | `{}`, under `_meta` | absent: not taken | | `session/new` takes a worktree ([session-setup.md](./session-setup.md#creating-a-session)) |
 | `sh.uniji/mark` | `{marks}`, under `_meta` | absent: not served | | The marks `_sh.uniji/session/set_mark` takes, each held as a session's [`mark`](./session-state.md#mark) |
+| `sh.uniji/attention` | `{}`, under `_meta` | absent: not served | | `_sh.uniji/session/dismiss_attention` [puts a request aside](./session-setup.md#dismissing-a-request) |
 | `sh.uniji/startKey` | `{}`, under `_meta` | absent: a `startKey` is ignored | | `session/new` [reclaims a start](./session-setup.md#reclaiming-a-start) |
 | `sh.uniji/page` | `{}`, under `_meta` | absent: not served | | The server [pages a transcript](./session-setup.md#paging-a-transcript) |
+| `sh.uniji/archiveForce` | `{}`, under `_meta` | absent: `force` is ignored | | `session/archive` takes `force`, and the server [runs the archive guards](./session-setup.md#a-guarded-archive) |
+| `sh.uniji/pendingArchive` | `{}`, under `_meta` | absent: not served | | A row says its [`pendingArchive`](./session-state.md#pending-archive), and `_sh.uniji/session/disarm_archive` [keeps an armed session](./session-setup.md#keeping-an-armed-session) |
+| `sh.uniji/generateTitle` | `{}`, under `_meta` | absent: a `title` is required | | `session/set_title` with no `title` [generates one](./session-setup.md#asking-for-a-title) |
 
 `session/list`, `session/resume` and `session/close` are baseline in v2, and
 every server serves them. `mcp` and `additionalDirectories` are advertised by a
@@ -320,6 +324,35 @@ rules.
 with the current set. A client SHOULD re-read it before offering a choice of
 agent on a connection opened earlier, and keeps the `initialize` list when
 the capability is absent.
+
+### When the agents change
+
+```json
+{"jsonrpc": "2.0", "method": "_sh.uniji/agents/changed", "params": {
+  "agents": [{"name": "agent-a", "command": "agent-a-acp", "backend": "example-server"},
+             {"name": "agent-c", "command": "agent-c-acp", "backend": "example-server"}]
+}}
+```
+
+| `_sh.uniji/agents/changed` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `agents` | params | array of `{name, command, available?, remedy?, label?, icons?, backend?}` | required | |
+
+The whole list `sh.uniji/agents` holds, under the same rules, sent when an agent is added,
+removed, or declared with another command or label while connections stay open.
+
+- A server whose set can change while a connection stays open SHOULD send it to every
+  connection that declared `sh.uniji/initialize`, whatever it subscribed to. It belongs to
+  no topic and carries no `seq` ([subscriptions.md](./subscriptions.md#sequence-numbers)):
+  the `initialize` result is its snapshot, and the connection's stream starts there.
+- A server that lists the agents of others beside its own never passes on one server's push,
+  which a client would take for the whole list: its clients re-read
+  `_sh.uniji/agent/list`.
+- A client replaces the list it holds with `agents`, its first available agent becoming the
+  default. A `session/new` naming an agent the list no longer holds is refused as one naming
+  an agent the server never ran.
+- A client that does not read it keeps the `initialize` list and re-reads
+  `_sh.uniji/agent/list` as above.
 
 **`sh.uniji/home`**: the server host's home directory, as an absolute, canonical
 path, so a client can abbreviate the paths it draws with `~`. A client on

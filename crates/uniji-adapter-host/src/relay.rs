@@ -4,6 +4,7 @@
 
 use std::future::Future;
 use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
@@ -72,16 +73,21 @@ fn file_id(path: &Path) -> Option<(u64, u64)> {
 }
 
 impl HostListeners {
-    /// Binds both at `socket`, replacing whatever files a dead host left there.
+    /// Binds both at `socket`, replacing whatever files a dead host left there, and
+    /// leaves them to this user alone.
     pub(crate) fn bind(socket: &Path) -> std::io::Result<Self> {
         let status = crate::status_path(socket);
         let _ = std::fs::remove_file(socket);
         let _ = std::fs::remove_file(&status);
-        Ok(Self {
+        let listeners = Self {
             daemon: UnixListener::bind(socket)?,
-            status: UnixListener::bind(status)?,
+            status: UnixListener::bind(&status)?,
             socket: SocketFile::of(socket),
-        })
+        };
+        for path in [socket, status.as_path()] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(crate::SOCKET_MODE))?;
+        }
+        Ok(listeners)
     }
 }
 
@@ -247,8 +253,8 @@ where
                 if !deliver(&mut daemon, ledger.take_adapter_line(&line)).await {
                     ledger.detach();
                 }
-                if daemon.is_none() && deadline.is_none() {
-                    deadline = idle_deadline(&ledger, &timing);
+                if daemon.is_none() {
+                    deadline = orphan_deadline_after(deadline, &ledger, &timing);
                 }
             }
             status = &mut adapter_exit => {
@@ -370,6 +376,16 @@ fn idle_deadline(ledger: &Ledger, timing: &RelayTiming) -> Option<Instant> {
     (ledger.unanswered() == 0 && !ledger.is_asking()).then(|| Instant::now() + timing.idle)
 }
 
+/// An armed deadline is kept rather than pushed back by each line, and cleared
+/// once something is left unanswered.
+fn orphan_deadline_after(
+    armed: Option<Instant>,
+    ledger: &Ledger,
+    timing: &RelayTiming,
+) -> Option<Instant> {
+    idle_deadline(ledger, timing).map(|fresh| armed.unwrap_or(fresh))
+}
+
 /// False when the daemon could not be written to.
 async fn resume(daemon: &mut Option<Attachment>, ledger: &Ledger, acked: u64) -> bool {
     if let Some(attachment) = daemon.as_mut() {
@@ -431,6 +447,22 @@ mod tests {
     use tokio::net::UnixStream;
 
     const SOON: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn a_hosts_sockets_are_left_to_its_user_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("stub.1.sock");
+        let _listeners = HostListeners::bind(&socket).expect("binds");
+        for path in [socket.clone(), crate::status_path(&socket)] {
+            let mode = std::fs::metadata(&path)
+                .expect("bound")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", path.display());
+        }
+    }
 
     struct Fixture {
         _dir: tempfile::TempDir,
@@ -557,6 +589,12 @@ mod tests {
             serde_json::from_str(&self.read().await).unwrap_or_else(|err| panic!("decode: {err}"))
         }
 
+        async fn attach(&mut self) -> Attached {
+            self.send(&attach_request()).await;
+            serde_json::from_value(self.read_frame().await["result"].clone())
+                .unwrap_or_else(|err| panic!("decode: {err}"))
+        }
+
         async fn reads_nothing(&mut self) {
             let quiet = tokio::time::timeout(Duration::from_millis(150), self.lines.next_line());
             if let Ok(line) = quiet.await {
@@ -585,6 +623,12 @@ mod tests {
             .unwrap_or_else(|err| panic!("write: {err}"));
     }
 
+    async fn status(fixture: &Fixture) -> HostStatus {
+        crate::hosted::status(&fixture.socket)
+            .await
+            .unwrap_or_else(|why| panic!("no status: {why:?}"))
+    }
+
     fn seq(frame: &serde_json::Value) -> u64 {
         frame["params"]["_meta"]["sh.uniji/hostSeq"]
             .as_u64()
@@ -593,6 +637,8 @@ mod tests {
 
     const UPDATE: &str =
         r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"a","update":{}}}"#;
+
+    const ASK: &str = r#"{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"a"}}"#;
 
     async fn detached(fixture: &Fixture) {
         drop(Daemon::connect(&fixture.socket).await);
@@ -629,17 +675,10 @@ mod tests {
     async fn a_permission_asked_while_detached_is_resent_on_resume_under_its_id() {
         let fixture = start(timing(SOON));
         detached(&fixture).await;
-        adapter_writes(
-            &fixture,
-            r#"{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"a"}}"#,
-        )
-        .await;
+        adapter_writes(&fixture, ASK).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         let mut daemon = Daemon::connect(&fixture.socket).await;
-        daemon.send(&attach_request()).await;
-        let attached: Attached =
-            serde_json::from_value(daemon.read_frame().await["result"].clone())
-                .unwrap_or_else(|err| panic!("decode: {err}"));
+        let attached = daemon.attach().await;
         assert_eq!(attached.asking, vec!["a".to_string()]);
         daemon.reads_nothing().await;
         daemon.resume(0).await;
@@ -674,10 +713,7 @@ mod tests {
         .await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         let mut second = Daemon::connect(&fixture.socket).await;
-        second.send(&attach_request()).await;
-        let attached: Attached =
-            serde_json::from_value(second.read_frame().await["result"].clone())
-                .unwrap_or_else(|err| panic!("decode: {err}"));
+        let attached = second.attach().await;
         assert_eq!(attached.turns, vec!["a".to_string()]);
         second.resume(0).await;
         let ended = second.read_frame().await;
@@ -708,11 +744,7 @@ mod tests {
     async fn attach_is_answered_with_the_hosts_identity() {
         let fixture = start(timing(SOON));
         let mut daemon = Daemon::connect(&fixture.socket).await;
-        daemon.send(&attach_request()).await;
-        let reply: serde_json::Value = serde_json::from_str(&daemon.read().await)
-            .unwrap_or_else(|err| panic!("decode: {err}"));
-        let attached: Attached = serde_json::from_value(reply["result"].clone())
-            .unwrap_or_else(|err| panic!("decode: {err}"));
+        let attached = daemon.attach().await;
         assert_eq!(attached.adapter, "echo");
         assert_eq!(attached.generation, 3);
         assert_eq!(attached.command, vec!["cat".to_string()]);
@@ -755,9 +787,7 @@ mod tests {
         let mut daemon = Daemon::connect(&fixture.socket).await;
         assert_eq!(daemon.round_trip("x").await, "x");
 
-        let status = crate::hosted::status(&fixture.socket)
-            .await
-            .unwrap_or_else(|why| panic!("no status: {why:?}"));
+        let status = status(&fixture).await;
         assert!(status.attached);
         assert_eq!(status.idle_exit_in_secs, None);
         assert_eq!(status.wire_version, 3);
@@ -772,9 +802,7 @@ mod tests {
     async fn status_on_an_orphan_reports_the_idle_exit() {
         let fixture = start(timing(Duration::from_secs(600)));
         detached(&fixture).await;
-        let status = crate::hosted::status(&fixture.socket)
-            .await
-            .unwrap_or_else(|why| panic!("no status: {why:?}"));
+        let status = status(&fixture).await;
         assert!(!status.attached);
         let left = status.idle_exit_in_secs.unwrap_or_default();
         assert!((590..=600).contains(&left), "{left}");
@@ -789,6 +817,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_question_to_an_orphan_clears_its_armed_idle_exit() {
+        let idle = Duration::from_millis(400);
+        let fixture = start(timing(idle));
+        detached(&fixture).await;
+        adapter_writes(&fixture, ASK).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let status = status(&fixture).await;
+        assert_eq!(status.asking, vec!["a".to_string()]);
+        assert_eq!(status.idle_exit_in_secs, None);
+        tokio::time::sleep(idle).await;
+        assert!(
+            !fixture.relay.is_finished(),
+            "the host outlived the deadline armed before the question"
+        );
+    }
+
+    #[tokio::test]
     async fn the_idle_timeout_waits_for_an_unanswered_prompt() {
         let fixture = start(timing(Duration::from_millis(100)));
         let mut daemon = Daemon::connect(&fixture.socket).await;
@@ -799,13 +844,7 @@ mod tests {
         drop(daemon);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!fixture.relay.is_finished(), "the turn is still in flight");
-        fixture
-            .adapter_out
-            .lock()
-            .await
-            .write_all(b"{\"id\":1,\"result\":{\"stopReason\":\"end_turn\"}}\n")
-            .await
-            .unwrap_or_else(|err| panic!("write: {err}"));
+        adapter_writes(&fixture, r#"{"id":1,"result":{"stopReason":"end_turn"}}"#).await;
         assert_eq!(ended(fixture).await, HostEnd::Orphaned);
     }
 
@@ -942,13 +981,7 @@ mod tests {
     #[tokio::test]
     async fn output_of_an_adapter_that_exits_before_the_first_daemon_still_reaches_it() {
         let mut fixture = start(timing(SOON));
-        fixture
-            .adapter_out
-            .lock()
-            .await
-            .write_all(b"last\n")
-            .await
-            .unwrap_or_else(|err| panic!("write: {err}"));
+        adapter_writes(&fixture, "last").await;
         fixture.exit.take();
         tokio::time::sleep(Duration::from_millis(100)).await;
         let mut daemon = Daemon::connect(&fixture.socket).await;

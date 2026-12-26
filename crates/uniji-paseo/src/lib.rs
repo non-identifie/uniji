@@ -330,7 +330,7 @@ pub struct Config {
     /// The address clients connect to.
     pub listen: SocketAddr,
     /// The Paseo daemon's address, read as [`paseo_url`] reads it.
-    pub paseo_url: String,
+    pub paseo: String,
     /// The daemon's password, when it asks for one.
     pub password: Option<String>,
     /// Where a person's attachments are kept across restarts.
@@ -343,7 +343,7 @@ impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
             .field("listen", &self.listen)
-            .field("paseo_url", &self.paseo_url)
+            .field("paseo", &self.paseo)
             .field("password", &redacted(self.password.as_ref()))
             .field("kept", &self.kept)
             .field("token", &self.token)
@@ -372,7 +372,7 @@ pub async fn run_on(listener: TcpListener, config: Config) -> Result<()> {
         password: config.password,
     };
     let (upstream, pushes, features) =
-        upstream::Upstream::connect(&config.paseo_url, &hello, None).await?;
+        upstream::Upstream::connect(&paseo_url(&config.paseo), &hello, None).await?;
     let kept = kept::Kept::open(config.kept);
     let hub = hub::Hub::start_hosted(upstream, features, hub::Host::local(), kept).await?;
     let pump = tokio::spawn(Arc::clone(&hub).pump(pushes));

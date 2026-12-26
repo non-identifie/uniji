@@ -38,15 +38,16 @@ fn state(sessions_dir: std::path::PathBuf, trusted_write_timeout: Duration) -> A
     Arc::new(SharedState {
         sessions: Mutex::new(HashMap::new()),
         deleted: std::sync::Mutex::default(),
+        side_chats: std::sync::Mutex::default(),
         events_tx,
         numbered: uniji_daemon::state::NumberedStream::with_depth(CHANNEL_DEPTH),
+        lists_answered: uniji_daemon::state::ListsAnswered::default(),
         answered_config: std::sync::Mutex::default(),
         state_follower: std::sync::Mutex::default(),
         lifecycle_tx,
         trusted_write_timeout,
-        permissions: uniji_daemon::permission::PermissionRegistry::default(),
+        asks: uniji_daemon::asks::Asks::default(),
         subagents: uniji_daemon::subagent_sessions::Subagents::default(),
-        elicitations: uniji_daemon::elicitation_lease::ElicitationRegistry::default(),
         next_connection_id: AtomicU64::new(1),
         extensions: uniji_daemon::extension::Extensions::default(),
         relays: uniji_daemon::hub::Relayed::default(),
@@ -65,6 +66,8 @@ fn state(sessions_dir: std::path::PathBuf, trusted_write_timeout: Duration) -> A
         drains: uniji_daemon::drain::Drains::default(),
         roots: uniji_daemon::browse::Roots::default(),
         vaults: uniji_daemon::vault::Vaults::default(),
+        hooks: uniji_daemon::hooks::Hooks::default(),
+        shims: None,
         worktrees_excluded_from_backups: false,
         worktree_idle_grace: std::time::Duration::ZERO,
         sequences: uniji_daemon::sequence::Sequences::default(),
@@ -76,6 +79,7 @@ fn state(sessions_dir: std::path::PathBuf, trusted_write_timeout: Duration) -> A
         fixtures: uniji_daemon::fixtures::Fixtures::default(),
         usage: uniji_daemon::usage::Usage::default(),
         product_version: semver::Version::new(0, 1, 0),
+        own_id: "uniji-daemon".to_string(),
     })
 }
 

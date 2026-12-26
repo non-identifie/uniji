@@ -46,7 +46,7 @@ async fn adapter_session_options(
 
 /// Options before a session exists: asked of an adapter that advertises
 /// `session/options`, else answered from what the last matching session declared.
-pub(super) async fn session_options(
+pub(crate) async fn session_options(
     params: SessionOptionsRequest,
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {
@@ -63,9 +63,10 @@ pub(super) async fn session_options(
         .map_err(|err| err.named_refusal())?;
     let available_commands = adapter
         .as_deref()
-        .or(state.adapters.default_name())
+        .map(str::to_string)
+        .or_else(|| state.adapters.default_name())
         .zip(state.command_record.lock().ok())
-        .map(|(adapter, record)| record.answer(adapter, cwd.as_deref()))
+        .map(|(adapter, record)| record.answer(&adapter, cwd.as_deref()))
         .unwrap_or_default();
     if !params.additional_directories.is_empty() {
         let (reply, replied) = tokio::sync::oneshot::channel();
@@ -118,19 +119,29 @@ async fn current_options(
     roots: &[PathBuf],
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {
+    if let Some(config_options) = crate::subagent_sessions::options_of(state, session_id) {
+        if !roots.is_empty() {
+            return Err(foreign_roots());
+        }
+        return encode_result(&SessionOptionsResponse::new().config_options(config_options));
+    }
     let sessions = state.sessions.lock().await;
     let Some(entry) = sessions.get(session_id) else {
         return Err(RpcError::unknown_session(session_id));
     };
     if !roots.is_empty() && entry.client_setup.additional_directories != roots {
-        return Err(RpcError::invalid_params(
-            "a session's options are read with its own additionalDirectories; omit sessionId to preview others",
-        ));
+        return Err(foreign_roots());
     }
     encode_result(
         &SessionOptionsResponse::new()
             .config_options(entry.config.presented())
             .available_commands(entry.available_commands.clone()),
+    )
+}
+
+fn foreign_roots() -> RpcError {
+    RpcError::invalid_params(
+        "a session's options are read with its own additionalDirectories; omit sessionId to preview others",
     )
 }
 
@@ -198,12 +209,13 @@ pub(crate) async fn take_starting_values(
 /// the Agent is idle or actively generating a response", so a daemon that
 /// deferred it until a turn ended would silently not apply it to the turn the
 /// person was watching when they asked for it.
-pub(super) async fn set_config_option(
+pub(crate) async fn set_config_option(
     params: SetSessionConfigOptionRequest,
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {
     let session_id = params.session_id.0.to_string();
     let config_id = &*params.config_id.0;
+    crate::subagent_sessions::refuse(state, &session_id, "configuration change")?;
     reopen(&session_id, "set_config_option", state).await?;
     let unbound = {
         let sessions = state.sessions.lock().await;

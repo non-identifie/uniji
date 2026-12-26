@@ -7,8 +7,8 @@ use agent_client_protocol::v1::schema::{
 use serde_json::Value;
 use uniji_protocol::elicitation::{
     ElicitationCompleteNotification, ElicitationId, ElicitationPropertySchema,
-    ElicitationRequestedNotification, ElicitationSchema, MultiSelectItems, free_text_for,
-    mark_free_text_for,
+    ElicitationRequestedNotification, ElicitationSchema, EnumOption, MultiSelectItems,
+    free_text_for, mark_free_text_for, mark_option_preview,
 };
 use uniji_protocol::event::Event;
 use uniji_protocol::session::SessionId;
@@ -21,7 +21,7 @@ use crate::state::SharedState;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Unrepresentable(pub String);
 
-fn codex_meta(meta: Option<&Meta>) -> Option<&Meta> {
+pub(crate) fn codex_meta(meta: Option<&Meta>) -> Option<&Meta> {
     meta?.get("codex")?.as_object()
 }
 
@@ -62,6 +62,20 @@ fn unmarked_claude_companion(schema: &ElicitationSchema, key: &str) -> Option<St
     is_choice(schema.properties.get(target)?).then(|| target.to_owned())
 }
 
+/// claude-agent-acp's key for an `AskUserQuestion` option's preview.
+const CLAUDE_OPTION: &str = "_claude/askUserQuestionOption";
+
+fn mark_claude_preview(option: &mut EnumOption) {
+    let preview = option
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get(CLAUDE_OPTION)?.get("preview")?.as_str())
+        .map(str::to_owned);
+    if let Some(preview) = preview {
+        mark_option_preview(option, &preview);
+    }
+}
+
 fn swap_if_codex(
     meta: Option<&Meta>,
     title: &mut Option<String>,
@@ -73,7 +87,8 @@ fn swap_if_codex(
 }
 
 /// The agent's form as the daemon raises it: every adapter's companion marker also
-/// written as the free-text marker a client reads, and a property carrying `_meta.codex`
+/// written as the free-text marker a client reads, Claude's option previews as the
+/// preview a client reads, and a property carrying `_meta.codex`
 /// given back its header as `title` and its question as `description`.
 ///
 /// Refuses a property of a type ACP does not define, a multi-select whose
@@ -97,6 +112,9 @@ pub(crate) fn normalize(
                             .find(|(companion, _)| companion == key)
                             .map(|(_, target)| target.clone())
                     });
+                for option in string.one_of.iter_mut().flatten() {
+                    mark_claude_preview(option);
+                }
                 if let Some(target) = target {
                     mark_free_text_for(string, &target);
                 } else {
@@ -128,6 +146,9 @@ pub(crate) fn normalize(
                     MultiSelectItems::Titled(_) | MultiSelectItems::String(_)
                 ) {
                     return Err(Unrepresentable(key.clone()));
+                }
+                if let MultiSelectItems::Titled(titled) = &mut multi.items {
+                    titled.options.iter_mut().for_each(mark_claude_preview);
                 }
                 swap_if_codex(
                     multi.meta.as_ref(),
@@ -281,7 +302,8 @@ mod tests {
                 "question_0": {
                     "type": "string", "title": "Store", "description": "Which store?",
                     "oneOf": [
-                        {"const": "Postgres", "title": "Postgres", "description": "Relational"},
+                        {"const": "Postgres", "title": "Postgres", "description": "Relational",
+                         "_meta": {"_claude/askUserQuestionOption": {"preview": "CREATE TABLE t ();"}}},
                         {"const": "SQLite", "title": "SQLite"}
                     ]
                 },
@@ -294,7 +316,8 @@ mod tests {
                 "question_1": {
                     "type": "array", "title": "Cache", "description": "Which cache?",
                     "items": {"anyOf": [
-                        {"const": "Redis, not Memcached", "title": "Redis, not Memcached"},
+                        {"const": "Redis, not Memcached", "title": "Redis, not Memcached",
+                         "_meta": {"_claude/askUserQuestionOption": {"preview": "SET k v"}}},
                         {"const": "None", "title": "None"}
                     ]}
                 }
@@ -344,6 +367,37 @@ mod tests {
             string(&normalized, "question_0").title.as_deref(),
             Some("Store"),
             "a property without `_meta.codex` keeps its title"
+        );
+    }
+
+    #[test]
+    fn a_claude_option_preview_is_marked_and_keeps_its_own_key() {
+        let normalized = normalize(claude_set()).unwrap();
+        let options = string(&normalized, "question_0").one_of.as_ref().unwrap();
+        assert_eq!(
+            uniji_protocol::elicitation::option_preview(&options[0]),
+            Some("CREATE TABLE t ();")
+        );
+        assert!(
+            options[0]
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta.contains_key(CLAUDE_OPTION))
+        );
+        assert_eq!(
+            uniji_protocol::elicitation::option_preview(&options[1]),
+            None
+        );
+        let ElicitationPropertySchema::Array(multi) = &normalized.properties["question_1"] else {
+            panic!("question_1 is a multi-select");
+        };
+        let MultiSelectItems::Titled(titled) = &multi.items else {
+            panic!("titled items");
+        };
+        assert_eq!(
+            uniji_protocol::elicitation::option_preview(&titled.options[0]),
+            Some("SET k v"),
+            "a multi-select's options are marked too"
         );
     }
 

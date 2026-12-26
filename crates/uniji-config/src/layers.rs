@@ -470,6 +470,17 @@ mod tests {
         Layered::resolve(source, Path::new(PATH), layers).unwrap_or_else(|err| panic!("{err}"))
     }
 
+    fn command_line(settings: &[Setting]) -> Layers<'_> {
+        Layers {
+            command_line: settings,
+            ..Layers::default()
+        }
+    }
+
+    fn refused(source: &str, settings: &[Setting]) -> UserConfigError {
+        Layered::resolve(source, Path::new(PATH), command_line(settings)).expect_err("refuses")
+    }
+
     fn address(layered: &Layered) -> (Option<String>, Option<Origin>) {
         let origin = layered
             .changed()
@@ -545,6 +556,18 @@ mod tests {
     }
 
     #[test]
+    fn a_key_that_takes_a_path_or_false_reads_both_unquoted() {
+        assert_eq!(
+            setting("plugins.folder=false").value,
+            Some(toml::Value::Boolean(false))
+        );
+        assert_eq!(
+            setting("plugins.folder=/srv/plugins").value,
+            Some(toml::Value::String("/srv/plugins".into()))
+        );
+    }
+
+    #[test]
     fn a_string_key_takes_a_bare_number_as_written() {
         assert_eq!(
             setting("listener.address=8420").value,
@@ -578,23 +601,14 @@ mod tests {
     fn an_id_segment_takes_any_name() {
         let layered = resolve(
             "",
-            Layers {
-                command_line: &[setting("agents.mine.command=my-agent acp")],
-                ..Layers::default()
-            },
+            command_line(&[setting("agents.mine.command=my-agent acp")]),
         );
         assert_eq!(layered.config.adapters["mine"].command, "my-agent acp");
     }
 
     #[test]
     fn a_setting_turns_a_hyphenated_tool_server_off() {
-        let layered = resolve(
-            "",
-            Layers {
-                command_line: &[setting("tools.some-server.off=true")],
-                ..Layers::default()
-            },
-        );
+        let layered = resolve("", command_line(&[setting("tools.some-server.off=true")]));
         assert!(layered.config.tools_off().contains("some-server"));
     }
 
@@ -643,10 +657,7 @@ mod tests {
             [sessions]
             surprise = 1
             "#,
-            Layers {
-                command_line: &[setting("listener.address=8420")],
-                ..Layers::default()
-            },
+            command_line(&[setting("listener.address=8420")]),
         );
         let listed: Vec<_> = layered
             .changed()
@@ -668,10 +679,7 @@ mod tests {
     fn a_setting_set_back_to_its_default_is_not_listed() {
         let layered = resolve(
             "[worktrees]\nexclude-from-backups = true\n",
-            Layers {
-                command_line: &[setting("worktrees.exclude-from-backups=false")],
-                ..Layers::default()
-            },
+            command_line(&[setting("worktrees.exclude-from-backups=false")]),
         );
         assert!(!layered.config.worktrees.exclude_from_backups);
         assert_eq!(layered.changed(), []);
@@ -685,15 +693,7 @@ mod tests {
 
     #[test]
     fn an_override_the_file_would_refuse_is_refused_naming_the_layers() {
-        let err = Layered::resolve(
-            "",
-            Path::new(PATH),
-            Layers {
-                command_line: &[setting("files.roots=[\"relative\"]")],
-                ..Layers::default()
-            },
-        )
-        .expect_err("refuses");
+        let err = refused("", &[setting("files.roots=[\"relative\"]")]);
         assert!(
             matches!(&err, UserConfigError::Overridden(inner) if matches!(**inner, UserConfigError::RelativeRoot { .. })),
             "{err:?}"
@@ -703,15 +703,10 @@ mod tests {
 
     #[test]
     fn a_default_adapter_set_by_config_that_names_no_adapter_blames_the_layers() {
-        let err = Layered::resolve(
+        let err = refused(
             "[agents.a]\ncommand = \"x\"\n",
-            Path::new(PATH),
-            Layers {
-                command_line: &[setting("sessions.agent=nonexistent")],
-                ..Layers::default()
-            },
-        )
-        .expect_err("refuses");
+            &[setting("sessions.agent=nonexistent")],
+        );
         assert!(
             matches!(&err, UserConfigError::Overridden(inner) if matches!(**inner, UserConfigError::UnknownDefault { .. })),
             "{err:?}"
@@ -721,15 +716,10 @@ mod tests {
 
     #[test]
     fn a_default_adapter_the_file_names_wrongly_blames_the_file() {
-        let err = Layered::resolve(
+        let err = refused(
             "[sessions]\nagent = \"nonexistent\"\n\n[agents.a]\ncommand = \"x\"\n",
-            Path::new(PATH),
-            Layers {
-                command_line: &[setting("listener.address=8420")],
-                ..Layers::default()
-            },
-        )
-        .expect_err("refuses");
+            &[setting("listener.address=8420")],
+        );
         assert!(
             matches!(err, UserConfigError::UnknownDefault { .. }),
             "{err:?}"
@@ -740,15 +730,10 @@ mod tests {
 
     #[test]
     fn an_error_in_the_file_names_the_file_not_a_layer() {
-        let err = Layered::resolve(
+        let err = refused(
             "[files]\nroots = [\"relative\"]\n",
-            Path::new(PATH),
-            Layers {
-                command_line: &[setting("files.roots=[\"/srv\"]")],
-                ..Layers::default()
-            },
-        )
-        .expect_err("refuses");
+            &[setting("files.roots=[\"/srv\"]")],
+        );
         assert!(
             matches!(err, UserConfigError::RelativeRoot { .. }),
             "{err:?}"
@@ -770,10 +755,7 @@ mod tests {
 
         let layered = resolve(
             "[sessions]\nagent = \"x.y\"\n\n[agents.\"foo.bar\"]\ncommand = \"from-file\"\n\n[agents.\"x.y\"]\ncommand = \"kept\"\n",
-            Layers {
-                command_line: &[set],
-                ..Layers::default()
-            },
+            command_line(&[set]),
         );
         assert_eq!(layered.config.adapters["foo.bar"].command, "my acp");
         assert_eq!(layered.config.adapters["x.y"].command, "kept");
@@ -799,10 +781,7 @@ mod tests {
         assert_eq!(setting(&reset.to_string()), reset);
         let layered = resolve(
             "[worktrees]\nexclude-from-backups = true\n\n[listener]\naddress = \"1\"\n",
-            Layers {
-                command_line: &[reset, setting("listener.address=")],
-                ..Layers::default()
-            },
+            command_line(&[reset, setting("listener.address=")]),
         );
         assert!(!layered.config.worktrees.exclude_from_backups);
         assert_eq!(layered.config.listener.address, None);
@@ -826,10 +805,7 @@ mod tests {
     fn an_array_value_replaces_the_files_array() {
         let layered = resolve(
             "[files]\nroots = [\"/a\", \"/b\"]\n",
-            Layers {
-                command_line: &[setting(r#"files.roots=["/c"]"#)],
-                ..Layers::default()
-            },
+            command_line(&[setting(r#"files.roots=["/c"]"#)]),
         );
         assert_eq!(layered.config.files.roots, [std::path::PathBuf::from("/c")]);
     }

@@ -45,6 +45,9 @@ fn memory_server(name: &'static str, sessions: &[&str], served: Served) -> Chann
             served.lock().unwrap().push((method.clone(), params));
             let Some(id) = frame.get("id") else { continue };
             let result = match method.as_str() {
+                method::INITIALIZE => {
+                    json!({"protocolVersion": 1, "capabilities": {}, "servedBy": name})
+                }
                 method::LIST_SESSIONS => json!({
                     "sessions": rows,
                     "_meta": {"sh.uniji/sessionList": {"seq": 1}},
@@ -105,14 +108,19 @@ fn relay(state: &SharedState, servers: &[(&'static str, &[&str])]) -> HashMap<St
     served
 }
 
-struct Client {
+pub(crate) struct Client {
     lines: tokio::io::Lines<BufReader<ReadHalf<DuplexStream>>>,
     write: WriteHalf<DuplexStream>,
     next_id: i64,
 }
 
 impl Client {
-    async fn to(state: &Arc<SharedState>) -> Self {
+    pub(crate) async fn to(state: &Arc<SharedState>) -> Self {
+        Self::greeted(state).await.0
+    }
+
+    /// A client, with what its handshake was answered.
+    async fn greeted(state: &Arc<SharedState>) -> (Self, Value) {
         let (client, server) = tokio::io::duplex(1 << 20);
         let (read, write) = tokio::io::split(server);
         tokio::spawn(uniji_daemon::ipc::serve_connection(
@@ -135,7 +143,7 @@ impl Client {
             )
             .await;
         assert!(answer.get("result").is_some(), "{answer}");
-        connected
+        (connected, answer["result"]["capabilities"]["_meta"].clone())
     }
 
     async fn send(&mut self, frame: Value) {
@@ -143,7 +151,7 @@ impl Client {
         self.write.write_all(line.as_bytes()).await.expect("writes");
     }
 
-    async fn call(&mut self, method: &str, params: Value) -> Value {
+    pub(crate) async fn call(&mut self, method: &str, params: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
@@ -231,6 +239,8 @@ const SESSION_ROUTED: &[&str] = &[
     method::UNARCHIVE,
     method::MARK_READ,
     method::SET_MARK,
+    method::DISMISS_ATTENTION,
+    method::DISARM_ARCHIVE,
     method::SET_CONFIG_OPTION,
     method::FILE_FETCH,
     method::SESSION_OPTIONS,
@@ -327,4 +337,143 @@ async fn a_second_servers_session_under_a_listed_id_is_left_out() {
         .await;
     assert_eq!(answer["result"]["servedBy"], "alpha", "{answer}");
     assert!(!asked(&served["beta"], method::OPEN_SESSION, "shared"));
+}
+
+const DEVICE_TOKEN: &str = "the-hubs-device-token";
+
+/// Relays `peer`, another daemon, as `desk` over its WebSocket with the hub's device token.
+fn relay_daemon(state: &SharedState, peer: &uniji_daemon::testing::WebSocketDaemon) {
+    let connectors = Connectors::new().with(BackendKind::UNIJI, uniji_client::backends::uniji);
+    let declared = Declared {
+        id: "desk".into(),
+        backend: serde_json::from_value(
+            json!({"kind": "uniji", "address": peer.address(), "relay": true}),
+        )
+        .expect("a server table"),
+        credential: Credential {
+            token: Some(DEVICE_TOKEN.to_string()),
+            ..Credential::default()
+        },
+    };
+    let relays = Relays::new(Arc::new(connectors), vec![declared])
+        .redialling_after(Duration::from_millis(100));
+    assert!(state.relays.relay(relays));
+}
+
+impl Client {
+    /// The next `_sh.uniji/backend/changed` naming `id` and `link`, within `within`.
+    async fn backend_moved(&mut self, id: &str, link: &str, within: Duration) -> Value {
+        tokio::time::timeout(within, async {
+            loop {
+                let read = self
+                    .lines
+                    .next_line()
+                    .await
+                    .expect("reads")
+                    .expect("the hub did not close");
+                let frame: Value = serde_json::from_str(&read).expect("json");
+                let backend = &frame["params"]["backend"];
+                if frame["method"] == notification::BACKEND_CHANGED
+                    && backend["id"] == id
+                    && backend["link"] == link
+                {
+                    return backend.clone();
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{id} was never pushed {link}"))
+    }
+}
+
+#[tokio::test]
+async fn a_daemon_relayed_with_its_device_token_serves_its_sessions_until_the_device_is_revoked() {
+    let (state, own) = daemon_with_a_session().await;
+    let peer = uniji_daemon::testing::WebSocketDaemon::admitting(DEVICE_TOKEN)
+        .await
+        .expect("the peer serves");
+    relay_daemon(&state, &peer);
+    let mut client = Client::to(&state).await;
+
+    let agents = client.call(method::LIST_AGENTS, json!({})).await;
+    let relayed: Vec<_> = agents["result"]["agents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("agents; got {agents}"))
+        .iter()
+        .filter(|agent| agent["backend"] == "desk")
+        .map(|agent| agent["name"].clone())
+        .collect();
+    assert_eq!(relayed, [json!("desk/stub")], "{agents}");
+    let created = client
+        .call(
+            method::NEW_SESSION,
+            serde_json::to_value(
+                NewSessionRequest::default().with_adapter("desk/stub".to_string()),
+            )
+            .expect("encodes"),
+        )
+        .await;
+    let session = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the peer starts it; got {created}"))
+        .to_string();
+    assert_eq!(client.listed().await, [own, session], "{}", peer.own_id());
+
+    peer.revoke().expect("the device is revoked");
+    let down = client
+        .backend_moved("desk", "down", Duration::from_secs(15))
+        .await;
+    assert!(
+        down["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("uniji server add")),
+        "{down}"
+    );
+}
+
+/// The ids the handshake lists under `sh.uniji/backends`, and those its own agents name.
+fn listed_ids(meta: &Value) -> (Vec<String>, Vec<String>) {
+    let ids = |key: &str, member: &str| -> Vec<String> {
+        meta[key]
+            .as_array()
+            .unwrap_or_else(|| panic!("{key}; got {meta}"))
+            .iter()
+            .map(|entry| entry[member].as_str().expect("an id").to_string())
+            .collect()
+    };
+    let own = ids("sh.uniji/agents", "backend");
+    (ids("sh.uniji/backends", "id"), own)
+}
+
+#[tokio::test]
+async fn a_daemon_lists_itself_suffixed_when_a_declared_server_holds_its_id() {
+    let (state, _) = daemon_with_a_session().await;
+    let held = state.own_id.clone();
+    assert!(state.relays.declare([held.clone()].into()));
+
+    let (_client, meta) = Client::greeted(&state).await;
+
+    let suffixed = format!("{held}-daemon");
+    assert_eq!(
+        listed_ids(&meta),
+        (vec![suffixed.clone()], vec![suffixed]),
+        "{meta}"
+    );
+}
+
+#[tokio::test]
+async fn a_daemon_and_a_relayed_server_on_one_host_name_are_listed_under_two_ids() {
+    let (state, own) = daemon_with_a_session().await;
+    let held: &'static str = state.own_id.clone().leak();
+    assert!(state.relays.declare([held.to_string()].into()));
+    relay(&state, &[(held, &["far-1"])]);
+
+    let (mut client, meta) = Client::greeted(&state).await;
+
+    assert_eq!(meta["sh.uniji/backends"][1]["link"], "live", "{meta}");
+    assert_eq!(client.listed().await, [own, "far-1".to_string()]);
+    let suffixed = format!("{held}-daemon");
+    let (backends, agents) = listed_ids(&meta);
+    assert_eq!(backends, [suffixed.clone(), held.to_string()], "{meta}");
+    assert_eq!(agents.first(), Some(&suffixed), "{meta}");
 }

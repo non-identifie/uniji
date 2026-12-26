@@ -13,6 +13,7 @@
 
 use std::fmt;
 use std::io;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 
@@ -83,6 +84,23 @@ impl RequestHead {
             let (key, value) = line.split_once(':')?;
             key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
         })
+    }
+
+    /// The address the proxy in front of this listener appended to `X-Forwarded-For`:
+    /// the last entry of the last such header. Earlier entries are the client's to forge.
+    pub fn forwarded_for(&self) -> Option<IpAddr> {
+        let text = std::str::from_utf8(self.head()).ok()?;
+        let last = text
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.trim()
+                    .eq_ignore_ascii_case("x-forwarded-for")
+                    .then_some(value)
+            })
+            .last()?;
+        last.rsplit(',').next()?.trim().parse().ok()
     }
 
     /// The method and request target, if the request line has both.
@@ -269,6 +287,23 @@ mod tests {
             .await
             .expect("reads")
             .expect("a complete head")
+    }
+
+    #[tokio::test]
+    async fn the_forwarded_address_is_the_last_one_the_proxy_appended() {
+        let head = head_of(
+            "GET / HTTP/1.1\r\nX-Forwarded-For: 192.0.2.1\r\n\
+             x-forwarded-for: 192.0.2.2, 2001:db8::7\r\n\r\n",
+        )
+        .await;
+        assert_eq!(
+            head.forwarded_for(),
+            Some("2001:db8::7".parse().expect("an ip"))
+        );
+        let none = head_of("GET / HTTP/1.1\r\nHost: h\r\n\r\n").await;
+        assert_eq!(none.forwarded_for(), None);
+        let garbled = head_of("GET / HTTP/1.1\r\nX-Forwarded-For: unknown\r\n\r\n").await;
+        assert_eq!(garbled.forwarded_for(), None);
     }
 
     #[tokio::test]

@@ -29,6 +29,9 @@ pub struct Translator {
     pub program: PathBuf,
     /// The instance's data directory, handed to the child as `--data-dir`.
     pub data_dir: PathBuf,
+    /// How long the child waits for its backend before giving up, as `--open-within`; `None`
+    /// leaves the child's own, which falls inside a client's handshake deadline.
+    pub open_within: Option<std::time::Duration>,
 }
 
 impl Translator {
@@ -36,10 +39,13 @@ impl Translator {
     #[must_use]
     pub fn command(&self, kind: &str) -> Command {
         let mut command = Command::new(&self.program);
-        command
-            .arg("--data-dir")
-            .arg(&self.data_dir)
-            .args(["run", kind]);
+        command.arg("--data-dir").arg(&self.data_dir);
+        if let Some(within) = self.open_within {
+            command
+                .arg("--open-within")
+                .arg(within.as_secs().to_string());
+        }
+        command.args(["run", kind]);
         command
     }
 
@@ -262,11 +268,47 @@ mod tests {
     use super::*;
     use uniji_client::merge::BackendId;
 
+    fn arguments(translator: &Translator) -> Vec<String> {
+        translator
+            .command("example")
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_translator_is_told_how_long_to_wait_only_when_its_starter_says() {
+        let mut translator = Translator {
+            program: "/nonexistent/uniji-translator".into(),
+            data_dir: "/data".into(),
+            open_within: None,
+        };
+        assert_eq!(
+            arguments(&translator),
+            ["--data-dir", "/data", "run", "example"]
+        );
+
+        translator.open_within = Some(std::time::Duration::from_secs(60));
+        assert_eq!(
+            arguments(&translator),
+            [
+                "--data-dir",
+                "/data",
+                "--open-within",
+                "60",
+                "run",
+                "example"
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn connectors_serve_the_kinds_that_connect_and_leave_out_the_rest() {
         let translator = Translator {
             program: "/nonexistent/uniji".into(),
             data_dir: "/nonexistent".into(),
+            open_within: None,
         };
         let declared_only = ServerKind {
             name: "declared-only",

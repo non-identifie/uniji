@@ -1,10 +1,10 @@
 //! The oldest Hermes the translator serves, read off `/api/status` before the socket opens.
 
-use crate::common::{PASSWORD, TAPE, USERNAME};
+use crate::common::{PASSWORD, TAPE, USERNAME, login};
 
+use uniji_hermes::open_pipe;
 use uniji_hermes::testing::FakeHermes;
 use uniji_hermes::version::MINIMUM_VERSION;
-use uniji_hermes::{Login, open_pipe};
 use uniji_server::pipe::{OpenError, TooOld};
 
 async fn dashboard_at(version: &str) -> FakeHermes {
@@ -14,19 +14,11 @@ async fn dashboard_at(version: &str) -> FakeHermes {
     fake
 }
 
-fn login_to(fake: &FakeHermes) -> Login {
-    Login {
-        url: fake.url(),
-        username: USERNAME.into(),
-        password: PASSWORD.into(),
-    }
-}
-
 #[tokio::test]
 async fn a_hermes_below_the_floor_is_refused_before_capabilities_is_sent() {
     let fake = dashboard_at("0.21.0").await;
 
-    let opened = open_pipe(login_to(&fake)).await;
+    let opened = open_pipe(login(fake.url(), PASSWORD)).await;
 
     let Err(OpenError::TooOld(too_old)) = opened else {
         panic!("expected a too-old refusal");
@@ -47,7 +39,7 @@ async fn a_hermes_below_the_floor_is_refused_before_capabilities_is_sent() {
 async fn a_hermes_at_the_floor_connects_and_announces_capabilities() {
     let fake = dashboard_at(MINIMUM_VERSION).await;
 
-    let opened = open_pipe(login_to(&fake)).await;
+    let opened = open_pipe(login(fake.url(), PASSWORD)).await;
 
     assert!(opened.is_ok(), "{:?}", opened.err());
     assert!(

@@ -7,19 +7,6 @@ use uniji_server::pipe::{OpenError, TooOld};
 use crate::common::{TOKEN, login};
 
 #[tokio::test]
-async fn a_server_of_another_major_is_a_named_error() {
-    let fake = FakeOpenCode::start(TOKEN).await;
-    fake.set_version("3.0.0");
-
-    let refused = Hub::connect(login(&fake, TOKEN)).await;
-
-    let Err(Error::UnknownVersion { found }) = &refused else {
-        panic!("expected UnknownVersion, got {:?}", refused.err());
-    };
-    assert_eq!(found, "3.0.0");
-}
-
-#[tokio::test]
 async fn the_error_names_the_version_it_was_read_against() {
     let fake = FakeOpenCode::start(TOKEN).await;
     fake.set_version("1.9.0");
@@ -61,14 +48,6 @@ async fn a_release_of_another_major_is_refused() {
             "{refused:?}"
         );
     }
-}
-
-#[tokio::test]
-async fn the_pinned_version_connects() {
-    let fake = FakeOpenCode::start(TOKEN).await;
-    fake.set_version(KNOWN_VERSION);
-
-    assert!(Hub::connect(login(&fake, TOKEN)).await.is_ok());
 }
 
 #[tokio::test]

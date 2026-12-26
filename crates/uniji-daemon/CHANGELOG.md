@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- A start on a relayed server is refused with `hooksNotLoaded` while a `PreToolUse` hook is
+  declared, from a session tool or a client.
+- A session's row says an archive is armed on its turn, or waits on a guard's check, and a person
+  can keep an armed one. `SessionEntry::pending_archive` replaces `archive_armed`, and
+  `is_archive_armed` reads it (**breaking**).
+- A session's request carries `details`, and a person can dismiss it: the same reason raised
+  again shows and pushes nothing until they next write. `SessionEntry::attention` replaces
+  `needs_user` and `needs_user_after` (**breaking**).
+- A relay token file that cannot be read or decoded is left as it is, and serves no token.
+- `_sh.uniji/self/send` to a busy relayed session answers `queued: true` without waiting for its
+  turn, and a relayed server that has not listed in time is named in the error.
+- `shim`: the hook an agent's own configuration carries, installed, removed and checked, with
+  the agent's payloads and answers translated to and from Uniji's. Claude Code is the first.
+- `UserPromptSubmit` hooks run on each prompt sent to a session, and may refuse it, replace its
+  text or add to it; `SessionStart` hooks run on a session's start, fork and resume, and may send
+  the first two a prompt. `Lifecycle::SessionStarted` replaces `SessionCreated`, and is raised for
+  a resume too (**breaking**).
+- `_sh.uniji/hook/run` runs the `PreToolUse` and `PostToolUse` hooks of the configuration, and the
+  `UserPromptSubmit` and `SessionStart` ones of a session it does not host, for a client on the
+  daemon's own socket that asks, and `hooks::run_alone` runs them with no daemon.
+- A hook's `mcp-tool` is called on a connection the daemon opens to the declared server and keeps
+  between calls. Its answer is read as a command's is, and a call that gets none is a failure.
+- `session/set_title` with no `title`: the title is a `SessionTitle` hook's answer, else one the
+  session's agent writes in a side chat. One an agent or a hook asked for leaves a person's in
+  place, and gives way to any title set meanwhile; one a person asked for gives way only to a
+  person's.
+- `_sh.uniji/self/set_title` takes no `title` too, and then generates one.
+- A `session/set_title` whose title cannot be written to the session file is refused, and
+  changes nothing.
+- A hook runs with `UNIJI_HOOK`, a token marking what it sends the daemon as a hook's.
+- The session file's `renamed` carries `generated` and its `titled` carries `prompt`.
 - `wire` is removed: its types are `uniji_protocol::daemon`, so a client reaches the daemon's
   own methods without depending on it (**breaking**).
 - `SharedState::relays`: servers set there are relayed on every later connection, through

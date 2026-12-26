@@ -4,12 +4,10 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use uniji_protocol::backend::{AdvertisedBackend, BackendLink};
-use uniji_protocol::initialize::{
-    AgentCapabilities, AgentCapabilitiesExt as _, InitializeResponse,
-};
+use uniji_protocol::initialize::{AgentCapabilities, AgentCapabilitiesExt as _};
 use uniji_protocol::session::SessionInfo;
 
-use super::{Backend, BackendId, LinkState};
+use super::{Backend, BackendId, LinkState, Listing};
 
 /// A server whose sessions are kept as last known: a backend whose link is down, or a server
 /// a live backend relays and reports not `live` (`docs/protocol/servers.md`).
@@ -42,18 +40,73 @@ fn distance(link: BackendLink) -> u8 {
     }
 }
 
-/// The servers `initialized` relays, and the agents each runs: `docs/protocol/servers.md`.
+/// Which listed servers a server's sessions are reached through, read off its handshake
+/// (`docs/protocol/servers.md` § Capability).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Reaching {
+    own: Option<String>,
+    relayed: Vec<AdvertisedBackend>,
+    agents: HashMap<String, String>,
+}
+
+impl Reaching {
+    pub(crate) fn of(capabilities: &AgentCapabilities) -> Self {
+        let (relayed, agents) = relayed_by(capabilities);
+        let own = capabilities.backends().into_iter().next();
+        Self {
+            own: own.map(|own| own.id),
+            relayed,
+            agents,
+        }
+    }
+
+    /// The servers a session on `agent` is reached through, its own first; empty when the
+    /// handshake listed none. A relayed agent not advertised is still named by its `<id>/`.
+    pub(crate) fn servers(&self, agent: &str) -> Vec<String> {
+        let prefixed = self.relayed.iter().find(|relayed| {
+            agent
+                .strip_prefix(relayed.id.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        });
+        let Some(first) = self
+            .agents
+            .get(agent)
+            .cloned()
+            .or_else(|| prefixed.map(|relayed| relayed.id.clone()))
+        else {
+            return self.own.iter().cloned().collect();
+        };
+        let mut chain = vec![first];
+        while let Some(via) = self
+            .relayed
+            .iter()
+            .find(|relayed| chain.last() == Some(&relayed.id))
+            .and_then(|relayed| relayed.via.clone())
+            .filter(|via| !chain.contains(via))
+        {
+            chain.push(via);
+        }
+        chain
+    }
+
+    /// Whether a partial list's `partial_backends` leave a session on `agent` it left out
+    /// still to arrive (`docs/protocol/session-setup.md` § Applying a result).
+    pub(crate) fn may_yet_arrive(&self, agent: &str, partial_backends: Option<&[String]>) -> bool {
+        let Some(named) = partial_backends else {
+            return true;
+        };
+        let reached = self.servers(agent);
+        reached.is_empty() || reached.iter().any(|server| named.contains(server))
+    }
+}
+
+/// The servers a handshake's `capabilities` relay, and the agents each runs:
+/// `docs/protocol/servers.md`.
 pub(super) fn relayed_by(
-    initialized: &InitializeResponse,
+    capabilities: &AgentCapabilities,
 ) -> (Vec<AdvertisedBackend>, HashMap<String, String>) {
-    let relayed: Vec<AdvertisedBackend> = initialized
-        .capabilities
-        .backends()
-        .into_iter()
-        .skip(1)
-        .collect();
-    let agents = initialized
-        .capabilities
+    let relayed: Vec<AdvertisedBackend> = capabilities.backends().into_iter().skip(1).collect();
+    let agents = capabilities
         .adapters()
         .into_iter()
         .filter_map(|agent| {
@@ -165,5 +218,32 @@ impl Backend {
         if let Some(held) = self.relayed.iter_mut().find(|held| held.id == changed.id) {
             held.clone_from(changed);
         }
+    }
+}
+
+impl Backend {
+    /// The protocol's *Session setup* page, § Applying a result: a partial one.
+    pub(super) fn listed_in_part(
+        &mut self,
+        rows: &[SessionInfo],
+        partial_backends: Option<&[String]>,
+    ) {
+        let reaching = self
+            .initialized
+            .as_ref()
+            .map(|initialized| Reaching::of(&initialized.capabilities))
+            .unwrap_or_default();
+        self.rows.retain(|held| {
+            rows.iter().any(|row| row.id == held.id)
+                || reaching.may_yet_arrive(&held.uniji.adapter, partial_backends)
+        });
+        for row in rows {
+            match self.rows.iter_mut().find(|held| held.id == row.id) {
+                Some(held) => *held = row.clone(),
+                None => self.rows.push(row.clone()),
+            }
+        }
+        self.listing = Listing::Loaded;
+        self.stale = false;
     }
 }

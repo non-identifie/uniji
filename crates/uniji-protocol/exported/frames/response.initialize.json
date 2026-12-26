@@ -29,6 +29,8 @@
           "sh.uniji/worktree": {},
           "sh.uniji/startKey": {},
           "sh.uniji/page": {},
+          "sh.uniji/attention": {},
+          "sh.uniji/pendingArchive": {},
           "sh.uniji/mark": {
             "marks": [
               "pinned",

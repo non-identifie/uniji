@@ -5,6 +5,7 @@
     reason = "each test binary compiles this module; not all call it"
 )]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -14,15 +15,20 @@ use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use uniji_hermes::testing::FakeHermes;
 use uniji_hermes::{Hub, Login};
 use uniji_protocol::entry::{EntryBody, TranscriptEntry};
+use uniji_protocol::envelope::RpcError;
 use uniji_protocol::event::Event;
+use uniji_protocol::permission::PermissionRequestedNotification;
 use uniji_protocol::prompt::{CancelSessionNotification, PromptRequest, PromptRequestExt};
 use uniji_protocol::sequence::Seq;
-use uniji_protocol::session::{OpenSessionRequest, OpenSessionResponse};
+use uniji_protocol::session::{
+    ListSessionsRequest, ListSessionsResponse, OpenSessionRequest, OpenSessionResponse, SessionInfo,
+};
 use uniji_server::backend::{Emitted, Withdrawal};
 use uniji_server::snapshot::SnapshotHold;
 
@@ -64,15 +70,19 @@ pub(crate) async fn connected_to(tape: &str) -> (FakeHermes, Arc<Hub>) {
     connected_on(FakeHermes::start(USERNAME, PASSWORD).await, tape).await
 }
 
-async fn connected_on(fake: FakeHermes, tape: &str) -> (FakeHermes, Arc<Hub>) {
-    fake.play(tape);
-    let hub = Hub::connect(Login {
-        url: fake.url(),
+pub(crate) fn login(url: String, password: &str) -> Login {
+    Login {
+        url,
         username: USERNAME.into(),
-        password: PASSWORD.into(),
-    })
-    .await
-    .expect("connects");
+        password: password.into(),
+    }
+}
+
+pub(crate) async fn connected_on(fake: FakeHermes, tape: &str) -> (FakeHermes, Arc<Hub>) {
+    fake.play(tape);
+    let hub = Hub::connect(login(fake.url(), PASSWORD))
+        .await
+        .expect("connects");
     (fake, hub)
 }
 
@@ -164,18 +174,44 @@ pub(crate) async fn until_running(hub: &Hub) {
     panic!("the turn never started");
 }
 
+pub(crate) async fn open(hub: &Hub, session_id: &str) -> Result<Value, RpcError> {
+    hub.open_session(
+        OpenSessionRequest {
+            session_id: session_id.into(),
+            limit: None,
+        },
+        &SnapshotHold::none(),
+    )
+    .await
+}
+
 pub(crate) async fn opened(hub: &Hub) -> OpenSessionResponse {
-    let opened = hub
-        .open_session(
-            OpenSessionRequest {
-                session_id: session(),
-                limit: None,
-            },
-            &SnapshotHold::none(),
-        )
-        .await
-        .expect("opens");
+    let opened = open(hub, &session()).await.expect("opens");
     serde_json::from_value(opened).expect("a session/open result")
+}
+
+pub(crate) async fn listed(hub: &Hub) -> Vec<SessionInfo> {
+    let listed = hub
+        .list_sessions(ListSessionsRequest::default())
+        .await
+        .expect("lists");
+    serde_json::from_value::<ListSessionsResponse>(listed)
+        .expect("a session/list result")
+        .sessions
+}
+
+/// The recorded session's `state` on its listed row, as sent.
+pub(crate) async fn status_of(hub: &Hub) -> Option<Value> {
+    let listed = hub
+        .list_sessions(ListSessionsRequest::default())
+        .await
+        .expect("lists");
+    listed["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .find(|row| row["sessionId"] == json!(session()))
+        .map(|row| row["_meta"]["sh.uniji/session"]["state"].clone())
 }
 
 pub(crate) async fn prompt(hub: &Hub, text: &str) {
@@ -184,10 +220,36 @@ pub(crate) async fn prompt(hub: &Hub, text: &str) {
         .expect("accepted");
 }
 
+pub(crate) fn spawn_prompt(
+    hub: &Arc<Hub>,
+    text: &str,
+    withdrawal: Withdrawal,
+) -> JoinHandle<Result<Value, RpcError>> {
+    let hub = Arc::clone(hub);
+    let request = PromptRequest::text(session(), text);
+    tokio::spawn(async move { hub.prompt(request, withdrawal).await })
+}
+
 pub(crate) async fn prompt_and_finish(hub: &Hub, text: &str) {
     let mut events = hub.events();
     prompt(hub, text).await;
     until_turn_end(&mut events).await;
+}
+
+/// The content blocks a `user_message` records.
+pub(crate) fn content(body: &EntryBody) -> Value {
+    let EntryBody::UserMessage(message) = body else {
+        panic!("not a user message: {body:?}");
+    };
+    serde_json::to_value(&message.content).expect("content as JSON")
+}
+
+/// `text`, then the link the tests send beside it.
+pub(crate) fn text_and_spec(text: &str) -> Value {
+    json!([
+        {"type": "text", "text": text},
+        {"type": "resource_link", "name": "spec", "uri": "https://example.com/spec"},
+    ])
 }
 
 pub(crate) fn steer_with(text: &str) -> PromptRequest {
@@ -247,30 +309,32 @@ pub(crate) fn tape_without(kind: &str) -> String {
 
 /// The runtime id Hermes gave the recorded session on resume.
 pub(crate) fn runtime() -> String {
+    let mut asked = HashMap::new();
     TAPE.lines()
         .skip(1)
         .map(|line| serde_json::from_str::<Value>(line).expect("tape line"))
         .find_map(|line| {
-            let result = &line["frame"]["result"];
-            (result.get("messages").is_some())
-                .then(|| result["session_id"].as_str().map(ToString::to_string))
+            let frame = &line["frame"];
+            let id = frame["id"].to_string();
+            if line["dir"] == "out" {
+                asked.insert(id, frame["method"].clone());
+                return None;
+            }
+            (asked.get(&id).and_then(Value::as_str) == Some("session.resume"))
+                .then(|| {
+                    frame["result"]["session_id"]
+                        .as_str()
+                        .map(ToString::to_string)
+                })
+                .flatten()
         })
-        .flatten()
         .expect("a resume result")
 }
 
 /// A session whose next prompt is the tape's third: a shell call, then the interrupt.
 pub(crate) async fn interruptible(tape: &str) -> (FakeHermes, Arc<Hub>) {
-    let fake = FakeHermes::start(USERNAME, PASSWORD).await;
-    fake.play(tape);
+    let (fake, hub) = connected_to(tape).await;
     fake.skip("prompt.submit", 2);
-    let hub = Hub::connect(Login {
-        url: fake.url(),
-        username: USERNAME.into(),
-        password: PASSWORD.into(),
-    })
-    .await
-    .expect("connects");
     opened(&hub).await;
     (fake, hub)
 }
@@ -280,6 +344,61 @@ pub(crate) fn event_frame(kind: &str, payload: &Value, seq: u64) -> Value {
     json!({"jsonrpc": "2.0", "method": "event", "params": {
         "type": kind, "session_id": runtime(), "payload": payload, "seq": 1000 + seq
     }})
+}
+
+/// Every frame pushed before this call has been folded once it returns.
+pub(crate) async fn until_folded(
+    fake: &FakeHermes,
+    events: &mut broadcast::Receiver<Emitted>,
+    seq: u64,
+) {
+    fake.push(event_frame(
+        "session.usage",
+        &json!({"usage": {"context_used": 10, "context_max": 100}}),
+        seq,
+    ));
+    until(events, |event| {
+        matches!(event, Event::SessionUsageChanged(_)).then_some(())
+    })
+    .await;
+}
+
+pub(crate) fn push_turn_end(fake: &FakeHermes, seq: u64) {
+    fake.push(event_frame(
+        "message.complete",
+        &json!({"status": "complete"}),
+        seq,
+    ));
+}
+
+pub(crate) fn approval(choices: &[&str]) -> Value {
+    json!({
+        "session_id": runtime(),
+        "request_id": "req-1",
+        "command": "rm -rf /tmp/scratch",
+        "description": "Delete a directory",
+        "choices": choices,
+    })
+}
+
+pub(crate) fn asked_by(
+    fake: &Arc<FakeHermes>,
+    id: &'static str,
+    method: &'static str,
+    params: Value,
+) -> JoinHandle<Value> {
+    let fake = Arc::clone(fake);
+    tokio::spawn(async move { fake.ask(id, method, params).await })
+}
+
+pub(crate) async fn requested(
+    events: &mut broadcast::Receiver<Emitted>,
+) -> PermissionRequestedNotification {
+    until(events, |event| match event {
+        Event::PermissionRequested(asked) => Some(asked.clone()),
+        _ => None,
+    })
+    .await
 }
 
 /// Waits until the translator has answered Hermes' request `id`.
@@ -293,16 +412,27 @@ pub(crate) async fn until_reply(fake: &FakeHermes, id: &str) {
     .expect("the reply arrives");
 }
 
+/// The params of every `method` request the translator sent, in order.
+pub(crate) fn sent(fake: &FakeHermes, method: &str) -> Vec<Value> {
+    fake.requests()
+        .into_iter()
+        .filter(|request| request["method"] == method)
+        .map(|request| request["params"].clone())
+        .collect()
+}
+
+/// The method of every request the translator sent, in order.
+pub(crate) fn methods(fake: &FakeHermes) -> Vec<String> {
+    fake.requests()
+        .iter()
+        .filter_map(|request| request["method"].as_str().map(ToString::to_string))
+        .collect()
+}
+
 /// Waits until the fake has seen `count` requests of `method`.
 pub(crate) async fn seen(fake: &FakeHermes, method: &str, count: usize) {
     tokio::time::timeout(HANG_GUARD, async {
-        while fake
-            .requests()
-            .iter()
-            .filter(|request| request["method"] == method)
-            .count()
-            < count
-        {
+        while sent(fake, method).len() < count {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -317,21 +447,6 @@ pub(crate) fn taped_rows() -> Vec<Value> {
         .map(|line| serde_json::from_str::<Value>(line).expect("tape line"))
         .find_map(|line| line["frame"]["result"]["sessions"].as_array().cloned())
         .expect("a session.list result")
-}
-
-/// Waits until the translator has sent `method`.
-pub(crate) async fn until_requested(fake: &FakeHermes, method: &str) {
-    tokio::time::timeout(HANG_GUARD, async {
-        while !fake
-            .requests()
-            .iter()
-            .any(|request| request["method"] == method)
-        {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the request is sent");
 }
 
 static SEQ: AtomicU64 = AtomicU64::new(1_000_000);

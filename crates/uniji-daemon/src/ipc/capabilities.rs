@@ -30,6 +30,10 @@ fn session_capabilities(
         .with(key::SESSION_OPTIONS)
         .with(key::START_KEY)
         .with(key::PAGE)
+        .with(key::ARCHIVE_FORCE)
+        .with(key::GENERATE_TITLE)
+        .with(key::ATTENTION)
+        .with(key::PENDING_ARCHIVE)
         .with_marks(&[
             uniji_protocol::initialize::MarkKind::Pinned,
             uniji_protocol::initialize::MarkKind::Parked,
@@ -59,6 +63,9 @@ pub(crate) fn capabilities(
     capabilities.declare(key::AUTH, serde_json::json!({}));
     capabilities.declare(daemon::key::SHUTDOWN, serde_json::json!({}));
     capabilities.declare(daemon::key::RELOAD_AGENTS, serde_json::json!({}));
+    if state.relays.discoverer().is_some() {
+        capabilities.declare(daemon::key::DISCOVER_SERVERS, serde_json::json!({}));
+    }
     if state.extensions.offers(crate::extension::SESSION_SERVER) {
         capabilities.declare(daemon::key::SESSION_TOOLS, serde_json::json!({}));
     }

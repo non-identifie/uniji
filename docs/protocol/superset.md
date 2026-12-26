@@ -22,14 +22,14 @@ One row per ACP v2 method or concept, marked:
 | `initialize` | extended | The Uniji protocol's `version` in `_meta["sh.uniji/initialize"]`, Uniji's capabilities in `capabilities._meta` | [initialization.md](./initialization.md) |
 | A repeated `initialize` | carried | Taken until the first other request, the latest in effect, then refused `-32600` | [initialization.md](./initialization.md#repeating-initialize) |
 | `auth/login`, `auth/logout`, `auth/status` | absent | They name no agent, and a server runs several: `_sh.uniji/auth/*` stands in for them. `-32000` is only relayed, and an agent's `auth/status_update` reaches a client as `_sh.uniji/auth/changed`, and as a `notice` once signed out | [accounts.md](./accounts.md), [errors.md](./errors.md) |
-| `session/new` | extended | `cwd` optional ([D1](./departures.md#d1)); `mcpServers` and `additionalDirectories` passed to the session's agent, or refused; `systemPrompt` passed to the session's agent, or refused; ACP's unstable `configOptions`, and Uniji's agent, worktree, `notify` and `startKey` under `_meta` | [session-setup.md](./session-setup.md#creating-a-session) |
-| `session/options` | extended | ACP's unstable request; `cwd` optional ([D1](./departures.md#d1)); `additionalDirectories` passed to the agent, or refused; Uniji's agent and starting values under `_meta` | [session-config-options.md](./session-config-options.md#before-a-session-exists) |
+| `session/new` | extended | `cwd` optional ([D1](./departures.md#d1)); `mcpServers` and `additionalDirectories` passed to the session's agent, or refused; `systemPrompt` passed to the session's agent, or refused; ACP's `configOptions`, and Uniji's agent, worktree, `notify` and `startKey` under `_meta` | [session-setup.md](./session-setup.md#creating-a-session) |
+| `session/options` | extended | ACP's request; `cwd` optional ([D1](./departures.md#d1)); `additionalDirectories` passed to the agent, or refused; Uniji's agent and starting values under `_meta` | [session-config-options.md](./session-config-options.md#before-a-session-exists) |
 | `session/list` | extended | ACP's unstable `archived`; Uniji's `reread` under `_meta`, and the snapshot's `seq` and `partial`; one page | [session-setup.md](./session-setup.md#listing-sessions) |
 | `SessionInfo` | extended | The session row: Uniji's members under `_meta["sh.uniji/session"]`, which is required, `title` never null; `cwd` nullable ([D1](./departures.md#d1)) | [session-state.md](./session-state.md#the-row) |
 | `session/resume` | extended | Makes the session active on the connection and binds no agent; brings an archived session back; `replayFrom: {type: "start"}` for any connection; a `systemPrompt` replaces the session's, refused for a bound session holding another | [session-setup.md](./session-setup.md#resuming-a-session) |
 | `session/close` | carried | Stops the agent; the session stays listed. Closing an unbound session answers `{}`. Ends the session's activity, and an ACP client's delivery of it, on its connection | [session-setup.md](./session-setup.md#closing-a-session) |
 | `session/archive`, `session/unarchive` | extended | ACP's unstable requests. Archiving closes the session and files it, marked by `archivedAt`; unarchiving does not bind the agent. The archived state persists across a restart | [session-setup.md](./session-setup.md#archiving-a-session) |
-| `session/set_title` | carried | ACP's request; answers the stored title | [session-setup.md](./session-setup.md#setting-a-sessions-title) |
+| `session/set_title` | extended | ACP's request; answers the stored title. With no `title`, generates one ([D5](./departures.md#d5)); Uniji's `generated` and `hook` under `_meta` | [session-setup.md](./session-setup.md#setting-a-sessions-title) |
 | `session/delete` | carried | Closes an active session first, as ACP requires | [session-setup.md](./session-setup.md#deleting-a-session) |
 | `session/rewind` | extended | ACP's unstable request, with Uniji's `mode` under `_meta`; granted per cursor | [rewind.md](./rewind.md#sessionrewind) |
 | `session/fork` | extended | ACP's unstable request, at an unstable cursor, with Uniji's `messageId`, `prompt` and `history` under `_meta`; granted per session; without a `systemPrompt`, the source's | [fork.md](./fork.md) |
@@ -101,7 +101,11 @@ server MUST serve is in [conformance.md](./conformance.md#methods-a-server-serve
 | `_sh.uniji/session/open` | none | | [session-setup.md](./session-setup.md#opening-a-session) |
 | `_sh.uniji/session/mark_read` | none | A server that tracks no read state answers `{}` | [session-setup.md](./session-setup.md#marking-a-session-read) |
 | `_sh.uniji/session/page` | `sh.uniji/page` | `METHOD_NOT_FOUND`; `limit` on an open is ignored | [session-setup.md](./session-setup.md#paging-a-transcript) |
+| `session/archive`'s `force` | `sh.uniji/archiveForce` | `force` is ignored | [session-setup.md](./session-setup.md#a-guarded-archive) |
+| `session/set_title` with no `title` | `sh.uniji/generateTitle` | `INVALID_PARAMS` | [session-setup.md](./session-setup.md#asking-for-a-title) |
 | `_sh.uniji/session/set_mark` | `sh.uniji/mark` | `METHOD_NOT_FOUND`; a mark not listed, `INVALID_PARAMS` | [session-setup.md](./session-setup.md#pinning-or-parking-a-session) |
+| `_sh.uniji/session/dismiss_attention` | `sh.uniji/attention` | `METHOD_NOT_FOUND` | [session-setup.md](./session-setup.md#dismissing-a-request) |
+| `_sh.uniji/session/disarm_archive` | `sh.uniji/pendingArchive` | `METHOD_NOT_FOUND` | [session-setup.md](./session-setup.md#keeping-an-armed-session) |
 | `_sh.uniji/session/rewind` | The session's `capabilities.rewind` | `INVALID_PARAMS`, reason `rewindUnsupported` | [rewind.md](./rewind.md) |
 | `_sh.uniji/permission/respond` | none | | [permissions.md](./permissions.md) |
 | `_sh.uniji/elicitation/respond` | none | | [elicitation.md](./elicitation.md) |
@@ -146,6 +150,8 @@ each one:
 | `sh.uniji/backends`, `_sh.uniji/backend/changed` | The servers whose sessions one serves beside its own, and whether it reaches each | none | [servers.md](./servers.md) |
 | `_sh.uniji/server/stopping` | Tells every client the server is about to stop | none | [transports.md](./transports.md#a-server-that-stops) |
 | The row's `needsUser` | What the agent says a person has to do before anything moves | none | [session-state.md](./session-state.md#background-and-unread) |
+| `_sh.uniji/session/dismiss_attention`, the row's `attention` | What the agent gave to read beside `needsUser`, and putting the request aside for every client | `sh.uniji/attention`; the row's member, none | [session-setup.md](./session-setup.md#dismissing-a-request) |
+| `_sh.uniji/session/disarm_archive`, the row's `pendingArchive` | That a session is archived when its turn ends, or its agent is checking first, and a person keeping it | `sh.uniji/pendingArchive` | [session-state.md](./session-state.md#pending-archive), [session-setup.md](./session-setup.md#keeping-an-armed-session) |
 
 Where a server does not honour a row yet, the page it links says so in a
 **Divergence** note.

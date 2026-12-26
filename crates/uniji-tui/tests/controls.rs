@@ -2,17 +2,16 @@
 //! the palette opens and named in the footer, and an option the session lacks
 //! not offered.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::KeyCode;
 use ratatui::layout::Size;
 
-use uniji_client::merge::Opened;
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session_options::SetSessionConfigOptionRequest;
 use uniji_tui::keymap::Action;
 use uniji_tui::{Client, Shell};
 
 use crate::daemon::{CONFIGURED, Daemon, MODES, PLAIN, start_daemon};
-use crate::support::{frame, settle};
+use crate::support::{chord, frame, press, settle, transcript_read, write};
 
 const WINDOW: Size = Size {
     width: 120,
@@ -25,7 +24,7 @@ const CONTROLS: [Action; 3] = [Action::Mode, Action::Model, Action::ThinkingLeve
 async fn open_after_a_turn(daemon: &Daemon, adapter: &str) -> Client {
     let id = daemon.titled(adapter, adapter, adapter).await;
     daemon.prompt(&id).await;
-    let mut client = daemon.connect().await;
+    let mut client = daemon.served.connect().await;
     client.shell_mut().resize(WINDOW);
     settle(&mut client, |shell| {
         shell.selected().is_some_and(|row| {
@@ -33,28 +32,19 @@ async fn open_after_a_turn(daemon: &Daemon, adapter: &str) -> Client {
         })
     })
     .await;
-    client.press(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    settle(&mut client, |shell| {
-        matches!(shell.transcript(), Some(Opened::Loaded(_)))
-    })
-    .await;
+    press(&mut client, KeyCode::Enter);
+    settle(&mut client, transcript_read).await;
     client
-}
-
-fn write(client: &mut Client, text: &str) {
-    for letter in text.chars() {
-        client.press(KeyEvent::new(KeyCode::Char(letter), KeyModifiers::NONE));
-    }
 }
 
 /// Runs `action` from the palette by its name, then picks `choice` by typing it.
 fn set(client: &mut Client, action: Action, choice: &str) {
-    client.press(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    chord(client, 'p');
     write(client, action.name());
-    client.press(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    press(client, KeyCode::Enter);
     assert!(client.shell().choosing(), "{action:?} opens a chooser");
     write(client, choice);
-    client.press(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    press(client, KeyCode::Enter);
     assert!(!client.shell().choosing(), "Enter sets and closes it");
 }
 
@@ -146,7 +136,7 @@ async fn a_change_made_elsewhere_is_named() {
         "sessionId": session, "configId": "model", "type": "id", "value": "large",
     }))
     .expect("a set decodes");
-    daemon.ask(ClientRequest::SetConfigOption(set)).await;
+    daemon.served.ask(ClientRequest::SetConfigOption(set)).await;
 
     settle(&mut client, |shell| shell.controls() == ["Large", "High"]).await;
     assert!(

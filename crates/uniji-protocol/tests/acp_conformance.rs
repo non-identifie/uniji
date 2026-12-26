@@ -14,6 +14,8 @@ use std::sync::LazyLock;
 
 use serde_json::{Map, Value};
 
+#[path = "support/frames.rs"]
+mod frame_files;
 #[path = "support/json_schema.rs"]
 mod json_schema;
 
@@ -107,19 +109,9 @@ fn reading(
 
 fn frames() -> Vec<(String, Value)> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("frames");
-    let mut frames: Vec<(String, Value)> = std::fs::read_dir(&dir)
-        .expect("frames/ is readable")
-        .map(|entry| entry.expect("a dir entry").path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .map(|path| {
-            let name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .expect("a frame name");
-            let text = std::fs::read_to_string(&path).expect("a readable frame");
-            let frame = serde_json::from_str(&text).expect("a frame parses");
-            (name.to_owned(), frame)
-        })
+    let mut frames: Vec<(String, Value)> = frame_files::committed(&dir)
+        .into_iter()
+        .map(|(name, text)| (name, serde_json::from_str(&text).expect("a frame parses")))
         .collect();
     let variants: Vec<(String, Value)> = VARIANTS
         .iter()

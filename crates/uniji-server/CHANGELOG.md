@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- `pipe::OpenError::Cleartext` is an open that `credential::refuse_cleartext` refused, which read
+  as `Failed` before, or as `Unreachable` from a backend that wrapped it so (**breaking**: a match
+  on `OpenError` names the variant).
+- `Backend::disarm_archive` serves `_sh.uniji/session/disarm_archive`, and by default answers it
+  is not served. `features` reads `session.disarmArchive`.
+- `Backend::dismiss_attention` serves `_sh.uniji/session/dismiss_attention`, and by default
+  answers it is not served. `features` reads `session.dismissAttention`.
+- `Origin::local` says a peer came in on a socket of this machine that only its user can open,
+  and `Backend::capabilities_for` declares a backend's capabilities by origin.
+- `Backend::serves_beside` names the methods of a backend's own that are served alongside the
+  connection's other requests, and dropped on a `$/cancel_request`.
+- `Backend::generate_title` serves a `session/set_title` with no `title`, and by default refuses
+  it as a missing member. `features` reads `session.generateTitle`.
 - `Backend::NAME` and `Backend::KIND` are required (**breaking**). With the implementation's
   name as id they make `Backend::identity`, which the handshake lists under
   `sh.uniji/backends` and names on every agent.

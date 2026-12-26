@@ -62,7 +62,7 @@ async fn a_handed_over_turn_end_does_not_end_a_prompted_turn() {
         &[v2::ContentBlock::from("cut in")],
         &mut no_steers(),
         &mut OwnTurns::default(),
-        &Ungated,
+        &Answering::default(),
         state.shutdown.admitting(),
     )
     .await
@@ -76,42 +76,14 @@ async fn a_handed_over_turn_end_does_not_end_a_prompted_turn() {
 ///
 #[tokio::test]
 async fn a_turn_records_its_end_as_the_last_entry_of_the_turn_it_ends() {
-    let (state, _events) = harness(vec![("stub".to_string(), failing_runner())]);
-    let session_id = "stub:turns";
-    let transcript = Arc::new(Transcript::held(Vec::new()));
-    let mut session = ScriptedSession::new(vec![
+    let entries = turns(vec![
         ScriptedSession::says(SessionUpdate::AgentMessageChunk(chunk("first", "m1"))),
         ScriptedSession::ended(StopReason::EndTurn),
         ScriptedSession::says(SessionUpdate::AgentMessageChunk(chunk("second", "m2"))),
         ScriptedSession::ended(StopReason::Cancelled),
-    ]);
+    ])
+    .await;
 
-    for prompt in ["hi", "again"] {
-        let reason = run_turn(
-            &DaemonSink {
-                session_id,
-                transcript: &transcript,
-                state: &state,
-            },
-            &mut session,
-            &[v2::ContentBlock::from(prompt)],
-            &mut no_steers(),
-            &mut OwnTurns::default(),
-            &Ungated,
-            state.shutdown.admitting(),
-        )
-        .await
-        .expect("the scripted turn runs to its end");
-        crate::turn_end::record_ending(
-            &state,
-            session_id,
-            &transcript,
-            &crate::turn_end::Ending::Stopped(reason),
-        )
-        .await;
-    }
-
-    let entries = transcript.lock().await.clone();
     let shape: Vec<(uniji_protocol::entry::TurnIndex, entry::EntryBody)> = entries
         .iter()
         .map(|entry| (entry.turn, entry.body.clone()))
@@ -150,7 +122,7 @@ async fn a_failed_turn_records_an_error_before_its_end() {
         &[v2::ContentBlock::from("hi")],
         &mut no_steers(),
         &mut OwnTurns::default(),
-        &Ungated,
+        &Answering::default(),
         state.shutdown.admitting(),
     )
     .await

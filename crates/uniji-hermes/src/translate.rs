@@ -3,11 +3,12 @@
 //! itself.
 
 use agent_client_protocol::v1::schema::{
-    ContentChunk, Meta, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, SessionId,
-    SessionNotification, SessionUpdate, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate,
-    ToolCallUpdateFields, ToolKind, UsageUpdate,
+    ContentBlock, ContentChunk, Meta, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus,
+    SessionId, SessionNotification, SessionUpdate, ToolCall, ToolCallContent, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use uniji_protocol::entry::EntryId;
 use uniji_protocol::entry::{Delivery, EntryBody, mark_delivery, v2};
 use uniji_protocol::envelope::{RpcError, error_code};
@@ -18,10 +19,12 @@ use uniji_server::source::named_call_source;
 use uniji_server::transcript::{END_TURN, Sink, end_turn, fail_turn};
 
 use crate::gateway::GatewayEvent;
+use crate::media::Tags;
 
 pub(crate) const CANCELLED: &str = "cancelled";
 /// 128 + SIGINT: the shell's exit for a command interrupted mid-run.
 const INTERRUPTED_EXIT: i64 = 130;
+const CUT_RESULT: &str = "[Hermes cut this result short]";
 
 #[derive(Debug)]
 pub(crate) enum Translated {
@@ -45,11 +48,22 @@ pub(crate) enum Translated {
     Failed(String),
 }
 
-/// A turn's fold state, and whether its reply has streamed.
+impl Translated {
+    /// The stored row a user message was read from.
+    pub(crate) fn row(&self) -> Option<u64> {
+        match self {
+            Self::User { row, .. } => *row,
+            _ => None,
+        }
+    }
+}
+
+/// A turn's fold state, whether its reply has streamed, and what of the message is held.
 #[derive(Default)]
 pub(crate) struct Turn {
     fold: TurnState,
     replied: bool,
+    tags: Tags,
 }
 
 impl Turn {
@@ -79,7 +93,7 @@ fn text(value: &Value, key: &str) -> Option<String> {
 /// `clarify`, Hermes' question tool, also carries what it asked and was answered.
 fn source(tool: &str, args: &Value, result: Option<&Value>) -> Meta {
     let call = ToolCallMeta {
-        source: Some(named_call_source(tool)),
+        source: (tool != BRIDGE).then(|| named_call_source(tool)),
         role: (tool == CLARIFY).then(|| question_role(args, result)),
         ..ToolCallMeta::default()
     };
@@ -89,6 +103,46 @@ fn source(tool: &str, args: &Value, result: Option<&Value>) -> Meta {
 }
 
 const CLARIFY: &str = "clarify";
+
+/// The tool Hermes runs its deferred tools through, `tools/deferral.py`.
+const BRIDGE: &str = "tool_call";
+
+/// A call through the bridge as the one tool it runs. A batch stays the bridge's own call,
+/// and so does an entry Hermes refuses before it reaches a tool.
+fn unbridged(call: &Value) -> Cow<'_, Value> {
+    if call["name"] != BRIDGE {
+        return Cow::Borrowed(call);
+    }
+    let args = &call["args"];
+    let run = match args.get("calls").map(parsed).as_deref() {
+        None => args.clone(),
+        Some(Value::Array(calls)) if calls.len() == 1 => calls[0].clone(),
+        Some(single @ Value::Object(_)) => single.clone(),
+        Some(_) => return Cow::Borrowed(call),
+    };
+    let name = text(&run, "name").unwrap_or_default();
+    let name = name.trim();
+    let arguments = match parsed(&run["arguments"]).into_owned() {
+        Value::Null => json!({}),
+        Value::String(blank) if blank.trim().is_empty() => json!({}),
+        arguments => arguments,
+    };
+    if !arguments.is_object() || matches!(name, "" | BRIDGE | "tool_search" | "tool_describe") {
+        return Cow::Borrowed(call);
+    }
+    let mut call = call.clone();
+    call["name"] = json!(name);
+    call["args"] = arguments;
+    Cow::Owned(call)
+}
+
+/// Hermes accepts JSON written as a string wherever the bridge takes a value.
+fn parsed(value: &Value) -> Cow<'_, Value> {
+    value
+        .as_str()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .map_or(Cow::Borrowed(value), Cow::Owned)
+}
 
 /// The protocol specification's *Tool calls* page, § *What a call is*. Hermes answers each question
 /// in `result.responses`, in the order asked.
@@ -184,8 +238,9 @@ pub(crate) fn event(event: &GatewayEvent, session_id: &str) -> Vec<Translated> {
             let Some(id) = text(payload, "tool_id") else {
                 return Vec::new();
             };
-            let name = text(payload, "name").unwrap_or_default();
-            let title = title(&name, payload);
+            let payload = unbridged(payload);
+            let name = text(&payload, "name").unwrap_or_default();
+            let title = title(&name, &payload);
             vec![update(
                 session_id,
                 SessionUpdate::ToolCall(
@@ -202,13 +257,14 @@ pub(crate) fn event(event: &GatewayEvent, session_id: &str) -> Vec<Translated> {
             let Some(id) = text(payload, "tool_id") else {
                 return Vec::new();
             };
-            let result = payload.get("result").cloned().unwrap_or(Value::Null);
+            let result = tool_result(payload);
             let interrupted = result["exit_code"].as_i64() == Some(INTERRUPTED_EXIT);
-            let mut fields = completed(&result);
+            let mut fields = completed(&result, payload["is_error"] == true);
             if interrupted {
                 fields.status = None;
             }
-            let name = text(payload, "name").unwrap_or_default();
+            let payload = unbridged(payload);
+            let name = text(&payload, "name").unwrap_or_default();
             let mut call = ToolCallUpdate::new(id.clone(), fields);
             if name == CLARIFY {
                 call = call.meta(source(&name, &payload["args"], Some(&result)));
@@ -278,18 +334,34 @@ fn plan(payload: &Value) -> Option<Plan> {
     Some(Plan::new(entries))
 }
 
-/// A call fails when its result names an error or a nonzero exit, and its
-/// content is the output with the error and the exit beside it.
-fn completed(result: &Value) -> ToolCallUpdateFields {
+/// A completion's result, which Hermes' default socket sends as JSON text. Text that holds
+/// no object is the tool's own output, kept as sent.
+fn tool_result(completion: &Value) -> Value {
+    let sent = &completion["result"];
+    let held = parsed(sent);
+    if held.is_object() {
+        held.into_owned()
+    } else {
+        sent.clone()
+    }
+}
+
+/// A call fails when its result names an error or a nonzero exit, or when Hermes
+/// marks it as one, and its content is the output with the error and the exit beside it.
+/// An object with none of them, such as a file read, is shown whole.
+fn completed(result: &Value, marked_error: bool) -> ToolCallUpdateFields {
     let error = result.get("error").filter(|error| !error.is_null());
     let exit = result["exit_code"].as_i64().filter(|code| *code != 0);
-    let status = if error.is_some() || exit.is_some() {
+    let status = if marked_error || error.is_some() || exit.is_some() {
         ToolCallStatus::Failed
     } else {
         ToolCallStatus::Completed
     };
     let output = match result {
         Value::String(output) => Some(output.clone()).filter(|output| !output.is_empty()),
+        Value::Object(_) if error.is_none() && exit.is_none() && !result["output"].is_string() => {
+            Some(result.to_string())
+        }
         _ => text(result, "output"),
     };
     let error = error.map(|error| {
@@ -297,9 +369,13 @@ fn completed(result: &Value) -> ToolCallUpdateFields {
             .as_str()
             .map_or_else(|| error.to_string(), ToString::to_string)
     });
+    let cut = (result["truncated"] == true
+        && (text(result, "output").is_some() || error.is_some()))
+    .then(|| CUT_RESULT.to_string());
     let content: Vec<ToolCallContent> = output
         .into_iter()
         .chain(error)
+        .chain(cut)
         .chain(exit.map(|code| format!("exit {code}")))
         .map(ToolCallContent::from)
         .collect();
@@ -469,8 +545,22 @@ pub(crate) fn preview(preview: &str) -> Option<String> {
         return None;
     }
     match reading(&json!({"role": "user", "text": preview}))? {
-        Reading::User { text, .. } => Some(text).filter(|text| !text.trim().is_empty()),
+        Reading::User { text, .. } => {
+            Some(without_media(&text)).filter(|text| !text.trim().is_empty())
+        }
         _ => None,
+    }
+}
+
+fn without_media(preview: &str) -> String {
+    let Some(uncut) = preview.strip_suffix(CUT) else {
+        return crate::media::without_tags(preview);
+    };
+    let shown = crate::media::without_tags_cut(uncut);
+    if shown.trim().is_empty() {
+        shown
+    } else {
+        shown + CUT
     }
 }
 
@@ -548,9 +638,10 @@ pub(crate) fn history(
                 }
             }
             Some("tool") => {
-                let name = text(row, "name").unwrap_or_default();
-                let id = text(row, "tool_call_id").unwrap_or_else(|| format!("row-{at}"));
-                let title = title(&name, row);
+                let row = unbridged(row);
+                let name = text(&row, "name").unwrap_or_default();
+                let id = text(&row, "tool_call_id").unwrap_or_else(|| format!("row-{at}"));
+                let title = title(&name, &row);
                 let call = ToolCall::new(id, title)
                     .name(name.clone())
                     .kind(kind(&name))
@@ -580,6 +671,20 @@ fn user_message(id: EntryId, text: String, images: Vec<v2::ContentBlock>) -> v2:
         .content(text.into_iter().chain(images).collect::<Vec<_>>())
 }
 
+async fn say<X: Send>(sink: &Sink<'_, X>, turn: &mut Turn, blocks: Vec<ContentBlock>) {
+    for block in blocks {
+        let chunk = SessionUpdate::AgentMessageChunk(ContentChunk::new(block));
+        fold::handle_update(sink, chunk.into(), &mut turn.fold).await;
+    }
+}
+
+/// Records what is held of the turn's message, which is over. Owed before anything reads or
+/// ends the turn outside [`apply`].
+pub(crate) async fn settle<X: Send>(sink: &Sink<'_, X>, turn: &mut Turn) {
+    let held = turn.tags.finish();
+    say(sink, turn, held).await;
+}
+
 /// Records a user message inside the turn, which the fold's next run then
 /// does not continue past.
 pub(crate) async fn user<X: Send>(
@@ -588,6 +693,7 @@ pub(crate) async fn user<X: Send>(
     text: String,
     images: Vec<v2::ContentBlock>,
 ) -> EntryId {
+    settle(sink, turn).await;
     let entry = sink
         .record(move |id| EntryBody::UserMessage(user_message(id, text, images)))
         .await;
@@ -595,26 +701,78 @@ pub(crate) async fn user<X: Send>(
     entry
 }
 
+/// The input of a call of kind `other`, whose title does not say what it was given. The fold
+/// carries none.
+fn other_input(update: &SessionUpdate) -> Option<(String, Value)> {
+    let SessionUpdate::ToolCall(call) = update else {
+        return None;
+    };
+    let input = call.raw_input.clone().filter(|input| !input.is_null())?;
+    (call.kind == ToolKind::Other).then(|| (call.tool_call_id.to_string(), input))
+}
+
+/// The text of a message chunk, or the item back.
+fn message_text(item: Translated) -> Result<String, Translated> {
+    if let Translated::Update(notification) = &item
+        && let SessionUpdate::AgentMessageChunk(chunk) = &notification.update
+        && let ContentBlock::Text(text) = &chunk.content
+    {
+        return Ok(text.text.clone());
+    }
+    Err(item)
+}
+
+/// Usage, a plan and a running call's progress arrive in the middle of a message.
+fn ends_a_message(item: &Translated) -> bool {
+    match item {
+        Translated::Update(notification) => matches!(
+            notification.update,
+            SessionUpdate::AgentThoughtChunk(_) | SessionUpdate::ToolCall(_)
+        ),
+        Translated::Cancelled(_) => false,
+        Translated::User { .. }
+        | Translated::Reply(_)
+        | Translated::TurnEnd { .. }
+        | Translated::Failed(_) => true,
+    }
+}
+
 /// Records one translated item, answering the entry a user message became.
-/// A turn's fold state ends with the turn.
+/// A turn's fold state ends with the turn. A stored message is whole, so none of it is held.
 pub(crate) async fn apply<X: Send>(
     sink: &Sink<'_, X>,
     turn: &mut Turn,
     item: Translated,
     live: bool,
 ) -> Option<EntryId> {
+    let item = match message_text(item) {
+        Ok(text) => {
+            turn.replied = true;
+            let ready = turn.tags.push(&text);
+            say(sink, turn, ready).await;
+            if !live {
+                settle(sink, turn).await;
+            }
+            return None;
+        }
+        Err(item) => item,
+    };
+    if ends_a_message(&item) {
+        settle(sink, turn).await;
+    }
     match item {
         Translated::Update(notification) => {
-            if matches!(notification.update, SessionUpdate::AgentMessageChunk(_)) {
-                turn.replied = true;
-            }
+            let input = other_input(&notification.update);
             fold::handle_update(sink, notification.update.into(), &mut turn.fold).await;
+            if let Some((id, input)) = input {
+                fold::amend_held_call(sink, &id, |held| held.raw_input(input)).await;
+            }
         }
         Translated::Reply(text) => {
             if !turn.replied {
-                let chunk = SessionUpdate::AgentMessageChunk(ContentChunk::new(text.into()));
-                let notification = SessionNotification::new(SessionId::new(sink.session_id), chunk);
-                fold::handle_update(sink, notification.update.into(), &mut turn.fold).await;
+                let ready = turn.tags.push(&text);
+                say(sink, turn, ready).await;
+                settle(sink, turn).await;
                 turn.replied = true;
             }
         }
@@ -785,6 +943,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tag_is_read_whole_across_an_event_that_ends_no_message() {
+        let chunk = |text: &str| {
+            let chunk = ContentChunk::new(text.to_string().into());
+            super::update("s1", SessionUpdate::AgentMessageChunk(chunk))
+        };
+        let usage = SessionUpdate::UsageUpdate(UsageUpdate::new(1, 2));
+
+        let entries = folded(vec![
+            chunk("Here: MEDIA:/a/sh"),
+            super::update("s1", usage),
+            chunk("ot.png"),
+            Translated::TurnEnd {
+                stop_reason: END_TURN.into(),
+            },
+        ])
+        .await;
+
+        let shown: String = entries.iter().map(body_text).collect();
+        assert_eq!(shown, "Here: ");
+    }
+
+    #[tokio::test]
     async fn a_streamed_reply_folds_into_one_agent_message() {
         let connection = &connections()[1];
         let deltas: String = events(connection)
@@ -934,6 +1114,106 @@ mod tests {
         assert_eq!(call_source("terminal").await, json!({"type": "builtin"}));
     }
 
+    async fn bridged(args: Value) -> [Value; 2] {
+        let call = json!({"name": "tool_call", "context": "Hermes' label", "args": args});
+        let mut start = call.clone();
+        start["tool_id"] = json!("t1");
+        let live = folded(translated(&[event_of("tool.start", start)])).await;
+        let mut row = call;
+        row["role"] = json!("tool");
+        row["tool_call_id"] = json!("t1");
+        row["timestamp"] = json!(1_793_278_814.7);
+        let resumed = folded_history(history(&[row], 0, &Value::Null, "s1", true)).await;
+        [live, resumed].map(|entries| serde_json::to_value(only_call(&entries)).expect("call"))
+    }
+
+    #[tokio::test]
+    async fn a_bridged_call_reads_as_the_tool_it_runs() {
+        let run = json!({"name": "cronjob_manage", "arguments": {"action": "list"}});
+        let as_text = json!({"name": "cronjob_manage", "arguments": "{\"action\": \"list\"}"});
+        for args in [json!({"calls": [run]}), json!({"calls": [as_text]}), run] {
+            for call in bridged(args).await {
+                assert_eq!(call["name"], "cronjob_manage");
+                assert_eq!(call["rawInput"], json!({"action": "list"}));
+                assert_eq!(
+                    call["_meta"]["sh.uniji/toolCall"]["source"],
+                    json!({"type": "builtin"})
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bridged_entry_hermes_refuses_stays_the_bridges_call() {
+        for entry in [
+            json!({"name": "terminal", "arguments": "not JSON"}),
+            json!({"name": "terminal", "arguments": ["ls"]}),
+            json!({"name": "tool_search", "arguments": {}}),
+            json!({"name": " ", "arguments": {}}),
+        ] {
+            for call in bridged(json!({"calls": [entry]})).await {
+                assert_eq!(call["name"], "tool_call", "{entry}");
+                assert_eq!(call["kind"], "other");
+            }
+        }
+        for blank in [Value::Null, json!(" ")] {
+            for call in bridged(json!({"calls": [{"name": "a", "arguments": blank}]})).await {
+                assert_eq!(call["name"], "a");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bridged_clarify_reads_its_answer_from_a_result_sent_as_text() {
+        let args = json!({"calls": [{"name": "clarify", "arguments": {
+            "questions": [{"question": "Which?", "choices": ["a", "b"]}]}}]});
+        let result = json!({"responses": [{"user_response": "b"}]});
+        for result in [json!(result.to_string()), result] {
+            let entries = folded(translated(&[
+                event_of(
+                    "tool.start",
+                    json!({"tool_id": "t1", "name": "tool_call", "args": args}),
+                ),
+                event_of(
+                    "tool.complete",
+                    json!({"tool_id": "t1", "name": "tool_call", "args": args, "result": result}),
+                ),
+            ]))
+            .await;
+            let call = serde_json::to_value(only_call(&entries)).expect("call");
+            let role = &call["_meta"]["sh.uniji/toolCall"]["role"];
+            assert_eq!(role["questions"][0]["answer"], "b");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bridged_mcp_tool_names_its_server_and_a_bridged_command_is_its_title() {
+        let mcp = json!({"calls": [{"name": "mcp__safari__evaluate_javascript", "arguments": {}}]});
+        for call in bridged(mcp).await {
+            assert_eq!(
+                call["_meta"]["sh.uniji/toolCall"]["source"],
+                json!({"type": "mcp", "server": "safari", "tool": "evaluate_javascript"})
+            );
+        }
+        let shell = json!({"calls": [{"name": "terminal", "arguments": {"command": LOOP}}]});
+        for call in bridged(shell).await {
+            assert_eq!(call["title"], LOOP);
+            assert_eq!(call["kind"], "execute");
+            assert!(call["rawInput"].is_null());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bridged_batch_keeps_hermes_label_and_claims_no_source() {
+        let batch =
+            json!({"calls": [{"name": "a", "arguments": {}}, {"name": "b", "arguments": {}}]});
+        for call in bridged(batch.clone()).await {
+            assert_eq!(call["title"], "Hermes' label");
+            assert_eq!(call["rawInput"], batch);
+            assert!(call["_meta"]["sh.uniji/toolCall"]["source"].is_null());
+        }
+    }
+
     #[tokio::test]
     async fn a_clarify_call_carries_what_was_asked_and_answered() {
         let args =
@@ -1036,6 +1316,101 @@ mod tests {
             call_texts(only_call(&entries)),
             ["partial\nno such file\nexit 2"]
         );
+    }
+
+    async fn completed_with(payload: Value) -> v2::ToolCallUpdate {
+        let mut payload = payload;
+        payload["tool_id"] = json!("t1");
+        let entries = folded(translated(&[
+            event_of("tool.start", json!({"tool_id": "t1", "name": "terminal"})),
+            event_of("tool.complete", payload),
+        ]))
+        .await;
+        only_call(&entries).clone()
+    }
+
+    #[tokio::test]
+    async fn a_result_sent_as_text_reads_as_the_object_it_holds() {
+        for (result, status, shown) in [
+            (
+                json!({"output": "a\nb", "exit_code": 0, "error": null}),
+                v2::ToolCallStatus::Completed,
+                "a\nb",
+            ),
+            (
+                json!({"output": "partial", "exit_code": 2, "error": "no such file"}),
+                v2::ToolCallStatus::Failed,
+                "partial\nno such file\nexit 2",
+            ),
+        ] {
+            for result in [json!(result.to_string()), result] {
+                let call = completed_with(json!({"result": result})).await;
+                assert_eq!(call_texts(&call), [shown], "{result}");
+                assert_eq!(call.status.value(), Some(&status), "{result}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_relayed_command_interrupted_with_exit_130_is_a_cancelled_call() {
+        const RELAY_TAPE: &str = include_str!("../tests/fixtures/recorded-relay.tape.jsonl");
+        const INTERRUPTED: &str = "toolu_01Ebx9UyPqwnHNtFZgqufL8Z";
+        let frames: Vec<Value> = RELAY_TAPE
+            .lines()
+            .skip(1)
+            .map(|line| serde_json::from_str::<Value>(line).expect("tape line"))
+            .filter(|line| line["dir"] == "in")
+            .map(|line| line["frame"].clone())
+            .filter(|frame| frame["params"]["payload"]["tool_id"] == INTERRUPTED)
+            .collect();
+
+        let entries = folded(translated(&events(&frames))).await;
+
+        let call = only_call(&entries);
+        assert_eq!(call.status.value(), Some(&v2::ToolCallStatus::Cancelled));
+        assert_eq!(call_texts(call), ["[Command interrupted]\nexit 130"]);
+    }
+
+    #[tokio::test]
+    async fn a_result_that_names_no_output_error_or_exit_shows_the_object_itself() {
+        let read = json!({"content": "1|fn main() {}", "total_lines": 1, "truncated": true});
+        for result in [json!(read.to_string()), read.clone()] {
+            let call = completed_with(json!({"name": "read_file", "result": result})).await;
+            assert_eq!(call_texts(&call), [read.to_string()], "{result}");
+            assert_eq!(call.status.value(), Some(&v2::ToolCallStatus::Completed));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_result_whose_text_holds_no_object_shows_as_sent() {
+        for sent in ["3 files changed", "{not JSON", "[1, 2]", "42", "\"quoted\""] {
+            let call = completed_with(json!({"result": sent, "is_error": false})).await;
+            assert_eq!(call_texts(&call), [sent]);
+            assert_eq!(call.status.value(), Some(&v2::ToolCallStatus::Completed));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_result_shows_the_text_it_holds_and_says_it_was_cut() {
+        let half = "{\"output\": \"a\\nb";
+        for (key, status) in [
+            ("output", v2::ToolCallStatus::Completed),
+            ("error", v2::ToolCallStatus::Failed),
+        ] {
+            let result = json!({key: half, "truncated": true}).to_string();
+            let call = completed_with(json!({"result": result, "is_error": key == "error"})).await;
+            assert_eq!(call_texts(&call), [format!("{half}\n{CUT_RESULT}")]);
+            assert_eq!(call.status.value(), Some(&status));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_hermes_marks_as_an_error_failed_whatever_its_result_says() {
+        for result in ["{\"output\": \"denied\"}", "denied"] {
+            let call = completed_with(json!({"result": result, "is_error": true})).await;
+            assert_eq!(call_texts(&call), ["denied"]);
+            assert_eq!(call.status.value(), Some(&v2::ToolCallStatus::Failed));
+        }
     }
 
     #[tokio::test]
@@ -1314,239 +1689,7 @@ mod delivery_tests {
 }
 
 #[cfg(test)]
-mod properties {
-    use proptest::prelude::*;
-    use proptest::strategy::ValueTree;
-    use proptest::test_runner::TestRunner;
-    use serde_json::{Number, Value, json};
-
-    use super::*;
-
-    const KINDS: [&str; 8] = [
-        "message.delta",
-        "reasoning.delta",
-        "tool.start",
-        "tool.complete",
-        "session.usage",
-        "todo.updated",
-        "message.complete",
-        "status.update",
-    ];
-    const TOOLS: [&str; 8] = [
-        "terminal",
-        "execute_code",
-        "read_file",
-        "write_file",
-        "patch",
-        "search_files",
-        "web_extract",
-        "unheard_of",
-    ];
-    const STATUSES: [&str; 6] = [
-        "interrupted",
-        "error",
-        "in_progress",
-        "completed",
-        "cancelled",
-        "pending",
-    ];
-
-    fn json_value() -> BoxedStrategy<Value> {
-        let leaf = prop_oneof![
-            Just(Value::Null),
-            any::<bool>().prop_map(Value::Bool),
-            any::<i64>().prop_map(Value::from),
-            any::<u64>().prop_map(Value::from),
-            any::<f64>()
-                .prop_map(|float| Number::from_f64(float).map_or(Value::Null, Value::Number)),
-            any::<String>().prop_map(Value::String),
-        ];
-        leaf.prop_recursive(3, 32, 4, |inner| {
-            prop_oneof![
-                prop::collection::vec(inner.clone(), 0..4).prop_map(Value::Array),
-                prop::collection::hash_map(any::<String>(), inner, 0..4)
-                    .prop_map(|map| Value::Object(map.into_iter().collect())),
-            ]
-        })
-        .boxed()
-    }
-
-    /// Mostly the shape the translator reads, sometimes anything: arbitrary JSON
-    /// alone only proves the decoders refuse.
-    fn or_hostile(shaped: impl Strategy<Value = Value> + 'static) -> BoxedStrategy<Value> {
-        prop_oneof![4 => shaped, 1 => json_value()].boxed()
-    }
-
-    fn string() -> BoxedStrategy<Value> {
-        or_hostile(any::<String>().prop_map(Value::from))
-    }
-
-    fn word(words: &'static [&'static str]) -> BoxedStrategy<Value> {
-        or_hostile(prop::sample::select(words.to_vec()).prop_map(Value::from))
-    }
-
-    fn count() -> BoxedStrategy<Value> {
-        or_hostile(prop_oneof![0_u64..200, any::<u64>()].prop_map(Value::from))
-    }
-
-    fn exit_code() -> BoxedStrategy<Value> {
-        or_hostile(prop::sample::select(vec![0_i64, 1, 130, -1]).prop_map(Value::from))
-    }
-
-    fn tool_result() -> BoxedStrategy<Value> {
-        or_hostile(prop_oneof![
-            any::<String>().prop_map(Value::from),
-            (string(), string(), exit_code()).prop_map(|(output, error, exit_code)| {
-                json!({ "output": output, "error": error, "exit_code": exit_code })
-            }),
-        ])
-    }
-
-    fn todos() -> BoxedStrategy<Value> {
-        let todo = (word(&STATUSES), string(), string()).prop_map(
-            |(status, content, id)| json!({ "status": status, "content": content, "id": id }),
-        );
-        or_hostile(prop::collection::vec(todo, 0..4).prop_map(Value::Array))
-    }
-
-    fn payload_of(kind: &str) -> BoxedStrategy<Value> {
-        match kind {
-            "message.delta" | "reasoning.delta" => {
-                string().prop_map(|text| json!({ "text": text })).boxed()
-            }
-            "tool.start" => (string(), word(&TOOLS), string(), json_value())
-                .prop_map(|(tool_id, name, context, args)| {
-                    json!({ "tool_id": tool_id, "name": name, "context": context, "args": args })
-                })
-                .boxed(),
-            "tool.complete" => (string(), tool_result())
-                .prop_map(|(tool_id, result)| json!({ "tool_id": tool_id, "result": result }))
-                .boxed(),
-            "session.usage" => (count(), count())
-                .prop_map(|(used, max)| {
-                    json!({ "usage": { "context_used": used, "context_max": max } })
-                })
-                .boxed(),
-            "todo.updated" => todos().prop_map(|todos| json!({ "todos": todos })).boxed(),
-            "message.complete" => (word(&STATUSES), string(), string())
-                .prop_map(|(status, text, error)| {
-                    json!({ "status": status, "text": text, "error": error })
-                })
-                .boxed(),
-            _ => json_value(),
-        }
-    }
-
-    fn gateway_event() -> BoxedStrategy<GatewayEvent> {
-        prop_oneof![
-            prop::sample::select(KINDS.to_vec()).prop_map(String::from),
-            any::<String>(),
-        ]
-        .prop_flat_map(|kind| {
-            (payload_of(&kind), any::<String>(), any::<Option<u64>>()).prop_map(
-                move |(payload, session_id, seq)| GatewayEvent {
-                    kind: kind.clone(),
-                    session_id,
-                    payload,
-                    seq,
-                    admission: None,
-                    generation: None,
-                },
-            )
-        })
-        .boxed()
-    }
-
-    fn delivery_row() -> BoxedStrategy<Value> {
-        let timestamp = or_hostile(
-            any::<f64>()
-                .prop_map(|float| Number::from_f64(float).map_or(Value::Null, Value::Number)),
-        );
-        let display_kind = or_hostile(
-            prop::sample::select(vec!["internal_notification", "steer", "user"])
-                .prop_map(Value::from),
-        );
-        let text = or_hostile(
-            prop_oneof![
-                any::<String>(),
-                "\\[Cronjob \"[a-z ]{0,8}\" output[^\n]{0,12}\n+[ -~]{0,12}",
-            ]
-            .prop_map(Value::from),
-        );
-        (timestamp, display_kind, text)
-            .prop_map(|(timestamp, display_kind, text)| {
-                json!({ "timestamp": timestamp, "display_kind": display_kind, "text": text })
-            })
-            .boxed()
-    }
-
-    #[test]
-    fn every_known_kind_is_reached_with_output() {
-        let mut runner = TestRunner::deterministic();
-        for kind in KINDS.iter().filter(|kind| **kind != "status.update") {
-            let reached = (0..200).any(|_| {
-                let payload = payload_of(kind)
-                    .new_tree(&mut runner)
-                    .expect("tree")
-                    .current();
-                let gateway = GatewayEvent {
-                    kind: (*kind).into(),
-                    session_id: "s".into(),
-                    payload,
-                    seq: None,
-                    admission: None,
-                    generation: None,
-                };
-                !event(&gateway, "s").is_empty()
-            });
-            assert!(reached, "{kind}: no generated payload produced output");
-        }
-    }
-
-    proptest! {
-        #[test]
-        fn a_hostile_payload_never_panics_the_translator(gateway in gateway_event()) {
-            let translated = event(&gateway, "s");
-            if !KINDS.contains(&gateway.kind.as_str()) {
-                prop_assert!(translated.is_empty());
-            }
-            if gateway.kind == "message.complete" {
-                let ends = matches!(
-                    translated.last(),
-                    Some(Translated::TurnEnd { .. } | Translated::Failed(_))
-                );
-                prop_assert!(ends);
-            }
-        }
-
-        #[test]
-        fn a_hostile_row_never_panics_the_row_readers(row in delivery_row()) {
-            let seconds = row["timestamp"].as_f64();
-            prop_assert_eq!(written(&row).is_some(), seconds.is_some_and(|s| s >= 0.0));
-            if row["display_kind"] != "internal_notification" {
-                prop_assert_eq!(delivery_of(&row), None);
-            }
-            let _ = delivery_text(row["text"].as_str().unwrap_or_default());
-        }
-
-        #[test]
-        fn arbitrary_text_never_panics_the_delivery_reader(text in any::<String>()) {
-            let _ = delivery_text(&text);
-        }
-
-        #[test]
-        fn a_delivery_is_read_back_as_written(
-            name in "[^\\n]*",
-            output in any::<String>(),
-        ) {
-            let text = format!("[Cronjob \"{name}\" output \u{2014} scheduled job.]\n\n{output}");
-            let row = json!({ "display_kind": "internal_notification", "text": text });
-            let expected = (name, output.trim_start_matches('\n').to_string());
-            prop_assert_eq!(delivery_text(&text), Some(expected.clone()));
-            prop_assert_eq!(delivery_of(&row), Some(expected));
-        }
-    }
-}
+mod properties;
 
 #[cfg(test)]
 mod shown_tests {
@@ -1602,6 +1745,33 @@ mod shown_tests {
             .count();
         assert_eq!(ends, 1);
         assert!(!opens_turn(&rows[2]));
+    }
+
+    #[test]
+    fn a_preview_leaves_out_the_files_handed_over() {
+        assert_eq!(
+            preview("Here it is MEDIA:/a/shot.png Pick one").as_deref(),
+            Some("Here it is  Pick one")
+        );
+        assert_eq!(
+            preview("Here it is MEDIA:/Users/demo/.hermes/pro...").as_deref(),
+            Some("Here it is...")
+        );
+        assert_eq!(
+            preview("MEDIA:/a/notes.txt and mo...").as_deref(),
+            Some("MEDIA:/a/notes.txt and mo...")
+        );
+        for only in [
+            "MEDIA:/a/shot.png",
+            "MEDIA:/a/shot.png...",
+            "MEDIA:/Users/demo/.hermes/pro...",
+            "MEDIA:~/pro...",
+            "MEDIA: /a/pro...",
+            "`MEDIA:/a/pro...",
+            "MEDIA:...",
+        ] {
+            assert_eq!(preview(only), None, "{only}");
+        }
     }
 
     #[test]

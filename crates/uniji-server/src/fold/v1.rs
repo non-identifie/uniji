@@ -64,7 +64,7 @@ impl From<SessionUpdate> for FoldUpdate {
                 compaction_id: chunk.compaction_id.to_string(),
                 block: lift_v1(&chunk.content).ok(),
             },
-            SessionUpdate::CursorUpdate(_) | SessionUpdate::SessionRewound(_) => Self::Cursor,
+            SessionUpdate::CursorUpdate(_) => Self::Cursor,
             other => Self::Unmapped {
                 variant: update_variant(&other),
             },
@@ -91,6 +91,7 @@ impl From<&ToolCall> for ToolCallPatch {
             locations: (!call.locations.is_empty()).then(|| lifted_locations(&call.locations)),
             name: call.name.clone(),
             meta: call.meta.clone(),
+            raw_output: call.raw_output.clone(),
         }
     }
 }
@@ -107,6 +108,7 @@ impl From<&ToolCallUpdate> for ToolCallPatch {
             locations: fields.locations.as_deref().map(lifted_locations),
             name: fields.name.clone(),
             meta: update.meta.clone(),
+            raw_output: fields.raw_output.clone(),
         }
     }
 }

@@ -6,7 +6,7 @@
 //! whose `code` comes from [`error_code`], and the method set is named in [`method`]
 //! and [`notification`] and typed in [`request::ClientRequest`] and [`event::Event`].
 //! Connections, transports and framing belong to `uniji-server`, reaching a daemon to
-//! `uniji-client`. The JSON Schema under `schema/` and the frames under `frames/`, one
+//! `uniji-client`; [`credential`] is the one transport rule both peers apply. The JSON Schema under `schema/` and the frames under `frames/`, one
 //! whole message each with invented values, ship with the crate.
 //!
 //! # Versions
@@ -42,8 +42,10 @@
 
 pub mod account;
 pub mod active;
+pub mod archive;
 pub mod auth;
 pub mod backend;
+pub mod credential;
 pub mod daemon;
 pub mod directory;
 pub mod elicitation;
@@ -55,6 +57,7 @@ pub mod file_link;
 pub mod initialize;
 pub mod meta;
 pub mod method;
+pub mod mode_risk;
 pub mod notification;
 pub mod permission;
 pub mod prompt;

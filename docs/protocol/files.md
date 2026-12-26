@@ -32,7 +32,7 @@ than 48 MiB.
 
 | `uri` | Issued in | Names | Resolves |
 | --- | --- | --- | --- |
-| `uniji://upload/<id>` | `_sh.uniji/file/upload`'s result, and the transcript of the prompt that carried it | What a client uploaded | While the server holds it ([What an upload link promises](#what-an-upload-link-promises)), with or without `sessionId` |
+| `uniji://upload/<id>` | `_sh.uniji/file/upload`'s result, and the transcript of the prompt that carried it | What a client uploaded | While the server holds it ([What an upload link promises](#what-an-upload-link-promises)), in a session that holds the link when the server names uploads by their content ([below](#uploading-a-file)) |
 | `uniji://media/<id>` | A transcript's [`resource_link`](./transcript.md#media), an agent's `icons` | A file the server holds, or one on its host an agent linked | A file it holds, with or without `sessionId`; a file on the host, only in the session whose transcript links it ([below](#fetching-a-file)) |
 | `uniji://file/<path>` | A [file link](./transcript.md#file-links), a location's [address](./tool-calls.md#a-locations-address) | A text file in a browsable root | On a server whose `sh.uniji/fetch` has `paths`. A client MAY [build one too](#reading-a-file-in-a-browsable-root) |
 
@@ -85,8 +85,11 @@ as it is.
   [fork](./fork.md) of it. A server MUST refuse a prompt or a steer of any other
   session naming it with `INVALID_PARAMS` and reason `uploadGone`, as for a link
   it does not hold; a fork's `prompt` naming its source's uploads is the one
-  exception. This does not bind [`_sh.uniji/file/fetch`](#fetching-a-file): a
-  fork's transcript carries its source's links.
+  exception. A server that names an upload by its content, so that a client
+  could tell whether a file it knows was uploaded, MUST resolve it in
+  [`_sh.uniji/file/fetch`](#fetching-a-file) only with the `sessionId` of that
+  session, or of one whose transcript holds a prompt carrying it, as a fork's
+  does, and refuse any other request with `RESOURCE_NOT_FOUND`.
 - `data` that is not base64 is refused with `INVALID_PARAMS` (-32602). `data`
   that decodes to more than the capability's `maxSize` is refused with
   `INVALID_PARAMS` and reason `tooLarge` ([errors.md](./errors.md)). Either

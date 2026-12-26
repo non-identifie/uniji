@@ -124,6 +124,8 @@ under `-32600` are for a developer:
 | `-31004` | `unanswered` | | The request was sent and no answer came, so what it asked may have been done. Only on a method whose page gives it | A steering `session/prompt`, `_sh.uniji/session/rewind`, `_sh.uniji/permission/respond`, `_sh.uniji/elicitation/respond` |
 | `-31004` | `agentFailed` | `detail?` | The agent answered, with a failure no method's page specifies as a refusal | `session/new`, `session/options`, `session/prompt`, `session/resume`, `session/fork`, `_sh.uniji/session/rewind`, `_sh.uniji/permission/respond`, `_sh.uniji/elicitation/respond`, `_sh.uniji/auth/login`, `_sh.uniji/auth/logout` |
 | `-31004` | `cannotRun` | `name`, `detail?` | The named agent is installed wrongly or cannot start | `session/new`, `session/options`, `session/prompt`, `session/resume`, `session/fork`, `session/set_config_option`, `_sh.uniji/auth/login`, `_sh.uniji/auth/logout` |
+| `-31004` | `hooksNotLoaded` | `name`, `detail?` | The named agent would run none of the hooks the server requires on its tool calls; `detail` says why and what to do | `session/new`, `session/prompt`, `session/resume`, `session/fork`, `session/set_config_option`, `_sh.uniji/session/rewind` |
+| `-31004` | `signedOut` | `name`, `resource`, `detail?` | The named agent needs a sign-in to `resource`, a URL, that the server does not hold, and `detail` says why | `session/new` |
 | `-31004` | `notConfigured` | `name` | The server's configuration no longer declares the session's agent | `session/prompt`, `session/fork`, `session/set_config_option` |
 | `-31004` | `noProvider` | | The server has no agent it can run | `session/new`, `session/options` |
 | `-32602` | `unknownAgent` | `name`, `available?` | The server offers no agent by that name | `session/new`, `session/options`, `_sh.uniji/auth/status`, `_sh.uniji/auth/login`, `_sh.uniji/auth/logout` |
@@ -150,9 +152,15 @@ under `-32600` are for a developer:
 | `-32602` | `noForkPoint` | `detail?` | The session cannot be cut at the point asked for | `session/fork`, `_sh.uniji/session/rewind` |
 | `-32602` | `answerRequired` | `key` | An elicitation's answer leaves out a required field | `_sh.uniji/elicitation/respond` |
 | `-32602` | `answerRefused` | `key?`, `detail?` | The server or the agent refused the answer to an elicitation, over the field `key` when it names one | `_sh.uniji/elicitation/respond` |
-| `-32602` | `optionRefused` | `detail?` | The agent refused the value of a config option | `session/set_config_option` |
+| `-32602` | `optionRefused` | `detail?`, `confirm?` | The agent refused the value of a config option, or with `confirm` takes it only once a person confirms it ([session-config-options.md](./session-config-options.md#a-set-the-agent-holds)) | `session/set_config_option` |
+| `-32602` | `archiveHeld` | `detail`, `hook?` | A guard of `PreArchive` refused the archive, or failed where a failure reads as a refusal; `detail` is its reason and `hook` its command | `session/archive` |
+| `-32602` | `promptDenied` | `detail` | A guard of `UserPromptSubmit` refused the prompt; `detail` is its reason. Nothing was recorded | `session/prompt`, `session/fork` |
 | `-32602` | `titleEmpty` | | The title is empty after trimming | `session/set_title` |
 | `-32602` | `titleTooLong` | `limit` | The title is over the limit, in characters | `session/set_title` |
+| `-32602` | `titleRefused` | `detail`, `hook?` | No title was generated: a `SessionTitle` hook refused or failed, `hook` its command or prompt, or the session's agent wrote none; `detail` says why | `session/set_title` |
+| `-32602` | `titleSuperseded` | `title` | The session was titled while a title was generated for it; `title` is the one it has | `session/set_title` |
+| `-32602` | `nothingToName` | | The session has no message to generate a title from | `session/set_title` |
+| `-32602` | `sessionAsleep` | | No agent is bound to the session, and the request needs one | `session/set_title` |
 | `-32602` | `sessionReadOnly` | `detail?` | The agent will not let this connection drive the session | `session/prompt` |
 | `-32602` | `sessionArchived` | | The session is archived, and takes no such change until it is resumed | `_sh.uniji/session/set_mark` |
 | `-32602` | `tooManyBindings` | `limit` | The server holds as many push bindings as it takes | `_sh.uniji/push/register` |
@@ -189,7 +197,7 @@ of params that decode:
 | `session/resume` | A `replayFrom` cursor the server does not know; a `systemPrompt` the session's agent cannot apply (`systemPromptUnsupported`), or another than the bound agent holds (`systemPromptBound`); servers or roots `session/new` would refuse, or others than the bound agent holds (`setupBound`) |
 | `_sh.uniji/file/upload` | `data` that is not base64, or larger once decoded than the advertised `maxSize` |
 | `_sh.uniji/file/fetch` | A `uri` outside the schemes the server issues; a file over `maxSize`; a `preview` of a file the server cannot draw a still of |
-| `session/set_title` | A title empty after trimming, or longer than 200 characters |
+| `session/set_title` | A title empty after trimming, or longer than 200 characters; no `title`, on a server that generates none; [a title that could not be generated](./session-setup.md#asking-for-a-title) |
 | `_sh.uniji/session/set_mark` | A mark the server does not know or does not serve; an archived session (`sessionArchived`) |
 | `_sh.uniji/permission/respond` | An `optionId` the agent did not offer for that permission; an outcome other than `selected` or `cancelled`; `cancelled` on a server whose agent takes only an offered option ([permissions.md](./permissions.md#cancelling)) |
 | `_sh.uniji/elicitation/respond` | A response that does not fit the form (`answerRefused`); a required field left out, where the server checks it (`answerRequired`); a response the agent refused (`answerRefused`) |

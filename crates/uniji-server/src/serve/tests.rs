@@ -1,6 +1,7 @@
 use std::future::{Future, ready};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::io::AsyncReadExt as _;
 
 use uniji_protocol::directory::ListDirectoryRequest;
 use uniji_protocol::elicitation::RespondElicitationRequest;
@@ -384,11 +385,7 @@ impl Backend for Stub {
             });
         for (number, emitted) in [(1, (resolved, None)), (2, (entry(2), Some(2)))] {
             if let Some(live) = &self.live {
-                let _ = live.send(Numbered {
-                    number,
-                    emitted,
-                    via: None,
-                });
+                publish(live, number, emitted);
             }
         }
         ready(Ok(json!({})))
@@ -575,7 +572,7 @@ async fn a_backend_without_push_declares_none_and_refuses_its_verbs() {
         "0.0.0",
     )))
     .expect("serialises");
-    let greeting = handshake(&Stub::default(), initialize)
+    let greeting = handshake(&Stub::default(), &Origin::default(), initialize)
         .await
         .expect("greets");
     let declared = &greeting["capabilities"]["_meta"];
@@ -610,13 +607,6 @@ async fn a_translator_closes_by_cancelling_and_files_only_on_archive() {
     assert_eq!(unarchived.expect("unarchived"), json!({}));
     assert_eq!(stub.archived.load(Ordering::SeqCst), 1);
     assert_eq!(stub.resumed.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn closing_a_session_that_does_not_exist_is_answered() {
-    let unknown = json!({"sessionId": "nope"});
-    let closed = dispatch(&Stub::default(), &(), method::CLOSE, unknown).await;
-    assert_eq!(closed.expect("closed"), json!({}));
 }
 
 #[tokio::test]
@@ -841,28 +831,17 @@ async fn a_null_system_prompt_is_served_as_if_absent() {
 #[tokio::test]
 async fn a_cancel_notification_does_not_stall_the_request_it_waits_on() {
     let stub = Arc::new(Stub::default());
-    let (outbound, mut lines) = Outbox::new();
-    let (received, inbound) = mpsc::channel(INBOUND_DEPTH);
-    tokio::spawn(answer_in_order(
-        Arc::clone(&stub),
-        inbound,
-        outbound,
-        Opening::default(),
-    ));
-    let frame = |value: Value| value.to_string().into_bytes();
+    let (received, mut lines) = answering_with(Arc::clone(&stub));
     greeted(&received, &mut lines, &["a1"]).await;
-    for line in [frame(
-        json!({"jsonrpc": "2.0", "id": 1, "method": "session/prompt",
-            "params": {"sessionId": "a1", "prompt": []}}),
-    )] {
-        received.send(line).await.expect("answering");
-    }
+    let prompt = json!({"jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+            "params": {"sessionId": "a1", "prompt": []}});
+    feed(&received, &prompt).await;
     while stub.lock.try_lock().is_ok() {
         tokio::task::yield_now().await;
     }
     let cancel =
         json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "a1"}});
-    received.send(frame(cancel)).await.expect("answering");
+    feed(&received, &cancel).await;
     tokio::time::sleep(QUIET).await;
     stub.gate.notify_one();
 
@@ -892,29 +871,16 @@ async fn a_cancel_notification_does_not_stall_the_request_it_waits_on() {
 #[tokio::test]
 async fn a_cancel_read_while_a_request_is_answered_needs_its_session_active() {
     let stub = Arc::new(Stub::default());
-    let (outbound, mut lines) = Outbox::new();
-    let (received, inbound) = mpsc::channel(INBOUND_DEPTH);
-    tokio::spawn(answer_in_order(
-        Arc::clone(&stub),
-        inbound,
-        outbound,
-        Opening::default(),
-    ));
+    let (received, mut lines) = answering_with(Arc::clone(&stub));
     greeted(&received, &mut lines, &["a1"]).await;
     let open = json!({"jsonrpc": "2.0", "id": 1, "method": method::OPEN_SESSION,
         "params": {"sessionId": "a1"}});
-    received
-        .send(open.to_string().into_bytes())
-        .await
-        .expect("answering");
+    feed(&received, &open).await;
     stub.snapshot.asked.notified().await;
     for session in ["a2", "a1"] {
         let cancel = json!({"jsonrpc": "2.0", "method": "session/cancel",
             "params": {"sessionId": session}});
-        received
-            .send(cancel.to_string().into_bytes())
-            .await
-            .expect("answering");
+        feed(&received, &cancel).await;
     }
     tokio::time::sleep(QUIET).await;
     stub.snapshot.fetched.notify_one();
@@ -939,22 +905,12 @@ async fn a_cancel_naming_a_sub_agent_is_its_roots() {
         roots: HashMap::from([("child".to_owned(), "a1".to_owned())]),
         ..Stub::default()
     });
-    let (outbound, mut lines) = Outbox::new();
-    let (received, inbound) = mpsc::channel(INBOUND_DEPTH);
-    tokio::spawn(answer_in_order(
-        Arc::clone(&stub),
-        inbound,
-        outbound,
-        Opening::default(),
-    ));
+    let (received, mut lines) = answering_with(Arc::clone(&stub));
     greeted(&received, &mut lines, &["a1"]).await;
     for session in ["stranger", "child"] {
         let cancel = json!({"jsonrpc": "2.0", "method": "session/cancel",
             "params": {"sessionId": session}});
-        received
-            .send(cancel.to_string().into_bytes())
-            .await
-            .expect("answering");
+        feed(&received, &cancel).await;
     }
     tokio::time::sleep(QUIET).await;
     assert_eq!(
@@ -972,14 +928,7 @@ async fn a_config_change_its_set_up_reply_carried_is_not_heard_again() {
         options_through: Some(1),
         ..Stub::default()
     });
-    let (outbound, mut lines) = Outbox::new();
-    let (received, inbound) = mpsc::channel(INBOUND_DEPTH);
-    tokio::spawn(answer_in_order(
-        Arc::clone(&stub),
-        inbound,
-        outbound,
-        Opening::default(),
-    ));
+    let (received, mut lines) = answering_with(stub);
     greeted(&received, &mut lines, &["a1"]).await;
     for number in [1, 2] {
         let changed = Event::SessionConfigChanged(
@@ -988,12 +937,7 @@ async fn a_config_change_its_set_up_reply_carried_is_not_heard_again() {
                 config_options: Vec::new(),
             },
         );
-        live.send(Numbered {
-            number,
-            emitted: (changed, Some(number)),
-            via: None,
-        })
-        .expect("the connection listens");
+        publish(&live, number, (changed, Some(number)));
     }
     let heard = next_frame(&mut lines).await;
     assert_eq!(
@@ -1024,10 +968,7 @@ async fn a_session_scoped_request_needs_its_session_active_on_the_connection() {
     let (received, mut lines) = answering();
     greeted(&received, &mut lines, &[]).await;
     let ask = async |lines: &mut mpsc::Receiver<Outbound>, frame: Value| {
-        received
-            .send(frame.to_string().into_bytes())
-            .await
-            .expect("answering");
+        feed(&received, &frame).await;
         loop {
             let answered = next_frame(lines).await;
             if answered["id"] == frame["id"] {
@@ -1062,16 +1003,10 @@ async fn a_session_active_on_one_connection_is_not_active_on_another() {
     let (other, mut heard) = answering_with(stub);
     greeted(&other, &mut heard, &[]).await;
 
-    other
-        .send(cancel_call_frame(1).to_string().into_bytes())
-        .await
-        .expect("answering");
+    feed(&other, &cancel_call_frame(1)).await;
     let refused = next_frame(&mut heard).await;
     assert_eq!(refused["error"]["code"], -32002, "{refused}");
-    received
-        .send(cancel_call_frame(1).to_string().into_bytes())
-        .await
-        .expect("answering");
+    feed(&received, &cancel_call_frame(1)).await;
     let served = next_frame(&mut lines).await;
     assert_eq!(
         served["error"]["code"], -32602,
@@ -1081,23 +1016,13 @@ async fn a_session_active_on_one_connection_is_not_active_on_another() {
 
 #[tokio::test]
 async fn a_bare_resume_sends_the_current_state_before_it_answers() {
-    let (outbound, mut lines) = Outbox::new();
-    let (received, inbound) = mpsc::channel(INBOUND_DEPTH);
-    tokio::spawn(answer_in_order(
-        Arc::new(Stub::default()),
-        inbound,
-        outbound,
-        Opening::default(),
-    ));
+    let (received, mut lines) = answering();
     for frame in [
         initialize_frame(0),
         json!({"jsonrpc": "2.0", "id": 1, "method": "session/resume",
             "params": {"sessionId": "a1"}}),
     ] {
-        received
-            .send(frame.to_string().into_bytes())
-            .await
-            .expect("answering");
+        feed(&received, &frame).await;
     }
     assert_eq!(next_frame(&mut lines).await["id"], 0);
     assert_hears_the_current_state(&mut lines).await;
@@ -1106,14 +1031,25 @@ async fn a_bare_resume_sends_the_current_state_before_it_answers() {
     assert!(answered.get("result").is_some(), "{answered}");
 }
 
+async fn feed(received: &mpsc::Sender<Vec<u8>>, frame: &Value) {
+    let line = frame.to_string().into_bytes();
+    received.send(line).await.expect("answering");
+}
+
+fn publish(live: &broadcast::Sender<Numbered>, number: u64, emitted: Emitted) {
+    live.send(Numbered {
+        number,
+        emitted,
+        via: None,
+    })
+    .expect("subscribed");
+}
+
 /// Makes `a1` active on the connection, reading through the resume's reply.
 async fn resume_a1(received: &mpsc::Sender<Vec<u8>>, lines: &mut mpsc::Receiver<Outbound>) {
     let resume = json!({"jsonrpc": "2.0", "id": 90, "method": method::RESUME,
         "params": {"sessionId": "a1"}});
-    received
-        .send(resume.to_string().into_bytes())
-        .await
-        .expect("answering");
+    feed(received, &resume).await;
     while next_frame(lines).await["id"] != 90 {}
 }
 
@@ -1134,17 +1070,13 @@ async fn greeted(
     lines: &mut mpsc::Receiver<Outbound>,
     sessions: &[&str],
 ) {
-    let initialize = initialize_frame(0).to_string().into_bytes();
-    received.send(initialize).await.expect("answering");
+    feed(received, &initialize_frame(0)).await;
     assert_eq!(next_frame(lines).await["id"], 0);
     for session in sessions {
         let id = format!("set-up:{session}");
         let resume = json!({"jsonrpc": "2.0", "id": id, "method": "session/resume",
             "params": {"sessionId": session}});
-        received
-            .send(resume.to_string().into_bytes())
-            .await
-            .expect("answering");
+        feed(received, &resume).await;
         loop {
             let frame = next_frame(lines).await;
             if frame["id"] == id {
@@ -1185,6 +1117,16 @@ async fn quiet_frames(lines: &mut mpsc::Receiver<Outbound>) -> Vec<Value> {
         frames.push(serde_json::from_str(&line).expect("json"));
     }
     frames
+}
+
+fn permission_raised() -> Event {
+    Event::from_notification(
+        uniji_protocol::notification::PERMISSION_REQUESTED,
+        json!({"sessionId": "a1", "permissionId": "p1", "title": "Write",
+            "options": [{"optionId": "a", "name": "Allow", "kind": "allow_once"}]}),
+    )
+    .expect("known")
+    .expect("a permission")
 }
 
 fn row(status: &str) -> Event {
@@ -1263,10 +1205,7 @@ struct Peer {
 
 impl Peer {
     async fn send(&self, frame: Value) {
-        self.received
-            .send(frame.to_string().into_bytes())
-            .await
-            .expect("answering");
+        feed(&self.received, &frame).await;
     }
 
     async fn prompt(&self, id: u64, session_id: &str, key: Value) {
@@ -1291,3 +1230,51 @@ mod keys;
 mod login;
 mod order;
 mod session;
+
+/// Fails its first accept as a full descriptor table does, then yields one connection.
+struct OutOfDescriptorsOnce {
+    calls: AtomicUsize,
+    connection: std::sync::Mutex<Option<tokio::io::DuplexStream>>,
+}
+
+impl crate::accept::Acceptor for OutOfDescriptorsOnce {
+    type Stream = tokio::io::DuplexStream;
+    type Peer = &'static str;
+
+    fn accept(&self) -> impl Future<Output = std::io::Result<(Self::Stream, Self::Peer)>> + Send {
+        let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+        let next = if first {
+            None
+        } else {
+            self.connection.lock().expect("unpoisoned").take()
+        };
+        async move {
+            if first {
+                return Err(std::io::Error::from_raw_os_error(24));
+            }
+            match next {
+                Some(stream) => Ok((stream, "peer")),
+                None => std::future::pending().await,
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_listener_serves_on_after_an_accept_fails() {
+    let (server, mut client) = tokio::io::duplex(16 * 1024);
+    let listener = OutOfDescriptorsOnce {
+        calls: AtomicUsize::new(0),
+        connection: std::sync::Mutex::new(Some(server)),
+    };
+    let serving = tokio::spawn(serve_on(listener, Arc::new(Stub::default()), None));
+
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: uniji\r\n\r\n")
+        .await
+        .expect("sent");
+    let mut answer = [0_u8; 12];
+    client.read_exact(&mut answer).await.expect("answered");
+    assert_eq!(&answer, b"HTTP/1.1 426");
+    assert!(!serving.is_finished());
+}

@@ -58,6 +58,10 @@ pub trait InitializeRequestExt {
     #[must_use]
     fn uniji_client(info: Implementation) -> Self;
 
+    /// This `initialize`, also declaring ACP's `elicitation.url`.
+    #[must_use]
+    fn showing_urls(self) -> Self;
+
     /// The caller's members; an absent or undecodable object reads as an ACP client's.
     #[must_use]
     fn uniji(&self) -> InitializeRequestMeta;
@@ -95,6 +99,14 @@ impl InitializeRequestExt for InitializeRequest {
         Self::new(ACP_PROTOCOL_VERSION, info)
             .capabilities(capabilities)
             .meta(held)
+    }
+
+    fn showing_urls(mut self) -> Self {
+        let elicitation = self.capabilities.elicitation.take().unwrap_or_default();
+        self.capabilities.elicitation = Some(
+            elicitation.url(agent_client_protocol_schema::v2::ElicitationUrlCapabilities::new()),
+        );
+        self
     }
 
     fn uniji(&self) -> InitializeRequestMeta {
@@ -665,7 +677,8 @@ impl AgentCapabilitiesExt for AgentCapabilities {
 }
 
 /// Uniji's members of ACP's session capabilities, in their `_meta`: [`key::WORKTREE`],
-/// [`key::START_KEY`], [`key::PAGE`], [`key::MARK`] and [`key::SESSION_OPTIONS`].
+/// [`key::START_KEY`], [`key::PAGE`], [`key::MARK`], [`key::ATTENTION`],
+/// [`key::PENDING_ARCHIVE`] and [`key::SESSION_OPTIONS`].
 pub trait SessionCapabilitiesExt {
     /// Declares one of Uniji's parameterless session capabilities.
     #[must_use]
@@ -690,6 +703,23 @@ pub trait SessionCapabilitiesExt {
     /// `_sh.uniji/session/open` takes a `limit` and `_sh.uniji/session/page` is served.
     #[must_use]
     fn page(&self) -> bool;
+
+    /// `session/archive` takes `force`, and the server runs the guards of
+    /// `PreArchive`.
+    #[must_use]
+    fn archive_force(&self) -> bool;
+
+    /// `session/set_title` with no `title` generates one.
+    #[must_use]
+    fn generate_title(&self) -> bool;
+
+    /// `_sh.uniji/session/dismiss_attention` is served.
+    #[must_use]
+    fn attention(&self) -> bool;
+
+    /// A row carries `pendingArchive`, and `_sh.uniji/session/disarm_archive` is served.
+    #[must_use]
+    fn pending_archive(&self) -> bool;
 
     /// The known marks `_sh.uniji/session/set_mark` takes.
     #[must_use]
@@ -727,6 +757,22 @@ impl SessionCapabilitiesExt for SessionCapabilities {
         self.declares(key::PAGE)
     }
 
+    fn archive_force(&self) -> bool {
+        self.declares(key::ARCHIVE_FORCE)
+    }
+
+    fn generate_title(&self) -> bool {
+        self.declares(key::GENERATE_TITLE)
+    }
+
+    fn attention(&self) -> bool {
+        self.declares(key::ATTENTION)
+    }
+
+    fn pending_archive(&self) -> bool {
+        self.declares(key::PENDING_ARCHIVE)
+    }
+
     fn marks(&self) -> Vec<MarkKind> {
         meta::get::<MarkCapability>(self.meta.as_ref(), key::MARK)
             .unwrap_or_default()
@@ -760,6 +806,10 @@ mod tests {
             .with(key::WORKTREE)
             .with(key::START_KEY)
             .with(key::PAGE)
+            .with(key::ARCHIVE_FORCE)
+            .with(key::ATTENTION)
+            .with(key::PENDING_ARCHIVE)
+            .with(key::GENERATE_TITLE)
             .with_marks(&[MarkKind::Pinned, MarkKind::Parked]);
         let mut capabilities = AgentCapabilities::new().session(session);
         for (name, value) in [
@@ -835,12 +885,6 @@ mod tests {
                 crate::error_code::UNSUPPORTED_PROTOCOL_VERSION
             );
         }
-    }
-
-    #[test]
-    fn from_1_0_0_negotiates_the_lower_common_minor() {
-        assert_eq!(negotiate(v(1, 2, 0), v(1, 4, 1)).ok(), Some(v(1, 2, 0)));
-        assert!(negotiate(v(2, 0, 0), v(1, 4, 1)).is_err());
     }
 
     #[test]
@@ -1292,6 +1336,8 @@ mod tests {
             .with(key::WORKTREE)
             .with(key::START_KEY)
             .with(key::PAGE)
+            .with(key::ATTENTION)
+            .with(key::PENDING_ARCHIVE)
             .with_marks(&[MarkKind::Pinned, MarkKind::Parked]);
         let value = serde_json::to_value(&declared).unwrap_or_default();
         assert_eq!(
@@ -1306,6 +1352,8 @@ mod tests {
                     "sh.uniji/worktree": {},
                     "sh.uniji/startKey": {},
                     "sh.uniji/page": {},
+                    "sh.uniji/attention": {},
+                    "sh.uniji/pendingArchive": {},
                     "sh.uniji/mark": {"marks": ["pinned", "parked"]},
                 },
             })

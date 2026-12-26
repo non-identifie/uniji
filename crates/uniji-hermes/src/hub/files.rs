@@ -5,18 +5,23 @@ use std::path::{Path, PathBuf};
 
 use futures::stream::{self, StreamExt};
 use hyper::{Method, StatusCode};
+use serde_json::json;
 use uniji_protocol::directory::{DirectoryEntry, DirectoryListing, ListDirectoryRequest};
+use uniji_protocol::entry::EntryBody;
 use uniji_protocol::envelope::{RpcError, error_code};
 use uniji_protocol::file::FetchFileRequest;
-use uniji_protocol::file_link::set_blob_links;
+use uniji_protocol::prompt::{BlobResourceContents, file_path, media_id};
 use uniji_server::backend::Reply;
-use uniji_server::file_links::{self, FileLookup, Found, sniff};
+use uniji_server::file_links::{self, FileLookup, Found, host_media_name, sniff};
+use uniji_server::held::fetch_answer;
 use uniji_server::sink::TranscriptSink;
 use uniji_server::transcript::Sink;
 use uniji_server::upload::MAX_UPLOAD;
 
-use super::{Hub, Live, locked, query_escaped};
+use super::{Hub, Live, gateway_failure, locked, query_escaped};
+use crate::bots;
 use crate::login::RouteAnswer;
+use crate::media;
 
 /// The largest file `GET /api/fs/read-data-url` returns.
 /// Hermes `hermes_constants.py`, `WEBAPP_ATTACHMENT_MAX_BYTES`
@@ -264,13 +269,20 @@ impl Hub {
         }
     }
 
-    /// The bytes of `path`, which must already be resolved, by `GET /api/fs/read-data-url`.
-    async fn read_bytes(&self, path: &Path, uri: &str) -> Result<Vec<u8>, RpcError> {
+    /// The bytes of `path` by `GET /api/fs/read-data-url`, which follows links: whether it may
+    /// be read is the caller's to settle first.
+    async fn read_bytes(
+        &self,
+        path: &Path,
+        profile: Option<&str>,
+        uri: &str,
+    ) -> Result<Vec<u8>, RpcError> {
         let not_found = || RpcError::resource_not_found(uri);
-        match self
-            .signed_in(Method::GET, &with_path("/api/fs/read-data-url", path), None)
-            .await?
-        {
+        let mut route = with_path("/api/fs/read-data-url", path);
+        if let Some(profile) = profile {
+            route = format!("{route}&profile={}", query_escaped(profile));
+        }
+        match self.signed_in(Method::GET, &route, None).await? {
             RouteAnswer::Done(body) => body["dataUrl"]
                 .as_str()
                 .and_then(crate::bots::data_url)
@@ -292,6 +304,41 @@ impl Hub {
         }
     }
 
+    /// The protocol specification's *Files* page, § Fetching a file: a bot's avatar, an image a prompt carried,
+    /// a file a reply handed over, or a text file under the dashboard's default directory.
+    ///
+    /// # Errors
+    ///
+    /// The request's refusal, as an [`RpcError`].
+    pub async fn fetch(&self, params: FetchFileRequest) -> Reply {
+        if let Some(path) = file_path(&params.uri) {
+            return self.fetch_path(&params, &path).await;
+        }
+        let Some(profile) = uniji_server::bot::avatar_bot(&params.uri) else {
+            if let Some(path) = media_id(&params.uri).and_then(host_media_name) {
+                return self.fetch_handed_over(&params, Path::new(&path)).await;
+            }
+            let held = locked(&self.uploads).fetched(&params.uri)?;
+            let fetched = fetch_answer(&params.uri, held, params.preview, MAX_UPLOAD)?;
+            return serde_json::to_value(fetched)
+                .map_err(|error| RpcError::internal_error(error.to_string()));
+        };
+        let gateway = self.gateway().await?;
+        let asset = gateway
+            .call(
+                "profiles.get_asset",
+                json!({"name": profile, "asset": "avatar"}),
+            )
+            .await
+            .map_err(|error| gateway_failure(&error))?;
+        let (mime, blob) = asset["data"]
+            .as_str()
+            .and_then(bots::data_url)
+            .ok_or_else(|| RpcError::invalid_params(format!("{profile} has no avatar")))?;
+        serde_json::to_value(BlobResourceContents::new(blob, &params.uri).mime_type(mime))
+            .map_err(|error| RpcError::internal_error(error.to_string()))
+    }
+
     /// The protocol specification's *Files* page, § Reading a file in a browsable root
     pub(super) async fn fetch_path(&self, params: &FetchFileRequest, path: &Path) -> Reply {
         let uri = params.uri.as_str();
@@ -310,7 +357,7 @@ impl Hub {
             .filter(|file| self.inside(&file.path) && !file.binary)
             .ok_or_else(not_found)?;
         uniji_server::fetch::within(uri, file.byte_size, READ_BYTES_MAX.min(MAX_UPLOAD))?;
-        let bytes = self.read_bytes(&file.path, uri).await?;
+        let bytes = self.read_bytes(&file.path, None, uri).await?;
         let mime_type = sniff::media_type(&bytes, &file.path);
         if !sniff::is_text(&mime_type) {
             return Err(not_found());
@@ -322,15 +369,34 @@ impl Hub {
             }
             _ => Vec::new(),
         };
-        let owned = uri.to_string();
-        let preview = params.preview;
-        let mut blob = tokio::task::spawn_blocking(move || {
-            uniji_server::fetch::blob(&owned, bytes, mime_type, preview)
-        })
-        .await
-        .map_err(|error| RpcError::internal_error(error.to_string()))??;
-        set_blob_links(&mut blob, &links);
-        serde_json::to_value(blob).map_err(|error| RpcError::internal_error(error.to_string()))
+        uniji_server::fetch::linked(uri, bytes, mime_type, params.preview, &links).await
+    }
+
+    /// The bytes of a file one of the session's replies handed over, inside the root or not.
+    /// The Hermes backend page § Media in a reply
+    pub(super) async fn fetch_handed_over(&self, params: &FetchFileRequest, path: &Path) -> Reply {
+        let uri = params.uri.as_str();
+        let not_found = || RpcError::resource_not_found(uri);
+        let session = params.session_id.as_deref().ok_or_else(not_found)?;
+        let live = self.live(session).await?;
+        let linked = {
+            let transcript = live.transcript.lock().await;
+            // A prompt's links are the client's own, so only a reply's may open a host file.
+            transcript
+                .entries()
+                .iter()
+                .filter(|entry| matches!(entry.body, EntryBody::AgentMessage(_)))
+                .find_map(|entry| file_links::content_link(std::slice::from_ref(entry), uri))
+                .ok_or_else(not_found)?
+                .mime_type
+                .as_ref()
+                .map(ToString::to_string)
+        };
+        let profile = self.profile_of(session);
+        let bytes = self.read_bytes(path, profile.as_deref(), uri).await?;
+        let mime_type = media::served_type(sniff::media_type(&bytes, path), linked.as_deref())
+            .ok_or_else(not_found)?;
+        uniji_server::fetch::linked(uri, bytes, mime_type, params.preview, &[]).await
     }
 
     /// Links the open turn before it ends. the protocol specification's *File links* page, § When links are written

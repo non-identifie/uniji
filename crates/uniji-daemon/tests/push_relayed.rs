@@ -277,22 +277,24 @@ async fn hub(service: &PushService) -> (Arc<SharedState>, tempfile::TempDir) {
         vec![("stub".to_string(), brief_stub_runner("core", None))],
         QUICK,
     );
-    handle_request(
-        ClientRequest::PushRegister(PushRegisterRequest {
-            push_url: service.url.clone(),
-            send_token: "token".to_string(),
-            events: vec![
-                PushEvent::NeedsUser,
-                PushEvent::Finished,
-                PushEvent::Failed,
-                PushEvent::Lost,
-            ],
-            key: None,
-        }),
-        &state,
-    )
-    .await
-    .expect("registered");
+    state
+        .push
+        .register(
+            PushRegisterRequest {
+                push_url: service.url.clone(),
+                send_token: "token".to_string(),
+                events: vec![
+                    PushEvent::NeedsUser,
+                    PushEvent::Finished,
+                    PushEvent::Failed,
+                    PushEvent::Lost,
+                ],
+                key: None,
+            },
+            None,
+        )
+        .await
+        .expect("registered");
     (state, dir)
 }
 

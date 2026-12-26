@@ -74,7 +74,9 @@ where
     }
 }
 
-pub(crate) fn session_tools(socket: &Path, tokens: Arc<SessionTokens>) -> HttpMount {
+/// The session tools, served to whoever presents one of `tokens` and run on the daemon at
+/// `socket`.
+pub fn session_tools(socket: &Path, tokens: Arc<SessionTokens>) -> HttpMount {
     mount(
         SESSION_SERVER,
         SESSION_PATH,
@@ -170,11 +172,11 @@ mod tests {
         state
             .extensions
             .mount(vec![endpoint(&socket, tokens.clone())]);
-        let tcp = uniji_daemon::ws::bind("127.0.0.1:0".parse().expect("an address"))
+        let tcp = uniji_daemon::mcp_http::bind_beside("0.0.0.0:0".parse().expect("an address"))
             .await
             .expect("binds");
         let addr = tcp.local_addr().expect("bound");
-        tokio::spawn(uniji_daemon::ws::serve_on(tcp, state, None));
+        tokio::spawn(uniji_daemon::mcp_http::serve_on(tcp, state));
         Endpoint {
             addr,
             tokens,
@@ -226,6 +228,226 @@ mod tests {
         assert_eq!(
             opened.session, None,
             "no session id is handed out to go stale"
+        );
+    }
+
+    struct Relaying {
+        addr: SocketAddr,
+        token: String,
+        own: String,
+        others: String,
+        relayed: Arc<uniji_daemon::state::SharedState>,
+        _dir: tempfile::TempDir,
+    }
+
+    const CALLER_KEY: &str = "example.test/sessionID";
+
+    use uniji_daemon::relay_callers::ToolCaller;
+
+    /// A daemon relaying two servers whose calls name their caller as `caller` says, each
+    /// another daemon holding one session.
+    async fn serve_relaying(caller: uniji_daemon::relay_callers::ToolCaller) -> Relaying {
+        use uniji_protocol::request::ClientRequest;
+        use uniji_protocol::session::{NewSessionRequest, NewSessionResponse};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, _events) =
+            uniji_daemon::testing::harness_at(dir.path().join("sessions"), Vec::new());
+        let mut servers = Vec::new();
+        let mut sessions = Vec::new();
+        for (id, prefix) in [("oc", "o"), ("other", "p")] {
+            let runner = uniji_daemon::testing::stub_runner(
+                prefix,
+                None,
+                uniji_daemon::proxy::TraceLog::new(),
+                Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            );
+            let (relayed, _events) =
+                uniji_daemon::testing::harness(vec![(format!("{id}-agent"), runner)]);
+            let created = uniji_daemon::ipc::handle_request(
+                ClientRequest::NewSession(NewSessionRequest {
+                    cwd: Some(dir.path().to_path_buf()),
+                    ..NewSessionRequest::default()
+                }),
+                &relayed,
+            )
+            .await
+            .expect("starts");
+            let created: NewSessionResponse = serde_json::from_value(created).expect("decodes");
+            sessions.push(created.session_id.to_string());
+            servers.push((id, Some(caller), relayed));
+        }
+        let file = dir.path().join("relay-tokens.json");
+        uniji_daemon::testing::relay_daemons(&state, &servers, &file);
+        let tokens: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(&file).expect("kept")).expect("a token map");
+
+        let socket = dir.path().join("uniji.sock");
+        let unix = uniji_daemon::ipc::bind(&socket).expect("binds");
+        tokio::spawn(uniji_daemon::ipc::serve_on(unix, state.clone()));
+        let held = state.extensions.session_tokens().clone();
+        state.extensions.mount(vec![session_tools(&socket, held)]);
+        let tcp = uniji_daemon::mcp_http::bind_beside("127.0.0.1:0".parse().expect("an address"))
+            .await
+            .expect("binds");
+        let addr = tcp.local_addr().expect("bound");
+        tokio::spawn(uniji_daemon::mcp_http::serve_on(tcp, state));
+        Relaying {
+            addr,
+            token: tokens["oc"].clone(),
+            own: sessions[0].clone(),
+            others: sessions[1].clone(),
+            relayed: Arc::clone(&servers[0].2),
+            _dir: dir,
+        }
+    }
+
+    fn tools_call(tool: &str, arguments: &serde_json::Value, caller: Option<&str>) -> String {
+        let mut params = serde_json::json!({"name": tool, "arguments": arguments});
+        if let Some(caller) = caller {
+            params["_meta"] = serde_json::json!({ CALLER_KEY: caller });
+        }
+        serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": params})
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_relayed_server_s_agents_reach_every_session_tool_with_its_token() {
+        let relaying = serve_relaying(ToolCaller::Named(CALLER_KEY)).await;
+
+        let listed = tokio::time::timeout(
+            WITHIN,
+            post_to_the_end(relaying.addr, &relaying.token, None, LIST_TOOLS),
+        )
+        .await
+        .expect("answered");
+        for tool in [
+            "start_session",
+            "rename_session",
+            "fork_session",
+            "send_message",
+            "list_sessions",
+            "close_session",
+            "request_attention",
+            "archive_session",
+            "attach_file",
+        ] {
+            assert!(
+                listed.contains(&format!(r#""name":"{tool}""#)),
+                "{tool} is served: {listed}"
+            );
+        }
+        assert_eq!(
+            post(relaying.addr, Some("not-the-server-s"), None, LIST_TOOLS)
+                .await
+                .status,
+            401
+        );
+    }
+
+    #[tokio::test]
+    async fn a_relayed_call_runs_as_the_session_it_names_and_only_its_own() {
+        let relaying = serve_relaying(ToolCaller::Named(CALLER_KEY)).await;
+        let rename = |caller| {
+            tools_call(
+                "rename_session",
+                &serde_json::json!({"title": "Named by its agent"}),
+                caller,
+            )
+        };
+
+        let answer = tokio::time::timeout(
+            WITHIN,
+            post_to_the_end(
+                relaying.addr,
+                &relaying.token,
+                None,
+                &rename(Some(&relaying.own)),
+            ),
+        )
+        .await
+        .expect("answered");
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        let listed = uniji_daemon::ipc::handle_request(
+            uniji_protocol::request::ClientRequest::ListSessions(
+                uniji_protocol::session::ListSessionsRequest::default(),
+            ),
+            &relaying.relayed,
+        )
+        .await
+        .expect("lists");
+        assert!(
+            listed.to_string().contains("Named by its agent"),
+            "the session the call named is renamed: {listed}"
+        );
+
+        for (caller, refusal) in [
+            (Some(relaying.others.as_str()), "is not a session of oc"),
+            (None, "names no session of oc"),
+        ] {
+            let answer = tokio::time::timeout(
+                WITHIN,
+                post_to_the_end(relaying.addr, &relaying.token, None, &rename(caller)),
+            )
+            .await
+            .expect("answered");
+            assert!(
+                answer.contains(r#""error""#) && answer.contains(refusal),
+                "{caller:?} is refused: {answer}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_naming_its_session_runs_as_it_and_one_naming_none_as_its_server() {
+        let relaying = serve_relaying(ToolCaller::Optional(CALLER_KEY)).await;
+        let (addr, token) = (relaying.addr, relaying.token.clone());
+        let answered = |body: String| {
+            let token = token.clone();
+            async move {
+                tokio::time::timeout(WITHIN, post_to_the_end(addr, &token, None, &body))
+                    .await
+                    .expect("answered")
+            }
+        };
+        let rename = |caller| {
+            tools_call(
+                "rename_session",
+                &serde_json::json!({"title": "Named through the plugin"}),
+                caller,
+            )
+        };
+
+        let answer = answered(rename(Some(&relaying.own))).await;
+        assert!(!answer.contains(r#""isError":true"#), "{answer}");
+        let listed = uniji_daemon::ipc::handle_request(
+            uniji_protocol::request::ClientRequest::ListSessions(
+                uniji_protocol::session::ListSessionsRequest::default(),
+            ),
+            &relaying.relayed,
+        )
+        .await
+        .expect("lists");
+        assert!(
+            listed.to_string().contains("Named through the plugin"),
+            "the session the call named is renamed: {listed}"
+        );
+
+        let answer = answered(rename(Some(&relaying.others))).await;
+        assert!(
+            answer.contains(r#""error""#) && answer.contains("is not a session of oc"),
+            "a session of another server is refused: {answer}"
+        );
+
+        let answer = answered(rename(None)).await;
+        assert!(
+            answer.contains("calls name none"),
+            "a call naming no session acts as none: {answer}"
+        );
+        let answer = answered(tools_call("list_sessions", &serde_json::json!({}), None)).await;
+        assert!(
+            answer.contains(&relaying.own) && !answer.contains(r#""isError":true"#),
+            "the tools that need no caller answer without one: {answer}"
         );
     }
 

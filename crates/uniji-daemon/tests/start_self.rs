@@ -255,7 +255,11 @@ async fn a_titled_start_is_published_with_its_title_and_keeps_it_as_a_persons() 
             _ => None,
         });
     let hooked = std::iter::from_fn(|| hooks.try_recv().ok()).find_map(|hook| match hook {
-        Lifecycle::SessionCreated { session } if session.id == child => Some(session.title),
+        Lifecycle::SessionStarted(started)
+            if started.envelope.session_id.as_deref() == Some(child.as_str()) =>
+        {
+            started.session.map(|session| session.title)
+        }
         _ => None,
     });
     assert_eq!(changed.as_deref(), Some("Review the parser"));

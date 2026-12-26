@@ -12,6 +12,7 @@ use uniji_cli::adapter::upgrade::{outdated, upgrade};
 use uniji_cli::adapter::{AdapterContext, REGISTRY_URL};
 use uniji_config::{Instance, UserConfig};
 use uniji_daemon::probe::Answer;
+use uniji_protocol::daemon::ReloadAgentsResponse;
 
 use crate::adapter::{sha, tar_gz};
 
@@ -153,14 +154,15 @@ impl Setup {
         let reload = || {
             *self.reloads.lock().expect("lock") += 1;
             match self.daemon {
-                Daemon::Running => Ok(Some(
-                    UserConfig::load_from(&self.config())
+                Daemon::Running => Ok(Some(ReloadAgentsResponse {
+                    changed: UserConfig::load_from(&self.config())
                         .expect("loads")
                         .adapters
                         .into_keys()
                         .collect(),
-                )),
-                Daemon::Overridden => Ok(Some(Vec::new())),
+                    ..ReloadAgentsResponse::default()
+                })),
+                Daemon::Overridden => Ok(Some(ReloadAgentsResponse::default())),
                 Daemon::Stopped => Ok(None),
                 Daemon::Refusing(message) => Err(anyhow!(message)),
             }
@@ -173,6 +175,7 @@ impl Setup {
             on_path: &|program| Some(PathBuf::from(program)),
             check: &check,
             reload: &reload,
+            install_hooks: &|_| Ok(None),
         })
     }
 

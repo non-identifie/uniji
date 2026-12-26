@@ -687,6 +687,68 @@ fn sockets_left(home: &Path) -> Vec<PathBuf> {
         .expect("the hosts directory reads")
 }
 
+struct Daemon(std::process::Child);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        crate::support::stop(&mut self.0);
+    }
+}
+
+fn start_daemon(home: &Path, agent: &str) -> Daemon {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_uniji"));
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("UNIJI_") {
+            command.env_remove(&name);
+        }
+    }
+    let daemon = command
+        .args(["daemon", "--agent", agent, "--data-dir"])
+        .arg(home.join(".uniji"))
+        .current_dir(home)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("the daemon starts");
+    Daemon(daemon)
+}
+
+#[test]
+fn a_daemon_listens_past_an_agent_that_never_answered_initialize() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let hosts = home.path().join(".uniji/hosts");
+    std::fs::create_dir_all(&hosts).expect("the hosts dir");
+    let socket = hosts.join("stub.1.sock");
+    let launched = Command::new(env!("CARGO_BIN_EXE_uniji"))
+        .args(["agent-host", "launch", "--socket"])
+        .arg(&socket)
+        .arg("--log")
+        .arg(hosts.join("stub.1.log"))
+        .args(["--idle-timeout", "60", "--", "tail", "-f", "/dev/null"])
+        .env("UNIJI_ADAPTER", "stub")
+        .env("UNIJI_GENERATION", "1")
+        .output()
+        .expect("the binary runs");
+    assert!(launched.status.success(), "{launched:?}");
+    let host = read_pid(&hosts.join("stub.1.sock.pid"));
+
+    let started = Instant::now();
+    let _daemon = start_daemon(home.path(), "stub=tail -f /dev/null");
+    let listening = home.path().join(".uniji/uniji.sock");
+    while UnixStream::connect(&listening).is_err() {
+        if started.elapsed() > Duration::from_secs(20) {
+            stop(home.path(), None);
+            panic!("the daemon never listened");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    wait_until("the stuck agent's host to exit", || !alive(host));
+    assert!(!socket.exists());
+}
+
 #[test]
 fn stop_leaves_no_host_running() {
     let home = tempfile::tempdir().expect("tempdir");

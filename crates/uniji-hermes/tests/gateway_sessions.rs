@@ -5,14 +5,12 @@ use crate::common;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use uniji_hermes::Hub;
 use uniji_hermes::testing::FakeHermes;
-use uniji_hermes::{Hub, Login};
 use uniji_protocol::prompt::{PromptRequest, PromptRequestExt};
-use uniji_protocol::session::OpenSessionRequest;
 use uniji_server::backend::Withdrawal;
-use uniji_server::snapshot::SnapshotHold;
 
-use common::{PASSWORD, TAPE, USERNAME, call, handshaken, until_turn_end};
+use common::{PASSWORD, TAPE, USERNAME, call, connected_on, handshaken, until_turn_end};
 
 const TELEGRAM: &str = "20261110_080000_tg0001";
 const WHATSAPP: &str = "20261110_080100_wa0002";
@@ -55,15 +53,7 @@ fn gateway_rows() -> Vec<Value> {
 
 async fn connected_with(extra: &[Value]) -> (FakeHermes, Arc<Hub>) {
     let fake = FakeHermes::start(USERNAME, PASSWORD).await;
-    fake.play(&tape_with_rows(extra));
-    let hub = Hub::connect(Login {
-        url: fake.url(),
-        username: USERNAME.into(),
-        password: PASSWORD.into(),
-    })
-    .await
-    .expect("connects");
-    (fake, hub)
+    connected_on(fake, &tape_with_rows(extra)).await
 }
 
 #[tokio::test]
@@ -100,15 +90,7 @@ async fn telegram_and_whatsapp_sessions_are_listed_beside_a_cli_one_and_a_cron_r
 #[tokio::test]
 async fn a_prompt_to_a_telegram_session_runs_on_the_dashboards_runtime_and_streams_back() {
     let (fake, hub) = connected_with(&gateway_rows()).await;
-    hub.open_session(
-        OpenSessionRequest {
-            session_id: TELEGRAM.into(),
-            limit: None,
-        },
-        &SnapshotHold::none(),
-    )
-    .await
-    .expect("opens");
+    common::open(&hub, TELEGRAM).await.expect("opens");
     let mut events = hub.events();
 
     hub.prompt(

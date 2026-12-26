@@ -29,6 +29,9 @@ fn kinds() -> Vec<ServerKind> {
         login: Some(login),
         translator_dir: None,
         keys: &[],
+        session_tools: None,
+        recognise: None,
+        relayed_by_default: false,
     };
     let relayed = ServerKind {
         read_address: Some(|_, address| {
@@ -62,12 +65,15 @@ fn kinds() -> Vec<ServerKind> {
                 ..Credential::default()
             })
         }),
-        kind("keyed", |asking| {
-            Ok(Credential {
-                token: Some(asking.required("keyed token")?),
-                ..Credential::default()
+        ServerKind {
+            relayed_by_default: true,
+            ..kind("keyed", |asking| {
+                Ok(Credential {
+                    token: Some(asking.required("keyed token")?),
+                    ..Credential::default()
+                })
             })
-        }),
+        },
         kind("other", |asking| {
             Ok(Credential {
                 password: Some(asking.ask("other password (empty for none)")?)
@@ -86,6 +92,7 @@ struct Machine {
     credentials: CredentialStore,
     secrets: SecretStore,
     translator: Translator,
+    relays_by_default: bool,
 }
 
 impl Machine {
@@ -97,6 +104,7 @@ impl Machine {
         let translator = Translator {
             program: dir.path().join("bin").join("uniji-translator"),
             data_dir: dir.path().join("data"),
+            open_within: None,
         };
         Self {
             _dir: dir,
@@ -104,7 +112,22 @@ impl Machine {
             credentials,
             secrets: SecretStore::at(dir_secrets),
             translator,
+            relays_by_default: false,
         }
+    }
+
+    /// A machine in the default instance, which relays `keyed` servers unasked.
+    fn default_instance() -> Self {
+        Self {
+            relays_by_default: true,
+            ..Self::new()
+        }
+    }
+
+    fn settled(&self) -> UserConfig {
+        let mut config = self.config();
+        config.relay_by_default(|kind| self.relays_by_default && kind.as_str() == "keyed");
+        config
     }
 
     fn config(&self) -> UserConfig {
@@ -126,6 +149,7 @@ impl Machine {
                 device_name: "laptop",
                 ssh: &NoSsh,
                 kinds: &kinds(),
+                relays_by_default: self.relays_by_default,
             },
             &mut out,
         )?;
@@ -136,10 +160,39 @@ impl Machine {
         self.add_with(request, &NoPairing, answer)
     }
 
+    /// Adds under the AHP kind, answering each prompt from `answers` by the words it holds.
+    fn add_ahp(&self, request: AddRequest, answers: &[(&str, &str)]) -> Result<String> {
+        let ask = |what: &str| {
+            answers
+                .iter()
+                .find(|(asked, _)| what.contains(asked))
+                .map(|(_, answer)| (*answer).to_string())
+                .ok_or_else(|| anyhow::anyhow!("unexpected prompt: {what}"))
+        };
+        let mut out = Vec::new();
+        backend::add(
+            request,
+            &AddContext {
+                config_path: &self.config,
+                credentials: &self.credentials,
+                secrets: &self.secrets,
+                pairing: &NoPairing,
+                translator: &self.translator,
+                ask: &ask,
+                device_name: "laptop",
+                ssh: &NoSsh,
+                kinds: &[ServerKind::ahp()],
+                relays_by_default: self.relays_by_default,
+            },
+            &mut out,
+        )?;
+        Ok(String::from_utf8(out).expect("utf-8"))
+    }
+
     fn list(&self, json: bool) -> String {
         let mut out = Vec::new();
         backend::list(
-            &self.config(),
+            &self.settled(),
             &self.credentials,
             &self.secrets,
             json,
@@ -207,6 +260,7 @@ impl Machine {
                 device_name: "laptop",
                 ssh: host,
                 kinds: &kinds(),
+                relays_by_default: false,
             },
             &mut out,
         )?;
@@ -730,6 +784,7 @@ fn remove_deletes_the_table_and_credential_and_says_the_device_stays_paired() {
         &machine.config,
         &machine.credentials,
         &machine.secrets,
+        &|_| {},
         &mut out,
     )
     .expect("removes");
@@ -745,6 +800,7 @@ fn remove_deletes_the_table_and_credential_and_says_the_device_stays_paired() {
         &machine.config,
         &machine.credentials,
         &machine.secrets,
+        &|_| {},
         &mut Vec::new(),
     )
     .expect_err("gone");
@@ -857,6 +913,22 @@ fn a_locally_refused_add_makes_no_request() {
     assert_eq!(pairing.0.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
+#[test]
+fn a_link_to_a_plain_host_over_ws_spends_no_code() {
+    let machine = Machine::new();
+    let pairing = CountingPairing(std::sync::atomic::AtomicUsize::new(0));
+    let text = pairing_link("ws://work:8450", Secret::Code("ABCD234567"), None);
+
+    let refused = machine
+        .add_with(link(&text), &pairing, "")
+        .expect_err("a cleartext trade is refused");
+
+    assert!(format!("{refused:#}").contains("cleartext"), "{refused:#}");
+    assert_eq!(pairing.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(!machine.config.exists());
+    assert!(!machine.credentials.path().exists());
+}
+
 fn declare(machine: &Machine, source: &str) {
     std::fs::create_dir_all(machine.config.parent().expect("dir")).expect("dir");
     std::fs::write(&machine.config, source).expect("writes");
@@ -966,6 +1038,7 @@ fn an_edit_made_while_the_password_is_asked_survives() {
             device_name: "laptop",
             ssh: &NoSsh,
             kinds: &kinds(),
+            relays_by_default: false,
         },
         &mut Vec::new(),
     )
@@ -1001,6 +1074,7 @@ fn an_id_beside_a_declared_backend_is_refused_before_any_prompt() {
             device_name: "laptop",
             ssh: &NoSsh,
             kinds: &kinds(),
+            relays_by_default: false,
         },
         &mut Vec::new(),
     )
@@ -1045,6 +1119,7 @@ fn an_address_edited_while_the_password_is_asked_leaves_the_credential_as_it_was
             device_name: "laptop",
             ssh: &NoSsh,
             kinds: &kinds(),
+            relays_by_default: false,
         },
         &mut Vec::new(),
     )
@@ -1189,6 +1264,7 @@ fn the_public_build_refuses_a_kind_it_leaves_out_before_any_prompt() {
                 device_name: "laptop",
                 ssh: &NoSsh,
                 kinds: &[ServerKind::uniji(), ServerKind::ssh()],
+                relays_by_default: false,
             },
             &mut Vec::new(),
         )
@@ -1218,7 +1294,7 @@ fn the_public_build_refuses_a_kind_it_leaves_out_before_any_prompt() {
 
 fn relaying(source: &str) -> AddRequest {
     AddRequest {
-        relay: true,
+        relay: Some(true),
         ..link(source)
     }
 }
@@ -1234,7 +1310,7 @@ fn a_relayed_server_keeps_its_credential_in_the_daemons_secrets_alone() {
         .expect("adds");
     assert!(said.contains("relayed by the daemon"), "{said}");
     assert!(!said.contains("a-token"), "{said}");
-    assert!(machine.config().backends["desk"].relay);
+    assert!(machine.config().backends["desk"].relays());
     assert_eq!(
         machine.secrets.servers().expect("reads")["desk"]
             .token
@@ -1269,7 +1345,7 @@ fn relaying_a_declared_server_moves_its_credential_without_asking_again() {
     assert_eq!(machine.credentials.get("desk").expect("reads"), None);
     let written = std::fs::read_to_string(&machine.config).expect("reads");
     assert!(written.starts_with("# mine\n"), "{written}");
-    assert!(machine.config().backends["desk"].relay);
+    assert!(machine.config().backends["desk"].relays());
 }
 
 #[test]
@@ -1302,7 +1378,7 @@ fn a_relayed_server_added_again_stays_relayed_and_takes_the_new_credential() {
         "old",
     );
     add(link("desk"), "new");
-    assert!(machine.config().backends["desk"].relay);
+    assert!(machine.config().backends["desk"].relays());
     assert_eq!(
         machine.secrets.servers().expect("reads")["desk"]
             .token
@@ -1313,17 +1389,145 @@ fn a_relayed_server_added_again_stays_relayed_and_takes_the_new_credential() {
 }
 
 #[test]
+fn the_default_instance_relays_a_server_unasked_and_writes_no_relay_key() {
+    let machine = Machine::default_instance();
+    let said = machine
+        .add(link("uniji://server/add?kind=keyed&address=desk"), "t")
+        .expect("adds");
+    assert!(said.contains("relayed by the daemon"), "{said}");
+    assert_eq!(machine.config().backends["desk"].relay, None);
+    assert!(machine.settled().backends["desk"].relays());
+    assert_eq!(
+        machine.secrets.servers().expect("reads")["desk"]
+            .token
+            .as_deref(),
+        Some("t")
+    );
+    assert!(!machine.credentials.path().exists());
+}
+
+#[test]
+fn no_relay_writes_relay_false_and_keeps_the_credential_for_clients() {
+    let machine = Machine::default_instance();
+    let request = AddRequest {
+        relay: Some(false),
+        ..link("uniji://server/add?kind=keyed&address=desk")
+    };
+    machine.add(request, "t").expect("adds");
+    assert_eq!(machine.config().backends["desk"].relay, Some(false));
+    assert_eq!(
+        machine
+            .credentials
+            .get("desk")
+            .expect("reads")
+            .and_then(|held| held.token),
+        Some("t".into())
+    );
+    assert!(!machine.secrets.path().exists());
+}
+
+#[test]
+fn no_relay_on_a_relayed_server_moves_its_credential_back_without_asking() {
+    let machine = Machine::default_instance();
+    machine
+        .add(link("uniji://server/add?kind=keyed&address=desk"), "t")
+        .expect("adds");
+    let request = AddRequest {
+        relay: Some(false),
+        ..link("desk")
+    };
+    machine.add(request, "").expect("adds");
+    assert_eq!(machine.config().backends["desk"].relay, Some(false));
+    assert_eq!(
+        machine
+            .credentials
+            .get("desk")
+            .expect("reads")
+            .and_then(|held| held.token),
+        Some("t".into())
+    );
+    assert!(machine.secrets.servers().expect("reads").is_empty());
+}
+
+#[test]
+fn another_instance_relays_only_a_server_marked_relay() {
+    let machine = Machine::new();
+    machine
+        .add(link("uniji://server/add?kind=keyed&address=desk"), "t")
+        .expect("adds");
+    assert!(!machine.settled().backends["desk"].relays());
+    assert!(machine.credentials.get("desk").expect("reads").is_some());
+    machine
+        .add(relaying("uniji://server/add?kind=keyed&address=attic"), "t")
+        .expect("adds");
+    assert!(machine.settled().backends["attic"].relays());
+    assert!(
+        machine
+            .secrets
+            .servers()
+            .expect("reads")
+            .contains_key("attic")
+    );
+}
+
+#[test]
+fn a_server_added_before_relaying_was_the_default_says_how_to_move_its_credential() {
+    let machine = Machine::default_instance();
+    declare(
+        &machine,
+        "[servers.desk]\nkind = \"keyed\"\naddress = \"desk\"\n",
+    );
+    let held = Credential {
+        token: Some("t".into()),
+        ..Credential::default()
+    };
+    machine.credentials.set("desk", held.clone()).expect("sets");
+    let listed = machine.list(false);
+    assert!(
+        listed.contains("desk: its credential is kept for clients, not the daemon: `uniji server add desk` moves it"),
+        "{listed}"
+    );
+    machine.add(link("desk"), "not asked for").expect("adds");
+    assert_eq!(machine.secrets.servers().expect("reads")["desk"], held);
+    assert_eq!(machine.credentials.get("desk").expect("reads"), None);
+    assert!(!machine.list(false).contains("moves it"));
+}
+
+#[test]
 fn a_kind_the_daemon_cannot_relay_is_refused_before_anything_is_written() {
     let machine = Machine::new();
     let err = machine
-        .add(
-            relaying("uniji://server/add?kind=uniji&address=wss%3A%2F%2Fdesk&token=t"),
-            "",
-        )
+        .add(relaying("ssh://me@box"), "")
         .expect_err("refused");
     assert!(format!("{err:#}").contains("does not relay"), "{err:#}");
     assert!(!machine.config.exists());
     assert!(!machine.secrets.path().exists());
+}
+
+#[test]
+fn a_daemon_relayed_from_its_pairing_code_keeps_its_device_token_in_the_daemons_secrets() {
+    let machine = Machine::new();
+    let pairing = CountingPairing(std::sync::atomic::AtomicUsize::new(0));
+    let text = pairing_link(
+        "wss://desk.example.ts.net",
+        Secret::Code("ABCD234567"),
+        None,
+    );
+
+    let said = machine
+        .add_with(relaying(&text), &pairing, "")
+        .expect("adds");
+
+    assert_eq!(pairing.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(said.contains("relayed by the daemon"), "{said}");
+    assert!(machine.config().backends["desk"].is_relayed());
+    assert_eq!(
+        machine.secrets.servers().expect("reads")["desk"]
+            .token
+            .as_deref(),
+        Some("minted")
+    );
+    assert!(!machine.credentials.path().exists());
 }
 
 #[test]
@@ -1339,6 +1543,7 @@ fn removing_a_relayed_server_drops_its_credential_and_keeps_named_secrets() {
         &machine.config,
         &machine.credentials,
         &machine.secrets,
+        &|_| {},
         &mut said,
     )
     .expect("removes");
@@ -1381,4 +1586,161 @@ fn a_command_given_for_a_server_that_is_not_ssh_is_refused() {
         std::fs::read_to_string(&machine.config).expect("reads"),
         written
     );
+}
+
+#[test]
+fn an_ahp_server_keeps_the_hosts_token_and_the_agents_sign_in_in_its_credential() {
+    let machine = Machine::new();
+    let request = AddRequest {
+        kind: Some(BackendKind::named("ahp")),
+        address: Some("ws://desk:8765".into()),
+        ..AddRequest::default()
+    };
+
+    machine
+        .add_ahp(
+            request,
+            &[
+                ("host token", "host-secret"),
+                ("agents' sign-in", "ghp_agent"),
+            ],
+        )
+        .expect("adds");
+
+    let kept = machine
+        .credentials
+        .get("desk")
+        .expect("reads")
+        .expect("kept");
+    assert_eq!(kept.token.as_deref(), Some("host-secret"));
+    assert_eq!(kept.field("resource-token"), Some("ghp_agent"));
+    let written = std::fs::read_to_string(&machine.config).expect("reads");
+    assert!(!written.contains("ghp_agent"), "{written}");
+}
+
+const AHP_ADDRESS: &str = "ws%3A%2F%2Fdesk%3A8765";
+
+fn prompted_ahp(machine: &Machine, host_token: &str, agent_token: &str) {
+    let request = AddRequest {
+        kind: Some(BackendKind::named("ahp")),
+        address: Some("ws://desk:8765".into()),
+        ..AddRequest::default()
+    };
+    machine
+        .add_ahp(
+            request,
+            &[("host token", host_token), ("agents' sign-in", agent_token)],
+        )
+        .expect("adds");
+}
+
+#[test]
+fn an_ahp_link_carries_no_agent_token() {
+    let machine = Machine::new();
+
+    machine
+        .add_ahp(
+            link(&format!(
+                "uniji://server/add?kind=ahp&address={AHP_ADDRESS}&token=t&resource-token=ghp_agent"
+            )),
+            &[],
+        )
+        .expect("adds");
+
+    let kept = machine
+        .credentials
+        .get("desk")
+        .expect("reads")
+        .expect("kept");
+    assert_eq!(kept.token.as_deref(), Some("t"));
+    assert_eq!(kept.field("resource-token"), None);
+}
+
+#[test]
+fn an_ahp_server_declared_again_keeps_the_sign_in_it_holds() {
+    let machine = Machine::new();
+    prompted_ahp(&machine, "t", "ghp_agent");
+
+    machine
+        .add_ahp(link("desk"), &[])
+        .expect("kept without a prompt");
+
+    let kept = machine
+        .credentials
+        .get("desk")
+        .expect("reads")
+        .expect("kept");
+    assert_eq!(kept.token.as_deref(), Some("t"));
+    assert_eq!(kept.field("resource-token"), Some("ghp_agent"));
+}
+
+#[test]
+fn an_ahp_link_rotating_the_host_token_keeps_the_agent_token_the_server_holds() {
+    let machine = Machine::new();
+    prompted_ahp(&machine, "t1", "ghp_1");
+
+    machine
+        .add_ahp(
+            link(&format!(
+                "uniji://server/add?kind=ahp&address={AHP_ADDRESS}&token=t2&resource-token=ghp_2"
+            )),
+            &[],
+        )
+        .expect("rotates the host's token");
+
+    let kept = machine
+        .credentials
+        .get("desk")
+        .expect("reads")
+        .expect("kept");
+    assert_eq!(kept.token.as_deref(), Some("t2"));
+    assert_eq!(kept.field("resource-token"), Some("ghp_1"));
+}
+
+#[test]
+fn an_ahp_host_that_prints_no_token_still_takes_a_sign_in() {
+    let machine = Machine::new();
+    let request = AddRequest {
+        kind: Some(BackendKind::named("ahp")),
+        address: Some("ws://desk:8765".into()),
+        ..AddRequest::default()
+    };
+
+    machine
+        .add_ahp(
+            request,
+            &[("host token", ""), ("agents' sign-in", "ghp_agent")],
+        )
+        .expect("adds");
+
+    let kept = machine
+        .credentials
+        .get("desk")
+        .expect("reads")
+        .expect("kept");
+    assert_eq!(kept.token, None);
+    assert_eq!(kept.field("resource-token"), Some("ghp_agent"));
+}
+
+#[test]
+fn an_ahp_link_with_only_an_agent_token_changes_nothing_the_server_holds() {
+    let machine = Machine::new();
+    prompted_ahp(&machine, "t1", "ghp_1");
+
+    machine
+        .add_ahp(
+            link(&format!(
+                "uniji://server/add?kind=ahp&address={AHP_ADDRESS}&resource-token=ghp_2"
+            )),
+            &[],
+        )
+        .expect("kept without a prompt");
+
+    let kept = machine
+        .credentials
+        .get("desk")
+        .expect("reads")
+        .expect("kept");
+    assert_eq!(kept.token.as_deref(), Some("t1"));
+    assert_eq!(kept.field("resource-token"), Some("ghp_1"));
 }

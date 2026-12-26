@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
+use serde::Deserialize as _;
 use serde_json::Value;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
@@ -51,7 +52,7 @@ use uniji_protocol::sequence::{Seq, SeqMeta, SubscribeRequest, Topic};
 use uniji_protocol::session::{
     ListSessionsRequest, ListSessionsRequestExt as _, ListSessionsResponse, OpenSessionRequest,
     ResumeSessionRequest, SessionArchiveFilter, SessionChangedNotification,
-    SessionDeletedNotification, SessionId, SessionInfo,
+    SessionDeletedNotification, SessionId, SessionInfo, SessionListResponseMeta,
 };
 use uniji_protocol::session_options::SessionConfigOption;
 use uniji_protocol::update::SessionUpdateNotification;
@@ -63,9 +64,14 @@ use crate::questions::{self, Questions};
 use crate::transcript::Transcript;
 use crate::{DaemonWriter, Refused, stamp::stamp_of};
 
+mod changes;
+mod exchange;
 mod relayed;
 
+pub use changes::Changes;
+use exchange::{Link, answer_from};
 pub use relayed::Missing;
+pub(crate) use relayed::Reaching;
 use relayed::relayed_by;
 
 /// A backend's name, as `[servers]` declares it.
@@ -166,6 +172,8 @@ pub struct Refusal {
     pub message: String,
     /// The error's `data.reason`.
     pub reason: Option<String>,
+    /// The error's `data.confirm`: what a person's confirmation sends back.
+    pub confirm: Option<String>,
 }
 
 impl fmt::Display for Refusal {
@@ -332,13 +340,28 @@ impl Open {
     }
 }
 
-fn read_options(result: &Value) -> Vec<SessionConfigOption> {
-    let Some(sent) = result.get("configOptions").and_then(Value::as_array) else {
-        return Vec::new();
+/// The `configOptions` `result` carries, or `None` when it carries no array of them. One that
+/// does not decode is logged and left out.
+fn read_options(
+    backend: &BackendId,
+    session: &str,
+    result: &Value,
+) -> Option<Vec<SessionConfigOption>> {
+    let sent = result.get("configOptions")?.as_array()?;
+    let read = |option: &Value| {
+        SessionConfigOption::deserialize(option)
+            .inspect_err(|error| {
+                tracing::warn!(
+                    %backend,
+                    session,
+                    option = option["configId"].as_str(),
+                    kind = ?error.classify(),
+                    "left out a config option that does not decode"
+                );
+            })
+            .ok()
     };
-    sent.iter()
-        .filter_map(|option| serde_json::from_value(option.clone()).ok())
-        .collect()
+    Some(sent.iter().filter_map(read).collect())
 }
 
 #[derive(Debug)]
@@ -361,6 +384,8 @@ struct Backend {
     rows: Vec<SessionInfo>,
     /// The link went down since `rows` were listed, so they are what was last known.
     stale: bool,
+    /// `rows` came from a partial list, and the whole one is asked for.
+    rereading: bool,
     accounts: Vec<Heard>,
     waiting: HashMap<RequestId, oneshot::Sender<ResponsePayload>>,
     /// The `session/set_config_option` requests waiting, by the session each names.
@@ -435,7 +460,7 @@ impl Backend {
     /// Takes a new link's handshake. An account held from the last link stays until
     /// this one lists its own.
     fn relinked(&mut self, initialized: InitializeResponse) {
-        (self.relayed, self.relayed_agents) = relayed_by(&initialized);
+        (self.relayed, self.relayed_agents) = relayed_by(&initialized.capabilities);
         self.initialized = Some(initialized);
         self.link = LinkState::Live;
         self.active = ActiveSessions::default();
@@ -443,18 +468,6 @@ impl Backend {
 
     fn listed(&mut self, rows: &[SessionInfo]) {
         self.rows = rows.to_vec();
-        self.listing = Listing::Loaded;
-        self.stale = false;
-    }
-
-    /// The protocol's *Session setup* page, § Applying a result: a partial one.
-    fn listed_in_part(&mut self, rows: &[SessionInfo]) {
-        for row in rows {
-            match self.rows.iter_mut().find(|held| held.id == row.id) {
-                Some(held) => *held = row.clone(),
-                None => self.rows.push(row.clone()),
-            }
-        }
         self.listing = Listing::Loaded;
         self.stale = false;
     }
@@ -498,7 +511,8 @@ impl Backend {
                 }
                 if let ResponsePayload::Result(result) = payload {
                     open.asks = Asks::opened(&open.session, result, &transcript);
-                    open.options = read_options(result);
+                    open.options =
+                        read_options(&self.id, &open.session, result).unwrap_or_default();
                     open.options_seq = transcript.seq();
                     if let Some((seq, options)) = open.early_options.take()
                         && seq.is_none_or(|seq| seq > open.options_seq)
@@ -606,7 +620,9 @@ impl Backend {
             .meta
             .and_then(|meta| meta.seq)
             .map(|sequenced| sequenced.seq);
-        let options = read_options(&update.update);
+        let Some(options) = read_options(&self.id, &update.session_id, &update.update) else {
+            return false;
+        };
         self.fold_options(&update.session_id, seq, options)
     }
 
@@ -815,8 +831,10 @@ impl Merge {
                     ),
                     Err(dial) => (None, LinkState::Connecting, None, Lines::Dialled(dial)),
                 };
-                let (relayed, relayed_agents) =
-                    initialized.as_ref().map(relayed_by).unwrap_or_default();
+                let (relayed, relayed_agents) = initialized
+                    .as_ref()
+                    .map(|held| relayed_by(&held.capabilities))
+                    .unwrap_or_default();
                 let backend = Backend {
                     id,
                     initialized,
@@ -826,6 +844,7 @@ impl Merge {
                     link,
                     rows: Vec::new(),
                     stale: false,
+                    rereading: false,
                     accounts: Vec::new(),
                     waiting: HashMap::new(),
                     option_sets: HashMap::new(),
@@ -874,8 +893,8 @@ impl Merge {
         listed(&self.lock().iter().collect::<Vec<_>>())
     }
 
-    /// [`Self::list`] as `backend` alone would read: its rows, loading until
-    /// it has answered and failed once it has.
+    /// [`Self::list`] as `backend` alone would read: loading until it has
+    /// answered, then its rows or why it could not list them.
     pub fn list_on(&self, backend: &BackendId) -> ListState {
         let backends = self.lock();
         listed(
@@ -884,6 +903,13 @@ impl Merge {
                 .filter(|held| held.id == *backend)
                 .collect::<Vec<_>>(),
         )
+    }
+
+    /// Whether `backend`'s rows are a partial list's, while the whole one is asked for once.
+    pub fn is_rereading(&self, backend: &BackendId) -> bool {
+        self.lock()
+            .iter()
+            .any(|held| held.id == *backend && held.rereading)
     }
 
     /// The session holding `id`, the first declared backend's where two hold it.
@@ -987,6 +1013,24 @@ impl Merge {
         backend: &BackendId,
         request: ClientRequest,
     ) -> impl Future<Output = Result<Value>> + Send + 'static {
+        let sent = self.send(backend, request);
+        async move { sent.await?.await }
+    }
+
+    /// Sends `request` as [`Self::request`] does, resolving once it is written, to a future of
+    /// its answer.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::request`]: the first future fails when the request was not written, the
+    /// second when it was refused or never answered.
+    pub fn send(
+        &self,
+        backend: &BackendId,
+        request: ClientRequest,
+    ) -> impl Future<Output = Result<impl Future<Output = Result<Value>> + Send + 'static>>
+    + Send
+    + 'static {
         let held = self.lock().iter().position(|held| held.id == *backend);
         let writer = held.and_then(|at| self.writers.get(at)).cloned();
         let shared = Arc::clone(&self.backends);
@@ -1007,7 +1051,8 @@ impl Merge {
                 let resume = ResumeSessionRequest::of(session);
                 link.exchange(ClientRequest::Resume(resume)).await?;
             }
-            link.exchange(request).await
+            let answered = link.send(request).await?;
+            Ok(async move { answer_from(&backend, answered).await })
         }
     }
 
@@ -1095,64 +1140,44 @@ impl Merge {
 
     /// The open session and where its transcript stands.
     pub fn opened(&self) -> Option<(SessionKey, Opened)> {
-        self.lock().iter().find_map(|backend| {
-            let open = backend.open.as_ref()?;
-            let key = SessionKey {
-                backend: backend.id.clone(),
-                id: open.session.clone(),
-            };
-            Some((key, open.state.clone()))
-        })
+        self.of_open(|open| &open.state)
     }
 
     /// The open session and the asks it holds: none until its transcript is
     /// read, and none once its link is down, since no answer can reach it.
     pub fn asks(&self) -> Option<(SessionKey, Asks)> {
-        self.lock().iter().find_map(|backend| {
-            let open = backend.open.as_ref()?;
-            let key = SessionKey {
-                backend: backend.id.clone(),
-                id: open.session.clone(),
-            };
-            Some((key, open.asks.clone()))
-        })
+        self.of_open(|open| &open.asks)
     }
 
     /// The open session and its options as they stand: none until its
     /// transcript is read, and the last known once its link is down.
     pub fn options(&self) -> Option<(SessionKey, Vec<SessionConfigOption>)> {
-        self.lock().iter().find_map(|backend| {
-            let open = backend.open.as_ref()?;
-            let key = SessionKey {
-                backend: backend.id.clone(),
-                id: open.session.clone(),
-            };
-            Some((key, open.options.clone()))
-        })
+        self.of_open(|open| &open.options)
     }
 
     /// The open session and the commands and skills its agent advertises, in
     /// the agent's order: none until its transcript is read, and none once its
     /// link is down. An entry that does not decode is left out.
     pub fn commands(&self) -> Option<(SessionKey, Vec<AvailableCommand>)> {
+        self.of_open(|open| &open.commands)
+    }
+
+    /// The open session and what `member` reads of it.
+    fn of_open<T: Clone>(&self, member: fn(&Open) -> &T) -> Option<(SessionKey, T)> {
         self.lock().iter().find_map(|backend| {
             let open = backend.open.as_ref()?;
             let key = SessionKey {
                 backend: backend.id.clone(),
                 id: open.session.clone(),
             };
-            Some((key, open.commands.clone()))
+            Some((key, member(open).clone()))
         })
     }
 
-    /// Waits until the list, a link, a row, the open transcript, its asks, its
-    /// options or its commands have changed since the last call.
+    /// Waits until the list, a link, a row, an account, the open transcript, its
+    /// asks, its options or its commands have changed since the last call.
     pub async fn changed(&mut self) {
-        // The sender outlives every reader task, which end only once every link
-        // is down; nothing changes after that.
-        if self.changed.changed().await.is_err() {
-            std::future::pending::<()>().await;
-        }
+        changes::wait(&mut self.changed).await;
     }
 }
 
@@ -1446,8 +1471,17 @@ impl OpenReader<'_> {
                 method,
                 params: Some(params),
             } if method == SESSION_UPDATE && params.pointer(ENTRY_META).is_some() => {
-                let folded = serde_json::from_value(params).ok().and_then(|update| {
-                    with_backend(self.shared, self.at, |held| held.fold_open(update))
+                let folded = with_backend(self.shared, self.at, |held| {
+                    SessionUpdateNotification::deserialize(&params)
+                        .inspect_err(|error| {
+                            tracing::warn!(
+                                backend = %held.id,
+                                session = params["sessionId"].as_str(),
+                                kind = ?error.classify(),
+                                "left out a transcript update that does not decode"
+                            );
+                        })
+                        .is_ok_and(|update| held.fold_open(update))
                 });
                 if folded == Some(true) {
                     wake();
@@ -1730,7 +1764,7 @@ impl Reader {
                         Some(Read::BackendChanged(changed)) => {
                             self.update(&|backend| backend.backend_changed(&changed));
                         }
-                        None => {}
+                        None => self.settle_refused_reread(&ordering),
                     }
                 }
                 Incoming::Closed { reason } => {
@@ -1772,17 +1806,15 @@ impl Reader {
 
     async fn listed(
         &self,
-        ListRead {
-            rows,
-            partial,
-            newer,
-        }: &ListRead,
+        ListRead { rows, list, newer }: &ListRead,
         asked: &mut Asked,
         ordering: &mut Ordering,
     ) {
+        let rereading = list.partial && matches!(ordering.reread, Reread::NotAsked);
         self.update(&|backend| {
-            if *partial {
-                backend.listed_in_part(rows);
+            backend.rereading = rereading;
+            if list.partial {
+                backend.listed_in_part(rows, list.partial_backends.as_deref());
             } else {
                 backend.listed(rows);
             }
@@ -1804,7 +1836,7 @@ impl Reader {
             )
             .await;
         }
-        if !*partial || !matches!(ordering.reread, Reread::NotAsked) {
+        if !rereading {
             return;
         }
         if let Some(reread) = self.ask_to_reread().await {
@@ -1813,6 +1845,16 @@ impl Reader {
                 from: ordering.applied.unwrap_or_default(),
                 log: Vec::new(),
             };
+        }
+    }
+
+    /// A reread refused or read too late leaves the partial list as the server's last word.
+    fn settle_refused_reread(&self, ordering: &Ordering) {
+        let waits = |backend: &mut Backend| backend.rereading;
+        if matches!(ordering.reread, Reread::Answered)
+            && with_backend(&self.shared, self.at, waits).unwrap_or_default()
+        {
+            self.update(&|backend| backend.rereading = false);
         }
     }
 
@@ -1906,83 +1948,6 @@ fn scoped_to(request: &ClientRequest) -> Option<String> {
     active::named(&params).map(str::to_owned)
 }
 
-/// One backend's link, as a request is sent on it.
-struct Link<'a> {
-    shared: &'a Shared,
-    at: usize,
-    writer: &'a Writer,
-    backend: &'a BackendId,
-}
-
-impl Link<'_> {
-    /// Sends `request` and waits for its answer, noting what the answer did to the sessions
-    /// active on the link.
-    async fn exchange(&self, request: ClientRequest) -> Result<Value> {
-        let Self {
-            shared,
-            at,
-            writer,
-            backend,
-        } = *self;
-        let method = request.method();
-        let settle = active::changes_activity(method).then(|| Settle {
-            method,
-            named: request
-                .params()
-                .ok()
-                .and_then(|params| active::named(&params).map(str::to_owned)),
-        });
-        let sets_options = match &request {
-            ClientRequest::SetConfigOption(set) => Some(set.session_id.0.to_string()),
-            _ => None,
-        };
-        let answered = {
-            let mut writer = writer.lock().await;
-            let Some(writer) = writer.as_mut() else {
-                bail!("the link to {backend} is down");
-            };
-            let id = writer.next_id();
-            let (sent, answered) = oneshot::channel();
-            let live = with_backend(shared, at, |held| {
-                let live = held.link == LinkState::Live;
-                if live {
-                    held.waiting.insert(id.clone(), sent);
-                    if let Some(session) = sets_options {
-                        held.option_sets.insert(id.clone(), session);
-                    }
-                    if let Some(settle) = settle {
-                        held.settles.insert(id.clone(), settle);
-                    }
-                }
-                live
-            });
-            if live != Some(true) {
-                bail!("the link to {backend} is down");
-            }
-            if let Err(error) = writer.send(request).await {
-                with_backend(shared, at, |held| {
-                    held.waiting.remove(&id);
-                    held.option_sets.remove(&id);
-                    held.settles.remove(&id);
-                });
-                return Err(error);
-            }
-            answered
-        };
-        match answered.await {
-            Ok(ResponsePayload::Result(result)) => Ok(result),
-            Ok(ResponsePayload::Error(error)) => Err(Refusal {
-                code: error.code,
-                reason: error.reason().map(str::to_string),
-                message: error.message,
-            }
-            .into()),
-            Ok(_) => bail!("{backend} sent an unknown answer"),
-            Err(_) => bail!("the link to {backend} closed before it answered"),
-        }
-    }
-}
-
 fn with_backend<T>(
     shared: &Shared,
     at: usize,
@@ -2003,7 +1968,8 @@ fn answer(shared: &Shared, at: usize, id: &RequestId, payload: ResponsePayload) 
     let (waiting, changed) = with_backend(shared, at, |held| {
         let mut changed = match (held.option_sets.remove(id), &payload) {
             (Some(session), ResponsePayload::Result(result)) => {
-                held.fold_options(&session, None, read_options(result))
+                read_options(&held.id, &session, result)
+                    .is_some_and(|options| held.fold_options(&session, None, options))
             }
             _ => false,
         };
@@ -2032,7 +1998,7 @@ enum Read {
 #[derive(Debug)]
 struct ListRead {
     rows: Vec<SessionInfo>,
-    partial: bool,
+    list: SessionListResponseMeta,
     /// Pushes to apply again on top of the rows.
     newer: Vec<Push>,
 }
@@ -2103,7 +2069,7 @@ fn read_list(payload: ResponsePayload, ordering: &mut Ordering) -> Read {
         ResponsePayload::Result(result) => {
             match serde_json::from_value::<ListSessionsResponse>(result) {
                 Ok(listed) => {
-                    let partial = listed.partial();
+                    let list = listed.list_meta();
                     let mut applied = listed.seq();
                     let mut newer = Vec::new();
                     for (at, push) in ordering.early.drain(..) {
@@ -2121,7 +2087,7 @@ fn read_list(payload: ResponsePayload, ordering: &mut Ordering) -> Read {
                     ordering.applied = Some(applied);
                     Read::Listed(ListRead {
                         rows: listed.sessions,
-                        partial,
+                        list,
                         newer,
                     })
                 }
@@ -2152,10 +2118,10 @@ fn read_reread(
         return None;
     }
     ordering.applied = ordering.applied.max(Some(seq));
-    let partial = listed.partial();
+    let list = listed.list_meta();
     Some(Read::Listed(ListRead {
         rows: listed.sessions,
-        partial,
+        list,
         newer: log
             .into_iter()
             .filter(|(at, _)| at.is_none_or(|at| at > seq))
@@ -2281,6 +2247,12 @@ mod answer_tests;
 
 #[cfg(test)]
 mod ledger_tests;
+
+#[cfg(test)]
+mod log_tests;
+
+#[cfg(test)]
+mod option_tests;
 
 #[cfg(test)]
 mod relay_tests;
@@ -2494,20 +2466,8 @@ mod tests {
         }))
             .expect("a transcript is read");
         let mut backend = Backend {
-            id: "local".into(),
-            initialized: None,
-            relayed: Vec::new(),
-            relayed_agents: HashMap::new(),
-            listing: Listing::Loaded,
-            link: LinkState::Live,
-            rows: Vec::new(),
-            stale: false,
-            accounts: Vec::new(),
-            waiting: HashMap::new(),
-            option_sets: HashMap::new(),
-            settles: HashMap::new(),
             open: Some(Open::of("s".to_string(), Opened::Loaded(Arc::new(read)))),
-            active: ActiveSessions::default(),
+            ..local_backend()
         };
         let state = |backend: &Backend| backend.open.as_ref().map(|open| open.state.clone());
 
@@ -2536,11 +2496,7 @@ mod tests {
         );
     }
 
-    fn opened_backend() -> Backend {
-        let read = Transcript::opened(&serde_json::json!({
-            "transcript": [], "seq": 0, "state": "idle", "pendingPermissions": [], "pendingElicitations": [],
-        }))
-            .expect("a transcript is read");
+    fn local_backend() -> Backend {
         Backend {
             id: "local".into(),
             initialized: None,
@@ -2550,12 +2506,24 @@ mod tests {
             link: LinkState::Live,
             rows: Vec::new(),
             stale: false,
+            rereading: false,
             accounts: Vec::new(),
             waiting: HashMap::new(),
             option_sets: HashMap::new(),
             settles: HashMap::new(),
-            open: Some(Open::of("s".to_string(), Opened::Loaded(Arc::new(read)))),
+            open: None,
             active: ActiveSessions::default(),
+        }
+    }
+
+    pub(super) fn opened_backend() -> Backend {
+        let read = Transcript::opened(&serde_json::json!({
+            "transcript": [], "seq": 0, "state": "idle", "pendingPermissions": [], "pendingElicitations": [],
+        }))
+            .expect("a transcript is read");
+        Backend {
+            open: Some(Open::of("s".to_string(), Opened::Loaded(Arc::new(read)))),
+            ..local_backend()
         }
     }
 
@@ -2579,95 +2547,6 @@ mod tests {
             open.resume_asked = true;
         }
         assert_eq!(backend.open_to_resume(), None, "a resume already asked");
-    }
-
-    /// A set holding one select, `model`, at `current`.
-    fn model_at(current: &str) -> Value {
-        serde_json::json!({"configOptions": [{
-            "configId": "model", "name": "Model", "category": "model", "type": "select",
-            "currentValue": current,
-            "options": [{"value": "a", "name": "A"}, {"value": "b", "name": "B"}],
-        }]})
-    }
-
-    fn model(backend: &Backend) -> Option<String> {
-        let options = &backend.open.as_ref()?.options;
-        let value = serde_json::to_value(options.first()?).ok()?;
-        value["currentValue"].as_str().map(str::to_string)
-    }
-
-    #[test]
-    fn a_pushed_set_the_open_snapshot_covers_is_dropped() {
-        let mut backend = opened_backend();
-        let asked = RequestId::Number(3);
-        if let Some(open) = &mut backend.open {
-            open.awaited = Some(asked.clone());
-        }
-        assert!(!backend.fold_options("s", Some(19), read_options(&model_at("a"))));
-        let mut snapshot = model_at("b");
-        snapshot["transcript"] = serde_json::json!([]);
-        snapshot["seq"] = serde_json::json!(20);
-        snapshot["state"] = serde_json::json!("idle");
-        snapshot["pendingPermissions"] = serde_json::json!([]);
-        snapshot["pendingElicitations"] = serde_json::json!([]);
-        assert!(backend.read_open(&asked, &ResponsePayload::Result(snapshot)));
-        assert_eq!(
-            model(&backend).as_deref(),
-            Some("b"),
-            "an early set it covers is dropped"
-        );
-
-        assert!(
-            !backend.fold_options("s", Some(19), read_options(&model_at("a"))),
-            "a delayed set the snapshot covers is dropped"
-        );
-        assert_eq!(model(&backend).as_deref(), Some("b"));
-        assert!(backend.fold_options("s", Some(21), read_options(&model_at("a"))));
-        assert!(!backend.fold_options("s", Some(21), read_options(&model_at("b"))));
-        assert_eq!(model(&backend).as_deref(), Some("a"));
-        assert!(
-            backend.fold_options("s", None, read_options(&model_at("b"))),
-            "a set with no seq is newer than every recorded one"
-        );
-    }
-
-    #[test]
-    fn a_sets_answer_is_taken_in_the_order_the_link_carries_it() {
-        let shared: Shared = Arc::new(Mutex::new(vec![opened_backend()]));
-        let asked = RequestId::Number(4);
-        let (sent, mut answered) = oneshot::channel();
-        with_backend(&shared, 0, |held| {
-            held.waiting.insert(asked.clone(), sent);
-            held.option_sets.insert(asked.clone(), "s".to_string());
-        });
-
-        assert!(answer(
-            &shared,
-            0,
-            &asked,
-            ResponsePayload::Result(model_at("a"))
-        ));
-        assert!(answered.try_recv().is_ok(), "the request has its answer");
-        let pushed_after = read_options(&model_at("b"));
-        assert_eq!(
-            with_backend(&shared, 0, |held| {
-                held.fold_options("s", Some(1), pushed_after);
-                model(held)
-            })
-            .flatten()
-            .as_deref(),
-            Some("b"),
-            "a set pushed after the answer stands"
-        );
-        assert!(
-            !answer(
-                &shared,
-                0,
-                &RequestId::Number(5),
-                ResponsePayload::Result(model_at("a"))
-            ),
-            "an answer to no set changes no option"
-        );
     }
 
     fn holding_active(session_id: &str) -> ActiveSessions {
@@ -3321,6 +3200,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sent_request_is_written_before_its_answer_comes() {
+        let daemon = WebSocketDaemon::asking_none().await.expect("serves");
+        let (link, _tap) = tapped(connect(&daemon).await, Flow::Held);
+        let merge = Merge::new(vec![("held".into(), link)]);
+        let request = ClientRequest::NewSession(NewSessionRequest {
+            cwd: Some(std::env::temp_dir()),
+            ..NewSessionRequest::default()
+        });
+
+        let answered = tokio::time::timeout(SETTLE, merge.send(&"held".into(), request))
+            .await
+            .expect("the write waits for no answer")
+            .expect("written");
+
+        assert_eq!(merge.lock()[0].waiting.len(), 1);
+        drop(merge);
+        let lost = answered.await.expect_err("no answer can come");
+        assert_eq!(
+            lost.to_string(),
+            "the link to held closed before it answered"
+        );
+    }
+
+    #[tokio::test]
     async fn a_dropped_merge_answers_what_waits_on_it() {
         let daemon = WebSocketDaemon::asking_none().await.expect("serves");
         let (link, tap) = tapped(connect(&daemon).await, Flow::Held);
@@ -3391,20 +3294,8 @@ mod tests {
         }))
         .expect("an initialize answer decodes");
         Backend {
-            id: "local".into(),
             initialized: Some(initialized),
-            relayed: Vec::new(),
-            relayed_agents: HashMap::new(),
-            listing: Listing::Loaded,
-            link: LinkState::Live,
-            rows: Vec::new(),
-            stale: false,
-            accounts: Vec::new(),
-            waiting: HashMap::new(),
-            option_sets: HashMap::new(),
-            settles: HashMap::new(),
-            open: None,
-            active: ActiveSessions::default(),
+            ..local_backend()
         }
     }
 
@@ -3622,6 +3513,7 @@ mod tests {
         .await;
 
         assert_eq!(*rereads.lock().expect("not poisoned"), [false, true]);
+        assert!(!merge.is_rereading(&"desk".into()));
     }
 
     /// A backend that is up or not, whose links a test drops as a stop or as an outage.

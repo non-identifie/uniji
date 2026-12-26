@@ -10,14 +10,10 @@ use uniji_protocol::envelope::error_code;
 use uniji_protocol::event::Event;
 use uniji_protocol::file::UploadFileRequest;
 use uniji_protocol::prompt::{ContentBlock, PromptRequest, PromptRequestExt};
-use uniji_protocol::session::{
-    ForkSessionRequest, ListSessionsRequest, ListSessionsResponse, OpenSessionRequest, RewindMode,
-    RewindRequest,
-};
+use uniji_protocol::session::{ForkSessionRequest, RewindMode, RewindRequest};
 use uniji_server::backend::{Backend, Withdrawal};
-use uniji_server::snapshot::SnapshotHold;
 
-use common::{answer_turn, connected, opened, prompt, turn_event, user_messages};
+use common::{answer_turn, connected, opened, prompt, sent, turn_event, user_messages};
 
 const FORK_RUNTIME: &str = "f0f0f0f0";
 const FORK: &str = "20260101_050000_cdfa7f";
@@ -58,14 +54,6 @@ fn rewind_to(entry: &TranscriptEntry, mode: RewindMode) -> RewindRequest {
         message_id: message_id(entry),
         mode,
     }
-}
-
-fn sent(fake: &FakeHermes, method: &str) -> Vec<Value> {
-    fake.requests()
-        .into_iter()
-        .filter(|request| request["method"] == method)
-        .map(|request| request["params"].clone())
-        .collect()
 }
 
 fn cut_answer(survivors: &Value) -> Value {
@@ -320,23 +308,9 @@ async fn a_fork_branches_the_stored_session_and_is_listed() {
         sent(&fake, "session.branch_stored"),
         vec![json!({"parent_session_id": common::session()})]
     );
-    let listed: ListSessionsResponse = serde_json::from_value(
-        hub.list_sessions(ListSessionsRequest::default())
-            .await
-            .expect("listed"),
-    )
-    .expect("a list");
-    assert!(listed.sessions.iter().any(|session| session.id == FORK));
-    let fork = hub
-        .open_session(
-            OpenSessionRequest {
-                session_id: FORK.into(),
-                limit: None,
-            },
-            &SnapshotHold::none(),
-        )
-        .await
-        .expect("opened");
+    let listed = common::listed(&hub).await;
+    assert!(listed.iter().any(|session| session.id == FORK));
+    let fork = common::open(&hub, FORK).await.expect("opened");
     assert!(
         fork["transcript"]
             .as_array()
@@ -404,13 +378,30 @@ async fn a_fork_whose_first_prompt_is_refused_leaves_no_session() {
         sent(&fake, "session.delete"),
         vec![json!({"session_id": FORK})]
     );
-    let listed: ListSessionsResponse = serde_json::from_value(
-        hub.list_sessions(ListSessionsRequest::default())
-            .await
-            .expect("listed"),
-    )
-    .expect("a list");
-    assert!(listed.sessions.iter().all(|session| session.id != FORK));
+    let listed = common::listed(&hub).await;
+    assert!(listed.iter().all(|session| session.id != FORK));
+}
+
+#[tokio::test]
+async fn a_refused_fork_whose_delete_fails_names_the_branch_it_leaves() {
+    let (fake, hub, entries) = two_prompts().await;
+    answer_branch(&fake, &entries);
+    fake.answer_next("prompt.submit", Err((4010, "the agent is still building")));
+    fake.answer_next("session.close", Ok(json!({})));
+    fake.answer_next("session.delete", Err((5000, "the store is locked")));
+
+    let error = hub
+        .fork(fork_of(None, Some("try a queue")))
+        .await
+        .expect_err("refused");
+
+    assert!(
+        error
+            .message
+            .contains(&format!("the fork {FORK} it made is left behind"))
+            && error.message.contains("the store is locked"),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]
@@ -433,23 +424,13 @@ async fn every_hermes_session_grants_a_verbatim_fork_and_a_conversation_rewind()
     let grant = Backend::fork_capability(hub.as_ref(), &common::session())
         .await
         .expect("answered");
-    let listed: ListSessionsResponse = serde_json::from_value(
-        hub.list_sessions(ListSessionsRequest::default())
-            .await
-            .expect("listed"),
-    )
-    .expect("a list");
+    let listed = common::listed(&hub).await;
 
     assert_eq!(
         serde_json::to_value(grant).expect("json"),
         json!({"history": ["verbatim"]})
     );
-    let turn = &listed
-        .sessions
-        .first()
-        .expect("a session")
-        .uniji
-        .capabilities;
+    let turn = &listed.first().expect("a session").uniji.capabilities;
     assert_eq!(
         serde_json::to_value(&turn.rewind).expect("json"),
         json!({"modes": ["conversation"], "duringTurn": "refuse"})
@@ -474,13 +455,9 @@ async fn a_fork_sets_its_starting_values_on_the_branch() {
     .await
     .expect("forked");
 
-    let set = fake
-        .requests()
-        .into_iter()
-        .find(|request| request["method"] == "config.set")
-        .expect("the value was set");
-    assert_eq!(set["params"]["session_id"], FORK_RUNTIME);
-    assert_eq!(set["params"]["key"], "fast");
+    let set = &sent(&fake, "config.set")[0];
+    assert_eq!(set["session_id"], FORK_RUNTIME);
+    assert_eq!(set["key"], "fast");
 }
 
 #[tokio::test]

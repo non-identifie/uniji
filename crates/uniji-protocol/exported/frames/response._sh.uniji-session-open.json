@@ -313,7 +313,12 @@
                   {
                     "const": "fast",
                     "title": "Fast",
-                    "description": "Skip the checks"
+                    "description": "Skip the checks",
+                    "_meta": {
+                      "sh.uniji/enumOption": {
+                        "preview": "cargo test --no-run"
+                      }
+                    }
                   }
                 ]
               },
@@ -534,7 +539,12 @@
                 {
                   "const": "fast",
                   "title": "Fast",
-                  "description": "Skip the checks"
+                  "description": "Skip the checks",
+                  "_meta": {
+                    "sh.uniji/enumOption": {
+                      "preview": "cargo test --no-run"
+                    }
+                  }
                 }
               ]
             },

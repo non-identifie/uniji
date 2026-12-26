@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::KeyCode;
 
 use uniji_client::backends::{Connectors, Declarations, LeftOut, Why, uniji};
 use uniji_client::merge::BackendId;
@@ -18,7 +18,7 @@ use uniji_tui::new_session::Field;
 use uniji_tui::{Backends, Client, LOCAL, Shell};
 
 use crate::daemon::{Daemon, PLAIN, start_daemon};
-use crate::support::settle;
+use crate::support::{chord, press, settle, write};
 
 const DEVICE_TOKEN: &str = "device-token-for-the-test";
 
@@ -137,7 +137,7 @@ pub(crate) async fn remote_session(daemon: &WebSocketDaemon) -> SessionId {
 }
 
 pub(crate) async fn reaching(local: &Daemon, backends: Backends) -> Client {
-    Client::reaching(&local.instance, &local.wanted, backends)
+    Client::reaching(&local.served.instance, &local.served.wanted, backends)
         .await
         .expect("the local daemon is reached")
 }
@@ -158,10 +158,6 @@ fn offered(shell: &Shell) -> Vec<&str> {
         .iter()
         .map(|backend| backend.id.0.as_str())
         .collect()
-}
-
-fn press(client: &mut Client, code: KeyCode) {
-    client.press(KeyEvent::new(code, KeyModifiers::NONE));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -192,7 +188,7 @@ async fn a_declared_uniji_backend_is_merged() {
     assert_eq!(offered(shell), [LOCAL, "desk"]);
     assert_eq!(shell.left_out(), []);
 
-    client.press(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+    chord(&mut client, 'n');
     let picker = client.shell().new_session().expect("the picker is open");
     assert_eq!(
         picker.backend(),
@@ -212,9 +208,7 @@ async fn a_declared_uniji_backend_is_merged() {
     for _ in 0..typed {
         press(&mut client, KeyCode::Backspace);
     }
-    for letter in std::env::temp_dir().display().to_string().chars() {
-        press(&mut client, KeyCode::Char(letter));
-    }
+    write(&mut client, &std::env::temp_dir().display().to_string());
     press(&mut client, KeyCode::Enter);
     for code in [KeyCode::Char('g'), KeyCode::Char('o'), KeyCode::Enter] {
         press(&mut client, code);
@@ -270,7 +264,7 @@ async fn an_off_backend_is_named_and_left_out() {
         "a backend left out is no down link"
     );
 
-    client.press(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+    chord(&mut client, 'n');
     let picker = client.shell().new_session().expect("the picker is open");
     let starts_on: Vec<&str> = picker
         .backends()
@@ -390,9 +384,13 @@ async fn a_backend_declared_as_local_is_refused() {
     let desk = remote().await;
     let declared = Declared::new().uniji(LOCAL, &desk);
 
-    let refused = Client::reaching(&local.instance, &local.wanted, declared.backends())
-        .await
-        .expect_err("the name is the local daemon's");
+    let refused = Client::reaching(
+        &local.served.instance,
+        &local.served.wanted,
+        declared.backends(),
+    )
+    .await
+    .expect_err("the name is the local daemon's");
     assert!(refused.to_string().contains("another id"), "{refused}");
     assert_eq!(declared.dialled(), [] as [&str; 0]);
 }

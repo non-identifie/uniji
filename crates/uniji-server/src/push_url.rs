@@ -2,6 +2,8 @@
 
 use tokio_tungstenite::tungstenite::http::Uri;
 
+use crate::private_link::is_loopback;
+
 /// `https`, or `http` that stays on this machine. `None` passes; `Some` names why not.
 pub fn refusal_of(url: &str) -> Option<&'static str> {
     // `Uri` parses a fragment away silently, and a fragment would drop the
@@ -24,15 +26,6 @@ pub fn refusal_of(url: &str) -> Option<&'static str> {
         Some("http") => Some("pushUrl must be https unless it is on this machine"),
         _ => Some("pushUrl must be https"),
     }
-}
-
-fn is_loopback(host: &str) -> bool {
-    host == "localhost"
-        || host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
 }
 
 #[cfg(test)]

@@ -75,6 +75,10 @@
           "unreadSince": 1758870200000,
           "mark": "pinned",
           "needsUser": "The draft is ready for a read",
+          "attention": {
+            "details": "Two titles are left to pick from"
+          },
+          "pendingArchive": "armed",
           "unattended": true,
           "parent": "s0",
           "subagent": true

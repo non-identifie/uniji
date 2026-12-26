@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use uniji_client::merge::{BackendId, ListState, Merge};
-use uniji_protocol::initialize::{AgentCapabilitiesExt as _, Implementation};
+use uniji_protocol::initialize::AgentCapabilitiesExt as _;
 use uniji_protocol::session::{SessionId, SessionInfo, SessionMark, SessionState};
 
 use super::{Observation, Said, Waiting};
@@ -14,19 +14,18 @@ use crate::state::SharedState;
 /// Opens the watch links once the daemon relays a server, and pushes for their sessions for the
 /// daemon's life. A daemon that relays nothing opens none.
 pub fn follow_relays(state: &Arc<SharedState>) {
-    let Some(relays) = state.relays.get() else {
+    let Some(merge) = state.relays.watched(&state.product_version.to_string()) else {
         return;
     };
-    let client = Implementation::new("uniji-daemon", state.product_version.to_string());
-    let merge = relays.watch(&client);
     tokio::spawn(follow(merge, Arc::clone(state)));
 }
 
-async fn follow(mut merge: Merge, state: Arc<SharedState>) {
+async fn follow(merge: Arc<Merge>, state: Arc<SharedState>) {
     let mut observed = Observed::default();
+    let mut changes = merge.changes();
     loop {
         tokio::select! {
-            () = merge.changed() => {}
+            () = changes.changed() => {}
             () = state.shutdown.wait() => return,
         }
         let core: HashSet<SessionId> = state.sessions.lock().await.keys().cloned().collect();
@@ -148,6 +147,7 @@ fn relayed(row: &SessionInfo) -> Observation {
         notify: true,
         unattended: false,
         needs_user: row.uniji.needs_user.clone(),
+        silenced: false,
         last_prompt_at: row.uniji.last_prompt_at,
         said: Said {
             title: row.title.clone(),

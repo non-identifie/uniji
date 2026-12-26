@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use agent_client_protocol::v1::schema::StopReason;
+use uniji_config::StopInput;
 use uniji_protocol::RpcError;
 use uniji_protocol::entry::{self, BodyPatch, EntryBody, TranscriptEntry, TurnEndBody};
 use uniji_protocol::event::Event;
@@ -10,6 +11,7 @@ use uniji_protocol::prompt::{STOP_ERROR, StateUpdateNotification};
 use uniji_protocol::session::SessionId;
 
 use crate::archive_tool;
+use crate::hooks::Followed;
 use crate::lifecycle::Lifecycle;
 use crate::session_file::{Record, Transcript, record_entry};
 use crate::session_view::publish_session_changed;
@@ -40,12 +42,27 @@ impl Ending {
             Self::Failed(_) => false,
         }
     }
+
+    fn runs_stop_hooks(&self) -> bool {
+        !matches!(self, Self::Stopped(StopReason::Cancelled) | Self::Failed(_))
+    }
 }
 
 /// What the locked phase of an adapter's exit leaves for [`finish`].
 pub(crate) struct Settled {
     turn_was_running: bool,
     unread_since: Option<u64>,
+}
+
+/// Records again the arm that replay clears at the turn end just recorded.
+async fn rerecord_arm(state: &SharedState, session_id: &str) {
+    let sessions = state.sessions.lock().await;
+    let armed = sessions
+        .get(session_id)
+        .is_some_and(SessionEntry::is_archive_armed);
+    if armed {
+        crate::session_file::record_archive_armed(state, session_id, true).await;
+    }
 }
 
 /// Ends a turn the agent ran, prompted or its own, on the caller's `turns`: an entry may be
@@ -63,14 +80,21 @@ pub(crate) async fn end(
         recorded();
         return;
     }
-    record(state, session_id, transcript, &ending).await;
+    let closing = record(state, session_id, transcript, &ending).await;
     recorded();
-    // Under one lock with the count's drop: no row reads idle without its stamp or with an
-    // archive still armed, and an arm checking the turn under it lands before or after.
-    let (unread_since, disarmed) = {
+    let normal = ending.is_normal();
+    // Under one lock with the count's drop: no row reads idle without its stamp, or running after
+    // the turn's `idle`, and an arm checking the turn under it lands before or after. A normal
+    // end leaves the arm for the `Stop` hooks to read and for whatever changes the session
+    // meanwhile to clear.
+    let (turn, unread_since) = {
         let mut sessions = state.sessions.lock().await;
+        let turn = announce(state, session_id, sessions.get(session_id), closing);
         let (stamped, disarmed) = sessions.get_mut(session_id).map_or((None, false), |entry| {
-            let disarmed = std::mem::take(&mut entry.archive_armed);
+            let disarmed = !normal && entry.is_archive_armed();
+            if disarmed {
+                entry.pending_archive = None;
+            }
             let stamped = (!turns.is_upkeep())
                 .then(|| crate::unread::stamp(entry))
                 .flatten();
@@ -80,7 +104,14 @@ pub(crate) async fn end(
             crate::session_file::record_archive_armed(state, session_id, false).await;
         }
         turns.turn_ended();
-        (stamped, disarmed)
+        // A check still queued behind this turn is what the row goes on saying.
+        if let Some(entry) = sessions.get_mut(session_id)
+            && !turns.is_running()
+            && !entry.is_archive_armed()
+        {
+            entry.pending_archive = None;
+        }
+        (turn, stamped)
     };
     if let Some(since) = unread_since {
         crate::unread::persist_stamp(state, session_id, since).await;
@@ -88,22 +119,40 @@ pub(crate) async fn end(
     crate::air_suggestions::restore(state, session_id).await;
     // A request the agent registered after a cancel's sweep is still pending here.
     state.resolve_turn_asks(session_id);
-    let normal = ending.is_normal();
     // A queued prompt is about to run: the row must not read as waiting on anyone.
     if normal && !turns.is_running() {
         crate::needs_user_tool::settle_turn(state, session_id).await;
     } else {
         crate::needs_user_tool::clear(state, session_id).await;
     }
-    // A prompt still outstanding was accepted to be run, so it owes no archive.
-    let archive_owed = disarmed && normal && !turns.is_running();
     if !matches!(ending, Ending::Failed(_)) {
         clear_last_error(state, session_id).await;
     }
     publish_session_changed(state, session_id).await;
     crate::worktree::observe_branch(state, session_id).await;
-    if archive_owed {
-        archive_tool::fire(state, session_id);
+    let stopped = turn.filter(|_| ending.runs_stop_hooks() && !state.is_side_chat(session_id));
+    let followed = if let Some(turn) = stopped {
+        Box::pin(state.hooks.turn_end(state, &turn)).await
+    } else {
+        state.hooks.forget_context(session_id);
+        Followed::default()
+    };
+    // A hook's prompt keeps an armed archive for the last turn of its chain.
+    if followed.prompted {
+        rerecord_arm(state, session_id).await;
+        return;
+    }
+    crate::finish_notice::turn_ended(state, session_id).await;
+    if !normal {
+        return;
+    }
+    // A prompt still outstanding was accepted to be run, so it owes no archive.
+    if followed.held || turns.is_running() {
+        if archive_tool::take_arm(state, session_id).await {
+            publish_session_changed(state, session_id).await;
+        }
+    } else if let Some(arm) = archive_tool::standing_arm(state, session_id).await {
+        archive_tool::fire(state, session_id, arm);
     }
 }
 
@@ -149,14 +198,23 @@ pub(crate) async fn finish(
     crate::air_suggestions::clear(state, session_id).await;
     crate::needs_user_tool::clear(state, session_id).await;
     archive_tool::disarm(state, session_id).await;
+    state.hooks.forget_context(session_id);
     publish_session_changed(state, session_id).await;
     if !settled.turn_was_running {
+        crate::finish_notice::agent_exited(state, session_id).await;
         return;
     }
     record_entry(state, session_id, transcript, |_| recorded).await;
     cancel_open_calls(state, session_id, transcript).await;
-    close_turn(state, session_id, transcript, STOP_ERROR, Some(error)).await;
+    let closing = close_turn(state, session_id, transcript, STOP_ERROR, Some(error)).await;
+    announce(
+        state,
+        session_id,
+        state.sessions.lock().await.get(session_id),
+        closing,
+    );
     crate::worktree::observe_branch(state, session_id).await;
+    crate::finish_notice::agent_exited(state, session_id).await;
 }
 
 async fn record(
@@ -164,7 +222,7 @@ async fn record(
     session_id: &str,
     transcript: &Arc<Transcript>,
     ending: &Ending,
-) {
+) -> Closing {
     state.fixtures.hold_turn_end().await;
     if !matches!(ending, Ending::WentQuiet) {
         cancel_open_calls(state, session_id, transcript).await;
@@ -172,11 +230,11 @@ async fn record(
     match ending {
         Ending::Stopped(reason) => {
             let name = stop_reason_name(*reason);
-            close_turn(state, session_id, transcript, &name, None).await;
+            close_turn(state, session_id, transcript, &name, None).await
         }
         Ending::WentQuiet => {
             let name = stop_reason_name(StopReason::EndTurn);
-            close_turn(state, session_id, transcript, &name, None).await;
+            close_turn(state, session_id, transcript, &name, None).await
         }
         Ending::Failed(failure) => fail_turn(state, session_id, transcript, failure).await,
     }
@@ -236,7 +294,7 @@ async fn fail_turn(
     session_id: &str,
     transcript: &Arc<Transcript>,
     failure: &agent_client_protocol::Error,
-) {
+) -> Closing {
     let typed = crate::air_failure::from_error(failure);
     let message = if typed.is_some() {
         failure.message.clone()
@@ -264,7 +322,7 @@ async fn fail_turn(
         })
     })
     .await;
-    close_turn(state, session_id, transcript, STOP_ERROR, Some(error)).await;
+    close_turn(state, session_id, transcript, STOP_ERROR, Some(error)).await
 }
 
 async fn cancel_open_calls(
@@ -276,15 +334,21 @@ async fn cancel_open_calls(
     crate::air_tasks::cancel_untasked(state, session_id, transcript, open).await;
 }
 
-/// The entry, the notification and the lifecycle event go together: the entry is what lets a
-/// reloaded transcript group into the turns a live one saw, the notification frees the composer.
+/// A turn whose end the transcript holds, not yet announced.
+struct Closing {
+    stop_reason: String,
+    error: Option<RpcError>,
+}
+
+/// Records the entry that lets a reloaded transcript group into the turns a live one saw. Its
+/// caller must [`announce`] what it returns.
 async fn close_turn(
     state: &Arc<SharedState>,
     session_id: &str,
     transcript: &Arc<Transcript>,
     stop_reason: &str,
     error: Option<RpcError>,
-) {
+) -> Closing {
     crate::file_links::link_turn(state, session_id, transcript, crate::file_links::DEADLINE).await;
     record_entry(state, session_id, transcript, |_| {
         EntryBody::TurnEnd(TurnEndBody {
@@ -292,16 +356,47 @@ async fn close_turn(
         })
     })
     .await;
+    Closing {
+        stop_reason: stop_reason.to_string(),
+        error,
+    }
+}
+
+/// Publishes the `idle` that frees the composer, under the session-list lock its caller holds.
+/// Returns what the lifecycle event carried, or `None` for a session no longer listed.
+fn announce(
+    state: &SharedState,
+    session_id: &str,
+    entry: Option<&SessionEntry>,
+    Closing { stop_reason, error }: Closing,
+) -> Option<StopInput> {
     state.publish(Event::StateUpdate(StateUpdateNotification::turn_ended(
         session_id.to_string(),
-        stop_reason.to_string(),
+        stop_reason.clone(),
         error,
     )));
+    let turn = hook_payload(state, session_id, entry?, stop_reason);
     // Inline rather than spawned: `emit_lifecycle` never awaits.
-    state.emit_lifecycle(Lifecycle::TurnEnded {
-        session_id: session_id.to_string(),
-        stop_reason: stop_reason.to_string(),
-    });
+    state.emit_lifecycle(Lifecycle::TurnEnded(Box::new(turn.clone())));
+    Some(turn)
+}
+
+/// Read before [`end`] disarms the archive, so `armed` says what the hook can still change.
+fn hook_payload(
+    state: &SharedState,
+    session_id: &str,
+    entry: &SessionEntry,
+    stop_reason: String,
+) -> StopInput {
+    StopInput {
+        envelope: crate::hooks::envelope(state, session_id, entry),
+        continuation_active: entry
+            .turn
+            .as_ref()
+            .is_some_and(TurnControl::take_hook_chain),
+        armed: entry.is_archive_armed() && stop_reason == CLEAN_STOP,
+        stop_reason,
+    }
 }
 
 /// ACP's spelling, read off the serde tag, so a variant a newer SDK adds
@@ -329,7 +424,13 @@ pub(crate) async fn record_ending(
     transcript: &Arc<Transcript>,
     ending: &Ending,
 ) {
-    record(state, session_id, transcript, ending).await;
+    let closing = record(state, session_id, transcript, ending).await;
+    announce(
+        state,
+        session_id,
+        state.sessions.lock().await.get(session_id),
+        closing,
+    );
 }
 
 #[cfg(test)]
@@ -569,8 +670,16 @@ mod tests {
     /// As the tool raises it: after the transcript's last entry, so only later work overtakes it.
     async fn needs_user(state: &Arc<SharedState>, id: &str) {
         if let Some(entry) = state.sessions.lock().await.get_mut(id) {
-            entry.needs_user = Some("approve the deploy".to_string());
-            entry.needs_user_after = entry.transcript.lock().await.last().map(|entry| entry.id);
+            let after = entry
+                .transcript
+                .lock()
+                .await
+                .last()
+                .map_or(0, |entry| entry.id);
+            entry.attention.raise(
+                crate::attention::Request::new("approve the deploy", None),
+                after,
+            );
         }
     }
 
@@ -613,6 +722,42 @@ mod tests {
         );
     }
 
+    /// Holds the session-list lock across every yield, so the ending is stopped wherever it
+    /// takes it.
+    #[tokio::test]
+    async fn no_row_reads_running_once_the_turns_idle_is_out() {
+        let (prompts, gate) = (PromptLog::new(), Gate::closed());
+        let runner = waking_stub_runner(
+            "stub",
+            Some(gate.clone()),
+            CancelLog::new(),
+            Wake::new(),
+            prompts.clone(),
+            None,
+        );
+        let (state, _events) = harness(vec![("stub".into(), runner)]);
+        let (id, _) = session(&state, "stub").await;
+        handed(&state, &id, &prompts).await;
+        let mut events = state.events_tx.subscribe();
+
+        gate.open();
+
+        let status = tokio::time::timeout(SOON, async {
+            loop {
+                let sessions = state.sessions.lock().await;
+                tokio::task::yield_now().await;
+                while let Ok(sent) = events.try_recv() {
+                    if sent.event.turn_end().is_some() {
+                        return crate::session_view::status_of(&state, &id, &sessions[&id]);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the turn ends");
+        assert_eq!(status, SessionState::Idle);
+    }
+
     #[tokio::test]
     async fn an_own_turn_ending_abnormally_clears_needs_user() {
         let wake = Wake::new();
@@ -651,14 +796,14 @@ mod tests {
         handed(&state, &id, &prompts).await;
         wake.ask_permission(&acp).expect("the stub is up");
         until("the ask", async || {
-            state.permissions.has_pending_for(&id, None)
+            state.asks.permissions.has_pending_for(&id, None)
         })
         .await;
 
         ends_its_connection(&state, &id).await;
 
         assert!(
-            !state.permissions.has_pending_for(&id, None),
+            !state.asks.permissions.has_pending_for(&id, None),
             "the turn's ask is still pending"
         );
     }
@@ -777,7 +922,7 @@ mod tests {
         handed(&state, &id, &prompts).await;
         wake.ask_permission(&acp).expect("the stub is up");
         until("the ask", async || {
-            state.permissions.has_pending_for(&id, None)
+            state.asks.permissions.has_pending_for(&id, None)
         })
         .await;
         let held = state.stalls.publish.arm(&id);
@@ -787,7 +932,7 @@ mod tests {
             async move { ends_its_connection(&state, &id).await }
         });
         held.reached().await;
-        let pending = state.permissions.has_pending_for(&id, None);
+        let pending = state.asks.permissions.has_pending_for(&id, None);
         held.release();
         ending.await.expect("the exit ends");
 

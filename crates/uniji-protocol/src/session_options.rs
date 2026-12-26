@@ -232,6 +232,43 @@ impl SessionOptionsRequest {
     }
 }
 
+/// What Uniji adds to `session/set_config_option`, under [`key::SESSION_SET_CONFIG_OPTION`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSetConfigOptionMeta {
+    /// The `confirm` of the refusal a person has confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
+}
+
+/// Uniji's members of ACP's `session/set_config_option` request.
+pub trait SetSessionConfigOptionRequestExt {
+    /// Absent is the default.
+    #[must_use]
+    fn uniji(&self) -> SessionSetConfigOptionMeta;
+
+    /// `None` leaves `confirm` absent.
+    #[must_use]
+    fn with_confirm(self, confirm: Option<String>) -> Self;
+}
+
+impl SetSessionConfigOptionRequestExt for SetSessionConfigOptionRequest {
+    fn uniji(&self) -> SessionSetConfigOptionMeta {
+        meta::get(self.meta.as_ref(), key::SESSION_SET_CONFIG_OPTION).unwrap_or_default()
+    }
+
+    fn with_confirm(mut self, confirm: Option<String>) -> Self {
+        if confirm.is_some() {
+            meta::update::<SessionSetConfigOptionMeta>(
+                &mut self.meta,
+                key::SESSION_SET_CONFIG_OPTION,
+                |held| held.confirm = confirm,
+            );
+        }
+        self
+    }
+}
+
 /// A session's configuration options, as they now stand.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

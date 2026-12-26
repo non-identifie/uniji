@@ -2,35 +2,20 @@
 //! its first prompt sends.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use tokio::net::UnixStream;
+use crossterm::event::KeyCode;
 
-use uniji_client::daemon::Wanted;
-use uniji_daemon::ipc;
-use uniji_daemon::state::SharedState;
+use uniji_config::DeclaredAdapter;
 use uniji_daemon::testing::{NewSessionLog, fixture_git, harness_at, logging_stub_runner};
-use uniji_protocol::initialize::Implementation;
 use uniji_protocol::session::WorktreeKind;
 use uniji_tui::keymap::Action;
 use uniji_tui::new_session::Field;
 use uniji_tui::{Client, LOCAL, Pane};
 
-use crate::support::settle;
+use crate::support::{Served, chord, press, serving, settle, write};
 
-struct Daemon {
-    instance: uniji_config::Instance,
-    wanted: Wanted,
-    state: Arc<SharedState>,
-    dir: tempfile::TempDir,
-}
-
-async fn start_daemon(agents: &[(&str, &NewSessionLog)]) -> Daemon {
+async fn start_daemon(agents: &[(&str, &NewSessionLog)]) -> Served {
     let dir = tempfile::tempdir().expect("temp dir");
-    let instance = uniji_config::Instance::at(dir.path().join("data"));
-    std::fs::create_dir_all(instance.data_dir()).expect("a data dir");
     let adapters = agents
         .iter()
         .map(|(name, news)| {
@@ -41,51 +26,22 @@ async fn start_daemon(agents: &[(&str, &NewSessionLog)]) -> Daemon {
         })
         .collect();
     let (state, _events) = harness_at(dir.path().join("data/sessions"), adapters);
-    let socket = instance.socket();
-    tokio::spawn({
-        let path = socket.clone();
-        let state = Arc::clone(&state);
-        async move {
-            let _ = ipc::serve(path, state).await;
-        }
-    });
-    for _ in 0..100 {
-        if UnixStream::connect(&socket).await.is_ok() {
-            return Daemon {
-                instance,
-                wanted: Wanted {
-                    client: Implementation::new("test-client", "0"),
-                    adapters: agents
-                        .iter()
-                        .map(|(name, _)| uniji_config::DeclaredAdapter::new(*name, ""))
-                        .collect(),
-                    settings: Vec::new(),
-                },
-                state,
-                dir,
-            };
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("the daemon did not bind {}", socket.display());
+    let declared = agents
+        .iter()
+        .map(|(name, _)| DeclaredAdapter::new(*name, ""))
+        .collect();
+    serving(dir, state, declared).await
 }
 
-impl Daemon {
-    async fn connect(&self) -> Client {
-        let mut client = Client::connect(&self.instance, &self.wanted)
-            .await
-            .expect("connects");
-        settle(&mut client, |shell| !shell.reading().backends.is_empty()).await;
-        client
-    }
-}
-
-fn press(client: &mut Client, code: KeyCode) {
-    client.press(KeyEvent::new(code, KeyModifiers::NONE));
+/// A client that has read which backends it can start on.
+async fn connected(served: &Served) -> Client {
+    let mut client = served.connect().await;
+    settle(&mut client, |shell| !shell.reading().backends.is_empty()).await;
+    client
 }
 
 fn open_the_picker(client: &mut Client) {
-    client.press(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+    chord(client, 'n');
     assert!(client.shell().new_session().is_some(), "the picker is open");
 }
 
@@ -100,9 +56,7 @@ fn type_directory(client: &mut Client, directory: &Path) {
     for _ in 0..typed {
         press(client, KeyCode::Backspace);
     }
-    for letter in directory.display().to_string().chars() {
-        press(client, KeyCode::Char(letter));
-    }
+    write(client, &directory.display().to_string());
 }
 
 fn picker_field(client: &Client) -> Field {
@@ -134,9 +88,7 @@ fn start_with(client: &mut Client, prompt: &str) {
     press(client, KeyCode::Enter);
     assert!(client.shell().new_session().is_none(), "the picker closed");
     assert!(client.shell().drafting_a_session());
-    for letter in prompt.chars() {
-        press(client, KeyCode::Char(letter));
-    }
+    write(client, prompt);
     press(client, KeyCode::Enter);
 }
 
@@ -152,8 +104,8 @@ async fn sends_the_picked_agent_directory_and_worktree() {
     let (first, second) = (NewSessionLog::new(), NewSessionLog::new());
     let daemon = start_daemon(&[("first", &first), ("second", &second)]).await;
     let repository = repository(daemon.dir.path());
-    let mut client = daemon.connect().await;
-    client.press(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    let mut client = connected(&daemon).await;
+    chord(&mut client, 'f');
     press(&mut client, KeyCode::Char('z'));
     assert_eq!(client.shell().query(), Some("z"));
 
@@ -234,7 +186,7 @@ async fn an_unadvertised_worktree_is_not_offered() {
     let daemon = start_daemon(&[("only", &news)]).await;
     daemon.state.fixtures.withheld.withhold_worktree();
     let repository = repository(daemon.dir.path());
-    let mut client = daemon.connect().await;
+    let mut client = connected(&daemon).await;
 
     open_the_picker(&mut client);
     let picker = client.shell().new_session().expect("the picker is open");

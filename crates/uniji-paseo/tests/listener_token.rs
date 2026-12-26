@@ -22,7 +22,7 @@ async fn translator(token: ListenerToken) -> (SocketAddr, FakePaseo, tempfile::T
     let addr = listener.local_addr().expect("bound");
     let config = uniji_paseo::Config {
         listen: addr,
-        paseo_url: paseo.url.clone(),
+        paseo: paseo.url.clone(),
         password: None,
         kept: kept.path().to_path_buf(),
         token,

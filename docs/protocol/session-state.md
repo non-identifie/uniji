@@ -96,6 +96,8 @@ any other key of `_meta`:
 | `unreadSince` | integer | absent: read | epoch milliseconds | The earliest turn end no client has read ([Background and unread](#background-and-unread)) |
 | `mark` | string | absent: `default` | `pinned`, `parked` | Where a person keeps the session in the list ([Mark](#mark)) |
 | `needsUser` | string | absent: nobody is awaited | | What the agent says a person has to do before anything moves ([Background and unread](#background-and-unread)) |
+| `attention` | `{details?}` | absent: no agent raised a request | | What an agent asked beside `needsUser`, which a person can dismiss ([Background and unread](#background-and-unread)) |
+| `pendingArchive` | string | absent: none waits | `armed`, `checking` | The archive the running turn holds ([Pending archive](#pending-archive)) |
 | `unattended` | boolean | absent: `false` | | The session was started unattended ([Unattended](#unattended)) |
 | `parent` | string | absent: none | | The id of the session whose agent started this one ([Parent](#parent)) |
 | `subagent` | boolean | absent: `false` | | The session is an agent's own sub-agent ([Sub-agent](#sub-agent)) |
@@ -304,7 +306,37 @@ reports `idle`.
   server's own: the protocol defines the member a client reads, not the call that sets it.
   A server also sets it while background work holds a pending permission or
   elicitation and the agent has said nothing, since `state` stays `idle` for
-  such a request ([State](#state)). A client reads either the same way.
+  such a request ([State](#state)). `attention` tells the two apart.
+- **`attention`** is present beside `needsUser` when an agent, or a
+  review, raised the request, and absent when the server wrote the
+  sentence for a request held in the background, which the request itself already shows.
+  Its `details` is Markdown to read before acting, absent when the reason says it all. A
+  client MAY let a person dismiss a request that carries it
+  ([session-setup.md](./session-setup.md#dismissing-a-request)).
+
+### Pending archive
+
+`pendingArchive` says the session is about to be archived, and what that waits on. It is
+Uniji's, on a server that declares `capabilities.session._meta["sh.uniji/pendingArchive"]`.
+
+| Value | Meaning |
+| --- | --- |
+| `armed` | The session is archived when its turn ends normally |
+| `checking` | A guard sent the agent to check first ([session-setup.md](./session-setup.md#a-guarded-archive)): nothing is archived until the agent asks again, which arms the session |
+
+- It changes neither `state` nor where a client files the row: the turn is running as any
+  other.
+- A server MUST clear `armed` when the session is disarmed
+  ([session-setup.md](./session-setup.md#keeping-an-armed-session)), cancelled,
+  [rewound](./rewind.md#a-running-turn), sent a prompt, closed or archived, or when its turn
+  ends otherwise. It MUST clear `checking` when the turn carrying the check ends, and on a
+  cancel, a close or another prompt. A prompt the server's own hooks send as a turn ends clears
+  neither.
+- A server MUST publish an `_sh.uniji/session/changed` for each change.
+- A server that keeps sessions across a restart keeps `armed` with a turn that outlives it, and
+  MAY forget `checking`.
+
+A client MUST read a value it does not know as none.
 
 ### Mark
 
@@ -380,12 +412,16 @@ agent delegated to it, and the `agent` call on the parent names it
   `session_message` its parent delegated with
   ([transcript.md](./transcript.md#messages-from-another-session)).
 - **Its `state` is its own**: `running` while it works, `requires_action`
-  while a permission it asked for waits, and `idle` once it ended. It is never
+  while a permission or elicitation it asked for waits, and `idle` once it ended. It is never
   `_sh.uniji/asleep` or `_sh.uniji/lost`: a sub-agent is never bound anew.
 - **It takes no prompt, mark or archive.** Its `promptCapabilities` grant
   nothing, and a server MUST refuse `session/prompt`,
   `_sh.uniji/session/set_mark` and `session/archive` on it. A client MUST NOT
   offer a composer, pin, park or archive on its row.
+- **Its options are a reading.** `settings` and the session's `configOptions` say
+  the model, effort and permission mode it runs on, as far as its agent reports
+  them, and an option MAY list its current value alone. A server MUST refuse
+  `session/set_config_option` on it, and a client MUST NOT offer one.
 - **It is cancelled only where its agent permits.** `capabilities.cancel` is
   present exactly when the agent granted the child `cancel`
   (`SubagentSessionCapabilities.cancel`), and `session/cancel` then stops the
@@ -395,10 +431,13 @@ agent delegated to it, and the `agent` call on the parent names it
   server delivers its session topic to every connection its root session is
   active on ([subscriptions.md](./subscriptions.md#a-session-active-on-a-connection)),
   and takes its `session/cancel` there.
-- **A permission it asks for is answerable on every session above it.** It is
-  requested on its own topic, on its root session's and on each sub-agent's
-  between them, carried by each one's `_sh.uniji/session/open`, and resolved on
-  each ([permissions.md](./permissions.md#asking-every-connection)).
+- **A permission or elicitation it asks for is answerable on every session above
+  it.** It is requested on its own topic, on its root session's and on each
+  sub-agent's between them, carried by each one's `_sh.uniji/session/open`, and
+  resolved on each ([permissions.md](./permissions.md#asking-every-connection),
+  [elicitation.md](./elicitation.md#asking-every-connection)). It is background
+  work on its root, whatever turn runs there: its root's turn neither waits on
+  it nor ends it.
 - **It ends with its root's agent.** When the agent behind its root session
   goes, a server ends a sub-agent still running with a turn end and an
   `error` `state_update`.

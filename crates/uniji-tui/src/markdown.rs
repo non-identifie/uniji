@@ -72,10 +72,10 @@ pub(crate) fn inline(source: &str, ink: Ink) -> Vec<Run> {
     blocks(line, ink)
         .into_iter()
         .find_map(|block| match block {
-            Block::Text { runs, first, .. } => Some([first, runs].concat()),
+            Block::Text { runs, .. } => Some(runs),
             _ => None,
         })
-        .unwrap_or_else(|| vec![Run::new(line, ink)])
+        .unwrap_or_else(|| vec![Run::new(printable(line), ink)])
 }
 
 impl Reader {
@@ -421,6 +421,19 @@ mod tests {
             ("│ ", "│ ")
         );
         assert_eq!(runs[0].text, "quoted words");
+    }
+
+    #[test]
+    fn inline_reads_no_list_or_quote_marker_into_the_line() {
+        assert_eq!(said("- a **listed** line"), "a listed line");
+        assert_eq!(said("> a quoted line"), "a quoted line");
+        assert_eq!(said("3. a numbered line"), "a numbered line");
+    }
+
+    #[test]
+    fn a_line_with_no_text_is_read_printable() {
+        assert_eq!(said("```rust\u{1b}[2J"), "```rust");
+        assert_eq!(said("---"), "---");
     }
 
     #[test]

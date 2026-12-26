@@ -53,8 +53,17 @@ pub(crate) fn registered<'a>(
     }
     bail!(
         "this uniji connects to {} servers only, not {kind}",
-        spelled(&crate::server_kind::names(kinds), " and ")
+        listed(&crate::server_kind::names(kinds))
     )
+}
+
+/// `offered` as prose: `uniji, ahp and ssh`.
+pub(crate) fn listed(offered: &[BackendKind]) -> String {
+    match offered.split_last() {
+        Some((last, [])) => last.as_str().to_string(),
+        Some((last, rest)) => format!("{} and {last}", spelled(rest, ", ")),
+        None => String::new(),
+    }
 }
 
 pub(crate) fn spelled(offered: &[BackendKind], separator: &str) -> String {
@@ -82,7 +91,7 @@ pub(crate) fn name_offered(
             format!(
                 "What answers at a server's address. This build connects to {}; any other \
                  kind is declared but not connected to.",
-                spelled(offered, " and ")
+                listed(offered)
             )
             .into(),
         );
@@ -97,9 +106,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_core_build_offers_uniji_and_ssh() {
+    fn the_core_build_offers_uniji_ahp_and_ssh() {
         let names = crate::server_kind::names(&crate::server_kind::every(&[]));
-        assert_eq!(names, [BackendKind::UNIJI, BackendKind::SSH]);
+        assert_eq!(
+            names,
+            [
+                BackendKind::UNIJI,
+                BackendKind::named("ahp"),
+                BackendKind::SSH
+            ]
+        );
     }
 
     #[test]
@@ -110,7 +126,7 @@ mod tests {
         let refused = registered(&other, &core).unwrap_err().to_string();
         assert_eq!(
             refused,
-            "this uniji connects to uniji and ssh servers only, not gopher"
+            "this uniji connects to uniji, ahp and ssh servers only, not gopher"
         );
         let more = crate::server_kind::every(&[ServerKind {
             name: "gopher",

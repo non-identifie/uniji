@@ -32,6 +32,9 @@ pub struct Transcript<X = ()> {
     entries: Vec<TranscriptEntry>,
     /// Never lowered by a cut, so a re-read transcript reuses no entry id.
     last_id: EntryId,
+    /// Whether a turn is numbered by when it opened: see [`Transcript::read_from_the_end`].
+    dated: bool,
+    first_turn: TurnIndex,
     seq: Seq,
     /// The upstream `seq` of the frame each minted `seq` came from.
     minted: BTreeMap<Seq, u64>,
@@ -48,7 +51,64 @@ pub struct Transcript<X = ()> {
     pub own: X,
 }
 
+/// The entry ids a turn opened in one millisecond has before the next one's.
+const IDS_PER_MS: EntryId = 1_000;
+/// The numbers left below a transcript for a part whose dates would not fit under it.
+const UNDATED_ROOM: u64 = 1 << 20;
+
+impl<X: Default> Transcript<X> {
+    /// A transcript whose head may not be read yet. What a turn is numbered comes from when it
+    /// opened, so older turns fit below these, and a turn read again keeps its numbers.
+    #[must_use]
+    pub fn read_from_the_end() -> Self {
+        Self {
+            dated: true,
+            ..Self::default()
+        }
+    }
+
+    /// An empty transcript whose undated entries all come before this one's.
+    #[must_use]
+    pub fn undated_before(&self) -> Self {
+        let (id, turn) = self
+            .entries
+            .first()
+            .map_or((self.last_id, self.first_turn), |entry| {
+                (entry.id, entry.turn)
+            });
+        Self {
+            last_id: id.saturating_sub(UNDATED_ROOM),
+            first_turn: turn.saturating_sub(UNDATED_ROOM),
+            ..Self::default()
+        }
+    }
+}
+
 impl<X> Transcript<X> {
+    /// Puts the older turns of `older` ahead of this transcript's, and answers how many entries.
+    ///
+    /// # Errors
+    ///
+    /// `older`, unchanged, when its numbers do not all come before those held here.
+    pub fn prepend(&mut self, older: Self) -> Result<usize, Box<Self>> {
+        if let (Some(last), Some(first)) = (older.entries.last(), self.entries.first())
+            && (last.id >= first.id || last.turn >= first.turn)
+        {
+            return Err(Box::new(older));
+        }
+        let count = older.entries.len();
+        self.entries.splice(0..0, older.entries);
+        Ok(count)
+    }
+
+    /// Drops every entry to read the session again: a dated turn takes the numbers it had.
+    pub fn restart(&mut self) {
+        self.entries.clear();
+        if self.dated {
+            self.last_id = 0;
+        }
+    }
+
     /// Every entry folded so far, oldest first.
     #[must_use]
     pub fn entries(&self) -> &[TranscriptEntry] {
@@ -102,6 +162,13 @@ impl<X> Transcript<X> {
         self.entries.truncate(len);
     }
 
+    /// Drops the entry `id`, and says whether it was held. The others keep their ids.
+    pub fn remove(&mut self, id: EntryId) -> bool {
+        let held = self.entries.len();
+        self.entries.retain(|entry| entry.id != id);
+        self.entries.len() < held
+    }
+
     /// Every entry and resume point goes, so the next attach replays the
     /// whole upstream history; entry ids and `seq` still only rise.
     pub fn forget_history(&mut self) {
@@ -122,12 +189,23 @@ impl<X> Transcript<X> {
         self.seq
     }
 
-    fn next_turn(&self) -> TurnIndex {
-        match self.entries.last() {
-            None => 0,
-            Some(entry) if matches!(entry.body, EntryBody::TurnEnd(_)) => entry.turn + 1,
-            Some(entry) => entry.turn,
+    /// The id and turn of an entry recorded `at`.
+    fn number(&mut self, at: u64) -> (EntryId, TurnIndex) {
+        let next = match self.entries.last() {
+            None => Some(self.first_turn),
+            Some(entry) if matches!(entry.body, EntryBody::TurnEnd(_)) => Some(entry.turn + 1),
+            Some(_) => None,
+        };
+        self.last_id += 1;
+        if self.dated && next.is_some() {
+            self.last_id = self.last_id.max(at.saturating_mul(IDS_PER_MS));
         }
+        let turn = match (next, self.entries.last()) {
+            (Some(next), _) if self.dated => next.max(at),
+            (Some(next), _) => next,
+            (None, last) => last.map_or(0, |entry| entry.turn),
+        };
+        (self.last_id, turn)
     }
 }
 
@@ -192,12 +270,12 @@ impl<X: Send> TranscriptSink for Sink<'_, X> {
 
     async fn record(&self, body: impl FnOnce(EntryId) -> EntryBody + Send) -> EntryId {
         let mut held = self.transcript.lock().await;
-        held.last_id += 1;
-        let id = held.last_id;
+        let at = self.at();
+        let (id, turn) = held.number(at);
         let entry = TranscriptEntry {
             id,
-            turn: held.next_turn(),
-            recorded_at: self.at(),
+            turn,
+            recorded_at: at,
             updated_at: 0,
             body: body(id),
         };
@@ -404,6 +482,85 @@ mod tests {
 
     use super::*;
     use crate::sink::TranscriptSink;
+
+    const EARLIER: u64 = 1_794_000_000_000;
+    const LATER: u64 = EARLIER + 4_000;
+
+    async fn turn_at(transcript: &Mutex<Transcript>, at: u64) {
+        let (events, _) = broadcast::channel(8);
+        let sink = Sink {
+            session_id: "s1",
+            transcript,
+            events: &events,
+            origin: Origin {
+                seq: None,
+                recorded_at: Some(at),
+            },
+        };
+        for body in [
+            EntryBody::UserMessage(v2::UserMessage::new("m")),
+            EntryBody::AgentMessage(v2::AgentMessage::new("a")),
+        ] {
+            sink.record(move |_| body).await;
+        }
+        end_turn(&sink, END_TURN.into(), false).await;
+    }
+
+    fn numbers(transcript: &Transcript) -> Vec<(EntryId, TurnIndex)> {
+        transcript
+            .entries()
+            .iter()
+            .map(|entry| (entry.id, entry.turn))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_turn_keeps_its_numbers_wherever_the_read_starts() {
+        let long = Mutex::new(Transcript::read_from_the_end());
+        turn_at(&long, EARLIER).await;
+        turn_at(&long, LATER).await;
+        let short = Mutex::new(Transcript::read_from_the_end());
+        turn_at(&short, LATER).await;
+        let older = Mutex::new(Transcript::read_from_the_end());
+        turn_at(&older, EARLIER).await;
+
+        let long = numbers(&*long.lock().await);
+        let mut short = short.into_inner();
+        assert_eq!(numbers(&short), long[3..]);
+        assert_eq!(short.prepend(older.into_inner()).ok(), Some(3));
+        assert_eq!(numbers(&short), long);
+    }
+
+    #[tokio::test]
+    async fn older_turns_dated_after_the_held_ones_are_given_back_and_fit_undated() {
+        let held = Mutex::new(Transcript::read_from_the_end());
+        turn_at(&held, EARLIER).await;
+        let misdated = Mutex::new(Transcript::read_from_the_end());
+        turn_at(&misdated, LATER).await;
+        let mut held = held.into_inner();
+        assert!(held.prepend(misdated.into_inner()).is_err());
+
+        for _ in 0..2 {
+            let undated = Mutex::new(held.undated_before());
+            turn_at(&undated, LATER).await;
+            assert_eq!(held.prepend(undated.into_inner()).ok(), Some(3));
+        }
+
+        assert!(numbers(&held).is_sorted_by(|a, b| a.0 < b.0 && a.1 <= b.1));
+        assert_eq!(held.entries().chunk_by(|a, b| a.turn == b.turn).count(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_restarted_transcript_gives_a_turn_the_numbers_it_had() {
+        let held = Mutex::new(Transcript::read_from_the_end());
+        turn_at(&held, EARLIER).await;
+        let before = numbers(&*held.lock().await);
+
+        held.lock().await.restart();
+        turn_at(&held, EARLIER).await;
+
+        assert_eq!(numbers(&*held.lock().await), before);
+    }
 
     #[tokio::test]
     async fn ending_a_turn_settles_open_calls_records_the_end_and_emits_it() {

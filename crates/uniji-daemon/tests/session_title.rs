@@ -160,7 +160,7 @@ async fn the_first_prompt_line_titles_a_session_the_agent_left_untitled() {
         .await;
     assert_eq!(
         session.label().await,
-        ("Fix the parser".to_string(), LabelOrigin::Titled)
+        ("Fix the parser".to_string(), LabelOrigin::Prompt)
     );
 
     session.prompt("A later prompt").await;
@@ -174,7 +174,7 @@ async fn a_first_prompt_that_reads_like_the_ordinal_still_titles_the_session() {
     session.prompt("A later prompt").await;
     assert_eq!(
         session.label().await,
-        ("Session 1".to_string(), LabelOrigin::Titled)
+        ("Session 1".to_string(), LabelOrigin::Prompt)
     );
 }
 

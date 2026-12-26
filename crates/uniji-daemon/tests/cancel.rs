@@ -13,8 +13,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::broadcast;
+use uniji_daemon::asks::AskScope;
 use uniji_daemon::ipc::handle_request;
-use uniji_daemon::permission::{AskScope, RequestedPermission};
+use uniji_daemon::permission::RequestedPermission;
 use uniji_daemon::sequence::SequencedEvent;
 use uniji_daemon::state::{SharedState, TurnControl};
 use uniji_daemon::testing::{
@@ -447,7 +448,7 @@ async fn a_pending_permission_is_resolved_when_its_turn_is_cancelled() {
     // ...and the registry agrees, so a client opening the session afterwards is
     // not handed a request that has already gone.
     assert!(
-        state.permissions.pending_for(&session_id).is_empty(),
+        state.asks.permissions.pending_for(&session_id).is_empty(),
         "the withdrawn request must be gone from the registry too",
     );
 }
@@ -473,7 +474,7 @@ async fn a_permission_outliving_its_turn_is_resolved_when_the_turn_ends() {
 
     // Registered behind the daemon's back: the state a request arriving after a sweep leaves,
     // without having to win a race to produce it.
-    let (params, _answer) = state.permissions.register(
+    let (params, _answer) = state.asks.permissions.register(
         None,
         session_id.clone(),
         RequestedPermission {
@@ -484,7 +485,7 @@ async fn a_permission_outliving_its_turn_is_resolved_when_the_turn_ends() {
         |_| Ok(()),
     );
     assert_ne!(
-        state.permissions.pending_for(&session_id),
+        state.asks.permissions.pending_for(&session_id),
         [] as [uniji_protocol::permission::PermissionRequestedNotification; 0]
     );
 
@@ -515,7 +516,7 @@ async fn a_permission_outliving_its_turn_is_resolved_when_the_turn_ends() {
         RequestPermissionOutcome::Cancelled(CancelledPermissionOutcome::new())
     );
     assert_eq!(
-        state.permissions.pending_for(&session_id),
+        state.asks.permissions.pending_for(&session_id),
         [] as [uniji_protocol::permission::PermissionRequestedNotification; 0]
     );
 }
@@ -527,7 +528,7 @@ fn background_permission(
     uniji_protocol::permission::PermissionRequestedNotification,
     tokio::sync::oneshot::Receiver<RequestPermissionOutcome>,
 ) {
-    state.permissions.register(
+    state.asks.permissions.register(
         None,
         session_id.to_string(),
         RequestedPermission {
@@ -567,6 +568,7 @@ async fn a_background_ask_leaves_the_session_idle_and_reads_needs_user() {
         row.uniji.needs_user.as_deref(),
         Some(uniji_server::state::BACKGROUND_ASK)
     );
+    assert_eq!(row.uniji.attention, None);
     assert_eq!(
         open_session(&state, &session_id).await.state,
         SessionState::Idle
@@ -596,7 +598,7 @@ async fn a_cancel_leaves_background_works_asks_pending() {
     let (background, _background_answer) = background_permission(&state, &session_id);
     prompt(&state, &session_id).await;
     turn_running(&state, &session_id).await;
-    let (_turns, _turn_answer) = state.permissions.register(
+    let (_turns, _turn_answer) = state.asks.permissions.register(
         None,
         session_id.clone(),
         RequestedPermission {
@@ -613,6 +615,7 @@ async fn a_cancel_leaves_background_works_asks_pending() {
     assert_eq!(turn_ends(&mut events, &session_id).await, "cancelled");
 
     let pending: Vec<_> = state
+        .asks
         .permissions
         .pending_for(&session_id)
         .into_iter()

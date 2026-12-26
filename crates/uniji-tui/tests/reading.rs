@@ -7,14 +7,11 @@ use uniji_tui::keymap::Action;
 use uniji_tui::rows::Level;
 use uniji_tui::{Client, Shell};
 
+use crate::frames::{press, write};
 use crate::transcript::{Daemon, draws, open_first, start_daemon};
 
 const TURNS: [&str; 4] = ["turn one", "turn two", "turn three", "turn four"];
 const SAID: &str = "hello from the stub";
-
-fn press(shell: &mut Shell, code: KeyCode) {
-    shell.press(KeyEvent::new(code, KeyModifiers::NONE));
-}
 
 fn chord(shell: &mut Shell, letter: char) {
     shell.press(KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL));
@@ -27,7 +24,7 @@ async fn opened(daemon: &Daemon, prompts: &[&str]) -> Client {
     for prompt in prompts {
         daemon.prompt(&id, prompt).await;
     }
-    let mut client = daemon.connect().await;
+    let mut client = daemon.served.connect().await;
     open_first(&mut client).await;
     client.shell_mut().run(Action::Level);
     client
@@ -243,9 +240,7 @@ async fn mouse_capture_is_turned_on_from_the_palette() {
     assert!(!shell.mouse_captured(), "the terminal selects until asked");
 
     shell.run(Action::Palette);
-    for typed in "mouse".chars() {
-        press(shell, KeyCode::Char(typed));
-    }
+    write(shell, "mouse");
     press(shell, KeyCode::Enter);
     assert!(shell.mouse_captured());
 

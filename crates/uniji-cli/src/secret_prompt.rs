@@ -38,8 +38,12 @@ pub(crate) fn ask_terminal(what: &str) -> Result<String> {
     let restored = tcsetattr(&stdin, OptionalActions::Now, &saved);
     *restores() = None;
     eprintln!();
-    restored.context("turning echo back on")?;
+    echo_restored(restored)?;
     answer
+}
+
+fn echo_restored(restored: rustix::io::Result<()>) -> Result<()> {
+    restored.context("turning echo back on; if typing stays hidden, run `stty echo`")
 }
 
 fn prompt(what: &str) -> Result<()> {
@@ -72,8 +76,11 @@ fn restore_on_signal() -> Result<()> {
             _ = terminate.recv() => 143,
         };
         if let Some(saved) = restores().take() {
-            let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, &saved);
+            let restored = tcsetattr(std::io::stdin(), OptionalActions::Now, &saved);
             eprintln!();
+            if let Err(err) = echo_restored(restored) {
+                eprintln!("{err:#}");
+            }
         }
         std::process::exit(code);
     });
@@ -110,6 +117,12 @@ mod tests {
             "hunter2"
         );
         assert_eq!(read_line(&mut "".as_bytes()).expect("reads"), "");
+    }
+
+    #[test]
+    fn a_failed_echo_restore_tells_the_person_how_to_get_echo_back() {
+        let err = echo_restored(Err(rustix::io::Errno::IO)).expect_err("fails");
+        assert!(format!("{err:#}").contains("stty echo"), "{err:#}");
     }
 
     #[test]

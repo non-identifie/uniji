@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ConfigCheck",
-  "description": "The configuration's own tables and keys sit beside `file`, `present`, `unknownKeys` and `unservedServers`.",
+  "description": "The configuration's own tables and keys sit beside `file`, `present`, `unknownKeys`, `unservedServers` and `agentPlugins`.",
   "type": "object",
   "properties": {
     "file": {
@@ -91,6 +91,22 @@
       "default": {},
       "x-entry": "server"
     },
+    "hooks": {
+      "description": "What runs at a point of a session's life, one `[[hooks]]` entry each, run in the order\nwritten. An entry sets `event` and a handler: `command` on `Stop`, `SessionStart`,\n`UserPromptSubmit`, `SessionTitle`, `PreArchive`, `PreToolUse` and `PostToolUse`;\n`side-chat` on the first four; `followup` or `skill` on the first two. `PostArchive`\nand `PostWorktreeCreate` take a `command` too, and `mcp-tool` goes wherever a `command`\ndoes. It may set `timeout` (seconds) and `on-failure` (`allow` or\n`deny`). `tool` narrows the two tool events, and `source` narrows `SessionStart`.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Hook"
+      },
+      "default": [],
+      "x-read-by": "daemon, uniji hook"
+    },
+    "plugins": {
+      "description": "The Agent Plugins whose hooks run after the `[[hooks]]` entries.",
+      "$ref": "#/$defs/AgentPlugins",
+      "default": {
+        "folder": null
+      }
+    },
     "unknownKeys": {
       "type": "array",
       "items": {
@@ -103,6 +119,17 @@
       "items": {
         "type": "string"
       }
+    },
+    "agentPlugins": {
+      "description": "`null` when `plugins.folder` is `false`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AgentPluginFolder"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "required": [
@@ -302,7 +329,7 @@
       }
     },
     "UserServer": {
-      "description": "The servers this machine's clients connect to, and the daemon for one marked `relay`,\nnot what its own daemon runs: that is `[agents]`.",
+      "description": "The servers this machine's clients connect to, and the daemon for one it relays, not\nwhat its own daemon runs: that is `[agents]`.",
       "type": "object",
       "properties": {
         "kind": {
@@ -341,9 +368,12 @@
           "x-read-by": "daemon, client"
         },
         "relay": {
-          "description": "Whether the daemon connects to it and serves its sessions beside its own, with the\ncredential in the daemon's `secrets.json`. A client on this machine then reaches it\nthrough the daemon alone. Refused on a `uniji` or `ssh` server.",
-          "type": "boolean",
-          "default": false,
+          "description": "Whether the daemon connects to it and serves its sessions beside its own, with the\ncredential in the daemon's `secrets.json`. A client on this machine then reaches it\nthrough the daemon alone. Unset, the default instance relays a kind its build relays\nby default and any other instance does not. `true` is refused on an `ssh` server.",
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null,
           "x-read-by": "daemon, client"
         }
       },
@@ -544,6 +574,399 @@
           "x-read-by": "daemon"
         }
       }
+    },
+    "Hook": {
+      "description": "One `[[hooks]]` entry.",
+      "type": "object",
+      "properties": {
+        "event": {
+          "description": "The event it runs at, by its name. An unknown event refuses the file.",
+          "$ref": "#/$defs/HookEvent"
+        },
+        "tool": {
+          "description": "Narrows a tool event to one kind of call. Refused on an event that has none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolFilter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "description": "Narrows `SessionStart` to one source. Refused on any other event.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StartSource"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "command": {
+          "description": "The command to run, split as a POSIX shell splits words, `~` expanded. It is fed one\nJSON object on standard input and answers on standard output or by exit code.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "followup": {
+          "description": "Text sent to the session's agent as a new turn.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "skill": {
+          "description": "A skill the session's agent is asked to use, as a `followup` does.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "side-chat": {
+          "description": "A turn on another session, whose reply is read as a command's answer.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SideChat"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mcp-tool": {
+          "description": "A tool of an MCP server the daemon connects to, handed the event as its arguments and\nwhose result is read as a command's answer.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/McpTool"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timeout": {
+          "description": "Seconds before the command is killed, or the tool given up on, and the hook fails. Defaults to 30, or 300\nfor an observer.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "on-failure": {
+          "description": "What a failure reads as, overriding the event's default.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OnFailure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "event"
+      ]
+    },
+    "HookEvent": {
+      "description": "One point of a session's life a hook can name, by Claude Code's name for it.",
+      "oneOf": [
+        {
+          "description": "The daemon finished starting.",
+          "type": "string",
+          "const": "DaemonStart"
+        },
+        {
+          "description": "A session started, whatever its source.",
+          "type": "string",
+          "const": "SessionStart"
+        },
+        {
+          "description": "A session stopped being live.",
+          "type": "string",
+          "const": "SessionEnd"
+        },
+        {
+          "description": "Someone sent the agent a prompt, and the hook may refuse it, replace its text, or add to\nit.",
+          "type": "string",
+          "const": "UserPromptSubmit"
+        },
+        {
+          "description": "A turn ended. A `[[hooks]]` entry runs after neither a cancel nor a failure, and a plugin\nis told of every ending.",
+          "type": "string",
+          "const": "Stop"
+        },
+        {
+          "description": "A session is about to archive, and the hook may refuse or ask the agent to check first.",
+          "type": "string",
+          "const": "PreArchive"
+        },
+        {
+          "description": "A session was archived, and the removal of its worktree finished or declined.",
+          "type": "string",
+          "const": "PostArchive"
+        },
+        {
+          "description": "The daemon made or rebuilt a session's worktree, and the hook may refuse it.",
+          "type": "string",
+          "const": "PostWorktreeCreate"
+        },
+        {
+          "description": "An agent is about to run a tool, and the hook may refuse, ask the person, or change the\ninput.",
+          "type": "string",
+          "const": "PreToolUse"
+        },
+        {
+          "description": "An agent ran a tool, and the hook may hand the agent more context.",
+          "type": "string",
+          "const": "PostToolUse"
+        },
+        {
+          "description": "A title is asked for, and the hook may give it.",
+          "type": "string",
+          "const": "SessionTitle"
+        }
+      ]
+    },
+    "ToolFilter": {
+      "description": "A kind of tool call, one tool of one MCP server as `mcp:<server>/<tool>`, or `other` for a call of no known kind.",
+      "type": "string",
+      "pattern": "^(shell|file\\.read|file\\.modify|web\\.fetch|web\\.search|other|mcp:[^\\s*/]+/[^\\s*]+)$"
+    },
+    "StartSource": {
+      "description": "Where a started session came from.",
+      "oneOf": [
+        {
+          "description": "Created with nothing in it.",
+          "type": "string",
+          "const": "new"
+        },
+        {
+          "description": "A session that already was, whose agent started again.",
+          "type": "string",
+          "const": "resume"
+        },
+        {
+          "description": "Created from another session.",
+          "type": "string",
+          "const": "fork"
+        }
+      ]
+    },
+    "SideChat": {
+      "description": "A turn on another session, whose reply is the hook's answer.",
+      "type": "object",
+      "properties": {
+        "agent": {
+          "description": "The agent it runs on; the session's by default.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "description": "The model it runs on; the session's by default.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prompt": {
+          "description": "What the side chat is asked.",
+          "type": "string"
+        },
+        "context": {
+          "description": "What it is handed of the session.",
+          "$ref": "#/$defs/SideChatContext",
+          "default": "fork"
+        },
+        "mode": {
+          "description": "How much it may do: `read-only` (the default), `ask-first`, `edit`, `full`, or a\npreset id of the agent's.",
+          "$ref": "#/$defs/SideChatMode",
+          "default": "read-only"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "prompt"
+      ]
+    },
+    "SideChatContext": {
+      "description": "How much of the session a side chat is handed.",
+      "oneOf": [
+        {
+          "description": "A fork where the backend forks, else the tail.",
+          "type": "string",
+          "const": "fork"
+        },
+        {
+          "description": "The transcript's tail.",
+          "type": "string",
+          "const": "tail"
+        },
+        {
+          "description": "Nothing.",
+          "type": "string",
+          "const": "none"
+        }
+      ]
+    },
+    "SideChatMode": {
+      "description": "How much a side chat may do: a risk that holds on every agent, or one agent's own preset.",
+      "type": "string"
+    },
+    "McpTool": {
+      "description": "A tool whose result is the hook's answer.",
+      "type": "object",
+      "properties": {
+        "server": {
+          "description": "The server, by the name of the `[tools.<name>]` entry that declares it.",
+          "type": "string"
+        },
+        "tool": {
+          "description": "The tool, by the server's own name for it.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "server",
+        "tool"
+      ]
+    },
+    "OnFailure": {
+      "description": "What a hook that crashes, times out or answers badly is read as.",
+      "oneOf": [
+        {
+          "description": "The action goes ahead as if the hook had no opinion.",
+          "type": "string",
+          "const": "allow"
+        },
+        {
+          "description": "The action is held.",
+          "type": "string",
+          "const": "deny"
+        }
+      ]
+    },
+    "AgentPlugins": {
+      "description": "`[plugins]`: the Agent Plugins whose hooks Uniji runs.",
+      "type": "object",
+      "properties": {
+        "folder": {
+          "description": "The folder whose Agent Plugins' `hooks.json` hooks run after the `[[hooks]]` entries: in a\nsession Uniji hosts, and elsewhere all but `Stop` through its hook in the agent. Tool calls\nneed that hook everywhere. An absolute path, or `false` for none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PluginFolder"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "x-read-by": "daemon, uniji hook",
+          "x-kind": "absolute path or false",
+          "x-default-text": "~/.agents/plugins"
+        }
+      }
+    },
+    "PluginFolder": {
+      "description": "A folder's absolute path, or `false`.",
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "boolean",
+          "enum": [
+            false
+          ]
+        }
+      ]
+    },
+    "AgentPluginFolder": {
+      "description": "The folder of Agent Plugins, and the plugins in it that have hooks.",
+      "type": "object",
+      "properties": {
+        "folder": {
+          "type": "string"
+        },
+        "plugins": {
+          "description": "The plugins that have hooks.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/InstalledPlugin"
+          }
+        },
+        "problems": {
+          "description": "What does not run, and why.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PluginProblem"
+          }
+        }
+      },
+      "required": [
+        "folder",
+        "plugins",
+        "problems"
+      ]
+    },
+    "InstalledPlugin": {
+      "type": "object",
+      "properties": {
+        "directory": {
+          "description": "Its directory in the folder.",
+          "type": "string"
+        },
+        "hooks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PluginHook"
+          }
+        }
+      },
+      "required": [
+        "directory",
+        "hooks"
+      ]
+    },
+    "PluginHook": {
+      "type": "object",
+      "properties": {
+        "event": {
+          "type": "string"
+        },
+        "command": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "event",
+        "command"
+      ]
+    },
+    "PluginProblem": {
+      "type": "object",
+      "properties": {
+        "of": {
+          "description": "The plugin's directory, or the folder itself.",
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "of",
+        "detail"
+      ]
     }
   }
 }

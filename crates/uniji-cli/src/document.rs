@@ -6,6 +6,7 @@ use anyhow::Result;
 use schemars::JsonSchema;
 use serde::Serialize;
 use uniji_config::{BackendKind, UserConfig};
+use uniji_daemon::agent_plugins::{AgentPlugin, AgentPlugins, Found};
 use uniji_protocol::session::SessionInfo;
 
 use crate::exit::ExitKind;
@@ -23,8 +24,11 @@ pub(crate) fn emit(document: &impl Serialize, out: &mut impl Write) -> Result<()
 
 /// The wire's rows as they are, so it carries no schema of its own.
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct SessionList<'a> {
     pub(crate) sessions: &'a [SessionInfo],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) archived_left_out: Option<usize>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -170,6 +174,26 @@ pub(crate) struct Backend {
 }
 
 #[derive(Serialize, JsonSchema)]
+pub(crate) struct DiscoveredList {
+    pub(crate) servers: Vec<Discovered>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Discovered {
+    pub(crate) kind: BackendKind,
+    /// What `[servers.<id>] address` would read.
+    pub(crate) address: String,
+    pub(crate) port: u16,
+    /// The version it says it runs; `null` when it says none.
+    pub(crate) version: Option<String>,
+    /// The id it is declared under; `null` when it is not declared.
+    pub(crate) declared_as: Option<String>,
+    /// Where a credential for it sits on this machine; never its contents.
+    pub(crate) credential_file: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
 pub(crate) struct ConfigList {
     pub(crate) keys: Vec<ConfigKey>,
 }
@@ -183,7 +207,7 @@ pub(crate) struct ConfigKey {
     pub(crate) origin: String,
 }
 
-/// The configuration's own tables and keys sit beside `file`, `present`, `unknownKeys` and `unservedServers`.
+/// The configuration's own tables and keys sit beside `file`, `present`, `unknownKeys`, `unservedServers` and `agentPlugins`.
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ConfigCheck<'a> {
@@ -195,6 +219,67 @@ pub(crate) struct ConfigCheck<'a> {
     pub(crate) unknown_keys: Vec<String>,
     /// The `servers` ids whose kind this build does not connect to.
     pub(crate) unserved_servers: Vec<String>,
+    /// `null` when `plugins.folder` is `false`.
+    pub(crate) agent_plugins: Option<AgentPluginFolder>,
+}
+
+/// The folder of Agent Plugins, and the plugins in it that have hooks.
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AgentPluginFolder {
+    pub(crate) folder: String,
+    /// The plugins that have hooks.
+    pub(crate) plugins: Vec<InstalledPlugin>,
+    /// What does not run, and why.
+    pub(crate) problems: Vec<PluginProblem>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InstalledPlugin {
+    /// Its directory in the folder.
+    pub(crate) directory: String,
+    pub(crate) hooks: Vec<PluginHook>,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PluginHook {
+    pub(crate) event: String,
+    pub(crate) command: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PluginProblem {
+    /// The plugin's directory, or the folder itself.
+    pub(crate) of: String,
+    pub(crate) detail: String,
+}
+
+impl AgentPluginFolder {
+    pub(crate) fn of(plugins: &AgentPlugins, found: &Found) -> Option<Self> {
+        let installed = |plugin: &AgentPlugin| InstalledPlugin {
+            directory: plugin.directory.clone(),
+            hooks: plugin
+                .handlers
+                .iter()
+                .map(|handler| PluginHook {
+                    event: handler.event.to_string(),
+                    command: handler.command.clone(),
+                })
+                .collect(),
+        };
+        let problems = found.problems.iter().map(|problem| PluginProblem {
+            of: problem.of.clone(),
+            detail: problem.detail.clone(),
+        });
+        Some(Self {
+            folder: plugins.folder()?.display().to_string(),
+            plugins: found.plugins.iter().map(installed).collect(),
+            problems: problems.collect(),
+        })
+    }
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -289,6 +374,7 @@ mod tests {
             one::<OutdatedList>("agent-outdated"),
             one::<AdapterHostList>("agent-host-list"),
             one::<BackendList>("server-list"),
+            one::<DiscoveredList>("server-discover"),
             one::<ConfigList>("config-list"),
             one::<ConfigCheck<'static>>("config-check"),
             one::<Pairing>("pair"),

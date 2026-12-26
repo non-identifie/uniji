@@ -571,7 +571,7 @@ async fn a_rewind_of_both_forks_even_at_an_agent_cursor() {
         .await
         .expect("rewinds");
 
-    assert_eq!(log.rewinds(), []);
+    assert_eq!(log.forked_at(), []);
     assert_eq!(log.forks().len(), 1);
     assert_eq!(read(&dir, "late.txt"), None);
 }

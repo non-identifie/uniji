@@ -19,6 +19,8 @@ use uniji_server::serve::websocket_config;
 
 use crate::upstream::{SUBPROTOCOL, TOKEN_PREFIX};
 
+mod extension;
+
 /// hydra's `seq` is a record time in milliseconds, bumped to stay unique:
 /// increasing, never dense.
 const FIRST_SEQ: u64 = 1_760_000_000_000;
@@ -51,6 +53,7 @@ struct State {
     deletes: Vec<Value>,
     delete_refusal: Option<Value>,
     close_refusal: Option<Value>,
+    attach_refusal: Option<Value>,
     cancels: Vec<Value>,
     prompt_cancels: Vec<Value>,
     set_config_options: Vec<Value>,
@@ -94,6 +97,7 @@ struct State {
     /// the route would.
     agents: Option<Vec<Value>>,
     default_agent: Option<String>,
+    config_route: ConfigRoute,
     /// Every connection is refused, as a daemon that is not running refuses them.
     down: bool,
     /// Every connection stops reading, its socket left open, as a hung daemon's is.
@@ -104,6 +108,17 @@ struct State {
     forks: Vec<Value>,
     /// What each new fork's first rewind is refused with.
     seeding_forks: Option<(i64, String)>,
+    /// The connection that last sent `hydra-acp/mcp_tools/register`, and its params.
+    registered: Option<(usize, Value)>,
+    invokes: u32,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum ConfigRoute {
+    #[default]
+    Served,
+    /// `GET /v1/config` answers 500.
+    Failing,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -759,6 +774,11 @@ impl FakeHydra {
         }
     }
 
+    /// `GET /v1/config` answers 500 from now on.
+    pub fn fail_config(&self) {
+        self.state().config_route = ConfigRoute::Failing;
+    }
+
     /// The working directory the fake names for new sessions.
     pub fn set_default_cwd(&self, cwd: &str) {
         self.state().default_cwd = Some(cwd.to_string());
@@ -1014,6 +1034,11 @@ impl FakeHydra {
     /// Every `session/close` heard, in order.
     pub fn closes(&self) -> Vec<Value> {
         self.state().closes.clone()
+    }
+
+    /// Refuses the next `session/attach`.
+    pub fn refuse_next_attach(&self) {
+        self.state().attach_refusal = Some(json!({"code": -32603, "message": "attach refused"}));
     }
 
     /// Refuses the next `session/close`.
@@ -1374,6 +1399,14 @@ fn rest(state: &mut State, target: &str) -> Vec<u8> {
             };
         }
         "/v1/config" => {
+            if state.config_route == ConfigRoute::Failing {
+                return http::response(
+                    500,
+                    "Internal Server Error",
+                    "application/json",
+                    br#"{"error":"failed"}"#,
+                );
+            }
             if state.default_agent.is_none() && state.default_cwd.is_none() {
                 return not_found();
             }
@@ -1632,6 +1665,11 @@ fn answer(
         Some("hydra-acp/session/rewind") => state.rewind(&params),
         Some("hydra-acp/prompt/cancel") => Ok(state.cancel_queued(&params)),
         Some("hydra-acp/session/fork") => state.fork(connection, out, &params),
+        Some("hydra-acp/mcp_tools/register") => {
+            let registered = params["tools"].as_array().map_or(0, Vec::len);
+            state.registered = Some((connection, params.clone()));
+            Ok(json!({"ok": true, "registered": registered}))
+        }
         Some(other) => {
             Err(json!({"code": -32601, "message": format!("method not found: {other}")}))
         }
@@ -1884,6 +1922,9 @@ fn attach(
     params: &Value,
 ) -> Result<Value, Value> {
     state.attaches.push(params.clone());
+    if let Some(refusal) = state.attach_refusal.take() {
+        return Err(refusal);
+    }
     let session_id = params
         .get("sessionId")
         .and_then(Value::as_str)

@@ -583,6 +583,19 @@
       ],
       "type": "object"
     },
+    "AttentionRequest": {
+      "description": "What a session's `needsUser` was raised with, which a person can dismiss.",
+      "properties": {
+        "details": {
+          "description": "What to read before acting, as Markdown; absent when the reason says it all.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "AuthMethodKind": {
       "anyOf": [
         {
@@ -933,6 +946,45 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "DisarmArchiveRequest": {
+      "description": "`_sh.uniji/session/disarm_archive`'s params: a person keeps an armed session.",
+      "properties": {
+        "sessionId": {
+          "description": "The session to keep. One that is not armed is left as it is.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "DisarmArchiveResponse": {
+      "description": "The answer to `_sh.uniji/session/disarm_archive`.",
+      "type": "object"
+    },
+    "DismissAttentionRequest": {
+      "description": "`_sh.uniji/session/dismiss_attention`'s params: a person puts a request aside.",
+      "properties": {
+        "reason": {
+          "description": "The `needsUser` dismissed. One the session no longer holds changes nothing.",
+          "type": "string"
+        },
+        "sessionId": {
+          "description": "The session whose request is dismissed.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "DismissAttentionResponse": {
+      "description": "The answer to `_sh.uniji/session/dismiss_attention`.",
       "type": "object"
     },
     "ElicitationBody": {
@@ -1363,6 +1415,19 @@
       ],
       "description": "What a `session/update` carrying an entry's envelope does to the transcript."
     },
+    "EnumOptionMeta": {
+      "description": "What Uniji marks on an option of a choice property, under `sh.uniji/enumOption`.",
+      "properties": {
+        "preview": {
+          "description": "Markdown shown under the option, to compare it with the others.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "ErrorBody": {
       "description": "Something the agent reported failing.",
       "properties": {
@@ -1642,6 +1707,27 @@
       },
       "required": [
         "order"
+      ],
+      "type": "object"
+    },
+    "GenerateTitleRequest": {
+      "description": "`session/set_title` with no `title`: a request for one to be generated now. Served only\nunder [`key::GENERATE_TITLE`], and answered as a title set is. One marked\n[`propose`](SessionSetTitleMeta::propose) stores nothing.",
+      "properties": {
+        "_meta": {
+          "additionalProperties": true,
+          "description": "[`SessionSetTitleMeta`] under [`key::SESSION_SET_TITLE`].",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "sessionId": {
+          "description": "The session to title.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
       ],
       "type": "object"
     },
@@ -2123,6 +2209,25 @@
         "seq"
       ],
       "type": "object"
+    },
+    "PendingArchive": {
+      "anyOf": [
+        {
+          "const": "armed",
+          "description": "The session archives when its turn ends normally.",
+          "type": "string"
+        },
+        {
+          "const": "checking",
+          "description": "A guard has the session's agent check first, and nothing is armed yet.",
+          "type": "string"
+        },
+        {
+          "description": "A value this build does not know, kept as received. Read as no archive pending.",
+          "type": "string"
+        }
+      ],
+      "description": "An archive asked for that has not landed, because the session's turn is running."
     },
     "PermissionBody": {
       "description": "A permission the agent asked for, and how it ended.",
@@ -2813,6 +2918,32 @@
       "description": "The params of `_sh.uniji/server/stopping`. Empty, so it can gain members.",
       "type": "object"
     },
+    "SessionArchiveMeta": {
+      "description": "What Uniji adds to `session/archive`, under [`key::SESSION_ARCHIVE`].",
+      "properties": {
+        "force": {
+          "description": "Skips the guards of `PreArchive`, never what removing a worktree protects.\nAbsent means false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SessionArchiveResponseMeta": {
+      "description": "What Uniji adds to the answer of `session/archive`, under [`key::SESSION_ARCHIVE`].",
+      "properties": {
+        "checking": {
+          "description": "The session is not archived yet: a guard asked its agent to check first, which archives it\nonce it has, or its running turn has still to end. Absent means false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "SessionChangedNotification": {
       "description": "One session's whole row, as it now stands, never a delta. The protocol specification's *Session\nstate* page, § `_sh.uniji/session/changed`, states the rules.",
       "properties": {
@@ -3103,6 +3234,17 @@
             "null"
           ]
         },
+        "attention": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttentionRequest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What an agent, or a review, asked beside `needsUser`; absent when nobody is awaited,\nand when the server wrote the sentence for a request held in the background."
+        },
         "background": {
           "description": "How many pieces of the session's work are still live in the background,\npaused ones included; absent when the server cannot observe them.",
           "format": "uint32",
@@ -3182,6 +3324,17 @@
             "string",
             "null"
           ]
+        },
+        "pendingArchive": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PendingArchive"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The archive that waits on the session's turn; absent when none does."
         },
         "promptCapabilities": {
           "$ref": "acp.json#/$defs/PromptCapabilities",
@@ -3288,6 +3441,16 @@
         "partial": {
           "description": "The server is still reading its agents' list, so a row left out may yet\narrive.",
           "type": "boolean"
+        },
+        "partialBackends": {
+          "description": "The `sh.uniji/backends` ids whose part is partial; absent, every part is.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "seq": {
           "description": "The `sessions` topic's `seq` this snapshot reflects. The protocol specification's *Session\nstate* page, § Ordering the `sessions` topic, states how a client applies it.",
@@ -3480,11 +3643,38 @@
       },
       "type": "object"
     },
+    "SessionSetConfigOptionMeta": {
+      "description": "What Uniji adds to `session/set_config_option`, under [`key::SESSION_SET_CONFIG_OPTION`].",
+      "properties": {
+        "confirm": {
+          "description": "The `confirm` of the refusal a person has confirmed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "SessionSetTitleMeta": {
       "description": "What Uniji adds to `session/set_title`, under [`key::SESSION_SET_TITLE`].",
       "properties": {
         "generated": {
           "description": "A title nobody chose, such as a hook's answer: it leaves a title a person\ngave in place. An agent naming its own session acts for the person and\ndoes not set it. Absent means false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "hook": {
+          "description": "The value of `UNIJI_HOOK` in the hook sending the request. Present, the title is a\nhook's, and so a generated one, whatever else the request says.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "propose": {
+          "description": "On a request for a title, answers the one generated and stores nothing. Absent means\nfalse.",
           "type": [
             "boolean",
             "null"

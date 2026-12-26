@@ -219,12 +219,14 @@ async fn a_scripted_session_comes_back_scripted_with_its_parent() {
 fn renamed(label: &str) -> Record {
     Record::Renamed {
         label: label.to_string(),
+        generated: false,
     }
 }
 
 fn titled(title: &str) -> Record {
     Record::Titled {
         title: title.to_string(),
+        prompt: false,
     }
 }
 
@@ -282,6 +284,38 @@ fn a_generated_title_outranks_the_agent_and_yields_to_a_person() {
     assert_eq!(
         labelled(&[generated("first"), renamed("Mine")]),
         ("Mine".to_string(), LabelOrigin::Renamed),
+    );
+}
+
+#[test]
+fn a_prompt_line_yields_to_any_other_title_and_replaces_none() {
+    let prompt = || Record::Titled {
+        title: "Fix the parser".to_string(),
+        prompt: true,
+    };
+    assert_eq!(
+        labelled(&[prompt()]),
+        ("Fix the parser".to_string(), LabelOrigin::Prompt),
+    );
+    assert_eq!(
+        labelled(&[prompt(), titled("Agent's own")]),
+        ("Agent's own".to_string(), LabelOrigin::Titled),
+    );
+    assert_eq!(
+        labelled(&[titled("Agent's own"), prompt()]),
+        ("Agent's own".to_string(), LabelOrigin::Titled),
+    );
+}
+
+#[test]
+fn a_generated_rename_is_a_persons_over_an_earlier_one() {
+    let asked_for = Record::Renamed {
+        label: "Asked for".to_string(),
+        generated: true,
+    };
+    assert_eq!(
+        labelled(&[renamed("Typed"), asked_for, titled("Agent's own")]),
+        ("Asked for".to_string(), LabelOrigin::Renamed),
     );
 }
 
@@ -769,7 +803,7 @@ fn compared(entry: &SessionEntry) -> String {
             (&entry.acp_session_id, &entry.cwd, &entry.repo),
             (&entry.worktree, &entry.source_worktree, entry.errored),
             (&entry.config, entry.archived_at, &entry.mark),
-            (entry.unread_since, entry.archive_armed, &entry.needs_user),
+            (entry.unread_since, &entry.pending_archive, &entry.attention),
             (entry.last_activity_at, entry.last_prompt_at),
             (entry.notify, entry.scripted, &entry.pending_context_lost),
         )
@@ -933,7 +967,7 @@ async fn an_arm_on_a_turn_a_restart_cut_off_is_restored() {
 
     let (restored, _unsettled) = restore_unsettled(dir.path()).await;
 
-    assert!(restored.sessions[id].archive_armed);
+    assert!(restored.sessions[id].is_archive_armed());
 }
 
 #[tokio::test]
@@ -948,7 +982,7 @@ async fn a_turn_end_after_the_arm_leaves_it_disarmed() {
 
     let (_dir, restored) = restored_from(id, &lines).await;
 
-    assert!(!restored.sessions[id].archive_armed);
+    assert!(!restored.sessions[id].is_archive_armed());
 }
 
 #[tokio::test]
@@ -958,8 +992,8 @@ async fn a_cut_off_turn_closed_as_cancelled_leaves_it_disarmed() {
 
     let (dir, restored) = restored_from(id, &lines).await;
 
-    assert!(!restored.sessions[id].archive_armed);
-    assert!(!restore(dir.path()).await.sessions[id].archive_armed);
+    assert!(!restored.sessions[id].is_archive_armed());
+    assert!(!restore(dir.path()).await.sessions[id].is_archive_armed());
 }
 
 #[tokio::test]

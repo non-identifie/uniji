@@ -24,6 +24,7 @@ testing = []
 [[test]]
 name = "integration"
 path = "tests/integration.rs"
+required-features = ["testing"]
 
 [[example]]
 name = "hydra-harness"
@@ -35,8 +36,7 @@ uniji-server = { workspace = true }
 agent-client-protocol = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-webpki-roots"] }
-# hydra's REST list, on the TLS stack above: no client crate the graph lacked
-#.
+# hydra's REST list, on the TLS stack above: no client crate the graph lacked.
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = { workspace = true }

@@ -4,9 +4,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
-use tokio::net::{TcpListener, UnixListener};
 use uniji_server::devices::DeviceStore;
 
+use crate::Listeners;
 use crate::state::SharedState;
 
 /// [`crate::serve_all`], plus the tunnel when `opentunnel.on` is set. A tunnel that cannot be
@@ -17,8 +17,7 @@ use crate::state::SharedState;
 /// What [`crate::serve_all`] fails with, or, with the tunnel on, a loopback port that cannot
 /// be bound, an `opentunnel.server` that is not a URL, or an unreadable device store.
 pub(crate) async fn serve_all(
-    listener: UnixListener,
-    ws_listener: Option<(TcpListener, DeviceStore)>,
+    listeners: Listeners,
     state: Arc<SharedState>,
     opentunnel: &uniji_config::OpenTunnel,
     instance: &uniji_config::Instance,
@@ -26,17 +25,9 @@ pub(crate) async fn serve_all(
 ) -> Result<()> {
     forget_address(&instance.opentunnel_address_file());
     if !opentunnel.on {
-        return crate::serve_all(listener, ws_listener, state).await;
+        return crate::serve_all(listeners, state).await;
     }
-    serve_tunnelled(
-        listener,
-        ws_listener,
-        state,
-        opentunnel,
-        instance,
-        devices_file,
-    )
-    .await
+    serve_tunnelled(listeners, state, opentunnel, instance, devices_file).await
 }
 
 /// The address stays only while the tunnel that answers at it may be up, so `uniji pair`
@@ -51,8 +42,7 @@ fn forget_address(file: &Path) {
 
 #[cfg(feature = "opentunnel")]
 async fn serve_tunnelled(
-    listener: UnixListener,
-    ws_listener: Option<(TcpListener, DeviceStore)>,
+    listeners: Listeners,
     state: Arc<SharedState>,
     opentunnel: &uniji_config::OpenTunnel,
     instance: &uniji_config::Instance,
@@ -74,14 +64,14 @@ async fn serve_tunnelled(
         opentunnel.server.as_deref(),
         target,
     )?;
-    let gate = match &ws_listener {
+    let gate = match &listeners.ws {
         Some((_, devices)) => devices.clone(),
         None => DeviceStore::open(devices_file)?,
     };
     let keeping = AbortOnDrop(tokio::spawn(keeping.run()));
     tracing::info!(%target, "opentunnel.on is set; bringing the tunnel up");
     let served = tokio::try_join!(
-        crate::serve_all(listener, ws_listener, state.clone()),
+        crate::serve_all(listeners, state.clone()),
         crate::ws::serve_tunnelled(tunnelled, state, gate),
     );
     drop(keeping);
@@ -90,8 +80,7 @@ async fn serve_tunnelled(
 
 #[cfg(not(feature = "opentunnel"))]
 async fn serve_tunnelled(
-    listener: UnixListener,
-    ws_listener: Option<(TcpListener, DeviceStore)>,
+    listeners: Listeners,
     state: Arc<SharedState>,
     _opentunnel: &uniji_config::OpenTunnel,
     _instance: &uniji_config::Instance,
@@ -100,7 +89,7 @@ async fn serve_tunnelled(
     tracing::warn!(
         "opentunnel.on is set, but this build has no OpenTunnel client; serving without it"
     );
-    crate::serve_all(listener, ws_listener, state).await
+    crate::serve_all(listeners, state).await
 }
 
 #[cfg(feature = "opentunnel")]
@@ -147,8 +136,11 @@ mod tests {
 
         let serving = tokio::spawn(async move {
             serve_all(
-                listener,
-                Some((tcp, devices)),
+                Listeners {
+                    unix: listener,
+                    ws: Some((tcp, devices)),
+                    mcp: None,
+                },
                 state,
                 &opentunnel,
                 &instance,

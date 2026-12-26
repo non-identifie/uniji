@@ -8,15 +8,16 @@ use serde_json::{Value, json};
 use uniji_hermes::Hub;
 use uniji_hermes::testing::FakeHermes;
 use uniji_protocol::directory::{DirectoryListing, ListDirectoryRequest};
-use uniji_protocol::entry::EntryBody;
+use uniji_protocol::entry::{EntryBody, v2};
 use uniji_protocol::envelope::{RpcError, error_code};
 use uniji_protocol::file::FetchFileRequest;
 use uniji_protocol::file_link::{FileLink, blob_links, message_links};
 use uniji_protocol::meta::key;
-use uniji_protocol::prompt::{BlobResourceContents, file_uri};
-use uniji_server::backend::Backend;
+use uniji_protocol::prompt::{BlobResourceContents, PromptRequest, file_uri, media_uri};
+use uniji_server::backend::{Backend, Withdrawal};
+use uniji_server::file_links::host_media_id;
 
-use crate::common::{self, event_frame, opened};
+use crate::common::{self, event_frame, opened, sent};
 
 const ROOT: &str = "/w";
 
@@ -326,10 +327,163 @@ async fn a_linked_reply_keeps_its_links_once_its_session_is_held_again() {
     let links = links(&hub).await;
 
     assert_eq!(uris(&links), [file_uri(Path::new("/w/notes.md"))]);
-    let resumes = fake
-        .requests()
-        .iter()
-        .filter(|request| request["method"] == "session.resume")
-        .count();
+    let resumes = sent(&fake, "session.resume").len();
     assert_eq!(resumes, 2, "the session was held again");
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0";
+const HANDED_OVER: &str = "Here:\nMEDIA:/elsewhere/shot.png\n\nSee `/w/notes.md`.";
+
+async fn fetched_media(
+    hub: &Hub,
+    path: &str,
+    session_id: Option<String>,
+) -> Result<BlobResourceContents, RpcError> {
+    let reply = hub
+        .fetch(FetchFileRequest {
+            agent: None,
+            uri: media_uri(&host_media_id(Path::new(path))),
+            session_id,
+            preview: None,
+        })
+        .await?;
+    Ok(serde_json::from_value(reply).expect("a blob"))
+}
+
+/// Each block of the last reply: its text, or the uri it links.
+async fn last_reply(hub: &Hub) -> Vec<String> {
+    let transcript = opened(hub).await.transcript;
+    let content = transcript
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.body {
+            EntryBody::AgentMessage(message) => message.content.value().cloned(),
+            _ => None,
+        })
+        .expect("a reply");
+    content
+        .into_iter()
+        .map(|block| match block {
+            v2::ContentBlock::Text(text) => text.text,
+            v2::ContentBlock::ResourceLink(link) => link.uri,
+            other => panic!("neither text nor a link: {other:?}"),
+        })
+        .collect()
+}
+
+fn handed_over() -> Vec<String> {
+    vec![
+        "Here:\n".into(),
+        media_uri(&host_media_id(Path::new("/elsewhere/shot.png"))),
+        "\nSee `/w/notes.md`.".into(),
+    ]
+}
+
+#[tokio::test]
+async fn a_file_a_reply_hands_over_is_linked_and_served_from_outside_the_root() {
+    let (fake, hub) = with_files().await;
+    fake.put_bytes("/elsewhere/shot.png", PNG);
+
+    let links = reply(&fake, &hub, HANDED_OVER, "complete").await;
+
+    assert_eq!(last_reply(&hub).await, handed_over());
+    assert_eq!(uris(&links), [file_uri(Path::new("/w/notes.md"))]);
+    let blob = fetched_media(&hub, "/elsewhere/shot.png", Some(common::session()))
+        .await
+        .expect("served");
+    assert_eq!(
+        blob.mime_type.map(|it| it.to_string()).as_deref(),
+        Some("image/png")
+    );
+    assert_eq!(blob.blob, data_encoding::BASE64.encode(PNG));
+}
+
+#[tokio::test]
+async fn a_tag_a_reply_ends_on_is_linked_however_its_turn_ends() {
+    for status in ["complete", "interrupted", "error"] {
+        let (fake, hub) = with_files().await;
+        reply(&fake, &hub, "Here:\nMEDIA:/elsewhere/shot.png", status).await;
+        assert_eq!(last_reply(&hub).await, handed_over()[..2], "{status}");
+    }
+}
+
+#[tokio::test]
+async fn a_reply_read_back_from_the_store_links_what_it_handed_over() {
+    let (fake, hub) = with_files().await;
+    fake.answer_next(
+        "session.resume",
+        Ok(resumed_with(&[
+            json!({"role": "user", "text": "show me", "row_id": 9001}),
+            json!({"role": "assistant", "text": HANDED_OVER, "row_id": 9002}),
+        ])),
+    );
+
+    assert_eq!(last_reply(&hub).await, handed_over());
+}
+
+#[tokio::test]
+async fn a_media_address_resolves_only_in_the_session_whose_reply_handed_it_over() {
+    let (fake, hub) = with_files().await;
+    fake.put_bytes("/elsewhere/shot.png", PNG);
+    fake.put_bytes("/elsewhere/other.png", PNG);
+    reply(&fake, &hub, HANDED_OVER, "complete").await;
+
+    for (path, session) in [
+        ("/elsewhere/shot.png", None),
+        ("/elsewhere/other.png", Some(common::session())),
+    ] {
+        let refused = fetched_media(&hub, path, session)
+            .await
+            .expect_err("refused");
+        assert_eq!(refused.code, error_code::RESOURCE_NOT_FOUND, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_the_media_its_name_says_is_not_served() {
+    let (fake, hub) = with_files().await;
+    fake.put_link("/elsewhere/shot.png", "/elsewhere/secret.txt");
+    reply(&fake, &hub, HANDED_OVER, "complete").await;
+
+    let refused = fetched_media(&hub, "/elsewhere/shot.png", Some(common::session()))
+        .await
+        .expect_err("refused");
+
+    assert_eq!(refused.code, error_code::RESOURCE_NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_link_a_client_put_in_its_own_prompt_opens_no_host_file() {
+    let (fake, hub) = with_files().await;
+    fake.put_bytes("/elsewhere/shot.png", PNG);
+    opened(&hub).await;
+    fake.answer_next("prompt.submit", Ok(json!({"status": "streaming"})));
+    let mut events = hub.events();
+    let uri = media_uri(&host_media_id(Path::new("/elsewhere/shot.png")));
+    let prompt: PromptRequest = serde_json::from_value(json!({
+        "sessionId": common::session(),
+        "prompt": [
+            {"type": "text", "text": "look"},
+            {"type": "resource_link", "name": "shot.png", "uri": uri, "mimeType": "image/png"},
+        ],
+    }))
+    .expect("a prompt");
+    hub.prompt(prompt, Withdrawal::never())
+        .await
+        .expect("accepted");
+    fake.push(event_frame("message.start", &json!({}), 1));
+    fake.push(event_frame(
+        "message.complete",
+        &json!({"status": "complete", "text": "ok"}),
+        2,
+    ));
+    common::until_turn_end(&mut events).await;
+    let held = serde_json::to_string(&opened(&hub).await.transcript).expect("serialises");
+    assert!(held.contains(&uri), "the prompt keeps its link: {held}");
+
+    let refused = fetched_media(&hub, "/elsewhere/shot.png", Some(common::session()))
+        .await
+        .expect_err("refused");
+
+    assert_eq!(refused.code, error_code::RESOURCE_NOT_FOUND);
 }

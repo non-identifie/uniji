@@ -46,6 +46,8 @@ pub(crate) struct Observation {
     /// Owes a phone what needs a person, never a turn that only finished.
     pub(crate) unattended: bool,
     pub(crate) needs_user: Option<String>,
+    /// The turn's last word was a request the person had put aside, which owes no push.
+    pub(crate) silenced: bool,
     pub(crate) last_prompt_at: Option<u64>,
     pub(crate) said: Said,
 }
@@ -195,6 +197,11 @@ impl Tracker {
                     tracked.needs_you_at = Some(now + hold);
                 }
             }
+            SessionState::Idle if observation.silenced => {
+                tracked.needs_you_at = None;
+                tracked.working = false;
+                tracked.settled_at = None;
+            }
             SessionState::Idle => {
                 tracked.needs_you_at = None;
                 if observation.background_open {
@@ -299,6 +306,7 @@ mod tests {
             notify: true,
             unattended: false,
             needs_user: None,
+            silenced: false,
             last_prompt_at: None,
             said: Said::default(),
         }
@@ -428,6 +436,23 @@ mod tests {
         run.see(observed(SessionState::Running));
         run.see(needs_user(SessionState::Idle, "rebase"));
         assert_eq!(run.elapse(), [PushEvent::NeedsUser]);
+    }
+
+    #[test]
+    fn a_turn_that_ends_on_a_dismissed_reason_tells_nothing() {
+        let mut run = Run::new();
+        run.see(observed(SessionState::Running));
+        run.see(Observation {
+            silenced: true,
+            background_open: true,
+            ..observed(SessionState::Idle)
+        });
+        assert_eq!(run.elapse(), []);
+        run.see(Observation {
+            silenced: true,
+            ..observed(SessionState::Idle)
+        });
+        assert_eq!(run.elapse(), []);
     }
 
     #[test]

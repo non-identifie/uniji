@@ -55,6 +55,12 @@ pub const MARK_READ: &str = "_sh.uniji/session/mark_read";
 /// Pin, park or unmark a session on every client. Served only where
 /// `capabilities.session._meta["sh.uniji/mark"]` lists a mark.
 pub const SET_MARK: &str = "_sh.uniji/session/set_mark";
+/// Put aside what an agent asked of a person, on every client. Only on a server that advertises
+/// `capabilities.session._meta["sh.uniji/attention"]`.
+pub const DISMISS_ATTENTION: &str = "_sh.uniji/session/dismiss_attention";
+/// Keep a session that is armed to archive when its turn ends. Only on a server that advertises
+/// `capabilities.session._meta["sh.uniji/pendingArchive"]`.
+pub const DISARM_ARCHIVE: &str = "_sh.uniji/session/disarm_archive";
 /// Bind a push endpoint for the events a client asks for.
 pub const PUSH_REGISTER: &str = "_sh.uniji/push/register";
 /// ACP's `session/set_config_option`: set one of the agent's own options, whatever the session is
@@ -104,6 +110,8 @@ pub const ALL: &[&str] = &[
     UNARCHIVE,
     MARK_READ,
     SET_MARK,
+    DISMISS_ATTENTION,
+    DISARM_ARCHIVE,
     PUSH_REGISTER,
     SET_CONFIG_OPTION,
     SUBSCRIBE,

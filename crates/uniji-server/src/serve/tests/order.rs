@@ -14,21 +14,11 @@ fn prompt_frame(id: u64, session_id: &str) -> Value {
 #[tokio::test]
 async fn a_request_on_another_session_is_answered_before_a_slow_one_before_it() {
     let stub = Arc::new(Stub::default());
-    let (outbound, mut lines) = Outbox::new();
-    let (received, inbound) = mpsc::channel(INBOUND_DEPTH);
-    tokio::spawn(answer_in_order(
-        Arc::clone(&stub),
-        inbound,
-        outbound,
-        Opening::default(),
-    ));
+    let (received, mut lines) = answering_with(Arc::clone(&stub));
     stub.config_held.notify_one();
     greeted(&received, &mut lines, &["a1", "a2"]).await;
     for frame in [prompt_frame(1, "a1"), set_config_frame(2, "a2", "opus")] {
-        received
-            .send(frame.to_string().into_bytes())
-            .await
-            .expect("answering");
+        feed(&received, &frame).await;
     }
 
     let fast = tokio::time::timeout(Duration::from_secs(5), next_frame(&mut lines))
@@ -42,20 +32,10 @@ async fn a_request_on_another_session_is_answered_before_a_slow_one_before_it() 
 #[tokio::test]
 async fn a_config_set_takes_effect_before_the_prompt_sent_behind_it() {
     let stub = Arc::new(Stub::default());
-    let (outbound, mut lines) = Outbox::new();
-    let (received, inbound) = mpsc::channel(INBOUND_DEPTH);
-    tokio::spawn(answer_in_order(
-        Arc::clone(&stub),
-        inbound,
-        outbound,
-        Opening::default(),
-    ));
+    let (received, mut lines) = answering_with(Arc::clone(&stub));
     greeted(&received, &mut lines, &["a1"]).await;
     for frame in [set_config_frame(1, "a1", "opus"), prompt_frame(2, "a1")] {
-        received
-            .send(frame.to_string().into_bytes())
-            .await
-            .expect("answering");
+        feed(&received, &frame).await;
     }
     for _ in 0..50 {
         tokio::task::yield_now().await;
@@ -78,14 +58,7 @@ async fn a_config_set_takes_effect_before_the_prompt_sent_behind_it() {
 #[tokio::test]
 async fn a_prompt_withdrawn_while_it_waits_still_holds_back_the_requests_behind_it() {
     let stub = Arc::new(Stub::default());
-    let (outbound, mut lines) = Outbox::new();
-    let (received, inbound) = mpsc::channel(INBOUND_DEPTH);
-    tokio::spawn(answer_in_order(
-        Arc::clone(&stub),
-        inbound,
-        outbound,
-        Opening::default(),
-    ));
+    let (received, mut lines) = answering_with(Arc::clone(&stub));
     greeted(&received, &mut lines, &["a1"]).await;
     for frame in [
         set_config_frame(1, "a1", "opus"),
@@ -93,10 +66,7 @@ async fn a_prompt_withdrawn_while_it_waits_still_holds_back_the_requests_behind_
         prompt_frame(3, "a1"),
         json!({"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": 2}}),
     ] {
-        received
-            .send(frame.to_string().into_bytes())
-            .await
-            .expect("answering");
+        feed(&received, &frame).await;
     }
     let withdrawn = next_frame(&mut lines).await;
     assert_eq!(withdrawn["id"], 2, "{withdrawn}");
@@ -124,31 +94,19 @@ async fn a_prompt_withdrawn_while_it_waits_still_holds_back_the_requests_behind_
 #[tokio::test]
 async fn requests_behind_an_accepted_steer_are_served_before_it_is_delivered() {
     let stub = Arc::new(Stub::default());
-    let (outbound, mut lines) = Outbox::new();
-    let (received, inbound) = mpsc::channel(INBOUND_DEPTH);
-    tokio::spawn(answer_in_order(
-        Arc::clone(&stub),
-        inbound,
-        outbound,
-        Opening::default(),
-    ));
-    let frame = |value: Value| value.to_string().into_bytes();
+    let (received, mut lines) = answering_with(Arc::clone(&stub));
     stub.config_held.notify_one();
     greeted(&received, &mut lines, &["a1"]).await;
-    for line in [
-        frame(
-            json!({"jsonrpc": "2.0", "id": 1, "method": "session/prompt", "params": {
-                "sessionId": "a1",
-                "prompt": [{"type": "text", "text": "and"}],
-                "_meta": {"sh.uniji/prompt": {"delivery": "steer"}},
-            }}),
-        ),
-        frame(
-            json!({"jsonrpc": "2.0", "id": 2, "method": "session/set_config_option",
+    for frame in [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "session/prompt", "params": {
+            "sessionId": "a1",
+            "prompt": [{"type": "text", "text": "and"}],
+            "_meta": {"sh.uniji/prompt": {"delivery": "steer"}},
+        }}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "session/set_config_option",
             "params": {"sessionId": "a1", "configId": "mode", "type": "id", "value": "plan"}}),
-        ),
     ] {
-        received.send(line).await.expect("answering");
+        feed(&received, &frame).await;
     }
     let mut answered = Vec::new();
     let mut next = async || loop {

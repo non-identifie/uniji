@@ -211,5 +211,6 @@ pub(crate) fn wait_out(state: &Arc<SharedState>, socket: PathBuf, turns: Unsettl
         for session_id in &sessions {
             crate::session_view::publish_session_changed(&state, session_id).await;
         }
+        crate::finish_notice::deliver_owed(&state).await;
     });
 }

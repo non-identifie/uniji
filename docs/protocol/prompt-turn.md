@@ -107,7 +107,8 @@ Any other mid-turn prompt waits for its own turn.
   [`promptCapabilities`](./session-state.md#the-row) do not grant, reason
   `unsupportedContent`. A prompt over the server's size bound is refused with
   reason `tooLarge` (`what: "prompt"`), and a `resource_link` to an upload the
-  server no longer holds with reason `uploadGone`. Which
+  server no longer holds with reason `uploadGone`. One a check on the server
+  denies has reason `promptDenied`, with the check's own in `detail`. Which
   block needs which capability is ACP's rule; a session's own
   `promptCapabilities` is Uniji's member, typed as ACP v2's, because the
   agents behind one server accept different content.
@@ -195,9 +196,10 @@ is bound to an agent before its prompt is inserted.
   `_sh.uniji/error` with `code` `worktree_unrestored` after any
   `worktree_recut`, naming why and where the changes are kept.
 - A bind that fails is refused with `AGENT_UNAVAILABLE` (-31004): reason
-  `notConfigured` when the server no longer declares the session's agent, and
-  `cannotRun` when it cannot start. The prompt is not inserted and nothing is
-  recorded.
+  `notConfigured` when the server no longer declares the session's agent,
+  `cannotRun` when it cannot start, and `hooksNotLoaded` when it would run none of
+  the hooks the server holds its tool calls to. The prompt is not inserted and
+  nothing is recorded.
 - The prompt is checked against `promptCapabilities` after the bind, since an
   unbound session grants none until an agent is behind it.
 - Two prompts racing to bind the same session MUST produce one binding.

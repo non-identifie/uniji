@@ -2,6 +2,7 @@
 //! answered by the daemon's handlers in [`crate::ipc`].
 
 use std::future::{Future, ready};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -9,12 +10,13 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use uniji_protocol::account::AccountListResponse;
 use uniji_protocol::auth::{AgentAuthStatusRequest, AgentLoginRequest, AgentLogoutRequest};
+use uniji_protocol::backend::AdvertisedBackend;
 use uniji_protocol::directory::ListDirectoryRequest;
 use uniji_protocol::elicitation::RespondElicitationRequest;
 use uniji_protocol::file::{FetchFileRequest, UploadFileRequest};
 use uniji_protocol::initialize::{
-    AccountsCapability, AdvertisedAgent, AgentCapabilities, Implementation, InitializeRequest,
-    InitializeRequestExt as _, PushCapability, UnijiVersion, UpstreamCapability,
+    AccountsCapability, AdvertisedAgent, AgentCapabilities, CapabilitiesExt, Implementation,
+    InitializeRequest, InitializeRequestExt as _, PushCapability, UnijiVersion, UpstreamCapability,
 };
 use uniji_protocol::permission::RespondPermissionRequest;
 use uniji_protocol::prompt::{
@@ -22,16 +24,18 @@ use uniji_protocol::prompt::{
     PromptRequest,
 };
 use uniji_protocol::push::{ClientPresenceNotification, PushRegisterRequest, PushRegisterResponse};
-use uniji_protocol::request::ClientRequest;
 use uniji_protocol::sequence::{SubscribeRequest, Topic};
 use uniji_protocol::session::{
-    ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, ForkCapability,
-    ForkSessionRequest, ListSessionsRequest, MarkReadRequest, NewSessionRequest,
-    OpenSessionRequest, PageRequest, ResumeSessionRequest, RewindRequest, SessionId,
-    SetMarkRequest, SetSessionTitleRequest, UnarchiveSessionRequest,
+    ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, DisarmArchiveRequest,
+    DismissAttentionRequest, ForkCapability, ForkSessionRequest, GenerateTitleRequest,
+    ListSessionsRequest, MarkReadRequest, NewSessionRequest, OpenSessionRequest, PageRequest,
+    ResumeSessionRequest, RewindRequest, SessionId, SetMarkRequest, SetSessionTitleRequest,
+    UnarchiveSessionRequest,
 };
 use uniji_protocol::session_options::{SessionOptionsRequest, SetSessionConfigOptionRequest};
-use uniji_protocol::{Envelope, RpcError, method, notification};
+use uniji_protocol::{
+    Envelope, RequestId, ResponsePayload, RpcError, error_code, method, notification,
+};
 use uniji_server::backend::{
     Backend, History, LiveEvents, Notice, Replayed, Reply, Withdraw, Withdrawal,
 };
@@ -43,6 +47,7 @@ use uniji_server::submissions::Submissions;
 
 use crate::extension::Peer;
 use crate::ipc;
+use crate::peer_requests::PeerRequests;
 use crate::state::{ConnectionLease, SharedState};
 use uniji_protocol::daemon::{self, DaemonRequest, Profile};
 
@@ -77,33 +82,63 @@ impl DaemonBackend {
         tracing::info!(profile = ?profile, agreed = %protocol_version, "connection promoted");
         Ok((profile, protocol_version))
     }
-
-    async fn request(&self, request: ClientRequest) -> Reply {
-        ipc::handle_request(request, &self.state).await
-    }
 }
 
-/// What the daemon holds for one greeted connection.
+/// What the daemon holds for one greeted connection, or for the extension seam, which calls a
+/// verb with no connection behind it.
 pub(crate) struct DaemonClient {
     profile: Profile,
     protocol_version: UnijiVersion,
     device: Option<DeviceId>,
-    lease: ConnectionLease,
-    presence: crate::push::ConnectionPresence,
+    local: bool,
+    connection: Option<Connection>,
     notify: mpsc::UnboundedSender<Notice>,
     notices: Mutex<Option<mpsc::UnboundedReceiver<Notice>>>,
+    requests: Arc<PeerRequests>,
     /// What an extension's reply owes the connection once it is written.
     follow_ups: Mutex<Vec<Envelope>>,
 }
 
+/// A connection's hold on the daemon, released when it drops. The seam holds none, so a verb it
+/// calls never reads to push as a client being connected.
+struct Connection {
+    lease: ConnectionLease,
+    presence: crate::push::ConnectionPresence,
+}
+
 impl DaemonClient {
-    fn peer(&self) -> Peer {
-        Peer {
-            id: self.lease.id(),
+    fn new(profile: Profile, protocol_version: UnijiVersion, device: Option<DeviceId>) -> Self {
+        let (notify, notices) = mpsc::unbounded_channel();
+        Self {
+            profile,
+            protocol_version,
+            device,
+            local: false,
+            connection: None,
+            notify,
+            notices: Mutex::new(Some(notices)),
+            requests: Arc::default(),
+            follow_ups: Mutex::default(),
+        }
+    }
+
+    /// The extension seam's caller: trusted, on this daemon's own protocol version.
+    pub(crate) fn seam() -> Self {
+        Self::new(
+            Profile::Trusted,
+            uniji_protocol::initialize::protocol_version(),
+            None,
+        )
+    }
+
+    fn peer(&self) -> Option<Peer> {
+        self.connection.as_ref().map(|connection| Peer {
+            id: connection.lease.id(),
             profile: self.profile,
             protocol_version: self.protocol_version,
             notices: self.notify.clone(),
-        }
+            requests: Arc::clone(&self.requests),
+        })
     }
 }
 
@@ -133,8 +168,24 @@ impl Backend for DaemonBackend {
         Implementation::new("uniji-daemon", self.state.product_version.to_string())
     }
 
+    fn identity(&self) -> AdvertisedBackend {
+        AdvertisedBackend::new(self.state.listed_id(), Self::NAME, Self::KIND)
+    }
+
     fn capabilities(&self) -> AgentCapabilities {
         ipc::capabilities(&self.state)
+    }
+
+    fn capabilities_for(&self, origin: &Origin) -> AgentCapabilities {
+        let mut capabilities = self.capabilities();
+        if origin.local {
+            let timeout = self.state.hooks.longest_requested_event();
+            capabilities.declare(
+                daemon::key::RUN_HOOKS,
+                serde_json::json!(daemon::RunHooksCapability { timeout }),
+            );
+        }
+        capabilities
     }
 
     fn adapters(&self) -> impl Future<Output = Vec<AdvertisedAgent>> + Send {
@@ -195,17 +246,13 @@ impl Backend for DaemonBackend {
         initialize: &InitializeRequest,
     ) -> Result<DaemonClient, RpcError> {
         let (profile, protocol_version) = self.promoted(initialize)?;
-        let (notify, notices) = mpsc::unbounded_channel();
-        Ok(DaemonClient {
-            profile,
-            protocol_version,
-            device: origin.device.clone(),
+        let mut client = DaemonClient::new(profile, protocol_version, origin.device.clone());
+        client.local = origin.local;
+        client.connection = Some(Connection {
             lease: ConnectionLease::new(Arc::clone(&self.state)),
             presence: self.state.push.connection(),
-            notify,
-            notices: Mutex::new(Some(notices)),
-            follow_ups: Mutex::default(),
-        })
+        });
+        Ok(client)
     }
 
     fn reconnected(
@@ -217,12 +264,23 @@ impl Backend for DaemonBackend {
         Ok(())
     }
 
+    fn serves_beside(&self, method: &str) -> bool {
+        method == daemon::method::RUN_HOOKS
+    }
+
     fn admit(&self, client: &DaemonClient, method: &str, params: &Value) -> Result<(), RpcError> {
         if self.state.extensions.owner(method).is_some() {
             return Ok(());
         }
         if !daemon::granted(client.profile, method) {
             return Err(daemon::withheld(method));
+        }
+        // It runs the machine's own commands, in a directory the caller names.
+        if method == daemon::method::RUN_HOOKS && !client.local {
+            return Err(RpcError::new(
+                error_code::METHOD_NOT_GRANTED,
+                format!("{method} is served on the daemon's own socket only"),
+            ));
         }
         let only_a_client = method == notification::CLIENT_PRESENCE
             || (method == method::SUBSCRIBE && subscribes_to_sign_ins(params));
@@ -238,6 +296,15 @@ impl Backend for DaemonBackend {
 
     fn notices(&self, client: &DaemonClient) -> Option<mpsc::UnboundedReceiver<Notice>> {
         locked(&client.notices).take()
+    }
+
+    fn take_response(
+        &self,
+        client: &DaemonClient,
+        id: &RequestId,
+        response: ResponsePayload,
+    ) -> Option<ResponsePayload> {
+        client.requests.settle(id, response)
     }
 
     fn after_reply(
@@ -290,7 +357,7 @@ impl Backend for DaemonBackend {
     }
 
     fn list_sessions(&self, params: ListSessionsRequest) -> impl Future<Output = Reply> + Send {
-        self.request(ClientRequest::ListSessions(params))
+        ipc::list_sessions(params, &self.state)
     }
 
     async fn open_session(&self, params: OpenSessionRequest, hold: &SnapshotHold) -> Reply {
@@ -299,8 +366,8 @@ impl Backend for DaemonBackend {
 
     fn pending_questions(&self, session_id: &str) -> impl Future<Output = Pending> + Send {
         ready(Pending {
-            permissions: self.state.permissions.pending_for(session_id),
-            elicitations: self.state.elicitations.pending_for(session_id),
+            permissions: self.state.asks.permissions.pending_for(session_id),
+            elicitations: self.state.asks.elicitations.pending_for(session_id),
         })
     }
 
@@ -321,16 +388,19 @@ impl Backend for DaemonBackend {
         ipc::served_prompt(params, withdrawal, &self.state)
     }
 
-    fn upload(&self, params: UploadFileRequest) -> impl Future<Output = Reply> + Send {
-        self.request(ClientRequest::UploadFile(params))
+    async fn upload(&self, params: UploadFileRequest) -> Reply {
+        if !self.state.fixtures.serves_upload() {
+            return Err(RpcError::method_not_found(method::FILE_UPLOAD));
+        }
+        crate::media::upload(params, &self.state).await
     }
 
     fn fetch(&self, params: FetchFileRequest) -> impl Future<Output = Reply> + Send {
-        self.request(ClientRequest::FetchFile(params))
+        crate::media::fetch(params, &self.state)
     }
 
     fn rewind(&self, params: RewindRequest) -> impl Future<Output = Reply> + Send {
-        self.request(ClientRequest::Rewind(params))
+        ipc::rewind(params, &self.state)
     }
 
     async fn fork_capability(&self, session_id: &str) -> Result<Option<ForkCapability>, RpcError> {
@@ -338,7 +408,7 @@ impl Backend for DaemonBackend {
     }
 
     fn fork(&self, params: ForkSessionRequest) -> impl Future<Output = Reply> + Send {
-        self.request(ClientRequest::Fork(params))
+        ipc::fork(params, None, &self.state)
     }
 
     async fn cancel(&self, params: CancelSessionNotification) -> Reply {
@@ -350,102 +420,121 @@ impl Backend for DaemonBackend {
         &self,
         params: CancelToolCallRequest,
     ) -> impl Future<Output = Reply> + Send {
-        self.request(ClientRequest::CancelToolCall(params))
+        ipc::cancel_tool_call(params, &self.state)
     }
 
     fn cancel_terminal(&self, params: CancelTerminalRequest) -> impl Future<Output = Reply> + Send {
-        self.request(ClientRequest::CancelTerminal(params))
+        ipc::cancel_terminal(params, &self.state)
     }
 
     fn rename(&self, params: SetSessionTitleRequest) -> impl Future<Output = Reply> + Send {
-        self.request(ClientRequest::SetTitle(params))
+        ipc::rename(params, &self.state)
+    }
+
+    fn generate_title(&self, params: GenerateTitleRequest) -> impl Future<Output = Reply> + Send {
+        ipc::generate_title(params, &self.state)
     }
 
     fn respond_permission(
         &self,
         params: RespondPermissionRequest,
     ) -> impl Future<Output = Reply> + Send {
-        self.request(ClientRequest::RespondPermission(params))
+        ipc::respond_permission(params, &self.state)
     }
 
     fn respond_elicitation(
         &self,
         params: RespondElicitationRequest,
     ) -> impl Future<Output = Reply> + Send {
-        self.request(ClientRequest::RespondElicitation(params))
+        ipc::respond_elicitation(params, &self.state)
     }
 
     fn set_config_option(
         &self,
         params: SetSessionConfigOptionRequest,
     ) -> impl Future<Output = Reply> + Send {
-        self.request(ClientRequest::SetConfigOption(params))
+        ipc::set_config_option(params, &self.state)
     }
 
     fn new_session(&self, params: NewSessionRequest) -> impl Future<Output = Reply> + Send {
-        self.request(ClientRequest::NewSession(params))
+        crate::new_session::new_session(params, &self.state)
     }
 
     fn session_options(&self, params: SessionOptionsRequest) -> impl Future<Output = Reply> + Send {
-        self.request(ClientRequest::SessionOptions(params))
+        ipc::session_options(params, &self.state)
     }
 
-    fn current_options(&self, session_id: SessionId) -> impl Future<Output = Reply> + Send {
+    fn current_options(
+        &self,
+        session_id: SessionId,
+        roots: Vec<PathBuf>,
+    ) -> impl Future<Output = Reply> + Send {
         let params = SessionOptionsRequest {
             session_id: Some(session_id),
+            additional_directories: roots,
             ..SessionOptionsRequest::default()
         };
-        self.request(ClientRequest::SessionOptions(params))
+        ipc::session_options(params, &self.state)
     }
 
     fn list_directory(&self, params: ListDirectoryRequest) -> impl Future<Output = Reply> + Send {
-        self.request(ClientRequest::ListDirectory(params))
+        ipc::list_directory(params, &self.state)
     }
 
     fn close(&self, params: CloseSessionRequest) -> impl Future<Output = Reply> + Send {
-        self.request(ClientRequest::Close(params))
+        ipc::close(params, &self.state)
     }
 
     fn resume(&self, params: ResumeSessionRequest) -> impl Future<Output = Reply> + Send {
-        self.request(ClientRequest::Resume(params))
+        ipc::resume(params, &self.state)
     }
 
     fn delete(&self, params: DeleteSessionRequest) -> impl Future<Output = Reply> + Send {
-        self.request(ClientRequest::Delete(params))
+        ipc::delete(params, &self.state)
     }
 
     fn mark_read(&self, params: MarkReadRequest) -> impl Future<Output = Reply> + Send {
-        self.request(ClientRequest::MarkRead(params))
+        crate::unread::mark_read(params, &self.state)
     }
 
     fn set_mark(&self, params: SetMarkRequest) -> impl Future<Output = Reply> + Send {
-        self.request(ClientRequest::SetMark(params))
+        ipc::set_mark(params, &self.state)
     }
 
-    fn auth_status(&self, params: AgentAuthStatusRequest) -> impl Future<Output = Reply> + Send {
-        self.request(ClientRequest::AuthStatus(params))
+    fn dismiss_attention(
+        &self,
+        params: DismissAttentionRequest,
+    ) -> impl Future<Output = Reply> + Send {
+        crate::needs_user_tool::dismiss(params, &self.state)
+    }
+
+    fn disarm_archive(&self, params: DisarmArchiveRequest) -> impl Future<Output = Reply> + Send {
+        crate::archive_tool::keep(params, &self.state)
+    }
+
+    async fn auth_status(&self, params: AgentAuthStatusRequest) -> Reply {
+        ipc::encode_result(&crate::agent_auth::status(&self.state, params).await?)
     }
 
     async fn auth_login(&self, params: AgentLoginRequest, asks: RequestAsks) -> Reply {
         ipc::encode_result(&crate::agent_auth::log_in(&self.state, params, asks).await?)
     }
 
-    fn auth_logout(&self, params: AgentLogoutRequest) -> impl Future<Output = Reply> + Send {
-        self.request(ClientRequest::AuthLogout(params))
+    async fn auth_logout(&self, params: AgentLogoutRequest) -> Reply {
+        ipc::encode_result(&crate::agent_auth::log_out(&self.state, params).await?)
     }
 
     fn archive(&self, params: ArchiveSessionRequest) -> impl Future<Output = Reply> + Send {
-        self.request(ClientRequest::Archive(params))
+        crate::archive_tool::archive_asked(params, &self.state)
     }
 
     fn unarchive(&self, params: UnarchiveSessionRequest) -> impl Future<Output = Reply> + Send {
-        self.request(ClientRequest::Unarchive(params))
+        ipc::unarchive(params, &self.state)
     }
 
     async fn extension(&self, client: &DaemonClient, method: &str, params: Value) -> Reply {
         if self.state.extensions.owner(method).is_some() {
-            let reply =
-                crate::extension::route(&self.state, method, params, Some(client.peer())).await?;
+            let reply = crate::extension::route(&self.state, method, params, client.peer()).await?;
             locked(&client.follow_ups).extend(reply.follow_ups);
             return Ok(reply.result);
         }
@@ -470,7 +559,9 @@ impl Backend for DaemonBackend {
         client: &DaemonClient,
         params: ClientPresenceNotification,
     ) -> impl Future<Output = ()> + Send {
-        client.presence.report(params);
+        if let Some(connection) = &client.connection {
+            connection.presence.report(params);
+        }
         ready(())
     }
 }

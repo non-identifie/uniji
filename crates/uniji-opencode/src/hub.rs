@@ -401,13 +401,21 @@ impl Hub {
         seq: u64,
     ) -> Reply {
         let repos = self.repos().await;
-        let catalogues = self.read_catalogues(rows).await;
+        let admits = params.admits();
+        let returned: Vec<&Value> = rows
+            .iter()
+            .filter(|row| {
+                list::summary(row, managed, &repos, &list::Catalogues::new())
+                    .is_some_and(|summary| admits(&summary))
+            })
+            .collect();
+        let catalogues = self.read_catalogues(&returned).await;
         let all: Vec<SessionInfo> = rows
             .iter()
             .filter_map(|row| list::summary(row, managed, &repos, &catalogues))
             .collect();
         self.keep_listed(&all, partial, seq);
-        let sessions: Vec<SessionInfo> = all.into_iter().filter(params.admits()).collect();
+        let sessions: Vec<SessionInfo> = all.into_iter().filter(admits).collect();
         if !partial {
             self.forget_unlisted(rows);
         }
@@ -510,11 +518,11 @@ impl Hub {
     /// Reads the catalogue of each location `rows` run in, a few at a time, but those gone. A
     /// location whose read fails keeps the last catalogue read for it, and its rows carry no
     /// settings without one.
-    async fn read_catalogues(&self, rows: &[Value]) -> list::Catalogues {
+    async fn read_catalogues(&self, rows: &[&Value]) -> list::Catalogues {
         let locations: Vec<Option<String>> = {
             let gone = locked(&self.gone_locations);
             rows.iter()
-                .map(list::location)
+                .map(|row| list::location(row))
                 .filter(|location| !location.is_some_and(|location| gone.contains(location)))
                 .map(|location| location.map(ToString::to_string))
                 .collect::<HashSet<_>>()
@@ -968,7 +976,8 @@ impl Hub {
         *locked(&self.job_poll) = every;
     }
 
-    /// Waits this long for a starting session to show up before reading it as lost.
+    /// How long `session/new` waits for a cold location to list what its starting values name,
+    /// in place of `STARTING_WAIT`.
     #[cfg(any(test, feature = "testing"))]
     pub fn set_starting_wait(&self, wait: Duration) {
         *locked(&self.starting_wait) = wait;
@@ -3226,6 +3235,7 @@ fn failure(error: Error) -> RpcError {
             RpcError::agent_failed(message.clone(), Some(&message))
         }
         Error::Unreachable(error) => RpcError::unreachable(error.to_string()),
+        Error::Cleartext(error) => RpcError::unreachable(error.to_string()),
     }
 }
 

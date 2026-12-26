@@ -503,7 +503,7 @@ async fn closing_twice_or_closing_an_unknown_session_is_answered() {
     let quiet = tokio::time::timeout(Duration::from_millis(200), hooks.recv()).await;
     assert!(
         quiet.is_err(),
-        "a close that released nothing must not emit session.closed, got {quiet:?}"
+        "a close that released nothing must not emit SessionEnd, got {quiet:?}"
     );
 
     close(&state, "no-such-session")

@@ -114,13 +114,24 @@ pub(crate) fn mark(row: &Value) -> SessionMark {
 /// empty watermark reads as read.
 pub(crate) fn unread_since(row: &Value) -> Option<u64> {
     let watermark = row["last_read_at"].as_f64()?;
-    let activity = row["last_activity_at"]
-        .as_f64()
-        .or_else(|| row["last_active"].as_f64())?;
-    (activity > watermark)
-        .then(|| Duration::try_from_secs_f64(activity).ok())
-        .flatten()
-        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+    latest_activity(row)
+        .filter(|activity| *activity > watermark)
+        .and_then(epoch_millis)
+}
+
+/// `last_activity_at` is a heartbeat up to a minute behind the newest message, so a reply can
+/// land after the watermark with the stamp still before it.
+// The Hermes backend page § Pin and read state
+fn latest_activity(row: &Value) -> Option<f64> {
+    ["last_activity_at", "last_active"]
+        .iter()
+        .filter_map(|key| row[*key].as_f64())
+        .reduce(f64::max)
+}
+
+fn epoch_millis(seconds: f64) -> Option<u64> {
+    let elapsed = Duration::try_from_secs_f64(seconds).ok()?;
+    u64::try_from(elapsed.as_millis()).ok()
 }
 
 /// A bot's chat nobody has marked yet reads as unread: its first read is what sets the
@@ -129,12 +140,7 @@ fn never_read(row: &Value) -> Option<u64> {
     if !crate::bots::is_bot(row) || !row["last_read_at"].is_null() {
         return None;
     }
-    let activity = row["last_activity_at"]
-        .as_f64()
-        .or_else(|| row["last_active"].as_f64())?;
-    Duration::try_from_secs_f64(activity)
-        .ok()
-        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+    latest_activity(row).and_then(epoch_millis)
 }
 
 /// A session nobody holds reads its stored model alone: its effort, tier and mode are known
@@ -167,12 +173,7 @@ pub(crate) fn summary(row: &Value, standing: Option<Standing>) -> Option<Session
         .map(ToString::to_string)
         .or_else(|| text("preview").and_then(crate::translate::preview))
         .unwrap_or_default();
-    let millis = |key: &str| {
-        row.get(key)
-            .and_then(Value::as_f64)
-            .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
-            .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
-    };
+    let millis = |key: &str| row[key].as_f64().and_then(epoch_millis);
     let created_at = millis("started_at").unwrap_or_default();
     let last_activity_at = millis("last_active");
     let repo = text("git_repo_root")
@@ -218,6 +219,8 @@ pub(crate) fn summary(row: &Value, standing: Option<Standing>) -> Option<Session
             unread_since: unread_since(row).or_else(|| never_read(row)),
             mark: mark(row),
             needs_user: needs_user(None, background_ask),
+            attention: None,
+            pending_archive: None,
             unattended: false,
             parent: None,
             subagent: false,
@@ -225,7 +228,7 @@ pub(crate) fn summary(row: &Value, standing: Option<Standing>) -> Option<Session
         extensions: serde_json::Map::new(),
     });
     if let Some(bot) = crate::bots::bot(row) {
-        crate::bot::mark(&mut summary, &bot);
+        uniji_server::bot::mark(&mut summary, &bot);
     }
     Some(summary)
 }
@@ -257,6 +260,12 @@ mod tests {
     fn activity_before_the_watermark_is_read() {
         let row = json!({"last_read_at": 300.0, "last_activity_at": 200.0});
         assert_eq!(unread_since(&row), None);
+    }
+
+    #[test]
+    fn a_reply_after_the_watermark_is_unread_though_the_activity_stamp_lags() {
+        let row = json!({"last_read_at": 100.0, "last_activity_at": 99.5, "last_active": 108.0});
+        assert_eq!(unread_since(&row), Some(108_000));
     }
 
     #[test]

@@ -12,29 +12,18 @@ use uniji_protocol::event::Event;
 use uniji_protocol::method;
 use uniji_protocol::session::{
     ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, ListSessionsRequest,
-    ListSessionsResponse, OpenSessionRequest, OpenSessionResponse, ResumeSessionRequest,
-    SessionInfo, SessionState, SetSessionTitleRequest,
+    OpenSessionResponse, ResumeSessionRequest, SessionInfo, SessionState, SetSessionTitleRequest,
 };
 use uniji_server::backend::{Backend, Emitted};
-use uniji_server::snapshot::SnapshotHold;
 
-use crate::common::connected;
+use crate::common::{connected, list_all, opened, streaming, until_running};
 
 const SESSION: &str = "ses_01JCAAAAAAAAAAAAAAAAAAAAAA";
 const CHILD: &str = "ses_01JCBBBBBBBBBBBBBBBBBBBBBB";
 const ARCHIVED: &str = "ses_01JCDDDDDDDDDDDDDDDDDDDDDD";
 
 async fn listed(hub: &Hub) -> Vec<SessionInfo> {
-    let reply: Value = hub
-        .list_sessions(
-            ListSessionsRequest::default()
-                .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-        )
-        .await
-        .expect("listed");
-    serde_json::from_value::<ListSessionsResponse>(reply)
-        .expect("a sessions result")
-        .sessions
+    list_all(hub).await.sessions
 }
 
 async fn row(hub: &Hub, id: &str) -> Option<SessionInfo> {
@@ -42,20 +31,6 @@ async fn row(hub: &Hub, id: &str) -> Option<SessionInfo> {
         .await
         .into_iter()
         .find(|session| session.id == id)
-}
-
-async fn opened(hub: &Hub, id: &str) -> OpenSessionResponse {
-    let reply = hub
-        .open_session(
-            OpenSessionRequest {
-                session_id: id.into(),
-                limit: None,
-            },
-            &SnapshotHold::none(),
-        )
-        .await
-        .expect("opened");
-    serde_json::from_value(reply).expect("an opened session")
 }
 
 async fn next_list_event(events: &mut broadcast::Receiver<Emitted>) -> Emitted {
@@ -79,16 +54,6 @@ async fn next_changed(events: &mut broadcast::Receiver<Emitted>) -> SessionInfo 
         panic!("not a changed row");
     };
     changed.session
-}
-
-async fn streaming(fake: &FakeOpenCode) {
-    for _ in 0..200 {
-        if fake.event_streams() == 1 {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("timed out waiting for the event stream");
 }
 
 fn row_reads(fake: &FakeOpenCode) -> usize {
@@ -294,9 +259,9 @@ async fn archiving_a_session_with_a_running_turn_interrupts_it_and_releases_it()
     let (fake, hub) = connected().await;
     hub.set_reconnect_delay(Duration::from_millis(20));
     opened(&hub, SESSION).await;
-    wait_for(|| fake.event_streams() == 1).await;
+    streaming(&fake).await;
     fake.emit("session.execution.started", json!({"sessionID": SESSION}));
-    wait_for_running(&hub).await;
+    until_running(&hub, SESSION).await;
 
     hub.archive(ArchiveSessionRequest::new(SESSION))
         .await
@@ -324,7 +289,7 @@ async fn wait_for_status(hub: &Hub, id: &str, status: SessionState) {
 #[tokio::test]
 async fn archiving_an_unheld_session_clears_its_tracked_running_mark() {
     let (fake, hub) = connected().await;
-    wait_for(|| fake.event_streams() == 1).await;
+    streaming(&fake).await;
     fake.emit("session.execution.started", json!({"sessionID": SESSION}));
     wait_for_status(&hub, SESSION, SessionState::Running).await;
 
@@ -533,24 +498,4 @@ async fn delete_and_archive_are_advertised() {
 
     assert!(session.delete.is_some());
     assert!(session.archive.is_some());
-}
-
-async fn wait_for(ready: impl Fn() -> bool) {
-    for _ in 0..200 {
-        if ready() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("timed out");
-}
-
-async fn wait_for_running(hub: &Hub) {
-    for _ in 0..200 {
-        if opened(hub, SESSION).await.state.has_turn() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("timed out waiting for the turn to run");
 }

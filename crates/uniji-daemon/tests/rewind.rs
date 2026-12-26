@@ -1,13 +1,17 @@
 //! The shipped daemon's `_sh.uniji/session/rewind` in `conversation` mode: a fork before
 //! the target prompt, rebound under the same Uniji session.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
 use tokio::sync::broadcast::Receiver;
+use uniji_config::{Hook, HookEvent};
+use uniji_daemon::asks::AskScope;
+use uniji_daemon::attention::{Attention, Request};
 use uniji_daemon::ipc::handle_request;
-use uniji_daemon::permission::{AskScope, RequestedPermission};
+use uniji_daemon::permission::RequestedPermission;
 use uniji_daemon::sequence::SequencedEvent;
 use uniji_daemon::session_file::transcript_file_name;
 use uniji_daemon::state::{SharedState, TurnControl};
@@ -632,8 +636,11 @@ async fn a_rewind_that_stops_a_turn_discards_what_waited_on_it() {
     {
         let mut sessions = state.sessions.lock().await;
         let entry = sessions.get_mut(&session).expect("listed");
-        entry.archive_armed = true;
-        entry.needs_user = Some("review the plan".to_string());
+        entry.pending_archive = Some(uniji_protocol::session::PendingArchive::Armed);
+        entry.attention = Attention::Requested {
+            request: Request::new("review the plan", None),
+            after: 0,
+        };
     }
     while events.try_recv().is_ok() {}
 
@@ -646,8 +653,8 @@ async fn a_rewind_that_stops_a_turn_discards_what_waited_on_it() {
     assert_eq!(prompts(&state, &session).await, ["one"]);
     let sessions = state.sessions.lock().await;
     let entry = sessions.get(&session).expect("listed");
-    assert!(!entry.archive_armed);
-    assert_eq!(entry.needs_user, None);
+    assert!(!entry.is_archive_armed());
+    assert_eq!(entry.attention, Attention::Quiet);
     drop(sessions);
     let mut ends = Vec::new();
     while let Ok(event) = events.try_recv() {
@@ -660,6 +667,73 @@ async fn a_rewind_that_stops_a_turn_discards_what_waited_on_it() {
 
 /// docs/protocol/rewind.md § A running turn
 #[tokio::test]
+async fn a_rewind_while_the_stop_hooks_run_keeps_an_armed_session() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).expect("the sessions directory");
+    let [entered, release] = ["entered", "release"].map(|name| dir.path().join(name));
+    let (state, _events) = uniji_daemon::testing::harness_hooked(
+        sessions_dir.clone(),
+        vec![(
+            "agent".to_string(),
+            forking_stub_runner("acp", cut_reader(), ForkLog::new()),
+        )],
+        vec![held_stop_hook(&entered, &release)],
+    );
+    let session = new_session(&state).await;
+    let ids = prompted(&state, &session, &["one"]).await;
+    until_exists(&entered).await;
+    if let Some(entry) = state.sessions.lock().await.get_mut(&session) {
+        entry.pending_archive = Some(uniji_protocol::session::PendingArchive::Armed);
+    }
+
+    rewind(&state, &session, &ids[0], RewindMode::Conversation)
+        .await
+        .expect("rewinds");
+
+    assert!(!state.sessions.lock().await[&session].is_archive_armed());
+    let recorded = std::fs::read_to_string(sessions_dir.join(transcript_file_name(&session)))
+        .expect("persisted");
+    let last_arm = recorded
+        .lines()
+        .rfind(|line| line.contains("archive_armed"))
+        .expect("the disarm is recorded");
+    assert!(last_arm.contains("\"armed\":false"), "{last_arm}");
+
+    assert_eq!(state.sessions.lock().await[&session].archived_at, None);
+    std::fs::write(&release, "").expect("releases the hook");
+}
+
+fn held_stop_hook(entered: &Path, release: &Path) -> Hook {
+    let [entered, release] = [entered, release]
+        .map(|path| shell_words::quote(path.to_str().expect("UTF-8")).into_owned());
+    let script = format!("touch {entered}; while [ ! -e {release} ]; do sleep 0.02; done");
+    Hook {
+        event: HookEvent::Stop,
+        tool: None,
+        source: None,
+        command: Some(format!("sh -c {}", shell_words::quote(&script))),
+        followup: None,
+        skill: None,
+        side_chat: None,
+        mcp_tool: None,
+        timeout: None,
+        on_failure: None,
+    }
+}
+
+async fn until_exists(path: &Path) {
+    tokio::time::timeout(SOON, async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the hook gets there");
+}
+
+/// docs/protocol/rewind.md § A running turn
+#[tokio::test]
 async fn a_rewind_that_stops_a_turn_leaves_background_works_asks_pending() {
     let (state, _events, _log) = daemon(cut_reader());
     let session = new_session(&state).await;
@@ -667,7 +741,7 @@ async fn a_rewind_that_stops_a_turn_leaves_background_works_asks_pending() {
     send(&state, &session, "hold").await;
     let held = prompt_ids(&state, &session).await[1].clone();
     let ask = |title: &str, scope| {
-        state.permissions.register(
+        state.asks.permissions.register(
             None,
             session.clone(),
             RequestedPermission {
@@ -686,34 +760,13 @@ async fn a_rewind_that_stops_a_turn_leaves_background_works_asks_pending() {
         .expect("rewinds");
 
     let pending: Vec<_> = state
+        .asks
         .permissions
         .pending_for(&session)
         .into_iter()
         .map(|asked| asked.permission_id)
         .collect();
     assert_eq!(pending, [background.permission_id]);
-}
-
-#[tokio::test]
-async fn a_rewind_at_an_agent_cursor_keeps_the_agent_session() {
-    let (state, mut events, log) = daemon_with(cut_reader(), ForkLog::with_cursors());
-    let session = new_session(&state).await;
-    let ids = prompted(&state, &session, &["one", "two", "three"]).await;
-    let source = acp_session_id(&state, &session).await.expect("bound");
-    while events.try_recv().is_ok() {}
-
-    rewind(&state, &session, &ids[1], RewindMode::Conversation)
-        .await
-        .expect("rewinds");
-
-    assert!(replaced(&mut events, &session), "pushed before the reply");
-    assert_eq!(log.rewinds(), [(source.clone(), "c-1".to_string())]);
-    assert_eq!(log.forks(), Vec::new());
-    assert_eq!(acp_session_id(&state, &session).await, Some(source));
-    assert_eq!(prompts(&state, &session).await, ["one"]);
-    prompted(&state, &session, &["four"]).await;
-    assert_eq!(prompts(&state, &session).await, ["one", "four"]);
-    assert_eq!(log.closed(), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -727,82 +780,16 @@ async fn a_rewind_after_a_turn_stopped_mid_tool_lands_at_the_agents_cursor() {
         .expect("cancels");
     settled(&state, &session).await;
     let ids = prompted(&state, &session, &["three"]).await;
+    let source = acp_session_id(&state, &session).await.expect("bound");
 
     rewind(&state, &session, &ids[2], RewindMode::Conversation)
         .await
         .expect("the agent can cut after its tool call");
 
-    assert_eq!(log.rewinds().len(), 1);
+    assert_eq!(log.forked_at(), [(source, "c-2".to_string())]);
+    assert_ne!(
+        log.forks()[0].0,
+        acp_session_id(&state, &session).await.expect("bound")
+    );
     assert_eq!(prompts(&state, &session).await, ["one", "hold in a tool"]);
-}
-
-#[tokio::test]
-async fn an_agent_refusing_the_rewind_leaves_the_session_whole() {
-    let (state, mut events, log) = daemon_with(cut_reader(), ForkLog::refusing_rewinds());
-    let session = new_session(&state).await;
-    let ids = prompted(&state, &session, &["one", "two"]).await;
-    let entries = transcript(&state, &session).await;
-    while events.try_recv().is_ok() {}
-
-    let error = rewind(&state, &session, &ids[1], RewindMode::Conversation)
-        .await
-        .expect_err("the agent refused");
-
-    assert_eq!(error.reason(), Some("agentFailed"), "{}", error.message);
-    assert_eq!(log.rewinds().len(), 1);
-    assert_eq!(log.forks(), Vec::new());
-    assert!(!replaced(&mut events, &session));
-    assert_eq!(transcript(&state, &session).await, entries);
-}
-
-#[tokio::test]
-async fn a_rewind_in_place_survives_a_restart() {
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let log = ForkLog::with_cursors();
-    let (state, _events) = uniji_daemon::testing::harness_at(
-        dir.path().to_path_buf(),
-        vec![(
-            "agent".to_string(),
-            forking_stub_runner("acp", cut_reader(), log.clone()),
-        )],
-    );
-    let session = new_session(&state).await;
-    let ids = prompted(&state, &session, &["one", "two"]).await;
-    let source = acp_session_id(&state, &session).await;
-    rewind(&state, &session, &ids[1], RewindMode::Conversation)
-        .await
-        .expect("rewinds");
-
-    let restored = uniji_daemon::restore::restore(dir.path()).await;
-    let entry = restored.sessions.get(&session).expect("restores");
-    assert_eq!(log.rewinds().len(), 1);
-    assert_eq!(prompts_in(&entry.transcript.lock().await), ["one"]);
-    assert_eq!(entry.acp_session_id, source);
-}
-
-#[tokio::test]
-async fn a_rewind_in_place_the_file_cannot_record_is_answered_unanswered() {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let (state, mut events) = uniji_daemon::testing::harness_at(
-        dir.path().to_path_buf(),
-        vec![(
-            "agent".to_string(),
-            forking_stub_runner("acp", cut_reader(), ForkLog::with_cursors()),
-        )],
-    );
-    let session = new_session(&state).await;
-    let ids = prompted(&state, &session, &["one", "two"]).await;
-    let path = dir.path().join(transcript_file_name(&session));
-    let mode = std::fs::metadata(&path).expect("persisted").permissions();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).expect("chmod");
-
-    let answered = rewind(&state, &session, &ids[1], RewindMode::Conversation).await;
-
-    std::fs::set_permissions(&path, mode).expect("chmod back");
-    let error = answered.expect_err("the agent has cut, and the file does not say so");
-    assert_eq!(error.reason(), Some("unanswered"), "{}", error.message);
-    assert!(replaced(&mut events, &session));
-    assert_eq!(prompts(&state, &session).await, ["one"]);
 }

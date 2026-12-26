@@ -9,6 +9,37 @@ which is their source; an entry here lists what changed in the Rust API.
 
 ## Unreleased
 
+- `credential::CleartextCredential` is `Clone`.
+- `ClientRequest::DisarmArchive` carries `session::DisarmArchiveRequest` under
+  `key::PENDING_ARCHIVE` and `SessionCapabilitiesExt::pending_archive` (**breaking**: a match on
+  `ClientRequest` names the variant). `SessionInfoMeta` gains `pending_archive`, a
+  `session::PendingArchive` (**breaking**: a literal names it).
+- `ClientRequest::DismissAttention` carries `session::DismissAttentionRequest` under
+  `key::ATTENTION` and `SessionCapabilitiesExt::attention` (**breaking**: a match on
+  `ClientRequest` names the variant). `SessionInfoMeta` gains `attention`, an
+  `AttentionRequest`, `daemon::NeedsUserRequest` gains `details`, and
+  `daemon::NeedsUserResponse` gains `dismissed` (**breaking**: a struct literal names each).
+- `daemon::DaemonRequest::RunHooks` sends `_sh.uniji/hook/run`, with `RunHooksRequest`,
+  `RunHooksResponse`, `HookAnswer`, `HookDecision` and `HookFailure` (**breaking**: a match on
+  `DaemonRequest` names the variant).
+- `ClientRequest::GenerateTitle` carries `session::GenerateTitleRequest`, a `session/set_title`
+  with no `title`, under `key::GENERATE_TITLE` and `SessionCapabilitiesExt::generate_title`
+  (**breaking**: a match on `ClientRequest` names the variant). `SessionSetTitleMeta` gains
+  `hook` and `propose`, and `daemon::SetSelfTitleRequest::title` is optional (**breaking**).
+- `RpcError::title_refused`, `title_superseded`, `session_asleep` and `nothing_to_name` build
+  the refusals of a title that could not be generated.
+- `RpcError::hooks_not_loaded` builds `-31004` reason `hooksNotLoaded`, for an agent that would
+  run none of the hooks declared on tool calls.
+- `RpcError::prompt_denied` builds `-32602` reason `promptDenied`, for a prompt a hook refused.
+- `RpcError::option_unconfirmed` builds an `optionRefused` carrying `confirm`, and
+  `session_options::SetSessionConfigOptionRequestExt` reads and sets it on the set that
+  confirms.
+- `RpcError::signed_out` builds `-31004` reason `signedOut`, for an agent that needs a sign-in
+  to a resource the server holds none for.
+- `Event::AgentsChanged` carries `_sh.uniji/agents/changed` with an `AgentList`, under
+  `notification::AGENTS_CHANGED` (**breaking**: a match on `Event` names the variant).
+- `SessionListResponseMeta` gains `partial_backends`, and `ListSessionsResponse::list_meta`
+  reads the whole meta (**breaking**: a struct literal names the field).
 - `session::prompt_cursor` and `cursor_prompt` mint and read a prompt's cursor, sent as
   `Event::CursorUpdate`; `ClientRequest::RewindSession` and `Event::SessionRewound` carry ACP's
   `session/rewind` and `session_rewound` (**breaking**: a match on `ClientRequest` or `Event`

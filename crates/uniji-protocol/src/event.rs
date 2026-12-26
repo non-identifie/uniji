@@ -24,7 +24,7 @@ use crate::prompt::{
 };
 use crate::sequence::{Seq, SeqMeta, Sequenced, Topic};
 use crate::session::{
-    CursorUpdateNotification, ReplayCompleteNotification, ServerStoppingNotification,
+    AgentList, CursorUpdateNotification, ReplayCompleteNotification, ServerStoppingNotification,
     SessionChangedNotification, SessionCommandsChangedNotification, SessionDeletedNotification,
     SessionId, SessionRewoundNotification, SessionUsage, SessionUsageChangedNotification,
 };
@@ -92,6 +92,8 @@ pub enum Event {
     AuthChanged(AgentAuthChangedNotification),
     /// The server's link to a backend moved.
     BackendChanged(BackendChangedNotification),
+    /// The agents the server runs changed.
+    AgentsChanged(AgentList),
     /// The server is about to close every connection and stop.
     ServerStopping(ServerStoppingNotification),
     /// An agent asks a person to allow something.
@@ -134,6 +136,7 @@ impl Event {
             Self::AccountRemoved(_) => notification::ACCOUNT_REMOVED,
             Self::AuthChanged(_) => notification::AUTH_CHANGED,
             Self::BackendChanged(_) => notification::BACKEND_CHANGED,
+            Self::AgentsChanged(_) => notification::AGENTS_CHANGED,
             Self::ServerStopping(_) => notification::SERVER_STOPPING,
             Self::PermissionRequested(_) => notification::PERMISSION_REQUESTED,
             Self::PermissionResolved(_) => notification::PERMISSION_RESOLVED,
@@ -161,6 +164,7 @@ impl Event {
             Self::AccountRemoved(params) => serde_json::to_value(params),
             Self::AuthChanged(params) => serde_json::to_value(params),
             Self::BackendChanged(params) => serde_json::to_value(params),
+            Self::AgentsChanged(params) => serde_json::to_value(params),
             Self::ServerStopping(params) => serde_json::to_value(params),
             Self::PermissionRequested(params) => serde_json::to_value(params),
             Self::PermissionResolved(params) => serde_json::to_value(params),
@@ -252,7 +256,7 @@ impl Event {
     }
 
     /// The topic this event belongs to; `None` for a [`Self::BackendChanged`], a
-    /// [`Self::ServerStopping`], and an [`ExtensionEvent`] that names no session.
+    /// [`Self::AgentsChanged`], a [`Self::ServerStopping`], and an [`ExtensionEvent`] that names no session.
     #[must_use]
     pub fn topic(&self) -> Option<Topic> {
         let session = |id: &str| Some(Topic::Session(id.to_string()));
@@ -280,7 +284,7 @@ impl Event {
             Self::SessionChanged(_) | Self::SessionDeleted(_) => Some(Topic::Sessions),
             Self::AccountChanged(_) | Self::AccountRemoved(_) => Some(Topic::Accounts),
             Self::AuthChanged(_) => Some(Topic::Auth),
-            Self::BackendChanged(_) | Self::ServerStopping(_) => None,
+            Self::BackendChanged(_) | Self::AgentsChanged(_) | Self::ServerStopping(_) => None,
         }
     }
 
@@ -381,6 +385,7 @@ impl Event {
             notification::BACKEND_CHANGED => {
                 serde_json::from_value(params).map(Self::BackendChanged)
             }
+            notification::AGENTS_CHANGED => serde_json::from_value(params).map(Self::AgentsChanged),
             notification::SERVER_STOPPING => {
                 serde_json::from_value(params).map(Self::ServerStopping)
             }
@@ -553,13 +558,8 @@ fn transcript_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::AdvertisedBackend;
-    use crate::elicitation::{
-        CreateElicitationResponse, ElicitationId, ElicitationSchema, RaisedMode,
-    };
     use crate::entry::v2;
-    use crate::prompt::PromptSuggestion;
-    use crate::session::{SessionInfo, SessionInfoMeta};
+    use crate::session::SessionInfo;
     use serde_json::json;
 
     #[test]
@@ -895,40 +895,14 @@ mod tests {
     }
 
     fn a_summary() -> SessionInfo {
-        SessionInfo {
-            id: "stub:1:s".to_string(),
-            title: "Session 1".to_string(),
-            cwd: None,
-            updated_at: None,
-            additional_directories: Vec::new(),
-            archived: None,
-            uniji: SessionInfoMeta {
-                adapter: "default".to_string(),
-                created_at: 0,
-                state: Some(crate::session::SessionState::Idle),
-                last_error: None,
-                headline: None,
-                capabilities: crate::session::SessionInfoCapabilities::default(),
-                prompt_capabilities: Box::default(),
-                archived_at: None,
-                usage: None,
-                account: None,
-                settings: None,
-                checkout: None,
-                last_prompt_at: None,
-                turn_started_at: None,
-                agent_session_id: None,
-                background: None,
-                background_paused: None,
-                unread_since: None,
-                mark: crate::session::SessionMark::Unmarked,
-                needs_user: None,
-                unattended: false,
-                parent: None,
-                subagent: false,
-            },
-            extensions: serde_json::Map::new(),
-        }
+        serde_json::from_value(json!({
+            "sessionId": "stub:1:s", "title": "Session 1",
+            "_meta": {"sh.uniji/session": {
+                "agent": "default", "createdAt": 0, "state": "idle",
+                "capabilities": {}, "promptCapabilities": {},
+            }},
+        }))
+        .expect("a row decodes")
     }
 
     /// The session list's one event. It carries the whole summary so a client assigns
@@ -948,31 +922,144 @@ mod tests {
         );
     }
 
-    #[test]
-    fn account_events_are_accounts_events_that_do_not_replay() {
-        let account: crate::account::Account = serde_json::from_value(json!({
-            "accountId": "example:3f1c2e7a", "provider": "example", "providerName": "Example",
-            "agents": ["example-agent"],
-            "login": null, "plan": null, "observedAt": 1,
-            "report": {"status": "error", "message": "timed out"},
-        }))
-        .expect("an account");
-        let update = Event::AccountChanged(AccountChangedNotification { account });
-        let removed = Event::AccountRemoved(AccountRemovedNotification {
-            account_id: "example:3f1c2e7a".to_string(),
-        });
+    type LivePush = (&'static str, Option<Topic>, Value);
 
-        for (event, method) in [
-            (update, "_sh.uniji/account/changed"),
-            (removed, "_sh.uniji/account/removed"),
-        ] {
-            assert_eq!(event.method(), method);
-            assert_eq!(event.topic(), Some(Topic::Accounts));
-            assert!(
-                !event.is_recorded(),
-                "account state is retained, not replayed"
+    fn live_pushes() -> Vec<LivePush> {
+        let session = || Some(Topic::Session("s".to_string()));
+        vec![
+            (
+                "_sh.uniji/account/changed",
+                Some(Topic::Accounts),
+                json!({"account": {
+                    "accountId": "example:3f1c2e7a", "provider": "example",
+                    "providerName": "Example", "agents": ["example-agent"], "observedAt": 1,
+                    "report": {"status": "error", "message": "timed out"},
+                }}),
+            ),
+            (
+                "_sh.uniji/account/removed",
+                Some(Topic::Accounts),
+                json!({"accountId": "example:3f1c2e7a"}),
+            ),
+            (
+                "_sh.uniji/session/deleted",
+                Some(Topic::Sessions),
+                json!({"sessionId": "s"}),
+            ),
+            (
+                "_sh.uniji/backend/changed",
+                None,
+                json!({"backend": {
+                    "id": "relay", "name": "Relay", "kind": "example", "link": "live",
+                }}),
+            ),
+            (
+                "_sh.uniji/agents/changed",
+                None,
+                json!({"agents": [{"name": "agent-a", "command": "agent-a-acp"}]}),
+            ),
+            ("_sh.uniji/server/stopping", None, json!({})),
+            (
+                "_sh.uniji/session/transcript_replaced",
+                session(),
+                json!({"sessionId": "s"}),
+            ),
+            (
+                "_sh.uniji/permission/requested",
+                session(),
+                json!({
+                    "sessionId": "s", "permissionId": "p1", "title": "Permission",
+                    "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
+                }),
+            ),
+            (
+                "_sh.uniji/permission/resolved",
+                session(),
+                json!({
+                    "sessionId": "s", "permissionId": "p1", "outcome": {"outcome": "cancelled"},
+                }),
+            ),
+            (
+                "_sh.uniji/elicitation/requested",
+                session(),
+                json!({
+                    "sessionId": "s", "elicitationId": "elicitation-1", "mode": "form",
+                    "message": "Which?",
+                    "requestedSchema": {
+                        "type": "object", "properties": {"ok": {"type": "boolean"}},
+                    },
+                }),
+            ),
+            (
+                "_sh.uniji/elicitation/requested",
+                session(),
+                json!({
+                    "sessionId": "s", "elicitationId": "elicitation-2", "mode": "url",
+                    "message": "Sign in", "url": "https://example.com/device",
+                }),
+            ),
+            (
+                "_sh.uniji/elicitation/resolved",
+                session(),
+                json!({
+                    "sessionId": "s", "elicitationId": "elicitation-1",
+                    "response": {"action": "decline"},
+                }),
+            ),
+        ]
+    }
+
+    fn live_session_updates() -> Vec<LivePush> {
+        [
+            json!({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [{
+                    "type": "command",
+                    "name": "compact",
+                    "description": "Summarise the conversation",
+                    "input": {"type": "text", "hint": "focus on"},
+                }],
+            }),
+            json!({
+                "sessionUpdate": "notice",
+                "severity": "warning",
+                "title": "MCP server unavailable",
+                "description": "Continuing without it.",
+            }),
+            json!({"sessionUpdate": "plan_removed", "planId": "plan-mode"}),
+            json!({"sessionUpdate": "replay_complete"}),
+            json!({
+                "sessionUpdate": "prompt_suggestions_update",
+                "suggestions": [{"prompt": [{"type": "text", "text": "Run the tests"}]}],
+            }),
+            json!({
+                "sessionUpdate": "usage_update", "used": 1, "size": 200_000,
+                "_meta": {"sh.uniji/usage": {"measuredAt": 1}},
+            }),
+        ]
+        .map(|update| {
+            (
+                "session/update",
+                Some(Topic::Session("s".to_string())),
+                json!({"sessionId": "s", "update": update}),
+            )
+        })
+        .into()
+    }
+
+    #[test]
+    fn each_live_push_keeps_its_method_topic_and_params_and_is_not_recorded() {
+        for (method, topic, params) in live_pushes().into_iter().chain(live_session_updates()) {
+            let event = Event::from_notification(method, params.clone())
+                .unwrap_or_else(|| panic!("{method} is no event: {params}"))
+                .unwrap_or_else(|error| panic!("{method} does not decode: {error}"));
+            assert_eq!(event.method(), method, "{params}");
+            assert_eq!(event.topic(), topic, "{method} {params}");
+            assert!(!event.is_recorded(), "{method} {params}");
+            assert_eq!(
+                wire(&event, None),
+                json!({"method": method, "params": params})
             );
-            assert_eq!(round_trip(&event), event);
         }
     }
 
@@ -997,128 +1084,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_backend_change_is_on_no_topic_and_does_not_replay() {
-        let event = Event::BackendChanged(BackendChangedNotification {
-            backend: AdvertisedBackend::new("relay", "Relay", "example"),
-        });
-
-        assert_eq!(event.method(), "_sh.uniji/backend/changed");
-        assert_eq!(event.topic(), None, "every Uniji client gets it");
-        assert!(!event.is_recorded());
-        assert_eq!(round_trip(&event), event);
-    }
-
-    #[test]
-    fn the_server_stopping_push_is_on_no_topic_and_does_not_replay() {
-        let event = Event::ServerStopping(ServerStoppingNotification {});
-
-        assert_eq!(event.method(), "_sh.uniji/server/stopping");
-        assert_eq!(event.topic(), None, "every Uniji client gets it");
-        assert!(!event.is_recorded());
-        assert_eq!(round_trip(&event), event);
-    }
-
-    fn option(id: &str, name: &str, kind: v2::PermissionOptionKind) -> v2::PermissionOption {
-        v2::PermissionOption::new(id, name, kind)
-    }
-
-    fn allow_once() -> v2::PermissionOption {
-        option("allow", "Allow", v2::PermissionOptionKind::AllowOnce)
-    }
-
-    fn bare_request() -> PermissionRequestedNotification {
-        PermissionRequestedNotification {
-            session_id: "abc".to_string(),
-            permission_id: "p1".to_string(),
-            title: "Permission".to_string(),
-            description: None,
-            subject: None,
-            options: vec![allow_once()],
-            meta: None,
-        }
-    }
-
-    /// Both notifications survive the notification round trip a client decodes
-    /// them through.
-    #[test]
-    fn the_permission_notifications_round_trip() {
-        for (event, method) in [
-            (
-                Event::PermissionRequested(bare_request()),
-                "_sh.uniji/permission/requested",
-            ),
-            (
-                Event::PermissionResolved(PermissionResolvedNotification {
-                    session_id: "abc".to_string(),
-                    permission_id: "p1".to_string(),
-                    outcome: v2::RequestPermissionOutcome::Cancelled(
-                        v2::CancelledPermissionOutcome::new(),
-                    ),
-                }),
-                "_sh.uniji/permission/resolved",
-            ),
-        ] {
-            assert_eq!(event.method(), method);
-            let envelope = event
-                .clone()
-                .into_envelope()
-                .expect("becomes a notification");
-            let Envelope::Notification { method, params } = envelope else {
-                panic!("an event is a notification, never a request");
-            };
-            let decoded = Event::from_notification(&method, params.expect("carries params"))
-                .expect("method is known")
-                .expect("params decode");
-            assert_eq!(decoded, event);
-        }
-    }
-
-    #[test]
-    fn the_elicitation_notifications_round_trip() {
-        for event in [
-            Event::ElicitationRequested(ElicitationRequestedNotification {
-                session_id: "abc".to_string(),
-                elicitation_id: ElicitationId::new("elicitation-1"),
-                tool_call_id: None,
-                mode: RaisedMode::Form,
-                message: "Which?".to_string(),
-                requested_schema: ElicitationSchema::new(),
-                url: None,
-                deadline_at: None,
-                meta: None,
-            }),
-            Event::ElicitationRequested(ElicitationRequestedNotification {
-                session_id: "abc".to_string(),
-                elicitation_id: ElicitationId::new("elicitation-2"),
-                tool_call_id: None,
-                mode: RaisedMode::Url,
-                message: "Sign in".to_string(),
-                requested_schema: ElicitationSchema::default(),
-                url: Some("https://example.com/device".to_string()),
-                deadline_at: None,
-                meta: None,
-            }),
-            Event::ElicitationResolved(ElicitationResolvedNotification {
-                session_id: "abc".to_string(),
-                elicitation_id: ElicitationId::new("elicitation-1"),
-                response: CreateElicitationResponse::new(
-                    crate::elicitation::ElicitationAction::Decline,
-                ),
-            }),
-        ] {
-            let envelope = event.clone().into_envelope().expect("notification");
-            let Envelope::Notification { method, params } = envelope else {
-                panic!("an event is a notification, never a request");
-            };
-            let decoded = Event::from_notification(&method, params.expect("carries params"))
-                .expect("method is known")
-                .expect("params decode");
-            assert_eq!(decoded, event);
-            assert!(!decoded.is_recorded());
-        }
-    }
-
     /// A cancelled turn ends through the idle every turn ends through, so
     /// cancellation shows up only in the stop reason it carries.
     #[test]
@@ -1135,172 +1100,6 @@ mod tests {
                 "sessionUpdate": "state_update", "state": "idle", "stopReason": "cancelled",
             }}),
         );
-    }
-
-    #[test]
-    fn session_deleted_is_a_session_list_event_that_does_not_replay() {
-        let event = Event::SessionDeleted(SessionDeletedNotification {
-            session_id: "s".to_string(),
-        });
-        assert_eq!(event.method(), notification::SESSION_DELETED);
-        assert_eq!(event.topic(), Some(Topic::Sessions));
-        assert!(!event.is_recorded());
-        let Envelope::Notification { method, params } = event
-            .clone()
-            .into_envelope()
-            .expect("becomes a notification")
-        else {
-            panic!("an event is a notification");
-        };
-        let decoded = Event::from_notification(&method, params.expect("carries params"))
-            .expect("method is known")
-            .expect("params decode");
-        assert_eq!(decoded, event);
-    }
-
-    fn compact_command() -> v2::AvailableCommand {
-        v2::AvailableCommand::Command(
-            v2::Command::new("compact", "Summarise the conversation").input(
-                v2::AvailableCommandInput::Text(v2::TextCommandInput::new("focus on")),
-            ),
-        )
-    }
-
-    #[test]
-    fn an_available_commands_update_round_trips_with_flattened_keys() {
-        let event = Event::SessionCommandsChanged(SessionCommandsChangedNotification {
-            session_id: "s".to_string(),
-            update: v2::AvailableCommandsUpdate::new(vec![compact_command()]),
-        });
-        assert_eq!(event.method(), notification::SESSION_UPDATE);
-        assert_eq!(event.topic(), Some(Topic::Session("s".to_string())));
-        assert!(!event.is_recorded());
-        let params = event.params().expect("encodes");
-        assert_eq!(
-            params,
-            json!({
-                "sessionId": "s",
-                "update": {
-                    "sessionUpdate": "available_commands_update",
-                    "availableCommands": [{
-                        "type": "command",
-                        "name": "compact",
-                        "description": "Summarise the conversation",
-                        "input": {"type": "text", "hint": "focus on"},
-                    }],
-                },
-            })
-        );
-        assert_eq!(round_trip(&event), event);
-    }
-
-    #[test]
-    fn a_notice_round_trips_beside_its_session_id_unsequenced() {
-        let event = Event::SessionNotice(SessionNoticeNotification {
-            session_id: "s".to_string(),
-            notice: v2::Notice::new(v2::NoticeSeverity::Warning, "MCP server unavailable")
-                .description("Continuing without it."),
-        });
-        assert_eq!(event.method(), notification::SESSION_UPDATE);
-        assert_eq!(event.topic(), Some(Topic::Session("s".to_string())));
-        assert!(!event.is_recorded());
-        assert_eq!(
-            event.params().expect("encodes"),
-            json!({
-                "sessionId": "s",
-                "update": {
-                    "sessionUpdate": "notice",
-                    "severity": "warning",
-                    "title": "MCP server unavailable",
-                    "description": "Continuing without it.",
-                },
-            })
-        );
-        assert_eq!(round_trip(&event), event);
-    }
-
-    #[test]
-    fn a_plan_removed_round_trips_beside_its_session_id_unsequenced() {
-        let event = Event::PlanRemoved(entry::PlanRemovedNotification {
-            session_id: "s".to_string(),
-            removed: v2::PlanRemoved::new("plan-mode"),
-        });
-        assert_eq!(event.method(), notification::SESSION_UPDATE);
-        assert_eq!(event.topic(), Some(Topic::Session("s".to_string())));
-        assert!(!event.is_recorded());
-        assert_eq!(
-            wire(&event, None),
-            json!({"method": "session/update", "params": {
-                "sessionId": "s",
-                "update": {"sessionUpdate": "plan_removed", "planId": "plan-mode"},
-            }})
-        );
-        assert_eq!(round_trip(&event), event);
-    }
-
-    #[test]
-    fn a_replay_complete_is_acps_bare_update_beside_its_session_id() {
-        let event = Event::ReplayComplete(ReplayCompleteNotification {
-            session_id: "s".to_string(),
-        });
-        assert_eq!(event.method(), notification::SESSION_UPDATE);
-        assert_eq!(event.topic(), Some(Topic::Session("s".to_string())));
-        assert!(!event.is_recorded());
-        assert_eq!(
-            wire(&event, None),
-            json!({"method": "session/update", "params": {
-                "sessionId": "s",
-                "update": {"sessionUpdate": "replay_complete"},
-            }})
-        );
-        assert_eq!(round_trip(&event), event);
-    }
-
-    #[test]
-    fn prompt_suggestions_round_trip_beside_their_session_id_unsequenced() {
-        let event =
-            Event::SessionPromptSuggestionsUpdate(SessionPromptSuggestionsUpdateNotification {
-                session_id: "s".to_string(),
-                suggestions: vec![PromptSuggestion::new(vec!["Run the tests".into()])],
-            });
-        assert_eq!(event.method(), "session/update");
-        assert_eq!(event.topic(), Some(Topic::Session("s".to_string())));
-        assert!(!event.is_recorded());
-        assert_eq!(
-            event.params().expect("encodes"),
-            json!({"sessionId": "s", "update": {
-                "sessionUpdate": "prompt_suggestions_update",
-                "suggestions": [{"prompt": [{"type": "text", "text": "Run the tests"}]}],
-            }})
-        );
-        assert_eq!(round_trip(&event), event);
-    }
-
-    #[test]
-    fn usage_changed_belongs_to_its_session_and_is_not_replayed() {
-        let event = Event::SessionUsageChanged(SessionUsageChangedNotification {
-            session_id: "s".to_string(),
-            usage: SessionUsage {
-                used: 1,
-                size: 200_000,
-                measured_at: 1,
-                cost: None,
-            },
-        });
-        assert_eq!(event.method(), notification::SESSION_UPDATE);
-        assert_eq!(event.topic(), Some(Topic::Session("s".to_string())));
-        assert!(!event.is_recorded());
-        let Envelope::Notification { method, params } = event
-            .clone()
-            .into_envelope()
-            .expect("becomes a notification")
-        else {
-            panic!("an event is a notification");
-        };
-        let decoded = Event::from_notification(&method, params.expect("carries params"))
-            .expect("method is known")
-            .expect("params decode");
-        assert_eq!(decoded, event);
     }
 
     #[test]
@@ -1334,24 +1133,5 @@ mod tests {
                 .expect("decodes");
             assert_eq!(decoded, update);
         }
-    }
-
-    #[test]
-    fn a_transcript_replaced_push_round_trips() {
-        let decoded = Event::from_notification(
-            "_sh.uniji/session/transcript_replaced",
-            json!({"sessionId": "s"}),
-        )
-        .expect("method is known")
-        .expect("params decode");
-        assert_eq!(
-            decoded,
-            Event::TranscriptReplaced(TranscriptReplacedNotification {
-                session_id: "s".to_string(),
-            })
-        );
-        assert_eq!(decoded.method(), notification::SESSION_TRANSCRIPT_REPLACED);
-        assert_eq!(decoded.topic(), Some(Topic::Session("s".to_string())));
-        assert!(!decoded.is_recorded());
     }
 }

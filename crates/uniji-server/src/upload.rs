@@ -1,9 +1,15 @@
 //! What a server does with `_sh.uniji/file/upload`, whatever backs it.
 
+use std::path::Path;
+
 use percent_encoding::percent_decode_str;
-use serde_json::Value;
+use serde_json::{Value, json};
 use uniji_protocol::envelope::{RpcError, TooLarge, TooLargeOf};
 use uniji_protocol::file::UploadFileRequest;
+use uniji_protocol::initialize::{
+    AgentCapabilities, CapabilitiesExt, FetchCapability, UploadCapability,
+};
+use uniji_protocol::meta::key;
 use uniji_protocol::prompt::ResourceLink;
 use uniji_protocol::prompt::{ContentBlock, upload_uri};
 
@@ -13,6 +19,24 @@ pub(crate) const IMAGE_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif
 /// What `initialize` advertises as `upload.maxSize`: 32 MiB, whose base64 fits the
 /// 64 MiB message limit.
 pub const MAX_UPLOAD: u64 = 32 * 1024 * 1024;
+
+/// Declares upload and fetch at [`MAX_UPLOAD`], and, on a server with a browsable root,
+/// directories and fetching by path.
+pub fn declare_files(capabilities: &mut AgentCapabilities, browsable: bool) {
+    capabilities.declare(
+        key::UPLOAD,
+        json!(UploadCapability {
+            max_size: MAX_UPLOAD
+        }),
+    );
+    let fetch = FetchCapability::links(MAX_UPLOAD);
+    if browsable {
+        capabilities.declare(key::DIRECTORIES, json!({}));
+        capabilities.declare(key::FETCH, json!(fetch.with_paths()));
+    } else {
+        capabilities.declare(key::FETCH, json!(fetch));
+    }
+}
 
 /// Admits an image whose type the agent takes. `what` names the image to the person who sent
 /// it: a file name, or "an image".
@@ -67,6 +91,24 @@ pub fn extension_for(mime_type: &str) -> &'static str {
         "audio/mp4" => "m4a",
         "audio/flac" => "flac",
         _ => "bin",
+    }
+}
+
+/// A file's type, from its extension; `application/octet-stream` for one not listed.
+#[must_use]
+pub fn mime_for(path: &Path) -> &'static str {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    match extension.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        Some("tif" | "tiff") => "image/tiff",
+        _ => "application/octet-stream",
     }
 }
 
@@ -265,6 +307,13 @@ mod tests {
         let encoded = usize::try_from(MAX_UPLOAD.div_ceil(3) * 4).expect("fits a usize");
         let room_for_the_rest = 1024 * 1024;
         assert!(encoded + room_for_the_rest <= crate::transport::MAX_MESSAGE);
+    }
+
+    #[test]
+    fn a_type_is_read_from_the_extension_whatever_its_case() {
+        assert_eq!(mime_for(Path::new("/t/a.PNG")), "image/png");
+        assert_eq!(mime_for(Path::new("/t/a.jpeg")), "image/jpeg");
+        assert_eq!(mime_for(Path::new("/t/a")), "application/octet-stream");
     }
 
     #[test]

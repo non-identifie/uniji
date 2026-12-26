@@ -582,7 +582,7 @@ impl Reader<'_> {
                     push(Slot::Opened, Kind::Prose { text: summary, ink });
                 }
             }
-            EntryBody::Permission(asked) => push(Slot::Own, Kind::Marked(permission_row(asked))),
+            EntryBody::Permission(ask) => push(Slot::Own, Kind::Marked(permission_row(ask, full))),
             EntryBody::Elicitation(asked) => push(Slot::Own, Kind::Marked(elicitation_row(asked))),
             EntryBody::Error(error) => {
                 push(Slot::Own, Kind::Marked(error_row(error, self.open.now)));
@@ -767,7 +767,7 @@ fn plan_row(plan: &PlanUpdateContent, full: bool) -> Marked {
     row
 }
 
-fn permission_row(asked: &PermissionBody) -> Marked {
+fn permission_row(asked: &PermissionBody, full: bool) -> Marked {
     let (word, role) = match &asked.outcome {
         None => ("waiting", Role::Attention),
         Some(RequestPermissionOutcome::Selected(_)) if refused(asked) => {
@@ -784,7 +784,11 @@ fn permission_row(asked: &PermissionBody) -> Marked {
     };
     let mut row = Marked::said(led, role, Role::Faint, asked.title.clone());
     row.note = vec![Run::of(role, word)];
-    row.budget = 2;
+    row.budget = if full && asked.outcome.is_none() {
+        usize::MAX
+    } else {
+        2
+    };
     row
 }
 
@@ -1350,6 +1354,36 @@ mod tests {
             ],
             "the allowed permission and the call stay folded"
         );
+    }
+
+    #[test]
+    fn a_waiting_permission_is_whole_at_the_full_level() {
+        let script = "cd garden\ngit fetch\ngit rebase\nrm -rf .git";
+        let mut waiting = permission(1, script, "allow_once");
+        let EntryBody::Permission(asked) = &mut waiting.body else {
+            panic!("a permission");
+        };
+        asked.outcome = None;
+        let drawn = |level| {
+            let rows = rows(&Open {
+                entries: std::slice::from_ref(&waiting),
+                level,
+                live: Live::Waiting,
+                now: START,
+                cwd: None,
+                background: Counts::default(),
+                title: &|_| None,
+            });
+            crate::page::lay(&rows, 80, crate::marks::Marks::Plain)
+                .iter()
+                .map(|laid| laid.runs.iter().map(|run| run.text.as_str()).collect())
+                .collect::<Vec<String>>()
+                .join("\n")
+        };
+        for line in script.lines() {
+            assert!(drawn(Level::Full).contains(line), "{line}");
+        }
+        assert!(drawn(Level::Minimal).contains("git fetch…"));
     }
 
     fn held_call(id: u64, turn: u64, status: &str) -> TranscriptEntry {

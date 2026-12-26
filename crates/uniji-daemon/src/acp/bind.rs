@@ -8,8 +8,9 @@ use agent_client_protocol::v1::ConnectionTo;
 use anyhow::{Context, Result, anyhow};
 use tokio::sync::Mutex;
 
+use crate::hooks::Opened;
 use crate::lifecycle::Lifecycle;
-use uniji_config::ADAPTER_ID_SEPARATOR;
+use uniji_config::{ADAPTER_ID_SEPARATOR, StartSource};
 use uniji_protocol::entry::TranscriptEntry;
 use uniji_protocol::{
     RpcError,
@@ -41,7 +42,7 @@ pub(super) fn spawn_session_task(
     worktree: Option<crate::worktree::ManagedWorktree>,
     title: Option<String>,
     asked: BindAsk,
-    reply: tokio::sync::oneshot::Sender<Result<SessionId, RpcError>>,
+    reply: tokio::sync::oneshot::Sender<Result<Opened, RpcError>>,
     cx: &ConnectionTo<Agent>,
     state: &Arc<SharedState>,
     adapter: &str,
@@ -66,6 +67,7 @@ pub(super) fn spawn_session_task(
 pub(super) struct BindAsk {
     pub(super) system_prompt: Option<Box<SystemPrompt>>,
     pub(super) setup: ClientSetup,
+    pub(super) side_chat: bool,
 }
 
 pub(super) enum Origin {
@@ -73,6 +75,7 @@ pub(super) enum Origin {
         notify: bool,
         scripted: bool,
         unattended: bool,
+        source: StartSource,
         parent: Option<SessionId>,
         config: Vec<InitialSessionConfigOption>,
     },
@@ -95,13 +98,14 @@ async fn spawn_session(
     cx: ConnectionTo<Agent>,
     state: Arc<SharedState>,
     offers: Offers,
-) -> Result<SessionId> {
+) -> Result<Opened> {
     let BindAsk {
         system_prompt,
         setup,
+        side_chat,
     } = asked;
     check_system_prompt(system_prompt.as_deref(), offers.system_prompt.as_ref())?;
-    let notify = !matches!(origin, Origin::New { notify: false, .. });
+    let notify = !side_chat && !matches!(origin, Origin::New { notify: false, .. });
     let scripted = matches!(origin, Origin::New { scripted: true, .. });
     let unattended = matches!(
         origin,
@@ -114,6 +118,10 @@ async fn spawn_session(
         Origin::New { parent, .. } => parent.clone(),
         Origin::Fork { .. } => None,
     };
+    let source = match &origin {
+        Origin::New { source, .. } => *source,
+        Origin::Fork { .. } => StartSource::Fork,
+    };
     // Resolved here so the value that opened the session is the one persisted: `session/load`
     // must quote it back exactly. A client's choice is already validated by the caller.
     let cwd = match cwd {
@@ -122,6 +130,7 @@ async fn spawn_session(
     };
     let (servers, pending_servers) = state.extensions.session_servers(&adapter, offers.mcp_http);
     setup.check(offers.setup, &servers, state.extensions.declared_servers())?;
+    let _bind = state.hooks.binding(&adapter, &cwd);
     let (session, declared, seed, started_with_config) = open_agent_session(
         &cx,
         &cwd,
@@ -145,6 +154,9 @@ async fn spawn_session(
         "{adapter}{ADAPTER_ID_SEPARATOR}{generation}{ADAPTER_ID_SEPARATOR}{}",
         declared.session_id
     );
+    if side_chat {
+        state.mark_side_chat(&session_id);
+    }
     state.fixtures.hold_bind().await;
     pending_servers.bind(&session_id);
     let label_n = state.next_label.fetch_add(1, Ordering::SeqCst);
@@ -180,7 +192,7 @@ async fn spawn_session(
         },
     )
     .await;
-    if !written && state.persistence.required(&state.sessions_dir) {
+    if !written && !side_chat && state.persistence.required(&state.sessions_dir) {
         anyhow::bail!(
             "could not write the session's header under {}",
             state.sessions_dir.display()
@@ -188,7 +200,7 @@ async fn spawn_session(
     }
     let (label, label_origin) = match title {
         Some(title) => {
-            crate::session_file::record_rename(&state, &session_id, &title).await;
+            crate::session_file::record_rename(&state, &session_id, &title, false).await;
             (title, LabelOrigin::Renamed)
         }
         None => (label, LabelOrigin::Ordinal),
@@ -217,9 +229,12 @@ async fn spawn_session(
         },
     );
 
+    let place = (!side_chat)
+        .then(|| state.hooks.hold_prompts(&session_id))
+        .flatten();
     // Insert, summarise and publish under one lock, as `publish_session_changed` does, so a
     // summary cannot land under a later sequence number than one built after it.
-    let summary = {
+    {
         let mut sessions = state.sessions.lock().await;
         let entry = sessions
             .entry(session_id.clone())
@@ -227,6 +242,7 @@ async fn spawn_session(
                 last_prompt_at: None,
                 label,
                 label_origin,
+                title_requests: crate::state::TitleRequests::default(),
                 label_n,
                 adapter: adapter.clone(),
                 generation,
@@ -267,9 +283,10 @@ async fn spawn_session(
                 pending_worktree_recut: None,
                 pending_worktree_unrestored: None,
                 mark: uniji_protocol::session::SessionMark::Unmarked,
-                archive_armed: false,
-                needs_user: None,
-                needs_user_after: None,
+                pending_archive: None,
+                archive_arm: 0,
+                attention: crate::attention::Attention::default(),
+                finish_notice: None,
                 notify,
                 scripted,
                 unattended,
@@ -277,16 +294,19 @@ async fn spawn_session(
             });
         let summary = summary_of(&state, &session_id, entry.get()).await;
         state.publish(Event::SessionChanged(SessionChangedNotification {
-            session: summary.clone(),
+            session: summary,
         }));
-        summary
-    };
-    state.emit_lifecycle(Lifecycle::SessionCreated {
-        session: Box::new(summary),
-    });
+    }
+    emit_started(&state, &session_id, source).await;
     crate::adapter::fail_if_ended(&state, &adapter, generation).await;
 
-    Ok(session_id)
+    Ok(Opened { session_id, place })
+}
+
+async fn emit_started(state: &Arc<SharedState>, session_id: &SessionId, source: StartSource) {
+    if let Some(started) = crate::hooks::start_input(state, session_id, source).await {
+        state.emit_lifecycle(Lifecycle::SessionStarted(Box::new(started)));
+    }
 }
 
 /// Binds an ACP session to a daemon session that already exists — one restored
@@ -315,7 +335,7 @@ pub(super) async fn resume_session(
     } = target;
     check_system_prompt(system_prompt.as_deref(), offers.system_prompt.as_ref())?;
     if let Some(worktree) = &worktree {
-        match restore_worktree(&state, &session_id, worktree).await? {
+        match restore_worktree(&state, adapter, &session_id, worktree).await? {
             Some(crate::worktree::Restored::Recut) => {
                 if let Some(entry) = state.sessions.lock().await.get_mut(&session_id) {
                     entry.pending_worktree_recut = Some(worktree.branch.clone());
@@ -332,6 +352,7 @@ pub(super) async fn resume_session(
             _ => {}
         }
     }
+    let meta = adapter_session_meta(&state, &session_id).await;
     let handed = if rebind == Some(Rebind::Attach) {
         Handed::default()
     } else {
@@ -340,10 +361,12 @@ pub(super) async fn resume_session(
         pending.bind(&session_id);
         setup.handed(servers, state.extensions.declared_directories(offers.setup))
     };
-    let meta = adapter_session_meta(&state, &session_id).await;
     let instructions = crate::system_prompt::for_agent(system_prompt.as_deref());
+    let _bind = cwd.as_deref().map(|cwd| state.hooks.binding(adapter, cwd));
     let bound = load_or_fresh(
         &cx,
+        &state,
+        adapter,
         &session_id,
         acp_session_id,
         cwd,
@@ -358,11 +381,11 @@ pub(super) async fn resume_session(
     if let Some(rebound) = &bound.rebound_to {
         persist_rebound(&state, &session_id, rebound, bound.context_lost.as_deref()).await;
     }
-    install_bound(
+    let prompt_tx = install_bound(
         generation,
         &cx,
         &state,
-        session_id,
+        session_id.clone(),
         transcript,
         Bound {
             inherited_turn,
@@ -372,19 +395,33 @@ pub(super) async fn resume_session(
         },
         offers,
     )
-    .await
+    .await?;
+    // An agent that outlived the daemon never stopped, so nothing started.
+    if rebind != Some(Rebind::Attach) {
+        emit_started(&state, &session_id, StartSource::Resume).await;
+        state
+            .hooks
+            .session_started(&state, &session_id, StartSource::Resume, None)
+            .await;
+    }
+    Ok(prompt_tx)
 }
 
 /// A recut branch is reported on the session's next turn. Only a tree an earlier
-/// removal left half deleted fails the bind.
+/// removal left half deleted, or one a hook refused, fails the bind.
 async fn restore_worktree(
     state: &SharedState,
+    agent: &str,
     session_id: &str,
     worktree: &crate::worktree::ManagedWorktree,
 ) -> Result<Option<crate::worktree::Restored>> {
     let path = worktree.path.display();
     let scratch = crate::checkpoint::scratch_dir(&state.sessions_dir);
-    let restored = crate::worktree::recreate(worktree, session_id, &scratch).await;
+    let preparing = crate::worktree::Preparing {
+        hooks: &state.hooks,
+        agent,
+    };
+    let restored = crate::worktree::recreate(worktree, session_id, &scratch, preparing).await;
     match &restored {
         Ok(crate::worktree::Restored::Recreated) => {
             tracing::info!(%session_id, %path, branch = %worktree.branch, "recreated the session's missing worktree");
@@ -393,9 +430,7 @@ async fn restore_worktree(
             tracing::warn!(%session_id, %path, branch = %worktree.branch, "the session's worktree and branch were both gone; recut the branch from the main checkout's HEAD");
         }
         Ok(_) => {}
-        Err(error @ crate::worktree::CreateError::RemovalUnfinished(_)) => {
-            return Err(anyhow!("{error}"));
-        }
+        Err(error) if error.holds_the_session() => return Err(anyhow!("{error}")),
         Err(error) => {
             tracing::warn!(%session_id, %path, %error, "could not recreate the session's worktree");
         }

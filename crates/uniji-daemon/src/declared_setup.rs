@@ -15,9 +15,58 @@ use uniji_config::{SecretStore, StoreError, ToolServer, ToolValue, UserConfig};
 #[derive(Debug, Default)]
 pub struct DeclaredSetup {
     servers: Vec<McpServer>,
+    /// Every declared server left on, or why it is left out, for the daemon's own connections.
+    reachable: BTreeMap<String, Result<Reachable, String>>,
     directories: Vec<PathBuf>,
     /// The agents already warned about, since every bind asks again.
     warned: Mutex<BTreeSet<String>>,
+}
+
+/// A declared server as the daemon connects to it itself.
+#[derive(Clone)]
+pub(crate) struct Reachable {
+    pub(crate) server: McpServer,
+    /// What [`Self::without_secrets`] cuts, longest first.
+    secrets: Vec<String>,
+}
+
+impl std::fmt::Debug for Reachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reachable")
+            .field("server", &crate::client_setup::v1_name(&self.server))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Reachable {
+    /// `secrets` are the values kept for the server, one of a header with its scheme before it.
+    fn new(server: McpServer, secrets: &[String]) -> Self {
+        let bare = secrets.iter().filter_map(|value| {
+            let (_scheme, credential) = value.split_once(' ')?;
+            Some(credential.trim().to_string())
+        });
+        let mut cut: Vec<String> = secrets.iter().cloned().chain(bare).collect();
+        let escaped: Vec<String> = cut
+            .iter()
+            .map(|value| serde_json::Value::from(value.as_str()).to_string())
+            .map(|quoted| quoted[1..quoted.len() - 1].to_string())
+            .collect();
+        cut.extend(escaped);
+        cut.retain(|value| !value.is_empty());
+        cut.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        cut.dedup();
+        Self {
+            server,
+            secrets: cut,
+        }
+    }
+
+    /// `text` with every secret of the server cut out, for a log or a person to read.
+    pub(crate) fn without_secrets(&self, text: &str) -> String {
+        self.secrets.iter().fold(text.to_string(), |text, secret| {
+            text.replace(secret.as_str(), "…")
+        })
+    }
 }
 
 impl DeclaredSetup {
@@ -27,12 +76,18 @@ impl DeclaredSetup {
     #[must_use]
     pub fn from_config(config: &UserConfig, secrets: &SecretStore) -> Self {
         let secrets = Snapshot::of(secrets);
+        let reachable: BTreeMap<_, _> = config
+            .declared_servers()
+            .into_iter()
+            .map(|(name, server)| (name.clone(), reachable(name, server, &secrets)))
+            .collect();
         Self {
-            servers: config
-                .declared_servers()
-                .into_iter()
-                .filter_map(|(name, server)| for_agent(name, server, &secrets))
+            servers: reachable
+                .values()
+                .flatten()
+                .map(|reached| reached.server.clone())
                 .collect(),
+            reachable,
             directories: config.sessions.directories.clone(),
             warned: Mutex::default(),
         }
@@ -40,6 +95,10 @@ impl DeclaredSetup {
 
     pub(crate) fn directories(&self) -> &[PathBuf] {
         &self.directories
+    }
+
+    pub(crate) fn reachable(&self) -> &BTreeMap<String, Result<Reachable, String>> {
+        &self.reachable
     }
 
     pub(crate) fn servers(&self) -> &[McpServer] {
@@ -95,39 +154,46 @@ impl<'a> Snapshot<'a> {
     }
 }
 
-fn for_agent(name: String, server: ToolServer, secrets: &Snapshot<'_>) -> Option<McpServer> {
-    match server {
+/// The server with its secrets read, or why it is left out, which the log says too.
+fn reachable(
+    name: String,
+    server: ToolServer,
+    secrets: &Snapshot<'_>,
+) -> Result<Reachable, String> {
+    let mut read = Vec::new();
+    let server = match server {
         ToolServer::Stdio { program, args, env } => {
-            let env = resolved(&name, env, secrets, EnvVariable::new)?;
-            Some(McpServer::Stdio(
-                McpServerStdio::new(name, program).args(args).env(env),
-            ))
+            let env = resolved(&name, env, secrets, &mut read, EnvVariable::new)?;
+            McpServer::Stdio(McpServerStdio::new(name, program).args(args).env(env))
         }
         ToolServer::Http { url, headers } => {
-            let headers = resolved(&name, headers, secrets, HttpHeader::new)?;
-            Some(McpServer::Http(
-                McpServerHttp::new(name, url).headers(headers),
-            ))
+            let headers = resolved(&name, headers, secrets, &mut read, HttpHeader::new)?;
+            McpServer::Http(McpServerHttp::new(name, url).headers(headers))
         }
-        _ => None,
-    }
+        _ => return Err("is declared in a way this build does not know".into()),
+    };
+    Ok(Reachable::new(server, &read))
 }
 
-/// `entries` with every secret read, or `None` once the log says which of `server`'s
-/// secrets are missing or why the store cannot be read.
+/// `entries` with every secret read, each added to `read`, or which of `server`'s are missing
+/// or that the store cannot be read, once the log says so.
 fn resolved<T>(
     server: &str,
     entries: BTreeMap<String, ToolValue>,
     secrets: &Snapshot<'_>,
+    read: &mut Vec<String>,
     make: fn(String, String) -> T,
-) -> Option<Vec<T>> {
-    let mut read = Vec::new();
+) -> Result<Vec<T>, String> {
+    let mut values = Vec::new();
     let mut missing = Vec::new();
     for (name, value) in entries {
         match value {
-            ToolValue::Plain(value) => read.push(make(name, value)),
+            ToolValue::Plain(value) => values.push(make(name, value)),
             ToolValue::Secret { secret } => match secrets.get(&secret) {
-                Ok(Some(value)) => read.push(make(name, value.to_string())),
+                Ok(Some(value)) => {
+                    read.push(value.to_string());
+                    values.push(make(name, value.to_string()));
+                }
                 Ok(None) => missing.push(secret),
                 Err(error) => {
                     tracing::warn!(
@@ -136,7 +202,7 @@ fn resolved<T>(
                         %error,
                         "leaving a declared MCP server out: its secret cannot be read"
                     );
-                    return None;
+                    return Err(format!("is left out: its secret `{secret}` cannot be read"));
                 }
             },
         }
@@ -148,9 +214,10 @@ fn resolved<T>(
             "leaving a declared MCP server out: `uniji tool secret set <name>` keeps what it \
              is missing, read when the daemon starts"
         );
-        return None;
+        let missing = missing.join("`, `");
+        return Err(format!("is left out: it is missing the secret `{missing}`"));
     }
-    Some(read)
+    Ok(values)
 }
 
 #[cfg(test)]

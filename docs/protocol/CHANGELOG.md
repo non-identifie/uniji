@@ -11,6 +11,54 @@ same versions, since the crate's version is the wire's.
 
 ## Unreleased
 
+- Entry ids and turn numbers rise but need not be contiguous, nor turns start at 0, so a server
+  can read a stored transcript from its newest page back
+  ([transcript.md](./transcript.md#turns)). A client that only compares them is unaffected.
+- A row says it is about to be archived, as `pendingArchive: "armed"` or `"checking"`
+  ([session-state.md](./session-state.md#pending-archive)), and
+  `_sh.uniji/session/disarm_archive` keeps an armed session
+  ([session-setup.md](./session-setup.md#keeping-an-armed-session)), both under
+  `capabilities.session._meta["sh.uniji/pendingArchive"]`. A client that reads neither shows
+  the row as running, as before.
+- `_sh.uniji/session/dismiss_attention` puts aside what an agent asked of a person, under
+  `capabilities.session._meta["sh.uniji/attention"]`
+  ([session-setup.md](./session-setup.md#dismissing-a-request)), and a row carries
+  `attention`, with optional `details`, beside a `needsUser` an agent or a review raised. A
+  client that reads neither shows `needsUser` as before.
+- `session/set_title` with no `title` generates one, under
+  `capabilities.session._meta["sh.uniji/generateTitle"]`
+  ([session-setup.md](./session-setup.md#asking-for-a-title)). It is refused with the new
+  reasons `titleRefused`, `titleSuperseded`, `nothingToName` and `sessionAsleep`, and
+  `_meta["sh.uniji/sessionSetTitle"].hook` says a hook sent the request, and `propose` asks for
+  the title without storing it. A client that reads
+  none of it sets titles as before.
+- A sub-agent's `settings` and `configOptions` say what it runs on, where they were empty
+  ([session-state.md](./session-state.md#sub-agent)). A client that offers options from them
+  is refused when it sets one.
+- A session whose agent would run none of the hooks the server holds its tool calls to is
+  refused with `-31004` reason `hooksNotLoaded`, with `name` and `detail`
+  ([errors.md](./errors.md#who-an-error-is-for)). A client that does not know it reads it as
+  any unknown reason.
+- `session/prompt` answers `-32602` reason `promptDenied`, with `detail`, when a check on the
+  server refused the prompt ([errors.md](./errors.md#who-an-error-is-for)). A client that does not
+  know it reads it as any unknown reason.
+- `optionRefused` carries `confirm` when the agent takes the value only once a person confirms
+  it, and `session/set_config_option` sends it back under
+  `_meta["sh.uniji/sessionSetConfigOption"]`
+  ([session-config-options.md](./session-config-options.md#a-set-the-agent-holds)). A client
+  that does not read it shows a refusal, as before.
+- `session/new` answers `-31004` reason `signedOut`, with `name`, `resource` and `detail?`, when
+  the agent needs a sign-in to a resource the server holds none for
+  ([errors.md](./errors.md#who-an-error-is-for)). A client that does not know it reads it as
+  any unknown reason.
+- `_sh.uniji/agents/changed` carries the whole agent list when it changes while a
+  connection stays open ([initialization.md](./initialization.md#when-the-agents-change)).
+  A client that does not read it re-reads `_sh.uniji/agent/list`, as before.
+- A partial `session/list` names the listed servers whose part is partial in
+  `partialBackends`, under `_meta["sh.uniji/sessionList"]`. A client drops a row it leaves
+  out unless that row's server, or one it is reached through, is named
+  ([session-setup.md](./session-setup.md#applying-a-result)). A client that reads none of
+  it keeps every row a partial list leaves out, as before.
 - A server that relays others pushes for their sessions, except for a relayed server that
   advertises `sh.uniji/push` itself ([push.md](./push.md#a-hub)). A client registers as before.
 - ACP's unstable `session/rewind` is served at a cursor, with Uniji's `mode` under

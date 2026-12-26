@@ -22,7 +22,7 @@ use crate::client_setup::ClientSetup;
 use crate::session_file::Transcript;
 use crate::state::{DaemonCommand, PromptTx, SessionEntry, SharedState};
 
-pub(super) async fn resume(
+pub(crate) async fn resume(
     params: ResumeSessionRequest,
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {

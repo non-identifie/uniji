@@ -1,16 +1,15 @@
 //! Background work against a daemon: a call that outlives its turn is listed
 //! as running, and says so once it has finished.
 
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
+use ratatui::layout::Size;
 use serde_json::{Value, json};
 
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{OpenSessionRequest, SessionId};
 use uniji_tui::keymap::Action;
-use uniji_tui::{Capabilities, Client, Shell};
+use uniji_tui::{Client, Shell};
 
-use crate::support::settle;
+use crate::support::{frame, settle};
 use crate::transcript::{Daemon, draws, open_first, start_daemon};
 
 const CALL: &str = "call_bg";
@@ -18,11 +17,7 @@ const TASK: &str = "task_bg";
 
 /// The whole window, the view drawn over the panes.
 fn text(shell: &Shell) -> String {
-    let mut terminal = Terminal::new(TestBackend::new(120, 24)).expect("a terminal");
-    terminal
-        .draw(|frame| shell.draw(frame, Capabilities::FLOOR))
-        .expect("draws");
-    terminal.backend().to_string()
+    frame(shell, Size::new(120, 24)).join("\n")
 }
 
 fn task_state(state: &str) -> Value {
@@ -33,6 +28,7 @@ fn task_state(state: &str) -> Value {
 /// still running.
 async fn held(daemon: &Daemon, id: &str) -> bool {
     let opened = daemon
+        .served
         .ask(ClientRequest::OpenSession(OpenSessionRequest {
             session_id: id.to_string(),
             limit: None,
@@ -84,7 +80,7 @@ async fn left_running(daemon: &Daemon) -> (SessionId, String, Client) {
     }
     assert!(ended, "the turn did not end with its call held");
 
-    let mut client = daemon.connect().await;
+    let mut client = daemon.served.connect().await;
     open_first(&mut client).await;
     settle(&mut client, |shell| shell.offers(Action::Background)).await;
     (id, agent, client)

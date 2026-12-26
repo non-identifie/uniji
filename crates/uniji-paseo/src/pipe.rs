@@ -92,7 +92,7 @@ mod tests {
     use uniji_protocol::method;
 
     use super::*;
-    use crate::fixtures::{initialize_params, paseo_listing_one_agent};
+    use crate::fixtures::{initialize_params, paseo_listing_one_agent, started_as_app};
     use crate::hub::{Host, Hub};
     use crate::kept::Kept;
     use crate::snapshot;
@@ -100,14 +100,7 @@ mod tests {
 
     async fn piped() -> (Pipe, mpsc::UnboundedSender<Value>, Arc<Hub>) {
         let (upstream, _) = fake(paseo_listing_one_agent);
-        let hub = Hub::start_hosted(
-            upstream,
-            ServerInfo::default(),
-            Host::default(),
-            Kept::default(),
-        )
-        .await
-        .expect("started");
+        let hub = started_as_app(upstream).await;
         let (push, pushes) = mpsc::unbounded_channel();
         (serve_hub(Arc::clone(&hub), pushes), push, hub)
     }
@@ -130,6 +123,31 @@ mod tests {
         }
     }
 
+    async fn closing(pipe: &mut Pipe, within: Duration) -> Option<String> {
+        tokio::time::timeout(within, async {
+            loop {
+                if let Delivery::Closed(reason) = pipe.next().await {
+                    return reason;
+                }
+            }
+        })
+        .await
+        .expect("closed in time")
+    }
+
+    async fn assert_released(hub: Arc<Hub>, pipe: Pipe) {
+        let weak = Arc::downgrade(&hub);
+        drop(hub);
+        drop(pipe);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while weak.strong_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the hub outlived its pipe");
+    }
+
     #[tokio::test]
     async fn a_pipe_client_is_greeted_and_lists_the_agent() {
         let (mut pipe, _push, _hub) = piped().await;
@@ -147,15 +165,7 @@ mod tests {
         let (mut pipe, push, _hub) = piped().await;
         ask(&mut pipe, 1, method::INITIALIZE, initialize_params()).await;
         drop(push);
-        let closed = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Delivery::Closed(reason) = pipe.next().await {
-                    return reason;
-                }
-            }
-        })
-        .await
-        .expect("closed in time");
+        let closed = closing(&mut pipe, Duration::from_secs(5)).await;
         let reason = closed.expect("a reason");
         assert!(reason.contains("paseo connection closed"), "{reason}");
     }
@@ -218,14 +228,7 @@ mod tests {
     #[tokio::test]
     async fn a_session_with_no_cwd_is_refused_rather_than_run_in_the_apps_directory() {
         let (upstream, requested) = fake(paseo_listing_one_agent);
-        let hub = Hub::start_hosted(
-            upstream,
-            ServerInfo::default(),
-            Host::default(),
-            Kept::default(),
-        )
-        .await
-        .expect("started");
+        let hub = started_as_app(upstream).await;
         let (_push, pushes) = mpsc::unbounded_channel();
         let mut pipe = serve_hub(hub, pushes);
         ask(&mut pipe, 1, method::INITIALIZE, initialize_params()).await;
@@ -289,14 +292,7 @@ mod tests {
     async fn piped_at_home() -> AtHome {
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (upstream, _) = fake(paseo_at_home(&sent));
-        let hub = Hub::start_hosted(
-            upstream,
-            ServerInfo::default(),
-            Host::default(),
-            Kept::default(),
-        )
-        .await
-        .expect("started");
+        let hub = started_as_app(upstream).await;
         let (push, pushes) = mpsc::unbounded_channel();
         let mut pipe = serve_hub(hub, pushes);
         let greeted = ask(&mut pipe, 1, method::INITIALIZE, initialize_params()).await;
@@ -514,15 +510,7 @@ mod tests {
             })
             .await;
         ask(&mut pipe, 1, method::INITIALIZE, initialize_params()).await;
-        let closed = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Delivery::Closed(reason) = pipe.next().await {
-                    return reason;
-                }
-            }
-        })
-        .await
-        .expect("closed in time");
+        let closed = closing(&mut pipe, Duration::from_secs(5)).await;
         let reason = closed.expect("a reason");
         assert!(reason.contains("reading Paseo's agents"), "{reason}");
         assert!(reason.contains("no agents today"), "{reason}");
@@ -535,14 +523,7 @@ mod tests {
             Some(("update_agent_request", Duration::from_secs(600))),
             paseo_listing_one_agent,
         );
-        let hub = Hub::start_hosted(
-            upstream,
-            ServerInfo::default(),
-            Host::default(),
-            Kept::default(),
-        )
-        .await
-        .expect("started");
+        let hub = started_as_app(upstream).await;
         let (push, pushes) = mpsc::unbounded_channel();
         let mut pipe = serve_hub(Arc::clone(&hub), pushes);
         ask(&mut pipe, 1, method::INITIALIZE, initialize_params()).await;
@@ -563,31 +544,14 @@ mod tests {
     async fn paseo_going_closes_a_pipe_with_a_full_request_queue_in_time() {
         let (mut pipe, push, _hub) = queued_behind_a_slow_rename().await;
         drop(push);
-        let closed = tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                if let Delivery::Closed(reason) = pipe.next().await {
-                    return reason;
-                }
-            }
-        })
-        .await
-        .expect("closed within a second");
+        let closed = closing(&mut pipe, Duration::from_secs(1)).await;
         assert!(closed.is_some_and(|reason| reason.contains("paseo connection closed")));
     }
 
     #[tokio::test]
     async fn dropping_a_pipe_with_a_full_request_queue_releases_the_hub() {
         let (pipe, _push, hub) = queued_behind_a_slow_rename().await;
-        let weak = Arc::downgrade(&hub);
-        drop(hub);
-        drop(pipe);
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while weak.strong_count() > 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the hub outlived its pipe");
+        assert_released(hub, pipe).await;
     }
 
     fn paseo_listing_two_agents(
@@ -683,14 +647,7 @@ mod tests {
     ) {
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (upstream, _) = fake(paseo_listing_two_agents(&sent));
-        let hub = Hub::start_hosted(
-            upstream,
-            ServerInfo::default(),
-            Host::default(),
-            Kept::default(),
-        )
-        .await
-        .expect("started");
+        let hub = started_as_app(upstream).await;
         let (push, pushes) = mpsc::unbounded_channel();
         let mut pipe = serve_hub(hub, pushes);
         ask(&mut pipe, 1, method::INITIALIZE, initialize_params()).await;
@@ -796,15 +753,6 @@ mod tests {
     #[tokio::test]
     async fn dropping_a_pipe_leaves_no_task_behind() {
         let (pipe, _push, hub) = piped().await;
-        let weak = Arc::downgrade(&hub);
-        drop(hub);
-        drop(pipe);
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while weak.strong_count() > 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the hub outlived its pipe");
+        assert_released(hub, pipe).await;
     }
 }

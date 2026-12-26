@@ -1,18 +1,16 @@
 //! Fork and rewind against a daemon: each is staged on the prompt the
 //! transcript's cursor is on, and neither is offered unadvertised.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::KeyCode;
 use ratatui::layout::Size;
 
-use uniji_client::merge::Opened;
 use uniji_daemon::testing::FixtureRewind;
-use uniji_protocol::entry::EntryBody;
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{ForkHistory, OpenSessionRequest};
 use uniji_tui::keymap::Action;
 use uniji_tui::{Client, Pane, Shell};
 
-use crate::support::{frame, settle};
+use crate::support::{chord, draft, frame, press, prompts, settle, transcript_read, write};
 use crate::transcript::{Daemon, open_first, start_daemon};
 
 const TURNS: [&str; 2] = ["turn one", "turn two"];
@@ -22,44 +20,9 @@ const WIDE: Size = Size {
     height: 16,
 };
 
-fn press(client: &mut Client, code: KeyCode) {
-    client.press(KeyEvent::new(code, KeyModifiers::NONE));
-}
-
-fn chord(client: &mut Client, letter: char) {
-    client.press(KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL));
-}
-
-fn write(client: &mut Client, text: &str) {
-    for typed in text.chars() {
-        press(client, KeyCode::Char(typed));
-    }
-}
-
-fn drafted(shell: &Shell) -> String {
-    shell
-        .draft()
-        .map(|draft| draft.text().to_string())
-        .unwrap_or_default()
-}
-
-fn loaded(shell: &Shell) -> bool {
-    matches!(shell.transcript(), Some(Opened::Loaded(_)))
-}
-
-fn prompts_read(shell: &Shell) -> Vec<String> {
-    let Some(Opened::Loaded(read)) = shell.transcript() else {
-        return Vec::new();
-    };
-    read.entries()
-        .iter()
-        .filter(|entry| matches!(entry.body, EntryBody::UserMessage(_)))
-        .filter_map(|entry| entry.body.text())
-        .collect()
-}
-
 async fn prompts_held_by_the_daemon(daemon: &Daemon, id: &str) -> Vec<String> {
     let opened = daemon
+        .served
         .ask(ClientRequest::OpenSession(OpenSessionRequest {
             session_id: id.to_string(),
             limit: None,
@@ -84,7 +47,7 @@ async fn two_turns_with_the_cursor_on_the_second_prompt(daemon: &Daemon) -> (Cli
     for prompt in TURNS {
         daemon.prompt(&id, prompt).await;
     }
-    let mut client = daemon.connect().await;
+    let mut client = daemon.served.connect().await;
     open_first(&mut client).await;
     let shell = client.shell_mut();
     shell.run(Action::Level);
@@ -96,7 +59,7 @@ async fn two_turns_with_the_cursor_on_the_second_prompt(daemon: &Daemon) -> (Cli
 
 async fn open_the_fork(client: &mut Client, source: &str) {
     settle(client, |shell| {
-        shell.open().is_some_and(|row| row.key.id != source) && loaded(shell)
+        shell.open().is_some_and(|row| row.key.id != source) && transcript_read(shell)
     })
     .await;
 }
@@ -104,13 +67,13 @@ async fn open_the_fork(client: &mut Client, source: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn fork_starts_a_session_from_the_prompt() {
     let daemon = start_daemon().await;
-    daemon.state.fixtures.fork.serve();
+    daemon.served.state.fixtures.fork.serve();
     let (mut client, source) = two_turns_with_the_cursor_on_the_second_prompt(&daemon).await;
     write(&mut client, "kept");
     assert!(client.shell().offers(Action::Fork));
 
     chord(&mut client, 'k');
-    assert_eq!(drafted(client.shell()), TURNS[1]);
+    assert_eq!(draft(client.shell()), TURNS[1]);
     assert_eq!(
         client.shell().said().as_deref(),
         Some("Forking with a copy of the chat up to this prompt…")
@@ -122,12 +85,8 @@ async fn fork_starts_a_session_from_the_prompt() {
 
     open_the_fork(&mut client, &source).await;
     let shell = client.shell();
-    assert_eq!(
-        prompts_read(shell),
-        [TURNS[0]],
-        "what came before the prompt"
-    );
-    assert_eq!(drafted(shell), TURNS[1], "the prompt waits to be sent");
+    assert_eq!(prompts(shell), [TURNS[0]], "what came before the prompt");
+    assert_eq!(draft(shell), TURNS[1], "the prompt waits to be sent");
     assert_eq!(
         shell.said().as_deref(),
         Some("Forked with a copy of the chat up to this prompt")
@@ -148,11 +107,11 @@ async fn fork_starts_a_session_from_the_prompt() {
     }
     press(&mut client, KeyCode::Enter);
     settle(&mut client, |shell| {
-        shell.open().is_some_and(|row| row.key.id == source) && loaded(shell)
+        shell.open().is_some_and(|row| row.key.id == source) && transcript_read(shell)
     })
     .await;
     assert_eq!(
-        drafted(client.shell()),
+        draft(client.shell()),
         "kept",
         "the source has its own draft again"
     );
@@ -162,8 +121,8 @@ async fn fork_starts_a_session_from_the_prompt() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_fork_keeps_the_text() {
     let daemon = start_daemon().await;
-    daemon.state.fixtures.fork.serve();
-    daemon.state.fixtures.fork.refuse_next();
+    daemon.served.state.fixtures.fork.serve();
+    daemon.served.state.fixtures.fork.refuse_next();
     let (mut client, source) = two_turns_with_the_cursor_on_the_second_prompt(&daemon).await;
 
     chord(&mut client, 'k');
@@ -174,7 +133,7 @@ async fn a_refused_fork_keeps_the_text() {
     })
     .await;
     let shell = client.shell();
-    assert_eq!(drafted(shell), TURNS[1]);
+    assert_eq!(draft(shell), TURNS[1]);
     assert_eq!(
         shell.open().map(|row| row.key.id.clone()),
         Some(source.clone()),
@@ -183,35 +142,40 @@ async fn a_refused_fork_keeps_the_text() {
 
     press(&mut client, KeyCode::Enter);
     open_the_fork(&mut client, &source).await;
-    assert_eq!(drafted(client.shell()), TURNS[1]);
-    assert_eq!(daemon.state.fixtures.fork.received(), 2, "Enter asks again");
+    assert_eq!(draft(client.shell()), TURNS[1]);
+    assert_eq!(
+        daemon.served.state.fixtures.fork.received(),
+        2,
+        "Enter asks again"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_context_fork_is_made_on_send() {
     let daemon = start_daemon().await;
-    daemon.state.fixtures.fork.grant(vec![ForkHistory::Context]);
+    daemon
+        .served
+        .state
+        .fixtures
+        .fork
+        .grant(vec![ForkHistory::Context]);
     let (mut client, source) = two_turns_with_the_cursor_on_the_second_prompt(&daemon).await;
     write(&mut client, "kept");
 
     chord(&mut client, 'k');
-    assert_eq!(drafted(client.shell()), TURNS[1]);
+    assert_eq!(draft(client.shell()), TURNS[1]);
     assert_eq!(
         client.shell().said().as_deref(),
         Some("Enter forks with the chat up to this prompt as text · Esc cancels")
     );
     assert_eq!(
-        daemon.state.fixtures.fork.received(),
+        daemon.served.state.fixtures.fork.received(),
         0,
         "nothing is asked before Enter"
     );
 
     press(&mut client, KeyCode::Esc);
-    assert_eq!(
-        drafted(client.shell()),
-        "kept",
-        "Escape puts the draft back"
-    );
+    assert_eq!(draft(client.shell()), "kept", "Escape puts the draft back");
     assert_eq!(client.shell().said(), None);
 
     chord(&mut client, 'k');
@@ -221,26 +185,26 @@ async fn a_context_fork_is_made_on_send() {
         shell.open().is_some_and(|row| row.key.id != source)
     })
     .await;
-    assert_eq!(daemon.state.fixtures.fork.received(), 1);
+    assert_eq!(daemon.served.state.fixtures.fork.received(), 1);
     let fork = client.shell().open().expect("the fork").key.id.clone();
     assert_eq!(
         prompts_held_by_the_daemon(&daemon, &fork).await,
         [TURNS[0], "turn two again"],
         "the text is the fork's first prompt"
     );
-    assert_eq!(drafted(client.shell()), "", "and waits in no composer");
+    assert_eq!(draft(client.shell()), "", "and waits in no composer");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rewind_returns_to_the_prompt() {
     let daemon = start_daemon().await;
-    daemon.state.fixtures.rewind.serve();
+    daemon.served.state.fixtures.rewind.serve();
     let (mut client, source) = two_turns_with_the_cursor_on_the_second_prompt(&daemon).await;
     write(&mut client, "kept");
     assert!(client.shell().offers(Action::Rewind));
 
     chord(&mut client, 'r');
-    assert_eq!(drafted(client.shell()), TURNS[1]);
+    assert_eq!(draft(client.shell()), TURNS[1]);
     assert_eq!(
         client.shell().said().as_deref(),
         Some("Enter rewinds, files too · ^R keeps them · Esc cancels")
@@ -251,11 +215,7 @@ async fn rewind_returns_to_the_prompt() {
         Some("Enter rewinds, files kept · ^R rewinds them · Esc cancels")
     );
     press(&mut client, KeyCode::Esc);
-    assert_eq!(
-        drafted(client.shell()),
-        "kept",
-        "Escape puts the draft back"
-    );
+    assert_eq!(draft(client.shell()), "kept", "Escape puts the draft back");
     assert_eq!(client.shell().said(), None);
     assert_eq!(
         prompts_held_by_the_daemon(&daemon, &source).await,
@@ -275,11 +235,11 @@ async fn rewind_returns_to_the_prompt() {
     );
 
     settle(&mut client, |shell| {
-        prompts_read(shell) == [TURNS[0], "turn 2"] && !shell.sending()
+        prompts(shell) == [TURNS[0], "turn 2"] && !shell.sending()
     })
     .await;
     let shell = client.shell();
-    assert_eq!(drafted(shell), "kept", "the draft held before is back");
+    assert_eq!(draft(shell), "kept", "the draft held before is back");
     assert_eq!(shell.said(), None);
     assert_eq!(shell.under_cursor(), None, "the cursor's prompt is gone");
     assert_eq!(
@@ -291,8 +251,9 @@ async fn rewind_returns_to_the_prompt() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_rewind_keeps_the_text() {
     let daemon = start_daemon().await;
-    daemon.state.fixtures.rewind.serve();
+    daemon.served.state.fixtures.rewind.serve();
     daemon
+        .served
         .state
         .fixtures
         .rewind
@@ -308,12 +269,12 @@ async fn a_refused_rewind_keeps_the_text() {
             .is_some_and(|said| said.starts_with("Not rewound: "))
     })
     .await;
-    assert_eq!(drafted(client.shell()), "turn two again");
+    assert_eq!(draft(client.shell()), "turn two again");
     assert_eq!(prompts_held_by_the_daemon(&daemon, &source).await, TURNS);
 
     press(&mut client, KeyCode::Enter);
     settle(&mut client, |shell| {
-        prompts_read(shell) == [TURNS[0], "turn two again"] && !shell.sending()
+        prompts(shell) == [TURNS[0], "turn two again"] && !shell.sending()
     })
     .await;
 }
@@ -335,14 +296,14 @@ async fn neither_is_offered_unadvertised() {
     chord(&mut client, 'r');
     chord(&mut client, 'k');
     press(&mut client, KeyCode::Enter);
-    assert_eq!(drafted(client.shell()), "");
+    assert_eq!(draft(client.shell()), "");
     assert_eq!(client.shell().said(), None);
-    assert_eq!(daemon.state.fixtures.fork.received(), 0);
+    assert_eq!(daemon.served.state.fixtures.fork.received(), 0);
     assert_eq!(prompts_held_by_the_daemon(&daemon, &source).await, TURNS);
 
     let advertising = start_daemon().await;
-    advertising.state.fixtures.fork.serve();
-    advertising.state.fixtures.rewind.serve();
+    advertising.served.state.fixtures.fork.serve();
+    advertising.served.state.fixtures.rewind.serve();
     let (mut client, _) = two_turns_with_the_cursor_on_the_second_prompt(&advertising).await;
     for action in [Action::Rewind, Action::Fork] {
         assert!(client.shell().offers(action), "{action:?}");

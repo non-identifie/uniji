@@ -66,6 +66,11 @@ use uniji_server::held::{Upload, Uploads, fetch_answer};
 use uniji_server::snapshot::SnapshotHold;
 use uniji_server::upstream_link::UpstreamLinkGauge;
 
+mod reconnect;
+mod steer;
+
+use reconnect::{expiring, reconnect};
+
 /// The most a prompt may be as hydra hears it: hydra echoes a prompt whole,
 /// and its echo must fit one 64 MiB message, envelope included.
 const MAX_PROMPT: u64 = 60 * 1024 * 1024;
@@ -96,7 +101,7 @@ pub struct Hub {
     liveness: Liveness,
     upstream: std::sync::RwLock<Arc<Upstream>>,
     pub(crate) upstream_link: UpstreamLinkGauge,
-    hello: Hello,
+    hello: std::sync::RwLock<Hello>,
     sessions: Mutex<HashMap<String, Held>>,
     hand_overs: HandOvers,
     pub(crate) submissions: Submissions<Withdraw>,
@@ -172,6 +177,8 @@ struct Asked {
     sender: Option<uniji_server::sender::Sender>,
     /// `prompt` as hydra heard it, which is what `prompt_queue/added` echoes.
     sent: Value,
+    /// The `_session/steering` request an amending steer answers, which withdraws it.
+    steering: Option<u64>,
     accepted: oneshot::Sender<Result<String, RpcError>>,
     /// Sent on a connection since dropped: hydra echoes it here as another
     /// client's prompt, so its start records nothing of its own.
@@ -193,6 +200,7 @@ impl Prompts {
         self.turns.clear();
         for asked in self.named.values_mut() {
             asked.request = None;
+            asked.steering = None;
             asked.echoed = true;
         }
     }
@@ -337,9 +345,8 @@ impl Hub {
         let rest = Rest::new(url, token)?;
         let (upstream, frames, hello) = Upstream::connect(url, token, liveness).await?;
         let (events, _) = broadcast::channel(EVENT_BACKLOG);
-        let list = SessionList::with_archive(archive)
-            .rewinding(hello.rewinds)
-            .forking(fork::grant(hello.fork));
+        let mut list = SessionList::with_archive(archive);
+        list.serving(&hello);
         let hub = Arc::new(Self {
             person_titles: uniji_server::title::PersonTitles::default(),
             url: url.to_string(),
@@ -347,7 +354,7 @@ impl Hub {
             liveness,
             upstream: std::sync::RwLock::new(upstream),
             upstream_link: UpstreamLinkGauge::default(),
-            hello,
+            hello: std::sync::RwLock::new(hello),
             sessions: Mutex::new(HashMap::new()),
             hand_overs: HandOvers::default(),
             submissions: Submissions::remembering(),
@@ -387,7 +394,7 @@ impl Hub {
     pub async fn poll_sessions(&self) -> anyhow::Result<()> {
         let mut list = self.list.lock().await;
         let page = self.rest.get(&list.query()).await?;
-        let merged = list.merge(&page);
+        let merged = list.merge(&page)?;
         self.publish(&mut list, merged);
         Ok(())
     }
@@ -581,11 +588,20 @@ impl Hub {
 
     /// The daemon this translator fronts, as `initialize` advertises it.
     pub fn upstream_capability(&self) -> UpstreamCapability {
+        let hello = self.hello();
         UpstreamCapability {
-            name: self.hello.name.clone().unwrap_or_else(|| "hydra".into()),
-            version: self.hello.version.clone(),
+            name: hello.name.unwrap_or_else(|| "hydra".into()),
+            version: hello.version,
             hostname: None,
         }
+    }
+
+    /// What hydra's `initialize` said on the connection now open.
+    fn hello(&self) -> Hello {
+        self.hello
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Subscribes to what the hub emits for its clients.
@@ -963,7 +979,8 @@ impl Hub {
         Ok(())
     }
 
-    /// Out of the archive without starting the agent; the next prompt starts it.
+    /// Out of the archive without starting the agent, unless starting values are given: each is
+    /// set as on a live session, which starts it. Otherwise the next prompt starts it.
     ///
     /// # Errors
     ///
@@ -1050,7 +1067,10 @@ impl Hub {
         .map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
-    /// The configuration options a session, or a new one's agent, offers.
+    /// The configuration options a new session's agent offers. `uniji-server` answers the form
+    /// naming a session through [`current_options`] instead.
+    ///
+    /// [`current_options`]: uniji_server::backend::Backend::current_options
     ///
     /// # Errors
     ///
@@ -1126,7 +1146,7 @@ impl Hub {
                     ));
                 }
             }
-            None => self.config_text("defaultAgent").await.ok_or_else(|| {
+            None => self.config_text("defaultAgent").await?.ok_or_else(|| {
                 RpcError::no_default(NoDefault::Agent, "hydra names no default agent")
             })?,
         };
@@ -1141,7 +1161,7 @@ impl Hub {
     }
 
     async fn default_directory(&self) -> Result<String, RpcError> {
-        let named = self.config_text("defaultCwd").await.ok_or_else(|| {
+        let named = self.config_text("defaultCwd").await?.ok_or_else(|| {
             RpcError::no_default(NoDefault::Cwd, "hydra names no default directory")
         })?;
         if !Path::new(&named).is_absolute() {
@@ -1184,16 +1204,22 @@ impl Hub {
         self.with_list(|list| list.declare(id, declared)).await;
     }
 
-    async fn config_text(&self, key: &str) -> Option<String> {
+    /// A hydra without the config route names no default; any other failure
+    /// to read it is reported, not answered as a missing choice.
+    async fn config_text(&self, key: &str) -> Result<Option<String>, RpcError> {
         match self.rest.get("/v1/config").await {
-            Ok(config) => config
+            Ok(config) => Ok(config
                 .get(key)
                 .and_then(Value::as_str)
-                .map(ToString::to_string),
-            Err(error) => {
-                tracing::debug!("no {key} from hydra's config: {error:#}");
-                None
-            }
+                .map(ToString::to_string)),
+            Err(error) => match error.downcast_ref::<Refusal>() {
+                Some(Refusal::NoRoute(_)) => {
+                    tracing::debug!("no {key} from hydra's config: {error:#}");
+                    Ok(None)
+                }
+                Some(_) => Err(RpcError::agent_failed(format!("{error:#}"), None)),
+                None => Err(RpcError::unreachable(format!("{error:#}"))),
+            },
         }
     }
 
@@ -1258,70 +1284,6 @@ impl Hub {
         true
     }
 
-    /// Adds a prompt to the running turn; `withdrawal` can take it back while it waits.
-    ///
-    /// # Errors
-    ///
-    /// The `RpcError` the client is answered with.
-    pub async fn steer(&self, params: PromptRequest, mut withdrawal: Withdrawal) -> Reply {
-        let id = params.session_id.0.clone();
-        match self.running(&id).await {
-            Ok(_) => {}
-            Err(error) if error.code == error_code::NO_TURN_RUNNING => {
-                return self.prompt_withdrawable(params, withdrawal).await;
-            }
-            Err(error) => return Err(error),
-        }
-        self.vouch(sender::named_on_prompt(&params)).await?;
-        let (blocks, uploads) = self.inline_uploads(&id, &params.prompt)?;
-        let recorded = self.keep_inline_media(&id, params.prompt.clone());
-        let (accepted, started) = oneshot::channel();
-        let pending = self.start_awaiting(
-            "_session/steering",
-            json!({"sessionId": id, "prompt": blocks}),
-            Awaiting::Steered {
-                session_id: id.to_string(),
-                prompt: recorded,
-                sent: blocks.clone(),
-                accepted: Some(accepted),
-            },
-        )?;
-        let answered =
-            pending
-                .answer()
-                .await
-                .map_err(|error| match error.downcast_ref::<Failure>() {
-                    Some(_) => refusal(&id, &error),
-                    None => RpcError::unanswered(format!("{error:#}")),
-                })?;
-        match answered.get("outcome").and_then(Value::as_str) {
-            Some("injected") => {}
-            Some("startedNewTurn") => {
-                if let Some(queued) = withdrawal.queued() {
-                    let _ = queued.send(());
-                }
-            }
-            Some("promptRequired") => return self.prompt_withdrawable(params, withdrawal).await,
-            outcome => {
-                return Err(RpcError::agent_failed(
-                    format!(
-                        "hydra could not steer the turn: {}",
-                        outcome.unwrap_or("no outcome")
-                    ),
-                    None,
-                ));
-            }
-        }
-        self.lock_uploads().sent(&uploads);
-        let message_id = started.await.unwrap_or_else(|_| {
-            Err(RpcError::unanswered(
-                "hydra took the steer and never recorded it here",
-            ))
-        })?;
-        serde_json::to_value(PromptResponse::new(message_id))
-            .map_err(|error| RpcError::internal_error(error.to_string()))
-    }
-
     /// The cut and the push happen on the pump when hydra answers, so a client
     /// that drops its request still leaves every other one told to re-read.
     /// Unanswered, it is read as done without guessing the cut: a closed
@@ -1334,7 +1296,7 @@ impl Hub {
     ///
     /// The `RpcError` the client is answered with.
     pub async fn rewind(&self, params: RewindRequest) -> Reply {
-        let grant = list::rewind_capability(self.hello.rewinds);
+        let grant = list::rewind_capability(self.hello().rewinds);
         let transcript = self.attached(&params.session_id).await?;
         let running = transcript.lock().await.running;
         uniji_server::rewind::admit(&params, grant.as_ref(), running)?;
@@ -1366,7 +1328,7 @@ impl Hub {
 
     /// Whether hydra forks sessions, and from where.
     pub fn fork_capability(&self) -> Option<ForkCapability> {
-        fork::grant(self.hello.fork)
+        fork::grant(self.hello().fork)
     }
 
     /// hydra binds this connection to the fork and replays it ahead of the
@@ -1389,7 +1351,7 @@ impl Hub {
                 kept.map_or(Cut::Nothing, Cut::Through)
             }
         };
-        if cut == Cut::Nothing && !self.hello.rewinds {
+        if cut == Cut::Nothing && !self.hello().rewinds {
             return Err(RpcError::fork_unsupported(
                 source,
                 "hydra forks from before the first prompt only by a rewind, which it does not advertise",
@@ -1506,13 +1468,13 @@ impl Hub {
     }
 
     /// A fork that could not become what was asked is deleted, so a refused
-    /// fork leaves no session.
+    /// fork leaves no session, or the refusal names the one it leaves.
     async fn discard_fork(&self, forked: &str, refused: RpcError) -> RpcError {
-        if let Err(error) = self.delete(DeleteSessionRequest::new(forked)).await {
-            tracing::warn!(session_id = %forked, ?error, "could not delete a refused fork");
+        let deleted = self.delete(DeleteSessionRequest::new(forked)).await;
+        if deleted.is_err() {
             self.lock_made_in().remove(forked);
         }
-        refused
+        uniji_server::fork::discarded(refused, forked, deleted)
     }
 
     fn rewinding(&self, session_id: &str, keep_through: Option<&str>) -> bool {
@@ -1890,6 +1852,7 @@ impl Hub {
                     prompt: recorded,
                     sender,
                     sent: blocks,
+                    steering: None,
                     accepted,
                     echoed: false,
                     withdrawn: false,
@@ -2088,45 +2051,6 @@ impl Hub {
         self.lock_awaiting().values().any(
             |awaiting| matches!(awaiting, Awaiting::Steered { session_id: steered, .. } if steered == session_id),
         )
-    }
-
-    /// hydra's amend queues a steer under the steerer's `clientId`, ahead of the
-    /// steering reply (`Session.steer`); it is recorded when it starts, as a prompt is.
-    fn steer_born(&self, session_id: &str, params: &Value) -> Asked {
-        let sent = params.get("prompt").cloned().unwrap_or(Value::Null);
-        let mut awaiting = self.lock_awaiting();
-        let matched = awaiting.values_mut().find_map(|awaiting| match awaiting {
-            Awaiting::Steered {
-                session_id: steered,
-                prompt,
-                sent: steer,
-                accepted,
-            } if steered == session_id && *steer == sent && accepted.is_some() => {
-                Some((prompt.clone(), accepted.take()))
-            }
-            _ => None,
-        });
-        drop(awaiting);
-        let (prompt, accepted) = matched.unwrap_or_else(|| {
-            let prompt = sent
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|block| lift_v1::<_, v2::ContentBlock>(block).ok())
-                .collect();
-            (prompt, None)
-        });
-        Asked {
-            request: None,
-            prompt,
-            sender: None,
-            sent,
-            accepted: accepted.unwrap_or_else(|| oneshot::channel().0),
-            echoed: false,
-            withdrawn: false,
-            cancelled: false,
-            queued: None,
-        }
     }
 
     async fn queued(&self, params: &Value) {
@@ -2371,32 +2295,6 @@ impl Hub {
         };
         fail_turn(&sink, RpcError::agent_unavailable(UPSTREAM_LOST), true).await;
         folds.insert(session_id.to_string(), Fold::default());
-    }
-
-    async fn after_reconnect(&self) {
-        if let Err(error) = self.reread_sessions().await {
-            tracing::warn!("rereading hydra's session list after reconnecting: {error:#}");
-        }
-        self.reattach_all().await;
-    }
-
-    async fn reattach_all(&self) {
-        let held: Vec<(String, Held)> = self
-            .sessions
-            .lock()
-            .await
-            .iter()
-            .map(|(id, transcript)| (id.clone(), Arc::clone(transcript)))
-            .collect();
-        for (id, transcript) in held {
-            let attachment = transcript.lock().await.own.attachment;
-            if attachment == Attachment::None {
-                continue;
-            }
-            if let Err(error) = self.attach(&id, &transcript, attachment).await {
-                tracing::warn!(session_id = %id, ?error, "could not reattach after reconnecting");
-            }
-        }
     }
 
     fn replaying(&self, session_id: &str) -> bool {
@@ -2978,64 +2876,6 @@ async fn pump(hub: Weak<Hub>, mut frames: Frames) {
         };
         frames = reconnected;
         tokio::spawn(async move { hub.after_reconnect().await });
-    }
-}
-
-/// Holds the hub only between attempts' reads, so a hub dropped while its
-/// host is down ends the retries rather than being kept alive by them.
-async fn reconnect(
-    hub: &Weak<Hub>,
-    folds: &mut HashMap<String, Fold>,
-) -> Option<(Arc<Hub>, Frames)> {
-    let mut wait = RECONNECT_FIRST;
-    loop {
-        expiring(hub, folds, tokio::time::sleep(wait)).await?;
-        let (url, token, liveness) = {
-            let hub = hub.upgrade()?;
-            (hub.url.clone(), hub.token.clone(), hub.liveness)
-        };
-        let connecting = Box::pin(Upstream::connect(&url, &token, liveness));
-        match expiring(hub, folds, connecting).await? {
-            Ok((upstream, frames, _)) => {
-                let hub = hub.upgrade()?;
-                *hub.upstream
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = upstream;
-                hub.upstream_link.live();
-                return Some((hub, frames));
-            }
-            Err(error) => {
-                tracing::warn!("reconnecting to hydra: {error:#}");
-                wait = (wait * 2).min(RECONNECT_MOST);
-            }
-        }
-    }
-}
-
-/// Every wait of the pump's, so a cut-off turn no re-attach settles ends on
-/// time whether the link is up, down or mid-attempt.
-async fn expiring<T>(
-    hub: &Weak<Hub>,
-    folds: &mut HashMap<String, Fold>,
-    waiting: impl Future<Output = T>,
-) -> Option<T> {
-    tokio::pin!(waiting);
-    loop {
-        let due = hub.upgrade()?.unresumed_at();
-        // An overdue turn ends ahead of a frame ready alongside it, which may
-        // be the attach reply that would otherwise settle it.
-        tokio::select! {
-            biased;
-            () = until(due) => hub.upgrade()?.end_unresumed(folds).await,
-            done = &mut waiting => return Some(done),
-        }
-    }
-}
-
-async fn until(due: Option<Instant>) {
-    match due {
-        Some(due) => tokio::time::sleep_until(due).await,
-        None => std::future::pending().await,
     }
 }
 

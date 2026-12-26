@@ -9,22 +9,14 @@ use tokio_tungstenite::tungstenite::Message;
 use uniji_hermes::Hub;
 use uniji_hermes::testing::FakeHermes;
 
-use crate::common::{self, Client, call, handshaken};
+use crate::common::{self, Client, call, handshaken, sent};
 
 const SETTLE: Duration = Duration::from_secs(5);
 
 async fn with_companion(version: Option<&str>) -> (FakeHermes, Arc<Hub>) {
     let fake = FakeHermes::start(common::USERNAME, common::PASSWORD).await;
-    fake.play(common::TAPE);
     fake.set_companion(version);
-    let hub = Hub::connect(uniji_hermes::Login {
-        url: fake.url(),
-        username: common::USERNAME.into(),
-        password: common::PASSWORD.into(),
-    })
-    .await
-    .expect("connects");
-    (fake, hub)
+    common::connected_on(fake, common::TAPE).await
 }
 
 async fn declared_push(hub: Arc<Hub>) -> (Client, Option<Value>) {
@@ -237,18 +229,10 @@ async fn an_install_whose_params_are_not_an_object_changes_nothing_on_the_host()
         uniji_protocol::envelope::error_code::INVALID_PARAMS,
         "{refused}"
     );
-    assert_eq!(manage_calls(&fake), Vec::<Value>::new());
+    assert_eq!(sent(&fake, "plugins.manage"), Vec::<Value>::new());
 }
 
 const SOURCE: &str = "non-identifie/uniji-hermes/plugin";
-
-fn manage_calls(fake: &FakeHermes) -> Vec<Value> {
-    fake.requests()
-        .into_iter()
-        .filter(|request| request["method"] == "plugins.manage")
-        .map(|request| request["params"].clone())
-        .collect()
-}
 
 #[tokio::test]
 async fn the_install_is_advertised_with_its_source_whether_or_not_the_plugin_answers() {
@@ -287,7 +271,7 @@ async fn an_install_asks_hermes_for_the_plugin_and_answers_its_version() {
         "{installed}"
     );
     assert_eq!(
-        manage_calls(&fake),
+        sent(&fake, "plugins.manage"),
         vec![json!({"action": "install", "repo": SOURCE, "enable": true})]
     );
 
@@ -316,7 +300,7 @@ async fn a_plugin_already_on_the_host_is_enabled_instead() {
         "{installed}"
     );
     assert_eq!(
-        manage_calls(&fake)[1],
+        sent(&fake, "plugins.manage")[1],
         json!({"action": "toggle", "name": "uniji", "enable": true})
     );
 }
@@ -392,7 +376,7 @@ async fn an_install_registration_and_presence_reach_every_profile() {
         "{installed}"
     );
     assert_eq!(
-        manage_calls(&fake),
+        sent(&fake, "plugins.manage"),
         vec![
             json!({"action": "install", "repo": SOURCE, "enable": true}),
             json!({"action": "install", "repo": SOURCE, "enable": true, "profile": "marcel"}),

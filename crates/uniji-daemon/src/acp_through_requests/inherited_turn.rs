@@ -16,9 +16,10 @@ use crate::acp::{
     DriverStart, Inbox, drive_turns, next_prompt, raise_elicitation, raise_permission,
     transcript_of,
 };
+use crate::asks::AskScope;
 use crate::channel::{CancelHandle, SessionChannel, TurnUpdate};
 use crate::elicitation_lease::Asked;
-use crate::permission::{AskScope, RequestedPermission};
+use crate::permission::RequestedPermission;
 use crate::proxy::TraceLog;
 use crate::session_file::{Transcript, record_entry};
 use crate::state::{HandedPrompt, InheritedTurn, SharedState, TurnControl};
@@ -386,7 +387,6 @@ async fn an_elicitation_re_sent_after_a_restart_takes_back_its_entry_and_its_id(
     let (state, _events) = harness(vec![("stub".to_string(), runner)]);
     let (session_id, transcript) = session(&state).await;
     let ask = || Asked {
-        session_id: session_id.clone(),
         tool_call_id: Some("call".to_string()),
         message: "Which?".to_string(),
         requested_schema: uniji_protocol::elicitation::ElicitationSchema::new(),
@@ -394,11 +394,30 @@ async fn an_elicitation_re_sent_after_a_restart_takes_back_its_entry_and_its_id(
         deadline_at: None,
         meta: None,
     };
-    let (first, _answer, _recorded) = raise_elicitation(&state, ask(), |_| Ok(()), |_| {}).await;
+    let (first, _answer, _recorded) = raise_elicitation(
+        &state,
+        session_id.clone(),
+        ask(),
+        AskScope::Turn,
+        |_| Ok(()),
+        |_| {},
+    )
+    .await;
     // A restart: the registry forgets the elicitation, its entry stays pending.
-    state.elicitations.withdraw(&first.elicitation_id.0, |_| {});
+    state
+        .asks
+        .elicitations
+        .withdraw(&first.elicitation_id.0, |_| {});
 
-    let (again, _answer, _recorded) = raise_elicitation(&state, ask(), |_| Ok(()), |_| {}).await;
+    let (again, _answer, _recorded) = raise_elicitation(
+        &state,
+        session_id.clone(),
+        ask(),
+        AskScope::Turn,
+        |_| Ok(()),
+        |_| {},
+    )
+    .await;
 
     assert_eq!(again.elicitation_id, first.elicitation_id);
     let asked: Vec<_> = transcript

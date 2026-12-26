@@ -10,7 +10,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error, Message};
-use uniji_hermes::Login;
 use uniji_hermes::testing::FakeHermes;
 use uniji_server::listener_token::ListenerToken;
 
@@ -25,11 +24,7 @@ async fn translator(token: ListenerToken) -> (SocketAddr, FakeHermes) {
     let addr = listener.local_addr().expect("bound");
     let config = uniji_hermes::Config {
         listen: addr,
-        login: Login {
-            url: fake.url(),
-            username: common::USERNAME.into(),
-            password: common::PASSWORD.into(),
-        },
+        login: common::login(fake.url(), common::PASSWORD),
         token,
     };
     tokio::spawn(uniji_hermes::run_on(listener, config));

@@ -35,6 +35,8 @@
 {"kind":"marked","mark":"later"}
 {"kind":"needs_user","reason":"Sign in"}
 {"kind":"needs_user","reason":null}
+{"kind":"needs_user","reason":"Merge","details":"Checks are green"}
+{"kind":"needs_user","reason":null,"dismissed":"Merge"}
 {"kind":"unread","since":11}
 {"kind":"worktree_released"}
 {"kind":"worktree_branch","branch":"feat/a"}
@@ -43,3 +45,4 @@
 {"kind":"background","tasks":[{"id":"t","state":"paused","toolCallId":"c-1","canStop":true,"outputFile":"/o","stopAsked":true},{"id":"u","state":"running","canStop":false}]}
 {"kind":"archive_armed","armed":true}
 {"kind":"child_report","child":"child-1","messageId":"m-1","text":"Found it","seq":7}
+{"kind":"finish_notice","owed":{"title":"Review the parser","hops":1,"how":"finished its turn."}}

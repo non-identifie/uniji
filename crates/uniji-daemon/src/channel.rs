@@ -26,8 +26,8 @@
 
 use agent_client_protocol::util::MatchDispatchFrom;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, PromptRequest, PromptResponse, RewindSessionRequest,
-    SessionNotification, SetSessionModeRequest, StopReason,
+    CancelNotification, ContentBlock, PromptRequest, PromptResponse, SessionNotification,
+    SetSessionModeRequest, StopReason,
 };
 use agent_client_protocol::{
     Agent, BoxFuture, ConnectionTo, Dispatch, DynamicHandlerGuard, HandleDispatchFrom, Handled,
@@ -162,22 +162,6 @@ impl CancelHandle {
             .block_task()
             .await?;
         Ok(reply.stopped)
-    }
-
-    /// Sends ACP's `session/rewind`. The agent's `session_rewound` comes before its answer.
-    ///
-    /// # Errors
-    ///
-    /// When the request could not be sent or the agent answered with an error.
-    pub(crate) async fn rewind(&self, cursor: &str) -> Result<(), agent_client_protocol::Error> {
-        self.cx
-            .send_request(RewindSessionRequest::new(
-                self.acp_session_id.clone(),
-                cursor.to_owned(),
-            ))
-            .block_task()
-            .await?;
-        Ok(())
     }
 
     // docs/protocol/tool-calls.md#background-work
@@ -511,6 +495,7 @@ impl SessionChannel for AttachedSession {
         prompt: Vec<ContentBlock>,
     ) -> Result<(), agent_client_protocol::Error> {
         let updates_tx = self.updates_tx.clone();
+        let acks = self.acks.as_ref().map(|(acks, _)| acks.clone());
         self.cx
             .send_request_to(Agent, PromptRequest::new(self.session_id.clone(), prompt))
             .on_receiving_result(async move |result| {
@@ -537,9 +522,12 @@ impl SessionChannel for AttachedSession {
                         (TurnUpdate::Failed(error), seq)
                     }
                 };
-                updates_tx
-                    .unbounded_send((update, seq))
-                    .map_err(agent_client_protocol::Error::into_internal_error)
+                updates_tx.unbounded_send((update, seq)).map_err(|closed| {
+                    if let (Some(acks), Some(seq)) = (&acks, seq) {
+                        acks.abandoned(seq);
+                    }
+                    agent_client_protocol::Error::into_internal_error(closed)
+                })
             })
     }
 
@@ -549,6 +537,10 @@ impl SessionChannel for AttachedSession {
                 agent_client_protocol::Error::internal_error()
                     .data("session channel closed unexpectedly")
             })?;
+            if let (Some(seq), Some((acks, _))) = (seq, &self.acks) {
+                acks.taken(seq);
+            }
+            crate::session_file::take_lost_write();
             self.last_seq = seq;
             Ok(update)
         })
@@ -562,8 +554,14 @@ impl SessionChannel for AttachedSession {
         Some(CallQueue(self.updates_tx.clone()))
     }
 
+    /// An update whose record was lost stays unacked, for the host to replay to the next daemon.
     fn handled(&mut self) {
-        if let (Some(seq), Some((acks, _))) = (self.last_seq.take(), &self.acks) {
+        let seq = self.last_seq.take();
+        if crate::session_file::take_lost_write() {
+            tracing::warn!(acp_session_id = %self.session_id, ?seq, "not acknowledging an update whose record was not written");
+            return;
+        }
+        if let (Some(seq), Some((acks, _))) = (seq, &self.acks) {
             acks.done(seq);
         }
     }
@@ -590,13 +588,16 @@ impl Drop for AttachedSession {
 }
 
 /// Every stamped update a channel took and will never handle is acked, or the
-/// host's acknowledgements stall behind it. The route goes first, so an update
-/// arriving afterwards is acked as unrouted.
+/// host's acknowledgements stall behind it. The queue closes before it drains, so
+/// an update sent after the drain finds it closed, and the route then acks what is
+/// still on its way and stops routing, so an update arriving afterwards is acked as
+/// unrouted.
 fn release(
     acks: Option<(HostAcks, Route)>,
     unhandled: Option<u64>,
     updates: &mut mpsc::UnboundedReceiver<Sequenced>,
 ) {
+    updates.close();
     let Some((_, route)) = acks else {
         return;
     };
@@ -961,6 +962,25 @@ mod tests {
         assert_eq!(acks.acked(), 2, "the unread and the unhandled are acked");
         acks.done_unless_routed(Some("s"), 3);
         assert_eq!(acks.acked(), 3, "a later update is no longer routed");
+    }
+
+    #[test]
+    fn a_channel_closed_with_a_routed_update_in_dispatch_acks_past_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let acks = HostAcks::new(dir.path().join("stub.1.sock"));
+        let route = acks.route("s");
+        let (tx, mut rx) = mpsc::unbounded::<Sequenced>();
+        acks.done_unless_routed(Some("s"), 1);
+        acks.done_unless_routed(Some("s"), 2);
+        tx.unbounded_send((TurnUpdate::Unknown(json!({})), Some(1)))
+            .expect("queued");
+        release(Some((acks.clone(), route)), None, &mut rx);
+        assert!(
+            tx.unbounded_send((TurnUpdate::Unknown(json!({})), Some(2)))
+                .is_err(),
+            "the update in dispatch finds the queue closed"
+        );
+        assert_eq!(acks.acked(), 2, "the queued and the in-dispatch are acked");
     }
 
     #[test]

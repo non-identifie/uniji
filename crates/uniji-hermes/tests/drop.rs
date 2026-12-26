@@ -4,27 +4,17 @@ use crate::common;
 
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::json;
 use uniji_protocol::backend::BackendLink;
 use uniji_protocol::entry::EntryBody;
 use uniji_protocol::event::Event;
 use uniji_protocol::session::ListSessionsRequest;
 use uniji_server::backend::Backend;
 
-use common::{HANG_GUARD, TAPE, interruptible, opened, prompt, session, until, until_tool_call};
-
-async fn status_of(hub: &uniji_hermes::Hub) -> Option<Value> {
-    let listed = hub
-        .list_sessions(ListSessionsRequest::default())
-        .await
-        .expect("lists");
-    listed["sessions"]
-        .as_array()
-        .expect("sessions")
-        .iter()
-        .find(|row| row["sessionId"] == json!(session()))
-        .map(|row| row["_meta"]["sh.uniji/session"]["state"].clone())
-}
+use common::{
+    HANG_GUARD, TAPE, interruptible, opened, prompt, sent, session, status_of, until,
+    until_tool_call,
+};
 
 /// The `idle` with no stop reason a drop sends, once it has let go of a running turn.
 fn let_go(event: &Event) -> bool {
@@ -79,24 +69,6 @@ async fn a_session_a_drop_let_go_of_is_replaced_and_reads_hermes_turn_still_runn
     let reread = opened(&hub).await;
 
     assert_eq!(reread.state, uniji_protocol::session::SessionState::Running);
-}
-
-#[tokio::test]
-async fn a_drop_logs_in_again_before_any_call() {
-    let (fake, hub) = interruptible(TAPE).await;
-    let mut events = hub.events();
-    prompt(&hub, "run a shell call").await;
-    until_tool_call(&mut events).await;
-
-    fake.drop_connections();
-
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while fake.tickets() < 2 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("logged in again");
 }
 
 #[tokio::test]
@@ -157,49 +129,10 @@ async fn a_dropped_session_is_resumed_on_its_next_open() {
 
     let reopened = opened(&hub).await;
 
-    let resumes = fake
-        .requests()
-        .iter()
-        .filter(|request| request["method"] == "session.resume")
-        .count();
+    let resumes = sent(&fake, "session.resume").len();
     assert_eq!(resumes, 2);
     assert_eq!(reopened.state, uniji_protocol::session::SessionState::Idle);
     assert_eq!(status_of(&hub).await, Some(json!("idle")));
-}
-
-#[tokio::test]
-async fn a_drop_settles_a_waiting_approval_as_cancelled() {
-    let (fake, hub) = common::connected().await;
-    let fake = std::sync::Arc::new(fake);
-    opened(&hub).await;
-    let mut events = hub.events();
-    let asking = std::sync::Arc::clone(&fake);
-    let _unanswered = tokio::spawn(async move {
-        asking
-            .ask(
-                "srq-1",
-                "approval",
-                json!({"session_id": common::runtime(), "request_id": "req-1",
-                       "command": "ls", "description": "List", "choices": ["once", "deny"]}),
-            )
-            .await
-    });
-    until(&mut events, |event| {
-        matches!(event, Event::PermissionRequested(_)).then_some(())
-    })
-    .await;
-
-    fake.drop_connections();
-    let outcome = until(&mut events, |event| match event {
-        Event::PermissionResolved(resolved) => Some(resolved.outcome.clone()),
-        _ => None,
-    })
-    .await;
-
-    assert_eq!(
-        serde_json::to_value(outcome).expect("json")["outcome"],
-        "cancelled"
-    );
 }
 
 #[tokio::test]

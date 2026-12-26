@@ -1,7 +1,7 @@
 //! A session's model, effort, fast mode and approval mode, read from `SessionLiveInfo` and set with
 //! `config.set`.
 
-use crate::common;
+use crate::common::{self, sent};
 
 use insta::assert_json_snapshot;
 use serde_json::{Value, json};
@@ -10,6 +10,7 @@ use uniji_protocol::event::Event;
 use uniji_protocol::session::{ListSessionsRequest, NewSessionRequest, SettingValue};
 use uniji_protocol::session_options::{
     InitialSessionConfigOption, SessionOptionsRequest, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionRequestExt,
 };
 use uniji_protocol::session_options::{
     SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
@@ -51,14 +52,6 @@ fn id(value: &str) -> SessionConfigOptionValue {
     SessionConfigOptionValue::Id {
         value: value.into(),
     }
-}
-
-fn config_sets(fake: &FakeHermes) -> Vec<Value> {
-    fake.requests()
-        .into_iter()
-        .filter(|request| request["method"] == "config.set")
-        .map(|request| request["params"].clone())
-        .collect()
 }
 
 fn options_of(reply: &Value) -> Vec<SessionConfigOption> {
@@ -128,7 +121,7 @@ async fn each_option_is_set_with_its_session_scoped_config_set() {
         .expect("model set");
 
     let _snapshots = common::snapshots().bind_to_scope();
-    assert_json_snapshot!(config_sets(&fake));
+    assert_json_snapshot!(sent(&fake, "config.set"));
     let options = options_of(&reply);
     assert_eq!(current(&options, "model"), "anthropic:claude-sonnet-5");
     assert_eq!(current(&options, "reasoning_effort"), "low");
@@ -264,7 +257,7 @@ async fn a_profile_that_approves_everything_serves_auto_approve_alone_and_refuse
         .await
         .expect_err("refused");
     assert_eq!(refused.reason(), Some("optionRefused"));
-    assert_eq!(config_sets(&fake), Vec::<Value>::new());
+    assert_eq!(sent(&fake, "config.set"), Vec::<Value>::new());
 }
 
 #[tokio::test]
@@ -290,6 +283,22 @@ async fn a_pick_hermes_wants_confirmed_is_refused_and_changes_nothing() {
     assert_eq!(
         current(&opened.config_options, "model"),
         "anthropic:claude-opus-5-5"
+    );
+
+    let confirm = refused.data.expect("data")["confirm"]
+        .as_str()
+        .map(ToString::to_string);
+    assert!(confirm.is_some());
+    fake.answer_next("config.set", Ok(accepted("model", "claude-sonnet-5")));
+    hub.set_config_option(set("model", id("anthropic:claude-sonnet-5")).with_confirm(confirm))
+        .await
+        .expect("confirmed");
+    assert_eq!(
+        sent(&fake, "config.set")
+            .iter()
+            .map(|sent| sent["confirm_expensive_model"].clone())
+            .collect::<Vec<_>>(),
+        [Value::Null, json!(true)]
     );
 }
 
@@ -351,7 +360,7 @@ async fn the_preview_reads_the_catalogue_and_a_new_session_starts_on_the_values_
     let created = hub.new_session(params).await.expect("created");
 
     assert_eq!(
-        config_sets(&fake)
+        sent(&fake, "config.set")
             .iter()
             .map(|set| (set["key"].clone(), set["value"].clone()))
             .collect::<Vec<_>>(),
@@ -379,12 +388,7 @@ async fn a_starting_value_hermes_refuses_still_creates_the_session() {
     let created = hub.new_session(params).await.expect("created anyway");
 
     assert_eq!(current(&options_of(&created), "fast"), false);
-    assert!(
-        !fake
-            .requests()
-            .iter()
-            .any(|request| request["method"] == "session.delete")
-    );
+    assert_eq!(sent(&fake, "session.delete").len(), 0);
 }
 
 #[tokio::test]
@@ -414,7 +418,7 @@ async fn the_previewed_default_effort_sends_nothing_and_stays_the_default() {
     })
     .await
     .expect("created");
-    assert_eq!(config_sets(&fake), Vec::<Value>::new());
+    assert_eq!(sent(&fake, "config.set"), Vec::<Value>::new());
 }
 
 #[tokio::test]

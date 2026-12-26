@@ -33,6 +33,7 @@ pub async fn leave(state: &Arc<SharedState>) {
     while state.shutdown.admissions() > 0 {
         tokio::time::sleep(ADMISSION_POLL).await;
     }
+    crate::air_subagents::send_all_owed_steps(state).await;
     tracing::info!("stopping for the supervisor to restart; adapter hosts keep their turns");
     state.shutdown.trigger();
 }

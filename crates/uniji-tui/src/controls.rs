@@ -11,6 +11,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
+use uniji_protocol::mode_risk::ModeRisk;
 use uniji_protocol::session_options::{
     self, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelect,
     SessionConfigSelectOption, SessionConfigSelectOptions,
@@ -104,33 +105,13 @@ impl Control {
     }
 }
 
-/// How far a mode lets the agent act without asking, by the id its agent
-/// reports; an id not listed asks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Risk {
-    Guarded,
-    Asks,
-    Edits,
-    Unguarded,
-}
-
-impl Risk {
-    pub(crate) fn of(mode: &str) -> Self {
-        match mode {
-            "plan" | "read-only" => Self::Guarded,
-            "acceptEdits" | "workspace-write" | "auto" => Self::Edits,
-            "bypassPermissions" | "full-access" | "yolo" | "agent-full-access" => Self::Unguarded,
-            _ => Self::Asks,
-        }
-    }
-
-    pub(crate) const fn role(self) -> Option<Role> {
-        match self {
-            Self::Guarded => Some(Role::Added),
-            Self::Asks => None,
-            Self::Edits => Some(Role::Attention),
-            Self::Unguarded => Some(Role::Failure),
-        }
+/// The role a mode is drawn in, by how far it lets the agent act without asking.
+const fn risk_role(risk: ModeRisk) -> Option<Role> {
+    match risk {
+        ModeRisk::Guarded => Some(Role::Added),
+        ModeRisk::Edits => Some(Role::Attention),
+        ModeRisk::Unguarded => Some(Role::Failure),
+        _ => None,
     }
 }
 
@@ -156,7 +137,7 @@ pub(crate) fn named(options: &[SessionConfigOption]) -> Vec<Named> {
                     |(_, choice)| choice.name.clone(),
                 );
             let role = match control {
-                Control::Mode => Risk::of(&select.current_value.0).role(),
+                Control::Mode => risk_role(ModeRisk::of(&select.current_value.0)),
                 Control::Model | Control::Level => Some(Role::Dim),
             };
             Named {
@@ -446,23 +427,9 @@ mod tests {
     }
 
     #[test]
-    fn risk_follows_the_mode_id() {
-        for (mode, risk) in [
-            ("plan", Risk::Guarded),
-            ("read-only", Risk::Guarded),
-            ("acceptEdits", Risk::Edits),
-            ("workspace-write", Risk::Edits),
-            ("auto", Risk::Edits),
-            ("bypassPermissions", Risk::Unguarded),
-            ("full-access", Risk::Unguarded),
-            ("yolo", Risk::Unguarded),
-            ("agent-full-access", Risk::Unguarded),
-            ("normal", Risk::Asks),
-            ("custom-mode", Risk::Asks),
-        ] {
-            assert_eq!(Risk::of(mode), risk, "{mode}");
-        }
-        assert_eq!(Risk::Asks.role(), None);
+    fn a_mode_that_asks_is_drawn_plain() {
+        assert_eq!(risk_role(ModeRisk::Asks), None);
+        assert_eq!(risk_role(ModeRisk::Unguarded), Some(Role::Failure));
     }
 
     fn two_modes() -> Vec<SessionConfigOption> {

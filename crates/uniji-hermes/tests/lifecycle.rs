@@ -5,50 +5,23 @@ use crate::common;
 use insta::assert_json_snapshot;
 use serde_json::{Value, json};
 use uniji_hermes::Hub;
-use uniji_hermes::testing::FakeHermes;
 use uniji_protocol::envelope::{RpcError, error_code};
 use uniji_protocol::event::Event;
 use uniji_protocol::method;
 use uniji_protocol::session::{
-    ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, ListSessionsRequest,
-    ListSessionsResponse, NewSessionRequest, NewSessionResponse, NewWorktree, OpenSessionRequest,
-    OpenSessionResponse, SessionInfo, SetSessionTitleRequest, UnarchiveSessionRequest,
+    ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, NewSessionRequest,
+    NewSessionResponse, NewWorktree, OpenSessionResponse, SessionInfo, SetSessionTitleRequest,
+    UnarchiveSessionRequest,
 };
 use uniji_server::backend::Backend;
-use uniji_server::snapshot::SnapshotHold;
 
 use common::{
-    TAPE, connected, interruptible, opened, prompt, runtime, session, until, until_tool_call,
-    until_turn_end,
+    TAPE, connected, interruptible, listed, methods, opened, prompt, runtime, sent, session, until,
+    until_tool_call, until_turn_end,
 };
 
 const DRAFT_RUNTIME: &str = "d4a7f00d";
 const DRAFT: &str = "20260101_010000_44cb8d";
-
-fn requested(fake: &FakeHermes, method: &str) -> Vec<Value> {
-    fake.requests()
-        .into_iter()
-        .filter(|request| request["method"] == method)
-        .map(|request| request["params"].clone())
-        .collect()
-}
-
-fn methods(fake: &FakeHermes) -> Vec<String> {
-    fake.requests()
-        .iter()
-        .filter_map(|request| request["method"].as_str().map(ToString::to_string))
-        .collect()
-}
-
-async fn listed(hub: &uniji_hermes::Hub) -> Vec<SessionInfo> {
-    let listed = hub
-        .list_sessions(ListSessionsRequest::default())
-        .await
-        .expect("lists");
-    serde_json::from_value::<ListSessionsResponse>(listed)
-        .expect("a session/list result")
-        .sessions
-}
 
 fn taped_rows_without(id: &str) -> Value {
     let rows: Vec<Value> = TAPE
@@ -97,9 +70,9 @@ async fn closing_a_held_session_archives_and_closes_its_runtime() {
     hub.archive(close_params()).await.expect("closed");
 
     let _snapshots = common::snapshots().bind_to_scope();
-    assert_json_snapshot!(requested(&fake, "session.archive"));
+    assert_json_snapshot!(sent(&fake, "session.archive"));
     assert_eq!(
-        requested(&fake, "session.close"),
+        sent(&fake, "session.close"),
         [json!({"session_id": runtime()})]
     );
     let row = until(&mut events, |event| changed_row(event, &session())).await;
@@ -119,7 +92,7 @@ async fn unarchiving_clears_hermes_archive_flag_and_returns_the_row() {
         .expect("unarchived");
 
     let _snapshots = common::snapshots().bind_to_scope();
-    assert_json_snapshot!(requested(&fake, "session.archive"));
+    assert_json_snapshot!(sent(&fake, "session.archive"));
     let row = until(&mut events, |event| changed_row(event, &session())).await;
     assert_eq!(row.uniji.archived_at, None);
     assert_eq!(row.archived, Some(false));
@@ -158,8 +131,8 @@ async fn closing_a_session_not_held_archives_its_stored_id_only() {
     hub.archive(close_params()).await.expect("closed");
 
     let _snapshots = common::snapshots().bind_to_scope();
-    assert_json_snapshot!(requested(&fake, "session.archive"));
-    assert_eq!(requested(&fake, "session.close"), Vec::<Value>::new());
+    assert_json_snapshot!(sent(&fake, "session.archive"));
+    assert_eq!(sent(&fake, "session.close"), Vec::<Value>::new());
 }
 
 #[tokio::test]
@@ -193,7 +166,7 @@ async fn a_cancel_or_options_naming_an_unlisted_session_is_unknown_session() {
         refused(&hub, "nope").await,
         vec![RpcError::unknown_session("nope"); 3]
     );
-    assert_eq!(requested(&fake, "session.resume"), Vec::<Value>::new());
+    assert_eq!(sent(&fake, "session.resume"), Vec::<Value>::new());
 }
 
 #[tokio::test]
@@ -203,7 +176,7 @@ async fn a_cancel_or_options_naming_a_listed_session_is_invalid_params() {
     for error in refused(&hub, &session()).await {
         assert_eq!(error.code, error_code::INVALID_PARAMS, "{error:?}");
     }
-    assert_eq!(requested(&fake, "session.resume"), Vec::<Value>::new());
+    assert_eq!(sent(&fake, "session.resume"), Vec::<Value>::new());
 }
 
 #[tokio::test]
@@ -267,7 +240,7 @@ async fn a_new_session_is_created_in_the_asked_directory_held_and_listed() {
 
     assert_eq!(reply.session_id.to_string(), DRAFT);
     let _snapshots = common::snapshots().bind_to_scope();
-    assert_json_snapshot!(requested(&fake, "session.create"));
+    assert_json_snapshot!(sent(&fake, "session.create"));
     until(&mut events, |event| changed_row(event, DRAFT)).await;
     let row = listed(&hub)
         .await
@@ -275,20 +248,11 @@ async fn a_new_session_is_created_in_the_asked_directory_held_and_listed() {
         .find(|row| row.id == DRAFT)
         .expect("the new session is listed");
     assert_eq!(*row.status(), uniji_protocol::session::SessionState::Idle);
-    let opened: OpenSessionResponse = serde_json::from_value(
-        hub.open_session(
-            OpenSessionRequest {
-                session_id: DRAFT.into(),
-                limit: None,
-            },
-            &SnapshotHold::none(),
-        )
-        .await
-        .expect("opens"),
-    )
-    .expect("a session/open result");
+    let opened: OpenSessionResponse =
+        serde_json::from_value(common::open(&hub, DRAFT).await.expect("opens"))
+            .expect("a session/open result");
     assert_eq!(opened.transcript.len(), 0);
-    assert_eq!(requested(&fake, "session.resume"), Vec::<Value>::new());
+    assert_eq!(sent(&fake, "session.resume"), Vec::<Value>::new());
 }
 
 #[tokio::test]
@@ -300,7 +264,7 @@ async fn a_new_session_without_a_directory_runs_where_hermes_chooses() {
         .await
         .expect("created");
 
-    assert_eq!(requested(&fake, "session.create"), [json!({})]);
+    assert_eq!(sent(&fake, "session.create"), [json!({})]);
 }
 
 #[tokio::test]
@@ -319,7 +283,7 @@ async fn a_directory_hermes_does_not_run_in_is_refused_and_the_runtime_closed() 
 
     assert_eq!(error.code, error_code::INVALID_PARAMS);
     assert_eq!(
-        requested(&fake, "session.close"),
+        sent(&fake, "session.close"),
         [json!({"session_id": DRAFT_RUNTIME})]
     );
 }
@@ -327,6 +291,10 @@ async fn a_directory_hermes_does_not_run_in_is_refused_and_the_runtime_closed() 
 #[tokio::test]
 async fn a_new_session_this_server_cannot_make_is_refused_before_hermes_is_asked() {
     let (fake, hub) = connected().await;
+    fake.answer_next(
+        "profiles.list",
+        Ok(json!({"profiles": [{"name": "default", "is_default": true}]})),
+    );
     let refused = [
         NewSessionRequest::default().with_adapter("claude".to_string()),
         NewSessionRequest::default().with_worktree(NewWorktree::default()),
@@ -340,7 +308,7 @@ async fn a_new_session_this_server_cannot_make_is_refused_before_hermes_is_asked
         let error = hub.new_session(params).await.expect_err("refused");
         assert_eq!(error.code, error_code::INVALID_PARAMS);
     }
-    assert_eq!(requested(&fake, "session.create"), Vec::<Value>::new());
+    assert_eq!(sent(&fake, "session.create"), Vec::<Value>::new());
 }
 
 #[tokio::test]
@@ -358,7 +326,7 @@ async fn renaming_sets_the_trimmed_title_on_the_runtime_and_tells_subscribers() 
         .expect("renamed");
 
     let _snapshots = common::snapshots().bind_to_scope();
-    assert_json_snapshot!(requested(&fake, "session.title"));
+    assert_json_snapshot!(sent(&fake, "session.title"));
     let row = until(&mut events, |event| {
         changed_row(event, &session()).filter(|row| row.title == "Parser")
     })
@@ -377,7 +345,7 @@ async fn a_blank_title_is_refused_and_not_sent() {
         .expect_err("refused");
 
     assert_eq!(error.code, error_code::INVALID_PARAMS);
-    assert_eq!(requested(&fake, "session.title"), Vec::<Value>::new());
+    assert_eq!(sent(&fake, "session.title"), Vec::<Value>::new());
 }
 
 #[tokio::test]
@@ -400,7 +368,7 @@ async fn a_generated_title_leaves_a_persons_title() {
         .expect("answered");
 
     assert_eq!(answer, json!({"title": "Mine"}));
-    let titles: Vec<Value> = requested(&fake, "session.title")
+    let titles: Vec<Value> = sent(&fake, "session.title")
         .iter()
         .map(|params| params["title"].clone())
         .collect();
@@ -440,7 +408,7 @@ async fn deleting_a_held_session_closes_its_runtime_first() {
         .collect();
     assert_eq!(order, ["session.close", "session.delete"]);
     assert_eq!(
-        requested(&fake, "session.delete"),
+        sent(&fake, "session.delete"),
         [json!({"session_id": session()})]
     );
     let gone = until(&mut events, |event| match event {
@@ -520,7 +488,7 @@ async fn a_directory_hermes_normalises_is_still_the_one_asked_for() {
     .expect("created");
 
     let _snapshots = common::snapshots().bind_to_scope();
-    assert_json_snapshot!(requested(&fake, "session.create"));
+    assert_json_snapshot!(sent(&fake, "session.create"));
 }
 
 #[tokio::test]

@@ -7,6 +7,8 @@
 //! caller's process, serving one client over a pair of channels; [`run`] serves it over a
 //! socket.
 //!
+//! It is not built by the `OpenCode` team and is not affiliated with them in any way.
+//!
 //! It is an example of a translator built on `uniji-server`, not a promised API: the
 //! wire is the contract, and this crate's Rust API, like `uniji-server`'s, may
 //! change in any release.
@@ -50,7 +52,7 @@ use uniji_server::listener_token::ListenerToken;
 
 pub use client::{
     Client, Error, EventStream, Info, KNOWN_MAJOR, KNOWN_VERSION, Login, MINIMUM_VERSION, Read,
-    in_known_major,
+    SESSION_ID_META, in_known_major,
 };
 pub use hub::Hub;
 pub use pipe::open_pipe;

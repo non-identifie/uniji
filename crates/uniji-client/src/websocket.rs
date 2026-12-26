@@ -46,8 +46,9 @@ impl WebSocketLink {
     ///
     /// # Errors
     ///
-    /// When `address` is not a `ws://` or `wss://` URL, nothing answers there,
-    /// or the server refuses the upgrade. A refusal of the token, or of its
+    /// When `address` is not a `ws://` or `wss://` URL, `token` would cross
+    /// `ws://` to a host that is not loopback, tailnet or private, nothing
+    /// answers there, or the server refuses the upgrade. A refusal of the token, or of its
     /// absence, names `uniji server add`, which pairs a device and keeps its
     /// token.
     pub async fn connect(address: &str, token: Option<&str>) -> Result<Self> {
@@ -55,6 +56,12 @@ impl WebSocketLink {
             .into_client_request()
             .with_context(|| format!("{address} is not a ws:// or wss:// address"))?;
         if let Some(token) = token {
+            let uri = request.uri();
+            uniji_protocol::credential::refuse_cleartext(
+                uri.scheme_str() == Some("wss"),
+                uri.host().unwrap_or_default(),
+            )
+            .map_err(|cleartext| Refused(cleartext.to_string()))?;
             let bearer = HeaderValue::from_str(&format!("Bearer {token}"))
                 .context("the device token is not a header value")?;
             request.headers_mut().insert(header::AUTHORIZATION, bearer);
@@ -216,6 +223,20 @@ mod tests {
                 !message.contains(UNPAIRED),
                 "the error carries no token; got {message}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_is_refused_over_ws_to_a_public_host_before_dialling() {
+        for address in ["ws://203.0.113.7:9", "ws://example.com:9/"] {
+            let Err(error) = WebSocketLink::connect(address, Some(DEVICE_TOKEN)).await else {
+                panic!("{address} must be refused");
+            };
+            assert!(
+                Refused::within(&error) && error.to_string().contains("in cleartext"),
+                "refused by the cleartext check, not a dial; got {error:#}"
+            );
+            assert!(!format!("{error:#}").contains(DEVICE_TOKEN));
         }
     }
 

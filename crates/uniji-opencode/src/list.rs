@@ -173,6 +173,8 @@ pub(crate) fn summary(
             unread_since: unread_since(row),
             mark: SessionMark::Unmarked,
             needs_user: None,
+            attention: None,
+            pending_archive: None,
             unattended: false,
             parent: None,
             subagent: false,

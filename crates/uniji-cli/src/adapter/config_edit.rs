@@ -27,6 +27,8 @@ pub(crate) enum ConfigEditError {
         #[source]
         source: UserConfigError,
     },
+    #[error("nothing was written: {0}")]
+    Unparsed(UserConfigError),
     #[error("{path} no longer gives {id:?} the command that was checked, so nothing was written")]
     Changed { path: String, id: String },
     #[error(
@@ -53,7 +55,7 @@ pub(crate) fn edit_command(
         path: shown.clone(),
         id: id.to_string(),
     };
-    let mut expected = UserConfig::parse(source, path).map_err(|_| changed())?;
+    let mut expected = UserConfig::parse(source, path).map_err(ConfigEditError::Unparsed)?;
     match expected.adapters.get_mut(id) {
         Some(adapter) if adapter.command == edit.before => {
             adapter.command.clone_from(&edit.after);
@@ -222,6 +224,20 @@ mod tests {
 
     fn path() -> &'static Path {
         Path::new("/tmp/config.toml")
+    }
+
+    #[test]
+    fn a_command_edit_of_a_file_that_no_longer_parses_reports_the_parse_error() {
+        let edit = CommandEdit::new("tool@1.0", 0, "tool@2.0").expect("edits");
+        let error = edit_command("[agents.a\ncommand = \"tool@1.0\"\n", "a", &edit, path())
+            .expect_err("refused");
+        assert!(
+            matches!(
+                error,
+                ConfigEditError::Unparsed(UserConfigError::Malformed { .. })
+            ),
+            "{error}"
+        );
     }
 
     #[test]

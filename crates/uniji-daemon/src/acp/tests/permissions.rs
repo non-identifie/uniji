@@ -1,4 +1,7 @@
 use super::*;
+use crate::asks::Kind;
+use crate::permission::Permission;
+use uniji_protocol::entry::EntryBody;
 
 #[test]
 fn a_permission_entry_carries_the_call_as_its_subject() {
@@ -41,10 +44,12 @@ fn a_permission_entry_carries_the_call_as_its_subject() {
     );
     assert!(held.get("outcome").is_none(), "pending: {held}");
 
-    let resolved = decided(
+    let EntryBody::Permission(resolved) = Permission::decided(
         pending,
         v2::RequestPermissionOutcome::Selected(v2::SelectedPermissionOutcome::new("allow")),
-    );
+    ) else {
+        panic!("a permission entry");
+    };
     assert_eq!(
         resolved.outcome,
         Some(v2::RequestPermissionOutcome::Selected(
@@ -95,6 +100,29 @@ fn a_requests_meta_is_relayed_unchanged() {
         Some(meta.clone())
     );
     assert_eq!(recorded(&request, "perm-1").meta, Some(meta));
+}
+
+#[test]
+fn a_requests_air_reason_is_its_description() {
+    let described = |record: Value| {
+        let Value::Object(meta) = json!({"jetbrains": {"air": {"permission": record}}}) else {
+            unreachable!("an object literal");
+        };
+        let request = RequestPermissionRequest::new(
+            "acp-1",
+            ToolCallUpdate::new("call_1", ToolCallUpdateFields::new()),
+            vec![],
+        )
+        .meta(meta);
+        recorded(&request, "perm-1").description
+    };
+    let reason = "Reason: Dangerous rm operation on 'shots/*'";
+    assert_eq!(
+        described(json!({"version": 1, "title": "rm shots/*", "description": reason})).as_deref(),
+        Some(reason)
+    );
+    assert_eq!(described(json!({"version": 1, "title": "ls"})), None);
+    assert_eq!(described(json!({"version": 1, "description": "  "})), None);
 }
 
 /// The elicitation protocol page, § *Forms that are not raised*.
@@ -183,7 +211,7 @@ async fn a_form_is_raised_in_the_order_its_agent_asks() {
         let params = json!({"sessionId": "acp-1", "mode": "form", "message": "Which?",
             "requestedSchema": schema});
         let form = OrderedForm::parse_message("elicitation/create", &params).expect("a form");
-        let Ok((asked, _)) = raisable_ask(&state, "stub", 1, form).await else {
+        let Ok((_, asked, _)) = raisable_ask(&state, "stub", 1, form).await else {
             panic!("raised");
         };
         assert!(asked.requested_schema.properties.keys().eq(order));

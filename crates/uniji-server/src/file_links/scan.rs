@@ -107,8 +107,9 @@ fn drop_candidates_inside_links(text: &str, found: &mut Vec<Candidate>) {
 }
 
 fn labels_whole_link(text: &str, candidate: &Candidate, link: &Range<usize>) -> bool {
-    let destination = text[candidate.end..link.end]
-        .strip_prefix("](")
+    let destination = text
+        .get(candidate.end..link.end)
+        .and_then(|rest| rest.strip_prefix("]("))
         .and_then(|rest| rest.strip_suffix(')'));
     candidate.start == link.start + 1 && destination.is_some_and(|d| !d.contains(')'))
 }
@@ -476,6 +477,15 @@ mod tests {
             found("[see `README.md`][ref]\n\n[ref]: https://a.b \"t\""),
             vec![]
         );
+    }
+
+    #[test]
+    fn a_candidate_that_ends_past_the_link_holding_its_start_is_not_one() {
+        assert_eq!(
+            found("<https://example.com/[id> and more](notes.md)"),
+            vec![]
+        );
+        assert_eq!(found("[a](b.md \"x [c\") d](e.md)"), vec![]);
     }
 
     #[test]

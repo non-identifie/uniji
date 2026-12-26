@@ -9,26 +9,12 @@ use uniji_protocol::entry::EntryBody;
 use uniji_protocol::envelope::{RpcError, error_code};
 use uniji_protocol::event::Event;
 use uniji_protocol::prompt::{ContentBlock, ImageContent, PromptRequest, PromptRequestExt};
-use uniji_protocol::session::ListSessionsRequest;
 use uniji_server::backend::Withdrawal;
-use uniji_server::snapshot::SnapshotHold;
 
 use common::{
-    connected, event_frame, opened, runtime, seen, session, taped_rows, until, user_messages,
+    approval, asked_by, connected, event_frame, opened, push_turn_end, requested, runtime, seen,
+    sent, session, spawn_prompt, status_of, taped_rows, until, until_folded, user_messages,
 };
-
-async fn status_of(hub: &uniji_hermes::Hub) -> Option<Value> {
-    let listed = hub
-        .list_sessions(ListSessionsRequest::default())
-        .await
-        .expect("lists");
-    listed["sessions"]
-        .as_array()
-        .expect("sessions")
-        .iter()
-        .find(|row| row["sessionId"] == json!(session()))
-        .map(|row| row["_meta"]["sh.uniji/session"]["state"].clone())
-}
 
 #[tokio::test]
 async fn a_turn_hermes_starts_reads_as_running_and_can_be_cancelled() {
@@ -64,34 +50,13 @@ async fn a_queued_prompt_is_recorded_when_its_turn_starts() {
     fake.answer_next("prompt.submit", Ok(json!({"status": "queued"})));
     common::prompt(&hub, "first").await;
     fake.push(event_frame("message.start", &json!({}), 1));
-    fake.push(event_frame(
-        "session.usage",
-        &json!({"usage": {"context_used": 10, "context_max": 100}}),
-        2,
-    ));
-    until(&mut events, |event| {
-        matches!(event, Event::SessionUsageChanged(_)).then_some(())
-    })
-    .await;
+    until_folded(&fake, &mut events, 2).await;
     let before = user_messages(&opened(&hub).await.transcript).len();
-    let queued = {
-        let hub = Arc::clone(&hub);
-        tokio::spawn(async move {
-            hub.prompt(
-                PromptRequest::text(session(), "second"),
-                Withdrawal::never(),
-            )
-            .await
-        })
-    };
+    let queued = spawn_prompt(&hub, "second", Withdrawal::never());
     seen(&fake, "prompt.submit", 2).await;
     assert_eq!(user_messages(&opened(&hub).await.transcript).len(), before);
 
-    fake.push(event_frame(
-        "message.complete",
-        &json!({"status": "complete"}),
-        3,
-    ));
+    push_turn_end(&fake, 3);
     fake.store(vec![
         json!({"id": 9001, "role": "user", "content": "second", "active": 1}),
     ]);
@@ -133,15 +98,7 @@ async fn queued_image_prompt(
     let mut events = hub.events();
     common::prompt(hub, "first").await;
     fake.push(event_frame("message.start", &json!({}), 1));
-    fake.push(event_frame(
-        "session.usage",
-        &json!({"usage": {"context_used": 10, "context_max": 100}}),
-        2,
-    ));
-    until(&mut events, |event| {
-        matches!(event, Event::SessionUsageChanged(_)).then_some(())
-    })
-    .await;
+    until_folded(fake, &mut events, 2).await;
     let queued = {
         let hub = Arc::clone(hub);
         tokio::spawn(async move {
@@ -154,11 +111,7 @@ async fn queued_image_prompt(
         })
     };
     seen(fake, "prompt.submit", 2).await;
-    fake.push(event_frame(
-        "message.complete",
-        &json!({"status": "complete"}),
-        3,
-    ));
+    push_turn_end(fake, 3);
     queued
 }
 
@@ -223,11 +176,7 @@ async fn another_client_s_image_prompt_of_the_same_caption_leaves_the_queued_one
     );
     assert!(!queued.is_finished());
 
-    fake.push(event_frame(
-        "message.complete",
-        &json!({"status": "complete"}),
-        5,
-    ));
+    push_turn_end(&fake, 5);
     fake.store(vec![
         json!({"id": 9002, "role": "user", "content": "second", "active": 1}),
     ]);
@@ -257,11 +206,7 @@ async fn an_idle_reclaimed_session_reads_asleep_and_is_resumed_on_its_next_promp
     assert_eq!(status_of(&hub).await, Some(json!("_sh.uniji/asleep")));
     common::prompt(&hub, "again").await;
 
-    let resumes = fake
-        .requests()
-        .iter()
-        .filter(|request| request["method"] == "session.resume")
-        .count();
+    let resumes = sent(&fake, "session.resume").len();
     assert_eq!(resumes, 2);
 }
 
@@ -275,12 +220,7 @@ async fn a_prompt_to_a_runtime_hermes_forgot_resumes_and_is_sent_again() {
         .await
         .expect("accepted after a resume");
 
-    let count = |method: &str| {
-        fake.requests()
-            .iter()
-            .filter(|request| request["method"] == method)
-            .count()
-    };
+    let count = |method: &str| sent(&fake, method).len();
     assert_eq!((count("session.resume"), count("prompt.submit")), (2, 2));
 }
 
@@ -319,16 +259,7 @@ async fn a_slow_resume_holds_up_no_prompt_to_another_session() {
     fake.delay("session.resume");
     let slow = tokio::spawn({
         let hub = Arc::clone(&hub);
-        async move {
-            hub.open_session(
-                uniji_protocol::session::OpenSessionRequest {
-                    session_id: "slow".into(),
-                    limit: None,
-                },
-                &SnapshotHold::none(),
-            )
-            .await
-        }
+        async move { common::open(&hub, "slow").await }
     });
     seen(&fake, "session.resume", 2).await;
 
@@ -361,14 +292,7 @@ async fn a_prompt_to_a_session_hermes_does_not_know_is_unknown() {
 async fn events_that_beat_the_resume_reply_are_not_lost() {
     let tape = early_events_before_resume(common::TAPE);
     let fake = uniji_hermes::testing::FakeHermes::start(common::USERNAME, common::PASSWORD).await;
-    fake.play(&tape);
-    let hub = uniji_hermes::Hub::connect(uniji_hermes::Login {
-        url: fake.url(),
-        username: common::USERNAME.into(),
-        password: common::PASSWORD.into(),
-    })
-    .await
-    .expect("connects");
+    let (_fake, hub) = common::connected_on(fake, &tape).await;
 
     let early = |entries: &[uniji_protocol::entry::TranscriptEntry]| {
         entries
@@ -417,27 +341,10 @@ async fn a_turn_end_settles_an_approval_nobody_answered() {
     let mut events = hub.events();
     fake.push(event_frame("message.start", &json!({}), 1));
     common::until_running(&hub).await;
-    let asking = Arc::clone(&fake);
-    let _unanswered = tokio::spawn(async move {
-        asking
-            .ask(
-                "srq-1",
-                "approval",
-                json!({"session_id": runtime(), "request_id": "req-1", "command": "ls",
-                       "description": "List", "choices": ["once", "deny"]}),
-            )
-            .await
-    });
-    until(&mut events, |event| {
-        matches!(event, Event::PermissionRequested(_)).then_some(())
-    })
-    .await;
+    let _unanswered = asked_by(&fake, "srq-1", "approval", approval(&["once", "deny"]));
+    requested(&mut events).await;
 
-    fake.push(event_frame(
-        "message.complete",
-        &json!({"status": "complete"}),
-        2,
-    ));
+    push_turn_end(&fake, 2);
     let outcome = until(&mut events, |event| match event {
         Event::PermissionResolved(resolved) => Some(resolved.outcome.clone()),
         _ => None,
@@ -457,29 +364,12 @@ async fn an_approval_asked_before_a_turn_outlives_its_end() {
     let fake = Arc::new(fake);
     opened(&hub).await;
     let mut events = hub.events();
-    let asking = Arc::clone(&fake);
-    let _unanswered = tokio::spawn(async move {
-        asking
-            .ask(
-                "srq-1",
-                "approval",
-                json!({"session_id": runtime(), "request_id": "req-1", "command": "ls",
-                       "description": "List", "choices": ["once", "deny"]}),
-            )
-            .await
-    });
-    until(&mut events, |event| {
-        matches!(event, Event::PermissionRequested(_)).then_some(())
-    })
-    .await;
+    let _unanswered = asked_by(&fake, "srq-1", "approval", approval(&["once", "deny"]));
+    requested(&mut events).await;
 
     fake.push(event_frame("message.start", &json!({}), 1));
     common::until_running(&hub).await;
-    fake.push(event_frame(
-        "message.complete",
-        &json!({"status": "complete"}),
-        2,
-    ));
+    push_turn_end(&fake, 2);
     until(&mut events, |event| match event {
         Event::StateUpdate(update) if update.stop_reason.is_some() => Some(()),
         _ => None,
@@ -497,13 +387,7 @@ async fn a_queued_prompt_lets_the_requests_behind_it_be_served() {
     fake.answer_next("prompt.submit", Ok(json!({"status": "queued"})));
     common::prompt(&hub, "first").await;
     let (_withdraw, queued, withdrawal) = Withdrawal::new();
-    let _prompting = {
-        let hub = Arc::clone(&hub);
-        tokio::spawn(async move {
-            hub.prompt(PromptRequest::text(session(), "second"), withdrawal)
-                .await
-        })
-    };
+    let _prompting = spawn_prompt(&hub, "second", withdrawal);
 
     let told = tokio::time::timeout(std::time::Duration::from_secs(2), queued).await;
 
@@ -518,36 +402,15 @@ async fn a_second_prompt_queued_before_the_first_turn_starts_waits_for_its_own_t
     fake.answer_next("prompt.submit", Ok(json!({"status": "streaming"})));
     fake.answer_next("prompt.submit", Ok(json!({"status": "queued"})));
     common::prompt(&hub, "first").await;
-    let second = {
-        let hub = Arc::clone(&hub);
-        tokio::spawn(async move {
-            hub.prompt(
-                PromptRequest::text(session(), "second"),
-                Withdrawal::never(),
-            )
-            .await
-        })
-    };
+    let second = spawn_prompt(&hub, "second", Withdrawal::never());
     seen(&fake, "prompt.submit", 2).await;
     let before = user_messages(&opened(&hub).await.transcript).len();
 
     fake.push(event_frame("message.start", &json!({}), 1));
-    fake.push(event_frame(
-        "session.usage",
-        &json!({"usage": {"context_used": 10, "context_max": 100}}),
-        2,
-    ));
-    until(&mut events, |event| {
-        matches!(event, Event::SessionUsageChanged(_)).then_some(())
-    })
-    .await;
+    until_folded(&fake, &mut events, 2).await;
     assert_eq!(user_messages(&opened(&hub).await.transcript).len(), before);
 
-    fake.push(event_frame(
-        "message.complete",
-        &json!({"status": "complete"}),
-        3,
-    ));
+    push_turn_end(&fake, 3);
     fake.store(vec![
         json!({"id": 9001, "role": "user", "content": "second", "active": 1}),
     ]);
@@ -598,11 +461,7 @@ async fn a_prompt_with_audio_or_nothing_is_refused_and_not_sent() {
         assert_eq!(error.code, error_code::INVALID_PARAMS);
     }
 
-    assert!(
-        fake.requests()
-            .iter()
-            .all(|request| request["method"] != "prompt.submit")
-    );
+    assert_eq!(sent(&fake, "prompt.submit").len(), 0);
 }
 
 #[tokio::test]
@@ -625,11 +484,7 @@ async fn a_reconnect_releases_the_sessions_of_the_socket_it_replaces() {
         .await;
         let reopened = opened(&hub).await;
 
-        let resumes = fake
-            .requests()
-            .iter()
-            .filter(|request| request["method"] == "session.resume")
-            .count();
+        let resumes = sent(&fake, "session.resume").len();
         assert_eq!(resumes, 2, "served the session from before the drop");
         assert_eq!(reopened.state, uniji_protocol::session::SessionState::Idle);
     }
@@ -696,16 +551,7 @@ async fn admitted_turn(fake: &uniji_hermes::testing::FakeHermes, hub: &Arc<uniji
         "prompt.submit",
         Ok(json!({"status": "queued", "admission_id": "adm-1", "execution_generation": null})),
     );
-    let prompted = {
-        let hub = Arc::clone(hub);
-        tokio::spawn(async move {
-            hub.prompt(
-                PromptRequest::text(session(), "just a test"),
-                Withdrawal::never(),
-            )
-            .await
-        })
-    };
+    let prompted = spawn_prompt(hub, "just a test", Withdrawal::never());
     seen(fake, "prompt.submit", 1).await;
     let before = user_messages(&opened(hub).await.transcript).len();
     fake.push(admitted_frame("message.start", &json!({}), 1, "adm-1"));
@@ -780,15 +626,7 @@ async fn an_admitted_prompt_stored_at_its_turns_end_is_not_read_again_by_the_nex
     let mut events = hub.events();
 
     fake.push(event_frame("message.start", &json!({}), 4));
-    fake.push(event_frame(
-        "session.usage",
-        &json!({"usage": {"context_used": 10, "context_max": 100}}),
-        5,
-    ));
-    until(&mut events, |event| {
-        matches!(event, Event::SessionUsageChanged(_)).then_some(())
-    })
-    .await;
+    until_folded(&fake, &mut events, 5).await;
 
     assert_eq!(user_messages(&opened(&hub).await.transcript).len(), before);
 }

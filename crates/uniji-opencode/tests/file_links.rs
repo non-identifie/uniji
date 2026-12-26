@@ -12,11 +12,9 @@ use uniji_protocol::envelope::{RpcError, error_code};
 use uniji_protocol::file::FetchFileRequest;
 use uniji_protocol::file_link::{FileLink, blob_links, message_links};
 use uniji_protocol::prompt::{BlobResourceContents, file_uri, media_uri};
-use uniji_protocol::session::{OpenSessionRequest, OpenSessionResponse};
 use uniji_server::file_links::host_media_id;
-use uniji_server::snapshot::SnapshotHold;
 
-use crate::common::connected;
+use crate::common::{connected, opened, streaming};
 
 const SESSION: &str = "ses_01JCAAAAAAAAAAAAAAAAAAAAAA";
 const ROOT: &str = "/Users/demo/Code/app";
@@ -27,20 +25,6 @@ fn png() -> Vec<u8> {
 
 fn at(relative: &str) -> String {
     format!("{ROOT}/{relative}")
-}
-
-async fn opened(hub: &Hub) -> OpenSessionResponse {
-    let reply = hub
-        .open_session(
-            OpenSessionRequest {
-                session_id: SESSION.into(),
-                limit: None,
-            },
-            &SnapshotHold::none(),
-        )
-        .await
-        .expect("opened");
-    serde_json::from_value(reply).expect("an opened session")
 }
 
 async fn project_with_files() -> (FakeOpenCode, Arc<Hub>) {
@@ -61,13 +45,8 @@ async fn project_with_files() -> (FakeOpenCode, Arc<Hub>) {
 
 /// Streams a turn whose reply is `text` and returns the transcript once it ends.
 async fn reply(fake: &FakeOpenCode, hub: &Hub, text: &str) -> Vec<EntryBody> {
-    opened(hub).await;
-    for _ in 0..200 {
-        if fake.event_streams() == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    opened(hub, SESSION).await;
+    streaming(fake).await;
     let part = json!({"sessionID": SESSION, "assistantMessageID": "msg_a", "ordinal": 0});
     let mut ended = part.clone();
     ended["text"] = json!(text);
@@ -76,7 +55,7 @@ async fn reply(fake: &FakeOpenCode, hub: &Hub, text: &str) -> Vec<EntryBody> {
     fake.emit("session.text.ended", ended);
     fake.emit("session.execution.succeeded", json!({"sessionID": SESSION}));
     for _ in 0..200 {
-        let held: Vec<EntryBody> = opened(hub)
+        let held: Vec<EntryBody> = opened(hub, SESSION)
             .await
             .transcript
             .into_iter()

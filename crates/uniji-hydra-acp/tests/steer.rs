@@ -174,6 +174,39 @@ async fn a_steer_hydra_hands_back_can_be_withdrawn_while_it_waits() {
 }
 
 #[tokio::test]
+async fn an_amended_steer_can_be_withdrawn_while_it_waits() {
+    let (hydra, hub) = connected().await;
+    running(&hub).await;
+    hydra.hold_prompts(SESSION);
+    hydra.steer_with(
+        SESSION,
+        json!({"outcome": "startedNewTurn", "enqueue": true}),
+    );
+    let (withdraw, queued, withdrawal) = Withdrawal::new();
+    let steering = tokio::spawn({
+        let hub = Arc::clone(&hub);
+        async move {
+            hub.steer(
+                PromptRequest::text(SESSION, "instead this").steering(),
+                withdrawal,
+            )
+            .await
+        }
+    });
+    queued.await.expect("hydra queues it");
+
+    withdraw.send(()).expect("still waiting");
+
+    let error = tokio::time::timeout(Duration::from_secs(5), steering)
+        .await
+        .expect("the withdrawal answers")
+        .expect("joins")
+        .expect_err("withdrawn");
+    assert_eq!(error.code, error_code::REQUEST_CANCELLED);
+    assert_eq!(hydra.prompt_cancels().len(), 1);
+}
+
+#[tokio::test]
 async fn a_detached_new_turn_records_the_message() {
     let (hydra, hub) = connected().await;
     running(&hub).await;

@@ -24,6 +24,8 @@ pub(super) struct Meta {
     diff: Option<DiffMeta>,
     #[serde(rename = "sh.uniji/property")]
     property: Option<PropertyMeta>,
+    #[serde(rename = "sh.uniji/enumOption")]
+    enum_option: Option<EnumOptionMeta>,
     #[serde(rename = "sh.uniji/option")]
     option: Option<OptionMeta>,
     #[serde(rename = "sh.uniji/choice")]
@@ -177,6 +179,11 @@ struct DiffMeta {
 #[serde(rename_all = "camelCase")]
 struct PropertyMeta {
     free_text_for: Option<String>,
+}
+
+#[derive(JsonSchema)]
+struct EnumOptionMeta {
+    preview: Option<String>,
 }
 
 #[derive(JsonSchema)]

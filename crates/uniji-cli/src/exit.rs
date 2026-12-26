@@ -123,7 +123,7 @@ pub(crate) fn no_adapter_host(name: &str) -> anyhow::Error {
     )
 }
 
-/// Marks `error` as the backend refusing this client, keeping its message and causes.
+/// Marks `error` as the backend refusing this client, keeping its message and its causes as text.
 #[must_use]
 pub fn refused(error: anyhow::Error) -> anyhow::Error {
     classify(ExitKind::Refused, error)
@@ -135,7 +135,8 @@ pub fn usage(message: impl Into<String>) -> anyhow::Error {
     Failure::error(ExitKind::Usage, message)
 }
 
-/// Marks `error` as `kind`, keeping its message and causes.
+/// Marks `error` as `kind`, keeping its message and its causes as text: the
+/// causes cannot be walked or downcast afterwards.
 pub(crate) fn classify(kind: ExitKind, error: anyhow::Error) -> anyhow::Error {
     if kind_of(&error).is_some() {
         return error;
@@ -161,10 +162,46 @@ pub fn code_of(error: &anyhow::Error) -> u8 {
     exit_kind(error).code()
 }
 
+/// The reader of standard output closed it, as `uniji docs | head -1` does: what it wanted
+/// is printed, so the run succeeded.
+#[derive(Debug, thiserror::Error)]
+#[error("standard output was closed")]
+pub(crate) struct StdoutClosed;
+
+/// Writes what `print` prints to standard output in one go, after it succeeded, so a reader
+/// closing the pipe early is [`StdoutClosed`] rather than `Broken pipe`.
+///
+/// # Errors
+///
+/// When `print` fails or standard output cannot be written.
+pub(crate) fn printed(
+    print: impl FnOnce(&mut Vec<u8>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut text = Vec::new();
+    print(&mut text)?;
+    let mut stdout = std::io::stdout().lock();
+    closed_or(stdout.write_all(&text).and_then(|()| stdout.flush()))
+}
+
+pub(crate) fn closed_or(written: std::io::Result<()>) -> anyhow::Result<()> {
+    match written {
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Err(StdoutClosed.into()),
+        written => Ok(written?),
+    }
+}
+
 /// One line on standard error, the program's name first, then the exit code.
 pub fn report(result: anyhow::Result<()>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error)
+            if error
+                .chain()
+                .any(<dyn std::error::Error>::is::<StdoutClosed>) =>
+        {
+            ExitCode::SUCCESS
+        }
         Err(error) => {
             eprintln!(
                 "uniji: {}",
@@ -215,6 +252,14 @@ mod tests {
     #[test]
     fn an_untyped_error_is_one() {
         assert_eq!(code_of(&anyhow::anyhow!("no")), 1);
+    }
+
+    #[test]
+    fn a_closed_stdout_succeeds_and_another_broken_pipe_fails() {
+        let closed = closed_or(Err(std::io::ErrorKind::BrokenPipe.into())).unwrap_err();
+        assert_eq!(report(Err(closed.context("printing"))), ExitCode::SUCCESS);
+        let socket: anyhow::Error = std::io::Error::from(std::io::ErrorKind::BrokenPipe).into();
+        assert_eq!(report(Err(socket)), ExitCode::from(1));
     }
 
     #[test]

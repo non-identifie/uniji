@@ -7,26 +7,13 @@ use serde_json::{Value, json};
 use uniji_protocol::entry::EntryBody;
 use uniji_protocol::file::{FetchFileRequest, UploadFileRequest};
 use uniji_protocol::prompt::AudioContent;
-use uniji_protocol::prompt::{ContentBlock, ImageContent, PromptRequest, PromptRequestExt};
-use uniji_protocol::session::{ListSessionsRequest, OpenSessionRequest, OpenSessionResponse};
+use uniji_protocol::prompt::{
+    ContentBlock, ImageContent, PromptRequest, PromptRequestExt, ResourceLink,
+};
+use uniji_protocol::session::ListSessionsRequest;
 use uniji_server::backend::Withdrawal;
-use uniji_server::snapshot::SnapshotHold;
 
-use common::{connected, connected_to, session, until_turn_end};
-
-async fn opened(hub: &uniji_hermes::Hub) -> OpenSessionResponse {
-    let opened = hub
-        .open_session(
-            OpenSessionRequest {
-                session_id: session(),
-                limit: None,
-            },
-            &SnapshotHold::none(),
-        )
-        .await
-        .expect("opens");
-    serde_json::from_value(opened).expect("a session/open result")
-}
+use common::{connected, connected_to, opened, sent, session, spawn_prompt, until_turn_end};
 
 #[tokio::test]
 async fn a_prompt_streams_the_reply_and_ends_the_turn() {
@@ -124,16 +111,7 @@ async fn every_prompt_is_sent_queued_so_it_never_redirects_a_running_turn() {
         .await
         .expect("accepted");
 
-    let queued = {
-        let hub = std::sync::Arc::clone(&hub);
-        tokio::spawn(async move {
-            hub.prompt(
-                PromptRequest::text(session(), "second"),
-                Withdrawal::never(),
-            )
-            .await
-        })
-    };
+    let queued = spawn_prompt(&hub, "second", Withdrawal::never());
     common::seen(&fake, "prompt.submit", 2).await;
 
     let submits: Vec<Value> = fake
@@ -154,15 +132,18 @@ async fn listing_does_not_resume_a_session() {
         .await
         .expect("lists");
 
-    assert!(
-        fake.requests()
-            .iter()
-            .all(|request| request["method"] != "session.resume")
-    );
+    assert_eq!(sent(&fake, "session.resume").len(), 0);
 }
 
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 const STAGED: &str = "/Users/demo/.hermes/images/upload_1.png";
+
+fn answer_image_attach(fake: &uniji_hermes::testing::FakeHermes) {
+    fake.answer_next(
+        "image.attach_bytes",
+        Ok(json!({"attached": true, "path": STAGED, "count": 1})),
+    );
+}
 
 fn with_image(text: &str) -> PromptRequest {
     PromptRequest::new(
@@ -185,10 +166,7 @@ fn methods(requests: &[Value]) -> Vec<&str> {
 async fn an_image_is_staged_on_the_runtime_before_the_prompt_is_submitted() {
     let (fake, hub) = connected().await;
     opened(&hub).await;
-    fake.answer_next(
-        "image.attach_bytes",
-        Ok(json!({"attached": true, "path": STAGED, "count": 1})),
-    );
+    answer_image_attach(&fake);
     let mut events = hub.events();
 
     hub.prompt(with_image("What colour is this?"), Withdrawal::never())
@@ -219,10 +197,7 @@ async fn an_image_is_staged_on_the_runtime_before_the_prompt_is_submitted() {
 async fn the_prompt_s_image_is_linked_in_its_message_and_fetched_from_the_link() {
     let (fake, hub) = connected().await;
     opened(&hub).await;
-    fake.answer_next(
-        "image.attach_bytes",
-        Ok(json!({"attached": true, "path": STAGED, "count": 1})),
-    );
+    answer_image_attach(&fake);
     let mut events = hub.events();
 
     hub.prompt(with_image("What colour is this?"), Withdrawal::never())
@@ -256,6 +231,42 @@ async fn the_prompt_s_image_is_linked_in_its_message_and_fetched_from_the_link()
 }
 
 #[tokio::test]
+async fn a_link_reaches_hermes_in_the_prompt_s_text() {
+    let (fake, hub) = connected().await;
+    opened(&hub).await;
+    let mut events = hub.events();
+    let prompt = PromptRequest::new(
+        session(),
+        vec![
+            ContentBlock::from("read this"),
+            ContentBlock::ResourceLink(ResourceLink::new("spec", "https://example.com/spec")),
+        ],
+    );
+
+    hub.prompt(prompt, Withdrawal::never())
+        .await
+        .expect("accepted");
+    until_turn_end(&mut events).await;
+
+    let requests = fake.requests();
+    let submit = requests
+        .iter()
+        .find(|request| request["method"] == "prompt.submit")
+        .expect("a submit");
+    assert_eq!(
+        submit["params"]["text"],
+        "read this\n\nspec: https://example.com/spec"
+    );
+    let after = opened(&hub).await;
+    let users = common::user_messages(&after.transcript);
+    let recorded = &users.last().expect("the prompt").body;
+    assert_eq!(
+        common::content(recorded),
+        common::text_and_spec("read this")
+    );
+}
+
+#[tokio::test]
 async fn audio_is_refused_before_anything_is_sent() {
     let (fake, hub) = connected().await;
     opened(&hub).await;
@@ -282,10 +293,7 @@ async fn audio_is_refused_before_anything_is_sent() {
 async fn a_refused_submit_detaches_the_images_it_staged() {
     let (fake, hub) = connected().await;
     opened(&hub).await;
-    fake.answer_next(
-        "image.attach_bytes",
-        Ok(json!({"attached": true, "path": STAGED, "count": 1})),
-    );
+    answer_image_attach(&fake);
     fake.answer_next("prompt.submit", Err((4090, "busy")));
     fake.answer_next("image.detach", Ok(json!({"detached": true, "count": 0})));
 
@@ -294,23 +302,15 @@ async fn a_refused_submit_detaches_the_images_it_staged() {
         .await;
 
     assert!(refused.is_err());
-    let detach = fake
-        .requests()
-        .into_iter()
-        .find(|request| request["method"] == "image.detach")
-        .expect("a detach");
     let _snapshots = common::snapshots().bind_to_scope();
-    assert_json_snapshot!(detach["params"]);
+    assert_json_snapshot!(sent(&fake, "image.detach")[0]);
 }
 
 #[tokio::test]
 async fn a_refused_attach_submits_nothing_and_detaches_what_it_staged() {
     let (fake, hub) = connected().await;
     opened(&hub).await;
-    fake.answer_next(
-        "image.attach_bytes",
-        Ok(json!({"attached": true, "path": STAGED, "count": 1})),
-    );
+    answer_image_attach(&fake);
     fake.answer_next(
         "image.attach_bytes",
         Err((4016, "unsupported image extension: .bin")),
@@ -336,38 +336,19 @@ async fn a_refused_attach_submits_nothing_and_detaches_what_it_staged() {
     );
 }
 
-fn count(fake: &uniji_hermes::testing::FakeHermes, method: &str) -> usize {
-    fake.requests()
-        .iter()
-        .filter(|request| request["method"] == method)
-        .count()
-}
-
 #[tokio::test]
 async fn no_prompt_is_submitted_until_hermes_admits_the_turn_holding_the_images() {
     let (fake, hub) = connected().await;
     opened(&hub).await;
-    fake.answer_next(
-        "image.attach_bytes",
-        Ok(json!({"attached": true, "path": STAGED, "count": 1})),
-    );
+    answer_image_attach(&fake);
     fake.hold_events();
     hub.prompt(with_image("What colour is this?"), Withdrawal::never())
         .await
         .expect("accepted");
 
-    let next = {
-        let hub = std::sync::Arc::clone(&hub);
-        tokio::spawn(async move {
-            hub.prompt(
-                PromptRequest::text(session(), "and then"),
-                Withdrawal::never(),
-            )
-            .await
-        })
-    };
+    let next = spawn_prompt(&hub, "and then", Withdrawal::never());
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert_eq!(count(&fake, "prompt.submit"), 1);
+    assert_eq!(sent(&fake, "prompt.submit").len(), 1);
 
     fake.release_events();
     common::seen(&fake, "prompt.submit", 2).await;
@@ -383,10 +364,7 @@ async fn no_image_is_staged_until_hermes_admits_the_turn_before_it() {
         .await
         .expect("accepted");
 
-    fake.answer_next(
-        "image.attach_bytes",
-        Ok(json!({"attached": true, "path": STAGED, "count": 1})),
-    );
+    answer_image_attach(&fake);
     let next = {
         let hub = std::sync::Arc::clone(&hub);
         tokio::spawn(async move {
@@ -395,7 +373,7 @@ async fn no_image_is_staged_until_hermes_admits_the_turn_before_it() {
         })
     };
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert_eq!(count(&fake, "image.attach_bytes"), 0);
+    assert_eq!(sent(&fake, "image.attach_bytes").len(), 0);
 
     fake.release_events();
     common::seen(&fake, "image.attach_bytes", 1).await;
@@ -408,10 +386,7 @@ async fn a_cancel_before_the_submit_withdraws_the_prompt_and_its_images() {
     opened(&hub).await;
     let before = opened(&hub).await.transcript;
     fake.delay("image.attach_bytes");
-    fake.answer_next(
-        "image.attach_bytes",
-        Ok(json!({"attached": true, "path": STAGED, "count": 1})),
-    );
+    answer_image_attach(&fake);
     fake.answer_next("image.detach", Ok(json!({"detached": true, "count": 0})));
     let sending = tokio::spawn({
         let hub = std::sync::Arc::clone(&hub);
@@ -458,13 +433,7 @@ async fn a_cancel_of_a_prompt_behind_another_clients_turn_interrupts_that_turn()
         Ok(json!({"status": "not_interrupted"})),
     );
     let (_withdraw, queued, withdrawal) = Withdrawal::new();
-    let sending = tokio::spawn({
-        let hub = std::sync::Arc::clone(&hub);
-        async move {
-            hub.prompt(PromptRequest::text(session(), "hello"), withdrawal)
-                .await
-        }
-    });
+    let sending = spawn_prompt(&hub, "hello", withdrawal);
     queued.await.expect("queued behind the other client's turn");
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
@@ -481,13 +450,7 @@ async fn a_cancel_while_hermes_takes_a_prompt_interrupts_the_turn_it_opens() {
     opened(&hub).await;
     fake.delay("prompt.submit");
     fake.answer_next("session.interrupt", Ok(json!({"status": "interrupted"})));
-    let sending = tokio::spawn({
-        let hub = std::sync::Arc::clone(&hub);
-        async move {
-            hub.prompt(PromptRequest::text(session(), "hello"), Withdrawal::never())
-                .await
-        }
-    });
+    let sending = spawn_prompt(&hub, "hello", Withdrawal::never());
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while !methods(&fake.requests()).contains(&"prompt.submit") {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -603,7 +566,7 @@ async fn an_upload_is_carried_once() {
         .expect_err("refused");
 
     assert_eq!(again.reason(), Some("uploadGone"));
-    assert_eq!(count(&fake, "file.attach"), 1);
+    assert_eq!(sent(&fake, "file.attach").len(), 1);
 }
 
 #[tokio::test]
@@ -634,5 +597,5 @@ async fn a_refused_attach_refuses_the_prompt_and_submits_nothing() {
         .await;
 
     assert!(refused.is_err());
-    assert_eq!(count(&fake, "prompt.submit"), 0);
+    assert_eq!(sent(&fake, "prompt.submit").len(), 0);
 }

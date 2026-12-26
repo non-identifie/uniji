@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DiscoveredList",
+  "type": "object",
+  "properties": {
+    "servers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Discovered"
+      }
+    }
+  },
+  "required": [
+    "servers"
+  ],
+  "$defs": {
+    "Discovered": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ServerKind"
+        },
+        "address": {
+          "description": "What `[servers.<id>] address` would read.",
+          "type": "string"
+        },
+        "port": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "version": {
+          "description": "The version it says it runs; `null` when it says none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "declaredAs": {
+          "description": "The id it is declared under; `null` when it is not declared.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "credentialFile": {
+          "description": "Where a credential for it sits on this machine; never its contents.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "address",
+        "port"
+      ]
+    },
+    "ServerKind": {
+      "description": "What answers at a server's address; a build lists the kinds it connects to.",
+      "type": "string",
+      "pattern": "^[a-z0-9-]+$"
+    }
+  }
+}

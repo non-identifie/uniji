@@ -240,10 +240,7 @@ fn the_palette_lists_every_action() {
             Position::new((width - 60) / 2 + 2, 2),
             "the cursor sits where the next typed letter lands"
         );
-        assert_eq!(
-            rows.last().expect("a footer"),
-            &padded(" up/down move  enter run  esc close", width)
-        );
+        assert_footer(frame, &padded(" up/down move  enter run  esc close", width));
     });
 
     at_every_width_and_depth(&shell, HEIGHT, false, |_, _, frame| {
@@ -260,12 +257,12 @@ fn the_palette_lists_every_action() {
 fn the_footer_hints_leave_out_chords_the_terminal_cannot_send() {
     let shell = Shell::new();
     at_every_width_and_depth(&shell, HEIGHT, true, |width, _, frame| {
-        assert_eq!(
-            frame.rows().last().expect("a footer"),
+        assert_footer(
+            frame,
             &padded(
                 " ^P palette  ^N new  ^F search  ^A archive  ^L pin  ^. terminal  ^C quit",
-                width
-            )
+                width,
+            ),
         );
     });
 
@@ -474,7 +471,7 @@ fn the_list_alone_takes_the_window() {
     at_every_width_and_depth(&shell, TALL, false, |width, colour, frame| {
         let rows = frame.rows();
         assert_lists(&rows, &listed(width, 0), width);
-        assert_eq!(rows.last().expect("a footer"), &padded(FOOTER, width));
+        assert_footer(frame, &padded(FOOTER, width));
 
         let lamp = |row: u16| frame.buffer[(1, row)].fg;
         let attention = toned(colour, (0xfb, 0xbf, 0x24), 214, Color::Yellow);
@@ -517,7 +514,9 @@ fn the_list_alone_takes_the_window() {
             "the selection's marker"
         );
         assert!(frame.buffer[(3, 3)].modifier.contains(Modifier::BOLD));
-        assert!(!frame.buffer[(3, 7)].modifier.contains(Modifier::BOLD));
+        let unselected = &frame.buffer[(3, needs_you)];
+        assert_ne!(unselected.symbol(), " ", "{width} columns");
+        assert!(!unselected.modifier.contains(Modifier::BOLD));
     });
 
     for width in [ONE_LINE - 1, ONE_LINE] {
@@ -717,28 +716,27 @@ fn the_search_narrows_what_is_drawn() {
     }
 
     at_every_width_and_depth(&shell, HEIGHT, false, |width, _, frame| {
-        let columns = width;
-        let listed = listed(columns, 3);
+        let listed = listed(width, 3);
         let header = listed
             .iter()
             .position(|line| line == " Unread 1")
             .expect("an unread section");
-        let rows = if columns >= ONE_LINE { 1 } else { 2 };
+        let rows = if width >= ONE_LINE { 1 } else { 2 };
         let mut narrowed = vec![
-            ended(" uniji", "1 needs you", columns),
+            ended(" uniji", "1 needs you", width),
             " Search: Gate".to_string(),
             String::new(),
         ];
         narrowed.extend_from_slice(&listed[header..=header + rows]);
-        assert_lists(&frame.rows(), &narrowed, columns);
+        assert_lists(&frame.rows(), &narrowed, width);
         assert_eq!(
             frame.cursor,
             Position::new(13, 1),
             "the cursor sits where the next typed letter lands"
         );
-        assert_eq!(
-            frame.rows().last().expect("a footer"),
-            &padded(" up/down move  enter open  esc clear", width)
+        assert_footer(
+            frame,
+            &padded(" up/down move  enter open  esc clear", width),
         );
     });
 
@@ -764,19 +762,15 @@ fn the_rename_field() {
     }
 
     at_every_width_and_depth(&shell, TALL + 1, false, |width, _, frame| {
-        let columns = width;
-        let mut expected = listed(columns, 0);
+        let mut expected = listed(width, 0);
         expected.insert(1, " Rename: Pinned plan v2".to_string());
-        assert_lists(&frame.rows(), &expected, columns);
+        assert_lists(&frame.rows(), &expected, width);
         assert_eq!(
             frame.cursor,
             Position::new(23, 1),
             "the cursor sits where the next typed letter lands"
         );
-        assert_eq!(
-            frame.rows().last().expect("a footer"),
-            &padded(" enter rename  esc cancel", width)
-        );
+        assert_footer(frame, &padded(" enter rename  esc cancel", width));
     });
 
     press(&mut shell, KeyCode::Esc);
@@ -791,11 +785,10 @@ fn the_archive_is_listed_under_the_other_sections() {
     shell.run(Action::Archive);
 
     at_every_width_and_depth(&shell, TALL + 4, false, |width, _, frame| {
-        let columns = width;
-        let mut expected = listed(columns, 0);
+        let mut expected = listed(width, 0);
         expected.extend([String::new(), " Archived 1".to_string()]);
-        expected.extend(row(" ○ Old spike", "uniji", "2d", columns));
-        assert_lists(&frame.rows(), &expected, columns);
+        expected.extend(row(" ○ Old spike", "uniji", "2d", width));
+        assert_lists(&frame.rows(), &expected, width);
     });
 
     shell.run(Action::Archive);
@@ -827,11 +820,10 @@ fn a_list_with_no_row_says_why() {
         let mut shell = Shell::new();
         shell.read(reading(list));
         at_every_width_and_depth(&shell, HEIGHT, false, |width, _, frame| {
-            let columns = width;
             assert_lists(
                 &frame.rows(),
                 &[" uniji".to_string(), String::new(), said.to_string()],
-                columns,
+                width,
             );
         });
     }
@@ -852,23 +844,15 @@ fn a_live_link_is_silent_and_a_down_one_is_named() {
             ..row
         })
         .collect();
-    let down = |reason: Option<&str>| Reading {
-        down: vec![Down {
-            backend: LOCAL.into(),
-            relayed: None,
-            agents: Vec::new(),
-            reason: reason.map(str::to_string),
-            reconnecting: false,
-            restarting: false,
-        }],
+    let read_down = |reason: Option<&str>| Reading {
+        down: vec![down(LOCAL, reason, false)],
         ..loaded(last_known.clone())
     };
-    shell.read(down(Some("connection reset")));
+    shell.read(read_down(Some("connection reset")));
     at_every_width_and_depth(&shell, TALL, false, |width, colour, frame| {
-        let columns = width;
-        let mut expected = listed(columns, 0);
+        let mut expected = listed(width, 0);
         expected.insert(1, " local: link down, connection reset".to_string());
-        assert_lists(&frame.rows(), &expected, columns);
+        assert_lists(&frame.rows(), &expected, width);
         assert_eq!(
             frame.buffer[(1, 1)].fg,
             toned(colour, (0xf8, 0x71, 0x71), 210, Color::Red)
@@ -886,7 +870,7 @@ fn a_live_link_is_silent_and_a_down_one_is_named() {
         );
     });
 
-    shell.read(down(None));
+    shell.read(read_down(None));
     let rows = drawn(&shell, 80, TALL, Capabilities::FLOOR).rows();
     assert_eq!(rows[1], padded(" local: link down", 80));
 }
@@ -1138,9 +1122,9 @@ fn the_new_session_picker() {
     press_all(&mut shell, &[KeyCode::Up]);
     at_every_width_and_depth(&shell, HEIGHT, false, |width, _, frame| {
         let rows = frame.rows();
-        assert_eq!(
-            rows.last().expect("a footer"),
-            &padded(" up/down field  enter write  esc close", width)
+        assert_footer(
+            frame,
+            &padded(" up/down field  enter write  esc close", width),
         );
         let directory = rows
             .iter()
@@ -1181,21 +1165,17 @@ fn the_start_is_said(shell: &mut Shell) {
     assert!(shell.new_session().is_none(), "the picker closed");
     assert_eq!(shell.take_start(), None, "nothing starts before a prompt");
     at_every_width_and_depth(shell, HEIGHT, false, |width, colour, frame| {
-        let (from, pane) = transcript_pane(width);
         let rows = frame.rows();
-        assert_eq!(cut(&rows[0], from, pane), padded(" New session", pane));
+        assert_eq!(rows[0], padded(" New session", width));
         assert_eq!(
-            cut(&rows[2], from, pane),
-            padded(" local · Claude Code · ~/src/uniji/ · new worktree", pane)
+            rows[2],
+            padded(" local · Claude Code · ~/src/uniji/ · new worktree", width)
         );
         assert_eq!(
-            frame.buffer[(from + 1, 2)].fg,
+            frame.buffer[(1, 2)].fg,
             toned(colour, (0xa3, 0xa3, 0xa3), 248, Color::DarkGray)
         );
-        assert_eq!(
-            cut(&rows[rows.len() - 2], from, pane),
-            padded(AT_REST, pane)
-        );
+        assert_eq!(rows[rows.len() - 2], padded(AT_REST, width));
     });
 
     press_all(
@@ -1231,12 +1211,12 @@ fn the_picker_opens_on_the_first_available_agent(shell: &Shell) {
             ],
         );
         let rows = frame.rows();
-        assert_eq!(
-            rows.last().expect("a footer"),
+        assert_footer(
+            frame,
             &padded(
                 " up/down field  left/right change  enter write  esc close",
-                width
-            )
+                width,
+            ),
         );
         let mark = rows
             .iter()
@@ -1251,64 +1231,43 @@ fn the_picker_opens_on_the_first_available_agent(shell: &Shell) {
     });
 }
 
+/// A running session on this machine and an idle one on `desk`.
+fn two_servers(last_known: bool) -> Vec<MergedSession> {
+    let mut desk = session("Desk review", &json!({"updatedAt": NOW - 60 * MINUTE}));
+    desk.key.backend = "desk".into();
+    desk.last_known = last_known;
+    let local = json!({"state": "running", "updatedAt": NOW - 10_000});
+    vec![session("Local notes", &local), desk]
+}
+
+/// The list of [`two_servers`], with the lines `said` under its header.
+fn two_servers_listed(width: u16, said: &[&str]) -> Vec<String> {
+    let mut listed = vec![" uniji".to_string()];
+    listed.extend(said.iter().map(ToString::to_string));
+    listed.extend([String::new(), " Working 1".to_string()]);
+    listed.extend(row("›● Local notes", "local · uniji", "now", width));
+    listed.extend([String::new(), " Idle 1".to_string()]);
+    listed.extend(row(" ● Desk review", "desk · uniji", "1h", width));
+    listed
+}
+
 #[test]
 fn the_header_names_a_down_backend() {
-    use uniji_client::merge::SessionKey;
-
-    let local = session(
-        "Local notes",
-        &json!({"state": "running", "updatedAt": NOW - 10_000}),
-    );
-    let on_desk = |last_known: bool| {
-        let row = session("Desk review", &json!({"updatedAt": NOW - 60 * MINUTE}));
-        MergedSession {
-            key: SessionKey {
-                backend: "desk".into(),
-                ..row.key
-            },
-            last_known,
-            ..row
-        }
-    };
-    let listed = |width: u16, down: Option<&str>| {
-        let mut listed = vec![
-            " uniji".to_string(),
-            String::new(),
-            " Working 1".to_string(),
-        ];
-        listed.extend(row("›● Local notes", "local · uniji", "now", width));
-        listed.extend([String::new(), " Idle 1".to_string()]);
-        listed.extend(row(" ● Desk review", "desk · uniji", "1h", width));
-        if let Some(down) = down {
-            listed.insert(1, down.to_string());
-        }
-        listed
-    };
-
     let mut shell = Shell::new();
-    shell.read(loaded(vec![local.clone(), on_desk(false)]));
+    shell.read(loaded(two_servers(false)));
     at_every_width_and_depth(&shell, HEIGHT, false, |width, _, frame| {
-        let columns = width;
-        assert_lists(&frame.rows(), &listed(columns, None), columns);
+        assert_lists(&frame.rows(), &two_servers_listed(width, &[]), width);
     });
 
     shell.read(Reading {
-        down: vec![Down {
-            backend: "desk".into(),
-            relayed: None,
-            agents: Vec::new(),
-            reason: Some("connection refused".to_string()),
-            reconnecting: false,
-            restarting: false,
-        }],
-        ..loaded(vec![local, on_desk(true)])
+        down: vec![down("desk", Some("connection refused"), false)],
+        ..loaded(two_servers(true))
     });
     at_every_width_and_depth(&shell, HEIGHT, false, |width, colour, frame| {
-        let columns = width;
         assert_lists(
             &frame.rows(),
-            &listed(columns, Some(" desk: link down, connection refused")),
-            columns,
+            &two_servers_listed(width, &[" desk: link down, connection refused"]),
+            width,
         );
         assert_eq!(
             frame.buffer[(1, 1)].fg,
@@ -1336,63 +1295,20 @@ fn the_header_names_a_down_backend() {
 
 #[test]
 fn reconnecting_is_said() {
-    use uniji_client::merge::SessionKey;
-
-    let local = session(
-        "Local notes",
-        &json!({"state": "running", "updatedAt": NOW - 10_000}),
-    );
-    let on_desk = |last_known: bool| {
-        let row = session("Desk review", &json!({"updatedAt": NOW - 60 * MINUTE}));
-        MergedSession {
-            key: SessionKey {
-                backend: "desk".into(),
-                ..row.key
-            },
-            last_known,
-            ..row
-        }
-    };
-    let listed = |width: u16, said: &[&str]| {
-        let mut listed = vec![
-            " uniji".to_string(),
-            String::new(),
-            " Working 1".to_string(),
-        ];
-        listed.extend(row("›● Local notes", "local · uniji", "now", width));
-        listed.extend([String::new(), " Idle 1".to_string()]);
-        listed.extend(row(" ● Desk review", "desk · uniji", "1h", width));
-        for (at, line) in said.iter().enumerate() {
-            listed.insert(1 + at, (*line).to_string());
-        }
-        listed
-    };
-    let link = |backend: &str, reconnecting: bool| Down {
-        backend: backend.into(),
-        relayed: None,
-        agents: Vec::new(),
-        reason: Some("connection refused".to_string()),
-        reconnecting,
-        restarting: false,
-    };
+    let link =
+        |backend: &str, reconnecting| down(backend, Some("connection refused"), reconnecting);
 
     let mut shell = Shell::new();
-    shell.read(loaded(vec![local.clone(), on_desk(false)]));
-    at_every_width_and_depth(&shell, HEIGHT, false, |width, _, frame| {
-        let columns = width;
-        assert_lists(&frame.rows(), &listed(columns, &[]), columns);
-    });
-
+    shell.read(loaded(two_servers(false)));
     shell.read(Reading {
         down: vec![link("desk", true)],
-        ..loaded(vec![local.clone(), on_desk(true)])
+        ..loaded(two_servers(true))
     });
     at_every_width_and_depth(&shell, HEIGHT, false, |width, colour, frame| {
-        let columns = width;
         assert_lists(
             &frame.rows(),
-            &listed(columns, &[" Reconnecting to desk…"]),
-            columns,
+            &two_servers_listed(width, &[" Reconnecting to desk…"]),
+            width,
         );
         assert_eq!(
             frame.buffer[(1, 1)].fg,
@@ -1409,20 +1325,19 @@ fn reconnecting_is_said() {
 
     shell.read(Reading {
         down: vec![link("attic", false), link("desk", true)],
-        ..loaded(vec![local, on_desk(true)])
+        ..loaded(two_servers(true))
     });
     at_every_width_and_depth(&shell, HEIGHT, false, |width, colour, frame| {
-        let columns = width;
         assert_lists(
             &frame.rows(),
-            &listed(
-                columns,
+            &two_servers_listed(
+                width,
                 &[
                     " Reconnecting to desk…",
                     " attic: link down, connection refused",
                 ],
             ),
-            columns,
+            width,
         );
         assert_eq!(
             frame.buffer[(1, 2)].fg,
@@ -1499,17 +1414,52 @@ fn the_picker_names_a_left_out_backend() {
     });
 }
 
-/// One session, open on what was sent, with its transcript at the front.
-fn reading(entries: &[Value], level: Level) -> Shell {
-    let mut shell = Shell::new();
-    shell.read(loaded(vec![session("Terminal client brief", &json!({}))]));
-    press(&mut shell, KeyCode::Enter);
-    let open = shell.open().expect("a session is open").key.clone();
-    let read: Transcript = entries
+#[track_caller]
+fn assert_footer(frame: &Frame, footer: &str) {
+    assert_eq!(frame.rows().last().expect("a footer"), footer);
+}
+
+/// The transcript the wire's `entries` decode to.
+fn transcript(entries: &[Value]) -> Transcript {
+    entries
         .iter()
         .map(|sent| serde_json::from_value::<TranscriptEntry>(sent.clone()).expect("decodes"))
-        .collect();
-    shell.read_open(Some((open, Opened::Loaded(Arc::new(read)))));
+        .collect()
+}
+
+/// A shell that lists `reading` and has its first session open on `entries`.
+fn opened_on(reading: Reading, entries: &[Value]) -> Shell {
+    let mut shell = Shell::new();
+    shell.read(reading);
+    press(&mut shell, KeyCode::Enter);
+    let open = shell.open().expect("a session is open").key.clone();
+    shell.read_open(Some((open, Opened::Loaded(Arc::new(transcript(entries))))));
+    shell
+}
+
+fn down(backend: &str, reason: Option<&str>, reconnecting: bool) -> Down {
+    Down {
+        backend: backend.into(),
+        relayed: None,
+        agents: Vec::new(),
+        reason: reason.map(str::to_string),
+        reconnecting,
+        restarting: false,
+    }
+}
+
+fn on_dark(colour: Colour) -> Capabilities {
+    Capabilities {
+        colour,
+        background: Some(Ground::Dark),
+        ..Capabilities::FLOOR
+    }
+}
+
+/// One session, open on what was sent, with its transcript at the front.
+fn reading(entries: &[Value], level: Level) -> Shell {
+    let list = loaded(vec![session("Terminal client brief", &json!({}))]);
+    let mut shell = opened_on(list, entries);
     while shell.level() != level {
         shell.run(Action::Level);
     }
@@ -1550,20 +1500,13 @@ fn call(id: u64, turn: u64, members: &Value) -> Value {
     entry(id, turn, &body)
 }
 
-/// Where the transcript pane starts in a window `width` wide, and how wide it
-/// is: the window, while the list is not asked for.
-fn transcript_pane(width: u16) -> (u16, u16) {
-    (0, width)
-}
-
-/// The transcript's lines under its title and over a composer at rest, cut to
-/// its pane and trimmed at their end.
+/// The transcript's lines under its title and over a composer at rest, trimmed
+/// at their end.
 fn transcript_rows(frame: &Frame) -> Vec<String> {
-    let (from, pane) = transcript_pane(frame.buffer.area.width);
     let rows = frame.rows();
     rows[2..rows.len() - 1 - COMPOSER_AT_REST]
         .iter()
-        .map(|row| cut(row, from, pane).trim_end().to_string())
+        .map(|row| row.trim_end().to_string())
         .collect()
 }
 
@@ -1590,13 +1533,12 @@ fn a_transcript_that_is_not_read_says_why() {
     let mut failed = shell.clone();
     failed.read_open(Some((open, refused)));
     at_every_width_and_depth(&failed, HEIGHT, false, |width, colour, frame| {
-        let (from, _) = transcript_pane(width);
         assert_eq!(
             transcript_rows(frame)[0],
             " The transcript could not be read: the backend refused it"
         );
         assert_eq!(
-            frame.buffer[(from + 1, 2)].fg,
+            frame.buffer[(1, 2)].fg,
             toned(colour, (0xf8, 0x71, 0x71), 210, Color::Red)
         );
         assert_eq!(said(&shell, width), " Loading the transcript…");
@@ -1676,11 +1618,10 @@ fn prose_holds_to_the_measure() {
     );
 
     at_every_width_and_depth(&shell, HEIGHT, false, |width, colour, frame| {
-        let (from, pane) = transcript_pane(width);
-        let column = if pane >= 100 {
+        let column = if width >= 100 {
             MEASURE
         } else {
-            usize::from(pane)
+            usize::from(width)
         };
         let rows = transcript_rows(frame);
         assert_eq!(rows[0], "  Why is the bread dense?");
@@ -1706,7 +1647,7 @@ fn prose_holds_to_the_measure() {
             "the turn's rule runs the column"
         );
 
-        let fill = frame.buffer[(from + 2, 2)].style();
+        let fill = frame.buffer[(2, 2)].style();
         match colour {
             Colour::Off => assert!(
                 fill.add_modifier.contains(Modifier::REVERSED),
@@ -1769,11 +1710,10 @@ fn a_code_block_takes_the_pane_width() {
     );
 
     at_every_width_and_depth(&shell, HEIGHT, false, |width, colour, frame| {
-        let (from, pane) = transcript_pane(width);
         let rows = transcript_rows(frame);
         assert_eq!(rows[2], " The function is one line:");
 
-        let room = usize::from(pane) - 4;
+        let room = usize::from(width) - 4;
         let code = if long.len() <= room {
             long.clone()
         } else {
@@ -1784,7 +1724,7 @@ fn a_code_block_takes_the_pane_width() {
         let block = code.chars().count().max(room.min(MEASURE - 4));
         let panel = toned(colour, (0x17, 0x17, 0x17), 234, Color::Reset);
         let filled = |column: usize, row: u16| {
-            let column = from + u16::try_from(column).expect("a column");
+            let column = u16::try_from(column).expect("a column");
             frame.buffer[(column, row)].bg == panel
         };
         if matches!(colour, Colour::TrueColor | Colour::Indexed256) {
@@ -1796,7 +1736,7 @@ fn a_code_block_takes_the_pane_width() {
             );
         }
 
-        let wide = usize::from(pane) >= 100;
+        let wide = usize::from(width) >= 100;
         assert_eq!(
             rows[4].chars().count() > MEASURE,
             wide,
@@ -1813,7 +1753,7 @@ fn a_code_block_takes_the_pane_width() {
         } else {
             assert!(table[2].starts_with(" crates/uniji-tui/src/transcript.rs"));
             assert!(table[3].contains(" │ "), "a cell wraps inside its column");
-            assert!(longest(table) < usize::from(pane));
+            assert!(longest(table) < usize::from(width));
         }
     });
 }
@@ -1920,16 +1860,15 @@ fn plain_marks_lead_call_rows() {
     ];
 
     at_every_width_and_depth(&shell, TALL + 4, false, |width, colour, frame| {
-        let (from, _) = transcript_pane(width);
         let rows = transcript_rows(frame);
         assert_eq!(rows[1], " ⌄ 13 steps");
         assert_eq!(rows[2..2 + marked.len()], marked, "{width} columns");
         for (row, line) in (4..).zip(marked) {
-            let mark = &frame.buffer[(from + 3, row)];
+            let mark = &frame.buffer[(3, row)];
             let led = line.chars().nth(3).expect("a mark").to_string();
             assert_eq!(mark.symbol(), led);
             assert_eq!(
-                frame.buffer[(from + 4, row)].symbol(),
+                frame.buffer[(4, row)].symbol(),
                 " ",
                 "a mark is one cell: {line}"
             );
@@ -1953,7 +1892,7 @@ fn plain_marks_lead_call_rows() {
         );
         let failed = u16::try_from(2 + marked.len() + 6 + 3 + 2).expect("a row");
         assert_eq!(
-            frame.buffer[(from + 3, failed)].fg,
+            frame.buffer[(3, failed)].fg,
             toned(colour, (0xf8, 0x71, 0x71), 210, Color::Red),
             "an error's mark takes the failure role"
         );
@@ -2104,19 +2043,17 @@ pub(crate) fn write(shell: &mut Shell, text: &str) {
     }
 }
 
-/// The pane's last rows over the footer, cut to the pane.
+/// The last `count` rows over the footer, trimmed at their end.
 fn composer_rows(frame: &Frame, count: usize) -> Vec<String> {
-    let (from, pane) = transcript_pane(frame.buffer.area.width);
     let rows = frame.rows();
     rows[rows.len() - 1 - count..rows.len() - 1]
         .iter()
-        .map(|row| cut(row, from, pane).trim_end().to_string())
+        .map(|row| row.trim_end().to_string())
         .collect()
 }
 
 fn rule(width: u16) -> String {
-    let (_, pane) = transcript_pane(width);
-    format!(" {}", "─".repeat(usize::from(pane) - 2))
+    format!(" {}", "─".repeat(usize::from(width) - 2))
 }
 
 #[test]
@@ -2124,48 +2061,42 @@ fn the_composer_at_rest_and_drafting() {
     let mut shell = composing();
     let last = HEIGHT - 2;
     at_every_width_and_depth(&shell, HEIGHT, false, |width, colour, frame| {
-        let (from, _) = transcript_pane(width);
         assert_eq!(composer_rows(frame, 2), [rule(width), AT_REST.to_string()]);
         assert_eq!(
             frame.cursor,
-            Position::new(from + 3, last),
+            Position::new(3, last),
             "the composer has the keyboard"
         );
         assert_eq!(
-            frame.buffer[(from + 1, last)].fg,
+            frame.buffer[(1, last)].fg,
             toned(colour, (0x60, 0xa5, 0xfa), 75, Color::Blue)
         );
         assert_eq!(
-            frame.buffer[(from + 3, last)].fg,
+            frame.buffer[(3, last)].fg,
             toned(colour, (0x5e, 0x5e, 0x5e), 59, Color::DarkGray),
             "what it says at rest is no draft"
         );
-        assert_eq!(
-            frame.rows().last().expect("a footer"),
-            &transcript_footer(width)
-        );
+        assert_footer(frame, &transcript_footer(width));
     });
 
     write(&mut shell, "Fix the parser");
     at_every_width_and_depth(&shell, HEIGHT, false, |width, _, frame| {
-        let (from, _) = transcript_pane(width);
         assert_eq!(
             composer_rows(frame, 2),
             [rule(width), " › Fix the parser".to_string()]
         );
-        assert_eq!(frame.cursor, Position::new(from + 3 + 14, last));
-        assert_eq!(frame.buffer[(from + 3, last)].fg, Color::Reset);
+        assert_eq!(frame.cursor, Position::new(3 + 14, last));
+        assert_eq!(frame.buffer[(3, last)].fg, Color::Reset);
     });
 
     press(&mut shell, KeyCode::Left);
     press(&mut shell, KeyCode::Left);
     press(&mut shell, KeyCode::Backspace);
-    let (from, _) = transcript_pane(120);
     let edited = drawn(&shell, 120, HEIGHT, Capabilities::FLOOR);
     assert_eq!(composer_rows(&edited, 1), [" › Fix the parer"]);
     assert_eq!(
         edited.cursor,
-        Position::new(from + 3 + 11, last),
+        Position::new(3 + 11, last),
         "the cursor is where the next letter lands"
     );
 
@@ -2182,7 +2113,6 @@ fn the_composer_at_rest_and_drafting() {
     shell.press(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
     write(&mut shell, "Then the tests");
     at_every_width_and_depth(&shell, HEIGHT, false, |width, _, frame| {
-        let (from, _) = transcript_pane(width);
         assert_eq!(
             composer_rows(frame, 3),
             [
@@ -2191,7 +2121,7 @@ fn the_composer_at_rest_and_drafting() {
                 "   Then the tests".to_string()
             ]
         );
-        assert_eq!(frame.cursor, Position::new(from + 3 + 14, last));
+        assert_eq!(frame.cursor, Position::new(3 + 14, last));
         assert_eq!(transcript_rows(frame)[0], format!("  {}", TURN[0].1));
     });
     assert_eq!(shell.take_requests(), [], "nothing was sent");
@@ -2203,8 +2133,7 @@ fn a_long_draft_wraps_and_shows_its_last_lines() {
     let long = "ab".repeat(80);
     write(&mut shell, &long);
     at_every_width_and_depth(&shell, HEIGHT, false, |width, _, frame| {
-        let (from, pane) = transcript_pane(width);
-        let room = usize::from(pane) - 4;
+        let room = usize::from(width) - 4;
         let wrapped: Vec<&str> = long
             .as_bytes()
             .chunks(room)
@@ -2216,7 +2145,7 @@ fn a_long_draft_wraps_and_shows_its_last_lines() {
         }
         assert_eq!(composer_rows(frame, expected.len()), expected);
         let tail = u16::try_from(wrapped.last().expect("a line").len()).expect("short");
-        assert_eq!(frame.cursor, Position::new(from + 3 + tail, HEIGHT - 2));
+        assert_eq!(frame.cursor, Position::new(3 + tail, HEIGHT - 2));
     });
 
     let mut shell = composing();
@@ -2258,7 +2187,6 @@ fn a_send_is_echoed_and_a_kept_draft_says_why() {
     press(&mut shell, KeyCode::Enter);
     assert_eq!(shell.take_requests(), [asked()]);
     at_every_width_and_depth(&shell, HEIGHT, false, |width, colour, frame| {
-        let (from, _) = transcript_pane(width);
         let rows = transcript_rows(frame);
         let echo = rows
             .iter()
@@ -2266,7 +2194,7 @@ fn a_send_is_echoed_and_a_kept_draft_says_why() {
             .expect("the prompt is echoed");
         assert!(echo > 3, "under the turn before it: {rows:#?}");
         assert_eq!(rows[echo - 1], "");
-        let fill = frame.buffer[(from + 2, u16::try_from(echo).expect("short") + 2)].style();
+        let fill = frame.buffer[(2, u16::try_from(echo).expect("short") + 2)].style();
         match colour {
             Colour::Off => assert!(fill.add_modifier.contains(Modifier::REVERSED)),
             _ => assert_eq!(
@@ -2291,7 +2219,6 @@ fn a_send_is_echoed_and_a_kept_draft_says_why() {
 
     shell.sent(&open, Err("the agent is gone".to_string()));
     at_every_width_and_depth(&shell, HEIGHT, false, |width, colour, frame| {
-        let (from, _) = transcript_pane(width);
         assert_eq!(
             composer_rows(frame, 5),
             [
@@ -2304,7 +2231,7 @@ fn a_send_is_echoed_and_a_kept_draft_says_why() {
             "the prompt is back ahead of what was typed since"
         );
         assert_eq!(
-            frame.buffer[(from + 1, HEIGHT - 5)].fg,
+            frame.buffer[(1, HEIGHT - 5)].fg,
             toned(colour, (0xf8, 0x71, 0x71), 210, Color::Red)
         );
         assert!(
@@ -2345,7 +2272,6 @@ fn a_queued_prompt() {
     );
     assert_eq!(shell.queued(), Some("And the tests?\n\nThen the docs"));
     at_every_width_and_depth(&shell, HEIGHT, false, |width, colour, frame| {
-        let (from, _) = transcript_pane(width);
         assert_eq!(
             composer_rows(frame, 3),
             [
@@ -2356,7 +2282,7 @@ fn a_queued_prompt() {
             "on one line between the rule and the draft"
         );
         assert_eq!(
-            frame.buffer[(from + 1, HEIGHT - 3)].fg,
+            frame.buffer[(1, HEIGHT - 3)].fg,
             toned(colour, (0xa3, 0xa3, 0xa3), 248, Color::DarkGray)
         );
         let footer = frame.rows().last().expect("a footer").clone();
@@ -2415,15 +2341,12 @@ fn an_echo_gives_way_to_the_transcripts_entry() {
     };
     assert_eq!(echoes(&shell), 1);
 
-    let read: Transcript = [
+    let read = transcript(&[
         message(1, 0, TURN[0].0, TURN[0].1),
         message(2, 0, TURN[1].0, TURN[1].1),
         turn_end(3, 0, "end_turn"),
         message(4, 1, "user_message", "And the tests?"),
-    ]
-    .iter()
-    .map(|sent| serde_json::from_value::<TranscriptEntry>(sent.clone()).expect("decodes"))
-    .collect();
+    ]);
     shell.read_open(Some((open.clone(), Opened::Loaded(Arc::new(read)))));
     assert_eq!(
         echoes(&shell),
@@ -2497,10 +2420,7 @@ fn an_at_word_lists_the_paths_it_completes() {
                 " › see @s".to_string()
             ]
         );
-        assert_eq!(
-            frame.rows().last().expect("a footer"),
-            &padded(" up/down move  tab take  esc close", width)
-        );
+        assert_footer(frame, &padded(" up/down move  tab take  esc close", width));
     });
 
     shell.listed(
@@ -2514,7 +2434,6 @@ fn an_at_word_lists_the_paths_it_completes() {
     );
     press(&mut shell, KeyCode::Down);
     at_every_width_and_depth(&shell, HEIGHT, false, |width, colour, frame| {
-        let (from, _) = transcript_pane(width);
         assert_eq!(
             composer_rows(frame, 5),
             [
@@ -2525,7 +2444,7 @@ fn an_at_word_lists_the_paths_it_completes() {
                 " › see @s".to_string(),
             ]
         );
-        let selected = frame.buffer[(from + 3, HEIGHT - 5)].style();
+        let selected = frame.buffer[(3, HEIGHT - 5)].style();
         assert!(selected.add_modifier.contains(Modifier::REVERSED));
         assert_eq!(
             selected.fg,
@@ -2533,7 +2452,7 @@ fn an_at_word_lists_the_paths_it_completes() {
         );
         assert_eq!(
             frame.cursor,
-            Position::new(from + 3 + 6, HEIGHT - 2),
+            Position::new(3 + 6, HEIGHT - 2),
             "the cursor stays in the draft"
         );
     });
@@ -2565,10 +2484,7 @@ fn a_list_with_no_path_says_why(shell: &mut Shell) {
         composer_rows(&closed, 2),
         [rule(80), " › see @src/".to_string()]
     );
-    assert_eq!(
-        closed.rows().last().expect("a footer"),
-        &transcript_footer(80)
-    );
+    assert_footer(&closed, &transcript_footer(80));
 }
 
 fn advertised(commands: &[(&str, &str)]) -> Vec<uniji_protocol::entry::v2::AvailableCommand> {
@@ -2598,7 +2514,6 @@ fn the_command_menu() {
     )));
     write(&mut shell, "/");
     at_every_width_and_depth(&shell, HEIGHT, false, |width, colour, frame| {
-        let (from, _) = transcript_pane(width);
         assert_eq!(
             composer_rows(frame, 5),
             [
@@ -2609,7 +2524,7 @@ fn the_command_menu() {
                 " › /".to_string(),
             ]
         );
-        let selected = frame.buffer[(from + 3, HEIGHT - 6)].style();
+        let selected = frame.buffer[(3, HEIGHT - 6)].style();
         assert!(selected.add_modifier.contains(Modifier::REVERSED));
         assert_eq!(
             selected.fg,
@@ -2617,13 +2532,10 @@ fn the_command_menu() {
         );
         assert_eq!(
             frame.cursor,
-            Position::new(from + 4, HEIGHT - 2),
+            Position::new(4, HEIGHT - 2),
             "the cursor stays in the draft"
         );
-        assert_eq!(
-            frame.rows().last().expect("a footer"),
-            &padded(" up/down move  tab take  esc close", width)
-        );
+        assert_footer(frame, &padded(" up/down move  tab take  esc close", width));
     });
 
     write(&mut shell, "re");
@@ -2643,10 +2555,7 @@ fn the_command_menu() {
     press(&mut shell, KeyCode::Esc);
     at_every_width_and_depth(&shell, HEIGHT, false, |width, _, frame| {
         assert_eq!(composer_rows(frame, 2), [rule(width), " › /re".to_string()]);
-        assert_eq!(
-            frame.rows().last().expect("a footer"),
-            &transcript_footer(width)
-        );
+        assert_footer(frame, &transcript_footer(width));
     });
 
     press_all(
@@ -2686,11 +2595,7 @@ fn list_frame(shell: &Shell, width: u16, colour: Colour) -> Frame {
     if front.front() == Pane::Transcript {
         front.run(Action::Sessions);
     }
-    let capabilities = Capabilities {
-        colour,
-        background: Some(Ground::Dark),
-        ..Capabilities::FLOOR
-    };
+    let capabilities = on_dark(colour);
     drawn(&front, width, HEIGHT, capabilities)
 }
 
@@ -2718,13 +2623,9 @@ fn a_start_heads_its_section() {
         "a letter typed with nothing open drafts a new session"
     );
     at_every_width_and_depth(&shell, HEIGHT, false, |width, _, frame| {
-        let (from, pane) = transcript_pane(width);
         let rows = frame.rows();
-        assert_eq!(cut(&rows[0], from, pane), padded(" New session", pane));
-        assert_eq!(
-            cut(&rows[2], from, pane),
-            padded(" local · codex · ~/src/uniji", pane)
-        );
+        assert_eq!(rows[0], padded(" New session", width));
+        assert_eq!(rows[2], padded(" local · codex · ~/src/uniji", width));
         assert_eq!(
             composer_rows(frame, 2),
             [rule(width), " › Fix the flaky test".to_string()]
@@ -2737,9 +2638,8 @@ fn a_start_heads_its_section() {
         .expect("the first prompt asks for a start");
     let list = list_at_the_front;
     at_every_width_and_depth(&shell, HEIGHT, false, |width, colour, frame| {
-        let (from, pane) = transcript_pane(width);
         let rows = frame.rows();
-        assert_eq!(cut(&rows[0], from, pane), padded(" New session", pane));
+        assert_eq!(rows[0], padded(" New session", width));
         assert_eq!(
             transcript_rows(frame)[..3],
             ["  Fix the flaky test", "", " Starting…"]
@@ -2788,7 +2688,6 @@ fn a_start_heads_its_section() {
 fn a_refused_start_says_why(shell: &Shell) {
     let list = list_at_the_front;
     at_every_width_and_depth(shell, HEIGHT, false, |width, colour, frame| {
-        let (from, _) = transcript_pane(width);
         assert_eq!(
             transcript_rows(frame)[..3],
             [
@@ -2798,7 +2697,7 @@ fn a_refused_start_says_why(shell: &Shell) {
             ]
         );
         assert_eq!(
-            frame.buffer[(from + 1, 4)].fg,
+            frame.buffer[(1, 4)].fg,
             toned(colour, (0xf8, 0x71, 0x71), 210, Color::Red)
         );
 
@@ -2851,14 +2750,13 @@ fn a_path_is_an_osc8_link() {
         ..Capabilities::FLOOR
     };
     at_every_width_and_depth_of(&shell, HEIGHT, answered, |width, _, frame| {
-        let (from, _) = transcript_pane(width);
         let content = frame.buffer.content();
         let at = content
             .iter()
             .position(|cell| cell.symbol() == linked)
             .unwrap_or_else(|| panic!("{width} columns: no link in {:?}", frame.rows()));
         let (x, _) = frame.buffer.pos_of(at);
-        assert_eq!(x, from + 5, "the link opens where the path starts");
+        assert_eq!(x, 5, "the link opens where the path starts");
         assert_eq!(
             content[at].diff_option,
             CellDiffOption::ForcedWidth(wide),
@@ -2878,15 +2776,7 @@ fn a_path_is_an_osc8_link() {
 
     let mut elsewhere = session("Terminal client brief", &json!({}));
     elsewhere.key.backend = "studio".into();
-    let mut remote = Shell::new();
-    remote.read(loaded(vec![elsewhere]));
-    press(&mut remote, KeyCode::Enter);
-    let open = remote.open().expect("a session is open").key.clone();
-    let read: Transcript = read_a_file()
-        .iter()
-        .map(|sent| serde_json::from_value::<TranscriptEntry>(sent.clone()).expect("decodes"))
-        .collect();
-    remote.read_open(Some((open, Opened::Loaded(Arc::new(read)))));
+    let mut remote = opened_on(loaded(vec![elsewhere]), &read_a_file());
     remote.run(Action::Level);
     remote.run(Action::Level);
     at_every_width_and_depth_of(&remote, HEIGHT, answered, |width, _, frame| {
@@ -2915,14 +2805,13 @@ fn copy_without_osc52_offers_the_pager() {
 
     let said = " Could not reach the clipboard: ^E opens the block in the pager";
     at_every_width_and_depth(&shell, HEIGHT, false, |width, colour, frame| {
-        let (from, pane) = transcript_pane(width);
         let rows = frame.rows();
         let line = rows
             .iter()
-            .position(|row| cut(row, from, pane).trim_end() == said)
+            .position(|row| row.trim_end() == said)
             .unwrap_or_else(|| panic!("{width} columns: {rows:?}"));
         assert_eq!(
-            frame.buffer[(from + 1, u16::try_from(line).expect("a row"))].fg,
+            frame.buffer[(1, u16::try_from(line).expect("a row"))].fg,
             toned(colour, (0xf8, 0x71, 0x71), 210, Color::Red)
         );
         let block = rows
@@ -2930,7 +2819,7 @@ fn copy_without_osc52_offers_the_pager() {
             .find(|row| row.contains(answer))
             .unwrap_or_else(|| panic!("{width} columns: {rows:?}"));
         assert_eq!(
-            cut(block, from, 2),
+            cut(block, 0, 2),
             "│T",
             "the cursor marks the block it copied"
         );
@@ -2960,21 +2849,20 @@ fn the_transcript_search_is_drawn_under_the_title() {
     }
     assert_eq!(shell.found(), Some((2, 2)));
     at_every_width_and_depth(&shell, HEIGHT, false, |width, _, frame| {
-        let (from, pane) = transcript_pane(width);
         let rows = frame.rows();
         assert_eq!(
-            cut(&rows[1], from, pane),
-            ended(" Find: merge", "2/2", pane),
+            rows[1],
+            ended(" Find: merge", "2/2", width),
             "{width} columns"
         );
         assert_eq!(
             frame.cursor,
-            Position::new(from + 12, 1),
+            Position::new(12, 1),
             "the cursor sits where the next typed letter lands"
         );
-        assert_eq!(
-            rows.last().expect("a footer"),
-            &padded(" up/down hits  enter earlier  esc close", width)
+        assert_footer(
+            frame,
+            &padded(" up/down hits  enter earlier  esc close", width),
         );
     });
 
@@ -3053,7 +2941,6 @@ fn the_cursor_on_a_prompt() {
     shell.run(Action::Rewind);
     assert_eq!(shell.take_requests(), [], "nothing is asked before Enter");
     at_every_width_and_depth(&shell, HEIGHT, false, |width, colour, frame| {
-        let (from, _) = transcript_pane(width);
         assert_eq!(
             composer_rows(frame, 3),
             [
@@ -3063,18 +2950,18 @@ fn the_cursor_on_a_prompt() {
             ]
         );
         assert_eq!(
-            frame.buffer[(from + 1, HEIGHT - 3)].fg,
+            frame.buffer[(1, HEIGHT - 3)].fg,
             toned(colour, (0xa3, 0xa3, 0xa3), 248, Color::DarkGray)
         );
         assert_eq!(
             frame.cursor,
-            Position::new(from + 3 + 14, HEIGHT - 2),
+            Position::new(3 + 14, HEIGHT - 2),
             "the next letter lands after the prompt's text"
         );
         let rows = frame.rows();
         let rows = &rows[2..rows.len() - 4];
         assert!(
-            rows.iter().any(|row| cut(row, from, 16) == marked),
+            rows.iter().any(|row| cut(row, 0, 16) == marked),
             "the cursor stays on the prompt: {rows:#?}"
         );
     });
@@ -3132,10 +3019,7 @@ pub(crate) fn asking(pending: &Value) -> Shell {
     )]));
     press(&mut shell, KeyCode::Enter);
     let open = shell.open().expect("a session is open").key.clone();
-    let read: Transcript = [message(1, 0, TURN[0].0, TURN[0].1)]
-        .iter()
-        .map(|sent| serde_json::from_value::<TranscriptEntry>(sent.clone()).expect("decodes"))
-        .collect();
+    let read = transcript(&[message(1, 0, TURN[0].0, TURN[0].1)]);
     let asks = Asks::opened(&open.id, pending, &read);
     shell.read_open(Some((open.clone(), Opened::Loaded(Arc::new(read)))));
     shell.read_asks(Some((open, asks)));
@@ -3167,12 +3051,11 @@ fn the_permission_card() {
     }));
     let options = "   Allow · Always allow, which the agent remembers · Reject";
     at_every_width_and_depth(&shell, HEIGHT, false, |width, colour, frame| {
-        let (from, pane) = transcript_pane(width);
         assert_eq!(
             card_rows(frame, 3),
             [
                 rule(width),
-                ended(" ? Write src/main.rs", "tab to choose", pane)
+                ended(" ? Write src/main.rs", "tab to choose", width)
                     .trim_end()
                     .to_string(),
                 options.to_string(),
@@ -3180,44 +3063,40 @@ fn the_permission_card() {
         );
         let card = HEIGHT - 1 - u16::try_from(COMPOSER_AT_REST).expect("short") - 2;
         assert_eq!(
-            frame.buffer[(from + 1, card)].fg,
+            frame.buffer[(1, card)].fg,
             toned(colour, (0xfb, 0xbf, 0x24), 214, Color::Yellow),
             "the mark takes the attention role"
         );
         assert_eq!(composer_rows(frame, 2), [rule(width), AT_REST.to_string()]);
         assert_eq!(
             frame.cursor,
-            Position::new(from + 3, HEIGHT - 2),
+            Position::new(3, HEIGHT - 2),
             "the composer keeps the keyboard"
         );
-        assert_eq!(
-            frame.rows().last().expect("a footer"),
-            &transcript_footer(width)
-        );
+        assert_footer(frame, &transcript_footer(width));
         assert_eq!(transcript_rows(frame)[0], format!("  {}", TURN[0].1));
     });
 
     press(&mut shell, KeyCode::Tab);
     press(&mut shell, KeyCode::Tab);
     at_every_width_and_depth(&shell, HEIGHT, false, |width, colour, frame| {
-        let (from, pane) = transcript_pane(width);
         assert_eq!(
             card_rows(frame, 2),
             [
-                ended(" ? Write src/main.rs", "enter to answer", pane)
+                ended(" ? Write src/main.rs", "enter to answer", width)
                     .trim_end()
                     .to_string(),
                 options.to_string(),
             ]
         );
-        let chosen = frame.buffer[(from + 11, HEIGHT - 4)].style();
+        let chosen = frame.buffer[(11, HEIGHT - 4)].style();
         assert!(chosen.add_modifier.contains(Modifier::REVERSED));
         assert_eq!(
             chosen.fg,
             Some(toned(colour, (0x60, 0xa5, 0xfa), 75, Color::Blue))
         );
         assert!(
-            !frame.buffer[(from + 3, HEIGHT - 4)]
+            !frame.buffer[(3, HEIGHT - 4)]
                 .style()
                 .add_modifier
                 .contains(Modifier::REVERSED),
@@ -3230,13 +3109,12 @@ fn the_permission_card() {
         "pendingPermissions": [permission("p-1", ""), permission("p-2", "Run the tests")],
     }));
     at_every_width_and_depth(&several, HEIGHT, false, |width, _, frame| {
-        let (_, pane) = transcript_pane(width);
         assert_eq!(
             card_rows(frame, 2)[0],
             ended(
                 " ? The agent asks to go on, and names nothing",
                 "2 waiting · tab to choose",
-                pane
+                width
             )
             .trim_end()
         );
@@ -3261,20 +3139,19 @@ fn a_question() {
     });
     let mut shell = asking(&json!({"pendingElicitations": [question]}));
     at_every_width_and_depth(&shell, HEIGHT, false, |width, _, frame| {
-        let (_, pane) = transcript_pane(width);
         let mut card = vec![
             rule(width),
             ended(
                 " ? A few questions before I continue",
                 "tab to choose",
-                pane,
+                width,
             )
             .trim_end()
             .to_string(),
             "   Store: Which store? (1 of 2)".to_string(),
         ];
         let items = "   [ ] Postgres · [ ] SQLite · The draft as your own answer · Next · Dismiss";
-        if items.chars().count() < usize::from(pane) {
+        if items.chars().count() < usize::from(width) {
             card.push(items.to_string());
         } else {
             card.push(
@@ -3300,12 +3177,11 @@ fn a_question() {
         "a required question is unanswered"
     );
     at_every_width_and_depth(&shell, HEIGHT, false, |width, colour, frame| {
-        let (from, pane) = transcript_pane(width);
         let card = [
             ended(
                 " ? A few questions before I continue",
                 "enter to answer",
-                pane,
+                width,
             )
             .trim_end()
             .to_string(),
@@ -3315,7 +3191,7 @@ fn a_question() {
         ];
         assert_eq!(card_rows(frame, card.len()), card);
         assert_eq!(
-            frame.buffer[(from + 3, HEIGHT - 5)].fg,
+            frame.buffer[(3, HEIGHT - 5)].fg,
             toned(colour, (0xa3, 0xa3, 0xa3), 248, Color::DarkGray)
         );
     });
@@ -3458,10 +3334,7 @@ fn the_footer_names_mode_model_and_level() {
     let mut shell = controlled("Large");
     assert_eq!(shell.controls(), ["Plan", "Large", "High"]);
     at_every_width_and_depth(&shell, HEIGHT, false, |width, colour, frame| {
-        assert_eq!(
-            frame.rows().pop().expect("a footer"),
-            footer_beside(&TRANSCRIPT_HINTS, NAMED, width)
-        );
+        assert_footer(frame, &footer_beside(&TRANSCRIPT_HINTS, NAMED, width));
         let named = width - 1 - 19;
         assert_eq!(
             frame.buffer[(named, HEIGHT - 1)].fg,
@@ -3537,10 +3410,7 @@ fn a_chooser_lists_an_options_choices() {
             let over: String = rows[5 + offset].chars().skip(margin).take(60).collect();
             assert_eq!(&over, line, "{rows:?}");
         }
-        assert_eq!(
-            rows.last().expect("a footer"),
-            &footer_beside(&chooser_footer, NAMED, width)
-        );
+        assert_footer(frame, &footer_beside(&chooser_footer, NAMED, width));
     });
 
     write(&mut shell, "li");
@@ -3606,22 +3476,14 @@ fn with_background_work() -> Shell {
         ),
         stamped(turn_end(5, 0, "end_turn"), ago(11), 0),
     ];
-    let mut shell = Shell::new();
-    shell.read(Reading {
+    let list = Reading {
         accounts: Some(usage_accounts()),
         ..loaded(vec![session(
             "Terminal client brief",
             &json!({"background": 1}),
         )])
-    });
-    press(&mut shell, KeyCode::Enter);
-    let open = shell.open().expect("a session is open").key.clone();
-    let read: Transcript = entries
-        .iter()
-        .map(|sent| serde_json::from_value::<TranscriptEntry>(sent.clone()).expect("decodes"))
-        .collect();
-    shell.read_open(Some((open, Opened::Loaded(Arc::new(read)))));
-    shell
+    };
+    opened_on(list, &entries)
 }
 
 #[test]
@@ -3633,12 +3495,11 @@ fn the_background_list() {
             .find(|row| row.contains("steps"))
             .expect("a fold");
         assert_eq!(fold, " › 3 steps · 3m · 1 running", "{width} columns");
-        let (from, _) = transcript_pane(width);
         let row = transcript_rows(frame)
             .iter()
             .position(|row| row.contains("steps"))
             .expect("a fold");
-        let count = from + u16::try_from(" › 3 steps · 3m · ".chars().count()).expect("fits");
+        let count = u16::try_from(" › 3 steps · 3m · ".chars().count()).expect("fits");
         assert_eq!(
             frame.buffer[(count, u16::try_from(row + 2).expect("short"))].fg,
             toned(colour, (0x22, 0xd3, 0xee), 45, Color::Cyan),
@@ -3674,10 +3535,7 @@ fn the_background_list() {
             "a call that ended inside its turn is not listed: {rows:#?}"
         );
         assert!(frame.text().contains(" Background work "));
-        assert_eq!(
-            frame.rows().last().expect("a footer"),
-            &padded(" up/down scroll  esc close", width)
-        );
+        assert_footer(frame, &padded(" up/down scroll  esc close", width));
 
         let left = if width < 88 { 0 } else { (width - 76) / 2 };
         let working = toned(colour, (0x22, 0xd3, 0xee), 45, Color::Cyan);
@@ -3692,6 +3550,24 @@ fn the_background_list() {
     shell.run(Action::Background);
     shell.run(Action::Usage);
     assert!(shell.showing_usage() && !shell.showing_background());
+}
+
+#[test]
+fn the_background_view_keeps_the_draft_behind_it_from_the_keyboard() {
+    let mut shell = with_background_work();
+    shell.paste("kept");
+    shell.run(Action::Background);
+    shell.paste("lost");
+    assert_eq!(shell.draft().expect("a composer").text(), "kept");
+
+    let mut terminal = Terminal::new(TestBackend::new(FLOOR.width, HEIGHT)).expect("a terminal");
+    terminal
+        .draw(|frame| shell.draw(frame, Capabilities::FLOOR))
+        .expect("draws");
+    assert!(
+        !terminal.backend().cursor_visible(),
+        "no cursor shows through the background view"
+    );
 }
 
 #[test]
@@ -3713,10 +3589,7 @@ fn the_footer_counts_who_waits_beside_the_open_session() {
         assert_eq!(shell.window_title(), title, "{width} columns, {colour:?}");
         let rows = frame.rows();
         assert_eq!(rows[0], padded(OPEN_TITLE, width));
-        assert_eq!(
-            rows.last().expect("a footer"),
-            &transcript_footer_led(lead, &[], width)
-        );
+        assert_footer(frame, &transcript_footer_led(lead, &[], width));
         let footer = frame.buffer.area.height - 1;
         let at = |column: u16| frame.buffer[(column, footer)].fg;
         assert_eq!(
@@ -3856,17 +3729,14 @@ fn thinking_in(status: &str) -> Shell {
 
 /// A session open on a turn whose newest entry is `newest`, read `status`.
 fn running_on(status: &str, newest: Value) -> Shell {
-    let row = || session("Terminal client brief", &json!({"state": status}));
-    let mut shell = Shell::new();
-    shell.read(loaded(vec![row()]));
-    press(&mut shell, KeyCode::Enter);
-    let open = shell.open().expect("a session is open").key.clone();
-    let read: Transcript = [message(1, 1, "user_message", "Fold the transcript"), newest]
-        .iter()
-        .map(|sent| serde_json::from_value::<TranscriptEntry>(sent.clone()).expect("decodes"))
-        .collect();
-    shell.read_open(Some((open, Opened::Loaded(Arc::new(read)))));
-    shell
+    let list = loaded(vec![session(
+        "Terminal client brief",
+        &json!({"state": status}),
+    )]);
+    opened_on(
+        list,
+        &[message(1, 1, "user_message", "Fold the transcript"), newest],
+    )
 }
 
 /// The cells of the working line's words: its row, and where they start and end.
@@ -3904,11 +3774,7 @@ fn the_working_line_while_a_turn_runs() {
             frame.text()
         );
     });
-    let true_colour = Capabilities {
-        colour: Colour::TrueColor,
-        background: Some(Ground::Dark),
-        ..Capabilities::FLOOR
-    };
+    let true_colour = on_dark(Colour::TrueColor);
     let still = drawn(&shell, 120, HEIGHT, true_colour);
     let cells = working_words(&still, "Thinking").expect("a working line");
     let before = inks(&still, cells);
@@ -3933,8 +3799,23 @@ fn the_working_line_while_a_turn_runs() {
 
 #[test]
 fn a_cut_working_line_reads_the_same_at_every_beat() {
-    let mut shell = thinking_in("running");
+    let title = "Read crates/uniji-tui/src/a_path_far_too_long_for_the_floor.rs";
+    let newest = call(
+        2,
+        1,
+        &json!({"kind": "read", "title": title, "status": "in_progress"}),
+    );
+    let mut shell = running_on("running", newest);
     let first = drawn(&shell, FLOOR.width, HEIGHT, Capabilities::FLOOR).text();
+    let working = first
+        .lines()
+        .find(|row| row.contains(" … "))
+        .expect("a working line");
+    assert!(!working.contains(title), "{working}");
+    assert!(
+        working.trim_end().ends_with('…'),
+        "the line is cut: {working}"
+    );
     for _ in 0..8 {
         shell.beat();
         assert_eq!(
@@ -4093,14 +3974,7 @@ fn landing() -> Shell {
     let mut shell = Shell::new().with_version("0.1.0");
     shell.read(Reading {
         backends: vec![local, desk],
-        down: vec![Down {
-            backend: "desk".into(),
-            relayed: None,
-            agents: Vec::new(),
-            reason: Some("connection refused".to_string()),
-            reconnecting: false,
-            restarting: false,
-        }],
+        down: vec![down("desk", Some("connection refused"), false)],
         ..loaded(Vec::new())
     });
     shell
@@ -4167,11 +4041,7 @@ fn the_empty_state() {
         check(width, HEIGHT, colour, frame);
     });
     for colour in COLOURS {
-        let capabilities = Capabilities {
-            colour,
-            background: Some(Ground::Dark),
-            ..Capabilities::FLOOR
-        };
+        let capabilities = on_dark(colour);
         let frame = drawn(&shell, FLOOR.width, FLOOR.height, capabilities);
         check(FLOOR.width, FLOOR.height, colour, &frame);
     }
@@ -4187,11 +4057,7 @@ fn the_empty_state() {
 #[test]
 fn the_wordmark_sweeps_once() {
     let ghost = Color::Rgb(0x5e, 0x5e, 0x5e);
-    let true_colour = Capabilities {
-        colour: Colour::TrueColor,
-        background: Some(Ground::Dark),
-        ..Capabilities::FLOOR
-    };
+    let true_colour = on_dark(Colour::TrueColor);
     let mut shell = landing();
     assert!(shell.beating(), "an empty list sweeps its wordmark");
     let ink = |shell: &Shell, at: usize| {
@@ -4250,11 +4116,7 @@ fn the_working_line_keeps_each_grapheme_whole() {
         &json!({"kind": "read", "title": title, "status": "in_progress"}),
     );
     let mut shell = running_on("running", newest);
-    let true_colour = Capabilities {
-        colour: Colour::TrueColor,
-        background: Some(Ground::Dark),
-        ..Capabilities::FLOOR
-    };
+    let true_colour = on_dark(Colour::TrueColor);
     for _ in 0..8 {
         let text = drawn(&shell, 120, HEIGHT, true_colour).text();
         assert!(text.contains("cafe\u{301}.md"), "{text}");
@@ -4272,14 +4134,7 @@ fn the_empty_state_keeps_its_keys_at_the_floor() {
     let mut shell = Shell::new();
     shell.read(Reading {
         backends: ["local", "alpha", "beta", "gamma"].map(backend).to_vec(),
-        down: vec![Down {
-            backend: "gamma".into(),
-            relayed: None,
-            agents: Vec::new(),
-            reason: None,
-            reconnecting: false,
-            restarting: false,
-        }],
+        down: vec![down("gamma", None, false)],
         ..loaded(Vec::new())
     });
     let rows = drawn(&shell, FLOOR.width, FLOOR.height, Capabilities::FLOOR).rows();
@@ -4304,14 +4159,7 @@ fn the_empty_state_lists_a_backend_that_never_answered() {
     let mut shell = Shell::new();
     shell.read(Reading {
         backends: vec![starting_backend(false, Vec::new())],
-        down: vec![Down {
-            backend: "desk".into(),
-            relayed: None,
-            agents: Vec::new(),
-            reason: Some("connection refused".to_string()),
-            reconnecting: false,
-            restarting: false,
-        }],
+        down: vec![down("desk", Some("connection refused"), false)],
         ..loaded(Vec::new())
     });
     let text = drawn(&shell, 120, HEIGHT, Capabilities::FLOOR).text();

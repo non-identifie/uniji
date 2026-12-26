@@ -30,6 +30,8 @@ archived session back; deleting removes it for good. An archived session has
 | `session/delete` | [Deleting a session](#deleting-a-session) | [`session/delete`](https://agentclientprotocol.com/protocol/v2/session-delete) |
 | `_sh.uniji/session/mark_read` | [Marking a session read](#marking-a-session-read) | none |
 | `_sh.uniji/session/set_mark` | [Pinning or parking a session](#pinning-or-parking-a-session) | none |
+| `_sh.uniji/session/dismiss_attention` | [Dismissing a request](#dismissing-a-request) | none |
+| `_sh.uniji/session/disarm_archive` | [Keeping an armed session](#keeping-an-armed-session) | none |
 
 Each section opens with the method's member table: every member of its params
 and of its result, its type, what an absent member means, and its limit.
@@ -43,8 +45,8 @@ answer, apart from a row's null `cwd` ([D1](./departures.md#d1)). It asks less t
 on `session/resume` ([departure D1](./departures.md#d1)). `mcpServers` and
 `additionalDirectories` are passed to the agents that take them, or refused
 ([MCP servers and directories](#mcp-servers-and-directories)). `_sh.uniji/session/open`,
-`_sh.uniji/session/page`, `_sh.uniji/session/mark_read` and `_sh.uniji/session/set_mark` are
-Uniji's own.
+`_sh.uniji/session/page`, `_sh.uniji/session/mark_read`, `_sh.uniji/session/set_mark`,
+`_sh.uniji/session/dismiss_attention` and `_sh.uniji/session/disarm_archive` are Uniji's own.
 
 An acknowledgement result is the empty object `{}`, never `null`, so that it can
 gain fields without changing its JSON type.
@@ -267,7 +269,9 @@ A server MUST NOT answer with a session id it failed to record: a start whose
 record cannot be written fails, and creates no session. If the agent cannot be
 started, or it refuses the ACP session, the server MUST create no session and
 answer `AGENT_UNAVAILABLE` (`-31004`): reason `cannotRun` for an agent that
-cannot start, `noProvider` for a server with no agent it can run, `unreachable`
+cannot start, `hooksNotLoaded` for one that would run none of the hooks the server
+holds its tool calls to, `signedOut` for one that needs a sign-in to a `resource` the server holds
+none for, `noProvider` for a server with no agent it can run, `unreachable`
 for one that did not answer, and `agentFailed` for one that refused. Two refusals are relayed instead: an
 agent's [`OVERLOADED`](./errors.md#-32004-overloaded) MUST be, and its
 [`AUTH_REQUIRED`](./errors.md#-32000-auth_required) MAY be.
@@ -433,6 +437,7 @@ configuration lists.
 | `reread` | params | boolean | `false` | |
 | `seq` | result | integer | required | 0 or more |
 | `partial` | result | boolean | `false` | |
+| `partialBackends` | result | array of string | absent | ids in [`sh.uniji/backends`](./servers.md#capability) |
 
 `params` MAY be omitted. `cwd` and `archived` are ACP's and sit at the root;
 `reread` is Uniji's and sits under `_meta["sh.uniji/sessionList"]`. `cwd` and
@@ -488,6 +493,13 @@ are the ones read so far, and the rest arrive as `_sh.uniji/session/changed`. An
 answer to `reread: true` is never partial unless the read failed. Absent means
 `false`.
 
+`partialBackends` names, by their `id`, the [listed servers](./servers.md) whose
+part of a partial list is partial: one still reading, one that failed, or one
+not reached that lists its last known rows. Every other listed server's part is
+whole. A server that serves its own sessions alone leaves it absent, and so
+does one that cannot name a part, and every part is then partial. It is absent
+when `partial` is `false`.
+
 `seq` is the `sessions` topic's sequence number that this snapshot reflects.
 A server MUST read it together with the rows, so that every
 `_sh.uniji/session/changed` or `_sh.uniji/session/deleted` numbered at or below
@@ -505,7 +517,7 @@ for:
 | --- | --- |
 | Whole, unfiltered (`include`, no `cwd`) | It replaces the list. A row it leaves out is gone |
 | Whole, filtered | It replaces that filter's list. A row it leaves out is one the filter does not admit, or one that is gone: it leaves that list, and no other |
-| `partial` | Each of its rows is added, or replaces the row held. A row it leaves out may yet arrive, so a client MUST NOT drop it, and asks again with `reread: true` for a whole result |
+| `partial` | Each of its rows is added, or replaces the row held. A row it leaves out may yet arrive, so a client MUST NOT drop it, and asks again with `reread: true` for a whole result. With `partialBackends`, that holds only for a row whose server, or a server its `via` reaches it through, is named: a row it leaves out of any other server's part is gone |
 
 A client applies a later `_sh.uniji/session/changed` to each list it holds: a row
 that list's filter admits is merged into it
@@ -598,8 +610,9 @@ A [sub-agent's](./session-state.md#sub-agent) session opens like any other,
 while it runs and after it ended, and after a server restart, whether or not
 `session/list` still lists it. Its `transcript` opens on the `session_message`
 its parent delegated with, and ends on its turn's end once it ended. Its
-`pendingPermissions` carry the requests it asked for, which its parent's carry
-too, and its `configOptions`, `availableCommands` and `promptSuggestions` are
+`pendingPermissions` and `pendingElicitations` carry the requests it asked for,
+which its parent's carry too. Its `configOptions` say what it runs on, when the
+agent reports it, and its `availableCommands` and `promptSuggestions` are
 omitted.
 
 ### Paging a transcript
@@ -694,7 +707,7 @@ no `earlier` as holding the transcript from its head, whether or not it sent
 | `session/set_title` | In | Type | Default | Limit |
 | --- | --- | --- | --- | --- |
 | `sessionId` | params | string | required | |
-| `title` | params | string | required | 1 to 200 characters after trimming |
+| `title` | params | string | required, unless the server [generates one](#asking-for-a-title) | 1 to 200 characters after trimming |
 | `_meta["sh.uniji/sessionSetTitle"]` | params | object | every member absent | [A generated title](#a-generated-title) |
 | `title` | result | string | required | |
 
@@ -708,8 +721,8 @@ server stored. It is served by a server that advertises
   the trimmed string. It MUST NOT otherwise shorten, rewrite or derive it.
 - The result's `title` MUST be the string the server stored.
 - A server MUST refuse an empty or whitespace-only title with
-  `INVALID_PARAMS`, reason `titleEmpty`. It is not a request for a generated
-  title.
+  `INVALID_PARAMS`, reason `titleEmpty`. It is not
+  [a request for a generated title](#asking-for-a-title), which has no `title`.
 - A server MUST refuse a title longer than 200 characters after trimming with
   `INVALID_PARAMS`, reason `titleTooLong`, whose `limit` is 200. Characters are
   Unicode scalar values, not bytes.
@@ -745,10 +758,12 @@ over-long volunteered title, not truncate it.
 | `sh.uniji/sessionSetTitle` | Type | Default | Limit |
 | --- | --- | --- | --- |
 | `generated` | boolean | `false` | |
+| `hook` | string | absent: no hook sent it | The token the server gave the hook |
+| `propose` | boolean | `false` | Read only on [a request for a title](#asking-for-a-title) |
 
 A `session/set_title` MAY carry `_meta["sh.uniji/sessionSetTitle"].generated: true`:
 a title produced for the session without anyone choosing it, such as a
-`session.title` hook's answer. A generated title outranks the titles an agent volunteers and
+`SessionTitle` hook's answer. A generated title outranks the titles an agent volunteers and
 the first prompt line, as a person's does, and a person's outranks it.
 
 - An agent naming its own session acts for the person, so its client sends a
@@ -758,7 +773,72 @@ the first prompt line, as a person's does, and a person's outranks it.
   with that title, so the caller reads that its own was not taken.
 - A later person's `session/set_title` replaces a generated title, and so does a
   later generated one.
+- A request carrying `hook` is a hook's, so its title is a generated one whatever else it
+  says.
 - A server that does not keep the distinction stores the title as a person's.
+
+### Asking for a title
+
+```json
+{"jsonrpc": "2.0", "id": 9, "method": "session/set_title",
+ "params": {"sessionId": "sess_123"}}
+```
+
+```json
+{"jsonrpc": "2.0", "id": 9, "result": {"title": "Fix the parser's error recovery"}}
+```
+
+A `session/set_title` with no `title` asks the server to generate one now. It is served by a
+server that advertises `capabilities.session._meta["sh.uniji/generateTitle"]`, and any other
+refuses it with `INVALID_PARAMS`, as one missing a required member. A `null` `title` is
+refused by every server.
+
+A server MUST take the first title a `SessionTitle` hook of the person's answers. With no such
+hook, or none with an opinion, it asks the session's own agent, on the session's model where
+the agent still takes it and its default where not, handed the end of the transcript, on a session of its own that is never listed. Neither route spends a turn of
+the session, adds to its transcript or waits for a turn that is running. The answer is the
+stored title, and comes once it is stored, so a client gives the request a deadline over the
+time a model takes rather than its usual one.
+
+**Who asked decides what the title replaces.**
+
+- A person's request replaces any title, and its title ranks as one the person set.
+- One marked `generated`, or carrying `hook`, is an agent's or a hook's. Its title is
+  [a generated one](#a-generated-title). Over a title a person set, the server MUST answer
+  with that title, and generates none.
+
+**A person's request beats an agent's or a hook's**, whichever was asked for or is generated
+first. While a title is generated the session may take another, and who asked decides which
+stays:
+
+- A person's request gives way only to a later title of a person's: one given, or one asked for
+  later. A title an agent or a hook gives, asks for or volunteers meanwhile MUST NOT drop it: the
+  session shows that title until the person's lands.
+- An agent's or a hook's gives way to any later title, and to a person's whenever it was asked
+  for.
+
+A server MUST drop a title that gives way, and refuse its request with reason
+`titleSuperseded`, whose `title` is the one the session has. Of two requests of a person's, or
+two of an agent's or a hook's, the later one's title therefore stays, whichever is generated
+first.
+
+**A proposal stores nothing.** On a request carrying
+`_meta["sh.uniji/sessionSetTitle"].propose: true`, the server MUST generate a title whoever
+set the session's, answer with it, and leave the session's title and any other request for one
+as they are. A client shows it to the person, and sends the one they keep as
+[a title they gave](#setting-a-sessions-title).
+
+Each refusal is `INVALID_PARAMS`, and leaves the title unchanged:
+
+| Reason | When |
+| --- | --- |
+| `sessionAsleep` | No hook answered, and no agent is bound to the session |
+| `nothingToName` | No hook answered, and the session has no message yet |
+| `titleRefused` | A hook refused or failed, named in `hook`; or the agent could not write a title. `detail` says why |
+| `titleSuperseded` | The session took a title meanwhile that this one gives way to |
+
+> **Departure.** A `session/set_title` with no `title` is Uniji's own
+> ([departures.md](./departures.md#d5)).
 
 ### The first prompt line
 
@@ -766,10 +846,10 @@ A session whose title is still the one minted at `session/new` takes the first
 non-empty line of its first prompt's text, trimmed. A line over 80 characters
 is cut to 80 with an ellipsis as the last. A volunteered title replaces it, and
 a title set through `session/set_title` replaces either and is never replaced
-by it. A prompt with no text leaves the minted title in place. Beyond this
+by it. A prompt with no text, or one a hook sent, leaves the minted title in place. Beyond this
 line, a server MUST NOT derive a title from a session's prompts, transcript or
-directory. Any other automatic titling is a caller's, through
-`session/set_title`.
+directory unless [asked to](#asking-for-a-title). Any other automatic titling is a
+caller's, through `session/set_title`.
 
 ## Closing a session
 
@@ -845,6 +925,7 @@ answer for both
 | `session/archive` | In | Type | Default | Limit |
 | --- | --- | --- | --- | --- |
 | `sessionId` | params | string | required | |
+| `_meta["sh.uniji/sessionArchive"]` | params | object | every member absent | [A guarded archive](#a-guarded-archive) |
 | (none) | result | `{}` | | |
 
 | `session/unarchive` | In | Type | Default | Limit |
@@ -892,6 +973,48 @@ agent behind it in whatever way that agent serves.
 `session/list`'s `archived` reads `archivedAt`: an archived session is listed
 under `only` and `include`, and left out of the default `exclude`
 ([Listing sessions](#listing-sessions)).
+
+### A guarded archive
+
+A server that runs a person's guards before an archive, the `PreArchive`
+hook, declares
+`capabilities.session._meta["sh.uniji/archiveForce"]`. A guard answers `allow`, `deny` or
+`continue` with a `reason`, and a failure of the guard reads as a `deny`.
+
+| `sh.uniji/sessionArchive` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `force` | params | boolean | `false` | only with `sh.uniji/archiveForce` |
+| `checking` | result | boolean | `false` | |
+
+`checking: true` says the session is not archived yet: its agent is checking first, or the
+archive waits for the running turn to end.
+
+- **`deny`** refuses the archive with `INVALID_PARAMS`, reason `archiveHeld`, `detail` the
+  guard's reason and `hook` its command. Nothing changed. A client shows `detail` and
+  offers to retry with `force`.
+- **`continue`** sends the guard's `reason` to the session's agent as a turn, framed as the
+  person's archive waiting on a check, and answers `checking: true`: the session is not
+  archived, and the agent archives it once it has checked.
+- **`force: true`** skips every guard. It never skips what removing the session's
+  worktree protects.
+- With a guard declared and a turn running, an allowed archive arms rather than
+  cancelling the turn: the session archives when the turn ends normally. With no guard
+  declared the archive cancels the turn and lands at once, as it always did. The answer
+  to an armed archive carries `checking: true`. A prompt the server's own hooks have not let
+  through yet counts as a turn: an archive that would arm waits for their answer, and arms if
+  the prompt is accepted. One that lands at once refuses the prompt.
+
+The row says which of the two it is, as its
+[`pendingArchive`](./session-state.md#pending-archive), on a server that declares
+`sh.uniji/pendingArchive`.
+
+The guard is run once, when the archive is requested, and not again when an armed archive
+fires.
+The guards run before `session/archive` is answered, one after another, so a client gives
+that request a deadline over the time they can take rather than its usual one.
+
+> **Departure.** `force` and `checking` are Uniji's own
+> ([departures.md](./departures.md#d4)).
 
 ## Resuming a session
 
@@ -973,7 +1096,7 @@ Only a server advertising `capabilities.session.options` takes it; see
 
 > **Divergence.** A server that loads an agent to answer a resume
 > starts that agent at the resume, and refuses one whose agent fails it with
-> `AGENT_UNAVAILABLE`: reason `cannotRun`, `unreachable` or `agentFailed`.
+> `AGENT_UNAVAILABLE`: reason `cannotRun`, `hooksNotLoaded`, `unreachable` or `agentFailed`.
 
 - Resuming a session already active on the connection synchronizes it again,
   as ACP has it, and changes nothing else.
@@ -1102,3 +1225,86 @@ A server that serves it:
 - MUST refuse a `mark` it does not know with `INVALID_PARAMS`, rather than
   read it as `default`.
 - MUST refuse an unknown `sessionId` with `RESOURCE_NOT_FOUND`.
+
+## Dismissing a request
+
+```json
+{"jsonrpc": "2.0", "id": 12, "method": "_sh.uniji/session/dismiss_attention",
+ "params": {"sessionId": "sess_123", "reason": "Pull request 1412 is ready to merge"}}
+```
+
+```json
+{"jsonrpc": "2.0", "id": 12, "result": {}}
+```
+
+| `_sh.uniji/session/dismiss_attention` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | |
+| `reason` | params | string | required | the row's `needsUser` |
+| (none) | result | `{}` | | |
+
+`_sh.uniji/session/dismiss_attention` puts aside what an agent asked of a person: the
+row's `needsUser` and the `attention` beside it
+([session-state.md](./session-state.md#background-and-unread)), for every client. It
+stops nothing: background work keeps running, and a review stays open.
+
+A server serves it when `capabilities.session._meta` carries `sh.uniji/attention`
+([initialization.md](./initialization.md#capabilities)), and MUST otherwise refuse it with
+`METHOD_NOT_FOUND`. A client MUST NOT offer it on a server that does not declare it, nor
+for a row whose `attention` is absent.
+
+A server that serves it:
+
+- MUST answer `{}` and change nothing when `reason` is not that of the session's open
+  request, or it has none. A dismissal sent as the agent raises a new request then
+  leaves the new one.
+- MUST otherwise clear `needsUser` and `attention`, and publish an
+  `_sh.uniji/session/changed`. A request held in the background then shows the server's own
+  sentence again.
+- MUST show nothing and push nothing when the same `reason` is raised again, whatever its
+  details, until a person next prompts or steers the session. A message from another
+  session does not end the dismissal. A different `reason` shows, and ends it.
+- MUST keep the dismissal across a restart, when it keeps sessions across one. One that
+  cannot save it MUST refuse the call and leave the request open.
+- MUST refuse an unknown `sessionId` with `RESOURCE_NOT_FOUND`.
+
+## Keeping an armed session
+
+```json
+{"jsonrpc": "2.0", "id": 13, "method": "_sh.uniji/session/disarm_archive",
+ "params": {"sessionId": "sess_123"}}
+```
+
+```json
+{"jsonrpc": "2.0", "id": 13, "result": {}}
+```
+
+| `_sh.uniji/session/disarm_archive` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | |
+| (none) | result | `{}` | | |
+
+`_sh.uniji/session/disarm_archive` keeps a session whose row reads `pendingArchive: "armed"`
+([session-state.md](./session-state.md#pending-archive)). Its turn runs on, and the session
+stays in the list when it ends.
+
+A server serves it when `capabilities.session._meta` carries `sh.uniji/pendingArchive`
+([initialization.md](./initialization.md#capabilities)), and MUST otherwise refuse it with
+`METHOD_NOT_FOUND`. A client MUST NOT offer it on a server that does not declare it.
+
+A server that serves it:
+
+- MUST disarm an armed session, whoever armed it, leave its turn and its queued prompts as
+  they are, and publish an `_sh.uniji/session/changed` whose row carries no `pendingArchive`.
+- MUST answer `{}` and change nothing for a session that is not armed, one that is
+  `checking` included: `session/cancel` stops a check, as any turn. A disarm sent as the
+  turn ends may find the session archived already, and `session/unarchive` brings it back.
+- MUST keep the disarm across a restart, when it keeps sessions across one. One that cannot
+  save it MUST refuse the call and leave the session armed.
+- MUST refuse an unknown `sessionId` with `RESOURCE_NOT_FOUND`.
+
+The disarm is the person's. An agent that asks again to be archived arms the session again.
+
+A client offering to archive an armed session at once sends `session/archive` with `force`
+([A guarded archive](#a-guarded-archive)): the guard passed when the session armed, and is not
+asked twice.

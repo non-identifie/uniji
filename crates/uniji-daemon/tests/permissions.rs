@@ -15,10 +15,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
 use tokio::sync::broadcast;
+use uniji_daemon::asks::{AskScope, Lease, Recorded};
 use uniji_daemon::ipc::handle_request;
-use uniji_daemon::permission::{
-    AskScope, PermissionLease, RecordedPermission, RequestedPermission,
-};
+use uniji_daemon::permission::{Permission, RequestedPermission};
 use uniji_daemon::restore::restore;
 use uniji_daemon::sequence::SequencedEvent;
 use uniji_daemon::session_file::record_entry;
@@ -533,7 +532,7 @@ async fn a_client_attaching_after_the_broadcast_finds_the_request_on_open_sessio
     // Wait for the request to exist without having observed it being announced.
     let pending = tokio::time::timeout(SOON, async {
         loop {
-            let pending = state.permissions.pending_for(&session_id);
+            let pending = state.asks.permissions.pending_for(&session_id);
             if !pending.is_empty() {
                 return pending;
             }
@@ -845,7 +844,7 @@ async fn an_option_the_agent_never_offered_is_invalid_params_and_leaves_it_pendi
 
     // The request survives its own refusal — one client's typo must not strand
     // another client's prompt on something nobody can answer any more.
-    assert_eq!(state.permissions.pending_for(&session_id).len(), 1);
+    assert_eq!(state.asks.permissions.pending_for(&session_id).len(), 1);
     answer(&state, &request.permission_id, "allow")
         .await
         .expect("the request is still answerable");
@@ -1086,7 +1085,7 @@ async fn a_dismissed_request_reaches_the_agent_cancelled_and_the_turn_goes_on() 
         asked.outcomes().iter().map(wire).collect::<Vec<_>>(),
         [json!({"outcome": "cancelled"})]
     );
-    assert_eq!(state.permissions.pending_for(&session_id).len(), 0);
+    assert_eq!(state.asks.permissions.pending_for(&session_id).len(), 0);
 }
 
 /// An answer the registry accepted is what the entry records, even when the
@@ -1104,7 +1103,7 @@ async fn a_lease_dropped_after_an_answer_records_that_answer() {
         .transcript
         .clone();
     let allow = v2::PermissionOption::new("allow", "Allow", v2::PermissionOptionKind::AllowOnce);
-    let (params, _answer) = state.permissions.register(
+    let (params, _answer) = state.asks.permissions.register(
         None,
         session_id.clone(),
         RequestedPermission {
@@ -1131,10 +1130,10 @@ async fn a_lease_dropped_after_an_answer_records_that_answer() {
         EntryBody::Permission(held)
     })
     .await;
-    let lease = PermissionLease::new(
+    let lease = Lease::<Permission>::new(
         state.clone(),
         params.permission_id.clone(),
-        Some(RecordedPermission {
+        Some(Recorded {
             session_id: session_id.clone(),
             transcript: transcript.clone(),
             entry_id,
@@ -1185,7 +1184,7 @@ async fn a_dropped_lease_records_the_entry_cancelled_and_reports_the_session() {
         .expect("the session")
         .transcript
         .clone();
-    let (params, _answer) = state.permissions.register(
+    let (params, _answer) = state.asks.permissions.register(
         None,
         session_id.clone(),
         RequestedPermission {
@@ -1212,10 +1211,10 @@ async fn a_dropped_lease_records_the_entry_cancelled_and_reports_the_session() {
     })
     .await;
 
-    drop(PermissionLease::new(
+    drop(Lease::<Permission>::new(
         state.clone(),
         params.permission_id.clone(),
-        Some(RecordedPermission {
+        Some(Recorded {
             session_id: session_id.clone(),
             transcript: transcript.clone(),
             entry_id,

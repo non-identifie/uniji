@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{UserConfig, UserConfigError};
+use crate::{Handler, UserConfig, UserConfigError};
 
 /// The servers Uniji brings itself, whose names no declared server takes.
 const BUILT_IN: [&str; 2] = ["uniji", "uniji-review"];
@@ -207,6 +207,22 @@ impl UserConfig {
             .collect()
     }
 
+    /// Why a hook cannot call a tool of the server `name`.
+    fn uncallable(&self, name: &str) -> Option<String> {
+        if BUILT_IN.contains(&name) {
+            return Some(format!(
+                "`mcp-tool.server` {name:?} is built in, and a hook calls a declared server only"
+            ));
+        }
+        match self.tools.get(name) {
+            Some(tool) if tool.off => Some(format!("`mcp-tool.server` {name:?} is turned `off`")),
+            Some(tool) if tool.command.is_some() || tool.url.is_some() => None,
+            _ => Some(format!(
+                "`mcp-tool.server` {name:?} is declared by no `[tools.<name>]` table"
+            )),
+        }
+    }
+
     pub(crate) fn validate_tools(&self, path: &Path) -> Result<(), UserConfigError> {
         for (name, tool) in &self.tools {
             tool.server(name)
@@ -215,6 +231,17 @@ impl UserConfig {
                     name: name.clone(),
                     problem,
                 })?;
+        }
+        for (index, hook) in self.hooks.iter().enumerate() {
+            if let Some(Handler::McpTool(call)) = hook.handler()
+                && let Some(problem) = self.uncallable(&call.server)
+            {
+                return Err(UserConfigError::Hook {
+                    path: path.to_path_buf(),
+                    index,
+                    problem,
+                });
+            }
         }
         Ok(())
     }
@@ -445,5 +472,80 @@ mod tests {
             refused("[tools.a]\ncommand = \"/a 'b\"\n"),
             ToolServerError::Unsplittable(_)
         ));
+    }
+
+    #[test]
+    fn an_mcp_tool_goes_wherever_a_command_does() {
+        let server = "[tools.gate]\ncommand = \"/opt/gate\"\n";
+        let hook = |event: crate::HookEvent, handler: &str| {
+            parse(&format!(
+                "{server}[[hooks]]\nevent = \"{event}\"\n{handler}\n"
+            ))
+        };
+        for event in crate::HookEvent::ALL {
+            let called = hook(event, "mcp-tool = { server = \"gate\", tool = \"check\" }");
+            let run = hook(event, "command = \"b\"");
+            assert_eq!(called.is_ok(), run.is_ok(), "{event}: {called:?}");
+            let Ok(config) = called else { continue };
+            assert_eq!(
+                config.hooks[0].handler(),
+                Some(Handler::McpTool(&crate::McpTool {
+                    server: "gate".into(),
+                    tool: "check".into(),
+                }))
+            );
+        }
+    }
+
+    #[test]
+    fn an_mcp_tool_of_a_server_the_daemon_cannot_reach_refuses_the_file() {
+        for (tables, server, tool, said) in [
+            ("", "gate", "check", "declared by no"),
+            ("[tools.gate]\n", "gate", "check", "declared by no"),
+            (
+                "[tools.gate]\noff = true\n",
+                "gate",
+                "check",
+                "turned `off`",
+            ),
+            (
+                "[tools.gate]\ncommand = \"/opt/gate\"\noff = true\n",
+                "gate",
+                "check",
+                "turned `off`",
+            ),
+            ("", "uniji", "check", "is built in"),
+            (
+                "[tools.uniji-review]\n",
+                "uniji-review",
+                "get",
+                "is built in",
+            ),
+            (
+                "[tools.gate]\ncommand = \"/opt/gate\"\n",
+                "gate",
+                " ",
+                "`mcp-tool.tool` is empty",
+            ),
+        ] {
+            let err = parse(&format!(
+                "{tables}[[hooks]]\nevent = \"Stop\"\n\
+                 mcp-tool = {{ server = \"{server}\", tool = \"{tool}\" }}\n"
+            ))
+            .expect_err("refuses");
+            assert!(
+                matches!(err, UserConfigError::Hook { index: 0, .. }),
+                "{err:?}"
+            );
+            assert!(err.to_string().contains(said), "{tables}: {err}");
+        }
+        for handler in [
+            "mcp-tool = { server = \"gate\" }",
+            "mcp-tool = { server = \"gate\", tool = \"a\", command = \"/opt/gate\" }",
+        ] {
+            let source = format!("[[hooks]]\nevent = \"Stop\"\n{handler}\n");
+            let err = parse(&source).expect_err("refuses");
+            assert!(matches!(err, UserConfigError::Malformed { .. }), "{err:?}");
+        }
     }
 }

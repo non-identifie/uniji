@@ -21,7 +21,7 @@ use crate::ipc::handle_request;
 use crate::proxy::{Direction, TraceLog};
 use crate::testing::{
     CHUNKS, Gate, NewSessionLog, dies_once_runner, failing_runner, harness, logging_stub_runner,
-    named_failing_runner, stoppable_runner, stub_runner,
+    named_failing_runner, plain_stub_runner, stoppable_runner, stub_runner,
 };
 
 #[tokio::test]
@@ -107,6 +107,40 @@ async fn adopting_an_undeclared_adapter_is_refused() {
         matches!(refused, Err(AdapterError::Unknown { ref name, .. }) if name == "ghost"),
         "{refused:?}"
     );
+}
+
+fn silent(ctx: AdapterCtx) -> BoxFuture<'static, Result<()>> {
+    Box::pin(async move {
+        let _unanswered = ctx.ready;
+        std::future::pending().await
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_adopted_connection_that_never_initializes_leaves_its_slot() {
+    let (state, _events) = harness(vec![("stub".to_string(), stub(TraceLog::new(), counter()))]);
+    let refused = tokio::time::timeout(
+        Duration::from_secs(60),
+        adopt(&state, "stub", 4, vec!["a".to_string()], silent),
+    )
+    .await
+    .expect("the adoption gives up on its own");
+    assert!(
+        matches!(refused, Err(AdapterError::BringUp { ref message, .. }) if message.contains("initialize")),
+        "{refused:?}"
+    );
+    assert!(running_sender(&state, "stub").await.is_none());
+    assert!(!state.adapters.take_held("stub", 4, "a"));
+    let fresh = created(new_session(&state, Some("stub")).await);
+    assert!(fresh.starts_with("stub:5:"), "{fresh}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_first_start_is_waited_on_however_long_it_takes() {
+    let (state, _events) = harness(vec![("stub".to_string(), Arc::new(silent))]);
+    let started =
+        tokio::time::timeout(Duration::from_secs(3600), adapter_sender(&state, None)).await;
+    assert!(started.is_err(), "an hour in, the start is still waited on");
 }
 
 fn never_runner() -> AdapterRunner {
@@ -239,12 +273,7 @@ async fn the_session_list_reports_a_turn_as_running_and_idle_once_it_ends() {
     let gate = Gate::closed();
     let (state, mut events) = harness(vec![(
         "stub".to_string(),
-        stub_runner(
-            "stub-session",
-            Some(gate.clone()),
-            TraceLog::new(),
-            counter(),
-        ),
+        plain_stub_runner("stub-session", Some(gate.clone())),
     )]);
 
     let session = created(new_session(&state, None).await);
@@ -354,7 +383,7 @@ fn the_first_declared_adapter_is_the_default() {
     ])
     .expect("builds");
 
-    assert_eq!(registry.default_name(), Some("claude"));
+    assert_eq!(registry.default_name().as_deref(), Some("claude"));
     assert_eq!(registry.names(), ["claude", "codex"]);
 }
 
@@ -442,12 +471,7 @@ async fn two_adapters_run_sessions_simultaneously() {
     let (state, _events) = harness(vec![
         (
             "claude".to_string(),
-            stub_runner(
-                "stub-session",
-                Some(gate.clone()),
-                TraceLog::new(),
-                counter(),
-            ),
+            plain_stub_runner("stub-session", Some(gate.clone())),
         ),
         ("codex".to_string(), stub(TraceLog::new(), counter())),
     ]);

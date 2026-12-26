@@ -41,6 +41,15 @@ pub struct PropertyMeta {
     pub free_text_for: Option<String>,
 }
 
+/// What Uniji marks on an option of a choice property, under `sh.uniji/enumOption`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnumOptionMeta {
+    /// Markdown shown under the option, to compare it with the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+}
+
 /// ACP's `mode` on a raised elicitation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -134,6 +143,24 @@ pub fn free_text_for(property: &ElicitationPropertySchema) -> Option<&str> {
 pub fn mark_free_text_for(property: &mut StringPropertySchema, target: &str) {
     meta::update::<PropertyMeta>(&mut property.meta, key::PROPERTY, |held| {
         held.free_text_for = Some(target.to_string());
+    });
+}
+
+/// The preview a server marked on `option` in [`EnumOptionMeta`].
+#[must_use]
+pub fn option_preview(option: &EnumOption) -> Option<&str> {
+    option
+        .meta
+        .as_ref()?
+        .get(key::ENUM_OPTION)?
+        .get("preview")?
+        .as_str()
+}
+
+/// Marks `option` with `preview`, keeping every other `_meta` key it carries.
+pub fn mark_option_preview(option: &mut EnumOption, preview: &str) {
+    meta::update::<EnumOptionMeta>(&mut option.meta, key::ENUM_OPTION, |held| {
+        held.preview = Some(preview.to_string());
     });
 }
 

@@ -25,6 +25,7 @@ fn open_error(error: Error) -> OpenError {
             known: KNOWN_VERSION.to_string(),
         },
         Error::TooOld(too_old) => OpenError::TooOld(too_old),
+        Error::Cleartext(cleartext) => OpenError::Cleartext(cleartext),
         Error::Unexpected { .. } => OpenError::Failed(error.to_string()),
     }
 }

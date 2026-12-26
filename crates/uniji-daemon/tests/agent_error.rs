@@ -243,12 +243,10 @@ async fn a_failed_turn_reaches_the_hooks() {
 
     let ended = tokio::time::timeout(SOON, async {
         loop {
-            if let Lifecycle::TurnEnded {
-                session_id,
-                stop_reason,
-            } = hooks.recv().await.expect("the hook stream stays open")
+            if let Lifecycle::TurnEnded(turn) =
+                hooks.recv().await.expect("the hook stream stays open")
             {
-                return (session_id, stop_reason);
+                return (turn.envelope.session_id, turn.stop_reason);
             }
         }
     })

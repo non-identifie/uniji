@@ -239,7 +239,16 @@ pub(crate) fn watch(state: &Arc<SharedState>) {
             };
             let released = release_idle(&state, IDLE).await;
             let held = held_count(&state).await;
-            tracing::info!(held, released, "transcripts held in memory");
+            let connections = state.numbered.tx.receiver_count();
+            let (lists, rows) = state.lists_answered.take();
+            tracing::info!(
+                held,
+                released,
+                connections,
+                lists,
+                rows,
+                "transcripts held in memory"
+            );
         }
     });
 }

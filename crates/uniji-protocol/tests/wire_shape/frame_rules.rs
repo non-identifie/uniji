@@ -9,6 +9,7 @@ const MIN_PUSHES: usize = 32;
 
 /// The pushes `subscriptions.md` tables as carrying no `seq`.
 const LIVE_ONLY: &[&str] = &[
+    "push._sh.uniji-agents-changed",
     "push._sh.uniji-backend-changed",
     "push._sh.uniji-elicitation-requested",
     "push._sh.uniji-elicitation-requested.url",

@@ -11,16 +11,14 @@ use uniji_opencode::testing::FakeOpenCode;
 use uniji_protocol::envelope::error_code;
 use uniji_protocol::prompt::{PromptRequest, PromptRequestExt};
 use uniji_protocol::session::{
-    ArchiveSessionRequest, ListSessionsRequest, ListSessionsResponse, NewSessionRequest,
-    NewSessionResponse, NewWorktree, OpenSessionRequest, WorktreeKind,
+    ArchiveSessionRequest, NewSessionRequest, NewSessionResponse, NewWorktree, WorktreeKind,
 };
 use uniji_protocol::session_options::InitialSessionConfigOption;
 use uniji_protocol::session_options::SessionConfigOptionValue;
 use uniji_server::backend::Withdrawal;
 use uniji_server::features::Advertises;
-use uniji_server::snapshot::SnapshotHold;
 
-use crate::common::{TOKEN, connected, login, snapshots};
+use crate::common::{TOKEN, connected, list_all, login, open, snapshots};
 
 async fn started(hub: &Hub, params: NewSessionRequest) -> NewSessionResponse {
     let reply = hub.new_session(params).await.expect("started");
@@ -110,15 +108,7 @@ async fn a_worktree_session_reads_managed_in_its_summary() {
     app_project(&fake, Some("git"));
     let created = started(&hub, in_worktree(Some("/Users/demo/Code/app"))).await;
 
-    let listed: ListSessionsResponse = serde_json::from_value(
-        hub.list_sessions(
-            ListSessionsRequest::default()
-                .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-        )
-        .await
-        .expect("listed"),
-    )
-    .expect("sessions");
+    let listed = list_all(&hub).await;
     let checkout = listed
         .sessions
         .iter()
@@ -136,15 +126,7 @@ async fn a_worktree_session_reads_managed_in_its_summary() {
 }
 
 async fn checkout_of(hub: &Hub, id: &str) -> Option<uniji_protocol::session::Checkout> {
-    let listed: ListSessionsResponse = serde_json::from_value(
-        hub.list_sessions(
-            ListSessionsRequest::default()
-                .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-        )
-        .await
-        .expect("listed"),
-    )
-    .expect("sessions");
+    let listed = list_all(hub).await;
     listed
         .sessions
         .into_iter()
@@ -200,12 +182,7 @@ async fn a_worktree_another_live_session_shares_is_kept_until_the_last_one_is_ar
     app_project(&fake, Some("git"));
     let first = started(&hub, in_worktree(Some("/Users/demo/Code/app"))).await;
     let second = started(&hub, in_directory("/data/worktree/prj_1/wt_1")).await;
-    hub.list_sessions(
-        ListSessionsRequest::default()
-            .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-    )
-    .await
-    .expect("listed");
+    list_all(&hub).await;
 
     hub.archive(ArchiveSessionRequest::new(first.session_id.clone()))
         .await
@@ -409,15 +386,7 @@ async fn the_new_session_is_listed_opened_and_takes_a_first_prompt_without_a_rec
     let created = started(&hub, in_directory("/Users/demo/Code/app")).await;
     let id = created.session_id.to_string();
 
-    let listed: ListSessionsResponse = serde_json::from_value(
-        hub.list_sessions(
-            ListSessionsRequest::default()
-                .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-        )
-        .await
-        .expect("listed"),
-    )
-    .expect("sessions");
+    let listed = list_all(&hub).await;
     let row = listed
         .sessions
         .iter()
@@ -428,16 +397,7 @@ async fn the_new_session_is_listed_opened_and_takes_a_first_prompt_without_a_rec
         Some(std::path::Path::new("/Users/demo/Code/app"))
     );
 
-    let opened: Value = hub
-        .open_session(
-            OpenSessionRequest {
-                session_id: id.clone(),
-                limit: None,
-            },
-            &SnapshotHold::none(),
-        )
-        .await
-        .expect("opened");
+    let opened = open(&hub, &id).await;
     assert_eq!(opened["sessionId"], id);
 
     hub.prompt(

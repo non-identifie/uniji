@@ -44,6 +44,20 @@ pub enum Unreachable {
     NoListener,
     /// Something listens and gave no usable reply.
     NoAnswer(String),
+    /// The connect failed for a reason that says nothing of the host, such as fd
+    /// exhaustion or a permission, so whether one listens is unknown.
+    CannotConnect(String),
+}
+
+fn connect_error(error: &std::io::Error) -> Unreachable {
+    let not_a_socket = error.raw_os_error() == Some(rustix::io::Errno::NOTSOCK.raw_os_error());
+    match error.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
+            Unreachable::NoListener
+        }
+        _ if not_a_socket => Unreachable::NoListener,
+        _ => Unreachable::CannotConnect(error.to_string()),
+    }
 }
 
 /// Where one host's socket and log live.
@@ -92,7 +106,18 @@ pub async fn launch_host(
         uniji_config::create_private_dir(dir)
             .with_context(|| format!("creating hosts dir {}", dir.display()))?;
     }
-    let _ = std::fs::remove_file(crate::host_ack::ack_path(&paths.socket));
+    let ack = crate::host_ack::ack_path(&paths.socket);
+    match std::fs::remove_file(&ack) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error).with_context(|| {
+                format!(
+                    "removing a previous host's acknowledgement {}",
+                    ack.display()
+                )
+            });
+        }
+        _ => {}
+    }
     let launched = Command::new(program)
         .args(["agent-host", "launch", "--socket"])
         .arg(&paths.socket)
@@ -123,13 +148,14 @@ pub async fn launch_host(
 ///
 /// # Errors
 ///
-/// [`Unreachable::NoListener`] when nothing listens on `socket`, and
+/// [`Unreachable::NoListener`] when nothing listens on `socket`,
 /// [`Unreachable::NoAnswer`] when the host does not reply to the attach within
-/// [`ATTACH_TIMEOUT`] or replies with something else.
+/// [`ATTACH_TIMEOUT`] or replies with something else, and
+/// [`Unreachable::CannotConnect`] when the connect fails for any other reason.
 pub async fn attach(socket: &Path) -> Result<(UnixStream, Attached), Unreachable> {
     let mut stream = UnixStream::connect(socket)
         .await
-        .map_err(|_| Unreachable::NoListener)?;
+        .map_err(|error| connect_error(&error))?;
     let reply = tokio::time::timeout(ATTACH_TIMEOUT, async {
         stream
             .write_all(&attach_request())
@@ -157,12 +183,13 @@ pub async fn attach(socket: &Path) -> Result<(UnixStream, Attached), Unreachable
 ///
 /// # Errors
 ///
-/// [`Unreachable::NoListener`] when the status socket has no listener, and
-/// [`Unreachable::NoAnswer`] when it gives no status within [`ATTACH_TIMEOUT`].
+/// [`Unreachable::NoListener`] when the status socket has no listener,
+/// [`Unreachable::NoAnswer`] when it gives no status within [`ATTACH_TIMEOUT`], and
+/// [`Unreachable::CannotConnect`] when the connect fails for any other reason.
 pub async fn status(socket: &Path) -> Result<HostStatus, Unreachable> {
     let mut stream = UnixStream::connect(crate::status_path(socket))
         .await
-        .map_err(|_| Unreachable::NoListener)?;
+        .map_err(|error| connect_error(&error))?;
     let line = tokio::time::timeout(ATTACH_TIMEOUT, read_reply_line(&mut stream))
         .await
         .map_err(|_| Unreachable::NoAnswer(format!("no status within {ATTACH_TIMEOUT:?}")))?
@@ -214,16 +241,26 @@ async fn read_reply_line(stream: &mut UnixStream) -> Result<Vec<u8>, String> {
 /// How long a stopped host has to exit before it is killed.
 pub const STOP_GRACE: Duration = Duration::from_secs(5);
 
-/// Ends the host at `socket` and removes its files, answering whether no host
-/// process is left behind it. The pid file is trusted only for a socket
-/// something answered on: a host on another wire version answers `attach`
-/// alone.
+/// Ends the host at `socket` and removes its files, answering whether neither the
+/// host nor its adapter is left running. The pid file is trusted only for a socket
+/// something answered on: a host on another wire version answers `attach` alone.
+/// A host `ps` cannot tell from a recycled pid is left alone, files and all.
 pub async fn stop_and_wait(socket: &Path, grace: Duration) -> bool {
+    stop_and_wait_reading(socket, grace, "ps").await
+}
+
+async fn stop_and_wait_reading(socket: &Path, grace: Duration, ps: &str) -> bool {
     let answered = status(socket).await.is_ok() || attach(socket).await.is_ok();
     let pid = match live_pid(socket) {
-        Some(pid) if answered || serves(pid, socket).await => Some(pid),
-        _ => None,
+        Some(pid) if answered => Some(pid),
+        Some(pid) => match serves(ps, pid, socket).await {
+            Some(true) => Some(pid),
+            Some(false) => None,
+            None => return false,
+        },
+        None => None,
     };
+    let mut adapters_unknown = false;
     if let Some(pid) = pid {
         signal(pid, rustix::process::Signal::TERM);
         let deadline = tokio::time::Instant::now() + grace;
@@ -231,40 +268,40 @@ pub async fn stop_and_wait(socket: &Path, grace: Duration) -> bool {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         if is_alive(pid) {
-            for adapter in children(pid).await {
-                kill_group(adapter);
+            match children(ps, pid).await {
+                Some(adapters) => adapters.into_iter().for_each(kill_group),
+                None => adapters_unknown = true,
             }
             signal(pid, rustix::process::Signal::KILL);
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
     remove_host_files(socket);
-    !pid.is_some_and(is_alive)
+    !adapters_unknown && !pid.is_some_and(is_alive)
 }
 
 /// Whether `pid` is the `uniji agent-host serve` bound to `socket`, for a
-/// host too wedged to answer, so a recycled pid is never signalled.
-async fn serves(pid: u32, socket: &Path) -> bool {
-    let Ok(output) = Command::new("ps")
+/// host too wedged to answer, so a recycled pid is never signalled; `None` when
+/// `ps` cannot run.
+async fn serves(ps: &str, pid: u32, socket: &Path) -> Option<bool> {
+    let output = Command::new(ps)
         .args(["-o", "command=", "-p", &pid.to_string()])
         .output()
         .await
-    else {
-        return false;
-    };
+        .ok()?;
     let command = String::from_utf8_lossy(&output.stdout);
-    command.contains("agent-host serve") && command.contains(&*socket.to_string_lossy())
+    Some(command.contains("agent-host serve") && command.contains(&*socket.to_string_lossy()))
 }
 
-async fn children(parent: u32) -> Vec<u32> {
-    let Ok(output) = Command::new("ps")
+/// `None` when `ps` gives no process table.
+async fn children(ps: &str, parent: u32) -> Option<Vec<u32>> {
+    let output = Command::new(ps)
         .args(["-A", "-o", "pid=,ppid="])
         .output()
         .await
-    else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&output.stdout)
+        .ok()
+        .filter(|output| output.status.success())?;
+    let children = String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace().map(str::parse::<u32>);
@@ -273,7 +310,8 @@ async fn children(parent: u32) -> Vec<u32> {
                 _ => None,
             }
         })
-        .collect()
+        .collect();
+    Some(children)
 }
 
 /// The host spawns its adapter as a process group leader, so the group is
@@ -386,6 +424,138 @@ mod tests {
 
         let (_stream, attached) = attach(&socket).await.expect("the host answers");
         assert_eq!(attached.generation, 4);
+    }
+
+    const NO_PS: &str = "/nonexistent/ps";
+
+    /// A process that outlives a TERM, reparented away so its end is reaped at once.
+    fn stubborn_process() -> u32 {
+        let output = std::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"(trap "" TERM; exec sleep 30) >/dev/null 2>&1 & echo $!"#,
+            ])
+            .output()
+            .expect("sh runs");
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .expect("a pid")
+    }
+
+    fn host_at(dir: &Path, pid: u32) -> PathBuf {
+        let socket = dir.join("stub.1.sock");
+        std::fs::write(crate::pid_path(&socket), pid.to_string()).expect("a pid file");
+        socket
+    }
+
+    fn answer_status(socket: &Path, pid: u32) {
+        let listener = tokio::net::UnixListener::bind(crate::status_path(socket)).expect("binds");
+        let status = serde_json::json!({
+            "wireVersion": 3, "adapter": "stub", "generation": 1, "command": [], "pid": pid,
+            "attached": false, "idleExitInSecs": null, "sessions": [], "turns": [], "asking": [],
+        });
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.write_all(format!("{status}\n").as_bytes()).await;
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn a_silent_host_ps_cannot_vouch_for_is_left_running_and_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid = stubborn_process();
+        let socket = host_at(dir.path(), pid);
+
+        let stopped = stop_and_wait_reading(&socket, Duration::ZERO, NO_PS).await;
+
+        let alive = is_alive(pid);
+        signal(pid, rustix::process::Signal::KILL);
+        assert!(!stopped, "reported stopped");
+        assert!(alive, "an unverified pid was signalled");
+        assert!(
+            crate::pid_path(&socket).exists(),
+            "the host's files were removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forced_stop_without_the_process_table_does_not_report_the_adapter_ended() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid = stubborn_process();
+        let socket = host_at(dir.path(), pid);
+        answer_status(&socket, pid);
+
+        let stopped = stop_and_wait_reading(&socket, Duration::from_millis(200), NO_PS).await;
+
+        signal(pid, rustix::process::Signal::KILL);
+        assert!(
+            !stopped,
+            "reported stopped with its adapter's group unknown"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_socket_refused_to_this_process_is_not_read_as_a_host_gone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("stub.1.sock");
+        let _listener = tokio::net::UnixListener::bind(&socket).expect("binds");
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o000))
+            .expect("the socket is closed to this process");
+        let attached = attach(&socket).await.map(|(_, attached)| attached);
+        assert!(
+            matches!(attached, Err(Unreachable::CannotConnect(_))),
+            "{attached:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_launch_refuses_a_previous_acknowledgement_it_cannot_remove() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = host_paths(dir.path(), "stub", 1);
+        let ack = crate::host_ack::ack_path(&paths.socket);
+        std::fs::create_dir_all(ack.join("held")).expect("an ack that is no file");
+        let error = launch_host(
+            Path::new("/nonexistent/uniji"),
+            &paths,
+            &[],
+            &[],
+            Duration::from_secs(1),
+            str::to_owned,
+        )
+        .await
+        .expect_err("the launch is refused");
+        assert!(
+            format!("{error:#}").contains("acknowledgement"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_launch_leaves_the_hosts_dir_to_its_user_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hosts = dir.path().join("hosts");
+        std::fs::create_dir(&hosts).expect("a hosts dir");
+        std::fs::set_permissions(&hosts, std::fs::Permissions::from_mode(0o755)).expect("opened");
+        let _ = launch_host(
+            Path::new("/nonexistent/uniji"),
+            &host_paths(&hosts, "stub", 1),
+            &[],
+            &[],
+            Duration::from_secs(1),
+            str::to_owned,
+        )
+        .await;
+        let mode = std::fs::metadata(&hosts)
+            .expect("kept")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]

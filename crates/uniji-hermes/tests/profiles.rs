@@ -1,7 +1,6 @@
 //! One agent per Hermes profile.
 
-use crate::common;
-use uniji_server::snapshot::SnapshotHold;
+use crate::common::{self, sent};
 
 use std::sync::Arc;
 
@@ -11,22 +10,12 @@ use uniji_hermes::Hub;
 use uniji_hermes::testing::FakeHermes;
 use uniji_protocol::envelope::RpcError;
 use uniji_protocol::prompt::PromptRequestExt;
-use uniji_protocol::session::{
-    ListSessionsRequest, ListSessionsResponse, NewSessionRequest, OpenSessionRequest,
-};
+use uniji_protocol::session::{ListSessionsRequest, ListSessionsResponse, NewSessionRequest};
 use uniji_protocol::session_options::SessionOptionsRequest;
 
 const RUNTIME: &str = "0a5e7f00";
 const CREATED: &str = "20260101_060000_ee52b0";
 const LISTED: &str = "20261108_080000_ops001";
-
-fn requested(fake: &FakeHermes, method: &str) -> Vec<Value> {
-    fake.requests()
-        .into_iter()
-        .filter(|request| request["method"] == method)
-        .map(|request| request["params"].clone())
-        .collect()
-}
 
 fn roster() -> Value {
     json!({"profiles": [
@@ -77,6 +66,23 @@ fn agent_of<'a>(result: &'a ListSessionsResponse, id: &str) -> &'a str {
 }
 
 #[tokio::test]
+async fn an_unread_roster_does_not_refuse_an_agent_as_unknown() {
+    let (fake, hub) = common::connected().await;
+    fake.answer_next("profiles.list", Err((-32000, "profiles unavailable")));
+
+    let error = hub
+        .new_session(NewSessionRequest::default().with_adapter("hermes:ops".to_string()))
+        .await
+        .expect_err("refused");
+
+    assert_eq!(
+        error,
+        RpcError::agent_failed("profiles unavailable", Some("profiles unavailable"))
+    );
+    assert_eq!(sent(&fake, "session.create"), Vec::<Value>::new());
+}
+
+#[tokio::test]
 async fn each_profile_is_advertised_as_an_agent() {
     let (_fake, hub) = two_profiles().await;
 
@@ -110,11 +116,8 @@ async fn a_session_created_under_an_agent_runs_and_lists_in_its_profile() {
         .expect("created");
     let result = listed(&fake, &hub).await;
 
-    assert_eq!(
-        requested(&fake, "session.create"),
-        [json!({"profile": "ops"})]
-    );
-    let lists = requested(&fake, "session.list");
+    assert_eq!(sent(&fake, "session.create"), [json!({"profile": "ops"})]);
+    let lists = sent(&fake, "session.list");
     assert_eq!(lists[0].get("profile"), None);
     assert_eq!(lists[1]["profile"], "ops");
     assert_eq!(agent_of(&result, CREATED), "hermes:ops");
@@ -130,18 +133,10 @@ async fn a_listed_session_resumes_in_its_profile() {
         Ok(json!({"session_id": RUNTIME, "messages": [], "running": false, "info": {}})),
     );
 
-    hub.open_session(
-        OpenSessionRequest {
-            session_id: LISTED.into(),
-            limit: None,
-        },
-        &SnapshotHold::none(),
-    )
-    .await
-    .expect("opens");
+    common::open(&hub, LISTED).await.expect("opens");
 
     let _snapshots = common::snapshots().bind_to_scope();
-    assert_json_snapshot!(requested(&fake, "session.resume"));
+    assert_json_snapshot!(sent(&fake, "session.resume"));
 }
 
 #[tokio::test]
@@ -152,15 +147,7 @@ async fn a_turn_another_client_starts_reads_its_prompt_from_the_profiles_store()
         "session.resume",
         Ok(json!({"session_id": common::runtime(), "messages": [], "running": false, "info": {}})),
     );
-    hub.open_session(
-        OpenSessionRequest {
-            session_id: LISTED.into(),
-            limit: None,
-        },
-        &SnapshotHold::none(),
-    )
-    .await
-    .expect("opens");
+    common::open(&hub, LISTED).await.expect("opens");
     fake.store(vec![
         json!({"id": 9001, "role": "user", "content": "from hermex", "active": 1}),
     ]);
@@ -206,13 +193,14 @@ async fn the_bare_adapter_id_runs_in_the_default_profile() {
         .expect("created");
     let result = listed(&fake, &hub).await;
 
-    assert_eq!(requested(&fake, "session.create"), [json!({})]);
+    assert_eq!(sent(&fake, "session.create"), [json!({})]);
     assert_eq!(agent_of(&result, CREATED), "hermes");
 }
 
 #[tokio::test]
 async fn an_agent_naming_no_profile_is_refused_with_the_known_ones() {
-    let (_fake, hub) = two_profiles().await;
+    let (fake, hub) = two_profiles().await;
+    fake.answer_next("profiles.list", Ok(roster()));
 
     let error = hub
         .new_session(NewSessionRequest::default().with_adapter("hermes:nope".to_string()))
@@ -242,21 +230,13 @@ async fn a_new_sessions_catalogue_is_its_profiles() {
     .expect("previewed");
 
     let _snapshots = common::snapshots().bind_to_scope();
-    assert_json_snapshot!(requested(&fake, "model.options").last());
+    assert_json_snapshot!(sent(&fake, "model.options").last());
 }
 
 async fn opened_in_ops(fake: &FakeHermes, hub: &Hub, resumed: Value) {
     listed(fake, hub).await;
     fake.answer_next("session.resume", Ok(resumed));
-    hub.open_session(
-        OpenSessionRequest {
-            session_id: LISTED.into(),
-            limit: None,
-        },
-        &SnapshotHold::none(),
-    )
-    .await
-    .expect("opens");
+    common::open(hub, LISTED).await.expect("opens");
 }
 
 fn profiles_named(fake: &FakeHermes) -> Vec<(String, Value)> {
@@ -347,9 +327,9 @@ async fn a_relayed_runtime_keeps_its_profile_until_it_is_closed() {
     hub.archive(uniji_protocol::session::ArchiveSessionRequest::new(LISTED))
         .await
         .expect("closes");
-    let mutations: Vec<Value> = requested(&fake, "session.mutate");
+    let mutations: Vec<Value> = sent(&fake, "session.mutate");
     assert_eq!(mutations[0]["profile"], json!("ops"), "{mutations:?}");
-    let detaches: Vec<Value> = requested(&fake, "session.detach");
+    let detaches: Vec<Value> = sent(&fake, "session.detach");
     assert_eq!(detaches[0]["profile"], json!("ops"), "{detaches:?}");
 }
 
@@ -368,6 +348,6 @@ async fn a_relayed_session_refused_for_its_directory_is_detached_in_its_profile(
     .await
     .expect_err("refused");
 
-    let detaches: Vec<Value> = requested(&fake, "session.detach");
+    let detaches: Vec<Value> = sent(&fake, "session.detach");
     assert_eq!(detaches[0]["profile"], json!("ops"), "{detaches:?}");
 }

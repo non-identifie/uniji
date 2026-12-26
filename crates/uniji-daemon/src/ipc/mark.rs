@@ -13,7 +13,7 @@ use super::dispatch::encode_result;
 use crate::session_view::publish_session_changed;
 use crate::state::SharedState;
 
-pub(super) async fn set_mark(
+pub(crate) async fn set_mark(
     params: SetMarkRequest,
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {

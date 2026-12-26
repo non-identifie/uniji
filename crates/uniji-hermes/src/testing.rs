@@ -130,6 +130,7 @@ struct Shared {
     reads: Mutex<Vec<String>>,
     listed: Mutex<Vec<Value>>,
     listing_refused: AtomicBool,
+    listing_shapeless: AtomicBool,
     down: AtomicBool,
     rows: Mutex<HashMap<String, Value>>,
     patches: Mutex<Vec<Value>>,
@@ -464,6 +465,13 @@ impl FakeHermes {
         self.shared
             .listing_refused
             .store(refused, Ordering::Release);
+    }
+
+    /// Answers every `GET /api/sessions` page `200 {}`, with no `sessions` array, while `shapeless`.
+    pub fn shapeless_list_rest(&self, shapeless: bool) {
+        self.shared
+            .listing_shapeless
+            .store(shapeless, Ordering::Release);
     }
 
     /// Installs the push plugin at `version`, or removes it: its routes then answer 404.
@@ -941,6 +949,9 @@ fn sessions(shared: &Shared, request: &Request) -> Vec<u8> {
     };
     if shared.listing_refused.load(Ordering::Acquire) {
         return http::status_response(500, "Internal Server Error");
+    }
+    if shared.listing_shapeless.load(Ordering::Acquire) {
+        return http::response(200, "OK", "application/json", b"{}");
     }
     let listed = locked(&shared.listed).clone();
     let page: Vec<Value> = listed

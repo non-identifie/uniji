@@ -206,3 +206,67 @@ async fn a_relayed_server_not_live_is_named_and_its_rows_kept() {
         "an entry the handshake did not list is ignored, and a server back live is current"
     );
 }
+
+fn reaching_capabilities() -> AgentCapabilities {
+    serde_json::from_value(json!({"_meta": {
+        "sh.uniji/backends": [
+            {"id": "daemon", "name": "Daemon", "kind": "uniji", "link": "live"},
+            {"id": "lean", "name": "Lean", "kind": "example", "link": "down"},
+            {"id": "nested", "name": "Nested", "kind": "example", "link": "live", "via": "lean"},
+        ],
+        "sh.uniji/agents": [
+            {"name": "claude", "command": "c", "available": true},
+            {"name": "lean/claude", "command": "c", "available": false, "backend": "lean"},
+            {"name": "nested/claude", "command": "c", "available": true, "backend": "nested"},
+        ],
+    }}))
+    .expect("capabilities")
+}
+
+fn on(id: &str, agent: &str) -> SessionInfo {
+    let mut row = row("idle");
+    row.id = id.to_string();
+    row.uniji.adapter = agent.to_string();
+    row
+}
+
+#[test]
+fn a_session_is_reached_through_its_agents_server_and_each_it_is_reached_via() {
+    let reaching = Reaching::of(&reaching_capabilities());
+
+    assert_eq!(reaching.servers("claude"), ["daemon"]);
+    assert_eq!(reaching.servers("lean/claude"), ["lean"]);
+    assert_eq!(reaching.servers("lean/unadvertised"), ["lean"]);
+    assert_eq!(reaching.servers("nested/claude"), ["nested", "lean"]);
+    assert_eq!(Reaching::default().servers("claude"), Vec::<String>::new());
+}
+
+#[test]
+fn a_partial_list_drops_only_what_its_whole_parts_left_out() {
+    let mut backend = opened_backend();
+    backend.initialized = Some(
+        serde_json::from_value(json!({"protocolVersion": 2,
+            "info": {"name": "uniji-daemon", "version": "0.0.0"},
+            "capabilities": reaching_capabilities()}))
+        .expect("an initialize answer decodes"),
+    );
+    backend.rows = vec![
+        on("kept", "claude"),
+        on("archived-while-away", "claude"),
+        on("on-lean", "lean/claude"),
+        on("via-lean", "nested/claude"),
+    ];
+
+    backend.listed_in_part(&[on("kept", "claude")], Some(&["lean".to_string()]));
+
+    let ids: Vec<_> = backend.rows.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(ids, ["kept", "on-lean", "via-lean"]);
+
+    backend.rows.push(on("unnamed-list", "claude"));
+    backend.listed_in_part(&[], None);
+    assert_eq!(
+        backend.rows.len(),
+        4,
+        "a list naming no part keeps every row"
+    );
+}

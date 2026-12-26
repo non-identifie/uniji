@@ -180,44 +180,15 @@ async fn a_plan_ends_a_run_that_has_no_id_to_resume() {
 /// turn's end.
 #[tokio::test]
 async fn a_turn_end_closes_a_run_that_has_no_id() {
-    let (state, _events) = harness(vec![("stub".to_string(), failing_runner())]);
-    let session_id = "stub:idless-turns";
-    let transcript = Arc::new(Transcript::held(Vec::new()));
-    let mut session = ScriptedSession::new(vec![
+    let entries = turns(vec![
         ScriptedSession::says(SessionUpdate::AgentMessageChunk(idless("first"))),
         ScriptedSession::ended(StopReason::EndTurn),
         ScriptedSession::says(SessionUpdate::AgentMessageChunk(idless("second"))),
         ScriptedSession::ended(StopReason::EndTurn),
-    ]);
+    ])
+    .await;
 
-    for prompt in ["hi", "again"] {
-        let reason = run_turn(
-            &DaemonSink {
-                session_id,
-                transcript: &transcript,
-                state: &state,
-            },
-            &mut session,
-            &[v2::ContentBlock::from(prompt)],
-            &mut no_steers(),
-            &mut OwnTurns::default(),
-            &Ungated,
-            state.shutdown.admitting(),
-        )
-        .await
-        .expect("the scripted turn runs to its end");
-        crate::turn_end::record_ending(
-            &state,
-            session_id,
-            &transcript,
-            &crate::turn_end::Ending::Stopped(reason),
-        )
-        .await;
-    }
-
-    let messages: Vec<String> = transcript
-        .lock()
-        .await
+    let messages: Vec<String> = entries
         .iter()
         .filter_map(said)
         .map(|(_, text)| text)

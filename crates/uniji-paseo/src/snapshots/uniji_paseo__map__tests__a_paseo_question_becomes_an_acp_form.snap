@@ -10,7 +10,12 @@ source: crates/uniji-paseo/src/map.rs
       {
         "const": "Postgres",
         "title": "Postgres",
-        "description": "Shared"
+        "description": "Shared",
+        "_meta": {
+          "sh.uniji/enumOption": {
+            "preview": "CREATE TABLE t ();"
+          }
+        }
       },
       {
         "const": "SQLite",

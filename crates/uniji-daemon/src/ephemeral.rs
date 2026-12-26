@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use tokio::net::UnixStream;
 use tokio::task::JoinHandle;
 
@@ -17,7 +17,7 @@ use crate::session_meta::SessionMeta;
 use crate::state::{Parts, SharedState};
 use crate::transport::{ByteLines, ByteSink};
 use uniji_adapter_host::hosted::AdapterSpawn;
-use uniji_config::DeclaredAdapter;
+use uniji_config::{DeclaredAdapter, Handler, Hook, HookEvent};
 use uniji_protocol::initialize::AdvertisedAgent;
 
 /// Beneath a device file, so no store can create anything under it.
@@ -26,14 +26,19 @@ const NOWHERE: &str = "/dev/null/uniji-ephemeral";
 /// The client's end of a connection to a core that keeps nothing on disk, and
 /// the task serving it. Dropping the client end ends the task.
 ///
+/// A session whose agent would skip the `hooks` on tool calls is refused. The hook installed in
+/// the agent runs those that are commands, so the core runs none.
+///
 /// # Errors
 ///
-/// When an adapter's name is malformed, or the socketpair cannot be made.
+/// When an adapter's name is malformed, a hook on `PreToolUse` is one only a daemon runs, or the
+/// socketpair cannot be made.
 pub fn serve_in_process(
     declared: Vec<DeclaredAdapter>,
     session_meta: SessionMeta,
     adapter_env: &AdapterEnv,
     product_version: semver::Version,
+    hooks: Vec<Hook>,
 ) -> Result<(UnixStream, JoinHandle<()>)> {
     serve_under(
         declared,
@@ -41,6 +46,7 @@ pub fn serve_in_process(
         adapter_env,
         Path::new(NOWHERE),
         product_version,
+        hooks,
     )
 }
 
@@ -50,13 +56,15 @@ pub fn serve_in_process(
 ///
 /// # Errors
 ///
-/// When an adapter's name is malformed, or the socketpair cannot be made.
+/// When an adapter's name is malformed, a hook on `PreToolUse` is one only a daemon runs, or the
+/// socketpair cannot be made.
 pub fn serve_under(
     declared: Vec<DeclaredAdapter>,
     session_meta: SessionMeta,
     adapter_env: &AdapterEnv,
     data_dir: &Path,
     product_version: semver::Version,
+    hooks: Vec<Hook>,
 ) -> Result<(UnixStream, JoinHandle<()>)> {
     let state = core(
         crate::advertised(declared),
@@ -64,6 +72,7 @@ pub fn serve_under(
         adapter_env,
         data_dir,
         product_version,
+        hooks,
     )?;
     let (client, server) = UnixStream::pair()?;
     let serving = tokio::spawn(async move {
@@ -78,23 +87,42 @@ pub fn serve_under(
     Ok((client, serving))
 }
 
+fn guard_needing_a_daemon(hooks: &[Hook]) -> Option<Handler<'_>> {
+    hooks
+        .iter()
+        .filter(|hook| hook.event == HookEvent::PreToolUse)
+        .filter_map(Hook::handler)
+        .find(|handler| !matches!(handler, Handler::Command(_)))
+}
+
 fn core(
     specs: Vec<AdvertisedAgent>,
     session_meta: SessionMeta,
     adapter_env: &AdapterEnv,
     data_dir: &Path,
     product_version: semver::Version,
+    hooks: Vec<Hook>,
 ) -> Result<Arc<SharedState>> {
+    if let Some(guard) = guard_needing_a_daemon(&hooks) {
+        bail!(
+            "the hook `{}` on `PreToolUse` runs only in a daemon, so an ephemeral run would skip \
+             it. Run without `--ephemeral`, or make it a `command`",
+            guard.spelling()
+        );
+    }
     let adapters = AdapterRegistry::new(crate::acp::command_runners(
         &specs,
         adapter_env,
         &data_dir.join("uniji.sock"),
         &AdapterSpawn::Direct,
     ))?;
+    let on_calls = hooks.into_iter().filter(|hook| hook.event.has_tool());
     let push = crate::push::Push::new(data_dir.join("push.json"), crate::push::Timings::default());
     Ok(SharedState::new(Parts {
         session_meta,
         persistence: crate::state::Persistence::Off,
+        hooks: crate::hooks::Hooks::new(on_calls.collect(), None),
+        shims: Some(Arc::new(crate::shim::Shims::of_this_process())),
         ..Parts::new(
             data_dir.join("sessions"),
             adapters,
@@ -116,6 +144,7 @@ mod tests {
             &crate::adapter_env::AdapterEnv::default(),
             data_dir,
             semver::Version::new(0, 1, 0),
+            Vec::new(),
         )
         .expect("the core starts")
     }
@@ -129,6 +158,7 @@ mod tests {
 
         let title = Record::Titled {
             title: "kept nowhere".to_owned(),
+            prompt: false,
         };
 
         assert_eq!(persist_record(&state, "stub:1", title).await, None);

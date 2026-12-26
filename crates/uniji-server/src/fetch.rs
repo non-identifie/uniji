@@ -5,6 +5,7 @@ use std::io::Cursor;
 use image::{ImageFormat, ImageReader, Limits};
 use uniji_protocol::envelope::{RpcError, TooLarge, TooLargeOf};
 use uniji_protocol::file::PreviewSize;
+use uniji_protocol::file_link::{FileLink, set_blob_links};
 use uniji_protocol::prompt::BlobResourceContents;
 
 /// The widest or tallest image a preview is drawn from.
@@ -30,6 +31,26 @@ pub fn blob(
         None => (bytes, mime_type),
     };
     Ok(BlobResourceContents::new(data_encoding::BASE64.encode(&bytes), uri).mime_type(mime_type))
+}
+
+/// [`blob`], drawn off the async runtime, carrying `links`: a text file's answer.
+///
+/// # Errors
+///
+/// What [`blob`] refuses, and an internal error when the drawing task fails.
+pub async fn linked(
+    uri: &str,
+    bytes: Vec<u8>,
+    mime_type: String,
+    preview: Option<PreviewSize>,
+    links: &[FileLink],
+) -> Result<serde_json::Value, RpcError> {
+    let owned = uri.to_string();
+    let mut drawn = tokio::task::spawn_blocking(move || blob(&owned, bytes, mime_type, preview))
+        .await
+        .map_err(|error| RpcError::internal_error(error.to_string()))??;
+    set_blob_links(&mut drawn, links);
+    serde_json::to_value(drawn).map_err(|error| RpcError::internal_error(error.to_string()))
 }
 
 /// A whole fetch past the advertised `maxSize` is refused, as a preview is not.

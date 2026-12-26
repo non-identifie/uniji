@@ -15,6 +15,7 @@ pub struct Instance {
     /// The data directory before links resolve, which the supervisor job is named for.
     named: PathBuf,
     credentials_dir: PathBuf,
+    default: bool,
 }
 
 /// An instance that cannot be resolved.
@@ -54,6 +55,7 @@ impl Instance {
             credentials_dir: data_dir.clone(),
             named: data_dir.clone(),
             data_dir,
+            default: false,
         }
     }
 
@@ -83,8 +85,13 @@ impl Instance {
             let data_dir = |path: &Path| {
                 let named = std::path::absolute(path)?;
                 let resolved = resolved_through_existing(&named)?;
+                let default = default_dir()
+                    .ok()
+                    .and_then(|base| resolved_through_existing(&base).ok())
+                    .is_some_and(|base| base == resolved);
                 Ok(Self {
                     named,
+                    default,
                     ..Self::at(resolved)
                 })
             };
@@ -120,8 +127,16 @@ impl Instance {
         Ok(Self {
             data_dir: resolved(&dir)?,
             credentials_dir: resolved(&base)?,
+            default: dir == base,
             named: dir,
         })
+    }
+
+    /// Whether an unset `relay` relays a server of a kind its build relays by default: only
+    /// in the default instance, since `config.toml` is shared and `secrets.json` is not.
+    #[must_use]
+    pub fn relays_by_default(&self) -> bool {
+        self.default
     }
 
     /// The instance's data directory.
@@ -135,6 +150,28 @@ impl Instance {
     #[must_use]
     pub fn unresolved_data_dir(&self) -> &Path {
         &self.named
+    }
+
+    /// The id the instance's daemon takes in `sh.uniji/backends`, suffixed where a declared
+    /// server holds it: `host`'s first label, then the data directory's name outside the
+    /// default instance, each as `uniji server add` names a server after its address's host.
+    #[must_use]
+    pub fn daemon_id(&self, host: &str) -> String {
+        let host = id_label(host.split('.').next().unwrap_or_default());
+        let host = if host.is_empty() {
+            "uniji".to_string()
+        } else {
+            host
+        };
+        let directory = self
+            .named
+            .file_name()
+            .map(|name| id_label(&name.to_string_lossy()))
+            .filter(|name| !self.default && !name.is_empty());
+        match directory {
+            Some(directory) => format!("{host}-{directory}"),
+            None => host,
+        }
     }
 
     /// The daemon's socket.
@@ -188,6 +225,12 @@ impl Instance {
     #[must_use]
     pub fn hosts_dir(&self) -> PathBuf {
         self.data_dir.join("hosts")
+    }
+
+    /// The token each relayed server's agents present to the daemon's session tools.
+    #[must_use]
+    pub fn relay_tokens_file(&self) -> PathBuf {
+        self.data_dir.join("relay-tokens.json")
     }
 
     /// The push registration.
@@ -263,7 +306,8 @@ fn supervisor_job_of(data_dir: &Path, xdg_config_home: Option<OsString>) -> Opti
 }
 
 /// The job files `lifecycle/uniji-service` and Homebrew's `service do` write for an instance's
-/// daemon, under the supervisor this platform runs.
+/// daemon, under the supervisor this platform runs. Homebrew 7 names its job `sh.brew.uniji`,
+/// and older releases `homebrew.mxcl.uniji` (launchd) or `homebrew.uniji` (systemd).
 fn supervisor_job_files(
     home: &Path,
     instance: Option<&str>,
@@ -273,21 +317,90 @@ fn supervisor_job_files(
         None => "sh.uniji.daemon".to_owned(),
         Some(slug) => format!("sh.uniji.{slug}.daemon"),
     };
-    let (dir, extension, brew_label) = if cfg!(target_os = "macos") {
+    let (dir, extension, legacy_brew_label) = if cfg!(target_os = "macos") {
         (
             home.join("Library/LaunchAgents"),
             "plist",
             "homebrew.mxcl.uniji",
         )
     } else {
-        let config = xdg_config_home.map_or_else(|| home.join(".config"), PathBuf::from);
-        (config.join("systemd/user"), "service", "homebrew.uniji")
+        (
+            systemd_user_dir(home, xdg_config_home),
+            "service",
+            "homebrew.uniji",
+        )
     };
     let mut files = vec![dir.join(format!("{label}.{extension}"))];
     if instance.is_none() {
-        files.push(dir.join(format!("{brew_label}.{extension}")));
+        for brew_label in ["sh.brew.uniji", legacy_brew_label] {
+            files.push(dir.join(format!("{brew_label}.{extension}")));
+        }
     }
     files
+}
+
+/// The command a launchd plist or systemd unit runs, program first, or `None` when the file
+/// cannot be read or names none.
+#[must_use]
+pub fn job_command(job: &Path) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(job).ok()?;
+    let command = if job
+        .extension()
+        .is_some_and(|extension| extension == "plist")
+    {
+        plist_command(&text)
+    } else {
+        unit_command(&text)
+    };
+    Some(command).filter(|command| !command.is_empty())
+}
+
+fn plist_command(text: &str) -> Vec<String> {
+    let Some((_, after_key)) = text.split_once("<key>ProgramArguments</key>") else {
+        return Vec::new();
+    };
+    let Some((_, array)) = after_key.split_once("<array>") else {
+        return Vec::new();
+    };
+    let array = array
+        .split_once("</array>")
+        .map_or(array, |(inside, _)| inside);
+    array
+        .split("<string>")
+        .skip(1)
+        .filter_map(|entry| entry.split_once("</string>"))
+        .map(|(value, _)| xml_unescape(value))
+        .collect()
+}
+
+fn xml_unescape(value: &str) -> String {
+    value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn unit_command(text: &str) -> Vec<String> {
+    let Some(exec_start) = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("ExecStart="))
+    else {
+        return Vec::new();
+    };
+    let exec_start = exec_start.trim_start_matches(['-', '@', ':', '+', '!']);
+    shell_words::split(exec_start).unwrap_or_default()
+}
+
+/// Where systemd reads a user's units: under `$XDG_CONFIG_HOME` only when absolute, as the XDG
+/// Base Directory specification has it, so an empty one falls back to `~/.config`.
+fn systemd_user_dir(home: &Path, xdg_config_home: Option<OsString>) -> PathBuf {
+    xdg_config_home
+        .map(PathBuf::from)
+        .filter(|config| config.is_absolute())
+        .unwrap_or_else(|| home.join(".config"))
+        .join("systemd/user")
 }
 
 /// The directory every instance's data directory sits in: `.uniji` and each
@@ -376,6 +489,13 @@ fn slug(raw: &str) -> Result<Option<&str>, InstanceError> {
     Ok(Some(slug))
 }
 
+fn id_label(text: &str) -> String {
+    text.chars()
+        .map(|c| c.to_ascii_lowercase())
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,6 +516,33 @@ mod tests {
 
     fn resolved_under(home: &Path, name: Option<&str>, explicit: Option<&Path>) -> Instance {
         Instance::resolve_from(name, explicit, None, || Ok(home.join(DEFAULT_DIR_NAME))).unwrap()
+    }
+
+    #[test]
+    fn a_daemon_is_named_after_its_host_and_outside_the_default_instance_its_directory() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolved_under(home.path(), None, None).daemon_id("Laptop.example.ts.net"),
+            "laptop"
+        );
+        let elsewhere = resolved_under(home.path(), None, Some(&home.path().join("Else_where")));
+        assert_eq!(elsewhere.daemon_id("laptop"), "laptop-elsewhere");
+        assert_eq!(elsewhere.daemon_id(""), "uniji-elsewhere");
+    }
+
+    #[test]
+    fn only_the_default_instance_relays_by_default() {
+        let home = tempfile::tempdir().unwrap();
+        let default_dir = home.path().join(DEFAULT_DIR_NAME);
+        assert!(resolved_under(home.path(), None, None).relays_by_default());
+        assert!(resolved_under(home.path(), Some(""), None).relays_by_default());
+        assert!(resolved_under(home.path(), None, Some(&default_dir)).relays_by_default());
+        assert!(!resolved_under(home.path(), Some("fixtures"), None).relays_by_default());
+        assert!(
+            !resolved_under(home.path(), None, Some(&home.path().join("elsewhere")))
+                .relays_by_default()
+        );
+        assert!(!Instance::at(&default_dir).relays_by_default());
     }
 
     #[test]
@@ -614,6 +761,20 @@ mod tests {
     }
 
     #[test]
+    fn either_homebrew_job_name_supervises_the_default_instance() {
+        for brew_job in &supervisor_job_files(Path::new(""), None, None)[1..] {
+            let home = tempfile::tempdir().unwrap();
+            let job = registered(home.path(), brew_job);
+            assert_eq!(
+                Instance::at(home.path().join(".uniji")).supervisor_job_under(None),
+                Some(job),
+                "{}",
+                brew_job.display()
+            );
+        }
+    }
+
+    #[test]
     fn each_instance_reads_its_own_job() {
         let home = tempfile::tempdir().unwrap();
         let default_job = &supervisor_job_files(home.path(), None, None)[0];
@@ -756,8 +917,90 @@ mod tests {
             supervisor_job_files(Path::new("/h"), None, None),
             [
                 PathBuf::from("/h/Library/LaunchAgents/sh.uniji.daemon.plist"),
+                PathBuf::from("/h/Library/LaunchAgents/sh.brew.uniji.plist"),
                 PathBuf::from("/h/Library/LaunchAgents/homebrew.mxcl.uniji.plist"),
             ]
         );
+    }
+
+    #[test]
+    fn an_empty_or_relative_xdg_config_home_reads_units_under_the_home() {
+        for xdg in ["", "relative/config"] {
+            assert_eq!(
+                systemd_user_dir(Path::new("/h"), Some(xdg.into())),
+                PathBuf::from("/h/.config/systemd/user"),
+                "{xdg:?}"
+            );
+        }
+        assert_eq!(
+            systemd_user_dir(Path::new("/h"), Some("/x".into())),
+            PathBuf::from("/x/systemd/user")
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_systemd_job_is_the_service_script_s_unit_or_homebrew_s() {
+        assert_eq!(
+            supervisor_job_files(Path::new("/h"), None, None),
+            [
+                PathBuf::from("/h/.config/systemd/user/sh.uniji.daemon.service"),
+                PathBuf::from("/h/.config/systemd/user/sh.brew.uniji.service"),
+                PathBuf::from("/h/.config/systemd/user/homebrew.uniji.service"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_plist_job_runs_its_program_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = dir.path().join("sh.uniji.fixtures.daemon.plist");
+        std::fs::write(
+            &job,
+            "<plist><dict><key>Label</key><string>sh.uniji.fixtures.daemon</string>\n\
+             <key>ProgramArguments</key>\n<array>\n<string>/opt/bin/uniji</string>\n\
+             <string>fixtures</string><string>--listen</string>\n\
+             <string>127.0.0.1:8430&amp;x</string></array>\n\
+             <key>HOME</key><string>/h</string></dict></plist>",
+        )
+        .unwrap();
+        assert_eq!(
+            job_command(&job),
+            Some(vec![
+                "/opt/bin/uniji".into(),
+                "fixtures".into(),
+                "--listen".into(),
+                "127.0.0.1:8430&x".into()
+            ])
+        );
+    }
+
+    #[test]
+    fn a_unit_job_runs_its_exec_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = dir.path().join("sh.uniji.daemon.service");
+        std::fs::write(
+            &job,
+            "[Service]\nExecStart=\"/opt/my bin/uniji\" \"daemon\" \"--listen\" \"127.0.0.1:1\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            job_command(&job),
+            Some(vec![
+                "/opt/my bin/uniji".into(),
+                "daemon".into(),
+                "--listen".into(),
+                "127.0.0.1:1".into()
+            ])
+        );
+    }
+
+    #[test]
+    fn a_job_that_names_no_command_or_does_not_exist_reads_as_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = dir.path().join("sh.uniji.daemon.plist");
+        std::fs::write(&job, "<plist><dict></dict></plist>").unwrap();
+        assert_eq!(job_command(&job), None);
+        assert_eq!(job_command(&dir.path().join("absent.service")), None);
     }
 }

@@ -25,16 +25,21 @@
 //! ```
 
 mod adapters;
+mod agent_plugins;
 mod backends;
 mod catalog;
 pub mod config_keys;
 mod credentials;
+mod hook_input;
+mod hooks;
 mod instance;
 pub mod layers;
 mod paths;
 mod secrets;
+mod sessions;
 mod store;
 mod terminal;
+mod tool_hooks;
 mod tools;
 mod user_config;
 
@@ -42,16 +47,31 @@ pub use adapters::{
     ADAPTER_ID_SEPARATOR, AGENT_ID_RESERVED, AdapterConfigError, DeclaredAdapter, NO_ADAPTER_HINT,
     SERVER_NAME_SEPARATOR, resolve_adapters, resolve_adapters_with,
 };
+pub use agent_plugins::{AgentPlugins, PluginFolder};
 pub use backends::{BackendKind, SshServer, UnknownKind, UserBackend};
 pub use catalog::{AdapterCatalog, CatalogAdapter, CatalogError};
 pub use credentials::{Credential, CredentialStore};
-pub use instance::{Instance, InstanceError, instances_parent, is_instance_dir_name};
+pub use hook_input::{HookInput, PromptInput, RaisedEnvelope, SessionStartInput, UnreadInput};
+pub use hooks::{
+    ArchiveOrigin, DEFAULT_TIMEOUT_SECONDS, Handler, Hook, HookEnvelope, HookEvent, HookKind,
+    McpTool, OBSERVER_TIMEOUT_SECONDS, OnFailure, PostArchiveInput, PostWorktreeCreateInput,
+    PreArchiveInput, SessionTitleInput, SideChat, SideChatContext, SideChatMode, StartSource,
+    StopInput, TitleHeld, TitleSource, TreeRemoval,
+};
+pub use instance::{Instance, InstanceError, instances_parent, is_instance_dir_name, job_command};
 pub use paths::{NoDataDir, PRIVATE_DIR_MODE, config_dir, config_path, create_private_dir};
 pub use secrets::SecretStore;
+pub use sessions::Sessions;
 pub use store::StoreError;
 pub use terminal::{Glyphs, Notifications, SessionList, Terminal};
+pub use tool_hooks::{
+    FileModifyInput, FileModifyResult, FileOperation, FileReadInput, FileReadResult, McpInput,
+    MisplacedResult, ProfileContent, ShellInput, ShellResult, TextContent, ToolCall, ToolCallEnded,
+    ToolFilter, ToolHookInput, ToolProfile, UnknownTool, WebFetchInput, WebFetchResult,
+    WebSearchInput, WebSearchItem, WebSearchResult,
+};
 pub use tools::{ToolServer, ToolServerError, ToolValue, UserTool};
 pub use user_config::{
-    ClaudeAgentAcp, Files, Listener, OpenTunnel, Sessions, UserAdapter, UserConfig,
-    UserConfigError, Worktrees, parse_listener_address, renamed_key,
+    ClaudeAgentAcp, Files, Listener, OpenTunnel, UserAdapter, UserConfig, UserConfigError,
+    Worktrees, parse_listener_address, renamed_key, settled_relay,
 };

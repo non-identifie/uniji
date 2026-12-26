@@ -141,7 +141,9 @@ A client takes a read's range from its location's `line`, else line 1, to
 client MUST ignore it on another kind.
 
 A `think` call lists the steps its sub-agent has taken, in order, in
-`_meta["sh.uniji/toolCall"].steps`, one object per tool call:
+`_meta["sh.uniji/toolCall"].steps`, one object per tool call. A server MAY hold steps back
+while the sub-agent runs, to send several at once, and MUST have sent them all once the call
+ends:
 
 ```json
 {

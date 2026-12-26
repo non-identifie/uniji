@@ -167,7 +167,8 @@ async fn fork_with(
 
 fn created(hooks: &mut tokio::sync::broadcast::Receiver<Lifecycle>, session_id: &str) -> bool {
     while let Ok(hook) = hooks.try_recv() {
-        if matches!(&hook, Lifecycle::SessionCreated { session } if session.id == session_id) {
+        if matches!(&hook, Lifecycle::SessionStarted(started) if started.envelope.session_id.as_deref() == Some(session_id))
+        {
             return true;
         }
     }
@@ -186,7 +187,7 @@ async fn a_fixture_fork_is_a_new_session_holding_what_came_before_its_prompt() {
     let forked = fork(&state, &source, Some(&ids[1])).await.expect("forks");
 
     assert_ne!(forked, source);
-    assert!(created(&mut hooks, &forked), "session.created for the fork");
+    assert!(created(&mut hooks, &forked), "session.start for the fork");
     assert!(
         summary(&state, &forked).await.is_some(),
         "the fork is listed"

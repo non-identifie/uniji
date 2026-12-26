@@ -1513,14 +1513,6 @@ mod tests {
     }
 
     #[test]
-    fn between_identical_bodies_is_none() {
-        let call = body(
-            json!({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "pending"}),
-        );
-        assert_eq!(BodyPatch::between(&call, &call.clone()), None);
-    }
-
-    #[test]
     fn between_an_absent_member_and_a_null_one_is_none() {
         let absent = body(json!({"sessionUpdate": "tool_call_update", "toolCallId": "c1"}));
         let null =

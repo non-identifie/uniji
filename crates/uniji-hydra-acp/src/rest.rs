@@ -29,6 +29,8 @@ pub(crate) struct Rest {
 pub(crate) enum Refusal {
     #[error("hydra knows no such session")]
     NotFound,
+    #[error("hydra has no route for {0}")]
+    NoRoute(String),
     #[error("hydra refused the request: {0}")]
     Refused(String),
 }
@@ -126,18 +128,25 @@ impl Rest {
             .await
             .map_err(|error| anyhow!("hydra's answer to {path}: {error}"))?
             .to_bytes();
-        let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let parsed = serde_json::from_slice::<Value>(&body);
         if status == StatusCode::NOT_FOUND && path.starts_with("/v1/sessions/") {
             return Err(Refusal::NotFound.into());
         }
+        if status == StatusCode::NOT_FOUND {
+            return Err(Refusal::NoRoute(path.to_string()).into());
+        }
         if !status.is_success() {
+            let value = parsed.unwrap_or(Value::Null);
             let reason = value
                 .get("error")
                 .and_then(Value::as_str)
                 .unwrap_or_else(|| status.canonical_reason().unwrap_or("error"));
             return Err(Refusal::Refused(format!("{path} answered {status}: {reason}")).into());
         }
-        Ok(value)
+        if body.is_empty() {
+            return Ok(Value::Null);
+        }
+        parsed.with_context(|| format!("hydra's answer to {path} is not JSON"))
     }
 }
 
@@ -173,6 +182,41 @@ mod tests {
         );
         assert!(Rest::new("ws://127.0.0.1:7000/acp", "token").is_ok());
         assert!(Rest::new("wss://hydra.example.com/acp", "token").is_ok());
+    }
+
+    async fn answering(status: &'static str, body: &'static [u8]) -> Rest {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut head = [0; 1024];
+            let _ = stream.read(&mut head).await;
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(body).await;
+        });
+        Rest::new(&format!("ws://127.0.0.1:{port}/acp"), "token").expect("rest")
+    }
+
+    #[tokio::test]
+    async fn a_success_whose_body_is_not_json_is_an_error() {
+        let rest = answering("200 OK", b"<html>proxy</html>").await;
+
+        let refused = rest.get("/v1/sessions/s/history/page").await;
+
+        assert!(refused.is_err(), "{refused:?}");
+    }
+
+    #[tokio::test]
+    async fn a_success_with_no_body_reads_as_null() {
+        let rest = answering("204 No Content", b"").await;
+
+        let answered = rest.get("/v1/sessions").await.expect("answered");
+
+        assert_eq!(answered, Value::Null);
     }
 
     #[tokio::test]

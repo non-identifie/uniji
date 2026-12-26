@@ -1,8 +1,8 @@
 //! The Uniji terminal client: a full-screen shell over the Uniji protocol.
 //!
-//! [`run`] takes the terminal, reaches the instance's own daemon and the
-//! [`Backends`] the configuration file declares, and draws until the person
-//! leaves. The parts under it stand alone: a [`Shell`] is the
+//! [`run`] takes the terminal and draws until the person leaves, on the
+//! connection its caller reaches, such as [`Client::reaching`] to the
+//! instance's own daemon and the [`Backends`] the configuration file declares. The parts under it stand alone: a [`Shell`] is the
 //! state a key changes and a frame draws, [`sessions`] files what the merge
 //! reads into the sections of the session list, [`new_session`] is the picker a
 //! session's choices are made in, [`rows::Level`] is how much of each
@@ -59,12 +59,14 @@ mod landing;
 mod markdown;
 mod marks;
 pub mod new_session;
+mod option_set;
 mod page;
 mod pager;
 mod palette;
 mod panes;
 mod reading;
 mod refused;
+mod row_actions;
 pub mod rows;
 pub mod sessions;
 mod shell;
@@ -101,7 +103,9 @@ use uniji_protocol::session::{
     MarkReadRequest, NewSessionResponse, RewindMode, RewindRequest, SetSessionTitleRequest,
     UnarchiveSessionRequest,
 };
-use uniji_protocol::session_options::SetSessionConfigOptionRequest;
+use uniji_protocol::session_options::{
+    SetSessionConfigOptionRequest, SetSessionConfigOptionRequestExt,
+};
 
 pub use asks::Reply;
 pub use capabilities::{Capabilities, Colour, Ground};
@@ -109,6 +113,7 @@ pub use commands::{Menu, Offered};
 pub use composer::{Completion, Draft, Starting};
 pub use draw::FLOOR;
 pub use marks::Marks;
+pub use option_set::{NotSet, Unconfirmed};
 pub use palette::Palette;
 pub use shell::{NotSteered, Pane, Request, Shell};
 pub use told::{Focus, Ring};
@@ -133,7 +138,7 @@ enum Answer {
     Cancelled(SessionKey, Result<(), String>),
     Listed(u64, Result<Vec<DirectoryEntry>, String>),
     Replied(String, Result<(), String>),
-    OptionSet(SessionKey, Result<(), String>),
+    OptionSet(SessionKey, Result<(), NotSet>),
     Rewound(SessionKey, Result<(), String>),
     Forked(SessionKey, Result<String, String>),
     Acted(&'static str, Result<(), String>),
@@ -563,7 +568,8 @@ impl Client {
                     session,
                     option,
                     value,
-                } => self.set_option(session, &option, &value),
+                    confirm,
+                } => self.set_option(session, option, value, confirm),
                 Request::Rewind {
                     session,
                     message,
@@ -688,22 +694,42 @@ impl Client {
 
     /// Sends the set of one of `session`'s options, and hands what its backend
     /// answers to the shell.
-    fn set_option(&self, session: SessionKey, option: &str, value: &str) {
+    fn set_option(
+        &self,
+        session: SessionKey,
+        option: String,
+        value: String,
+        confirm: Option<String>,
+    ) {
         let set = serde_json::from_value::<SetSessionConfigOptionRequest>(serde_json::json!({
             "sessionId": session.id, "configId": option, "type": "id", "value": value,
         }));
         let answering = self.answering.clone();
         let answered = set.map(|set| {
-            self.merge
-                .request(&session.backend, ClientRequest::SetConfigOption(set))
+            let set = ClientRequest::SetConfigOption(set.with_confirm(confirm));
+            self.merge.request(&session.backend, set)
         });
         tokio::spawn(async move {
             let answer = match answered {
-                Ok(answered) => answered
-                    .await
-                    .map(drop)
-                    .map_err(|error| format!("{error:#}")),
-                Err(error) => Err(error.to_string()),
+                Ok(answered) => answered.await.map(drop).map_err(|error| {
+                    let reason = format!("{error:#}");
+                    let confirm = error
+                        .downcast_ref::<Refusal>()
+                        .and_then(|refusal| refusal.confirm.clone());
+                    match confirm {
+                        Some(confirm) => {
+                            let asked = Unconfirmed {
+                                session: session.clone(),
+                                option,
+                                value,
+                                confirm,
+                            };
+                            NotSet::Unconfirmed(asked, reason)
+                        }
+                        None => NotSet::Refused(reason),
+                    }
+                }),
+                Err(error) => Err(NotSet::Refused(error.to_string())),
             };
             let _ = answering.send(Answer::OptionSet(session, answer));
         });
@@ -805,14 +831,13 @@ impl EndSignals {
     }
 }
 
-/// Runs the terminal client against `instance`'s daemon and `backends` until
-/// the person leaves, starting a daemon when nothing listens, and drawing and
-/// telling as `settings` asks. `keep_pin` keeps where the person places the
-/// session list for the next run.
+/// Runs the terminal client on the connection `reaching` makes until the person
+/// leaves, drawing and telling as `settings` asks. `keep_pin` keeps where the
+/// person places the session list for the next run.
 ///
-/// `reaching` connects it, once standard input and output are known to be a
+/// `reaching` is awaited once standard input and output are known to be a
 /// terminal and before that terminal is taken, so a refusal reads as a plain
-/// error. The terminal is given back on return, on an error, on a panic
+/// error; which daemon it reaches, and whether it starts one, is the caller's. The terminal is given back on return, on an error, on a panic
 /// and on a signal that ends the process.
 ///
 /// # Errors

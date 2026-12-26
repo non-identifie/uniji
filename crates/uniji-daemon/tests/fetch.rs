@@ -19,8 +19,8 @@ use uniji_protocol::{
     RpcError,
     directory::{DirectoryListing, ListDirectoryRequest},
     error_code,
-    file::FetchFileRequest,
-    prompt::{BlobResourceContents, file_uri, media_uri, upload_uri},
+    file::{FetchFileRequest, UploadFileRequest},
+    prompt::{BlobResourceContents, ContentBlock, file_uri, media_uri, upload_uri},
     request::ClientRequest,
     session::{NewSessionRequest, NewSessionResponse},
 };
@@ -90,6 +90,37 @@ impl Daemon {
         )
         .await?;
         Ok(serde_json::from_value(fetched).expect("a blob"))
+    }
+
+    /// Fetches upload `id` as a session whose prompt links it.
+    async fn fetch_upload(&self, id: &str) -> Result<BlobResourceContents, RpcError> {
+        let session_id = self.prompt_with(&upload_uri(id)).await;
+        self.fetch_as(Some(&session_id), &upload_uri(id)).await
+    }
+
+    async fn prompt_with(&self, uri: &str) -> String {
+        self.record_link(uri, |id, link| {
+            EntryBody::UserMessage(v2::UserMessage::new(format!("msg-{id}")).content(vec![link]))
+        })
+        .await
+    }
+
+    async fn upload_to(&self, session_id: &str, bytes: &[u8]) -> String {
+        let answer = handle_request(
+            ClientRequest::UploadFile(UploadFileRequest {
+                session_id: session_id.to_string(),
+                name: "a.txt".to_string(),
+                mime_type: "text/plain".to_string(),
+                data: data_encoding::BASE64.encode(bytes),
+            }),
+            &self.state,
+        )
+        .await
+        .expect("uploaded");
+        match serde_json::from_value::<ContentBlock>(answer).expect("a content block") {
+            ContentBlock::ResourceLink(link) => link.uri,
+            other => panic!("an upload answers a resource link, not {other:?}"),
+        }
     }
 
     async fn agent_says(&self, block: AcpBlock) -> AcpBlock {
@@ -165,7 +196,7 @@ async fn an_upload_is_fetched_whole() {
         .expect("kept");
 
     assert!(upload_uri(&id).starts_with("uniji://upload/"));
-    let fetched = daemon.fetch(&upload_uri(&id)).await.expect("fetched");
+    let fetched = daemon.fetch_upload(&id).await.expect("fetched");
 
     assert_eq!(bytes_of(&fetched), b"2026-10-30 trace");
     assert_eq!(
@@ -173,6 +204,43 @@ async fn an_upload_is_fetched_whole() {
         Some("text/plain")
     );
     assert_eq!(fetched.uri, upload_uri(&id));
+}
+
+#[tokio::test]
+async fn an_upload_is_fetched_only_in_a_session_that_holds_it() {
+    let daemon = Daemon::new();
+    let owner = daemon.new_session().await;
+    let stranger = daemon.new_session().await;
+    let uri = daemon.upload_to(&owner, b"2026-10-30 trace").await;
+
+    for (session_id, why) in [
+        (Some(stranger.as_str()), "another session"),
+        (None, "no session"),
+    ] {
+        let refused = daemon.fetch_as(session_id, &uri).await.expect_err(why);
+        assert_eq!(refused.code, error_code::RESOURCE_NOT_FOUND, "{why}");
+    }
+    let fetched = daemon
+        .fetch_as(Some(&owner), &uri)
+        .await
+        .expect("its owner");
+    assert_eq!(bytes_of(&fetched), b"2026-10-30 trace");
+    let fork = daemon.prompt_with(&uri).await;
+    assert!(
+        daemon.fetch_as(Some(&fork), &uri).await.is_ok(),
+        "a prompt carried it"
+    );
+    let sent_to = daemon
+        .record_link(&uri, |id, link| {
+            EntryBody::SessionMessage(
+                v2::SessionMessage::new(format!("msg-{id}")).content(vec![link]),
+            )
+        })
+        .await;
+    assert!(
+        daemon.fetch_as(Some(&sent_to), &uri).await.is_ok(),
+        "a prompt a session sent carried it"
+    );
 }
 
 #[tokio::test]
@@ -188,7 +256,7 @@ async fn an_upload_past_the_quota_is_refused() {
 
     assert_eq!(refused.kind(), std::io::ErrorKind::StorageFull);
     assert_eq!(
-        bytes_of(&daemon.fetch(&upload_uri(&first)).await.expect("kept")),
+        bytes_of(&daemon.fetch_upload(&first).await.expect("kept")),
         b"fresh!",
         "an upload inside its grace period is not swept to make room"
     );
@@ -239,7 +307,7 @@ async fn an_upload_sent_again_starts_its_grace_over() {
         .expect_err("the orphan is young again");
 
     assert_eq!(refused.kind(), std::io::ErrorKind::StorageFull);
-    assert!(daemon.fetch(&upload_uri(&id)).await.is_ok());
+    assert!(daemon.fetch_upload(&id).await.is_ok());
 }
 
 #[tokio::test]
@@ -248,11 +316,7 @@ async fn an_unreferenced_upload_is_swept_to_make_room() {
     std::fs::create_dir_all(daemon.sessions_dir()).expect("transcripts persist");
     let store = Store::uploads(daemon.sessions_dir()).with_limits(12, Duration::ZERO);
     let linked = store.keep(b"linked", "text/plain").await.expect("kept");
-    daemon
-        .record_link(&upload_uri(&linked), |id, link| {
-            EntryBody::UserMessage(v2::UserMessage::new(format!("msg-{id}")).content(vec![link]))
-        })
-        .await;
+    daemon.prompt_with(&upload_uri(&linked)).await;
     let orphan = store.keep(b"orphan", "text/plain").await.expect("kept");
 
     let kept = store
@@ -261,7 +325,7 @@ async fn an_unreferenced_upload_is_swept_to_make_room() {
         .expect("room made");
 
     assert!(
-        daemon.fetch(&upload_uri(&orphan)).await.is_err(),
+        daemon.fetch_upload(&orphan).await.is_err(),
         "no transcript links the orphan"
     );
     assert!(
@@ -272,7 +336,7 @@ async fn an_unreferenced_upload_is_swept_to_make_room() {
             .exists()
     );
     for (id, bytes) in [(&linked, b"linked"), (&kept, b"latest")] {
-        let fetched = daemon.fetch(&upload_uri(id)).await.expect("held");
+        let fetched = daemon.fetch_upload(id).await.expect("held");
         assert_eq!(bytes_of(&fetched), bytes);
     }
 }

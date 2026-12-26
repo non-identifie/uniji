@@ -2,10 +2,13 @@
 
 use serde::{Deserialize, Serialize};
 use uniji_protocol::RpcError;
+use uniji_protocol::prompt::{media_id, media_uri};
 use uniji_protocol::session::SessionInfo;
 
 /// The row's `_meta` key, beside `sh.uniji/session`.
 pub const BOT_KEY: &str = "sh.uniji/bot";
+
+const AVATAR_PREFIX: &str = "bot-avatar/";
 
 /// A persistent conversation kept for a named agent; the row's title is the bot's name.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,9 +30,30 @@ pub fn of(row: &SessionInfo) -> Option<Bot> {
     row.extension(BOT_KEY)
 }
 
-/// The refusal of a write a bot's chat does not take.
-pub fn session_is_bot(message: impl Into<String>) -> RpcError {
-    RpcError::invalid_params(message).with_member("reason", "sessionIsBot")
+/// The refusal of a write a bot's chat does not take, `action` as in "cannot be renamed".
+pub fn session_is_bot(action: &str) -> RpcError {
+    RpcError::invalid_params(format!(
+        "a bot's chat cannot be {action}: it is the bot's own"
+    ))
+    .with_member("reason", "sessionIsBot")
+}
+
+/// Clients cache an avatar by uri, so a new image needs a new `stamp`.
+#[must_use]
+pub fn avatar_uri(bot: &str, stamp: Option<&str>) -> String {
+    let uri = media_uri(&format!("{AVATAR_PREFIX}{bot}"));
+    match stamp {
+        Some(stamp) => format!("{uri}?v={stamp}"),
+        None => uri,
+    }
+}
+
+/// The bot an avatar uri names, whatever version it carries.
+#[must_use]
+pub fn avatar_bot(uri: &str) -> Option<&str> {
+    let named = media_id(uri)?.strip_prefix(AVATAR_PREFIX)?;
+    let bot = named.split_once('?').map_or(named, |(bot, _)| bot);
+    (!bot.is_empty()).then_some(bot)
 }
 
 #[cfg(test)]
@@ -48,7 +72,7 @@ mod tests {
 
     fn session() -> serde_json::Value {
         json!({
-            "agent": "hermes", "createdAt": 1, "state": "idle",
+            "agent": "agent-a", "createdAt": 1, "state": "idle",
             "lastError": null, "headline": null, "capabilities": {}, "promptCapabilities": {},
             "archivedAt": null, "usage": null, "account": null, "settings": null,
             "checkout": null, "lastPromptAt": null, "turnStartedAt": null,
@@ -86,7 +110,24 @@ mod tests {
     }
 
     #[test]
+    fn an_avatar_uri_names_its_bot_whatever_its_version() {
+        let uri = avatar_uri("marcel", Some("3f2a9c1b04de"));
+        assert_eq!(uri, "uniji://media/bot-avatar/marcel?v=3f2a9c1b04de");
+        assert_eq!(avatar_bot(&uri), Some("marcel"));
+        assert_eq!(
+            avatar_uri("marcel", None),
+            "uniji://media/bot-avatar/marcel"
+        );
+        assert_eq!(
+            avatar_bot("uniji://media/bot-avatar/marcel"),
+            Some("marcel")
+        );
+        assert_eq!(avatar_bot("uniji://media/bot-avatar/?v=1"), None);
+        assert_eq!(avatar_bot("uniji://media/m1"), None);
+    }
+
+    #[test]
     fn the_refusal_names_its_reason() {
-        assert_eq!(session_is_bot("m").reason(), Some("sessionIsBot"));
+        assert_eq!(session_is_bot("renamed").reason(), Some("sessionIsBot"));
     }
 }

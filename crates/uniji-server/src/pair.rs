@@ -18,6 +18,8 @@ use crate::serve::{REQUEST_DEADLINE, upgrade_after_head};
 pub const PAIR_PATH: &str = "/pair";
 
 const MAX_TRADE_BYTES: usize = 4096;
+/// Counted from the head's arrival; a trade body is at most [`MAX_TRADE_BYTES`].
+const TRADE_BODY_DEADLINE: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize)]
 struct Trade {
@@ -46,32 +48,39 @@ pub async fn upgrade_device<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    upgrade_device_within(stream, devices, source, REQUEST_DEADLINE).await
+    upgrade_device_within(
+        stream,
+        devices,
+        source,
+        REQUEST_DEADLINE,
+        TRADE_BODY_DEADLINE,
+    )
+    .await
 }
 
-/// The head and a trade's body share one deadline, so a peer that trickles
-/// either cannot hold a descriptor past it.
+/// The head and a trade's body each have a deadline, so a peer that trickles
+/// either cannot hold a descriptor past them.
 async fn upgrade_device_within<S>(
     mut stream: S,
     devices: &DeviceStore,
     source: IpAddr,
-    deadline: Duration,
+    head_deadline: Duration,
+    body_deadline: Duration,
 ) -> Result<Option<(WebSocketStream<Replay<S>>, DeviceId)>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let until = tokio::time::Instant::now() + deadline;
-    let stalled = || anyhow!("no complete request within {deadline:?}");
-    let Some(head) = tokio::time::timeout_at(until, http::read_head(&mut stream))
+    let stalled = |deadline: Duration| anyhow!("no complete request within {deadline:?}");
+    let Some(head) = tokio::time::timeout(head_deadline, http::read_head(&mut stream))
         .await
-        .map_err(|_| stalled())??
+        .map_err(|_| stalled(head_deadline))??
     else {
         return Ok(None);
     };
     if is_trade(&head) {
-        let read = tokio::time::timeout_at(until, read_trade(&mut stream, &head))
+        let read = tokio::time::timeout(body_deadline, read_trade(&mut stream, &head))
             .await
-            .map_err(|_| stalled())??;
+            .map_err(|_| stalled(body_deadline))??;
         // Past the deadline: a redemption cut short could still spend the code off-thread.
         let answer = match read {
             Ok(trade) => redeem(trade, devices, source).await?,
@@ -367,12 +376,17 @@ mod tests {
     }
 
     async fn dropped_at_the_deadline(request: &[u8]) {
+        let quick = Duration::from_millis(50);
+        dropped_within(request, quick, quick).await;
+    }
+
+    async fn dropped_within(request: &[u8], head: Duration, body: Duration) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let (_dir, store) = store();
         let (server, mut client) = tokio::io::duplex(16 * 1024);
         client.write_all(request).await.expect("writes");
-        let refused = upgrade_device_within(server, &store, HERE, Duration::from_millis(50)).await;
+        let refused = upgrade_device_within(server, &store, HERE, head, body).await;
         assert!(refused.is_err(), "a stalled peer was kept waiting");
         let mut rest = Vec::new();
         let closed =
@@ -395,6 +409,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_trade_body_has_a_deadline_of_its_own_shorter_than_the_heads() {
+        const { assert!(TRADE_BODY_DEADLINE.as_secs() < REQUEST_DEADLINE.as_secs()) };
+        let started = tokio::time::Instant::now();
+        dropped_within(
+            b"POST /pair HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\
+              Content-Length: 40\r\n\r\n{\"code\"",
+            Duration::from_secs(30),
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the body waited on the head's deadline"
+        );
+    }
+
+    #[tokio::test]
     async fn a_trade_read_in_time_is_answered_after_a_slow_redemption() {
         let (dir, store) = store();
         let code = store.mint_code().expect("mints");
@@ -410,7 +441,10 @@ mod tests {
             .expect("writes");
         let serving = tokio::spawn({
             let store = store.clone();
-            async move { upgrade_device_within(server, &store, HERE, Duration::from_millis(50)).await }
+            async move {
+                let quick = Duration::from_millis(50);
+                upgrade_device_within(server, &store, HERE, quick, quick).await
+            }
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
         drop(held);

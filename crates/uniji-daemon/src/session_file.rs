@@ -24,6 +24,8 @@ pub(crate) mod append;
 #[cfg(test)]
 pub(crate) mod bytes;
 pub mod held;
+mod labels;
+mod lost_write;
 mod open_turn;
 pub(crate) mod read;
 mod standing;
@@ -32,11 +34,14 @@ pub(crate) use append::write_record;
 use read::{Change, ReadRecord};
 
 pub use held::{Entries, Transcript};
+pub(crate) use labels::{record_generated, record_rename, record_title};
+use lost_write::note_lost_write;
+pub(crate) use lost_write::{keeping_writes, take_lost_write};
 pub(crate) use open_turn::{HeldEntries, hold_open_turn};
 pub(crate) use standing::{
-    record_archive_armed, record_background, record_child_report, record_closed, record_mark,
-    record_needs_user, record_unread, record_worktree_branch, record_worktree_kept,
-    record_worktree_released, record_worktree_source,
+    record_archive_armed, record_background, record_child_report, record_closed,
+    record_finish_notice, record_mark, record_needs_user, record_unread, record_worktree_branch,
+    record_worktree_kept, record_worktree_released, record_worktree_source,
 };
 
 use crate::config::SessionConfig;
@@ -296,6 +301,9 @@ pub enum Record {
         /// The label the rename set.
         #[serde(rename = "title")]
         label: String,
+        /// The person asked for the title to be generated rather than typing it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        generated: bool,
     },
     /// A title the *agent* volunteered, adopted as the session's label.
     ///
@@ -306,6 +314,9 @@ pub enum Record {
     Titled {
         /// The title the agent volunteered.
         title: String,
+        /// The title is the first prompt's line, which any agent title replaces.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        prompt: bool,
     },
     /// A title the session generated for itself, between a rename and an agent's title.
     Generated {
@@ -334,10 +345,16 @@ pub enum Record {
         mark: StoredMark,
     },
     /// What a person is awaited for, or `None` once that is over. Replay keeps
-    /// the last, and a later `archived` clears it.
+    /// the last, and a later `archived` clears its request but not its dismissal.
     NeedsUser {
         /// What the agent says a person has to do.
         reason: Option<String>,
+        /// What the agent gave to read before acting, as Markdown.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<String>,
+        /// The reason a person put aside and has not written since.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dismissed: Option<String>,
     },
     /// The earliest turn end no client has read, or `None` once one has.
     /// Replay keeps the last, and a later `archived` clears it.
@@ -358,6 +375,9 @@ pub enum Record {
     WorktreeKept {
         /// Why the worktree stays.
         reason: Option<String>,
+        /// A later sweep may find the reason gone. Written only when true.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        passes: bool,
     },
     /// The managed worktree a fork was made in, which its source owns.
     WorktreeSource(crate::worktree::SourceWorktree),
@@ -376,6 +396,12 @@ pub enum Record {
     ArchiveArmed {
         /// Whether the archive is armed.
         armed: bool,
+    },
+    /// The word the session owes its parent of how its first prompt's turn ends, or `None`
+    /// once it owes none. Replay keeps the last.
+    FinishNotice {
+        /// The notice owed.
+        owed: Option<crate::finish_notice::FinishNotice>,
     },
     /// A line written by a newer daemon than the one reading it.
     ///
@@ -443,6 +469,15 @@ impl Record {
         }
     }
 
+    pub(crate) fn needs_user(attention: &crate::attention::Attention) -> Self {
+        let request = attention.request();
+        Self::NeedsUser {
+            reason: request.map(|request| request.reason.clone()),
+            details: request.and_then(|request| request.details.clone()),
+            dismissed: attention.dismissed().map(str::to_string),
+        }
+    }
+
     pub(crate) fn configured(config: &SessionConfig) -> serde_json::Result<Self> {
         config.to_stored().map(Self::Configured)
     }
@@ -475,6 +510,7 @@ impl Record {
         "archive_armed",
         "generated",
         "child_report",
+        "finish_notice",
     ];
 }
 
@@ -667,6 +703,7 @@ pub fn replay_file(session_id: &str, contents: &str) -> Vec<Replayed> {
                 | Record::Background { .. }
                 | Record::ChildReport(_)
                 | Record::ArchiveArmed { .. }
+                | Record::FinishNotice { .. }
                 | Record::Generated { .. }
                 | Record::Unrecognized(_) => continue,
             },
@@ -801,23 +838,6 @@ pub(crate) async fn persist_entries(
     }
 }
 
-/// Persists a rename.
-///
-/// The in-memory half is the caller's: the label lives on the session entry, not
-/// in the transcript vector, so there is no transcript lock to take here. The
-/// caller holds the session-list lock across this call — see the `rename` verb for
-/// why that ordering is the point rather than an accident.
-pub(crate) async fn record_rename(state: &SharedState, session_id: &str, label: &str) {
-    let _ = persist_record(
-        state,
-        session_id,
-        Record::Renamed {
-            label: label.to_string(),
-        },
-    )
-    .await;
-}
-
 /// Persists a configuration no client hears of: one written before the session
 /// is visible, or a bind step short of its last. Lock as [`record_config`].
 pub(crate) async fn persist_config(state: &SharedState, session_id: &str, config: &SessionConfig) {
@@ -871,28 +891,6 @@ pub(crate) async fn remove_session_file(
         })
         .await;
     removed
-}
-
-pub(crate) async fn record_generated(state: &SharedState, session_id: &str, title: &str) {
-    let _ = persist_record(
-        state,
-        session_id,
-        Record::Generated {
-            title: title.to_string(),
-        },
-    )
-    .await;
-}
-
-pub(crate) async fn record_title(state: &SharedState, session_id: &str, title: &str) {
-    let _ = persist_record(
-        state,
-        session_id,
-        Record::Titled {
-            title: title.to_string(),
-        },
-    )
-    .await;
 }
 
 /// Moves the entry `entry_id` names to `next` — for a tool call progressing,
@@ -1179,14 +1177,16 @@ async fn persist(
     let open = || state.records(session_id);
     // Boxed: every caller's future would otherwise carry the append's state machine inline.
     let records = record.map(|record| vec![record]);
-    Box::pin(write_record(&log, &path, records, open, |seq| {
+    let seq = Box::pin(write_record(&log, &path, records, open, |seq| {
         match (publish, seq) {
             (Some(event), Some(seq)) => state.publish_at(event, seq),
             (Some(event), None) => state.publish(event),
             (None, _) => {}
         }
     }))
-    .await
+    .await;
+    note_lost_write(state, session_id, seq);
+    seq
 }
 
 #[cfg(test)]
@@ -1606,24 +1606,16 @@ mod tests {
         assert_eq!(round_tripped, record, "every field must survive the trip");
     }
 
-    /// Replay warns on a line whose `kind` is in [`Record::KINDS`] but fails to
-    /// decode, and only debug-logs any other kind — so a variant missing from
-    /// the list has its corrupt lines logged as a newer daemon's records.
-    fn source_worktree() -> crate::worktree::SourceWorktree {
-        crate::worktree::SourceWorktree {
-            owner: "claude:1:acp-1".to_string(),
-            worktree: crate::worktree::ManagedWorktree {
-                path: "/tmp/worktrees/x".into(),
-                branch: "uniji/x".to_string(),
-                main_checkout: "/tmp/project".into(),
-                released: false,
-                last_seen_branch: None,
-                kept: None,
-            },
-            last_seen_branch: Some("feat/x".to_string()),
+    fn kept_for_a_process() -> Record {
+        Record::WorktreeKept {
+            reason: Some("a process works in it".to_string()),
+            passes: true,
         }
     }
 
+    /// Replay warns on a line whose `kind` is in [`Record::KINDS`] but fails to
+    /// decode, and only debug-logs any other kind — so a variant missing from
+    /// the list has its corrupt lines logged as a newer daemon's records.
     #[test]
     fn known_kinds_name_every_tagged_variant() {
         use crate::config::SessionConfig;
@@ -1653,6 +1645,7 @@ mod tests {
                 Record::ArchiveArmed { .. } => 19,
                 Record::Generated { .. } => 20,
                 Record::ChildReport(_) => 21,
+                Record::FinishNotice { .. } => 22,
                 Record::Unrecognized(_) => unreachable!("not a tagged variant"),
             }
         }
@@ -1676,9 +1669,11 @@ mod tests {
             },
             Record::Renamed {
                 label: "auth work".to_string(),
+                generated: false,
             },
             Record::Titled {
                 title: "Capital of Portugal".to_string(),
+                prompt: false,
             },
             Record::configured(&SessionConfig::default()).expect("stores"),
             Record::Archived { archived_at: 1 },
@@ -1688,22 +1683,23 @@ mod tests {
             },
             Record::NeedsUser {
                 reason: Some("a merge".to_string()),
+                details: None,
+                dismissed: None,
             },
             Record::Unread { since: Some(1) },
             Record::WorktreeReleased,
             Record::WorktreeBranch {
                 branch: "feat/x".to_string(),
             },
-            Record::WorktreeKept {
-                reason: Some("a process works in it".to_string()),
-            },
-            Record::WorktreeSource(source_worktree()),
+            kept_for_a_process(),
+            Record::WorktreeSource(crate::worktree::SourceWorktree::sample()),
             Record::Background { tasks: Vec::new() },
             Record::ArchiveArmed { armed: true },
             Record::Generated {
                 title: "Fix the parser".to_string(),
             },
             Record::ChildReport(crate::air_tasks::ReportChunk::default()),
+            Record::FinishNotice { owed: None },
         ];
 
         let mut kinds: Vec<String> = samples

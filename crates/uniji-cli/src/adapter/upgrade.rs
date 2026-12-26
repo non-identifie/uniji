@@ -271,11 +271,11 @@ pub fn upgrade(ids: &[String], ctx: &AdapterContext<'_>, out: &mut impl Write) -
 fn apply(written: &[&str], ctx: &AdapterContext<'_>, out: &mut impl Write) -> Result<()> {
     let path = ctx.config_path.display();
     match (ctx.reload)() {
-        Ok(Some(changed)) => {
+        Ok(Some(reloaded)) => {
             let untaken: Vec<&str> = written
                 .iter()
                 .copied()
-                .filter(|id| !changed.iter().any(|taken| taken == id))
+                .filter(|id| !reloaded.changed.iter().any(|taken| taken == id))
                 .collect();
             if !untaken.is_empty() {
                 bail!(

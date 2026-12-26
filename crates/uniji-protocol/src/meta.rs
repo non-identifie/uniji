@@ -54,6 +54,11 @@ pub mod key {
     pub const PAGE: &str = "sh.uniji/page";
     /// In `capabilities.session._meta`: the marks `_sh.uniji/session/set_mark` takes.
     pub const MARK: &str = "sh.uniji/mark";
+    /// In `capabilities.session._meta`: the server serves `_sh.uniji/session/dismiss_attention`.
+    pub const ATTENTION: &str = "sh.uniji/attention";
+    /// In `capabilities.session._meta`: a row carries `pendingArchive`, and the server serves
+    /// `_sh.uniji/session/disarm_archive`.
+    pub const PENDING_ARCHIVE: &str = "sh.uniji/pendingArchive";
     /// On `session/options`, and in `capabilities.session._meta`: a preview
     /// takes an adapter and starting values.
     pub const SESSION_OPTIONS: &str = "sh.uniji/sessionOptions";
@@ -69,6 +74,15 @@ pub mod key {
     pub const SESSION_LIST: &str = "sh.uniji/sessionList";
     /// On `session/set_title`.
     pub const SESSION_SET_TITLE: &str = "sh.uniji/sessionSetTitle";
+    /// On `session/set_config_option`.
+    pub const SESSION_SET_CONFIG_OPTION: &str = "sh.uniji/sessionSetConfigOption";
+    /// On `session/archive`, and on its answer.
+    pub const SESSION_ARCHIVE: &str = "sh.uniji/sessionArchive";
+    /// In `capabilities.session._meta`: `session/archive` takes `force` and the server runs
+    /// the guards of `PreArchive`.
+    pub const ARCHIVE_FORCE: &str = "sh.uniji/archiveForce";
+    /// In `capabilities.session._meta`: `session/set_title` with no `title` generates one.
+    pub const GENERATE_TITLE: &str = "sh.uniji/generateTitle";
     /// On a tool call.
     pub const TOOL_CALL: &str = "sh.uniji/toolCall";
     /// On `session/prompt`.
@@ -85,6 +99,8 @@ pub mod key {
     pub const FORM: &str = "sh.uniji/form";
     /// On an elicitation's property schema.
     pub const PROPERTY: &str = "sh.uniji/property";
+    /// On an option of an elicitation's choice property, ACP's `EnumOption`.
+    pub const ENUM_OPTION: &str = "sh.uniji/enumOption";
     /// On a config option's choice.
     pub const CHOICE: &str = "sh.uniji/choice";
     /// On a session config option.
@@ -126,6 +142,10 @@ pub mod key {
         SESSION_REWIND,
         SESSION_LIST,
         SESSION_SET_TITLE,
+        SESSION_SET_CONFIG_OPTION,
+        SESSION_ARCHIVE,
+        ARCHIVE_FORCE,
+        GENERATE_TITLE,
         TOOL_CALL,
         PROMPT,
         MESSAGE,
@@ -134,6 +154,7 @@ pub mod key {
         DIFF_CHANGE,
         FORM,
         PROPERTY,
+        ENUM_OPTION,
         CHOICE,
         OPTION,
         MEDIA,
@@ -371,7 +392,7 @@ mod tests {
 
     #[test]
     fn every_key_is_uniji_and_one_camel_case_name() {
-        assert_eq!(key::ALL.len(), 41);
+        assert_eq!(key::ALL.len(), 46);
         for name in key::ALL {
             let rest = name.strip_prefix("sh.uniji/").unwrap_or_default();
             assert!(

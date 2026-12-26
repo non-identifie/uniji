@@ -1,15 +1,19 @@
 //! Removing an archived session's worktree behind a snapshot ref.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use regex::Regex;
+use uniji_client::merge::BackendId;
 
+use crate::relay_callers::Holder;
 use crate::state::SharedState;
-use crate::worktree::{Hold, ManagedWorktree, git_lines};
+use crate::worktree::{Hold, KeptTree, ManagedWorktree, git_lines};
 
 const ARCHIVE_NAMESPACE: &str = "refs/uniji/archive";
 
@@ -51,6 +55,8 @@ pub fn removal_ref(session_id: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Kept {
     OpenSession,
+    RelayedSession(BackendId),
+    RelayedUnlisted(BackendId),
     Process {
         pid: u32,
         name: Option<String>,
@@ -82,6 +88,18 @@ impl std::fmt::Display for Kept {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::OpenSession => write!(f, "another open session runs in it"),
+            Self::RelayedSession(server) => {
+                write!(
+                    f,
+                    "a session open on the relayed server {server} runs in it"
+                )
+            }
+            Self::RelayedUnlisted(server) => {
+                write!(
+                    f,
+                    "the relayed server {server} has not listed all its sessions"
+                )
+            }
             Self::Process { pid, name, agent } => {
                 write!(f, "a process works in it")?;
                 describe_process(f, *pid, name.as_deref(), agent.as_deref())
@@ -120,6 +138,31 @@ impl std::fmt::Display for Kept {
     }
 }
 
+impl Kept {
+    /// Whether a later sweep may find the reason gone, with nothing done to the tree.
+    pub(crate) fn passes(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenSession
+                | Self::RelayedSession(_)
+                | Self::RelayedUnlisted(_)
+                | Self::Process { .. }
+                | Self::IdleProcess { .. }
+                | Self::ProcessesUnreadable(_)
+                | Self::Reopened
+                | Self::ChangedAfterSnapshot
+                | Self::RecheckTimedOut
+        )
+    }
+
+    fn remembered(&self) -> KeptTree {
+        KeptTree {
+            why: self.to_string(),
+            passes: self.passes(),
+        }
+    }
+}
+
 fn describe_process(
     f: &mut std::fmt::Formatter<'_>,
     pid: u32,
@@ -149,7 +192,9 @@ pub(crate) async fn hold_off_removal() -> tokio::sync::MutexGuard<'static, ()> {
 /// one stays. Runs one at a time; a caller arriving mid-sweep waits and sweeps again.
 pub async fn sweep(state: &Arc<SharedState>) {
     let _one_at_a_time = SWEEP.lock().await;
+    state.hooks.rearm_archives(state).await;
     expire(state).await;
+    let mut lasting = HashMap::new();
     for (owner, worktree) in candidates(state).await {
         if crate::worktree::hold(&worktree, &owner).await == Hold::Released {
             crate::worktree::mark_released(state, &owner).await;
@@ -168,8 +213,13 @@ pub async fn sweep(state: &Arc<SharedState>) {
                 tracing::info!(session_id = %owner, path = %worktree.path.display(), %kept, "kept an archived session's worktree");
             }
         }
-        set_kept(state, &owner, outcome.err().map(|kept| kept.to_string())).await;
+        let kept = outcome.err().map(|kept| kept.remembered());
+        if let Some(kept) = kept.as_ref().filter(|kept| !kept.passes) {
+            lasting.insert(owner.clone(), kept.why.clone());
+        }
+        set_kept(state, &owner, kept).await;
     }
+    state.hooks.settle_archives(state, &lasting).await;
 }
 
 /// Sweeps once now and then every 10 minutes, for trees kept by something that has
@@ -222,6 +272,14 @@ fn an_open_session_runs_in(
     })
 }
 
+fn free_of_relayed_sessions(state: &SharedState, names: &[PathBuf]) -> Result<(), Kept> {
+    match crate::relay_callers::holder_of(state, names) {
+        None => Ok(()),
+        Some(Holder::Session(server)) => Err(Kept::RelayedSession(server)),
+        Some(Holder::Unlisted(server)) => Err(Kept::RelayedUnlisted(server)),
+    }
+}
+
 /// Beside the sessions directory, as [`uniji_config::Instance::hosts_dir`] places it.
 fn hosts_dir(state: &SharedState) -> PathBuf {
     state.sessions_dir.with_file_name("hosts")
@@ -240,6 +298,9 @@ async fn remove(
     if an_open_session_runs_in(&*state.sessions.lock().await, &worktree.path) {
         return Err(Kept::OpenSession);
     }
+    let mut names = vec![worktree.path.clone()];
+    names.extend(tokio::fs::canonicalize(&worktree.path).await);
+    free_of_relayed_sessions(state, &names)?;
     let archived_at = state
         .sessions
         .lock()
@@ -284,6 +345,7 @@ async fn remove(
         if an_open_session_runs_in(&sessions, &worktree.path) {
             return Err(Kept::OpenSession);
         }
+        free_of_relayed_sessions(state, &names)?;
         let still_archived_at = sessions.get(owner).and_then(|entry| entry.archived_at);
         if still_archived_at.unwrap_or_default() != archived_at {
             return Err(Kept::Reopened);
@@ -409,7 +471,8 @@ async fn keep_snapshot_of_vanished_tree(worktree: &ManagedWorktree, owner: &str,
     }
 }
 
-/// Whether a removal of `session_id`'s tree began behind the snapshot it still holds.
+/// Whether what stands of `session_id`'s tree is to be deleted: its removal began behind the
+/// snapshot it still holds, or its rebuild was never kept, with or without a snapshot.
 pub(crate) async fn removal_begun(checkout: &Path, session_id: &str) -> bool {
     let resolve = |name: String| async move {
         git_lines(
@@ -429,7 +492,8 @@ pub(crate) async fn removal_begun(checkout: &Path, session_id: &str) -> bool {
         resolve(archive_ref(session_id)).await,
     ) {
         (Some(removing), Some(snapshot)) => removing == snapshot,
-        _ => false,
+        (removing, None) => removing.is_some(),
+        (None, Some(_)) => false,
     }
 }
 
@@ -445,11 +509,7 @@ pub(crate) async fn finish_removal(
     worktree: &ManagedWorktree,
     session_id: &str,
 ) -> Result<(), String> {
-    let path = worktree.path.clone();
-    tokio::task::spawn_blocking(move || delete_tree(&path))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| format!("deleting {}: {error}", worktree.path.display()))?;
+    delete_directory(&worktree.path).await?;
     crate::worktree::unlock(worktree, session_id).await;
     let _ = git_lines(&worktree.main_checkout, &["worktree", "prune"]).await;
     forget_removal(&worktree.main_checkout, session_id).await
@@ -464,6 +524,19 @@ pub(crate) async fn forget_removal(checkout: &Path, session_id: &str) -> Result<
         .await
         .map(drop)
         .ok_or_else(|| format!("git could not delete {name}"))
+}
+
+/// Deletes a worktree's directory, whatever modes its own directories were left with.
+///
+/// # Errors
+///
+/// Why it is still there.
+pub(crate) async fn delete_directory(path: &Path) -> Result<(), String> {
+    let owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || delete_tree(&owned))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("deleting {}: {error}", path.display()))
 }
 
 fn delete_tree(path: &Path) -> std::io::Result<()> {
@@ -589,6 +662,53 @@ async fn snapshot(
 /// Creates the archive ref and the removal ref on `commit` in one ref transaction, so a
 /// restart never leaves a snapshot without the record that its removal began.
 async fn begin_removal(checkout: &Path, session_id: &str, commit: &str) -> Result<(), String> {
+    let changes = format!(
+        "create {} {commit}\ncreate {} {commit}\n",
+        archive_ref(session_id),
+        removal_ref(session_id)
+    );
+    update_refs(checkout, &changes).await
+}
+
+/// Marks a tree about to be rebuilt from `commit`, its snapshot where it has one, as one whose
+/// removal began, so a rebuild cut short before [`keep_rebuilt`] is deleted and made again.
+///
+/// # Errors
+///
+/// When git could not write the removal ref.
+pub(crate) async fn begin_rebuild(
+    checkout: &Path,
+    session_id: &str,
+    commit: &str,
+) -> Result<(), String> {
+    let change = format!("update {} {commit}\n", removal_ref(session_id));
+    update_refs(checkout, &change).await
+}
+
+/// Ends what [`begin_rebuild`] began, dropping the snapshot too once it was `applied`. For a
+/// caller holding [`hold_off_removal`].
+///
+/// # Errors
+///
+/// When either ref is no longer on `commit` or could not be deleted. Neither is then, and the
+/// tree must not be used: the next removal would delete it with no snapshot of its work.
+pub(crate) async fn keep_rebuilt(
+    checkout: &Path,
+    session_id: &str,
+    commit: &str,
+    applied: bool,
+) -> Result<(), String> {
+    let begun = format!("delete {} {commit}\n", removal_ref(session_id));
+    let changes = if applied {
+        format!("{begun}delete {} {commit}\n", archive_ref(session_id))
+    } else {
+        begun
+    };
+    update_refs(checkout, &changes).await
+}
+
+/// Runs `changes`, lines of `git update-ref --stdin`, as one transaction.
+async fn update_refs(checkout: &Path, changes: &str) -> Result<(), String> {
     use tokio::io::AsyncWriteExt as _;
     let mut child = uniji_server::repo::detached_git()
         .arg("-C")
@@ -599,14 +719,9 @@ async fn begin_removal(checkout: &Path, session_id: &str, commit: &str) -> Resul
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("running git update-ref: {error}"))?;
-    let lines = format!(
-        "create {} {commit}\ncreate {} {commit}\n",
-        archive_ref(session_id),
-        removal_ref(session_id)
-    );
     if let Some(mut stdin) = child.stdin.take() {
         stdin
-            .write_all(lines.as_bytes())
+            .write_all(changes.as_bytes())
             .await
             .map_err(|error| format!("writing to git update-ref: {error}"))?;
     }
@@ -626,9 +741,9 @@ pub(crate) async fn snapshot_of(checkout: &Path, session_id: &str) -> Option<(St
     Some((snapshot, base))
 }
 
-/// Applied once: success deletes the ref. On a `HEAD` that moved on since archiving the
-/// work is merged onto it; a `HEAD` lacking the archived commits, or a conflict, leaves
-/// the tree as rebuilt and the ref kept.
+/// Leaves the ref, which [`keep_rebuilt`] deletes once the tree is kept. On a `HEAD` that
+/// moved on since archiving the work is merged onto it; a `HEAD` lacking the archived
+/// commits, or a conflict, leaves the tree as rebuilt.
 ///
 /// # Errors
 ///
@@ -636,18 +751,15 @@ pub(crate) async fn snapshot_of(checkout: &Path, session_id: &str) -> Option<(St
 pub(crate) async fn apply_snapshot(
     tree: &Path,
     scratch: &Path,
-    session_id: &str,
-) -> Result<bool, String> {
-    let Some((snapshot, base)) = snapshot_of(tree, session_id).await else {
-        return Ok(false);
-    };
+    (snapshot, base): (&str, &str),
+) -> Result<(), String> {
     let head = git_lines(tree, &["rev-parse", "--verify", "HEAD"])
         .await
         .and_then(|lines| lines.into_iter().next())
         .ok_or_else(|| "the rebuilt tree has no HEAD".to_owned())?;
     let target = if head == base {
-        snapshot.clone()
-    } else if git_lines(tree, &["merge-base", "--is-ancestor", &base, &head])
+        snapshot.to_owned()
+    } else if git_lines(tree, &["merge-base", "--is-ancestor", base, &head])
         .await
         .is_none()
     {
@@ -658,21 +770,13 @@ pub(crate) async fn apply_snapshot(
         let merge_base = format!("--merge-base={base}");
         git_lines(
             tree,
-            &["merge-tree", "--write-tree", &merge_base, &head, &snapshot],
+            &["merge-tree", "--write-tree", &merge_base, &head, snapshot],
         )
         .await
         .and_then(|lines| lines.into_iter().next())
         .ok_or_else(|| format!("the snapshot {snapshot} conflicts with {head}"))?
     };
-    crate::checkpoint::restore(tree, scratch, &target).await?;
-    let name = archive_ref(session_id);
-    if git_lines(tree, &["update-ref", "-d", &name, &snapshot])
-        .await
-        .is_none()
-    {
-        tracing::warn!(%session_id, %name, "an applied snapshot's ref was left behind");
-    }
-    Ok(true)
+    crate::checkpoint::restore(tree, scratch, &target).await
 }
 
 /// How long a snapshot ref is kept before expiry takes it.
@@ -750,7 +854,7 @@ pub async fn expire(state: &SharedState) {
     }
 }
 
-async fn set_kept(state: &Arc<SharedState>, session_id: &str, kept: Option<String>) {
+pub(crate) async fn set_kept(state: &Arc<SharedState>, session_id: &str, kept: Option<KeptTree>) {
     {
         let mut sessions = state.sessions.lock().await;
         let Some(worktree) = sessions
@@ -827,21 +931,38 @@ async fn survey(worktree: &ManagedWorktree) -> Result<Vec<String>, Kept> {
     .await
     .ok_or_else(|| fail("ignored files"))?;
     let rebuildable = Arc::new(Rebuildable::of(tree).await);
-    let included = worktree_included(tree).await;
+    let included = crate::worktree_include::listed(tree, tree)
+        .await
+        .ok_or_else(|| fail("the files .worktreeinclude lists"))?;
+    let copied_back =
+        crate::worktree_include::copied_back(tree, &worktree.main_checkout, &included).await;
     let tree_owned = tree.to_path_buf();
     let walker = Arc::clone(&rebuildable);
     let entries = tokio::task::spawn_blocking(move || expand(&tree_owned, &ignored, &walker))
         .await
         .map_err(|error| Kept::SnapshotFailed(error.to_string()))??;
-    let mut carried = Vec::new();
-    for path in entries {
-        if rebuildable.matches(&path) || included.contains(&path) {
-            continue;
+    let mut carried: Vec<String> = entries
+        .into_iter()
+        .filter(|path| !rebuildable.matches(path) && !included.contains(OsStr::new(path)))
+        .collect();
+    // A listed file is judged by its bytes, rebuildable or not. A repository shows as `dir/`.
+    for path in included.difference(&copied_back) {
+        if !path.as_bytes().ends_with(b"/") {
+            carried.push(exact_name(path)?);
         }
-        check_size(tree, &path)?;
-        carried.push(path);
+    }
+    for path in &carried {
+        check_size(tree, path)?;
     }
     Ok(carried)
+}
+
+/// A lossy name can be another file's, so one that is not UTF-8 keeps the tree.
+fn exact_name(path: &OsStr) -> Result<String, Kept> {
+    path.to_str().map(str::to_owned).ok_or_else(|| {
+        let shown = path.to_string_lossy();
+        Kept::SnapshotFailed(format!("{shown} is not a UTF-8 name"))
+    })
 }
 
 fn check_size(tree: &Path, path: &str) -> Result<(), Kept> {
@@ -920,21 +1041,6 @@ async fn nested_worktree(worktree: &ManagedWorktree) -> Option<Option<String>> {
     Some(nested)
 }
 
-/// The ignored files `.worktreeinclude` lists: a rebuild copies them from the main
-/// checkout, so the snapshot leaves them out.
-async fn worktree_included(tree: &Path) -> HashSet<String> {
-    let include = tree.join(".worktreeinclude");
-    if !include.is_file() {
-        return HashSet::new();
-    }
-    let from = format!("--exclude-from={}", include.display());
-    nul_list(tree, &["ls-files", "-z", "-o", "-i", &from])
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect()
-}
-
 struct Rebuildable(Vec<Regex>);
 
 impl Rebuildable {
@@ -964,6 +1070,25 @@ impl Rebuildable {
 }
 
 async fn nul_list(dir: &Path, args: &[&str]) -> Option<Vec<String>> {
+    let paths = nul_paths(dir, args).await?;
+    Some(
+        paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
+    )
+}
+
+/// The NUL-terminated paths git printed, byte for byte.
+pub(crate) fn paths_in(printed: &[u8]) -> Vec<OsString> {
+    printed
+        .split(|&byte| byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| OsStr::from_bytes(path).to_owned())
+        .collect()
+}
+
+pub(crate) async fn nul_paths(dir: &Path, args: &[&str]) -> Option<Vec<OsString>> {
     let output = uniji_server::repo::detached_git()
         .arg("-C")
         .arg(dir)
@@ -975,13 +1100,7 @@ async fn nul_list(dir: &Path, args: &[&str]) -> Option<Vec<String>> {
     if !output.status.success() {
         return None;
     }
-    Some(
-        String::from_utf8_lossy(&output.stdout)
-            .split('\0')
-            .filter(|entry| !entry.is_empty())
-            .map(str::to_owned)
-            .collect(),
-    )
+    Some(paths_in(&output.stdout))
 }
 
 /// A process other than the daemon in `tree` that keeps it: one working there (it holds
@@ -1350,6 +1469,12 @@ mod tests {
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::Path;
 
+    #[test]
+    fn a_name_that_is_not_utf8_is_never_carried_under_another() {
+        let name = std::ffi::OsStr::from_bytes(b"env.\xff");
+        assert!(super::exact_name(name).is_err());
+    }
+
     #[tokio::test]
     async fn worktrees_that_cannot_be_listed_keep_the_tree() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1375,6 +1500,48 @@ mod tests {
             matches!(&surveyed, Err(super::Kept::SnapshotFailed(why)) if why.contains("the worktrees")),
             "{surveyed:?}"
         );
+    }
+
+    #[test]
+    fn a_process_or_an_open_session_passes_and_what_the_tree_holds_does_not() {
+        use super::Kept;
+        let text = String::new;
+        for kept in [
+            Kept::OpenSession,
+            Kept::RelayedSession("desk".into()),
+            Kept::RelayedUnlisted("desk".into()),
+            Kept::Process {
+                pid: 1,
+                name: None,
+                agent: None,
+            },
+            Kept::IdleProcess {
+                pid: 1,
+                name: None,
+                agent: None,
+            },
+            Kept::ProcessesUnreadable(text()),
+            Kept::Reopened,
+            Kept::ChangedAfterSnapshot,
+            Kept::RecheckTimedOut,
+        ] {
+            assert!(kept.passes(), "{kept}");
+        }
+        for kept in [
+            Kept::Submodule(text()),
+            Kept::EmbeddedRepository(text()),
+            Kept::NestedWorktree(text()),
+            Kept::PerWorktreeRef(text()),
+            Kept::OverCap {
+                path: text(),
+                bytes: 0,
+            },
+            Kept::SnapshotFailed(text()),
+            Kept::UnappliedSnapshot(text()),
+            Kept::RemovalFailed(text()),
+        ] {
+            assert!(!kept.passes(), "{kept}");
+        }
     }
 
     #[test]

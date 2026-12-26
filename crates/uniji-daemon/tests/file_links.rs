@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use agent_client_protocol::v1::schema::StopReason;
 use data_encoding::BASE64;
@@ -13,7 +14,7 @@ use uniji_daemon::restore::restore;
 use uniji_daemon::session_file::{amend_entry, append_entry, record_entry, update_entry};
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{
-    PromptLog, agent_text, end_session_turn, harness_rooted_at, prompt_stub_runner,
+    Gate, PromptLog, agent_text, end_session_turn, harness_rooted_at, prompt_stub_runner,
 };
 use uniji_protocol::entry::{EntryBody, v2};
 use uniji_protocol::{
@@ -21,9 +22,12 @@ use uniji_protocol::{
     error_code,
     file::FetchFileRequest,
     file_link::{FileLink, blob_links, location_uri, message_links},
-    prompt::{BlobResourceContents, file_uri, media_uri},
+    prompt::{BlobResourceContents, PromptRequest, PromptRequestExt, file_uri, media_uri},
     request::ClientRequest,
-    session::{NewSessionRequest, NewSessionResponse},
+    session::{
+        ListSessionsRequest, ListSessionsResponse, NewSessionRequest, NewSessionResponse,
+        SessionState,
+    },
 };
 
 type Transcript = Arc<uniji_daemon::session_file::Transcript>;
@@ -41,6 +45,10 @@ struct Daemon {
 
 impl Daemon {
     fn new() -> Self {
+        Self::holding_turns(None)
+    }
+
+    fn holding_turns(gate: Option<Gate>) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let base = std::fs::canonicalize(dir.path()).expect("canonical");
         std::fs::create_dir(base.join("root")).expect("root");
@@ -50,7 +58,7 @@ impl Daemon {
             base.join("sessions"),
             vec![(
                 "stub".to_string(),
-                prompt_stub_runner("stub", None, PromptLog::new()),
+                prompt_stub_runner("stub", gate, PromptLog::new()),
             )],
             &[base.join("root")],
         );
@@ -136,6 +144,23 @@ impl Daemon {
     async fn call(&self, session: &Session, locations: Vec<v2::ToolCallLocation>) -> EntryId {
         let body = EntryBody::ToolCallUpdate(v2::ToolCallUpdate::new("t1").locations(locations));
         record_entry(&self.state, &session.id, &session.transcript, |_| body).await
+    }
+
+    async fn status(&self, session: &Session) -> SessionState {
+        let listed = handle_request(
+            ClientRequest::ListSessions(ListSessionsRequest::default()),
+            &self.state,
+        )
+        .await
+        .expect("a session list");
+        serde_json::from_value::<ListSessionsResponse>(listed)
+            .expect("decodes")
+            .sessions
+            .into_iter()
+            .find(|listed| listed.id == session.id)
+            .expect("listed")
+            .status()
+            .clone()
     }
 
     async fn settle(&self, session: &Session) {
@@ -238,6 +263,43 @@ async fn an_absolute_path_and_a_markdown_link_link_too() {
     assert_eq!(links[1].uri, file_uri(&main));
     assert_eq!(links[1].line, Some(3));
     assert_eq!(marked(&text, &links[1]), b"the entry");
+}
+
+#[tokio::test]
+async fn a_turn_whose_message_holds_an_autolink_opening_a_bracket_ends_and_reads_idle() {
+    let gate = Gate::closed();
+    let daemon = Daemon::holding_turns(Some(gate.clone()));
+    let session = daemon.session().await;
+    handle_request(
+        ClientRequest::Prompt(PromptRequest::text(session.id.clone(), "go".to_string())),
+        &daemon.state,
+    )
+    .await
+    .expect("the prompt is accepted");
+    daemon
+        .say(&session, "<https://example.com/[id> and more](notes.md)")
+        .await;
+
+    gate.open();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while daemon.status(&session).await != SessionState::Idle {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the session reads idle");
+    let stopped: Vec<String> = session
+        .transcript
+        .lock()
+        .await
+        .iter()
+        .filter_map(|entry| match &entry.body {
+            EntryBody::TurnEnd(end) => Some(end.stop_reason.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stopped, ["end_turn"]);
 }
 
 #[tokio::test]

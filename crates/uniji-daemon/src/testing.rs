@@ -6,7 +6,7 @@
 //! line. The stubs speak real ACP through the real conductor chain — only the
 //! subprocess is gone.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -20,22 +20,21 @@ use agent_client_protocol::v1::schema::{
     CancelNotification, ClientCapabilities, CloseSessionRequest, CloseSessionResponse,
     CompleteElicitationNotification, ContentBlock, ContentChunk, CreateElicitationRequest,
     CreateElicitationResponse, CurrentModeUpdate, CursorAnchor, CursorAnchorPosition,
-    CursorCapabilities, CursorForkCapabilities, CursorMessageAnchor, CursorRewindCapabilities,
-    CursorToolCallAnchor, CursorUpdate, DeleteSessionRequest, DeleteSessionResponse, Diff,
-    ElicitationFormMode, ElicitationPropertySchema, ElicitationRequestScope, ElicitationSchema,
-    ElicitationSessionScope, ElicitationUrlMode, EnumOption, ForkSessionRequest,
-    ForkSessionResponse, Implementation, InitializeRequest, InitializeResponse,
-    IntegerPropertySchema, LoadSessionRequest, LoadSessionResponse, McpCapabilities, McpServer,
-    MessageId, Meta, MultiSelectPropertySchema, NewSessionRequest, NewSessionResponse,
-    NumberPropertySchema, OtherElicitationPropertySchema, PermissionOption, PermissionOptionKind,
-    Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, PromptCapabilities, PromptRequest,
-    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, ResumeSessionRequest,
-    ResumeSessionResponse, RewindSessionRequest, RewindSessionResponse, SessionArchiveCapabilities,
-    SessionCapabilities, SessionCloseCapabilities, SessionConfigOption,
+    CursorCapabilities, CursorForkCapabilities, CursorMessageAnchor, CursorToolCallAnchor,
+    CursorUpdate, DeleteSessionRequest, DeleteSessionResponse, Diff, ElicitationFormMode,
+    ElicitationPropertySchema, ElicitationRequestScope, ElicitationSchema, ElicitationSessionScope,
+    ElicitationUrlMode, EnumOption, ForkSessionRequest, ForkSessionResponse, Implementation,
+    InitializeRequest, InitializeResponse, IntegerPropertySchema, LoadSessionRequest,
+    LoadSessionResponse, McpCapabilities, McpServer, MessageId, Meta, MultiSelectPropertySchema,
+    NewSessionRequest, NewSessionResponse, NumberPropertySchema, OtherElicitationPropertySchema,
+    PermissionOption, PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus,
+    PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse,
+    SessionArchiveCapabilities, SessionCapabilities, SessionCloseCapabilities, SessionConfigOption,
     SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOption,
     SessionDeleteCapabilities, SessionForkCapabilities, SessionId, SessionMode, SessionModeState,
     SessionNotification, SessionOptionsCapabilities, SessionOptionsRequest, SessionOptionsResponse,
-    SessionResumeCapabilities, SessionRewound, SessionUpdate, SetSessionConfigOptionRequest,
+    SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
     SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
     StringPropertySchema, ToolCall, ToolCallContent, ToolCallId, ToolCallLocation, ToolCallStatus,
     ToolCallUpdate, ToolCallUpdateFields, ToolKind, UnarchiveSessionRequest,
@@ -50,22 +49,32 @@ use uniji_protocol::entry::{self, EntryId, v2};
 pub use crate::fork::cut_reader_packages;
 pub use crate::fork_fixture::ForkFixture;
 pub use crate::held_fixture::Held;
+pub use crate::relay_callers::ToolCaller;
 pub use crate::rewind_fixture::{FixtureRewind, RewindFixture};
 pub use crate::turn_end_fixture::HeldTurnEnd;
 pub use crate::withheld_fixture::Withheld;
 pub use forking::{ForkLog, Forked, forking_stub_runner};
+pub use hook_servers::harness_hooked_calling;
+pub use hooked::{boot_restored_shimmed, harness_running, harness_shimmed};
+pub use relay::{Altered, relay_daemons, relay_daemons_altered};
 pub use session_failure::{FailureDelivery, session_failure_stub_runner};
 pub use setup_log::{SentSetup, SetupLog};
+pub use silent_server::relay_silent;
 pub use websocket::WebSocketDaemon;
 
 mod forking;
+mod hook_servers;
+mod hooked;
+mod relay;
 mod session_failure;
 mod setup_log;
+mod silent_server;
 mod websocket;
 
 use crate::acp::run_agent_connection;
 use crate::adapter::{AdapterCtx, AdapterRegistry, AdapterRunner};
 use crate::air_tasks::{StopReply, StopRequest};
+use crate::declared_setup::DeclaredSetup;
 use crate::proxy::TraceLog;
 use crate::sequence::SequencedEvent;
 use crate::state::SharedState;
@@ -621,7 +630,7 @@ pub(crate) const CONFIG_STYLES: [(&str, &str); 2] =
 #[derive(Clone, Debug)]
 enum Declares {
     Modes(ModeLog),
-    ConfigOptions(ConfigOptionsStub),
+    ConfigOptions(Box<ConfigOptionsStub>),
 }
 
 /// One session's values for the options [`config_options_stub_runner`] declares.
@@ -633,17 +642,22 @@ struct StubSettings {
     fast: bool,
     /// Declared only by a stub built with [`ConfigOptionsStub::declaring_a_mode`].
     mode: Option<&'static str>,
+    modes: &'static [(&'static str, &'static str)],
     style: &'static str,
 }
 
 impl StubSettings {
-    fn new(models: &'static [(&'static str, &'static str)], declares_a_mode: bool) -> Self {
+    fn new(
+        models: &'static [(&'static str, &'static str)],
+        declared_modes: Option<&'static [(&'static str, &'static str)]>,
+    ) -> Self {
         Self {
             models,
             model: models[0].0,
             effort: CONFIG_EFFORTS[2].0,
             fast: false,
-            mode: declares_a_mode.then_some(CONFIG_MODES[0].0),
+            mode: declared_modes.map(|modes| modes[0].0),
+            modes: declared_modes.unwrap_or(&CONFIG_MODES),
             style: CONFIG_STYLES[0].0,
         }
     }
@@ -659,7 +673,7 @@ impl StubSettings {
     /// The uncategorised option stays last: clients are asserted against that order.
     fn options(&self) -> Vec<SessionConfigOption> {
         let mode = self.mode.map(|mode| {
-            select("mode", "Mode", mode, &CONFIG_MODES).category(SessionConfigOptionCategory::Mode)
+            select("mode", "Mode", mode, self.modes).category(SessionConfigOptionCategory::Mode)
         });
         [
             Some(
@@ -706,7 +720,7 @@ impl StubSettings {
                 }
             }
             "effort" => self.effort = pick(self.efforts())?,
-            "mode" if self.mode.is_some() => self.mode = Some(pick(&CONFIG_MODES)?),
+            "mode" if self.mode.is_some() => self.mode = Some(pick(self.modes)?),
             "style" => self.style = pick(&CONFIG_STYLES)?,
             "fast" => {
                 self.fast = value
@@ -740,7 +754,7 @@ fn select(
 #[derive(Clone, Debug)]
 pub struct ConfigOptionsStub {
     models: &'static [(&'static str, &'static str)],
-    declares_a_mode: bool,
+    modes: Option<&'static [(&'static str, &'static str)]>,
     sessions: Arc<std::sync::Mutex<HashMap<String, StubSettings>>>,
     options: Option<SessionOptionsLog>,
     /// Set whole, in place of [`StubSettings`], when a test declares its own options.
@@ -749,9 +763,12 @@ pub struct ConfigOptionsStub {
     catalogue: Option<ModelList>,
     /// A set to this value is applied and answered only once the gate opens.
     held_set: Option<(String, Gate)>,
+    /// A set to this value is answered with the options as they were.
+    ignored_set: Option<String>,
     setups: SetupLog,
     /// Each prompt's session and the options its turn ran under.
     turns: Arc<std::sync::Mutex<Vec<Turn>>>,
+    prompts: PromptLog,
 }
 
 #[derive(Clone, Debug)]
@@ -822,21 +839,36 @@ impl ConfigOptionsStub {
     pub fn declaring(models: &'static [(&'static str, &'static str)]) -> Self {
         Self {
             models,
-            declares_a_mode: false,
+            modes: None,
             sessions: Arc::default(),
             options: None,
             fixed: None,
             catalogue: None,
             held_set: None,
+            ignored_set: None,
             setups: SetupLog::default(),
             turns: Arc::default(),
+            prompts: PromptLog::new(),
         }
+    }
+
+    /// Records every prompt it is handed into `prompts`.
+    #[must_use]
+    pub fn recording_prompts(mut self, prompts: PromptLog) -> Self {
+        self.prompts = prompts;
+        self
     }
 
     /// Also declares a `mode` select, offering the fixture's two modes.
     #[must_use]
-    pub fn declaring_a_mode(mut self) -> Self {
-        self.declares_a_mode = true;
+    pub fn declaring_a_mode(self) -> Self {
+        self.declaring_modes(&CONFIG_MODES)
+    }
+
+    /// Also declares a `mode` select offering `modes`, starting at the first.
+    #[must_use]
+    pub fn declaring_modes(mut self, modes: &'static [(&'static str, &'static str)]) -> Self {
+        self.modes = Some(modes);
         self
     }
 
@@ -844,6 +876,13 @@ impl ConfigOptionsStub {
     #[must_use]
     pub fn holding_sets_to(mut self, value: &str, gate: Gate) -> Self {
         self.held_set = Some((value.to_string(), gate));
+        self
+    }
+
+    /// Answers a `session/set_config_option` to `value` without taking it.
+    #[must_use]
+    pub fn ignoring_sets_to(mut self, value: &str) -> Self {
+        self.ignored_set = Some(value.to_string());
         self
     }
 
@@ -934,7 +973,7 @@ impl ConfigOptionsStub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(session.to_string())
-            .or_insert_with(|| StubSettings::new(self.models, self.declares_a_mode))
+            .or_insert_with(|| StubSettings::new(self.models, self.modes))
             .options()
     }
 
@@ -975,7 +1014,7 @@ impl ConfigOptionsStub {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let settings = sessions
             .entry(session.to_string())
-            .or_insert_with(|| StubSettings::new(self.models, self.declares_a_mode));
+            .or_insert_with(|| StubSettings::new(self.models, self.modes));
         for option in initial {
             let _ = settings.set(&option.config_id.to_string(), &option.value);
         }
@@ -998,7 +1037,10 @@ impl ConfigOptionsStub {
         let settings = sessions
             .get_mut(session)
             .ok_or_else(|| format!("no such session {session}"))?;
-        settings.set(config_id, value)?;
+        let ignored = self.ignored_set.as_deref();
+        if ignored.is_none_or(|ignored| value.as_value_id().is_none_or(|id| &*id.0 != ignored)) {
+            settings.set(config_id, value)?;
+        }
         Ok(settings.options())
     }
 }
@@ -1044,6 +1086,7 @@ fn restate_fixed(
 pub struct PromptLog {
     capabilities: PromptCapabilities,
     prompts: Arc<std::sync::Mutex<Vec<Vec<ContentBlock>>>>,
+    endings: Arc<std::sync::Mutex<VecDeque<StopReason>>>,
 }
 
 impl Default for PromptLog {
@@ -1065,11 +1108,41 @@ impl PromptLog {
         Self::declaring(PromptCapabilities::new().embedded_context(true))
     }
 
+    /// Declares `audio` beside what the stock adapters do.
+    #[must_use]
+    pub fn hearing() -> Self {
+        Self::declaring(
+            PromptCapabilities::new()
+                .image(true)
+                .audio(true)
+                .embedded_context(true),
+        )
+    }
+
     fn declaring(capabilities: PromptCapabilities) -> Self {
         Self {
             capabilities,
             prompts: Arc::default(),
+            endings: Arc::default(),
         }
+    }
+
+    /// Ends the stub's turns on `reasons`, in order, then on `end_turn`.
+    #[must_use]
+    pub fn ending_on(self, reasons: impl IntoIterator<Item = StopReason>) -> Self {
+        self.endings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(reasons);
+        self
+    }
+
+    fn next_ending(&self) -> StopReason {
+        self.endings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or(StopReason::EndTurn)
     }
 
     /// Every prompt the stub was sent, in arrival order.
@@ -1616,6 +1689,51 @@ impl LoadLog {
     }
 }
 
+/// What a stub agent does beyond the plain one, which is the default.
+struct StubKit {
+    gate: Option<Gate>,
+    /// `Some` advertises `session/load`, `session/resume` or both. Beside `news`,
+    /// it proves where the fresh session after a refused load runs.
+    loads: Option<LoadLog>,
+    news: NewSessionLog,
+    /// A held turn asked to cancel ends as [`StopReason::Cancelled`] without
+    /// waiting for the gate, as a real agent's does.
+    cancels: CancelLog,
+    chunks: &'static [&'static str],
+    pace: Pace,
+    changes: bool,
+    declares: Option<Declares>,
+    /// Fails every turn of a live session, unlike [`failing_runner`], which
+    /// fails at bring-up.
+    prompt_error: Option<agent_client_protocol::Error>,
+    tool_output: &'static str,
+    steers: Option<SteerLog>,
+    wake: Option<Wake>,
+    prompts: PromptLog,
+    brief_for: Option<fn(&str) -> bool>,
+}
+
+impl Default for StubKit {
+    fn default() -> Self {
+        Self {
+            gate: None,
+            loads: None,
+            news: NewSessionLog::new(),
+            cancels: CancelLog::new(),
+            chunks: &CHUNKS,
+            pace: Pace::ONCE,
+            changes: false,
+            declares: None,
+            prompt_error: None,
+            tool_output: TOOL_CALL_OUTPUT,
+            steers: None,
+            wake: None,
+            prompts: PromptLog::new(),
+            brief_for: None,
+        }
+    }
+}
+
 /// An ACP agent that speaks the protocol in-process: no network, no
 /// subscription, no `npx`. It answers `initialize` and `session/new`, and for
 /// every prompt awaits `gate` before streaming [`CHUNKS`] back as agent
@@ -1629,164 +1747,11 @@ impl LoadLog {
 /// fallback path in every existing test: an adapter that cannot resume its own
 /// sessions still works, and is exercised rather than assumed.
 pub fn stub_agent(id_prefix: &'static str, gate: Option<Gate>) -> impl ConnectTo<Client> + use<> {
-    build_stub_agent(
-        id_prefix,
+    let kit = StubKit {
         gate,
-        None,
-        NewSessionLog::new(),
-        CancelLog::new(),
-        &CHUNKS,
-        Pace::ONCE,
-        false,
-        None,
-        None,
-        TOOL_CALL_OUTPUT,
-        None,
-        None,
-        PromptLog::new(),
-        None,
-    )
-}
-
-pub(crate) fn prompt_stub_agent(
-    id_prefix: &'static str,
-    gate: Option<Gate>,
-    prompts: PromptLog,
-) -> impl ConnectTo<Client> + use<> {
-    build_stub_agent(
-        id_prefix,
-        gate,
-        None,
-        NewSessionLog::new(),
-        CancelLog::new(),
-        &CHUNKS,
-        Pace::ONCE,
-        false,
-        None,
-        None,
-        TOOL_CALL_OUTPUT,
-        None,
-        None,
-        prompts,
-        None,
-    )
-}
-
-/// The same stub, advertising the steering extension and answering it as
-/// `steers` says. Its turns hold on `gate` like every other stub's, so a
-/// steer can be sent into a turn that is genuinely still running.
-pub(crate) fn steering_stub_agent(
-    id_prefix: &'static str,
-    gate: Option<Gate>,
-    steers: SteerLog,
-    prompts: PromptLog,
-) -> impl ConnectTo<Client> + use<> {
-    build_stub_agent(
-        id_prefix,
-        gate,
-        None,
-        NewSessionLog::new(),
-        CancelLog::new(),
-        &CHUNKS,
-        Pace::ONCE,
-        false,
-        None,
-        None,
-        TOOL_CALL_OUTPUT,
-        Some(steers),
-        None,
-        prompts,
-        None,
-    )
-}
-
-/// The same stub, recording the `cwd` each `session/new` carried into `news`.
-///
-/// `loads` is `Some` for the resume paths: a fallback starts a *fresh* session
-/// after a load it was refused, so proving where that one runs needs one stub
-/// that both answers `session/load` and records `session/new`.
-pub(crate) fn logging_stub_agent(
-    id_prefix: &'static str,
-    gate: Option<Gate>,
-    loads: Option<LoadLog>,
-    news: NewSessionLog,
-) -> impl ConnectTo<Client> + use<> {
-    build_stub_agent(
-        id_prefix,
-        gate,
-        loads,
-        news,
-        CancelLog::new(),
-        &CHUNKS,
-        Pace::ONCE,
-        false,
-        None,
-        None,
-        TOOL_CALL_OUTPUT,
-        None,
-        None,
-        PromptLog::new(),
-        None,
-    )
-}
-
-/// The same stub, with its cancels observable.
-///
-/// A held turn it is asked to cancel ends as [`StopReason::Cancelled`] rather
-/// than waiting for the gate — which is what a real agent does, and the only way
-/// the daemon's forward is testable end to end rather than at the wire boundary.
-pub(crate) fn cancellable_stub_agent(
-    id_prefix: &'static str,
-    gate: Option<Gate>,
-    cancels: CancelLog,
-) -> impl ConnectTo<Client> + use<> {
-    build_stub_agent(
-        id_prefix,
-        gate,
-        None,
-        NewSessionLog::new(),
-        cancels,
-        &CHUNKS,
-        Pace::ONCE,
-        false,
-        None,
-        None,
-        TOOL_CALL_OUTPUT,
-        None,
-        None,
-        PromptLog::new(),
-        None,
-    )
-}
-
-/// A stub whose sessions mint fine but whose every turn fails: `session/prompt`
-/// is answered with a JSON-RPC error carrying `message`.
-///
-/// The distinction that matters is against [`failing_runner`], which fails at
-/// *bring-up* — there, no session ever exists. Here the adapter is up, the
-/// session is bound and alive, and it is the turn that fails, which is the shape
-/// an expired credential or a provider 429 actually has.
-pub(crate) fn erroring_stub_agent(
-    id_prefix: &'static str,
-    refusal: agent_client_protocol::Error,
-) -> impl ConnectTo<Client> + use<> {
-    build_stub_agent(
-        id_prefix,
-        None,
-        None,
-        NewSessionLog::new(),
-        CancelLog::new(),
-        &CHUNKS,
-        Pace::ONCE,
-        false,
-        None,
-        Some(refusal),
-        TOOL_CALL_OUTPUT,
-        None,
-        None,
-        PromptLog::new(),
-        None,
-    )
+        ..StubKit::default()
+    };
+    build_stub_agent(id_prefix, kit)
 }
 
 fn prompt_refusal(message: &'static str) -> agent_client_protocol::Error {
@@ -1800,63 +1765,11 @@ pub fn gated_erroring_stub_runner(
     message: &'static str,
     gate: Gate,
 ) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        let gate = gate.clone();
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                build_stub_agent(
-                    id_prefix,
-                    Some(gate),
-                    None,
-                    NewSessionLog::new(),
-                    CancelLog::new(),
-                    &CHUNKS,
-                    Pace::ONCE,
-                    false,
-                    None,
-                    Some(prompt_refusal(message)),
-                    TOOL_CALL_OUTPUT,
-                    None,
-                    None,
-                    PromptLog::new(),
-                    None,
-                ),
-                TraceLog::new(),
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
+    kit_runner(id_prefix, move || StubKit {
+        gate: Some(gate.clone()),
+        prompt_error: Some(prompt_refusal(message)),
+        ..StubKit::default()
     })
-}
-
-/// A stub that advertises `loadSession` and answers `session/load`, recording
-/// what it was asked to resume into `loads`.
-pub(crate) fn loadable_stub_agent(
-    id_prefix: &'static str,
-    gate: Option<Gate>,
-    loads: LoadLog,
-) -> impl ConnectTo<Client> + use<> {
-    build_stub_agent(
-        id_prefix,
-        gate,
-        Some(loads),
-        NewSessionLog::new(),
-        CancelLog::new(),
-        &CHUNKS,
-        Pace::ONCE,
-        false,
-        None,
-        None,
-        TOOL_CALL_OUTPUT,
-        None,
-        None,
-        PromptLog::new(),
-        None,
-    )
 }
 
 /// [`MODES`], standing at the first.
@@ -1976,27 +1889,23 @@ fn raise_changes(peer: &ConnectionTo<Client>, session: SessionId, turn: u64) -> 
     clippy::too_many_lines,
     reason = "One `MatchDispatch` chain, one arm per ACP method the stub answers. Splitting it would mean threading the connection, the responder types and every captured log through helpers to save nothing: the length is the number of methods, and each arm is a handful of lines."
 )]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "One parameter per behaviour a stub can be built with, each named at its handful of call sites by the wrapper that wants it. A parameter object would move the same fields behind a struct every wrapper then has to construct, and the wrappers are the readable surface — nothing calls this directly."
-)]
-fn build_stub_agent(
-    id_prefix: &'static str,
-    gate: Option<Gate>,
-    loads: Option<LoadLog>,
-    news: NewSessionLog,
-    cancels: CancelLog,
-    chunks: &'static [&'static str],
-    pace: Pace,
-    changes: bool,
-    declares: Option<Declares>,
-    prompt_error: Option<agent_client_protocol::Error>,
-    tool_output: &'static str,
-    steers: Option<SteerLog>,
-    wake: Option<Wake>,
-    prompts: PromptLog,
-    brief_for: Option<fn(&str) -> bool>,
-) -> impl ConnectTo<Client> + use<> {
+fn build_stub_agent(id_prefix: &'static str, kit: StubKit) -> impl ConnectTo<Client> + use<> {
+    let StubKit {
+        gate,
+        loads,
+        news,
+        cancels,
+        chunks,
+        pace,
+        changes,
+        declares,
+        prompt_error,
+        tool_output,
+        steers,
+        wake,
+        prompts,
+        brief_for,
+    } = kit;
     let next_session = AtomicU64::new(1);
     let turns = TurnCounter::default();
     let advertises_load = loads
@@ -2007,7 +1916,7 @@ fn build_stub_agent(
         .is_some_and(|log| log.verb != RebindVerbs::Load);
     let (modes, config) = match declares {
         Some(Declares::Modes(log)) => (Some(log), None),
-        Some(Declares::ConfigOptions(stub)) => (None, Some(stub)),
+        Some(Declares::ConfigOptions(stub)) => (None, Some(*stub)),
         None => (None, None),
     };
     let declares_modes = modes.is_some();
@@ -2159,9 +2068,9 @@ fn build_stub_agent(
                         .push(request.cwd.clone());
                     setups.record("session/options", &[], &request.additional_directories);
                     let choices = config.as_ref().map_or(&CONFIG_MODELS[..], |stub| stub.models);
-                    let declares_a_mode = config.as_ref().is_some_and(|stub| stub.declares_a_mode);
+                    let modes = config.as_ref().and_then(|stub| stub.modes);
                     responder.respond(SessionOptionsResponse::new().config_options(
-                        StubSettings::new(choices, declares_a_mode).options(),
+                        StubSettings::new(choices, modes).options(),
                     ),
                     )
                 })
@@ -2304,6 +2213,7 @@ fn build_stub_agent(
                     let cancelled = cancels.gate_for(&session.to_string());
                     let cancels = cancels.clone();
                     let peer = connection.clone();
+                    let prompts = prompts.clone();
                     connection.spawn(async move {
                         if let Some(gate) = gate {
                             // Whichever lands first decides how the turn ends.
@@ -2354,7 +2264,7 @@ fn build_stub_agent(
                             raise_mode_change(&peer, session.clone())?;
                         }
                         cancels.clear_gate(&session.to_string());
-                        responder.respond(PromptResponse::new(StopReason::EndTurn))
+                        responder.respond(PromptResponse::new(prompts.next_ending()))
                     })
                 })
                 .await
@@ -2615,28 +2525,45 @@ pub(crate) fn asking_stub_agent(
     )
 }
 
+/// Runs the agent `build` makes for each connection, recording it in the log `trace` gives.
+fn traced_runner<A: ConnectTo<Client> + 'static>(
+    trace: impl Fn() -> TraceLog + Send + Sync + 'static,
+    build: impl Fn() -> A + Send + Sync + 'static,
+) -> AdapterRunner {
+    Arc::new(move |ctx: AdapterCtx| {
+        Box::pin(run_agent_connection(
+            ctx.name,
+            ctx.generation,
+            build(),
+            trace(),
+            ctx.cmd_rx,
+            ctx.state,
+            ctx.ready,
+        )) as BoxFuture<'static, Result<()>>
+    })
+}
+
+fn agent_runner<A: ConnectTo<Client> + 'static>(
+    build: impl Fn() -> A + Send + Sync + 'static,
+) -> AdapterRunner {
+    traced_runner(TraceLog::new, build)
+}
+
+/// `kit` is called per connection, so a log it does not share starts empty.
+fn kit_runner(
+    id_prefix: &'static str,
+    kit: impl Fn() -> StubKit + Send + Sync + 'static,
+) -> AdapterRunner {
+    agent_runner(move || build_stub_agent(id_prefix, kit()))
+}
+
 /// A runner backing an adapter that asks permission on every prompt.
 pub fn asking_stub_runner(
     id_prefix: &'static str,
     asked: PermissionLog,
     proposal: StubProposal,
 ) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        let asked = asked.clone();
-        let proposal = proposal.clone();
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                asking_stub_agent(id_prefix, asked, proposal),
-                TraceLog::new(),
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
-    })
+    agent_runner(move || asking_stub_agent(id_prefix, asked.clone(), proposal.clone()))
 }
 
 /// The ACP sessions a lifecycle stub was asked to close, delete, archive and unarchive.
@@ -2757,21 +2684,7 @@ pub fn lifecycle_stub_runner(
     log: LifecycleLog,
     advertises: bool,
 ) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        let log = log.clone();
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                lifecycle_stub_agent(id_prefix, log, advertises),
-                TraceLog::new(),
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
-    })
+    agent_runner(move || lifecycle_stub_agent(id_prefix, log.clone(), advertises))
 }
 
 /// An agent advertising `sessionCapabilities.close` and `.archive`, recording
@@ -2830,21 +2743,7 @@ pub(crate) fn archiving_stub_agent(
 /// A runner whose agent advertises `session/archive`, recording every archive
 /// and unarchive in `log`.
 pub fn archiving_stub_runner(id_prefix: &'static str, log: LifecycleLog) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        let log = log.clone();
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                archiving_stub_agent(id_prefix, log),
-                TraceLog::new(),
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
-    })
+    agent_runner(move || archiving_stub_agent(id_prefix, log.clone()))
 }
 
 /// An agent whose login lapses during its first turn: it sends ACP's
@@ -2886,20 +2785,7 @@ pub(crate) fn signing_out_stub_agent() -> impl ConnectTo<Client> + use<> {
 
 /// A runner whose agent signs out during its first turn and refuses every later prompt.
 pub fn signing_out_stub_runner() -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                signing_out_stub_agent(),
-                TraceLog::new(),
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
-    })
+    agent_runner(signing_out_stub_agent)
 }
 
 /// What a `session/resume` from the start replays of `session_id`.
@@ -3385,26 +3271,14 @@ pub fn steering_eliciting_stub_runner(
     shape: ElicitationShape,
     steers: SteerLog,
 ) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        let steers = steers.clone();
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                eliciting_agent(
-                    id_prefix,
-                    ElicitationLog::new(),
-                    shape,
-                    std::time::Duration::ZERO,
-                    Some(steers),
-                ),
-                TraceLog::new(),
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
+    agent_runner(move || {
+        eliciting_agent(
+            id_prefix,
+            ElicitationLog::new(),
+            shape,
+            std::time::Duration::ZERO,
+            Some(steers.clone()),
+        )
     })
 }
 
@@ -3416,21 +3290,7 @@ pub fn eliciting_stub_runner(
     shape: ElicitationShape,
     ask_after: std::time::Duration,
 ) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        let asked = asked.clone();
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                eliciting_stub_agent(id_prefix, asked, shape, ask_after),
-                TraceLog::new(),
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
-    })
+    agent_runner(move || eliciting_stub_agent(id_prefix, asked.clone(), shape, ask_after))
 }
 
 /// An [`ElicitationShape::Exiting`] adapter whose connection ends once both of
@@ -3485,24 +3345,18 @@ pub fn stub_runner(
     trace: TraceLog,
     spawns: Arc<AtomicUsize>,
 ) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        let gate = gate.clone();
-        let trace = trace.clone();
-        let spawns = spawns.clone();
-        Box::pin(async move {
+    traced_runner(
+        move || trace.clone(),
+        move || {
             spawns.fetch_add(1, Ordering::SeqCst);
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                stub_agent(id_prefix, gate),
-                trace,
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
-    })
+            stub_agent(id_prefix, gate.clone())
+        },
+    )
+}
+
+/// [`stub_runner`] for a test that reads neither its trace nor its spawn count.
+pub fn plain_stub_runner(id_prefix: &'static str, gate: Option<Gate>) -> AdapterRunner {
+    agent_runner(move || stub_agent(id_prefix, gate.clone()))
 }
 
 /// A runner backing an adapter that records the `cwd` each `session/new`
@@ -3515,21 +3369,10 @@ pub fn logging_stub_runner(
     loads: Option<LoadLog>,
     news: NewSessionLog,
 ) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        let loads = loads.clone();
-        let news = news.clone();
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                logging_stub_agent(id_prefix, None, loads, news),
-                TraceLog::new(),
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
+    kit_runner(id_prefix, move || StubKit {
+        loads: loads.clone(),
+        news: news.clone(),
+        ..StubKit::default()
     })
 }
 
@@ -3541,22 +3384,11 @@ pub fn steering_stub_runner(
     steers: SteerLog,
     prompts: PromptLog,
 ) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        let gate = gate.clone();
-        let steers = steers.clone();
-        let prompts = prompts.clone();
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                steering_stub_agent(id_prefix, gate, steers, prompts),
-                TraceLog::new(),
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
+    kit_runner(id_prefix, move || StubKit {
+        gate: gate.clone(),
+        steers: Some(steers.clone()),
+        prompts: prompts.clone(),
+        ..StubKit::default()
     })
 }
 
@@ -3567,21 +3399,10 @@ pub fn prompt_stub_runner(
     gate: Option<Gate>,
     prompts: PromptLog,
 ) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        let gate = gate.clone();
-        let prompts = prompts.clone();
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                prompt_stub_agent(id_prefix, gate, prompts),
-                TraceLog::new(),
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
+    kit_runner(id_prefix, move || StubKit {
+        gate: gate.clone(),
+        prompts: prompts.clone(),
+        ..StubKit::default()
     })
 }
 
@@ -3592,57 +3413,20 @@ pub fn cancellable_stub_runner(
     gate: Option<Gate>,
     cancels: CancelLog,
 ) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        let gate = gate.clone();
-        let cancels = cancels.clone();
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                cancellable_stub_agent(id_prefix, gate, cancels),
-                TraceLog::new(),
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
+    kit_runner(id_prefix, move || StubKit {
+        gate: gate.clone(),
+        cancels: cancels.clone(),
+        ..StubKit::default()
     })
 }
 
 /// [`cancellable_stub_runner`]'s stub, answering every prompt with one line and
 /// no tool call.
 pub fn brief_stub_runner(id_prefix: &'static str, gate: Option<Gate>) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        let gate = gate.clone();
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                build_stub_agent(
-                    id_prefix,
-                    gate,
-                    None,
-                    NewSessionLog::new(),
-                    CancelLog::new(),
-                    &CHUNKS,
-                    Pace::ONCE,
-                    false,
-                    None,
-                    None,
-                    TOOL_CALL_OUTPUT,
-                    None,
-                    None,
-                    PromptLog::new(),
-                    Some(|_| true),
-                ),
-                TraceLog::new(),
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
+    kit_runner(id_prefix, move || StubKit {
+        gate: gate.clone(),
+        brief_for: Some(|_| true),
+        ..StubKit::default()
     })
 }
 
@@ -3656,40 +3440,13 @@ pub fn waking_stub_runner(
     prompts: PromptLog,
     steers: Option<SteerLog>,
 ) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        let gate = gate.clone();
-        let cancels = cancels.clone();
-        let wake = wake.clone();
-        let prompts = prompts.clone();
-        let steers = steers.clone();
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                build_stub_agent(
-                    id_prefix,
-                    gate,
-                    None,
-                    NewSessionLog::new(),
-                    cancels,
-                    &CHUNKS,
-                    Pace::ONCE,
-                    false,
-                    None,
-                    None,
-                    TOOL_CALL_OUTPUT,
-                    steers,
-                    Some(wake),
-                    prompts,
-                    None,
-                ),
-                TraceLog::new(),
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
+    kit_runner(id_prefix, move || StubKit {
+        gate: gate.clone(),
+        cancels: cancels.clone(),
+        steers: steers.clone(),
+        wake: Some(wake.clone()),
+        prompts: prompts.clone(),
+        ..StubKit::default()
     })
 }
 
@@ -3845,22 +3602,24 @@ impl HostedStub {
             let (to_adapter, agent_in) = tokio::io::duplex(1 << 16);
             let (agent_out, from_adapter) = tokio::io::duplex(1 << 16);
             started.fetch_add(1, Ordering::SeqCst);
+            if let Some(asked) = kit.never_initializes {
+                let _held_open = agent_out;
+                tokio::spawn(silent_agent::run(agent_in, asked));
+                bound
+                    .relay(from_adapter, to_adapter, identity, kit.replay_cap)
+                    .await;
+                return;
+            }
             let agent = build_stub_agent(
                 "hosted",
-                kit.gate,
-                None,
-                NewSessionLog::new(),
-                kit.cancels,
-                &CHUNKS,
-                Pace::ONCE,
-                false,
-                None,
-                kit.prompt_error.map(prompt_refusal),
-                TOOL_CALL_OUTPUT,
-                None,
-                kit.wake,
-                kit.prompts,
-                None,
+                StubKit {
+                    gate: kit.gate,
+                    cancels: kit.cancels,
+                    prompt_error: kit.prompt_error.map(prompt_refusal),
+                    wake: kit.wake,
+                    prompts: kit.prompts,
+                    ..StubKit::default()
+                },
             );
             tokio::spawn(agent.connect_to(agent_client_protocol::ByteStreams::new(
                 agent_out.compat_write(),
@@ -3892,6 +3651,7 @@ impl HostedStub {
 
 mod foreign_host;
 pub use foreign_host::ForeignHost;
+mod silent_agent;
 
 /// What a hosted stub is built with.
 #[derive(Clone, Debug, Default)]
@@ -3910,6 +3670,8 @@ pub struct HostedKit {
     pub command: Vec<String>,
     /// Records every `session/cancel` the stub is sent.
     pub cancels: CancelLog,
+    /// Starts an agent that answers nothing, and opens this once it has read `initialize`.
+    pub never_initializes: Option<Gate>,
 }
 
 /// A runner whose every connection goes through a fresh [`HostedStub`] built
@@ -3937,7 +3699,7 @@ pub fn kit_hosted_stub_runner(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(host);
             let stream = tokio::net::UnixStream::connect(&socket).await?;
-            crate::acp::run_host_connection(ctx, stream, &socket)
+            crate::acp::run_host_connection(ctx, stream, &socket, 0)
                 .await
                 .0
         }) as BoxFuture<'static, Result<()>>
@@ -3965,9 +3727,25 @@ pub async fn boot_restored_declaring(
     adapters: Vec<(String, AdapterRunner)>,
     specs: Vec<uniji_protocol::initialize::AdvertisedAgent>,
 ) -> (Arc<SharedState>, crate::restore::Unsettled) {
-    let (restored, unsettled) = crate::restore::restore_unsettled(sessions_dir).await;
     let (state, _events) =
         harness_keeping_tokens_declaring(sessions_dir.to_path_buf(), adapters, specs);
+    let unsettled = restore_into(&state, sessions_dir).await;
+    (state, unsettled)
+}
+
+/// [`boot_restored`], with `hooks` declared.
+pub async fn boot_restored_hooked(
+    sessions_dir: &Path,
+    adapters: Vec<(String, AdapterRunner)>,
+    hooks: Vec<uniji_config::Hook>,
+) -> (Arc<SharedState>, crate::restore::Unsettled) {
+    let (state, _events) = harness_hooked(sessions_dir.to_path_buf(), adapters, hooks);
+    let unsettled = restore_into(&state, sessions_dir).await;
+    (state, unsettled)
+}
+
+async fn restore_into(state: &SharedState, sessions_dir: &Path) -> crate::restore::Unsettled {
+    let (restored, unsettled) = crate::restore::restore_unsettled(sessions_dir).await;
     state.adapters.seed_generations(&restored.generations);
     *state.sessions.lock().await = restored.sessions;
     state.subagents.seed(restored.subagents);
@@ -3975,7 +3753,7 @@ pub async fn boot_restored_declaring(
         .next_label
         .store(restored.next_label, Ordering::SeqCst);
     state.sequences.seed(restored.sequences).await;
-    (state, unsettled)
+    unsettled
 }
 
 impl Drop for HostedStub {
@@ -3994,35 +3772,13 @@ impl Drop for HostedStub {
 /// bias. `changes` is on because a plan row and a diff row are measured
 /// differently again.
 pub fn list_stress_stub_runner(id_prefix: &'static str, pace: Pace) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                build_stub_agent(
-                    id_prefix,
-                    None,
-                    None,
-                    NewSessionLog::new(),
-                    CancelLog::new(),
-                    &LIST_STRESS_CHUNKS,
-                    pace,
-                    true,
-                    None,
-                    None,
-                    WIDE_TOOL_OUTPUT,
-                    None,
-                    None,
-                    PromptLog::new(),
-                    Some(list_stress_answers_briefly),
-                ),
-                TraceLog::new(),
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
+    kit_runner(id_prefix, move || StubKit {
+        chunks: &LIST_STRESS_CHUNKS,
+        pace,
+        changes: true,
+        tool_output: WIDE_TOOL_OUTPUT,
+        brief_for: Some(list_stress_answers_briefly),
+        ..StubKit::default()
     })
 }
 
@@ -4034,36 +3790,9 @@ pub fn list_stress_stub_runner(id_prefix: &'static str, pace: Pace) -> AdapterRu
 /// halves of the vocabulary are reachable from one fixture: the change a client
 /// asks for, and the one the agent makes on its own.
 pub fn modes_stub_runner(id_prefix: &'static str, modes: ModeLog) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        let modes = modes.clone();
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                build_stub_agent(
-                    id_prefix,
-                    None,
-                    None,
-                    NewSessionLog::new(),
-                    CancelLog::new(),
-                    &CHUNKS,
-                    Pace::ONCE,
-                    false,
-                    Some(Declares::Modes(modes)),
-                    None,
-                    TOOL_CALL_OUTPUT,
-                    None,
-                    None,
-                    PromptLog::new(),
-                    None,
-                ),
-                TraceLog::new(),
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
+    kit_runner(id_prefix, move || StubKit {
+        declares: Some(Declares::Modes(modes.clone())),
+        ..StubKit::default()
     })
 }
 
@@ -4080,38 +3809,13 @@ pub fn config_options_stub_runner_declaring(
     id_prefix: &'static str,
     models: &'static [(&'static str, &'static str)],
 ) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        // Per connection, as its session ids are: a respawned adapter mints
-        // `stub-session-1` again and must not inherit the old one's values.
-        let config = ConfigOptionsStub::declaring(models);
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                build_stub_agent(
-                    id_prefix,
-                    None,
-                    None,
-                    NewSessionLog::new(),
-                    CancelLog::new(),
-                    &CHUNKS,
-                    Pace::ONCE,
-                    false,
-                    Some(Declares::ConfigOptions(config)),
-                    None,
-                    TOOL_CALL_OUTPUT,
-                    None,
-                    None,
-                    PromptLog::new(),
-                    None,
-                ),
-                TraceLog::new(),
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
+    // Per connection, as its session ids are: a respawned adapter mints
+    // `stub-session-1` again and must not inherit the old one's values.
+    kit_runner(id_prefix, move || StubKit {
+        declares: Some(Declares::ConfigOptions(Box::new(
+            ConfigOptionsStub::declaring(models),
+        ))),
+        ..StubKit::default()
     })
 }
 
@@ -4121,36 +3825,11 @@ pub fn session_options_stub_runner(
     id_prefix: &'static str,
     config: ConfigOptionsStub,
 ) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        let config = config.clone();
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                build_stub_agent(
-                    id_prefix,
-                    None,
-                    None,
-                    NewSessionLog::with_setups(config.setups.clone()),
-                    CancelLog::new(),
-                    &CHUNKS,
-                    Pace::ONCE,
-                    false,
-                    Some(Declares::ConfigOptions(config)),
-                    None,
-                    TOOL_CALL_OUTPUT,
-                    None,
-                    None,
-                    PromptLog::new(),
-                    None,
-                ),
-                TraceLog::new(),
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
+    kit_runner(id_prefix, move || StubKit {
+        news: NewSessionLog::with_setups(config.setups.clone()),
+        declares: Some(Declares::ConfigOptions(Box::new(config.clone()))),
+        prompts: config.prompts.clone(),
+        ..StubKit::default()
     })
 }
 
@@ -4164,22 +3843,16 @@ pub fn loadable_stub_runner(
     loads: LoadLog,
     trace: TraceLog,
 ) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        let loads = loads.clone();
-        let trace = trace.clone();
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                loadable_stub_agent(id_prefix, None, loads),
-                trace,
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
-    })
+    traced_runner(
+        move || trace.clone(),
+        move || {
+            let kit = StubKit {
+                loads: Some(loads.clone()),
+                ..StubKit::default()
+            };
+            build_stub_agent(id_prefix, kit)
+        },
+    )
 }
 
 /// [`loadable_stub_runner`] crossed with [`modes_stub_runner`]: it resumes its
@@ -4191,37 +3864,10 @@ pub(crate) fn loadable_modes_stub_runner(
     loads: LoadLog,
     modes: ModeLog,
 ) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        let loads = loads.clone();
-        let modes = modes.clone();
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                build_stub_agent(
-                    id_prefix,
-                    None,
-                    Some(loads),
-                    NewSessionLog::new(),
-                    CancelLog::new(),
-                    &CHUNKS,
-                    Pace::ONCE,
-                    false,
-                    Some(Declares::Modes(modes)),
-                    None,
-                    TOOL_CALL_OUTPUT,
-                    None,
-                    None,
-                    PromptLog::new(),
-                    None,
-                ),
-                TraceLog::new(),
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
+    kit_runner(id_prefix, move || StubKit {
+        loads: Some(loads.clone()),
+        declares: Some(Declares::Modes(modes.clone())),
+        ..StubKit::default()
     })
 }
 
@@ -4232,25 +3878,7 @@ pub(crate) fn loadable_modes_stub_runner(
 /// case neither does alone: an adapter dying with a turn genuinely in flight,
 /// rather than one whose sessions were all idle when it went.
 pub fn stoppable_runner(id_prefix: &'static str, hold: Option<Gate>, stop: Gate) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        let hold = hold.clone();
-        let stop = stop.clone();
-        Box::pin(async move {
-            let ready = ctx.ready.clone();
-            tokio::select! {
-                result = run_agent_connection(
-                    ctx.name,
-                    ctx.generation,
-                    stub_agent(id_prefix, hold),
-                    TraceLog::new(),
-                    ctx.cmd_rx,
-                    ctx.state,
-                    ready,
-                ) => result,
-                () = stop.wait() => Err(anyhow!("adapter process exited")),
-            }
-        }) as BoxFuture<'static, Result<()>>
-    })
+    exiting_runner(plain_stub_runner(id_prefix, hold), stop)
 }
 
 /// `runner`'s adapter, which exits when `stop` opens.
@@ -4272,24 +3900,14 @@ pub fn exiting_runner(runner: AdapterRunner, stop: Gate) -> AdapterRunner {
 /// which is where the old connection's cleanup must not touch the new
 /// connection's sessions.
 pub fn dies_once_runner(id_prefix: &'static str, stop: Gate) -> AdapterRunner {
+    let lasting = plain_stub_runner(id_prefix, None);
+    let doomed = exiting_runner(lasting.clone(), stop);
     Arc::new(move |ctx: AdapterCtx| {
-        let stop = stop.clone();
-        let doomed = ctx.generation == 1;
-        Box::pin(async move {
-            let ready = ctx.ready.clone();
-            tokio::select! {
-                result = run_agent_connection(
-                    ctx.name,
-                    ctx.generation,
-                    stub_agent(id_prefix, None),
-                    TraceLog::new(),
-                    ctx.cmd_rx,
-                    ctx.state,
-                    ready,
-                ) => result,
-                () = stop.wait(), if doomed => Err(anyhow!("adapter process exited")),
-            }
-        }) as BoxFuture<'static, Result<()>>
+        if ctx.generation == 1 {
+            doomed(ctx)
+        } else {
+            lasting(ctx)
+        }
     })
 }
 
@@ -4308,20 +3926,9 @@ pub fn refusing_stub_runner(
     id_prefix: &'static str,
     refusal: agent_client_protocol::Error,
 ) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        let refusal = refusal.clone();
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                erroring_stub_agent(id_prefix, refusal),
-                TraceLog::new(),
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
+    kit_runner(id_prefix, move || StubKit {
+        prompt_error: Some(refusal.clone()),
+        ..StubKit::default()
     })
 }
 
@@ -4591,6 +4198,19 @@ fn build(
     )
 }
 
+/// [`harness_at`] running `hooks` as `config.toml` declares them.
+///
+/// # Panics
+///
+/// If the adapters do not make a registry.
+pub fn harness_hooked(
+    sessions_dir: PathBuf,
+    adapters: Vec<(String, AdapterRunner)>,
+    hooks: Vec<uniji_config::Hook>,
+) -> (Arc<SharedState>, broadcast::Receiver<SequencedEvent>) {
+    harness_hooked_calling(sessions_dir, adapters, hooks, &DeclaredSetup::default())
+}
+
 /// Like [`harness_at`], with session tokens kept beside `sessions_dir` as the
 /// daemon keeps them, for the tests that restart a daemon over the same disk.
 pub fn harness_keeping_tokens(
@@ -4634,12 +4254,17 @@ fn build_with_push(
     extensions: crate::extension::Extensions,
     session_meta: crate::session_meta::SessionMeta,
 ) -> (Arc<SharedState>, broadcast::Receiver<SequencedEvent>) {
+    static HARNESSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let commands_file = sessions_dir.with_file_name("commands.json");
     let state = SharedState::new(crate::state::Parts {
         extensions,
         command_record: uniji_server::command_record::CommandRecord::open(commands_file),
         session_meta,
         roots,
+        own_id: format!(
+            "uniji-daemon-{}",
+            HARNESSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ),
         ..crate::state::Parts::new(
             sessions_dir,
             AdapterRegistry::new(adapters).expect("registry builds"),

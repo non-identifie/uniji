@@ -3,19 +3,24 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use uniji_daemon::ipc::handle_request;
+use uniji_daemon::relay_callers;
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{
-    NewSessionLog, boot_restored, fixture_git, harness_at, logging_stub_runner,
+    Altered, NewSessionLog, boot_restored, fixture_git, harness_at, logging_stub_runner,
+    relay_daemons, relay_daemons_altered, relay_silent,
 };
-use uniji_daemon::worktree_removal::{CARRIED_FILE_CAP, archive_ref, expire, removal_ref, sweep};
+use uniji_daemon::worktree_removal::{
+    CARRIED_FILE_CAP, archive_ref, expire, removal_ref, sweep as sweep_once,
+};
 use uniji_protocol::{
     prompt::{PromptRequest, PromptRequestExt},
     request::ClientRequest,
     session::{
         ArchiveSessionRequest, ListSessionsRequest, ListSessionsResponse, NewSessionRequest,
-        NewWorktree, ResumeSessionRequest, UnarchiveSessionRequest,
+        NewWorktree, ResumeSessionRequest, SessionInfo, UnarchiveSessionRequest,
     },
 };
 
@@ -46,10 +51,10 @@ fn repository(tmp: &Path) -> PathBuf {
     std::fs::write(root.join("f"), "x").expect("a file");
     std::fs::write(
         root.join(".gitignore"),
-        "target/\nnotes/\n.env\nincluded.txt\ngenerated/\n",
+        "target/\nnotes/\n.env*\nincluded.txt\ngenerated/\n",
     )
     .expect("ignores");
-    std::fs::write(root.join(".worktreeinclude"), "included.txt\n").expect("includes");
+    std::fs::write(root.join(".worktreeinclude"), "included.txt\n.env*\n").expect("includes");
     git(&root, &["add", "-A"]);
     git(&root, &["commit", "-qm", "first"]);
     root
@@ -108,8 +113,46 @@ async fn archive(state: &Arc<SharedState>, id: &str) {
     sweep(state).await;
 }
 
+/// Sweeps until the processes in every tree were read. The daemon gives `lsof` 30 s, then keeps
+/// the tree for its next sweep, so on a busy machine one sweep decides nothing.
+pub(crate) async fn sweep(state: &Arc<SharedState>) {
+    for _ in 0..20 {
+        sweep_once(state).await;
+        if !undecided(state).await {
+            return;
+        }
+    }
+    panic!("no sweep of 20 could read the processes in every tree");
+}
+
+/// Whether the last sweep ran out of time on a tree, rather than finding a reason to keep it.
+pub(crate) async fn undecided(state: &Arc<SharedState>) -> bool {
+    listed(state)
+        .await
+        .into_iter()
+        .filter_map(|session| session.uniji.checkout?.kept)
+        .any(|kept| ran_out_of_time(&kept))
+}
+
+fn ran_out_of_time(kept: &str) -> bool {
+    kept.starts_with("the processes working in it could not be read")
+        || kept.starts_with("rechecking it before removal")
+}
+
 /// `checkout.kept` as `session/list` serves it.
 async fn kept(state: &Arc<SharedState>, id: &str) -> Option<String> {
+    listed(state)
+        .await
+        .into_iter()
+        .find(|session| session.id == id)
+        .expect("listed")
+        .uniji
+        .checkout
+        .expect("a checkout")
+        .kept
+}
+
+async fn listed(state: &Arc<SharedState>) -> Vec<SessionInfo> {
     let listed: ListSessionsResponse = serde_json::from_value(
         handle_request(
             ClientRequest::ListSessions(
@@ -122,18 +165,10 @@ async fn kept(state: &Arc<SharedState>, id: &str) -> Option<String> {
         .expect("lists"),
     )
     .expect("decodes");
-    listed
-        .sessions
-        .into_iter()
-        .find(|session| session.id == id)
-        .expect("listed")
-        .uniji
-        .checkout
-        .expect("a checkout")
-        .kept
+    listed.sessions
 }
 
-fn write(path: &Path, text: &str) {
+pub(crate) fn write(path: &Path, text: &str) {
     std::fs::create_dir_all(path.parent().expect("a parent")).expect("dirs");
     std::fs::write(path, text).expect("writes");
 }
@@ -172,6 +207,10 @@ async fn archiving_snapshots_the_work_on_head_and_removes_the_tree() {
     write(&tree.join("notes/plan.md"), "the plan");
     write(&tree.join("target/debug/out"), "build output");
     write(&tree.join("generated/code.rs"), "repo build output");
+    write(
+        &session.root.join("included.txt"),
+        "copied from the main checkout",
+    );
     write(&tree.join("included.txt"), "copied from the main checkout");
 
     archive(&session.state, &session.id).await;
@@ -200,6 +239,62 @@ async fn archiving_snapshots_the_work_on_head_and_removes_the_tree() {
 }
 
 #[tokio::test]
+async fn a_listed_file_the_main_checkout_cannot_give_back_survives_an_archive() {
+    let session = worktree_session().await;
+    let (root, tree) = (&session.root, &session.tree);
+    write(&root.join(".env"), "TOKEN=main");
+    write(&tree.join(".env"), "TOKEN=next");
+    write(&tree.join(".env.staging"), "TOKEN=staging");
+    write(&tree.join("build/.env"), "TOKEN=build");
+    let outside = session.tmp.path().join("outside");
+    write(&outside, "linked");
+    std::os::unix::fs::symlink(&outside, root.join("included.txt")).expect("links");
+    write(&tree.join("included.txt"), "linked");
+    write(&root.join(".env.same"), "TOKEN=same");
+    write(&tree.join(".env.same"), "TOKEN=same");
+
+    archive(&session.state, &session.id).await;
+
+    assert!(!tree.exists(), "the tree is removed");
+    let same = format!("{}:.env.same", archive_ref(&session.id));
+    assert!(!git_succeeds(root, &["cat-file", "-e", &same]));
+
+    resume(&session.state, &session.id).await;
+    prompt(&session.state, &session.id).await;
+
+    for (path, left) in [
+        (".env", "TOKEN=next"),
+        (".env.staging", "TOKEN=staging"),
+        ("build/.env", "TOKEN=build"),
+        ("included.txt", "linked"),
+        (".env.same", "TOKEN=same"),
+    ] {
+        assert_eq!(read(&tree.join(path)), left, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn an_ignored_list_that_lists_itself_is_carried() {
+    let session = worktree_session().await;
+    let (root, tree) = (&session.root, &session.tree);
+    git(root, &["rm", "-q", "--cached", ".worktreeinclude"]);
+    git(root, &["commit", "-qm", "the list is each person's own"]);
+    git(tree, &["reset", "-q", "--hard", "main"]);
+    for side in [root, tree] {
+        write(&side.join(".gitignore"), ".env\n.worktreeinclude\n");
+        write(&side.join(".worktreeinclude"), ".worktreeinclude\n.env\n");
+        write(&side.join(".env"), "TOKEN=main");
+    }
+
+    archive(&session.state, &session.id).await;
+    assert!(!tree.exists(), "the tree is removed");
+    resume(&session.state, &session.id).await;
+    prompt(&session.state, &session.id).await;
+
+    assert_eq!(read(&tree.join(".env")), "TOKEN=main");
+}
+
+#[tokio::test]
 async fn an_open_session_in_the_tree_keeps_it_until_that_session_closes() {
     let session = worktree_session().await;
     let sharer = handle_request(
@@ -220,8 +315,136 @@ async fn an_open_session_in_the_tree_keeps_it_until_that_session_closes() {
     assert_eq!(kept(&session.state, &session.id).await, None);
 }
 
+/// A daemon with a session open in `cwd`, not relayed yet.
+async fn other_daemon(session: &Session, cwd: &Path) -> (Arc<SharedState>, String) {
+    let sessions_dir = session.tmp.path().join("relayed/sessions");
+    std::fs::create_dir_all(&sessions_dir).expect("the sessions dir");
+    std::fs::create_dir_all(cwd).expect("its directory");
+    let runner = logging_stub_runner("acp", None, NewSessionLog::new());
+    let (desk, _events) = harness_at(sessions_dir, vec![("claude".to_string(), runner)]);
+    let sharer = handle_request(
+        ClientRequest::NewSession(NewSessionRequest {
+            cwd: Some(cwd.to_path_buf()),
+            ..NewSessionRequest::default()
+        }),
+        &desk,
+    )
+    .await
+    .expect("a session runs there on the relayed server");
+    (
+        desk,
+        sharer["sessionId"].as_str().expect("an id").to_owned(),
+    )
+}
+
+/// [`other_daemon`], relayed from `session`'s as `desk`, once it has listed.
+async fn relayed_sharer(session: &Session, cwd: &Path) -> (Arc<SharedState>, String) {
+    let (desk, sharer) = other_daemon(session, cwd).await;
+    relay_daemons(
+        &session.state,
+        &[("desk", None, Arc::clone(&desk))],
+        &session.tmp.path().join("relay-tokens.json"),
+    );
+    until_listed(session, |rows| rows == 1).await;
+    (desk, sharer)
+}
+
+/// Waits until `holds` of how many unarchived rows the live relayed servers list.
+async fn until_listed(session: &Session, holds: impl Fn(usize) -> bool) {
+    let open = || {
+        relay_callers::listed(&session.state)
+            .iter()
+            .filter(|row| row.uniji.archived_at.is_none())
+            .count()
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !holds(open()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the relayed list settles");
+}
+
+#[tokio::test]
+async fn a_relayed_session_in_the_tree_keeps_it_until_that_session_is_archived() {
+    let session = worktree_session().await;
+    let (desk, sharer) = relayed_sharer(&session, &session.tree.join("deeper")).await;
+
+    archive(&session.state, &session.id).await;
+    assert_kept(
+        &session,
+        "a session open on the relayed server desk runs in it",
+    )
+    .await;
+
+    archive(&desk, &sharer).await;
+    until_listed(&session, |rows| rows == 0).await;
+    sweep(&session.state).await;
+    assert!(!session.tree.exists(), "removed by the next sweep");
+    assert_eq!(kept(&session.state, &session.id).await, None);
+}
+
+#[tokio::test]
+async fn a_relayed_session_last_known_in_the_tree_keeps_it() {
+    let session = worktree_session().await;
+    let (desk, _) = relayed_sharer(&session, &session.tree).await;
+    desk.shutdown.trigger();
+    until_listed(&session, |rows| rows == 0).await;
+
+    archive(&session.state, &session.id).await;
+    assert_kept(
+        &session,
+        "a session open on the relayed server desk runs in it",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_relayed_session_elsewhere_leaves_the_tree_to_its_removal() {
+    let session = worktree_session().await;
+    let _desk = relayed_sharer(&session, &session.root).await;
+
+    archive(&session.state, &session.id).await;
+    assert!(!session.tree.exists(), "nothing runs in it");
+}
+
+#[tokio::test]
+async fn a_relayed_server_that_has_not_listed_keeps_the_tree() {
+    let session = worktree_session().await;
+    relay_silent(&session.state, "desk");
+
+    archive(&session.state, &session.id).await;
+    assert_kept(
+        &session,
+        "the relayed server desk has not listed all its sessions",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_relayed_server_that_listed_in_part_keeps_the_tree() {
+    let session = worktree_session().await;
+    let (desk, sharer) = other_daemon(&session, &session.tree).await;
+    relay_daemons_altered(
+        &session.state,
+        &[("desk", None, desk)],
+        &session.tmp.path().join("relay-tokens.json"),
+        Altered::ListedInPart,
+    );
+    let server = relay_callers::server_of(&session.state, &sharer).await;
+    assert_eq!(server.expect("it listed"), None, "the part leaves it out");
+
+    archive(&session.state, &session.id).await;
+    assert_kept(
+        &session,
+        "the relayed server desk has not listed all its sessions",
+    )
+    .await;
+}
+
 /// A process group ended however the test ends, so no fixture outlives it.
-struct Group(std::process::Child);
+pub(crate) struct Group(std::process::Child);
 
 impl Drop for Group {
     fn drop(&mut self) {
@@ -253,7 +476,7 @@ fn ready(mut command: std::process::Command) -> Group {
     group
 }
 
-fn holding_a_file(tree: &Path) -> Group {
+pub(crate) fn holding_a_file(tree: &Path) -> Group {
     let mut command = std::process::Command::new("sh");
     command
         .args(["-c", "exec 3<f; echo ready; exec sleep 60"])
@@ -281,6 +504,55 @@ async fn a_process_holding_a_file_in_the_tree_keeps_it_until_it_leaves() {
     drop(holder);
     sweep(&session.state).await;
     assert!(!session.tree.exists(), "removed on the retry");
+}
+
+#[tokio::test]
+async fn a_kept_tree_a_person_takes_over_no_longer_says_why_it_was_kept() {
+    let session = worktree_session().await;
+    let _holder = holding_a_file(&session.tree);
+    archive(&session.state, &session.id).await;
+    assert_kept(&session, "a process works in it").await;
+
+    let tree = session.tree.to_string_lossy();
+    git(&session.root, &["worktree", "unlock", &tree]);
+    sweep(&session.state).await;
+
+    assert!(session.tree.exists(), "the person's tree stays");
+    assert_eq!(kept(&session.state, &session.id).await, None);
+}
+
+#[tokio::test]
+async fn a_restart_does_not_bring_back_why_a_tree_taken_over_was_kept() {
+    let session = worktree_session().await;
+    let _holder = holding_a_file(&session.tree);
+    archive(&session.state, &session.id).await;
+    assert_kept(&session, "a process works in it").await;
+    let tree = session.tree.to_string_lossy();
+    git(&session.root, &["worktree", "unlock", &tree]);
+    sweep(&session.state).await;
+    cut_the_last_record(&session.state.sessions_dir, "worktree_kept");
+
+    let runner = logging_stub_runner("acp", None, NewSessionLog::new());
+    let (restarted, _) = boot_restored(
+        &session.state.sessions_dir,
+        vec![("claude".to_string(), runner)],
+    )
+    .await;
+
+    assert_eq!(kept(&restarted, &session.id).await, None);
+}
+
+/// Leaves the directory's one session file as a daemon stopped before its last write would.
+fn cut_the_last_record(sessions_dir: &Path, kind: &str) {
+    let file = std::fs::read_dir(sessions_dir)
+        .expect("the sessions dir")
+        .map(|entry| entry.expect("an entry").path())
+        .find(|path| path.extension().is_some_and(|end| end == "jsonl"))
+        .expect("a session file");
+    let text = read(&file);
+    let (before, last) = text.trim_end().rsplit_once('\n').expect("records");
+    assert!(last.contains(kind), "the last record is {last}");
+    write(&file, &format!("{before}\n"));
 }
 
 #[tokio::test]
@@ -473,7 +745,7 @@ async fn a_ref_only_this_worktree_holds_keeps_the_tree() {
     assert_kept(&session, "refs/worktree/saved").await;
 }
 
-async fn resume(state: &Arc<SharedState>, id: &str) {
+pub(crate) async fn resume(state: &Arc<SharedState>, id: &str) {
     handle_request(
         ClientRequest::Resume(ResumeSessionRequest {
             system_prompt: None,
@@ -489,7 +761,7 @@ async fn resume(state: &Arc<SharedState>, id: &str) {
     .expect("resumes");
 }
 
-async fn prompt(state: &Arc<SharedState>, id: &str) {
+pub(crate) async fn prompt(state: &Arc<SharedState>, id: &str) {
     handle_request(
         ClientRequest::Prompt(PromptRequest::text(id.to_owned(), "go".to_owned())),
         state,
@@ -850,23 +1122,39 @@ async fn archive_interrupted(session: &Session, meanwhile: impl FnOnce(&Path)) {
     )
     .await
     .expect("archives");
-    tokio::time::timeout(std::time::Duration::from_secs(300), async {
-        while !state.fixtures.removal_held.reached() {
-            if let Some(kept) = kept(state, &session.id).await {
-                panic!("kept before the removal: {kept}");
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the sweep reaches the removal");
+    until_removal_held(state, &session.id).await;
     meanwhile(&session.tree);
     state.fixtures.removal_held.release();
 }
 
+/// Waits for a sweep to stop at the armed `removal_held`, sweeping again when one ran out of time.
+pub(crate) async fn until_removal_held(state: &Arc<SharedState>, id: &str) {
+    let mut retry: Option<tokio::task::JoinHandle<()>> = None;
+    tokio::time::timeout(Duration::from_secs(300), async {
+        while !state.fixtures.removal_held.reached() {
+            if let Some(kept) = kept(state, id).await {
+                assert!(ran_out_of_time(&kept), "kept before the removal: {kept}");
+                if retry
+                    .as_ref()
+                    .is_none_or(tokio::task::JoinHandle::is_finished)
+                {
+                    let state = Arc::clone(state);
+                    retry = Some(tokio::spawn(async move { sweep_once(&state).await }));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the sweep reaches the removal");
+}
+
 async fn wait_until_kept(session: &Session) {
     tokio::time::timeout(std::time::Duration::from_secs(300), async {
-        while kept(&session.state, &session.id).await.is_none() {
+        while kept(&session.state, &session.id)
+            .await
+            .is_none_or(|kept| ran_out_of_time(&kept))
+        {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })

@@ -68,11 +68,7 @@ impl Shell {
 
     /// Whether the search of the transcript takes what is typed.
     pub(crate) fn find_has_the_keyboard(&self) -> bool {
-        self.find.is_some()
-            && self.front == Pane::Transcript
-            && self.palette.is_none()
-            && self.new_session.is_none()
-            && self.usage.is_none()
+        self.find.is_some() && self.front == Pane::Transcript && !self.an_overlay_has_the_keyboard()
     }
 
     /// What the transcript's search holds, or `None` while it is closed.
@@ -259,12 +255,16 @@ impl Shell {
     }
 
     /// The whole transcript, at the level that shows the most, as plain
-    /// lines the window's width; or the block the clipboard did not take
-    /// while the composer still offers it.
+    /// lines the window's width; or the block the clipboard did not take while
+    /// the composer still offers it, or the ask the card cuts.
     pub(crate) fn page_transcript(&mut self) {
         let offered = self.offer.clone();
         if let Some(block) = offered.filter(|_| self.said() == Some(not_copied())) {
             self.to_page = Some(block);
+            return;
+        }
+        if let Some(asked) = self.cut_ask(self.window_area()) {
+            self.to_page = Some(asked);
             return;
         }
         let rows = self.rows(Level::Full);

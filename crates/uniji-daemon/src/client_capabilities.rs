@@ -4,8 +4,9 @@ use agent_client_protocol::v1::schema::{
     BooleanConfigOptionCapabilities, ClientCapabilities, ClientSessionCapabilities,
     CompactionCapabilities, ElicitationCapabilities, ElicitationFormCapabilities,
     ElicitationUrlCapabilities, NoticeCapabilities, PlanCapabilities,
-    SessionConfigOptionsCapabilities, SessionCursorsCapabilities, SessionRewindCapabilities,
+    SessionConfigOptionsCapabilities, SessionCursorsCapabilities,
 };
+use uniji_server::air::{CODEX, adapter_named};
 
 /// What the daemon tells an adapter it can handle.
 ///
@@ -40,6 +41,9 @@ use agent_client_protocol::v1::schema::{
 /// `sessionFailure` sends a failure typed, and takes the raw detail off the
 /// internal errors it replaces, so `air_failure` reads it in the same change.
 ///
+/// `terminal_output` is declared to codex-acp alone, which sends an AIR client no command
+/// output without it; claude-agent-acp would move every Bash result out of the call's text.
+///
 /// `parameterizedModelPicker` asks Cursor for one row per model. Without it
 /// the same agent sends a bracketed id per combination and rejects any other.
 pub(crate) fn client_capabilities(command: Option<&str>) -> ClientCapabilities {
@@ -48,6 +52,9 @@ pub(crate) fn client_capabilities(command: Option<&str>) -> ClientCapabilities {
         "parameterizedModelPicker".to_string(),
         serde_json::json!(true),
     );
+    if command.and_then(adapter_named) == Some(CODEX) {
+        meta.insert("terminal_output".to_string(), serde_json::json!(true));
+    }
     ClientCapabilities::new()
         .session(
             ClientSessionCapabilities::new()
@@ -57,8 +64,7 @@ pub(crate) fn client_capabilities(command: Option<&str>) -> ClientCapabilities {
                 )
                 .compaction(CompactionCapabilities::new())
                 .notices(NoticeCapabilities::new())
-                .cursors(SessionCursorsCapabilities::new())
-                .rewind(SessionRewindCapabilities::new()),
+                .cursors(SessionCursorsCapabilities::new()),
         )
         .plan(PlanCapabilities::new())
         .elicitation(
@@ -73,15 +79,24 @@ pub(crate) fn client_capabilities(command: Option<&str>) -> ClientCapabilities {
 mod tests {
     use super::*;
 
+    /// <https://agentclientprotocol.com/rfds/session-rewind#why-only-v2>
     #[test]
-    fn an_agent_is_told_its_cursors_and_rewinds_are_read() {
+    fn an_agent_is_told_its_cursors_are_read_and_no_v1_rewind_is() {
         let declared = serde_json::to_value(client_capabilities(None)).expect("serializes");
-        for member in ["cursors", "rewind"] {
-            assert_eq!(
-                declared["session"][member],
-                serde_json::json!({}),
-                "{member}"
-            );
-        }
+        assert_eq!(declared["session"]["cursors"], serde_json::json!({}));
+        assert_eq!(declared["session"].get("rewind"), None);
+    }
+
+    #[test]
+    fn only_codex_is_told_its_command_output_is_read() {
+        let told = |command: Option<&str>| {
+            serde_json::to_value(client_capabilities(command)).expect("serializes")["_meta"]
+                .get("terminal_output")
+                .cloned()
+        };
+        assert_eq!(told(Some("/opt/bin/codex-acp")), Some(true.into()));
+        assert_eq!(told(Some("/opt/bin/claude-agent-acp")), None);
+        assert_eq!(told(Some("my-agent --acp")), None);
+        assert_eq!(told(None), None);
     }
 }

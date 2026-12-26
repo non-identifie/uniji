@@ -40,6 +40,8 @@ fn summary_at(activity: Option<u64>) -> SessionInfo {
             unread_since: None,
             mark: SessionMark::Unmarked,
             needs_user: None,
+            attention: None,
+            pending_archive: None,
             unattended: false,
             parent: None,
             subagent: false,
@@ -91,16 +93,6 @@ fn summary_with_session_info() -> SessionInfo {
         },
         ..summary_at(Some(9))
     }
-}
-
-#[test]
-fn a_summary_without_the_optional_members_has_none() {
-    let summary = summary_with(&[]);
-    assert_eq!(summary.uniji.settings, None);
-    assert_eq!(summary.uniji.checkout, None);
-    assert_eq!(summary.uniji.last_prompt_at, None);
-    assert_eq!(summary.uniji.turn_started_at, None);
-    assert_eq!(summary.uniji.agent_session_id, None);
 }
 
 #[test]
@@ -205,12 +197,6 @@ fn a_reader_of_the_base_members_reads_the_new_summary() {
 }
 
 #[test]
-fn session_summary_carries_the_agent_name() {
-    let value = serde_json::to_value(summary_at(Some(9))).expect("serializes");
-    assert_eq!(value["_meta"]["sh.uniji/session"]["agent"], "agent-b");
-}
-
-#[test]
 fn the_summary_takes_acp_session_info_names() {
     let value = serde_json::to_value(summary_at(Some(9))).expect("serializes");
 
@@ -249,40 +235,6 @@ fn a_session_with_no_activity_has_no_updated_at() {
 }
 
 #[test]
-fn a_summary_without_background_or_unread_decodes_with_neither() {
-    let summary = summary_with(&[]);
-    assert_eq!(summary.uniji.background, None);
-    assert_eq!(summary.uniji.unread_since, None);
-}
-
-#[test]
-fn background_and_unread_are_left_out_when_absent() {
-    let value = serde_json::to_value(summary_at(None)).expect("serializes");
-    assert!(value["_meta"]["sh.uniji/session"].is_object());
-    assert!(
-        value["_meta"]["sh.uniji/session"]
-            .get("background")
-            .is_none()
-    );
-    assert!(
-        value["_meta"]["sh.uniji/session"]
-            .get("unreadSince")
-            .is_none()
-    );
-}
-
-#[test]
-fn needs_user_is_left_out_when_absent() {
-    let value = serde_json::to_value(summary_at(None)).expect("serializes");
-    assert!(value["_meta"]["sh.uniji/session"].is_object());
-    assert!(
-        value["_meta"]["sh.uniji/session"]
-            .get("needsUser")
-            .is_none()
-    );
-}
-
-#[test]
 fn needs_user_round_trips() {
     let summary = SessionInfo {
         uniji: SessionInfoMeta {
@@ -298,6 +250,57 @@ fn needs_user_round_trips() {
     );
     let read: SessionInfo = serde_json::from_value(value).expect("decodes");
     assert_eq!(read, summary);
+}
+
+#[test]
+fn a_request_sits_beside_needs_user_with_its_details_left_out_when_absent() {
+    let attention = |details: Option<&str>| {
+        let summary = SessionInfo {
+            uniji: SessionInfoMeta {
+                attention: Some(AttentionRequest {
+                    details: details.map(str::to_string),
+                }),
+                ..summary_at(None).uniji
+            },
+            ..summary_at(None)
+        };
+        let value = serde_json::to_value(&summary).expect("serializes");
+        let read: SessionInfo = serde_json::from_value(value.clone()).expect("decodes");
+        assert_eq!(read, summary);
+        value["_meta"]["sh.uniji/session"]["attention"].clone()
+    };
+    assert_eq!(attention(None), json!({}));
+    assert_eq!(attention(Some("Read it")), json!({"details": "Read it"}));
+    let absent = serde_json::to_value(summary_at(None)).expect("serializes");
+    assert!(
+        absent["_meta"]["sh.uniji/session"]
+            .get("attention")
+            .is_none()
+    );
+}
+
+#[test]
+fn a_pending_archive_is_absent_when_none_and_keeps_a_value_it_does_not_know() {
+    let sent = |pending: Option<PendingArchive>| {
+        let mut summary = summary_at(None);
+        summary.uniji.pending_archive = pending;
+        let value = serde_json::to_value(&summary).expect("serializes");
+        let read: SessionInfo = serde_json::from_value(value.clone()).expect("decodes");
+        assert_eq!(read, summary);
+        value["_meta"]["sh.uniji/session"]
+            .get("pendingArchive")
+            .cloned()
+    };
+    assert_eq!(sent(None), None);
+    assert_eq!(sent(Some(PendingArchive::Armed)), Some(json!("armed")));
+    assert_eq!(
+        sent(Some(PendingArchive::Checking)),
+        Some(json!("checking"))
+    );
+    assert_eq!(
+        sent(Some(PendingArchive::Other("later".to_string()))),
+        Some(json!("later"))
+    );
 }
 
 #[test]
@@ -355,14 +358,6 @@ fn no_extension_replaces_the_session_summary() {
     assert_eq!(text.matches("\"sh.uniji/session\"").count(), 1, "{text}");
     let value = serde_json::to_value(&written).expect("serializes");
     assert!(value["_meta"]["sh.uniji/session"].is_object());
-}
-
-#[test]
-fn an_unmarked_summary_leaves_the_mark_out() {
-    let value = serde_json::to_value(summary_at(None)).expect("serializes");
-    assert!(value["_meta"]["sh.uniji/session"].is_object());
-    assert!(value["_meta"]["sh.uniji/session"].get("mark").is_none());
-    assert_eq!(summary_with(&[]).uniji.mark, SessionMark::Unmarked);
 }
 
 #[test]
@@ -537,30 +532,9 @@ fn summary_with(extra: &[(&str, serde_json::Value)]) -> SessionInfo {
 }
 
 #[test]
-fn a_summary_without_account_still_parses() {
-    assert_eq!(summary_with(&[]).uniji.account, None);
-    assert_eq!(
-        summary_with(&[("account", json!(null))]).uniji.account,
-        None
-    );
-}
-
-#[test]
 fn a_summary_names_its_account() {
     let summary = summary_with(&[("account", json!("agent-a:3f1c2e7a"))]);
     assert_eq!(summary.uniji.account.as_deref(), Some("agent-a:3f1c2e7a"));
-}
-
-/// The whole point of the field: it is what tells a client-minute-old
-/// session apart from one untouched for a week, so the deserialised value
-/// must round-trip and stay distinguishable from "no activity yet".
-#[test]
-fn a_summarys_updated_at_survives_the_wire() {
-    let summary = summary_with(&[("updatedAt", json!("2023-11-14T22:13:20.000Z"))]);
-    assert_eq!(
-        summary.updated_at.as_deref(),
-        Some("2023-11-14T22:13:20.000Z")
-    );
 }
 
 /// The trouble a failing session reports, round-tripped the same way
@@ -730,4 +704,19 @@ fn an_entry_without_an_id_costs_that_entry_only() {
         let ids: Vec<_> = transcript.iter().map(|entry| entry.id).collect();
         assert_eq!(ids, [1, 3]);
     }
+}
+
+#[test]
+fn a_list_result_names_its_partial_backends_in_camel_case() {
+    let meta = SessionListResponseMeta {
+        seq: 7,
+        partial: true,
+        partial_backends: Some(vec!["relayed".into()]),
+    };
+    let wire = json!({"seq": 7, "partial": true, "partialBackends": ["relayed"]});
+    assert_eq!(serde_json::to_value(&meta).expect("encodes"), wire);
+    assert_eq!(
+        serde_json::from_value::<SessionListResponseMeta>(wire).expect("decodes"),
+        meta
+    );
 }

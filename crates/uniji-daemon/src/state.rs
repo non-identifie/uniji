@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
@@ -16,18 +16,21 @@ use uniji_protocol::{
     event::Event,
     prompt::{ContentBlock, IdempotencyKey, PromptCapabilities},
     sequence::{Seq, Topic},
-    session::{SessionId, SessionMark, SessionUsage},
+    session::{PendingArchive, SessionId, SessionMark, SessionUsage},
     session_options::{InitialSessionConfigOption, SessionConfigOption},
 };
 
 use crate::adapter::AdapterRegistry;
+use crate::asks::{AskScope, Asks};
 use crate::channel::{CallQueue, CancelHandle, ConfigHandle, SteerHandle};
 use crate::config::SessionConfig;
-use crate::elicitation_lease::ElicitationRegistry;
 use crate::extension::ConnectionId;
-use crate::permission::{AskScope, PermissionRegistry};
 use crate::sequence::{SequencedEvent, Sequences};
 use crate::session_file::Transcript;
+
+mod titles;
+
+pub use titles::{LabelOrigin, TitleRequests};
 
 /// The stream every connection reads: each event numbered in send order, so
 /// that a replay can name the last one it reflects.
@@ -96,35 +99,6 @@ pub const TRUSTED_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// on.
 pub(crate) const RESTORED_GENERATION: u64 = 0;
 
-/// Who may replace a label: an agent's title replaces any label but one a
-/// person gave.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum LabelOrigin {
-    /// The minted `Session <n>`, which counts as no title.
-    #[default]
-    Ordinal,
-    /// A title the agent volunteered.
-    Titled,
-    /// A title the session generated for itself, which no agent title replaces.
-    Generated,
-    /// A name a person gave it, which no agent title replaces.
-    Renamed,
-}
-
-impl LabelOrigin {
-    /// Whether a title from `incoming` replaces one from `self`; the live
-    /// session and its replay must agree, or a restart restores another label.
-    pub(crate) fn yields_to(self, incoming: Self) -> bool {
-        match incoming {
-            Self::Renamed => true,
-            Self::Generated => self != Self::Renamed,
-            Self::Titled => !matches!(self, Self::Renamed | Self::Generated),
-            Self::Ordinal => false,
-        }
-    }
-}
-
 /// One session in the list: what it is called, where it runs, the agent behind
 /// it when one is bound, and its transcript.
 #[allow(clippy::struct_excessive_bools)]
@@ -133,6 +107,8 @@ pub struct SessionEntry {
     pub label: String,
     /// Where [`Self::label`] came from, which decides what may replace it.
     pub label_origin: LabelOrigin,
+    /// Live state, not persisted: a restart drops what was being generated.
+    pub title_requests: TitleRequests,
     /// The ordinal `label` was minted from, carried so a restart can resume
     /// numbering past the highest restored session instead of minting a second
     /// "Session 1".
@@ -267,14 +243,18 @@ pub struct SessionEntry {
     pub unread_since: Option<u64>,
     /// Persisted as a `marked` record. Unmarked whenever `archived_at` is set.
     pub mark: SessionMark,
-    /// Live state, not persisted: a restart ends the turn it waits on.
-    pub archive_armed: bool,
+    /// What the running turn settles. Persisted as an `archive_armed` record while armed; a
+    /// check is live state, which a restart forgets.
+    pub pending_archive: Option<PendingArchive>,
+    /// Counts the arms, so an archive scheduled for one never settles a later one.
+    pub archive_arm: u64,
+    /// The word the parent asked for of how the first prompt's turn ends. Persisted as a
+    /// `finish_notice` record, until the parent has it.
+    pub finish_notice: Option<crate::finish_notice::FinishNotice>,
     /// Read back from the transcript's last message from a person.
     pub last_prompt_at: Option<u64>,
-    /// Persisted as an `needs_user` record: a restart does not answer it.
-    pub needs_user: Option<String>,
-    /// Live state, not persisted: the last transcript entry when `needs_user` was set.
-    pub needs_user_after: Option<uniji_protocol::entry::EntryId>,
+    /// Persisted as a `needs_user` record: a restart does not answer it.
+    pub attention: crate::attention::Attention,
     /// Whether this session may reach a phone. Kept in the session's header.
     pub notify: bool,
     /// A program started the session, not a person. Kept in the session's header.
@@ -326,6 +306,8 @@ pub struct TurnControl {
     subagents: Option<crate::air_subagents::SubagentRoutes>,
     /// The compaction the agent started on its own that the running turn holds alone.
     upkeep: Arc<std::sync::Mutex<Option<String>>>,
+    /// A `Stop` hook's prompt is accepted and its turn has not ended: that turn is a hook's.
+    hook_chain: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for TurnControl {
@@ -358,7 +340,19 @@ impl TurnControl {
             calls: None,
             subagents: None,
             upkeep: Arc::default(),
+            hook_chain: Arc::default(),
         }
+    }
+
+    pub(crate) fn mark_hook_chain(&self) {
+        self.hook_chain
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the turn ending was started by a hook's prompt; the next one starts unmarked.
+    pub(crate) fn take_hook_chain(&self) -> bool {
+        self.hook_chain
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 
     #[must_use]
@@ -482,6 +476,13 @@ impl TurnControl {
     #[must_use]
     pub fn is_running(&self) -> bool {
         self.outstanding.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    /// How many prompts are accepted and not over, the running one among them.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn accepted_turns(&self) -> usize {
+        self.outstanding.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Records a turn this session has accepted. Called where the prompt is
@@ -783,11 +784,6 @@ impl TurnControl {
         self.cancel.stop_async_task(async_task_id).await
     }
 
-    /// See [`CancelHandle::rewind`].
-    pub(crate) async fn rewind(&self, cursor: &str) -> Result<(), agent_client_protocol::Error> {
-        self.cancel.rewind(cursor).await
-    }
-
     pub(crate) async fn cancel_terminal(
         &self,
         terminal_id: String,
@@ -955,11 +951,17 @@ impl SessionEntry {
             .is_some_and(|routes| routes.top_of(child).is_some())
     }
 
+    /// Whether the session archives when its turn ends.
+    #[must_use]
+    pub fn is_archive_armed(&self) -> bool {
+        self.pending_archive == Some(PendingArchive::Armed)
+    }
+
     /// Each field cleared here is `None` exactly when `prompt_tx` is; the
     /// declared options stay for a later bind.
     pub(crate) fn release_binding(&mut self) -> bool {
         self.turn = None;
-        self.archive_armed = false;
+        self.pending_archive = None;
         self.config_handle = None;
         self.steer_handle = None;
         self.prompt_capabilities = None;
@@ -1093,6 +1095,29 @@ impl ShutdownWaiter<'_> {
     }
 }
 
+/// How many session lists were answered, and the rows they held: each answer is built whole.
+#[derive(Debug, Default)]
+pub struct ListsAnswered {
+    lists: AtomicU64,
+    rows: AtomicU64,
+}
+
+impl ListsAnswered {
+    pub(crate) fn note(&self, rows: usize) {
+        self.lists.fetch_add(1, Ordering::Relaxed);
+        self.rows
+            .fetch_add(u64::try_from(rows).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    /// The lists and rows since the last take.
+    pub(crate) fn take(&self) -> (u64, u64) {
+        (
+            self.lists.swap(0, Ordering::Relaxed),
+            self.rows.swap(0, Ordering::Relaxed),
+        )
+    }
+}
+
 /// Everything the daemon shares between its connections and session tasks.
 pub struct SharedState {
     /// **Global lock order: this, before any one session's own
@@ -1107,12 +1132,18 @@ pub struct SharedState {
     /// Sessions deleted since start, so a write still in flight for one cannot
     /// recreate its file.
     pub deleted: std::sync::Mutex<std::collections::HashSet<SessionId>>,
+    /// The sessions a hook's side chat runs on: they publish nothing, persist nothing and raise
+    /// no hooks, and are not in the session list. Never cleared, since a deleted side chat's
+    /// cancelled turn still ends after its delete.
+    pub side_chats: std::sync::Mutex<std::collections::HashSet<SessionId>>,
     /// Carries a [`SequencedEvent`] rather than a bare [`Event`]: a sequence
     /// number is minted where the record is written, and a connection reading
     /// off this channel has no way to recover it after the fact.
     pub events_tx: broadcast::Sender<SequencedEvent>,
     /// Every event in send order, numbered, for the connections that replay.
     pub numbered: NumberedStream,
+    /// The session lists answered since the last minute's memory line.
+    pub lists_answered: ListsAnswered,
     /// Per session, the last event number the options of its latest set-up result reflect.
     pub answered_config: std::sync::Mutex<HashMap<SessionId, u64>>,
     /// Folds each session's turn events into the state a client is sent.
@@ -1124,14 +1155,12 @@ pub struct SharedState {
     /// exercise the drop without a five-second sleep; production builds it from
     /// [`TRUSTED_WRITE_TIMEOUT`].
     pub trusted_write_timeout: Duration,
-    /// Permission requests waiting for a client to answer them. The daemon
-    /// holds each agent's responder open against an entry here and selects
-    /// nothing itself — see [`crate::permission`].
-    pub permissions: PermissionRegistry,
+    /// Permissions and elicitations waiting for a client to answer them. The daemon holds
+    /// each agent's responder open against an entry here and selects nothing itself — see
+    /// [`crate::asks`].
+    pub asks: Asks,
     /// The sub-agents served as sessions of their own, beside [`Self::sessions`].
     pub subagents: crate::subagent_sessions::Subagents,
-    /// Elicitations waiting for a client — see [`crate::elicitation_lease`].
-    pub elicitations: ElicitationRegistry,
     /// Hands each connection an identity the command registry can key on.
     /// Numbered from 1 so a zero is never a live connection.
     pub next_connection_id: AtomicU64,
@@ -1163,6 +1192,11 @@ pub struct SharedState {
     pub roots: crate::browse::Roots,
     /// The name index of each vault a wikilink resolves in — see [`crate::vault`].
     pub vaults: crate::vault::Vaults,
+    /// What `config.toml` declares to run at the points of a session's life.
+    pub hooks: crate::hooks::Hooks,
+    /// What its adapters inherit, by which a session whose agent would skip the hooks on tool
+    /// calls is refused. None checks nothing.
+    pub shims: Option<Arc<crate::shim::Shims>>,
     /// Whether a worktree the daemon makes is kept out of backups.
     pub worktrees_excluded_from_backups: bool,
     /// How long after an archive a process only sitting in the session's worktree keeps it.
@@ -1185,6 +1219,8 @@ pub struct SharedState {
     /// The Uniji release this daemon ships in, which the handshake reports: the
     /// binary's version, not this crate's.
     pub product_version: semver::Version,
+    /// The id it takes after its host, listed with a suffix while a declared server holds it.
+    pub own_id: String,
     /// The test-only seams armed against this state — see `crate::stall`.
     /// A field rather than a `static` so that tests, which share one process
     /// and run in parallel, cannot reach each other's.
@@ -1241,6 +1277,8 @@ pub struct Parts {
     pub push: crate::push::Push,
     /// Becomes [`SharedState::product_version`].
     pub product_version: semver::Version,
+    /// Becomes [`SharedState::own_id`].
+    pub own_id: String,
     /// Becomes [`SharedState::extensions`].
     pub extensions: crate::extension::Extensions,
     /// Becomes [`SharedState::command_record`].
@@ -1257,6 +1295,10 @@ pub struct Parts {
     pub session_meta: crate::session_meta::SessionMeta,
     /// Becomes [`SharedState::roots`].
     pub roots: crate::browse::Roots,
+    /// Becomes [`SharedState::hooks`].
+    pub hooks: crate::hooks::Hooks,
+    /// Becomes [`SharedState::shims`].
+    pub shims: Option<Arc<crate::shim::Shims>>,
     /// Becomes [`SharedState::worktrees_excluded_from_backups`].
     pub worktrees_excluded_from_backups: bool,
     /// Becomes [`SharedState::worktree_idle_grace`].
@@ -1281,6 +1323,7 @@ impl Parts {
             adapter_specs,
             push,
             product_version,
+            own_id: "uniji-daemon".to_string(),
             extensions: crate::extension::Extensions::default(),
             command_record: uniji_server::command_record::CommandRecord::default(),
             sessions: HashMap::new(),
@@ -1289,6 +1332,8 @@ impl Parts {
             config_previews: crate::preview::ConfigPreviews::default(),
             session_meta: crate::session_meta::SessionMeta::default(),
             roots: crate::browse::Roots::default(),
+            hooks: crate::hooks::Hooks::default(),
+            shims: None,
             worktrees_excluded_from_backups: false,
             worktree_idle_grace: idle_grace(&uniji_config::Worktrees::default()),
         }
@@ -1302,6 +1347,16 @@ pub fn idle_grace(worktrees: &uniji_config::Worktrees) -> std::time::Duration {
 }
 
 impl SharedState {
+    /// The id the daemon lists itself under in `sh.uniji/backends`, which its agents'
+    /// `backend` names: [`Self::own_id`], suffixed while a declared server holds it.
+    pub(crate) fn listed_id(&self) -> String {
+        let mut id = self.own_id.clone();
+        while self.relays.declares(&id) {
+            id.push_str("-daemon");
+        }
+        id
+    }
+
     /// What each adapter is declared with, in declaration order.
     #[must_use]
     pub fn adapter_specs(&self) -> Vec<uniji_protocol::initialize::AdvertisedAgent> {
@@ -1316,27 +1371,12 @@ impl SharedState {
             .map(|spec| spec.command.clone())
     }
 
-    /// Takes each already declared adapter's declaration from `declared`, leaving one it does
-    /// not name as it was, and returns the adapters whose command changed.
-    pub(crate) fn redeclare(
-        &self,
-        declared: &[uniji_protocol::initialize::AdvertisedAgent],
-    ) -> Vec<String> {
-        let mut specs = self
+    /// Advertises `declared` from now on, in its order.
+    pub(crate) fn redeclare(&self, declared: Vec<uniji_protocol::initialize::AdvertisedAgent>) {
+        *self
             .adapter_specs
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut changed = Vec::new();
-        for spec in specs.iter_mut() {
-            let Some(now) = declared.iter().find(|now| now.name == spec.name) else {
-                continue;
-            };
-            if now.command != spec.command {
-                changed.push(spec.name.clone());
-            }
-            *spec = now.clone();
-        }
-        changed
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = declared;
     }
 
     fn read_specs(
@@ -1357,6 +1397,7 @@ impl SharedState {
             adapter_specs,
             push,
             product_version,
+            own_id,
             extensions,
             command_record,
             sessions,
@@ -1365,6 +1406,8 @@ impl SharedState {
             config_previews,
             session_meta,
             roots,
+            hooks,
+            shims,
             worktrees_excluded_from_backups,
             worktree_idle_grace,
         } = parts;
@@ -1373,19 +1416,21 @@ impl SharedState {
         Arc::new(Self {
             sessions: Mutex::new(sessions),
             deleted: std::sync::Mutex::default(),
+            side_chats: std::sync::Mutex::default(),
             events_tx,
             numbered: NumberedStream::default(),
+            lists_answered: ListsAnswered::default(),
             answered_config: std::sync::Mutex::default(),
             state_follower: std::sync::Mutex::default(),
             lifecycle_tx,
             trusted_write_timeout: TRUSTED_WRITE_TIMEOUT,
-            permissions: PermissionRegistry::default(),
+            asks: Asks::default(),
             subagents: crate::subagent_sessions::Subagents::default(),
-            elicitations: ElicitationRegistry::default(),
             next_connection_id: AtomicU64::new(1),
             sessions_dir,
             persistence,
             push,
+            hooks: hooks.with_contributors(extensions.contributors()),
             extensions,
             relays: crate::hub::Relayed::default(),
             next_label: AtomicU64::new(next_label),
@@ -1396,6 +1441,7 @@ impl SharedState {
             drains: crate::drain::Drains::default(),
             roots,
             vaults: crate::vault::Vaults::default(),
+            shims,
             worktrees_excluded_from_backups,
             worktree_idle_grace,
             sequences,
@@ -1406,6 +1452,7 @@ impl SharedState {
             shutdown: Shutdown::default(),
             usage: crate::usage::Usage::default(),
             product_version,
+            own_id,
             #[cfg(test)]
             stalls: crate::stall::Stalls::default(),
             fixtures: crate::fixtures::Fixtures::default(),
@@ -1422,7 +1469,35 @@ impl SharedState {
     /// Whether a record for `session_id` may be written.
     #[must_use]
     pub(crate) fn records(&self, session_id: &str) -> bool {
-        self.persistence != Persistence::Off && !self.is_deleted(session_id)
+        self.persistence != Persistence::Off
+            && !self.is_deleted(session_id)
+            && !self.is_side_chat(session_id)
+    }
+
+    pub(crate) fn mark_side_chat(&self, session_id: &str) {
+        self.side_chats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.to_string());
+    }
+
+    /// Whether `session_id` is the session of a hook's side chat.
+    #[must_use]
+    pub(crate) fn is_side_chat(&self, session_id: &str) -> bool {
+        self.side_chats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(session_id)
+    }
+
+    fn concerns_side_chat(&self, event: &Event) -> bool {
+        match event {
+            Event::SessionChanged(changed) => self.is_side_chat(&changed.session.id),
+            Event::SessionDeleted(deleted) => self.is_side_chat(&deleted.session_id),
+            other => other
+                .topic()
+                .is_some_and(|topic| topic.session_id().is_some_and(|id| self.is_side_chat(id))),
+        }
     }
 
     #[must_use]
@@ -1465,6 +1540,9 @@ impl SharedState {
     /// Fire-and-forget for [`Self::emit_lifecycle`]'s reason: a broadcast send never
     /// awaits and never fails on a missing receiver.
     pub fn publish(&self, event: Event) {
+        if self.concerns_side_chat(&event) {
+            return;
+        }
         // Held across the numbering and both sends: a session's state follows the
         // event it was read from, and `sessions` numbers go out in the order taken.
         let mut follower = self
@@ -1533,6 +1611,15 @@ impl SharedState {
     /// That is why every emission site can call this inline rather than
     /// spawning: there is nothing here to block on.
     pub fn emit_lifecycle(&self, event: Lifecycle) {
+        let id = match &event {
+            Lifecycle::SessionStarted(started) => started.envelope.session_id.as_deref(),
+            Lifecycle::SessionClosed { session_id, .. } => Some(session_id.as_str()),
+            Lifecycle::TurnEnded(turn) => Some(turn.envelope.session_id.as_str()),
+            Lifecycle::SessionArchived(archived) => Some(archived.envelope.session_id.as_str()),
+        };
+        if id.is_some_and(|id| self.is_side_chat(id)) {
+            return;
+        }
         let _ = self.lifecycle_tx.send(event);
     }
 
@@ -1551,13 +1638,11 @@ impl SharedState {
     /// An ask raised just before the agent's own turn opens is read as that turn's: the
     /// request can be handled before the output that opened the turn.
     pub(crate) fn adopt_asks_into_turn(&self, session_id: &str) {
-        self.permissions.adopt_into_turn(session_id);
-        self.elicitations.adopt_into_turn(session_id);
+        self.asks.adopt_into_turn(session_id);
     }
 
     fn has_asks(&self, session_id: &str, only: Option<AskScope>) -> bool {
-        self.permissions.has_pending_for(session_id, only)
-            || self.elicitations.has_pending_for(session_id, only)
+        self.asks.has_pending_for(session_id, only)
     }
 
     /// Drops the asks a turn raised and announces each one as cancelled; background
@@ -1584,14 +1669,8 @@ impl SharedState {
     }
 
     fn withdraw_asks(&self, session_id: &str, only: Option<AskScope>) {
-        self.permissions
-            .withdraw_session(session_id, only, |resolved| {
-                self.publish(Event::PermissionResolved(resolved));
-            });
-        self.elicitations
-            .withdraw_session(session_id, only, |resolved| {
-                self.publish(Event::ElicitationResolved(resolved));
-            });
+        self.asks
+            .withdraw_session(session_id, only, |event| self.publish(event));
     }
 
     /// Mints the next connection identity.
@@ -1690,6 +1769,11 @@ pub enum DaemonCommand {
         scripted: bool,
         /// `NewSessionRequest::unattended`, with its default applied.
         unattended: bool,
+        /// A hook's side chat: the session is hidden from the list, the bus and the hooks.
+        side_chat: bool,
+        /// Where the session comes from, as its hooks are told: a fork with nothing before
+        /// its cut is opened as a new one.
+        source: uniji_config::StartSource,
         /// The session whose agent asked for this one, through `_sh.uniji/self/start`.
         parent: Option<SessionId>,
         /// Set as a person sets it, before the session is first published.
@@ -1701,8 +1785,8 @@ pub enum DaemonCommand {
         system_prompt: Option<Box<uniji_protocol::session::SystemPrompt>>,
         /// Refused unless the adapter takes it.
         setup: crate::client_setup::ClientSetup,
-        /// Answered with the new session's id.
-        reply: oneshot::Sender<Result<SessionId, RpcError>>,
+        /// Answered with the new session.
+        reply: oneshot::Sender<Result<crate::hooks::Opened, RpcError>>,
     },
     /// ACP `session/options` for `cwd`, answered `None` by an adapter that does
     /// not advertise it, or whose answer is empty or an error.
@@ -1746,11 +1830,13 @@ pub enum DaemonCommand {
         system_prompt: Option<Box<uniji_protocol::session::SystemPrompt>>,
         /// Refused unless the adapter takes it.
         setup: crate::client_setup::ClientSetup,
-        /// Answered with the fork's id.
-        reply: oneshot::Sender<Result<SessionId, RpcError>>,
+        /// A hook's side chat: the fork is hidden from the list, the bus and the hooks.
+        side_chat: bool,
+        /// Answered with the fork.
+        reply: oneshot::Sender<Result<crate::hooks::Opened, RpcError>>,
     },
-    /// Rebind `session_id` to a fork of `acp_session_id` cut after the agent
-    /// message `cut` names, or to a fresh ACP session when `cut` is `None`,
+    /// Rebind `session_id` to a fork of `acp_session_id` cut at `cut`,
+    /// or to a fresh ACP session when `cut` is `None`,
     /// dropping its transcript from entry `from` on.
     RebindRewound {
         /// The session rewound.
@@ -1759,8 +1845,8 @@ pub enum DaemonCommand {
         acp_session_id: String,
         /// Where the session runs.
         cwd: PathBuf,
-        /// The id of the agent message the fork is cut after.
-        cut: Option<String>,
+        /// Where the fork is cut.
+        cut: Option<crate::fork::AgentCut>,
         /// The first entry dropped.
         from: uniji_protocol::entry::EntryId,
         /// For a `both` rewind, restored once the fork is open.

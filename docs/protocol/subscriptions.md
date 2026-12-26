@@ -178,6 +178,7 @@ new one without minting an id.
 | `_sh.uniji/account/changed`, `_sh.uniji/account/removed` | `accounts` | yes |
 | `_sh.uniji/auth/changed` | `auth` | yes |
 | [`_sh.uniji/backend/changed`](./servers.md#when-a-link-changes) | none | no |
+| [`_sh.uniji/agents/changed`](./initialization.md#when-the-agents-change) | none | no |
 | [`_sh.uniji/server/stopping`](./transports.md#a-server-that-stops) | none | no |
 
 `config_option_update` carries the session's whole option set

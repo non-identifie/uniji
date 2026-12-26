@@ -12,11 +12,11 @@ use uniji_daemon::ipc::handle_request;
 use uniji_daemon::reattach::{Reattached, resume_last_run};
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{
-    CancelLog, ForeignHost, Gate, HostedKit, HostedStub, PromptLog, Wake, boot_restored_declaring,
+    CancelLog, ForeignHost, Gate, HostedKit, HostedStub, PromptLog, Wake,
     harness_keeping_tokens_declaring, kit_hosted_stub_runner,
 };
 use uniji_protocol::daemon::ArchiveSelfRequest;
-use uniji_protocol::daemon::DaemonRequest;
+use uniji_protocol::daemon::{DaemonRequest, StartSelfRequest};
 use uniji_protocol::entry::v2::ContentBlock;
 use uniji_protocol::entry::{EntryBody, v2};
 use uniji_protocol::prompt::STOP_ERROR;
@@ -35,6 +35,9 @@ use uniji_protocol::{
 mod adapter_upgrade;
 mod agent_reload;
 mod background_work;
+mod session_tokens;
+mod start_hooks;
+mod stuck_start;
 
 const SOON: Duration = Duration::from_secs(5);
 
@@ -46,6 +49,8 @@ struct Restart {
     kit: HostedKit,
     /// The command the second daemon declares `stub` with, when not none.
     declared: Option<String>,
+    /// The hooks the second daemon declares.
+    hooks: Vec<uniji_config::Hook>,
 }
 
 impl Restart {
@@ -60,6 +65,7 @@ impl Restart {
             hosts: Arc::default(),
             kit: HostedKit::default(),
             declared: None,
+            hooks: Vec::new(),
         }
     }
 
@@ -75,6 +81,7 @@ impl Restart {
                 prompt_error: None,
                 command: Vec::new(),
                 cancels: CancelLog::new(),
+                never_initializes: None,
             },
             ..Self::new()
         }
@@ -177,10 +184,14 @@ impl Restart {
                 "stub".to_string(),
                 self.declared.clone().unwrap_or_default(),
             )];
-            let (state, unsettled) =
-                boot_restored_declaring(&self.sessions_dir, self.adapters(), specs).await;
+            let (state, unsettled) = start_hooks::boot(self, specs).await;
             state.extensions.serve_at(self.socket());
-            let report = resume_last_run(&state, &self.hosts_dir, unsettled).await;
+            let report = tokio::time::timeout(
+                SOON * 2,
+                resume_last_run(&state, &self.hosts_dir, unsettled),
+            )
+            .await
+            .expect("the daemon gets past its adapter hosts");
             work(state, report).await
         });
         runtime.shutdown_timeout(SOON);
@@ -259,7 +270,7 @@ async fn turn_ended(state: &Arc<SharedState>, session_id: &str) -> bool {
     )
 }
 
-/// Prompts `session_id` and waits for that turn to end.
+/// Prompts `session_id` and waits for that turn to end and its session to read so.
 async fn prompt(state: &Arc<SharedState>, session_id: &str) {
     let before = turn_ends(state, session_id).await;
     handle_request(
@@ -272,7 +283,9 @@ async fn prompt(state: &Arc<SharedState>, session_id: &str) {
     .await
     .expect("the prompt is accepted");
     tokio::time::timeout(SOON, async {
-        while turn_ends(state, session_id).await == before {
+        while turn_ends(state, session_id).await == before
+            || status(state, session_id).await == SessionState::Running
+        {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -678,6 +691,64 @@ fn a_turn_in_flight_finishes_after_the_restart() {
             assert_eq!(entries.matches(said).count(), 1, "{said} once in {entries}");
         }
         assert_ne!(status(&state, &id).await, SessionState::Running);
+    });
+}
+
+fn set_read_only(path: &std::path::Path, read_only: bool) {
+    let mut permissions = std::fs::metadata(path)
+        .expect("the session file")
+        .permissions();
+    permissions.set_readonly(read_only);
+    std::fs::set_permissions(path, permissions).expect("permissions change");
+}
+
+#[test]
+fn an_update_whose_write_failed_is_replayed_to_the_next_daemon() {
+    let restart = Restart::gated();
+    let socket = host_socket(&restart);
+    let (id, file) = restart.first_daemon(async |state| {
+        let id = new_session(&state).await;
+        prompt_unanswered(&state, &id).await;
+        until("the stub has the prompt", async || {
+            restart.kit.prompts.prompts().len() == 1
+        })
+        .await;
+        let acp = acp_session_id(&state, &id).await;
+        restart.wake().say(&acp, said("kept|")).expect("says");
+        until("the kept update is acknowledged", async || {
+            entries_json(&state, &id).await.contains("kept|")
+                && uniji_adapter_host::host_ack::read_ack(&socket) > 0
+        })
+        .await;
+        let acked = uniji_adapter_host::host_ack::read_ack(&socket);
+        let file = restart
+            .sessions_dir
+            .join(uniji_daemon::session_file::transcript_file_name(&id));
+        set_read_only(&file, true);
+        restart.wake().say(&acp, said("lost|")).expect("says");
+        until("the lost update is folded", async || {
+            entries_json(&state, &id).await.contains("lost|")
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            uniji_adapter_host::host_ack::read_ack(&socket),
+            acked,
+            "an update not written is not acknowledged"
+        );
+        (id, file)
+    });
+    set_read_only(&file, false);
+
+    restart.second_daemon(async |state, _| {
+        until("the replay folds the lost update", async || {
+            entries_json(&state, &id).await.contains("lost|")
+        })
+        .await;
+        let entries = entries_json(&state, &id).await;
+        for said in ["kept|", "lost|"] {
+            assert_eq!(entries.matches(said).count(), 1, "{said} once in {entries}");
+        }
     });
 }
 
@@ -1128,7 +1199,7 @@ fn a_pending_permission_is_offered_again_and_its_answer_reaches_the_agent() {
         let permission_id = {
             let mut asked = None;
             until("the permission is offered again", async || {
-                asked = state.permissions.pending_for(&id).pop();
+                asked = state.asks.permissions.pending_for(&id).pop();
                 asked.is_some()
             })
             .await;
@@ -1320,136 +1391,6 @@ fn a_held_session_refuses_a_system_prompt_its_agent_cannot_take_anew() {
 }
 
 #[test]
-fn a_reattach_hands_out_no_new_tokens() {
-    let restart = Restart::new();
-    let session = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        prompt(&state, &id).await;
-        id
-    });
-    let before = restart.tokens_kept();
-    assert_eq!(before.len(), 1, "{before:?}");
-
-    restart.second_daemon(async |_state, report| {
-        assert_eq!(report.bound, vec![session.clone()]);
-    });
-    assert_eq!(restart.tokens_kept(), before);
-}
-
-#[test]
-fn a_reattached_sessions_token_still_resolves() {
-    let restart = Restart::new();
-    let session = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        prompt(&state, &id).await;
-        id
-    });
-    let token = restart
-        .tokens_kept()
-        .keys()
-        .next()
-        .cloned()
-        .expect("the session's token is kept");
-
-    restart.second_daemon(async |state, _report| {
-        assert_eq!(
-            state.extensions.session_tokens().session(&token),
-            Some(session.clone())
-        );
-        uniji_daemon::ipc::handle_daemon_request(
-            DaemonRequest::ArchiveSelf(ArchiveSelfRequest {
-                token: token.clone(),
-                session_id: None,
-            }),
-            &state,
-        )
-        .await
-        .expect("the session tool reaches its session");
-    });
-}
-
-#[test]
-fn a_token_for_a_session_gone_while_down_is_dropped() {
-    let restart = Restart::new();
-    let (kept, gone) = restart.first_daemon(async |state| {
-        let kept = new_session(&state).await;
-        prompt(&state, &kept).await;
-        let gone = new_session(&state).await;
-        prompt(&state, &gone).await;
-        (kept, gone)
-    });
-    std::fs::remove_file(
-        restart
-            .sessions_dir
-            .join(uniji_daemon::session_file::transcript_file_name(&gone)),
-    )
-    .expect("the session's file is removed");
-
-    restart.second_daemon(async |_state, _report| {});
-    let sessions: Vec<String> = restart
-        .tokens_kept()
-        .values()
-        .filter_map(|session| session.as_str().map(str::to_string))
-        .collect();
-    assert_eq!(sessions, vec![kept]);
-}
-
-#[test]
-fn a_token_survives_a_restart_that_cannot_read_its_session() {
-    let restart = Restart::new();
-    let session = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        prompt(&state, &id).await;
-        id
-    });
-    let file = restart
-        .sessions_dir
-        .join(uniji_daemon::session_file::transcript_file_name(&session));
-    let readable = std::fs::read(&file).expect("the session's file is written");
-    std::fs::write(
-        &file,
-        b"{\"kind\":\"header\",\"spelled\":\"by a later build\"}\n",
-    )
-    .expect("the session's file is replaced");
-
-    let unreadable = std::fs::read(&file).expect("the replaced file reads");
-    let token = restart
-        .tokens_kept()
-        .keys()
-        .next()
-        .cloned()
-        .expect("the session's token is kept");
-    restart.lose_hosts();
-    let fresh = restart.second_daemon(async |state, _report| {
-        let tokens = state.extensions.session_tokens();
-        assert!(!tokens.holds(&token), "a dormant token reaches no server");
-        assert_eq!(tokens.session(&token), None);
-        new_session(&state).await
-    });
-    let generation = |id: &str| id.split(':').nth(1).and_then(|n| n.parse::<u64>().ok());
-    assert!(
-        generation(&fresh) > generation(&session),
-        "{fresh} reuses the generation of the dormant {session}"
-    );
-    assert_eq!(
-        std::fs::read(&file).expect("the unreadable file is still there"),
-        unreadable
-    );
-    assert_eq!(
-        restart.tokens_kept().get(&token).and_then(|id| id.as_str()),
-        Some(session.as_str())
-    );
-
-    std::fs::write(&file, readable).expect("the session's file is restored");
-    restart.second_daemon(async |state, _report| {
-        assert_eq!(
-            state.extensions.session_tokens().session(&token),
-            Some(session.clone())
-        );
-    });
-}
-
-#[test]
 fn shutdown_leaves_hosts_running() {
     let restart = Restart::new();
     let socket = host_socket(&restart);
@@ -1506,6 +1447,47 @@ fn a_foreign_host_is_waited_out_then_stopped() {
             last_stop_reason(&state, &id).await.as_deref(),
             Some(uniji_protocol::prompt::STOP_CANCELLED)
         );
+    });
+}
+
+#[test]
+fn a_parent_is_told_once_its_childs_foreign_host_is_waited_out() {
+    let restart = Restart::gated();
+    let (parent, child, acp) = restart.first_daemon(async |state| {
+        let parent = new_session(&state).await;
+        let tokens = state.extensions.session_tokens();
+        let token = tokens.mint().expect("mints");
+        tokens.bind(&token, parent.clone());
+        let start = DaemonRequest::StartSelf(StartSelfRequest {
+            token,
+            prompt: Some("review it".to_string()),
+            notify_on_finish: Some(true),
+            ..StartSelfRequest::default()
+        });
+        let started = uniji_daemon::ipc::handle_daemon_request(start, &state)
+            .await
+            .expect("starts");
+        let child = started["sessionId"].as_str().expect("an id").to_string();
+        let acp = acp_session_id(&state, &child).await;
+        (parent, child, acp)
+    });
+    restart.lose_hosts();
+    let host = ForeignHost::start(&restart.hosts_dir, "stub", 1, 2, vec![acp.clone()], vec![]);
+    restart.second_daemon(async |state, _| {
+        let transcript = Arc::clone(&state.sessions.lock().await[&parent].transcript);
+        let told = async || {
+            transcript.lock().await.iter().any(|entry| {
+                entry.body.is_prompt()
+                    && entry.body.text().is_some_and(|text| text.contains(&child))
+            })
+        };
+        uniji_daemon::finish_notice::deliver_owed(&state).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!told().await, "told while the child's turn runs");
+
+        host.end_turn(&acp);
+
+        until("the parent is told", told).await;
     });
 }
 

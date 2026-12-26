@@ -21,8 +21,7 @@ uniji agent add claude-acp
 else a pinned `npx` or `uvx` command, which needs Node 22 or later, or `uv`. It writes the
 agent into `~/.config/uniji/config.toml` and checks that it answers before writing.
 
-The daemon reads its configuration when it starts, so restart it now: `brew services
-restart uniji` with Homebrew, `uniji-service restart` with the installer.
+A running daemon takes the agent at once. One that is not running reads it when it starts.
 
 ## Sign in
 
@@ -57,5 +56,5 @@ the turn ends or needs a person, read the reply.
 Your agent can start and follow other sessions, or hand you a file, when you ask it to:
 [The tools an agent gets](agent-tools.md) has examples.
 
-`uniji docs` prints every command and what it prints, and `uniji config docs` every
-configuration key.
+`uniji docs` prints an index of the commands, `uniji docs <command>` what one takes and
+prints, and `uniji config docs` every configuration key.

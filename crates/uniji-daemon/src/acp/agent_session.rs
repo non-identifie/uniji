@@ -22,6 +22,7 @@ use crate::config::{
     self, DeclaredSession, ForkSessionAsDeclared, NewSessionAsDeclared, SessionConfig,
     SessionOptionsAsDeclared,
 };
+use crate::fork::AgentCut;
 use crate::session_file::Transcript;
 use crate::state::{InheritedTurn, SharedState};
 
@@ -81,9 +82,8 @@ pub(super) struct Bound {
 
 /// Resumes the agent's own session, or starts a fresh one when it cannot.
 ///
-/// Every fallback is deliberate and none of them fails the prompt — a resume
-/// that cannot recover the agent's context is worth strictly less than one that
-/// can, but it is still worth much more than an error:
+/// A lost context fails no prompt, since a fresh session beats an error, though that one is
+/// still checked for the hooks on tool calls, as any start is. It is started when:
 ///
 /// - the adapter advertises neither `loadSession` nor `session/resume`;
 /// - no ACP session id was persisted (a transcript predating the field);
@@ -92,6 +92,8 @@ pub(super) struct Bound {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn load_or_fresh(
     cx: &ConnectionTo<Agent>,
+    state: &SharedState,
+    adapter: &str,
     session_id: &str,
     acp_session_id: Option<String>,
     cwd: Option<std::path::PathBuf>,
@@ -111,6 +113,10 @@ pub(super) async fn load_or_fresh(
     if let Some(rebind) = rebind
         && let Some(acp_session_id) = acp_session_id
     {
+        // An agent that never lost the session was checked when it started it.
+        if rebind != Rebind::Attach {
+            crate::shim::refuse_unhooked(state, adapter, Some(&cwd), None).await?;
+        }
         let raw = cx.clone().into_raw();
         let bound = match rebind {
             Rebind::Load => {
@@ -164,6 +170,7 @@ pub(super) async fn load_or_fresh(
         }
     }
 
+    crate::shim::refuse_unhooked(state, adapter, Some(&cwd), meta.clone()).await?;
     let (session, declared) =
         create_session(cx, &cwd, handed, Vec::new(), system_prompt, meta).await?;
     let config = SessionConfig::declared(&declared);
@@ -309,8 +316,15 @@ pub(super) async fn open_agent_session(
             cut,
             seed,
         } => {
-            let (session, declared) =
-                fork_session(cx, cwd, acp_session_id, cut, handed, system_prompt).await?;
+            let (session, declared) = fork_session(
+                cx,
+                cwd,
+                acp_session_id,
+                AgentCut::AfterMessage(cut),
+                handed,
+                system_prompt,
+            )
+            .await?;
             Ok((session, declared, seed, false))
         }
     }
@@ -320,13 +334,18 @@ pub(super) async fn fork_session(
     cx: &ConnectionTo<Agent>,
     cwd: &std::path::Path,
     acp_session_id: String,
-    cut: String,
+    cut: AgentCut,
     handed: Handed,
     system_prompt: Option<v1::SystemPrompt>,
 ) -> Result<(AttachedSession, DeclaredSession), agent_client_protocol::Error> {
     let mut request =
         ForkSessionAsDeclared::new(acp_session_id, cwd, handed).instructed(system_prompt);
-    request.inner.meta = Some(crate::fork::air_cut_meta(&cut));
+    match cut {
+        AgentCut::AfterMessage(message) => {
+            request.inner.meta = Some(crate::fork::air_cut_meta(&message));
+        }
+        AgentCut::AtCursor(cursor) => request.inner.cursor_id = Some(cursor.into()),
+    }
     let declared = cx.send_request(request).block_task().await?;
     let session = AttachedSession::attach(cx.clone().into_raw(), declared.session_id.clone())?;
     Ok((session, declared))

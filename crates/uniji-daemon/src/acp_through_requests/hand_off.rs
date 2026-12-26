@@ -4,16 +4,16 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 use uniji_protocol::{
     event::Event,
-    prompt::{CancelSessionNotification, PromptRequest, PromptRequestExt},
+    prompt::{CancelSessionNotification, ContentBlock, PromptRequest, PromptRequestExt},
     request::ClientRequest,
-    session::NewSessionRequest,
+    session::{DeleteSessionRequest, NewSessionRequest},
 };
 
 use crate::sequence::SequencedEvent;
 use crate::state::SharedState;
 use crate::testing::{
     CancelLog, Gate, PromptLog, SteerAnswer, SteerLog, cancellable_stub_runner, harness,
-    steering_stub_runner,
+    prompt_stub_runner, steering_stub_runner,
 };
 
 const SOON: Duration = Duration::from_secs(5);
@@ -132,6 +132,95 @@ async fn a_cancel_before_the_hand_off_withdraws_the_prompt_and_records_nothing()
             .all(|update| update.stop_reason.is_none()),
         "no turn ran, so none ends"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawn_prompt_leaves_the_text_of_the_start_to_the_next() {
+    let prompts = PromptLog::new();
+    let runner = prompt_stub_runner("acp", None, prompts.clone());
+    let (state, _events) = harness(vec![("claude".to_string(), runner)]);
+    let session_id = new_session(&state).await;
+    let hooks = &state.hooks;
+    hooks
+        .hold_from_start(&state, &session_id, "rules".into())
+        .await;
+    let held = state.stalls.hand_off.arm(&session_id);
+
+    let answering = prompting(&state, &session_id, "never sent");
+    held.reached().await;
+    cancel(&state, &session_id).await;
+    withdrawn(answering).await;
+    held.release();
+
+    let answering = prompting(&state, &session_id, "hi");
+    answering.await.expect("joins").expect("is taken");
+    tokio::time::timeout(SOON, async {
+        while prompts.prompts().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("reaches the agent");
+    let sent = serde_json::to_value(&prompts.prompts()[0]).expect("encodes");
+    assert_eq!([&sent[0]["text"], &sent[1]["text"]], ["hi", "rules"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_text_of_a_start_titles_no_session() {
+    let prompts = PromptLog::new();
+    let runner = prompt_stub_runner("acp", None, prompts.clone());
+    let (state, _events) = harness(vec![("claude".to_string(), runner)]);
+    let session_id = new_session(&state).await;
+    let hooks = &state.hooks;
+    hooks
+        .hold_from_start(&state, &session_id, "rules".into())
+        .await;
+    let titled = async || state.sessions.lock().await[&session_id].label.clone();
+    let minted = titled().await;
+
+    let image = ContentBlock::Image(uniji_protocol::prompt::ImageContent::new(
+        "UklGRg==",
+        "image/webp",
+    ));
+    let request = PromptRequest::new(session_id.clone(), vec![image]);
+    let prompted = crate::ipc::handle_request(ClientRequest::Prompt(request), &state).await;
+    prompted.expect("is taken");
+    let sent = async || {
+        while prompts.prompts().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(SOON, sent())
+        .await
+        .expect("reaches the agent");
+    let sent = serde_json::to_value(&prompts.prompts()[0]).expect("encodes");
+    assert_eq!(sent[1]["text"], "rules");
+    assert_eq!(titled().await, minted);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_session_leaves_no_text_of_its_start() {
+    let runner = prompt_stub_runner("acp", None, PromptLog::new());
+    let (state, _events) = harness(vec![("claude".to_string(), runner)]);
+    let session_id = new_session(&state).await;
+    let told_of = || {
+        let mut told = Vec::new();
+        state.hooks.tell_of_start(&session_id, &mut told);
+        told.len()
+    };
+    let start_ends = || {
+        let hooks = &state.hooks;
+        hooks.hold_from_start(&state, &session_id, "rules".into())
+    };
+    start_ends().await;
+    assert_eq!(told_of(), 1);
+    start_ends().await;
+    let request = DeleteSessionRequest::new(session_id.clone());
+    let deleted = crate::ipc::handle_request(ClientRequest::Delete(request), &state).await;
+    deleted.expect("deletes");
+    assert_eq!(told_of(), 0);
+    start_ends().await;
+    assert_eq!(told_of(), 0, "a hook that ended after the delete");
 }
 
 #[tokio::test(flavor = "multi_thread")]

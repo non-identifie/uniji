@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- The session server's `list_sessions` answers `{sessions, left_out}` rather than an array
+  (**breaking**): at most 100 sessions, those not asleep first, then the most recently active. Its
+  `cwd` keeps only the sessions in that directory.
+- `uniji hooks install` and `uninstall` add and remove Uniji's hook in an agent's own
+  configuration, Claude Code's so far, and `uniji agent add` installs it unless given
+  `--no-hooks`. `uniji hook`, hidden, is what the agent runs. It carries tool calls, prompts and
+  session starts, and is silent on the last two in a session the daemon hosts.
+- The session server's `rename_session` takes no `title` too, and then has one generated, which
+  leaves a person's in place.
 - `uniji --server` connects to that server alone, and takes an SSH host nothing declares
   (`ssh://user@host:2222`, `user@host` or `host`); it no longer narrows a list of every server
   (**breaking**).

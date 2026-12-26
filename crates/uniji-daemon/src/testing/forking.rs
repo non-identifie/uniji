@@ -1,19 +1,18 @@
-//! A stub agent that forks, and one that announces cursors and rewinds at them.
+//! A stub agent that forks, and one that announces cursors and forks at them.
 
 use super::*;
 
 /// The session a `session/fork` named, and its `_meta`.
 pub type Forked = (String, Option<Meta>);
 
-/// What a [`ForkLog::with_cursors`] agent last reported in each session, and the rewinds it
-/// was asked for.
+/// What a [`ForkLog::with_cursors`] agent last reported in each session, and the cursors it
+/// was asked to fork at.
 #[derive(Clone, Debug, Default)]
 pub(super) struct CursorStub {
     announces: bool,
-    refuses: bool,
     revokes: bool,
     last: Arc<std::sync::Mutex<HashMap<String, CursorAnchor>>>,
-    rewinds: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    forked_at: Arc<std::sync::Mutex<Vec<(String, String)>>>,
     next: Arc<AtomicU64>,
 }
 
@@ -34,11 +33,7 @@ impl CursorStub {
         let n = self.next.fetch_add(1, Ordering::SeqCst) + 1;
         Some(SessionUpdate::CursorUpdate(
             CursorUpdate::new(format!("c-{n}"))
-                .capabilities(
-                    CursorCapabilities::new()
-                        .fork(CursorForkCapabilities::new())
-                        .rewind(CursorRewindCapabilities::new()),
-                )
+                .capabilities(CursorCapabilities::new().fork(CursorForkCapabilities::new()))
                 .anchor(anchor),
         ))
     }
@@ -62,6 +57,7 @@ pub struct ForkLog {
     pub(super) cancelled: Gate,
     pub(super) released: Gate,
     pub(super) refuses: bool,
+    pub(super) reply: &'static str,
     pub(super) cursors: CursorStub,
     pub(super) setups: SetupLog,
     pub(super) system_prompts: SystemPromptLog,
@@ -78,6 +74,7 @@ impl Default for ForkLog {
             cancelled: Gate::closed(),
             released: Gate::closed(),
             refuses: false,
+            reply: "answered",
             cursors: CursorStub::default(),
         }
     }
@@ -117,6 +114,15 @@ impl ForkLog {
             .clone()
     }
 
+    /// A log whose agent answers each prompt with `reply`.
+    #[must_use]
+    pub fn replying(reply: &'static str) -> Self {
+        Self {
+            reply,
+            ..Self::default()
+        }
+    }
+
     /// A log whose agent refuses every `session/fork`.
     #[must_use]
     pub fn refusing() -> Self {
@@ -127,7 +133,7 @@ impl ForkLog {
     }
 
     /// A log whose agent announces a cursor `c-<n>` before each prompt but a session's first,
-    /// and serves `session/rewind` at one.
+    /// and forks at one.
     #[must_use]
     pub fn with_cursors() -> Self {
         Self {
@@ -139,15 +145,7 @@ impl ForkLog {
         }
     }
 
-    /// [`Self::with_cursors`], whose agent refuses every `session/rewind`.
-    #[must_use]
-    pub fn refusing_rewinds() -> Self {
-        let mut log = Self::with_cursors();
-        log.cursors.refuses = true;
-        log
-    }
-
-    /// A [`Self::with_cursors`] log whose agent takes back the rewind of `c-1` as it ends the turn
+    /// A [`Self::with_cursors`] log whose agent takes back the fork at `c-1` as it ends the turn
     /// after the one the cursor came with.
     #[must_use]
     pub fn revoking() -> Self {
@@ -156,11 +154,11 @@ impl ForkLog {
         log
     }
 
-    /// Each `session/rewind` asked for: the ACP session and the cursor.
+    /// Each `session/fork` asked for at a cursor: the ACP session and the cursor.
     #[must_use]
-    pub fn rewinds(&self) -> Vec<(String, String)> {
+    pub fn forked_at(&self) -> Vec<(String, String)> {
         self.cursors
-            .rewinds
+            .forked_at
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -184,11 +182,19 @@ impl ForkLog {
             .push(session_id);
     }
 
-    fn record(&self, session_id: String, meta: Option<Meta>) {
+    fn record(&self, request: &ForkSessionRequest) {
+        let session_id = request.session_id.to_string();
+        if let Some(cursor) = &request.cursor_id {
+            self.cursors
+                .forked_at
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((session_id.clone(), cursor.to_string()));
+        }
         self.forks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push((session_id, meta));
+            .push((session_id, request.meta.clone()));
     }
 }
 
@@ -255,7 +261,7 @@ pub(crate) fn forking_stub_agent(
                     log.setups.record_fork(&request);
                     log.system_prompts
                         .record("session/fork", request.system_prompt.as_ref());
-                    log.record(request.session_id.to_string(), request.meta);
+                    log.record(&request);
                     if log.refuses {
                         return responder.respond_with_result(Err(
                             agent_client_protocol::Error::internal_error(),
@@ -263,26 +269,6 @@ pub(crate) fn forking_stub_agent(
                     }
                     let n = next_session.fetch_add(1, Ordering::SeqCst);
                     responder.respond(ForkSessionResponse::new(format!("{id_prefix}-{n}")))
-                })
-                .await
-                .if_request(async |request: RewindSessionRequest, responder| {
-                    let session_id = request.session_id.to_string();
-                    let cursor_id = request.cursor_id.to_string();
-                    log.cursors
-                        .rewinds
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push((session_id, cursor_id));
-                    if log.cursors.refuses {
-                        return responder.respond_with_result(Err(
-                            agent_client_protocol::Error::internal_error(),
-                        ));
-                    }
-                    connection.send_notification(SessionNotification::new(
-                        request.session_id,
-                        SessionUpdate::SessionRewound(SessionRewound::new(request.cursor_id)),
-                    ))?;
-                    responder.respond(RewindSessionResponse::new())
                 })
                 .await
                 .if_request(async |request: PromptRequest, responder| {
@@ -359,7 +345,7 @@ fn answer_forking_prompt(
     connection.send_notification(SessionNotification::new(
         request.session_id,
         SessionUpdate::AgentMessageChunk(
-            ContentChunk::new("answered".into()).message_id(MessageId::new(format!("am-{n}"))),
+            ContentChunk::new(log.reply.into()).message_id(MessageId::new(format!("am-{n}"))),
         ),
     ))?;
     responder.respond(PromptResponse::new(StopReason::EndTurn))
@@ -368,20 +354,5 @@ fn answer_forking_prompt(
 /// A runner whose agent advertises `session/fork` and reports itself as `name`,
 /// recording each fork in `log`.
 pub fn forking_stub_runner(id_prefix: &'static str, name: String, log: ForkLog) -> AdapterRunner {
-    Arc::new(move |ctx: AdapterCtx| {
-        let log = log.clone();
-        let name = name.clone();
-        Box::pin(async move {
-            run_agent_connection(
-                ctx.name,
-                ctx.generation,
-                forking_stub_agent(id_prefix, name, log),
-                TraceLog::new(),
-                ctx.cmd_rx,
-                ctx.state,
-                ctx.ready,
-            )
-            .await
-        }) as BoxFuture<'static, Result<()>>
-    })
+    agent_runner(move || forking_stub_agent(id_prefix, name.clone(), log.clone()))
 }

@@ -132,6 +132,8 @@ fn capabilities() -> AgentCapabilities {
             .with(uniji_protocol::meta::key::WORKTREE)
             .with(uniji_protocol::meta::key::START_KEY)
             .with(uniji_protocol::meta::key::PAGE)
+            .with(uniji_protocol::meta::key::ATTENTION)
+            .with(uniji_protocol::meta::key::PENDING_ARCHIVE)
             .with_marks(&[MarkKind::Pinned, MarkKind::Parked]),
     )
 }
@@ -530,6 +532,11 @@ fn acknowledgements() -> Vec<(&'static str, Value)> {
         (method::MARK_READ, to_json(&MarkReadResponse {})),
         (method::SET_MARK, to_json(&SetMarkResponse {})),
         (
+            method::DISMISS_ATTENTION,
+            to_json(&DismissAttentionResponse {}),
+        ),
+        (method::DISARM_ARCHIVE, to_json(&DisarmArchiveResponse {})),
+        (
             method::TERMINAL_CANCEL,
             to_json(&CancelTerminalResponse::new()),
         ),
@@ -572,6 +579,9 @@ fn events() -> Vec<Event> {
         }),
         Event::BackendChanged(BackendChangedNotification {
             backend: lost_backend(),
+        }),
+        Event::AgentsChanged(AgentList {
+            agents: vec![advertised_adapter(), labelled_adapter()],
         }),
         Event::ServerStopping(ServerStoppingNotification {}),
         Event::PermissionRequested(permission_requested_params()),

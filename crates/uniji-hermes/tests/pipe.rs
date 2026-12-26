@@ -5,17 +5,9 @@ use crate::common;
 use std::time::Duration;
 
 use uniji_hermes::testing::FakeHermes;
-use uniji_hermes::{Login, OpenError, SharedSession, open_pipe, open_pipe_sharing};
+use uniji_hermes::{OpenError, SharedSession, open_pipe, open_pipe_sharing};
 
-use common::{PASSWORD, TAPE, USERNAME};
-
-fn login(url: String, password: &str) -> Login {
-    Login {
-        url,
-        username: USERNAME.into(),
-        password: password.into(),
-    }
-}
+use common::{PASSWORD, TAPE, USERNAME, login};
 
 async fn taped() -> FakeHermes {
     let fake = FakeHermes::start(USERNAME, PASSWORD).await;

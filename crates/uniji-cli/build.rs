@@ -8,7 +8,7 @@
 //!
 //! Builds from a source tarball have no repository to ask, so the sha reads
 //! `unknown` and every update reinstalls. That is the safe direction: the
-//! failure mode is redundant work, never a false "already current".
+//! failure mode is redundant work, never a false "already current". A debug build reads `dev`.
 
 use std::process::Command;
 
@@ -20,6 +20,13 @@ fn main() {
         && !sha.is_empty()
     {
         println!("cargo:rustc-env=UNIJI_BUILD_SHA={sha}");
+        return;
+    }
+
+    // Only an installed or released binary is asked for its commit. Stamped, a debug build would
+    // recompile this crate and all that links it after every commit.
+    if std::env::var("PROFILE").is_ok_and(|profile| profile == "debug") {
+        println!("cargo:rustc-env=UNIJI_BUILD_SHA=dev");
         return;
     }
 

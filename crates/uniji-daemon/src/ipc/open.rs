@@ -40,16 +40,11 @@ pub(crate) async fn open_session(
     let available_commands = entry.available_commands.clone();
     let prompt_suggestions = entry.prompt_suggestions.shown().to_vec();
     // A client not connected when the request was broadcast finds it here.
-    let pending_permissions = state.permissions.pending_for(&params.session_id);
-    let pending_elicitations = state.elicitations.pending_for(&params.session_id);
+    let pending_permissions = state.asks.permissions.pending_for(&params.session_id);
+    let pending_elicitations = state.asks.elicitations.pending_for(&params.session_id);
     // Read under the transcript lock, which every persist that raises it holds
     // (`session_file::record_entry`), so the number covers exactly this snapshot.
-    let seq = state
-        .sequences
-        .session(&params.session_id)
-        .await
-        .current()
-        .await;
+    let seq = state.sequences.current_of(&params.session_id).await;
     drop(transcript);
     drop(sessions);
     #[cfg(test)]
@@ -96,12 +91,7 @@ pub(crate) async fn page_session(
         })
         .unwrap_or_default();
     // Under the transcript lock, for the reason `open_session` reads its own there.
-    let seq = state
-        .sequences
-        .session(&params.session_id)
-        .await
-        .current()
-        .await;
+    let seq = state.sequences.current_of(&params.session_id).await;
     drop(transcript);
     drop(sessions);
     #[cfg(test)]

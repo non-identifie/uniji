@@ -188,6 +188,11 @@ impl Sequences {
         )
     }
 
+    /// The last sequence number assigned in `session_id`.
+    pub(crate) async fn current_of(&self, session_id: &str) -> Seq {
+        self.session(session_id).await.current().await
+    }
+
     /// Seeds each session's counter with what its file already holds, so the
     /// next record written is `max + 1`.
     ///

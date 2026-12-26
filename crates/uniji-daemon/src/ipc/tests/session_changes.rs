@@ -249,7 +249,46 @@ async fn a_cancel_sent_before_an_ask_is_held_withdraws_it() {
     })
     .await
     .expect("the ask is withdrawn");
-    assert_eq!(state.permissions.pending_for(&asking).len(), 0);
+    assert_eq!(state.asks.permissions.pending_for(&asking).len(), 0);
+}
+
+/// An elicitation follows the permission's rule: a cancel sent while its call was queued
+/// withdraws it at once, rather than when the turn ends.
+#[tokio::test]
+async fn a_cancel_sent_before_an_elicitation_is_held_withdraws_it() {
+    let mut adapters = stub_adapter();
+    adapters.push((
+        "eliciting".to_string(),
+        crate::testing::eliciting_stub_runner(
+            "eliciting-session",
+            crate::testing::ElicitationLog::new(),
+            crate::testing::ElicitationShape::Claude,
+            std::time::Duration::ZERO,
+        ),
+    ));
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (state, mut events) = harness_at(dir.path().to_path_buf(), adapters);
+    let asking = mint_on(&state, "eliciting").await;
+    let held = state.stalls.ask.arm(&asking);
+    drive_prompt(&state, &asking, "ask me").await;
+    held.reached().await;
+
+    cancel_session(CancelSessionNotification::new(asking.clone()), &state)
+        .await
+        .expect("cancels");
+    held.release();
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.expect("publishing");
+            if matches!(event.event, Event::ElicitationResolved(_)) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the elicitation is withdrawn");
+    assert_eq!(state.asks.elicitations.pending_for(&asking).len(), 0);
 }
 
 /// A cancel is best-effort — it does not promise the turn stopped — so
@@ -484,9 +523,10 @@ async fn raise_permission(
 ) -> (String, String) {
     let asking = mint_on(state, "asking").await;
     drive_prompt(state, &asking, "write the file").await;
-    // Synchronizes on the raise's publish: by then `state.permissions` holds the request.
+    // Synchronizes on the raise's publish: by then `state.asks.permissions` holds the request.
     wait_for_listed_status(events, &asking, SessionState::RequiresAction).await;
     let permission_id = state
+        .asks
         .permissions
         .pending_for(&asking)
         .into_iter()
@@ -503,7 +543,7 @@ async fn raise_permission(
 /// silently, the guard turn-count transitions already have.
 ///
 /// **One exception to that guarantee.** A permission withdrawn by
-/// `PermissionLease::drop` (the `permission` module) moves a row off `Blocked` with
+/// `Lease::drop` (the `asks` module) moves a row off `Blocked` with
 /// no publish at all — a synchronous `Drop` cannot `await` — so there is no
 /// variant here for `all()` to name it by, and no test can pin what does
 /// not exist as a case.

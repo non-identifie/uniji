@@ -31,9 +31,7 @@ use uniji_protocol::entry::v2::{
 use uniji_protocol::entry::{EntryBody, EntryId};
 use uniji_protocol::envelope::{Envelope, RequestId, ResponsePayload, RpcError, error_code};
 use uniji_protocol::event::Event;
-use uniji_protocol::permission::{
-    PermissionRequestedNotification, RespondPermissionRequest, permission_allows,
-};
+use uniji_protocol::permission::{PermissionRequestedNotification, RespondPermissionRequest};
 use uniji_protocol::prompt::{
     CancelSessionNotification, PromptRequest, PromptRequestExt, STOP_ERROR, StateUpdateNotification,
 };
@@ -95,8 +93,8 @@ pub enum Permissions {
     Fail,
     /// Both are left for another client to answer.
     Wait,
-    /// A permission request is answered allow-once, or with the first allowing
-    /// option when none is allow-once; a question is cancelled.
+    /// A permission request is answered allow-once, never allow-always, and
+    /// fails the run when none is allow-once; a question is cancelled.
     AllowAll,
 }
 
@@ -501,24 +499,18 @@ enum Absorbed {
 
 /// The option `--dangerously-allow-all` answers with.
 ///
-/// **`allow_once`, never `allow_always`**, falling back to the first
-/// allow-shaped option only when the agent offered no once-variant.
-/// `allow_always` asks the *agent* to remember, so a scripted run would quietly
-/// widen what later interactive sessions do — persistent state written from a
-/// non-interactive context that Uniji, holding no policy, can neither see nor
-/// undo.
+/// **`allow_once`, never `allow_always`**, even when the agent offers no
+/// once-variant. `allow_always` asks the *agent* to remember, so a scripted run
+/// would quietly widen what later interactive sessions do — persistent state
+/// written from a non-interactive context that Uniji, holding no policy, can
+/// neither see nor undo.
 ///
-/// `None` when nothing offered would allow the call. The run then fails as it
-/// would without the flag rather than picking a rejection.
+/// `None` when no `allow_once` is offered. The run then fails as it would
+/// without the flag rather than picking another option.
 fn allow_once_option(options: &[PermissionOption]) -> Option<&PermissionOption> {
     options
         .iter()
         .find(|option| option.kind == PermissionOptionKind::AllowOnce)
-        .or_else(|| {
-            options
-                .iter()
-                .find(|option| permission_allows(&option.kind))
-        })
 }
 
 /// A run that has decided to stop, waiting for its cancelled turn to end.
@@ -1428,10 +1420,10 @@ mod tests {
         );
     }
 
-    /// ...falling back to the first allow-shaped option only when no
-    /// once-variant exists at all.
+    /// ...and never `allow_always` in its place: with no once-variant on
+    /// offer, the run fails unanswered.
     #[tokio::test]
-    async fn an_agent_offering_no_once_variant_falls_back_to_the_first_allow_shaped_one() {
+    async fn an_agent_offering_only_allow_always_fails_the_run_unanswered() {
         let absorbed = absorbed(
             Permissions::AllowAll,
             "s1",
@@ -1444,7 +1436,7 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(absorbed, answer("always"));
+        assert_eq!(absorbed, Absorbed::PermissionNeeded("a tool".to_string()));
     }
 
     /// Picking a rejection on a script's behalf would be as much a choice

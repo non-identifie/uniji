@@ -1,0 +1,40 @@
+---
+source: crates/uniji-ahp/src/translate.rs
+assertion_line: 408
+expression: "fold(&[chat(ended, Value::Null)]).await"
+---
+[
+  {
+    "sessionUpdate": "user_message",
+    "messageId": "msg-1",
+    "content": [
+      {
+        "type": "text",
+        "text": "a"
+      }
+    ]
+  },
+  {
+    "sessionUpdate": "_sh.uniji/turn_end",
+    "stopReason": "cancelled"
+  },
+  {
+    "sessionUpdate": "user_message",
+    "messageId": "msg-3",
+    "content": [
+      {
+        "type": "text",
+        "text": "b"
+      }
+    ]
+  },
+  {
+    "sessionUpdate": "_sh.uniji/error",
+    "message": "Slow down",
+    "code": "-32603"
+  },
+  {
+    "sessionUpdate": "_sh.uniji/turn_end",
+    "stopReason": "error"
+  }
+]

@@ -539,8 +539,9 @@ pub(crate) fn draw_completion(
             Role::Dim.style(colour),
         ));
     }
-    let first = (completion.selected + 1).saturating_sub(LISTED);
-    for (at, entry) in matches.iter().enumerate().skip(first).take(LISTED) {
+    let listed = LISTED.min(usize::from(above.height).saturating_sub(lines.len()));
+    let first = (completion.selected + 1).saturating_sub(listed);
+    for (at, entry) in matches.iter().enumerate().skip(first).take(listed) {
         let here = at == completion.selected;
         let mark = if here { " › " } else { "   " };
         let tail = if entry.browsable { "/" } else { "" };
@@ -584,6 +585,35 @@ mod tests {
             browsable,
             is_repo_root: None,
         }
+    }
+
+    #[test]
+    fn the_selected_completion_stays_drawn_where_fewer_rows_fit() {
+        let typed = draft("@");
+        let mut completion =
+            completing(&typed, Path::new("/work"), None, None, 1).expect("a completion");
+        completion.read(Ok(["a1", "a2", "a3", "a4", "a5", "a6"]
+            .into_iter()
+            .map(|name| entry(name, false))
+            .collect()));
+        for _ in 0..5 {
+            completion.step(true);
+        }
+        let backend = ratatui::backend::TestBackend::new(30, 3);
+        let mut terminal = ratatui::Terminal::new(backend).expect("a terminal");
+        terminal
+            .draw(|frame| draw_completion(frame, frame.area(), &completion, Scheme::Off))
+            .expect("draws");
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = buffer
+            .content()
+            .chunks(usize::from(buffer.area.width))
+            .map(|cells| cells.iter().map(ratatui::buffer::Cell::symbol).collect())
+            .collect();
+        assert_eq!(
+            rows.iter().map(|row| row.trim_end()).collect::<Vec<_>>(),
+            ["   a4", "   a5", " › a6"]
+        );
     }
 
     #[test]

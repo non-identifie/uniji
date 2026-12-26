@@ -72,3 +72,33 @@ blocks require their bytes, so a link cannot keep their shape.
 
 *Ends:* when ACP's `image` and `audio` blocks can carry a reference in place of
 their bytes.
+
+## D4
+
+**`session/archive` takes `force`.** ACP's `session/archive` carries a session id and
+nothing else, and archives. Uniji's reads `_meta["sh.uniji/sessionArchive"].force`, which
+skips the guards a person configured on `PreArchive`, and answers
+`_meta["sh.uniji/sessionArchive"].checking: true` when nothing is archived yet: a guard asked the
+session's agent to check first, or the archive waits for the running turn to end
+([session-setup.md](./session-setup.md#archiving-a-session)). A server that guards an
+archive declares `capabilities.session._meta["sh.uniji/archiveForce"]`.
+
+*Why:* a person who configures a check has said archiving needs one, and a check that
+cannot be dismissed traps a session behind a broken script. `force` is the way past, as
+`git commit --no-verify` is, and it waives the question without waiving what removing a
+worktree protects. ACP's archive has no refusal a client can retry past.
+
+*Ends:* when ACP's archive carries a way to refuse and to override a refusal.
+
+## D5
+
+**`session/set_title` may have no `title`.** ACP's carries the title to store. Uniji's, on a
+server declaring `capabilities.session._meta["sh.uniji/generateTitle"]`, may leave it out,
+and the server then generates one, stores it and answers it
+([session-setup.md](./session-setup.md#asking-for-a-title)).
+
+*Why:* the server holds the transcript and the agent, so it can name a session no client has
+open, and one rule there settles which title stays. A method of Uniji's own would do what
+`session/set_title` does, with the same result, tiers and notification.
+
+*Ends:* when ACP defines a request for a title.

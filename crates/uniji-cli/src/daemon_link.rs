@@ -12,7 +12,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{Mutex, oneshot};
 use uniji_client::{DaemonWriter, UnixLink};
 use uniji_protocol::daemon::{Profile, initialize_as};
-use uniji_protocol::envelope::{Envelope, RequestId, ResponsePayload, RpcError};
+use uniji_protocol::envelope::{Envelope, RequestId, ResponsePayload, RpcError, error_code};
 use uniji_protocol::request::ClientRequest;
 
 /// The variable that carries the daemon socket's path to the server.
@@ -61,10 +61,7 @@ impl Connection {
         let reader_closed = closed.clone();
         tokio::spawn(async move {
             while let Ok(Some(line)) = lines.next_line().await {
-                if let Ok(Envelope::Response {
-                    id: Some(id),
-                    payload,
-                }) = serde_json::from_str(&line)
+                if let Some((id, payload)) = answer_in(&line)
                     && let Some(waiting) = answering.lock().await.remove(&id)
                 {
                     let _ = waiting.send(payload);
@@ -78,6 +75,30 @@ impl Connection {
             pending,
             closed,
         })
+    }
+}
+
+/// The call `line` answers and its payload. A response that does not decode still answers
+/// its call, with the decode error, so the call does not wait for an answer already given.
+fn answer_in(line: &str) -> Option<(RequestId, ResponsePayload)> {
+    match serde_json::from_str(line) {
+        Ok(Envelope::Response {
+            id: Some(id),
+            payload,
+        }) => Some((id, payload)),
+        Ok(_) => None,
+        Err(error) => {
+            let raw: serde_json::Value = serde_json::from_str(line).ok()?;
+            if raw.get("method").is_some() {
+                return None;
+            }
+            let id = serde_json::from_value(raw.get("id")?.clone()).ok()?;
+            let unread = RpcError::new(
+                error_code::PARSE_ERROR,
+                format!("the Uniji daemon's answer could not be read: {error}"),
+            );
+            Some((id, ResponsePayload::Error(unread)))
+        }
     }
 }
 
@@ -252,6 +273,19 @@ mod tests {
     /// A daemon that completes the handshake, then answers `answers` requests
     /// with `{"ok": true}` before hanging up.
     fn fake_daemon(socket: &Path, answers: usize) -> tokio::task::JoinHandle<()> {
+        fake_daemon_answering(
+            socket,
+            answers,
+            |id| serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}}),
+        )
+    }
+
+    /// Like [`fake_daemon`], answering each request after the handshake with `answer(id)`.
+    fn fake_daemon_answering(
+        socket: &Path,
+        answers: usize,
+        answer: fn(&serde_json::Value) -> serde_json::Value,
+    ) -> tokio::task::JoinHandle<()> {
         let _ = std::fs::remove_file(socket);
         let listener = UnixListener::bind(socket).expect("binds");
         tokio::spawn(async move {
@@ -263,20 +297,19 @@ mod tests {
                     return;
                 };
                 let request: serde_json::Value = serde_json::from_str(&line).expect("json");
-                let result = if answered == 0 {
-                    serde_json::json!({
+                let answer = if answered == 0 {
+                    let result = serde_json::json!({
                         "protocolVersion": 2,
                         "info": {"name": "fake", "version": "0"},
                         "capabilities": {},
                         "_meta": {"sh.uniji/initialize": {
                             "version": uniji_protocol::initialize::protocol_version(),
                         }},
-                    })
+                    });
+                    serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": result})
                 } else {
-                    serde_json::json!({"ok": true})
+                    answer(&request["id"])
                 };
-                let answer =
-                    serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
                 write
                     .write_all(format!("{answer}\n").as_bytes())
                     .await
@@ -309,6 +342,26 @@ mod tests {
                 .await
                 .expect("answered in time");
         assert_eq!(answer, Ok(serde_json::json!({"ok": true})));
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_does_not_decode_ends_the_call_with_why() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("uniji.sock");
+        let daemon = fake_daemon_answering(
+            &socket,
+            1,
+            |id| serde_json::json!({"jsonrpc": "2.0", "id": id, "error": "not an object"}),
+        );
+        let link = Link::connect(&socket).await.expect("connects");
+
+        let answer =
+            tokio::time::timeout(SOON, link.call_method("_test/ping", serde_json::json!({})))
+                .await
+                .expect("answered in time");
+        let error = answer.expect_err("the answer is unreadable");
+        assert!(error.contains("could not be read"), "{error}");
+        daemon.abort();
     }
 
     #[tokio::test]

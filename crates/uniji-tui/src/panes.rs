@@ -43,6 +43,11 @@ const TRANSCRIPT_HEAD: u16 = 2;
 /// A docked card's rule, head and chosen option.
 const CARD_LEAST: u16 = 3;
 
+/// The transcript keeps at least three lines over a card.
+fn card_room(above: Rect) -> usize {
+    usize::from(above.height.saturating_sub(TRANSCRIPT_HEAD + 3))
+}
+
 enum Panes {
     /// The list beside the transcript: a drawer over it while the list has the
     /// keyboard, pinned beside it while the transcript has.
@@ -105,11 +110,7 @@ impl Shell {
 
     /// `None` where the list is drawn alone, or nothing is.
     pub(crate) fn transcript_lines(&self, window: Rect) -> Option<Rect> {
-        let pane = match self.panes(self.areas(window)?.panes) {
-            Panes::Beside { transcript, .. } | Panes::Transcript(transcript) => transcript,
-            Panes::List(_) => return None,
-        };
-        let (pane, _) = self.above_the_composer(pane);
+        let (pane, _) = self.above_the_composer(self.transcript_pane(window)?);
         let (pane, _) = self.above_the_card(pane);
         let [_, lines] =
             Layout::vertical([Constraint::Length(TRANSCRIPT_HEAD), Constraint::Fill(1)])
@@ -117,26 +118,44 @@ impl Shell {
         Some(lines)
     }
 
+    fn transcript_pane(&self, window: Rect) -> Option<Rect> {
+        match self.panes(self.areas(window)?.panes) {
+            Panes::Beside { transcript, .. } | Panes::Transcript(transcript) => Some(transcript),
+            Panes::List(_) => None,
+        }
+    }
+
+    /// What the docked ask says, where its card in `window` cuts it.
+    pub(crate) fn cut_ask(&self, window: Rect) -> Option<String> {
+        let (above, _) = self.above_the_composer(self.transcript_pane(window)?);
+        let card = self.card()?;
+        card.cuts_what_it_asks(usize::from(above.width), card_room(above))
+            .then(|| card.whole_text())
+    }
+
+    /// Whether a view drawn over the panes takes what is typed, in `press_key`'s order.
+    pub(crate) fn an_overlay_has_the_keyboard(&self) -> bool {
+        self.palette.is_some()
+            || self.chooser.is_some()
+            || self.usage.is_some()
+            || self.background.is_some()
+            || self.new_session.is_some()
+    }
+
     pub(crate) fn search_has_the_keyboard(&self) -> bool {
         self.search.is_some()
             && self.rename.is_none()
             && self.front == Pane::List
-            && self.palette.is_none()
-            && self.usage.is_none()
+            && !self.an_overlay_has_the_keyboard()
     }
 
     pub(crate) fn rename_has_the_keyboard(&self) -> bool {
-        self.rename.is_some()
-            && self.front == Pane::List
-            && self.palette.is_none()
-            && self.usage.is_none()
+        self.rename.is_some() && self.front == Pane::List && !self.an_overlay_has_the_keyboard()
     }
 
     pub(crate) fn composer_has_the_keyboard(&self) -> bool {
         self.front == Pane::Transcript
-            && self.palette.is_none()
-            && self.new_session.is_none()
-            && self.usage.is_none()
+            && !self.an_overlay_has_the_keyboard()
             && self.draft().is_some()
             && !self.find_has_the_keyboard()
     }
@@ -165,9 +184,8 @@ impl Shell {
         let Some(card) = self.card() else {
             return (above, None);
         };
-        let room = usize::from(above.height.saturating_sub(TRANSCRIPT_HEAD + 3));
         let drawn = card
-            .lines(usize::from(above.width), room, Scheme::Off)
+            .lines(usize::from(above.width), card_room(above), Scheme::Off)
             .len();
         let height = u16::try_from(drawn).unwrap_or(u16::MAX);
         if height == 0 {
@@ -213,10 +231,11 @@ impl Shell {
     }
 
     /// Whether the list draws the empty state: loaded, holding nothing, and
-    /// nothing searched for or starting.
+    /// nothing searched for, renamed or starting.
     pub(crate) fn landing(&self) -> bool {
         matches!(self.reading.list, ListState::Loaded(_))
             && self.search.is_none()
+            && self.rename.is_none()
             && self.making.is_empty()
             && self.sections().is_empty()
     }

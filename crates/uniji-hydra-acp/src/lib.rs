@@ -24,6 +24,7 @@
 mod agents;
 mod archive;
 mod backend;
+pub mod extension;
 mod fork;
 mod hub;
 mod list;

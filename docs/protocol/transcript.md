@@ -60,7 +60,7 @@ envelope too.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `id` | integer, at least 1 | The entry's identity within its transcript, minted by the server |
-| `turn` | integer, absent read as 0 | The turn the entry belongs to, counted from zero within the session |
+| `turn` | integer, absent read as 0 | The turn the entry belongs to, a number that rises with each turn of the session |
 | `recordedAt` | integer, absent read as 0 | When the server opened the entry. See [Time](#time) |
 | `updatedAt` | integer, absent read as 0 | When the entry last grew or was patched. See [Time](#time) |
 | `body` | object | What the entry *is*: a tagged union keyed by `sessionUpdate`. See [Entry kinds](#entry-kinds) |
@@ -69,8 +69,10 @@ The server mints `id`, `turn` and `recordedAt` together, at the moment the
 entry joins the transcript. None of them is supplied from outside that moment,
 and none of them changes afterwards.
 
-- A server MUST number entries from 1, in the order they join the
-  transcript, each one greater than the last. An `id` is unique within one
+- A server MUST number entries from at least 1, in the order they join the
+  transcript, each one greater than the last. The numbers need not be
+  contiguous: a server that reads a stored transcript from its newest page back
+  leaves room below it for the older entries. An `id` is unique within one
   transcript and promises nothing across sessions.
 - A server MUST NOT send an entry, or a mutation naming an entry, without an
   `id` of at least 1, in a snapshot or live. A client MUST drop such an entry
@@ -99,9 +101,11 @@ turns. The boundary is the `_sh.uniji/turn_end` entry.
 A server derives the turn of each new entry from the transcript as it stands,
 at the moment it mints the id:
 
-- the first entry of a session is turn 0;
-- an entry that follows a `_sh.uniji/turn_end` entry opens the next turn, the
-  `_sh.uniji/turn_end`'s plus one;
+- the first entry of a session is turn 0, or a higher number on a server that
+  reads a stored transcript from its newest page back;
+- an entry that follows a `_sh.uniji/turn_end` entry opens the next turn, a
+  higher number than the `_sh.uniji/turn_end`'s, and its plus one unless the server
+  leaves room between turns. A client MUST NOT read a count off it;
 - any other entry belongs to the turn of the entry before it.
 
 A `_sh.uniji/turn_end` entry therefore carries the turn it **closes**: it is the last
@@ -359,6 +363,12 @@ the agent then answers. Nobody typed it, and the marker says so.
 - A client MUST NOT draw it as the person's words, or offer to edit or rewind to it.
 - A value it cannot read means no delivery is known. It MUST NOT make the entry
   unreadable.
+
+### Prompts a hook sent
+
+A `user_message` a `Stop`, `SessionStart`, `PreToolUse` or `PostToolUse` hook sent as the session's next prompt carries `_meta["sh.uniji/hook"]`, an object naming the hook's
+`event`. A server reads it back to tell a turn a hook started from one a person did, across
+a restart. A client MAY ignore it.
 
 ### Messages from another session
 

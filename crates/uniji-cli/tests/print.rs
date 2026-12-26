@@ -412,20 +412,27 @@ async fn a_turn_past_its_timeout_is_cancelled_and_times_the_run_out() {
         cancels.clone(),
     ))
     .await;
+    let limit = Duration::from_secs(60);
 
-    let error = tokio::time::timeout(
-        Duration::from_secs(10),
-        print(
-            &daemon,
-            PrintRequest {
-                timeout: Some(Duration::from_millis(300)),
-                ..ask("never ends")
-            },
-        ),
-    )
-    .await
-    .expect("the run stops at its timeout")
-    .expect_err("a turn past its timeout fails the run");
+    let run = spawn_request(
+        &daemon,
+        PrintRequest {
+            timeout: Some(limit),
+            ..ask("never ends")
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(20), cancels.holding())
+        .await
+        .expect("the turn is under way");
+    tokio::time::pause();
+    tokio::time::advance(limit).await;
+    tokio::time::resume();
+
+    let error = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("the run stops at its timeout")
+        .expect("the run task joins")
+        .expect_err("a turn past its timeout fails the run");
 
     assert_eq!(exit::code_of(&error), 8, "{error:#}");
     assert_eq!(format!("{error:#}"), "timed out; the turn was cancelled");
@@ -479,9 +486,15 @@ async fn a_session_with_a_turn_in_flight_is_refused() {
 /// A print-mode run on its own task, so a second one can start while this one is
 /// still mid-turn.
 fn spawn_run(daemon: &TestDaemon, prompt: &str) -> tokio::task::JoinHandle<Result<String>> {
+    spawn_request(daemon, ask(prompt))
+}
+
+fn spawn_request(
+    daemon: &TestDaemon,
+    request: PrintRequest,
+) -> tokio::task::JoinHandle<Result<String>> {
     let instance = daemon.instance.clone();
     let wanted = daemon.wanted.clone();
-    let request = ask(prompt);
     tokio::spawn(async move {
         let mut sink = Vec::new();
         print::run(&instance, &wanted, request, &mut sink).await?;

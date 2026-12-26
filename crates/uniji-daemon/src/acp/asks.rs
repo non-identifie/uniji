@@ -17,22 +17,21 @@ use uniji_protocol::entry::{self, lift_v1, v2};
 use uniji_protocol::{
     elicitation::{ElicitationRequestedNotification, ElicitationSchema, mark_order, unmark_order},
     entry::{ElicitationBody, EntryId},
-    event::Event,
     permission::PermissionRequestedNotification,
     session::SessionId,
 };
+use uniji_server::air::{AirName, permission_reason};
 use uniji_server::elicitation::Unraisable;
 use uniji_server::fold::{TurnState, apply_call};
 
 use super::between_turns::note_ask_settled;
 use super::sink::DaemonSink;
 use super::turn::agent_dir;
+use crate::asks::{AgentGone, AskHold, AskScope, Kind, Lease, Recorded};
 use crate::elicitation::{Eliciting, OrderedForm, Unrepresentable, deadline_from_meta, normalize};
-use crate::elicitation_lease::{Asked, ElicitationLease, RecordedElicitation};
-use crate::permission::{
-    AgentGone, AskHold, AskScope, PermissionLease, RecordedPermission, RequestedPermission,
-};
-use crate::session_file::{Transcript, now_ms, record_entry, update_entry};
+use crate::elicitation_lease::{Asked, Elicitation};
+use crate::permission::{Permission, RequestedPermission};
+use crate::session_file::{Transcript, now_ms, record_entry};
 use crate::session_view::publish_session_changed;
 use crate::state::{SharedState, TurnControl};
 
@@ -88,9 +87,21 @@ pub(super) async fn await_permission(
     request: RequestPermissionRequest,
     open: OpenRequest<RequestPermissionResponse>,
 ) {
-    let acp_session_id = request.session_id.to_string();
-    let (session_id, subagent) =
-        daemon_session_id(&state, &adapter, generation, &acp_session_id).await;
+    let from = asker(
+        &state,
+        &adapter,
+        generation,
+        &request.session_id.to_string(),
+    )
+    .await;
+    let session_id = from.session_id;
+    // Nobody sees a side chat's ask, so it is cancelled rather than left to its hook's timeout.
+    if state.is_side_chat(&session_id) {
+        let _ = open.answer(Ok(RequestPermissionResponse::new(
+            RequestPermissionOutcome::Cancelled,
+        )));
+        return;
+    }
     let dir = agent_dir(&state, &session_id).await;
     let request = link_call_media(&state, request).await;
     let requested = requested_permission(&request, dir.as_deref());
@@ -108,11 +119,7 @@ pub(super) async fn await_permission(
     }
     #[cfg(test)]
     state.stalls.ask.wait(&session_id).await;
-    let hold = match arrived {
-        _ if subagent => AskHold::SUBAGENT,
-        AskScope::Turn => arrived.into(),
-        _ => ask_scope(&state, &session_id).await.into(),
-    };
+    let hold = hold_of(&state, &session_id, arrived, from.child.is_some()).await;
     // Recorded pending, before the broadcast: a client re-reading on the notification finds it,
     // and it sits where the agent asked rather than below what streamed while a person decided.
     let (params, answer, recorded) = raise_permission(
@@ -123,53 +130,54 @@ pub(super) async fn await_permission(
         permission_delivery(open),
     )
     .await;
-    let permission_id = params.permission_id.clone();
     tracing::info!(
         %adapter,
-        %permission_id,
+        permission_id = %params.permission_id,
         session_id = %params.session_id,
         "holding a turn open for a client to answer",
     );
-
-    // Taken before any await so a dropped future still resolves the request. Declared after
-    // `answer`: locals drop in reverse, so the withdrawal lands before the receiver goes away.
-    let mut lease = PermissionLease::new(state.clone(), permission_id, recorded);
-
-    let session_id = params.session_id.clone();
-    let asked_id = params.permission_id.clone();
-    state.publish(Event::PermissionRequested(params));
-    if subagent {
-        crate::subagent_sessions::show_permission(&state, &session_id, &acp_session_id, &asked_id);
-    }
-    // A cancel sent while the call was queued swept before the ask was held.
-    let scope = state.permissions.scope_of(&asked_id);
-    let missed_cancel = scope == Some(AskScope::Turn)
-        && !cancelled_on_arrival
-        && cancel_sent(&state, &session_id).await;
-    if missed_cancel || outlived_its_turn(&state, &session_id, scope).await {
-        state.permissions.withdraw(&asked_id, |resolved| {
-            state.publish(Event::PermissionResolved(resolved));
-        });
-    }
-    // The row moved to `Blocked`, which a client watching only the session list learns only here.
-    publish_session_changed(&state, &session_id).await;
-
+    let (_lease, session_id) = hold_open::<Permission>(
+        &state,
+        params,
+        recorded,
+        from.child.as_deref(),
+        cancelled_on_arrival,
+    )
+    .await;
     // The registry drops the sender of a request withdrawn rather than answered.
+    let _ = answer.await;
+    note_ask_settled(&state, &session_id).await;
+}
+
+/// Raises an allow-or-reject ask the daemon itself puts to the person on `session_id`'s card,
+/// held as an agent's ask is, and answers whether they allowed it. A withdrawal is a refusal.
+pub(crate) async fn ask_person(
+    state: &Arc<SharedState>,
+    session_id: SessionId,
+    title: String,
+    description: String,
+) -> bool {
+    let requested = RequestedPermission {
+        title,
+        description: Some(description),
+        options: vec![
+            v2::PermissionOption::new("allow", "Allow", v2::PermissionOptionKind::AllowOnce),
+            v2::PermissionOption::new("reject", "Reject", v2::PermissionOptionKind::RejectOnce),
+        ],
+        ..RequestedPermission::default()
+    };
+    let hold = ask_scope(state, &session_id).await;
+    let cancelled_on_arrival = cancel_sent(state, &session_id).await;
+    let (params, answer, recorded) =
+        raise_permission(state, session_id, hold, requested, |_| Ok(())).await;
+    let (_lease, session_id) =
+        hold_open::<Permission>(state, params, recorded, None, cancelled_on_arrival).await;
     let outcome = answer
         .await
         .unwrap_or_else(|_| uniji_server::permission::cancelled());
-    note_ask_settled(&state, &session_id).await;
-    // A withdrawal is recorded too: an entry left pending would read as still waiting.
-    if let Some(recorded) = lease.settle() {
-        update_entry(
-            &state,
-            &session_id,
-            &recorded.transcript,
-            recorded.entry_id,
-            entry::EntryBody::Permission(decided(recorded.pending, outcome)),
-        )
-        .await;
-    }
+    note_ask_settled(state, &session_id).await;
+    matches!(outcome, v2::RequestPermissionOutcome::Selected(selected)
+        if selected.option_id.to_string() == "allow")
 }
 
 /// Stores the media the request's call carries, as an update's is before it is folded.
@@ -236,9 +244,14 @@ pub(super) fn requested_permission(
     dir: Option<&Path>,
 ) -> RequestedPermission {
     let call = &request.tool_call;
+    let reason = request
+        .meta
+        .as_ref()
+        .and_then(|meta| AirName::Permission.read(meta))
+        .and_then(permission_reason);
     RequestedPermission {
         title: call.fields.title.clone().unwrap_or_default(),
-        description: None,
+        description: reason.map(str::to_string),
         subject: Some(uniji_server::permission::subject(call.clone(), dir)),
         options: request
             .options
@@ -262,17 +275,6 @@ pub(super) fn pending_permission(
         requested_at: now_ms(),
         decided_at: None,
         meta: params.meta.clone(),
-    }
-}
-
-pub(super) fn decided(
-    pending: entry::PermissionBody,
-    outcome: v2::RequestPermissionOutcome,
-) -> entry::PermissionBody {
-    entry::PermissionBody {
-        outcome: Some(outcome),
-        decided_at: Some(now_ms()),
-        ..pending
     }
 }
 
@@ -305,6 +307,54 @@ async fn outlived_its_turn(state: &SharedState, session_id: &str, scope: Option<
     scope == Some(AskScope::Turn) && ask_scope(state, session_id).await == AskScope::Background
 }
 
+/// An ask arriving in a turn is that turn's; one arriving between turns is read again once
+/// held, since the agent's own turn may have opened meanwhile.
+async fn hold_of(
+    state: &SharedState,
+    session_id: &str,
+    arrived: AskScope,
+    subagent: bool,
+) -> AskHold {
+    match arrived {
+        _ if subagent => AskHold::SUBAGENT,
+        AskScope::Turn => arrived.into(),
+        _ => ask_scope(state, session_id).await.into(),
+    }
+}
+
+/// Broadcasts an ask just raised, shows it on the sub-agent's session that asked, and hands
+/// back the lease that ends it. Taken before any await, so a dropped future still ends the ask;
+/// bound after the answer's receiver, so the withdrawal lands before that receiver goes away.
+async fn hold_open<K: Kind>(
+    state: &Arc<SharedState>,
+    params: K::Params,
+    recorded: Option<Recorded<K::Body>>,
+    child: Option<&str>,
+    cancelled_on_arrival: bool,
+) -> (Lease<K>, SessionId) {
+    let session_id = K::session(&params).clone();
+    let id = K::id(&params);
+    let lease = Lease::new(state.clone(), id.clone(), recorded);
+    state.publish(K::requested_event(params));
+    if let Some(child) = child {
+        crate::subagent_sessions::show_ask::<K>(state, &session_id, child, &id);
+    }
+    let registry = K::of(&state.asks);
+    // A cancel sent while the call was queued swept before the ask was held.
+    let scope = registry.scope_of(&id);
+    let missed_cancel = scope == Some(AskScope::Turn)
+        && !cancelled_on_arrival
+        && cancel_sent(state, &session_id).await;
+    if missed_cancel || outlived_its_turn(state, &session_id, scope).await {
+        registry.withdraw(&id, |resolved| {
+            state.publish(K::resolved_event(resolved));
+        });
+    }
+    // The row moved to `Blocked`, which a client watching only the session list learns only here.
+    publish_session_changed(state, &session_id).await;
+    (lease, session_id)
+}
+
 pub(crate) async fn transcript_of(
     state: &SharedState,
     session_id: &str,
@@ -317,7 +367,7 @@ pub(crate) async fn transcript_of(
 /// restart takes back the entry it was first recorded as, rather than appearing twice, and
 /// that entry's id.
 ///
-/// Nothing is recorded without a transcript, as [`daemon_session_id`]'s fallback case: an
+/// Nothing is recorded without a transcript, as [`asker`]'s fallback case: an
 /// entry minted here would not be the one the session later gets.
 pub(crate) async fn raise_permission(
     state: &Arc<SharedState>,
@@ -328,7 +378,7 @@ pub(crate) async fn raise_permission(
 ) -> (
     PermissionRequestedNotification,
     oneshot::Receiver<v2::RequestPermissionOutcome>,
-    Option<RecordedPermission>,
+    Option<Recorded<entry::PermissionBody>>,
 ) {
     let transcript = transcript_of(state, &session_id).await;
     // Held across the registration, so two requests alike cannot take back one entry.
@@ -337,6 +387,7 @@ pub(crate) async fn raise_permission(
         None => None,
     };
     let live: Vec<_> = state
+        .asks
         .permissions
         .pending_for(&session_id)
         .into_iter()
@@ -359,6 +410,7 @@ pub(crate) async fn raise_permission(
         });
     let (earlier_entry, earlier_id) = earlier.unzip();
     let (params, answer) = state
+        .asks
         .permissions
         .register(earlier_id, session_id, requested, held_as, deliver);
     drop(held);
@@ -374,7 +426,7 @@ pub(crate) async fn raise_permission(
         entry::EntryBody::Permission(pending.clone()),
     )
     .await;
-    let recorded = RecordedPermission {
+    let recorded = Recorded {
         session_id: params.session_id.clone(),
         transcript,
         entry_id,
@@ -399,13 +451,13 @@ async fn record_ask(
     }
 }
 
-/// What the agent asks, raisable, and the agent's own id for a URL elicitation.
+/// Who asks, what, raisable, and the agent's own id for a URL elicitation.
 pub(super) async fn raisable_ask(
     state: &SharedState,
     adapter: &str,
     generation: u64,
     OrderedForm { request, order }: OrderedForm,
-) -> Result<(Asked, Option<String>), Unraisable> {
+) -> Result<(Asker, Asked, Option<String>), Unraisable> {
     let (scope, requested_schema, url) = match &request.mode {
         ElicitationMode::Url(page) => (
             &page.scope,
@@ -427,11 +479,9 @@ pub(super) async fn raisable_ask(
     let ElicitationScope::Session(scope) = scope else {
         return Err(Unraisable::RequestScope);
     };
-    let (session_id, _) =
-        daemon_session_id(state, adapter, generation, &scope.session_id.to_string()).await;
+    let from = asker(state, adapter, generation, &scope.session_id.to_string()).await;
     let (url, agents) = url.unzip();
     let asked = Asked {
-        session_id,
         tool_call_id: scope.tool_call_id.as_ref().map(ToString::to_string),
         message: request.message.clone(),
         requested_schema,
@@ -439,7 +489,7 @@ pub(super) async fn raisable_ask(
         deadline_at: deadline_from_meta(request.meta.as_ref(), now_ms()),
         meta: request.meta.clone(),
     };
-    Ok((asked, agents))
+    Ok((from, asked, agents))
 }
 
 fn form_delivery(
@@ -469,7 +519,7 @@ pub(super) async fn await_elicitation(
 ) {
     let cancellation = responder.cancellation();
     let open = OpenRequest::of(responder);
-    let (asked, agents) = match raisable_ask(&state, &adapter, generation, request).await {
+    let (from, asked, agents) = match raisable_ask(&state, &adapter, generation, request).await {
         Ok(raisable) => raisable,
         Err(unraisable) => {
             tracing::warn!(%adapter, reason = unraisable.reason(), "elicitation refused");
@@ -483,29 +533,35 @@ pub(super) async fn await_elicitation(
             urls.raised(agents, params);
         }
     };
-    let (params, answer, recorded) =
-        raise_elicitation(&state, asked, form_delivery(open.clone()), raised).await;
-    let elicitation_id = params.elicitation_id.clone();
+    let session_id = from.session_id;
+    let arrived = ask_scope(&state, &session_id).await;
+    let cancelled_on_arrival = cancel_sent(&state, &session_id).await;
+    #[cfg(test)]
+    state.stalls.ask.wait(&session_id).await;
+    let hold = hold_of(&state, &session_id, arrived, from.child.is_some()).await;
+    let (params, answer, recorded) = raise_elicitation(
+        &state,
+        session_id,
+        asked,
+        hold,
+        form_delivery(open.clone()),
+        raised,
+    )
+    .await;
     tracing::info!(
         %adapter,
-        %elicitation_id,
+        elicitation_id = %params.elicitation_id,
         session_id = %params.session_id,
         "holding a turn open for a client to answer an elicitation",
     );
-
-    // Declared after `answer` so a dropped future withdraws before the receiver goes away, and
-    // settles the entry on drop, as in `await_permission`.
-    let lease = ElicitationLease::new(state.clone(), elicitation_id, recorded);
-
-    let session_id = params.session_id.clone();
-    let asked_id = params.elicitation_id.0.to_string();
-    state.publish(Event::ElicitationRequested(params));
-    if outlived_its_turn(&state, &session_id, state.elicitations.scope_of(&asked_id)).await {
-        state.elicitations.withdraw(&asked_id, |resolved| {
-            state.publish(Event::ElicitationResolved(resolved));
-        });
-    }
-    publish_session_changed(&state, &session_id).await;
+    let (_lease, session_id) = hold_open::<Elicitation>(
+        &state,
+        params,
+        recorded,
+        from.child.as_deref(),
+        cancelled_on_arrival,
+    )
+    .await;
 
     tokio::select! {
         biased;
@@ -515,7 +571,6 @@ pub(super) async fn await_elicitation(
         }
     }
     note_ask_settled(&state, &session_id).await;
-    drop(lease);
 }
 
 /// Whether two forms ask the same, whatever the order.
@@ -531,26 +586,28 @@ fn alike(earlier: &ElicitationSchema, asked: &ElicitationSchema) -> bool {
 /// [`raise_permission`] for an elicitation.
 pub(crate) async fn raise_elicitation(
     state: &Arc<SharedState>,
+    session_id: SessionId,
     mut asked: Asked,
+    held_as: impl Into<AskHold>,
     deliver: impl Fn(&uniji_protocol::elicitation::CreateElicitationResponse) -> Result<(), AgentGone>
     + Send
     + 'static,
     registered: impl FnOnce(&ElicitationRequestedNotification),
 ) -> (
     ElicitationRequestedNotification,
-    oneshot::Receiver<()>,
-    Option<RecordedElicitation>,
+    oneshot::Receiver<uniji_protocol::elicitation::CreateElicitationResponse>,
+    Option<Recorded<ElicitationBody>>,
 ) {
-    let scope = ask_scope(state, &asked.session_id).await;
-    let transcript = transcript_of(state, &asked.session_id).await;
+    let transcript = transcript_of(state, &session_id).await;
     // Held across the registration, so two elicitations alike cannot take back one entry.
     let held = match &transcript {
         Some(transcript) => Some(transcript.lock().await),
         None => None,
     };
     let live: Vec<_> = state
+        .asks
         .elicitations
-        .pending_for(&asked.session_id)
+        .pending_for(&session_id)
         .into_iter()
         .map(|pending| pending.elicitation_id)
         .collect();
@@ -573,13 +630,14 @@ pub(crate) async fn raise_elicitation(
     let (earlier_entry, earlier_id) = match earlier {
         Some((entry, earlier)) => {
             asked.requested_schema = earlier.requested_schema;
-            (Some(entry), Some(earlier.elicitation_id))
+            (Some(entry), Some(earlier.elicitation_id.to_string()))
         }
         None => (None, None),
     };
     let (params, answer) = state
+        .asks
         .elicitations
-        .register(earlier_id, asked, scope, deliver);
+        .register(earlier_id, session_id, asked, held_as, deliver);
     registered(&params);
     drop(held);
     let Some(transcript) = transcript else {
@@ -605,7 +663,7 @@ pub(crate) async fn raise_elicitation(
         entry::EntryBody::Elicitation(pending.clone()),
     )
     .await;
-    let recorded = RecordedElicitation {
+    let recorded = Recorded {
         session_id: params.session_id.clone(),
         transcript,
         entry_id,
@@ -614,35 +672,41 @@ pub(crate) async fn raise_elicitation(
     (params, answer, Some(recorded))
 }
 
-/// The daemon's id for the session an ACP request names.
-///
-/// Read from the session list, since a rebound ACP session keeps its old daemon id. A sub-agent's
-/// child session asks on its root's, and says so with `true`. The minted form is the fallback, for
-/// a request arriving before the list has the session.
-async fn daemon_session_id(
-    state: &SharedState,
-    adapter: &str,
-    generation: u64,
-    acp_session_id: &str,
-) -> (SessionId, bool) {
+/// The daemon's session an ACP request asks on, and the sub-agent's ACP session when a
+/// sub-agent asked on its root.
+#[derive(Debug)]
+pub(super) struct Asker {
+    session_id: SessionId,
+    child: Option<String>,
+}
+
+/// Read from the session list, since a rebound ACP session keeps its old daemon id. The minted
+/// form is the fallback, for a request arriving before the list has the session.
+async fn asker(state: &SharedState, adapter: &str, generation: u64, acp_session_id: &str) -> Asker {
     let sessions = state.sessions.lock().await;
     let on_adapter = || {
         sessions
             .iter()
             .filter(|(_, entry)| entry.adapter == adapter && entry.generation == generation)
     };
+    let own = |session_id: &SessionId| Asker {
+        session_id: session_id.clone(),
+        child: None,
+    };
     on_adapter()
         .find(|(_, entry)| entry.acp_session_id.as_deref() == Some(acp_session_id))
-        .map(|(id, _)| (id.clone(), false))
+        .map(|(id, _)| own(id))
         .or_else(|| {
             on_adapter()
                 .find(|(_, entry)| entry.routes_child(acp_session_id))
-                .map(|(id, _)| (id.clone(), true))
+                .map(|(id, _)| Asker {
+                    session_id: id.clone(),
+                    child: Some(acp_session_id.to_string()),
+                })
         })
         .unwrap_or_else(|| {
-            let id = format!(
+            own(&format!(
                 "{adapter}{ADAPTER_ID_SEPARATOR}{generation}{ADAPTER_ID_SEPARATOR}{acp_session_id}"
-            );
-            (id, false)
+            ))
         })
 }

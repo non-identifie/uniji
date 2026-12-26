@@ -10,6 +10,7 @@ use tokio::net::{UnixListener, UnixStream};
 use crate::state::SharedState;
 use crate::transport::{ByteLines, ByteSink, LineSink, LineStream};
 use uniji_server::accept::accept_surviving;
+use uniji_server::serve::Origin;
 
 /// Binds the daemon's socket.
 ///
@@ -79,7 +80,18 @@ pub(crate) async fn until_left(mut connections: tokio::task::JoinSet<()>, state:
 
 async fn handle_client(stream: UnixStream, state: Arc<SharedState>) -> Result<()> {
     let (read_half, write_half) = stream.into_split();
-    serve_connection(ByteLines::new(read_half), ByteSink(write_half), state).await
+    serve_connection_until(
+        ByteLines::new(read_half),
+        ByteSink(write_half),
+        state,
+        Origin {
+            local: true,
+            ..Origin::default()
+        },
+        None,
+        std::future::pending(),
+    )
+    .await
 }
 
 /// Numbers each connection for the log: two clients of one build send the same handshake,
@@ -102,10 +114,18 @@ where
     // `'static`: the sink moves into a task of its own (see `crate::transport`).
     W: LineSink + 'static,
 {
-    serve_connection_until(lines, write_half, state, None, None, std::future::pending()).await
+    serve_connection_until(
+        lines,
+        write_half,
+        state,
+        Origin::default(),
+        None,
+        std::future::pending(),
+    )
+    .await
 }
 
-/// [`serve_connection`] for a peer paired as `device`, cut off once `ended` resolves or when
+/// [`serve_connection`] for a peer the transport admitted as `origin`, cut off once `ended` resolves or when
 /// it has not initialized within `initialize_within`.
 ///
 /// # Errors
@@ -115,7 +135,7 @@ pub(crate) async fn serve_connection_until<R, W>(
     lines: R,
     write_half: W,
     state: Arc<SharedState>,
-    device: Option<uniji_server::devices::DeviceId>,
+    origin: Origin,
     initialize_within: Option<std::time::Duration>,
     ended: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()>
@@ -127,7 +147,7 @@ where
         lines,
         write_half,
         state,
-        uniji_server::serve::Origin { device },
+        origin,
         uniji_server::serve::Lifetime {
             ended,
             initialize_within,

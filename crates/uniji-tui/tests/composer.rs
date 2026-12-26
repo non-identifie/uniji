@@ -3,26 +3,20 @@
 //! prompt as a start.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::KeyCode;
 use ratatui::layout::Size;
-use tokio::net::UnixStream;
 
-use uniji_client::daemon::Wanted;
-use uniji_client::merge::Opened;
-use uniji_daemon::ipc::{self, handle_request};
-use uniji_daemon::state::SharedState;
+use uniji_config::DeclaredAdapter;
 use uniji_daemon::testing::{
     CancelLog, Gate, PromptLog, Wake, harness_rooted_at, waking_stub_runner,
 };
-use uniji_protocol::initialize::Implementation;
-use uniji_protocol::request::ClientRequest;
-use uniji_protocol::session::{NewSessionRequest, NewSessionResponse, SessionId};
+use uniji_protocol::session::SessionId;
 use uniji_tui::{Client, Pane, Shell};
 
-use crate::support::{frame, settle};
+use crate::support::{
+    Served, chord, draft, frame, handed, press, prompted, said, serving, settle, write,
+};
 
 /// Answers a prompt at once.
 const PLAIN: &str = "plain";
@@ -36,19 +30,14 @@ const WINDOW: Size = Size {
 /// A daemon that lets a client browse `project`, and logs what each adapter
 /// was prompted with.
 struct Daemon {
-    instance: uniji_config::Instance,
-    wanted: Wanted,
-    state: Arc<SharedState>,
+    served: Served,
     prompts: PromptLog,
     project: PathBuf,
-    _dir: tempfile::TempDir,
 }
 
 async fn start_daemon() -> Daemon {
     let dir = tempfile::tempdir().expect("temp dir");
     let root = dir.path().canonicalize().expect("it exists");
-    let instance = uniji_config::Instance::at(root.join("data"));
-    std::fs::create_dir_all(instance.data_dir()).expect("a data dir");
     let project = root.join("work/project");
     for file in [
         "src/lib.rs",
@@ -80,128 +69,20 @@ async fn start_daemon() -> Daemon {
     let (state, _events) =
         harness_rooted_at(root.join("data/sessions"), adapters, &[root.join("work")]);
 
-    let socket = instance.socket();
-    tokio::spawn({
-        let path = socket.clone();
-        let state = Arc::clone(&state);
-        async move {
-            let _ = ipc::serve(path, state).await;
-        }
-    });
-    for _ in 0..100 {
-        if UnixStream::connect(&socket).await.is_ok() {
-            return Daemon {
-                instance,
-                wanted: Wanted {
-                    client: Implementation::new("test-client", "0"),
-                    adapters: [PLAIN, HELD]
-                        .map(|name| uniji_config::DeclaredAdapter::new(name, ""))
-                        .to_vec(),
-                    settings: Vec::new(),
-                },
-                state,
-                prompts,
-                project,
-                _dir: dir,
-            };
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    let adapters = [PLAIN, HELD]
+        .map(|name| DeclaredAdapter::new(name, ""))
+        .to_vec();
+    Daemon {
+        served: serving(dir, state, adapters).await,
+        prompts,
+        project,
     }
-    panic!("the daemon did not bind {}", socket.display());
 }
 
 impl Daemon {
     async fn session(&self, adapter: &str) -> SessionId {
-        let request = NewSessionRequest {
-            cwd: Some(self.project.clone()),
-            ..NewSessionRequest::default()
-        }
-        .with_adapter(adapter.to_string());
-        let made = handle_request(ClientRequest::NewSession(request), &self.state)
-            .await
-            .expect("the daemon makes the session");
-        serde_json::from_value::<NewSessionResponse>(made)
-            .expect("decodes")
-            .session_id
-            .to_string()
+        self.served.session(adapter, self.project.clone()).await
     }
-
-    /// A client with the daemon's one session open, its transcript read.
-    async fn open(&self) -> Client {
-        let mut client = Client::connect(&self.instance, &self.wanted)
-            .await
-            .expect("connects");
-        settle(&mut client, |shell| shell.selected().is_some()).await;
-        client.shell_mut().resize(WINDOW);
-        press(&mut client, KeyCode::Enter);
-        settle(&mut client, loaded).await;
-        client
-    }
-
-    /// Waits until the adapters were handed `prompts`, in that order. The
-    /// daemon records a prompt as it hands it over, so a transcript can hold
-    /// one an adapter has not logged yet.
-    async fn prompted(&self, prompts: &[&str]) {
-        for _ in 0..500 {
-            if self.handed() == prompts {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(self.handed(), prompts);
-    }
-
-    /// The text of every prompt an adapter was handed, in arrival order.
-    fn handed(&self) -> Vec<String> {
-        self.prompts
-            .prompts()
-            .iter()
-            .map(|prompt| {
-                let blocks = serde_json::to_value(prompt).expect("encodes");
-                blocks
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|block| block["text"].as_str())
-                    .collect()
-            })
-            .collect()
-    }
-}
-
-fn press(client: &mut Client, code: KeyCode) {
-    client.press(KeyEvent::new(code, KeyModifiers::NONE));
-}
-
-fn write(client: &mut Client, text: &str) {
-    for letter in text.chars() {
-        press(client, KeyCode::Char(letter));
-    }
-}
-
-fn loaded(shell: &Shell) -> bool {
-    matches!(shell.transcript(), Some(Opened::Loaded(_)))
-}
-
-fn draft(shell: &Shell) -> String {
-    shell
-        .draft()
-        .map(|draft| draft.text().to_string())
-        .unwrap_or_default()
-}
-
-/// What the open transcript holds of `kind`, each entry's text.
-fn said(shell: &Shell, kind: &str) -> Vec<String> {
-    let Some(Opened::Loaded(read)) = shell.transcript() else {
-        return Vec::new();
-    };
-    read.entries()
-        .iter()
-        .filter(|entry| {
-            serde_json::to_value(&entry.body).expect("encodes")["sessionUpdate"] == kind
-        })
-        .filter_map(|entry| entry.body.text())
-        .collect()
 }
 
 fn offered(shell: &Shell) -> Vec<String> {
@@ -239,7 +120,7 @@ fn drawn(shell: &Shell, words: &str) -> usize {
 async fn a_prompt_is_sent_with_its_paths() {
     let daemon = start_daemon().await;
     daemon.session(PLAIN).await;
-    let mut client = daemon.open().await;
+    let mut client = daemon.served.open(WINDOW).await;
     assert_eq!(drawn(client.shell(), "› Write a prompt"), 1);
 
     write(&mut client, "read @sr");
@@ -257,7 +138,7 @@ async fn a_prompt_is_sent_with_its_paths() {
         "read @src/main.rs and @Shell.md ",
         "Enter takes the path while one is offered"
     );
-    assert_eq!(daemon.handed(), [] as [&str; 0]);
+    assert_eq!(handed(&daemon.prompts), [] as [&str; 0]);
 
     let prompt = "read @src/main.rs and @Shell.md";
     press(&mut client, KeyCode::Enter);
@@ -272,7 +153,7 @@ async fn a_prompt_is_sent_with_its_paths() {
         said(shell, "user_message") == [prompt] && !said(shell, "agent_message").is_empty()
     })
     .await;
-    daemon.prompted(&[prompt]).await;
+    prompted(&daemon.prompts, &[prompt]).await;
     settle(&mut client, |shell| !shell.sending()).await;
     assert_eq!(
         drawn(client.shell(), prompt),
@@ -287,7 +168,7 @@ async fn a_prompt_is_sent_with_its_paths() {
 async fn an_at_path_completes_from_the_session_directory() {
     let daemon = start_daemon().await;
     daemon.session(PLAIN).await;
-    let mut client = daemon.open().await;
+    let mut client = daemon.served.open(WINDOW).await;
 
     write(&mut client, "@");
     assert_eq!(offered(client.shell()), [] as [&str; 0], "not answered yet");
@@ -349,10 +230,10 @@ async fn an_at_path_completes_from_the_session_directory() {
 async fn a_path_left_open_by_the_editor_is_completed() {
     let daemon = start_daemon().await;
     daemon.session(PLAIN).await;
-    let mut client = daemon.open().await;
+    let mut client = daemon.served.open(WINDOW).await;
 
     write(&mut client, "see");
-    client.press(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    chord(&mut client, 'g');
     assert_eq!(client.shell_mut().take_edit().as_deref(), Some("see"));
     client.edited(Ok("see @s".to_string()));
     listed(&mut client).await;
@@ -362,13 +243,11 @@ async fn a_path_left_open_by_the_editor_is_completed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_first_prompt_starts_the_session() {
     let daemon = start_daemon().await;
-    let mut client = Client::connect(&daemon.instance, &daemon.wanted)
-        .await
-        .expect("connects");
+    let mut client = daemon.served.connect().await;
     settle(&mut client, |shell| !shell.reading().backends.is_empty()).await;
     client.shell_mut().resize(WINDOW);
 
-    client.press(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+    chord(&mut client, 'n');
     press(&mut client, KeyCode::Down);
     let seeded = client
         .shell()
@@ -412,6 +291,6 @@ async fn a_first_prompt_starts_the_session() {
     let made = client.shell().open().expect("the session opened");
     assert_eq!(made.info.cwd.as_deref(), Some(daemon.project.as_path()));
     assert_eq!(made.info.uniji.adapter, PLAIN);
-    daemon.prompted(&["fix @src/"]).await;
+    prompted(&daemon.prompts, &["fix @src/"]).await;
     assert_eq!(client.shell().front(), Pane::Transcript);
 }

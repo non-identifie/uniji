@@ -157,6 +157,9 @@ fn resolve<'a>(root: &'a Value, schema: &'a Value) -> &'a Value {
 }
 
 fn kind_of(property: &Value, target: &Value, items: Option<&Value>) -> String {
+    if let Some(kind) = property.get("x-kind").and_then(Value::as_str) {
+        return kind.to_string();
+    }
     if let Some(values) = target.get("enum").and_then(Value::as_array) {
         let values: Vec<_> = values.iter().filter_map(Value::as_str).collect();
         return values.join(", ");
@@ -266,11 +269,14 @@ mod tests {
                 "agents.<id>.unattended.session-meta",
                 "files",
                 "files.roots",
+                "hooks",
                 "listener",
                 "listener.address",
                 "opentunnel",
                 "opentunnel.on",
                 "opentunnel.server",
+                "plugins",
+                "plugins.folder",
                 "redaction",
                 "redaction.agent-stderr",
                 "servers.<id>",
@@ -383,7 +389,7 @@ mod tests {
         assert!(table.is_table());
         assert_eq!(
             table.doc.replace('\n', " "),
-            "The servers this machine's clients connect to, and the daemon for one marked `relay`, not what its own daemon runs: that is `[agents]`."
+            "The servers this machine's clients connect to, and the daemon for one it relays, not what its own daemon runs: that is `[agents]`."
         );
     }
 

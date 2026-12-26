@@ -665,3 +665,28 @@ async fn the_link_reads_reconnecting_while_hydra_is_down_and_live_once_it_is_bac
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_session_whose_reattach_failed_attaches_again_on_its_next_prompt() {
+    let hydra = FakeHydra::start(TOKEN).await;
+    hydra.add_session(SESSION);
+    let hub = Hub::connect(&hydra.url, TOKEN).await.expect("connects");
+    hub.open_session(
+        OpenSessionRequest {
+            session_id: SESSION.to_string(),
+            limit: None,
+        },
+        &SnapshotHold::none(),
+    )
+    .await
+    .expect("opens");
+
+    hydra.refuse_next_attach();
+    hydra.drop_connections();
+    reattached(&hydra, 2).await;
+    hub.prompt(PromptRequest::text(SESSION, "after"))
+        .await
+        .expect("accepted");
+
+    assert_eq!(hydra.attaches().len(), 3, "{:?}", hydra.attaches());
+}

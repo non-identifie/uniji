@@ -4,17 +4,16 @@
 
 use std::time::Duration;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::KeyCode;
 use ratatui::layout::Size;
 use serde_json::{Value, json};
 
 use uniji_client::asks::Ask;
-use uniji_client::merge::Opened;
 use uniji_protocol::session::SessionState;
-use uniji_tui::{Client, Shell};
+use uniji_tui::Client;
 
 use crate::daemon::{ASKING, Daemon, ELICITING, start_daemon};
-use crate::support::settle;
+use crate::support::{draft, press, prompts, settle, write};
 
 const WINDOW: Size = Size {
     width: 120,
@@ -25,7 +24,7 @@ const WINDOW: Size = Size {
 async fn open_on_an_ask(daemon: &Daemon, adapter: &str) -> Client {
     let id = daemon.titled(adapter, "asks", "Asks").await;
     daemon.prompt_and_leave(&id);
-    let mut client = daemon.connect().await;
+    let mut client = daemon.served.connect().await;
     client.shell_mut().resize(WINDOW);
     settle(&mut client, |shell| {
         shell
@@ -36,37 +35,6 @@ async fn open_on_an_ask(daemon: &Daemon, adapter: &str) -> Client {
     press(&mut client, KeyCode::Enter);
     settle(&mut client, |shell| shell.docked().is_some()).await;
     client
-}
-
-fn press(client: &mut Client, code: KeyCode) {
-    client.press(KeyEvent::new(code, KeyModifiers::NONE));
-}
-
-fn write(client: &mut Client, text: &str) {
-    for letter in text.chars() {
-        press(client, KeyCode::Char(letter));
-    }
-}
-
-fn draft(shell: &Shell) -> String {
-    shell
-        .draft()
-        .map(|draft| draft.text().to_string())
-        .unwrap_or_default()
-}
-
-/// The text of each prompt the open transcript holds.
-fn prompts(shell: &Shell) -> Vec<String> {
-    let Some(Opened::Loaded(read)) = shell.transcript() else {
-        return Vec::new();
-    };
-    read.entries()
-        .iter()
-        .filter(|entry| {
-            serde_json::to_value(&entry.body).expect("encodes")["sessionUpdate"] == "user_message"
-        })
-        .filter_map(|entry| entry.body.text())
-        .collect()
 }
 
 async fn once_recorded<T>(read: impl Fn() -> Vec<T>) -> Vec<T> {

@@ -7,17 +7,16 @@ use tokio::sync::watch;
 use uniji_protocol::envelope::RpcError;
 use uniji_protocol::file::UploadFileRequest;
 use uniji_protocol::initialize::{
-    AdvertisedAgent, AgentCapabilities, CapabilitiesExt, FetchCapability, Implementation,
-    PushCapability, SessionArchiveCapabilities, SessionCapabilities, SessionCapabilitiesExt,
+    AdvertisedAgent, AgentCapabilities, CapabilitiesExt, Implementation, PushCapability,
+    SessionArchiveCapabilities, SessionCapabilities, SessionCapabilitiesExt,
     SessionDeleteCapabilities, SessionForkCapabilities, SessionOptionsCapabilities,
-    SessionTitleCapabilities, UploadCapability, UpstreamCapability,
+    SessionTitleCapabilities, UpstreamCapability,
 };
 use uniji_protocol::meta::key;
 use uniji_protocol::push::{ClientPresenceNotification, PushRegisterRequest};
 use uniji_protocol::session::ForkCapability;
 use uniji_server::backend::{Backend, LiveEvents, Reply, Withdraw, not_served};
 use uniji_server::submissions::Submissions;
-use uniji_server::upload::MAX_UPLOAD;
 use uniji_server::upstream_link::UpstreamLink;
 
 use crate::hub::{Hub, PUSH_INSTALL, PUSH_INSTALL_KEY, PUSH_SOURCE};
@@ -52,19 +51,7 @@ impl Backend for Hub {
 
     fn capabilities(&self) -> AgentCapabilities {
         let mut capabilities = AgentCapabilities::new();
-        capabilities.declare(
-            key::UPLOAD,
-            json!(UploadCapability {
-                max_size: MAX_UPLOAD
-            }),
-        );
-        let fetch = FetchCapability::links(MAX_UPLOAD);
-        if self.root().is_some() {
-            capabilities.declare(key::DIRECTORIES, json!({}));
-            capabilities.declare(key::FETCH, json!(fetch.with_paths()));
-        } else {
-            capabilities.declare(key::FETCH, json!(fetch));
-        }
+        uniji_server::upload::declare_files(&mut capabilities, self.root().is_some());
         capabilities.declare(PUSH_INSTALL_KEY, json!({ "source": PUSH_SOURCE }));
         capabilities.session = Some(
             SessionCapabilities::new()

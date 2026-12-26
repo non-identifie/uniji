@@ -5,34 +5,16 @@ use std::time::Duration;
 use insta::assert_json_snapshot;
 use serde_json::{Value, json};
 use uniji_opencode::Hub;
-use uniji_opencode::testing::FakeOpenCode;
 use uniji_protocol::entry::EntryBody;
 use uniji_protocol::envelope::error_code;
 use uniji_protocol::file::{FetchFileRequest, UploadFileRequest};
 use uniji_protocol::prompt::{ContentBlock, ImageContent, PromptRequest};
-use uniji_protocol::session::{OpenSessionRequest, OpenSessionResponse};
 use uniji_server::backend::Withdrawal;
-use uniji_server::snapshot::SnapshotHold;
 
-use crate::common::{connected, snapshots};
+use crate::common::{SESSION, connected, followed, opened, snapshots, streaming, until};
 
-const SESSION: &str = "ses_1";
 const PNG: &str = "iVBORw0K";
 const TWENTY_ONE_MIB: usize = 21 * 1024 * 1024;
-
-async fn opened(hub: &Hub) -> OpenSessionResponse {
-    let reply = hub
-        .open_session(
-            OpenSessionRequest {
-                session_id: SESSION.into(),
-                limit: None,
-            },
-            &SnapshotHold::none(),
-        )
-        .await
-        .expect("opened");
-    serde_json::from_value(reply).expect("an opened session")
-}
 
 fn links_of(bodies: impl Iterator<Item = EntryBody>) -> Vec<Value> {
     fn collect(value: &Value, found: &mut Vec<Value>) {
@@ -56,7 +38,7 @@ fn links_of(bodies: impl Iterator<Item = EntryBody>) -> Vec<Value> {
 
 async fn links(hub: &Hub) -> Vec<Value> {
     links_of(
-        opened(hub)
+        opened(hub, SESSION)
             .await
             .transcript
             .into_iter()
@@ -80,20 +62,6 @@ fn prompt_with(blocks: Vec<ContentBlock>) -> PromptRequest {
 
 fn image(mime_type: &str, data: impl Into<String>) -> ContentBlock {
     ContentBlock::Image(ImageContent::new(data.into(), mime_type))
-}
-
-async fn followed() -> (FakeOpenCode, std::sync::Arc<Hub>) {
-    let (fake, hub) = connected().await;
-    hub.set_reconnect_delay(Duration::from_millis(20));
-    fake.set_messages(SESSION, Vec::new());
-    opened(&hub).await;
-    for _ in 0..200 {
-        if fake.event_streams() == 1 {
-            return (fake, hub);
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("timed out waiting for the event stream");
 }
 
 async fn until_links(hub: &Hub, count: usize) -> Vec<Value> {
@@ -232,7 +200,7 @@ async fn a_stored_messages_files_show_once_and_fetch() {
         })],
     );
 
-    opened(&hub).await;
+    opened(&hub, SESSION).await;
     let shown = until_links(&hub, 1).await;
     assert_eq!(shown[0]["name"], "a.png");
     let fetched = fetch(&hub, shown[0]["uri"].as_str().expect("a uri"))
@@ -240,19 +208,14 @@ async fn a_stored_messages_files_show_once_and_fetch() {
         .expect("fetched");
     assert_eq!(blob_of(&fetched), (PNG, "image/png"));
 
-    for _ in 0..200 {
-        if fake.event_streams() == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    streaming(&fake).await;
+    let read = fake.message_reads();
     fake.drop_event_streams();
-    for _ in 0..200 {
-        if fake.event_streams() == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    until(
+        "the event stream reopened and the messages were read again",
+        || fake.event_streams() == 2 && fake.message_reads() > read,
+    )
+    .await;
     let reread = links(&hub).await;
     assert_eq!(reread, shown);
 }

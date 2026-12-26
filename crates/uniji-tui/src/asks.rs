@@ -7,19 +7,25 @@ use ratatui::text::Line;
 use serde_json::{Map, Value};
 use uniji_client::asks::Ask;
 use uniji_protocol::elicitation::{
-    self, ElicitationPropertySchema, ElicitationRequestedNotification, MultiSelectItems,
+    self, ElicitationPropertySchema, ElicitationRequestedNotification, EnumOption, MultiSelectItems,
 };
 use uniji_protocol::entry::v2;
 use uniji_protocol::permission::PermissionRequestedNotification;
 
-use crate::text::{self, Ink, Run, cells, fit, one_line};
+use crate::keymap::{self, Action};
+use crate::text::{self, Ink, Run, cells, fit, marked, one_line};
 use crate::theme::Role;
 use crate::theme::Scheme;
 
 const INDENT: &str = "   ";
 const SEPARATOR: &str = " · ";
 const MARK: &str = " ? ";
+const GUTTER: &str = "│ ";
 const NAMES_NOTHING: &str = "The agent asks to go on, and names nothing";
+const RUN_THIS: &str = "Run this command";
+const TAB_HINT: &str = "tab to choose";
+const ENTER_HINT: &str = "enter to answer";
+const HANG: &str = "  ";
 
 /// How a question is answered: what `_sh.uniji/elicitation/respond` carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -354,28 +360,65 @@ impl Card<'_> {
     /// head, what it says, and its items, those around the one chosen kept
     /// where they do not all fit.
     pub(crate) fn lines(&self, width: usize, room: usize, colour: Scheme) -> Vec<Line<'static>> {
+        let inner = inner_width(width);
+        let (items, chosen) = self.item_lines(inner, colour);
+        let (text, no_line_to_spare) = self.text_lines(width, room, items.len(), colour);
         let mut lines = vec![
             Line::styled(
                 format!(" {}", "─".repeat(width.saturating_sub(2))),
                 Role::Ghost.style(colour),
             ),
-            self.head(width, colour),
+            self.head(width, no_line_to_spare, colour),
         ];
-        let inner = width.saturating_sub(cells(INDENT) + 1);
-        let (items, chosen) = self.item_lines(inner, colour);
-        let kept = usize::from(self.said.is_some()) + items.len().min(1);
-        let about: Vec<Line<'static>> = self
+        lines.extend(text);
+        let kept = usize::from(self.said.is_some()) + self.items_kept(room, items.len());
+        let said_lines = |said: &str, lead: &'static str, width: usize| {
+            text::wrap(&[Run::of(Role::Dim, said)], width)
+                .into_iter()
+                .map(move |wrapped| {
+                    let mut runs = vec![Run::prose(INDENT), Run::of(Role::Ghost, lead)];
+                    runs.extend(wrapped);
+                    runs
+                })
+        };
+        let mut about: Vec<Vec<Run>> = self
             .about()
             .iter()
-            .flat_map(|said| text::wrap(&[Run::of(Role::Dim, said.clone())], inner))
-            .map(|wrapped| {
-                let mut runs = vec![Run::prose(INDENT)];
-                runs.extend(wrapped);
-                text::line(&runs, colour)
-            })
+            .flat_map(|said| said_lines(said, "", inner))
             .collect();
+        let (description, preview) = self.focused_choice();
+        if let Some(description) = description {
+            about.extend(said_lines(&one_line(description), "", inner));
+        }
+        let unpreviewed = about.len();
+        for line in preview.map(str::lines).into_iter().flatten() {
+            let width = inner.saturating_sub(cells(GUTTER));
+            if line.trim().is_empty() {
+                about.push(vec![
+                    Run::prose(INDENT),
+                    Run::of(Role::Ghost, GUTTER.trim_end()),
+                ]);
+            } else {
+                about.extend(said_lines(line, GUTTER, width));
+            }
+        }
         let room_to_say = room.saturating_sub(lines.len() + kept);
-        lines.extend(about.into_iter().take(room_to_say));
+        if about.len() > room_to_say && room_to_say > unpreviewed {
+            about.truncate(room_to_say);
+            if let Some(last) = about.last_mut() {
+                *last = vec![
+                    Run::prose(INDENT),
+                    Run::of(Role::Ghost, GUTTER),
+                    Run::of(Role::Dim, "…"),
+                ];
+            }
+        }
+        lines.extend(
+            about
+                .into_iter()
+                .take(room_to_say)
+                .map(|runs| text::line(&runs, colour)),
+        );
         if let Some((words, failed)) = self.said {
             let role = if failed { Role::Failure } else { Role::Dim };
             lines.push(Line::styled(
@@ -392,9 +435,113 @@ impl Card<'_> {
         lines
     }
 
-    fn head(&self, width: usize, colour: Scheme) -> Line<'static> {
+    /// What the person approves, down to a line saying more follows where it is
+    /// cut, and whether not even that line fits.
+    fn text_lines(
+        &self,
+        width: usize,
+        room: usize,
+        items: usize,
+        colour: Scheme,
+    ) -> (Vec<Line<'static>>, bool) {
+        let whole = self.to_approve(width);
+        let left = self.left_for_text(room, items);
+        if whole.len() <= left {
+            return (indented(&whole, Ink::PROSE, colour), false);
+        }
+        let Some(shown) = left.checked_sub(1) else {
+            return (Vec::new(), true);
+        };
+        let mut lines = indented(&whole[..shown], Ink::PROSE, colour);
+        let more = fit(&more_follows(whole.len() - shown), inner_width(width));
+        lines.extend(indented(&[more], Ink::of(Role::Dim), colour));
+        (lines, false)
+    }
+
+    /// Whether the card, at `width` cells and at most `room` lines, leaves out
+    /// some of what the person approves.
+    pub(crate) fn cuts_what_it_asks(&self, width: usize, room: usize) -> bool {
+        let inner = inner_width(width);
+        let items = self.item_lines(inner, Scheme::Off).0.len();
+        self.to_approve(width).len() > self.left_for_text(room, items)
+    }
+
+    /// All a permission says, for the pager.
+    pub(crate) fn whole_text(&self) -> String {
+        let Ask::Permission(asked) = self.ask else {
+            return String::new();
+        };
+        let title = asked.title.trim();
+        let command = command_of(asked);
+        let said = [
+            Some(title).filter(|title| Some(*title) != command),
+            command,
+            asked.description.as_deref().map(str::trim),
+        ];
+        let mut text = said
+            .into_iter()
+            .flatten()
+            .filter(|said| !said.is_empty())
+            .map(marked)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        text.push('\n');
+        text
+    }
+
+    /// The lines under the head that say what a permission allows: its title
+    /// where the head does not hold it, and its command where the title is not it.
+    fn to_approve(&self, width: usize) -> Vec<String> {
+        let Ask::Permission(asked) = self.ask else {
+            return Vec::new();
+        };
+        let title = asked.title.trim();
+        let title_below = !self.head_holds(title, width);
+        let command = command_of(asked).filter(|command| *command != title);
+        [title_below.then_some(title), command]
+            .into_iter()
+            .flatten()
+            .flat_map(|said| hanging(said, inner_width(width)))
+            .collect()
+    }
+
+    /// Measured beside the longer hint, so that Tab moves no line of the card.
+    fn head_holds(&self, title: &str, width: usize) -> bool {
+        title.is_empty()
+            || (!title.contains('\n')
+                && cells(&marked(title)) <= head_room(width, &self.head_ending(false, ENTER_HINT)))
+    }
+
+    /// Every line of a permission's options is kept while its text has one of
+    /// its own; a question keeps the line of the one chosen.
+    fn items_kept(&self, room: usize, items: usize) -> usize {
+        let most = match self.ask {
+            Ask::Permission(_) => {
+                room.saturating_sub(RULE_AND_HEAD + usize::from(self.said.is_some()) + 1)
+            }
+            _ => 1,
+        };
+        items.min(most.max(1))
+    }
+
+    fn left_for_text(&self, room: usize, items: usize) -> usize {
+        let said = usize::from(self.said.is_some());
+        room.saturating_sub(RULE_AND_HEAD + said + self.items_kept(room, items))
+    }
+
+    fn head(&self, width: usize, no_line_to_spare: bool, colour: Scheme) -> Line<'static> {
         let asked = match self.ask {
-            Ask::Permission(asked) => one_line(asked.title.trim()),
+            Ask::Permission(_) if no_line_to_spare => reads_it_whole(),
+            Ask::Permission(asked) => {
+                let title = asked.title.trim();
+                let holds = self.head_holds(title, width);
+                match command_of(asked) {
+                    Some(_) if title.is_empty() => RUN_THIS.to_string(),
+                    Some(command) if !holds && command == title => RUN_THIS.to_string(),
+                    _ if !holds => "Allow this".to_string(),
+                    _ => marked_line(title),
+                }
+            }
             Ask::Question(asked) => one_line(asked.message.trim()),
             _ => String::new(),
         };
@@ -403,19 +550,14 @@ impl Card<'_> {
         } else {
             asked
         };
-        let mut ending = Vec::new();
-        if self.waiting > 1 {
-            ending.push(Run::of(Role::Faint, format!("{} waiting", self.waiting)));
-            ending.push(Run::of(Role::Ghost, SEPARATOR));
-        }
         let hint = if self.choosing.is_some() {
-            "enter to answer"
+            ENTER_HINT
         } else {
-            "tab to choose"
+            TAB_HINT
         };
-        ending.push(Run::of(Role::Dim, hint));
+        let ending = self.head_ending(no_line_to_spare, hint);
+        let asked = fit(&asked, head_room(width, &ending));
         let taken = text::runs_cells(&ending);
-        let asked = fit(&asked, width.saturating_sub(cells(MARK) + taken + 2));
         let gap = width.saturating_sub(cells(MARK) + cells(&asked) + taken + 1);
         let mut runs = vec![
             Run::new(MARK, Ink::of(Role::Attention).with(Modifier::BOLD)),
@@ -424,6 +566,16 @@ impl Card<'_> {
         ];
         runs.extend(ending);
         text::line(&runs, colour)
+    }
+
+    fn head_ending(&self, no_line_to_spare: bool, hint: &str) -> Vec<Run> {
+        let mut ending = Vec::new();
+        if self.waiting > 1 && !no_line_to_spare {
+            ending.push(Run::of(Role::Faint, format!("{} waiting", self.waiting)));
+            ending.push(Run::of(Role::Ghost, SEPARATOR));
+        }
+        ending.push(Run::of(Role::Dim, hint));
+        ending
     }
 
     /// The lines under the head: a permission's description, or the question
@@ -435,10 +587,47 @@ impl Card<'_> {
                 .as_deref()
                 .map(str::trim)
                 .filter(|said| !said.is_empty())
-                .map(|said| vec![one_line(said)])
+                .map(|said| vec![marked_line(said)])
                 .unwrap_or_default(),
             Ask::Question(asked) => self.question_about(asked),
             _ => Vec::new(),
+        }
+    }
+
+    /// The description and preview of the choice Tab is on, when it is one of a question's.
+    fn focused_choice(&self) -> (Option<&str>, Option<&str>) {
+        let option = match (
+            self.ask,
+            self.choosing.map(|at| self.items().get(at).copied()),
+        ) {
+            (Ask::Question(asked), Some(Some(Item::Choice(at)))) => self.choice_option(asked, at),
+            _ => None,
+        };
+        option.map_or((None, None), |option| {
+            (
+                option
+                    .description
+                    .as_deref()
+                    .filter(|said| !said.trim().is_empty()),
+                elicitation::option_preview(option).filter(|said| !said.trim().is_empty()),
+            )
+        })
+    }
+
+    fn choice_option<'a>(
+        &self,
+        asked: &'a ElicitationRequestedNotification,
+        at: usize,
+    ) -> Option<&'a EnumOption> {
+        let pages = pages(asked);
+        let key = self.form().page(&pages)?.key;
+        match asked.requested_schema.properties.get(key)? {
+            ElicitationPropertySchema::String(string) => string.one_of.as_ref()?.get(at),
+            ElicitationPropertySchema::Array(multi) => match &multi.items {
+                MultiSelectItems::Titled(titled) => titled.options.get(at),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -571,9 +760,68 @@ impl Card<'_> {
     }
 }
 
+const RULE_AND_HEAD: usize = 2;
+
+fn inner_width(width: usize) -> usize {
+    width.saturating_sub(cells(INDENT) + 1)
+}
+
+fn head_room(width: usize, ending: &[Run]) -> usize {
+    width.saturating_sub(cells(MARK) + text::runs_cells(ending) + 2)
+}
+
+fn command_of(asked: &PermissionRequestedNotification) -> Option<&str> {
+    match &asked.subject {
+        Some(v2::RequestPermissionSubject::Command(subject)) => kept(Some(&subject.command)),
+        _ => None,
+    }
+}
+
+fn marked_line(said: &str) -> String {
+    marked(said).replace('\n', " ")
+}
+
+/// Each line of `said` in at most `width` cells, what wraps set in from it.
+fn hanging(said: &str, width: usize) -> Vec<String> {
+    let width = width.saturating_sub(cells(HANG)).max(1);
+    marked(said)
+        .lines()
+        .flat_map(|line| {
+            text::wrapped(line, width)
+                .into_iter()
+                .enumerate()
+                .map(|(at, part)| {
+                    if at == 0 {
+                        part
+                    } else {
+                        format!("{HANG}{part}")
+                    }
+                })
+        })
+        .collect()
+}
+
+fn indented(said: &[String], ink: Ink, colour: Scheme) -> Vec<Line<'static>> {
+    said.iter()
+        .map(|said| text::line(&[Run::prose(INDENT), Run::new(said.as_str(), ink)], colour))
+        .collect()
+}
+
+fn reads_it_whole() -> String {
+    format!("{} reads it whole", keymap::named(Action::Pager))
+}
+
+fn more_follows(lines: usize) -> String {
+    let lines = match lines {
+        1 => "1 more line".to_string(),
+        many => format!("{many} more lines"),
+    };
+    format!("… {lines}: {}", reads_it_whole())
+}
+
 /// *Always allow* says the agent remembers it, which its name may not.
 fn option_label(option: &v2::PermissionOption) -> String {
-    let name = one_line(option.name.trim());
+    let name = marked_line(option.name.trim());
     match option.kind {
         v2::PermissionOptionKind::AllowAlways => format!("{name}, which the agent remembers"),
         _ => name,
@@ -686,6 +934,142 @@ mod tests {
         assert_eq!(keys(&asked), ["q2", "q0", "q1"]);
     }
 
+    fn command_ask(title: &str, command: &str) -> Ask {
+        Ask::Permission(
+            serde_json::from_value(json!({
+                "sessionId": "s", "permissionId": "p", "title": title,
+                "subject": {"type": "command", "command": command, "cwd": "/Users/demo/garden"},
+                "options": [
+                    {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
+                ],
+            }))
+            .expect("a permission"),
+        )
+    }
+
+    fn drawn(ask: &Ask, width: usize, room: usize) -> Vec<String> {
+        Card {
+            ask,
+            form: None,
+            waiting: 1,
+            choosing: None,
+            said: None,
+        }
+        .lines(width, room, Scheme::Off)
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+    }
+
+    #[test]
+    fn a_long_command_is_whole_on_the_card() {
+        let command = "git fetch origin main && git rebase origin/main && cargo build --release \
+                       && rm -rf /Users/demo/garden/.git";
+        assert_eq!(
+            drawn(&command_ask(command, command), 80, 16)[1..],
+            [
+                " ? Run this command                                               tab to choose",
+                "   git fetch origin main && git rebase origin/main && cargo build --release",
+                "     && rm -rf /Users/demo/garden/.git",
+                "   Allow · Reject",
+            ]
+        );
+    }
+
+    #[test]
+    fn tab_moves_no_line_of_the_card() {
+        for length in 55..70 {
+            let command = "x".repeat(length);
+            let ask = command_ask(&command, &command);
+            let count = |choosing| {
+                Card {
+                    ask: &ask,
+                    form: None,
+                    waiting: 1,
+                    choosing,
+                    said: None,
+                }
+                .lines(80, 16, Scheme::Off)
+                .len()
+            };
+            assert_eq!(count(None), count(Some(0)), "{length}");
+        }
+    }
+
+    #[test]
+    fn a_command_on_several_lines_keeps_them_under_its_title() {
+        let script = "cd garden\nrm -rf .git";
+        assert_eq!(
+            drawn(&command_ask(script, script), 80, 16)[2..4],
+            ["   cd garden", "   rm -rf .git"]
+        );
+        let titled = drawn(&command_ask("Reset the garden", script), 80, 16);
+        assert!(titled[1].starts_with(" ? Reset the garden "), "{titled:?}");
+        assert_eq!(titled[2..4], ["   cd garden", "   rm -rf .git"]);
+    }
+
+    #[test]
+    fn a_command_with_no_title_is_named_as_one() {
+        let lines = drawn(&command_ask(" ", "rm -rf .git"), 80, 16);
+        assert!(lines[1].starts_with(" ? Run this command "), "{lines:?}");
+        assert_eq!(lines[2], "   rm -rf .git");
+    }
+
+    #[test]
+    fn an_escape_in_a_command_is_marked_and_hides_nothing_after_it() {
+        let command = "echo hi \u{1b}]0;x; rm -rf .git\r\u{7f}\u{9b}";
+        let marked = "echo hi ␛]0;x; rm -rf .git␍␡\u{fffd}";
+        let whole = |ask: &Ask| {
+            Card {
+                ask,
+                form: None,
+                waiting: 1,
+                choosing: None,
+                said: None,
+            }
+            .whole_text()
+        };
+
+        let untitled = command_ask(command, command);
+        assert!(drawn(&untitled, 80, 16)[1].starts_with(&format!(" ? {marked} ")));
+        assert_eq!(whole(&untitled), format!("{marked}\n"));
+
+        let titled = command_ask("Say hi", command);
+        assert_eq!(drawn(&titled, 80, 16)[2], format!("   {marked}"));
+        assert_eq!(whole(&titled), format!("Say hi\n\n{marked}\n"));
+
+        let narrow = drawn(&untitled, 40, 16).join("\n");
+        assert!(narrow.contains("rm -rf .git"), "{narrow}");
+    }
+
+    #[test]
+    fn a_command_past_the_room_says_more_follows_and_the_key_that_reads_it() {
+        let script = (1..=20)
+            .map(|step| format!("echo {step}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let ask = command_ask(&script, &script);
+        assert_eq!(
+            drawn(&ask, 40, 7)[2..],
+            [
+                "   echo 1",
+                "   echo 2",
+                "   echo 3",
+                "   … 17 more lines: ^E reads it whole",
+                "   Allow · Reject",
+            ]
+        );
+        assert_eq!(
+            drawn(&ask, 40, 3)[1..],
+            [
+                " ? ^E reads it whole      tab to choose",
+                "   Allow · Reject",
+            ],
+            "with no line to spare the head says it"
+        );
+    }
+
     #[test]
     fn a_long_description_leaves_room_for_the_option_chosen() {
         let ask = Ask::Permission(
@@ -718,6 +1102,62 @@ mod tests {
         );
         assert_eq!(lines[3], "   Not answered: the link is down");
         assert_eq!(lines[4], "   Allow · Reject");
+    }
+
+    #[test]
+    fn the_choice_tab_is_on_shows_its_description_and_preview() {
+        let mut asked = form();
+        let preview = "Title: Watch a tree\n\nline 3\nline 4\nline 5\nline 6";
+        asked.requested_schema.properties["q0"] = serde_json::from_value(json!({
+            "type": "string", "title": "Store",
+            "oneOf": [
+                {"const": "pg", "title": "Postgres", "description": "Server, shared",
+                 "_meta": {"sh.uniji/enumOption": {"preview": preview}}},
+                {"const": "lite", "title": "SQLite"}],
+        }))
+        .expect("a property");
+        let ask = Ask::Question(asked);
+        let card = |choosing, room| {
+            Card {
+                ask: &ask,
+                form: None,
+                waiting: 1,
+                choosing,
+                said: None,
+            }
+            .lines(40, room, Scheme::Off)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            card(Some(0), 20)[2..11],
+            [
+                "   Store (1 of 3)",
+                "   Server, shared",
+                "   │ Title: Watch a tree",
+                "   │",
+                "   │ line 3",
+                "   │ line 4",
+                "   │ line 5",
+                "   │ line 6",
+                "   [ ] Postgres · [ ] SQLite",
+            ]
+        );
+        assert_eq!(
+            card(Some(0), 8)[2..8],
+            [
+                "   Store (1 of 3)",
+                "   Server, shared",
+                "   │ Title: Watch a tree",
+                "   │",
+                "   │ …",
+                "   [ ] Postgres · [ ] SQLite",
+            ],
+            "a preview that does not fit ends in an ellipsis, and the items keep their room"
+        );
+        assert_eq!(card(Some(1), 20)[3], "   [ ] Postgres · [ ] SQLite");
+        assert_eq!(card(None, 20)[3], "   [ ] Postgres · [ ] SQLite");
     }
 
     #[test]

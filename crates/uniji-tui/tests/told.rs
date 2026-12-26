@@ -23,7 +23,7 @@ fn status(shell: &Shell, id: &str) -> Option<SessionState> {
 /// A client reading an idle session of the asking adapter, focused as `focus`.
 async fn reading_an_idle_session(daemon: &Daemon, focus: Focus) -> (Client, String) {
     let id = daemon.titled(ASKING, "told", "Told").await;
-    let mut client = daemon.connect().await;
+    let mut client = daemon.served.connect().await;
     client.focus(focus);
     settle(&mut client, |shell| {
         status(shell, &id) == Some(SessionState::Idle)
@@ -58,6 +58,7 @@ async fn a_request_rings_once_while_unfocused() {
     assert_eq!(client.shell().window_title(), "1 needs you · Uniji");
 
     daemon
+        .served
         .ask(ClientRequest::SetTitle(SetSessionTitleRequest::new(
             id.clone(),
             "Told again".to_string(),

@@ -1,0 +1,58 @@
+---
+source: crates/uniji-ahp/src/translate.rs
+assertion_line: 1041
+expression: "fold(&[chat(&finished, &Value::Null)]).await"
+---
+[
+  {
+    "sessionUpdate": "user_message",
+    "messageId": "msg-1",
+    "content": [
+      {
+        "type": "text",
+        "text": "List the files."
+      }
+    ]
+  },
+  {
+    "sessionUpdate": "agent_thought",
+    "messageId": "r1",
+    "content": [
+      {
+        "type": "text",
+        "text": "Use ls."
+      }
+    ]
+  },
+  {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "c1",
+    "name": "shell",
+    "title": "Ran ls",
+    "kind": "other",
+    "status": "completed",
+    "content": [
+      {
+        "type": "content",
+        "content": {
+          "type": "text",
+          "text": "a.txt"
+        }
+      }
+    ]
+  },
+  {
+    "sessionUpdate": "agent_message",
+    "messageId": "m1",
+    "content": [
+      {
+        "type": "text",
+        "text": "One file: a.txt."
+      }
+    ]
+  },
+  {
+    "sessionUpdate": "_sh.uniji/turn_end",
+    "stopReason": "end_turn"
+  }
+]

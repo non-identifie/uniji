@@ -648,9 +648,15 @@ async fn resolve(
     state: &SharedState,
 ) -> Result<(PathBuf, String), RpcError> {
     if let Some(id) = upload_id(uri) {
-        return Store::uploads(&state.sessions_dir)
-            .held(id)
-            .await
+        let store = Store::uploads(&state.sessions_dir);
+        let readable = match session_id {
+            Some(session_id) => {
+                store.is_owned_by(id, session_id).await
+                    || in_transcript(session_id, state, |entry| prompted(entry, uri)).await
+            }
+            None => false,
+        };
+        return if readable { store.held(id).await } else { None }
             .ok_or_else(|| RpcError::resource_not_found(uri));
     }
     if let Some(path) = file_path(uri) {
@@ -676,7 +682,7 @@ async fn resolve(
     let Some(session_id) = session_id else {
         return Err(RpcError::resource_not_found(uri));
     };
-    if !linked_in(session_id, uri, state).await {
+    if !in_transcript(session_id, state, |entry| links(entry, uri)).await {
         return Err(RpcError::resource_not_found(uri));
     }
     let mime_type = type_of_path(&path, &state.sessions_dir).await;
@@ -723,7 +729,11 @@ async fn type_of_path(path: &Path, sessions_dir: &Path) -> String {
         .unwrap_or_else(|_| mime_for(path).to_string())
 }
 
-async fn linked_in(session_id: &str, uri: &str, state: &SharedState) -> bool {
+async fn in_transcript(
+    session_id: &str,
+    state: &SharedState,
+    holds: impl Fn(&TranscriptEntry) -> bool,
+) -> bool {
     let Some(transcript) = state
         .sessions
         .lock()
@@ -733,7 +743,20 @@ async fn linked_in(session_id: &str, uri: &str, state: &SharedState) -> bool {
     else {
         return false;
     };
-    transcript.any(|entry| links(entry, uri)).await
+    transcript.any(holds).await
+}
+
+/// A fork's prompts carry uploads its parent owns, admitted when they were sent.
+fn prompted(entry: &TranscriptEntry, uri: &str) -> bool {
+    let content = match &entry.body {
+        EntryBody::UserMessage(message) => message.content.value(),
+        EntryBody::SessionMessage(message) => message.content.value(),
+        _ => return false,
+    };
+    content
+        .into_iter()
+        .flatten()
+        .any(|block| matches!(block, v2::ContentBlock::ResourceLink(link) if link.uri == uri))
 }
 
 /// Only a typed `resource_link` the agent said or a tool returned links, or a file link the

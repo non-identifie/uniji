@@ -13,7 +13,7 @@ use uniji_protocol::session::{
 };
 use uniji_protocol::session_options::SessionConfigOptionCategory;
 
-use common::{call, connected, handshaken, session, taped_rows, until};
+use common::{call, connected, handshaken, sent, session, taped_rows, until};
 
 fn row_id(row: &Value) -> String {
     row["id"].as_str().expect("id").to_string()
@@ -180,14 +180,6 @@ async fn opened(hub: std::sync::Arc<uniji_hermes::Hub>) -> OpenSessionResponse {
     serde_json::from_value(reply["result"].clone()).expect("a session/open result")
 }
 
-fn resumes(fake: &uniji_hermes::testing::FakeHermes) -> Vec<Value> {
-    fake.requests()
-        .into_iter()
-        .filter(|request| request["method"] == "session.resume")
-        .map(|request| request["params"].clone())
-        .collect()
-}
-
 #[tokio::test]
 async fn a_relayed_resume_reads_the_rows_as_hermes_renders_them() {
     let (fake, hub) = connected().await;
@@ -208,7 +200,7 @@ async fn a_relayed_resume_reads_the_rows_as_hermes_renders_them() {
 
     let opened = opened(hub).await;
 
-    assert_eq!(resumes(&fake)[0]["display_projection"], true);
+    assert_eq!(sent(&fake, "session.resume")[0]["display_projection"], true);
     assert_eq!(kinds(&opened), ["user", "agent", "end"]);
     assert_eq!(opened.transcript[0].body.text().as_deref(), Some("Hello"));
 }
@@ -233,7 +225,7 @@ async fn a_dashboard_refusing_the_display_projection_is_asked_again_without_it()
 
     let opened = opened(hub).await;
 
-    let resumes = resumes(&fake);
+    let resumes = sent(&fake, "session.resume");
     assert_eq!(resumes.len(), 2);
     assert_eq!(resumes[1].get("display_projection"), None);
     assert_eq!(kinds(&opened), ["user", "agent", "end"]);
@@ -419,11 +411,7 @@ async fn a_rename_published_while_the_list_is_read_is_numbered_above_it() {
     let (fake, hub) = connected().await;
     summaries(&hub, None).await;
     let mut events = hub.events();
-    let asked = fake
-        .requests()
-        .iter()
-        .filter(|request| request["method"] == "session.list")
-        .count();
+    let asked = sent(&fake, "session.list").len();
     fake.delay("session.list");
     let listing = tokio::spawn({
         let hub = std::sync::Arc::clone(&hub);
@@ -504,12 +492,7 @@ async fn a_relayed_list_adds_the_stored_sessions_no_client_holds() {
     )
     .await;
     assert!(resumed.get("result").is_some(), "{resumed}");
-    let resume = fake
-        .requests()
-        .into_iter()
-        .find(|request| request["method"] == "session.resume")
-        .expect("a resume");
-    assert_eq!(resume["params"]["session_id"], STORED);
+    assert_eq!(sent(&fake, "session.resume")[0]["session_id"], STORED);
 }
 
 #[tokio::test]
@@ -540,6 +523,23 @@ async fn an_in_process_list_takes_no_row_from_the_dashboard_alone() {
     let reply = call(&mut client, 1, "session/list", json!({})).await;
 
     assert!(!listed_ids(&reply).contains(&STORED.to_string()));
+}
+
+#[tokio::test]
+async fn a_dashboard_page_with_no_sessions_array_is_unread_not_empty() {
+    let (fake, hub) = connected().await;
+    let live_only = || Ok(json!({"sessions": [], "scope": "live"}));
+    fake.answer_next("session.list", live_only());
+    fake.answer_next("session.list", live_only());
+    fake.list_rest(vec![rest_row(STORED, "tui", 3)]);
+    let mut client = handshaken(hub).await;
+    let first = call(&mut client, 1, "session/list", json!({})).await;
+    assert_eq!(listed_ids(&first), [STORED]);
+
+    fake.shapeless_list_rest(true);
+    let second = call(&mut client, 2, "session/list", json!({})).await;
+
+    assert_eq!(listed_ids(&second), [STORED]);
 }
 
 #[tokio::test]

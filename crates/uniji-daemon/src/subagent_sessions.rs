@@ -25,7 +25,10 @@ use uniji_server::snapshot::SnapshotHold;
 
 use crate::acp::DaemonSink;
 use crate::air_subagents::SubagentEnd;
+use crate::asks::Kind;
+use crate::config::SessionConfig;
 use crate::session_file::{SessionHeader, Transcript, now_ms, record_entry};
+use crate::session_view::settings_of;
 use crate::state::{SessionEntry, SharedState};
 
 #[derive(Clone)]
@@ -35,6 +38,8 @@ pub(crate) struct Child {
     parent: SessionId,
     agent_id: String,
     title: String,
+    /// What it runs on, each option listing its current value alone.
+    config: SessionConfig,
     /// Not kept across a restart.
     cancel: bool,
     created_at: u64,
@@ -57,6 +62,7 @@ pub(crate) struct RestoredChild {
     pub(crate) path: PathBuf,
     pub(crate) last_activity_at: Option<u64>,
     pub(crate) headline: Option<String>,
+    pub(crate) config: SessionConfig,
     pub(crate) ended: bool,
 }
 
@@ -158,6 +164,7 @@ impl Subagents {
             path,
             last_activity_at,
             headline,
+            config,
             ended,
         } in restored
         {
@@ -169,6 +176,7 @@ impl Subagents {
                 parent,
                 agent_id: header.acp_session_id.clone().unwrap_or_default(),
                 title: header.label.clone(),
+                config,
                 cancel: false,
                 created_at: header.created_at,
                 last_activity_at,
@@ -207,6 +215,9 @@ pub(crate) async fn spawn(
     let id = child_id(root, spawn.agent_id);
     if state.subagents.holds(&id) {
         return false;
+    }
+    if state.is_side_chat(root) {
+        state.mark_side_chat(&id);
     }
     let (adapter, cwd, repo) = {
         let sessions = state.sessions.lock().await;
@@ -264,6 +275,7 @@ pub(crate) async fn spawn(
         parent: parent.to_string(),
         agent_id: spawn.agent_id.to_string(),
         title,
+        config: SessionConfig::default(),
         cancel: spawn.cancel,
         created_at,
         last_activity_at: Some(created_at),
@@ -413,7 +425,7 @@ fn status_of(
         });
     if !live {
         SessionState::Idle
-    } else if state.permissions.has_pending_for(id, None) {
+    } else if state.asks.has_pending_for(id, None) {
         SessionState::RequiresAction
     } else {
         SessionState::Running
@@ -455,7 +467,7 @@ async fn summary_of(
             archived_at: None,
             usage: None,
             account: None,
-            settings: Some(Vec::new()),
+            settings: Some(settings_of(&child.config)),
             checkout: root.and_then(|root| {
                 Checkout::of(
                     root.worktree
@@ -472,6 +484,8 @@ async fn summary_of(
             unread_since: None,
             mark: SessionMark::Unmarked,
             needs_user: None,
+            attention: None,
+            pending_archive: None,
             unattended: false,
             parent: Some(child.parent.clone()),
             subagent: true,
@@ -519,13 +533,45 @@ pub(crate) async fn publish_children_locked(
         if !moved {
             continue;
         }
-        let summary = summary_of(state, sessions, &id, &child).await;
-        state
-            .subagents
-            .update(&id, |child| child.published = Some(status));
-        state.publish(Event::SessionChanged(SessionChangedNotification {
-            session: summary,
-        }));
+        publish_row(state, sessions, &id, &child, status).await;
+    }
+}
+
+async fn publish_row(
+    state: &SharedState,
+    sessions: &HashMap<SessionId, SessionEntry>,
+    id: &str,
+    child: &Child,
+    status: SessionState,
+) {
+    let summary = summary_of(state, sessions, id, child).await;
+    state
+        .subagents
+        .update(id, |child| child.published = Some(status));
+    state.publish(Event::SessionChanged(SessionChangedNotification {
+        session: summary,
+    }));
+}
+
+/// Takes what the agent says the sub-agent runs on. A child whose first row is not out yet
+/// carries it there, and an ended one's last row stays its last.
+pub(crate) async fn configure(
+    state: &SharedState,
+    id: &str,
+    change: impl FnOnce(&mut SessionConfig),
+) {
+    let sessions = state.sessions.lock().await;
+    let Some(mut child) = state.subagents.get(id) else {
+        return;
+    };
+    let before = settings_of(&child.config);
+    change(&mut child.config);
+    crate::session_file::record_config(state, id, &child.config).await;
+    let config = child.config.clone();
+    state.subagents.update(id, |held| held.config = config);
+    let status = status_of(state, id, &child, sessions.get(&child.root));
+    if child.published.is_some() && is_listed(&status) && before != settings_of(&child.config) {
+        publish_row(state, &sessions, id, &child, status).await;
     }
 }
 
@@ -537,6 +583,14 @@ pub(crate) async fn publish_children(state: &SharedState, root: &str) {
 /// A sub-agent is never resumed, so it counts as active wherever its root is.
 pub(crate) fn root_of(state: &SharedState, id: &str) -> Option<SessionId> {
     state.subagents.root(id)
+}
+
+/// `None` when `id` is no sub-agent's session.
+pub(crate) fn options_of(
+    state: &SharedState,
+    id: &str,
+) -> Option<Vec<uniji_protocol::session_options::SessionConfigOption>> {
+    Some(state.subagents.get(id)?.config.presented())
 }
 
 /// # Errors
@@ -576,29 +630,27 @@ pub(crate) async fn cancel(state: &SharedState, id: &str) -> Option<Result<(), R
     )
 }
 
-/// A permission a sub-agent asked for is answerable on its own session, and on each sub-agent's
-/// session above it.
-pub(crate) fn show_permission(
+/// An ask a sub-agent raised is answerable on its own session, and on each sub-agent's session
+/// above it.
+pub(crate) fn show_ask<K: Kind>(
     state: &SharedState,
     root: &str,
     acp_session_id: &str,
-    permission_id: &str,
+    ask_id: &str,
 ) {
     let mut shown = Some(child_id(root, acp_session_id));
     while let Some(id) = shown.take() {
         let Some(child) = state.subagents.get(&id) else {
             return;
         };
-        state
-            .permissions
-            .show_on_child(permission_id, id, |params| {
-                state.publish(Event::PermissionRequested(params));
-            });
+        K::of(&state.asks).show_on_child(ask_id, id, |params| {
+            state.publish(K::requested_event(params));
+        });
         shown = (child.parent != root).then_some(child.parent);
     }
 }
 
-/// `_sh.uniji/session/open` for a sub-agent's session, which has no options, commands or
+/// `_sh.uniji/session/open` for a sub-agent's session, which has no commands or
 /// suggestions.
 ///
 /// # Errors
@@ -619,13 +671,9 @@ pub(crate) async fn open(
     let transcript = child.transcript().lock().await;
     hold.begin();
     let page = uniji_server::page::newest(&transcript, params.limit);
-    let pending_permissions = state.permissions.pending_for(&params.session_id);
-    let seq = state
-        .sequences
-        .session(&params.session_id)
-        .await
-        .current()
-        .await;
+    let pending_permissions = state.asks.permissions.pending_for(&params.session_id);
+    let pending_elicitations = state.asks.elicitations.pending_for(&params.session_id);
+    let seq = state.sequences.current_of(&params.session_id).await;
     drop(transcript);
     drop(sessions);
     Ok(OpenSessionResponse {
@@ -633,10 +681,10 @@ pub(crate) async fn open(
         session_id: params.session_id,
         transcript: page.entries,
         pending_permissions,
-        pending_elicitations: Vec::new(),
+        pending_elicitations,
         state: status,
         seq,
-        config_options: Vec::new(),
+        config_options: child.config.presented(),
         available_commands: Vec::new(),
         prompt_suggestions: Vec::new(),
         earlier: page.earlier,
@@ -657,6 +705,7 @@ mod tests {
             parent: "root".to_string(),
             agent_id: agent_id.to_string(),
             title: String::new(),
+            config: SessionConfig::default(),
             cancel: false,
             created_at: 0,
             last_activity_at: None,

@@ -4,6 +4,7 @@
 use super::{Record, persist, persist_record};
 use crate::state::SharedState;
 use crate::stored::StoredMark;
+use crate::worktree::KeptTree;
 use uniji_protocol::session::SessionMark;
 
 /// Persists a close or a resume. The caller holds the session-list lock, for
@@ -23,20 +24,38 @@ pub(crate) async fn record_mark(state: &SharedState, session_id: &str, mark: &Se
     let _ = persist(state, session_id, record, None).await;
 }
 
-/// Persists what a person is awaited for. The caller holds the session-list
-/// lock, for [`record_rename`](super::record_rename)'s reason.
+/// Persists what a person is awaited for, or what they put aside. Answers `false` when a session
+/// that keeps a file could not write it. The caller holds the session-list lock, for [`record_rename`](super::record_rename)'s reason.
 pub(crate) async fn record_needs_user(
     state: &SharedState,
     session_id: &str,
-    reason: Option<String>,
-) {
-    let _ = persist_record(state, session_id, Record::NeedsUser { reason }).await;
+    attention: &crate::attention::Attention,
+) -> bool {
+    let seq = persist_record(state, session_id, Record::needs_user(attention)).await;
+    !super::lost_write::is_lost(state, session_id, seq)
 }
 
-/// Persists whether the session archives when its turn ends. The caller holds
+/// Persists whether the session archives when its turn ends. Answers `false` when a session that
+/// keeps a file could not write it. The caller holds the session-list lock, for
+/// [`record_rename`](super::record_rename)'s reason.
+pub(crate) async fn record_archive_armed(
+    state: &SharedState,
+    session_id: &str,
+    armed: bool,
+) -> bool {
+    let seq = persist_record(state, session_id, Record::ArchiveArmed { armed }).await;
+    !super::lost_write::is_lost(state, session_id, seq)
+}
+
+/// Persists the finish notice the session owes its parent, or that it owes none. The caller holds
 /// the session-list lock, for [`record_rename`](super::record_rename)'s reason.
-pub(crate) async fn record_archive_armed(state: &SharedState, session_id: &str, armed: bool) {
-    let _ = persist_record(state, session_id, Record::ArchiveArmed { armed }).await;
+pub(crate) async fn record_finish_notice(
+    state: &SharedState,
+    session_id: &str,
+    owed: Option<&crate::finish_notice::FinishNotice>,
+) {
+    let owed = owed.cloned();
+    let _ = persist_record(state, session_id, Record::FinishNotice { owed }).await;
 }
 
 /// Persists the earliest unread turn end. The caller holds the session-list
@@ -61,9 +80,12 @@ pub(crate) async fn record_worktree_branch(state: &SharedState, session_id: &str
 pub(crate) async fn record_worktree_kept(
     state: &SharedState,
     session_id: &str,
-    reason: Option<String>,
+    kept: Option<KeptTree>,
 ) {
-    let _ = persist_record(state, session_id, Record::WorktreeKept { reason }).await;
+    let passes = kept.as_ref().is_some_and(|kept| kept.passes);
+    let reason = kept.map(|kept| kept.why);
+    let record = Record::WorktreeKept { reason, passes };
+    let _ = persist_record(state, session_id, record).await;
 }
 
 /// Persists the worktree a fork was made in. The caller holds the session-list

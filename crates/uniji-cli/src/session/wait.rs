@@ -282,8 +282,8 @@ pub async fn wait(
             format!("session {id} reached nothing awaited before the timeout"),
         )),
     };
-    write(out, &text).await?;
-    failure.map_or(Ok(()), Err)
+    let written = write(out, &text).await;
+    failure.map_or(written, Err)
 }
 
 #[cfg(test)]

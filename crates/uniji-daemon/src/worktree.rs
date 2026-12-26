@@ -1,7 +1,9 @@
 //! The worktree a session asked for with `session/new`'s `worktree: {}`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use serde::{Deserialize, Serialize};
 use uniji_protocol::session::{Checkout, WorktreeKind};
@@ -26,7 +28,15 @@ pub struct ManagedWorktree {
     pub(crate) last_seen_branch: Option<String>,
     /// Why archiving left the tree on disk. Persisted as `Record::WorktreeKept`.
     #[serde(skip)]
-    pub(crate) kept: Option<String>,
+    pub(crate) kept: Option<KeptTree>,
+}
+
+/// A tree an archive left on disk: why, in the words a client reads, and whether a later sweep
+/// may find the reason gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KeptTree {
+    pub(crate) why: String,
+    pub(crate) passes: bool,
 }
 
 impl ManagedWorktree {
@@ -44,7 +54,7 @@ impl ManagedWorktree {
     }
 
     #[must_use]
-    pub(crate) fn kept_as(self, kept: Option<String>) -> Self {
+    pub(crate) fn kept_as(self, kept: Option<KeptTree>) -> Self {
         Self { kept, ..self }
     }
 
@@ -59,7 +69,7 @@ impl ManagedWorktree {
             main_checkout: Some(self.main_checkout.to_string_lossy().into_owned()),
             base: None,
             upstream: None,
-            kept: self.kept.clone(),
+            kept: self.kept.as_ref().map(|kept| kept.why.clone()),
         }
     }
 }
@@ -79,6 +89,22 @@ pub struct SourceWorktree {
 }
 
 impl SourceWorktree {
+    #[cfg(test)]
+    pub(crate) fn sample() -> Self {
+        Self {
+            owner: "claude:1:acp-1".to_string(),
+            worktree: ManagedWorktree {
+                path: "/tmp/worktrees/x".into(),
+                branch: "uniji/x".to_string(),
+                main_checkout: "/tmp/project".into(),
+                released: false,
+                last_seen_branch: None,
+                kept: None,
+            },
+            last_seen_branch: Some("feat/x".to_string()),
+        }
+    }
+
     #[must_use]
     pub(crate) fn of(
         owner: uniji_protocol::session::SessionId,
@@ -105,9 +131,24 @@ pub(crate) enum CreateError {
     NotARepository(PathBuf),
     NoCommits(PathBuf),
     Git(String),
+    /// git made the tree and then failed, as it does when the repository's `post-checkout`
+    /// hook fails. The tree was removed.
+    MadeThenFailed(String),
     /// What an earlier removal left could not be deleted, so the session must not run
     /// in it: a later retry would delete what it writes there.
     RemovalUnfinished(String),
+    /// A `PostWorktreeCreate` hook refused the tree. The text says where its removal failed.
+    Refused(String),
+}
+
+impl CreateError {
+    /// Whether the session must not start, rather than go on without its tree.
+    pub(crate) fn holds_the_session(&self) -> bool {
+        matches!(
+            self,
+            Self::MadeThenFailed(_) | Self::RemovalUnfinished(_) | Self::Refused(_)
+        )
+    }
 }
 
 impl std::fmt::Display for CreateError {
@@ -124,10 +165,15 @@ impl std::fmt::Display for CreateError {
                 cwd.display()
             ),
             Self::Git(message) => write!(f, "git could not make the worktree: {message}"),
+            Self::MadeThenFailed(message) => write!(
+                f,
+                "git made the worktree and then failed, as when a post-checkout hook fails: {message}"
+            ),
             Self::RemovalUnfinished(why) => write!(
                 f,
                 "an earlier removal left the worktree half deleted, and it could not be finished: {why}"
             ),
+            Self::Refused(why) => write!(f, "the worktree was refused: {why}"),
         }
     }
 }
@@ -151,7 +197,7 @@ pub(crate) fn lock_reason(session_id: &str) -> String {
 ///
 /// [`CreateError::NotARepository`] when `cwd` is in no git checkout,
 /// [`CreateError::NoCommits`] when its `HEAD` names no commit, and
-/// [`CreateError::Git`] when git refuses the worktree.
+/// [`CreateError::Git`] or [`CreateError::MadeThenFailed`] when git fails.
 pub(crate) async fn create(
     cwd: &Path,
     root: &Path,
@@ -160,12 +206,10 @@ pub(crate) async fn create(
     let main_checkout = main_checkout(cwd)
         .await
         .ok_or_else(|| CreateError::NotARepository(cwd.to_path_buf()))?;
-    if git_lines(cwd, &["rev-parse", "--verify", "-q", "HEAD"])
+    let cut_from = git_lines(cwd, &["rev-parse", "--verify", "-q", "HEAD"])
         .await
-        .is_none()
-    {
-        return Err(CreateError::NoCommits(cwd.to_path_buf()));
-    }
+        .and_then(|lines| lines.into_iter().next())
+        .ok_or_else(|| CreateError::NoCommits(cwd.to_path_buf()))?;
     let branch = uniji_server::worktree::new_branch();
     let hex = uniji_server::worktree::branch_suffix(&branch);
     let repo_root = main_checkout
@@ -177,8 +221,16 @@ pub(crate) async fn create(
         .map_err(|error| CreateError::Git(format!("creating {}: {error}", repo_root.display())))?;
     keep_out_of_spotlight(root);
     apply_backup_choice(root, excluded_from_backups);
-    let output = uniji_server::repo::detached_git()
-        .arg("-C")
+    let made = ManagedWorktree {
+        path,
+        branch,
+        main_checkout,
+        released: false,
+        last_seen_branch: None,
+        kept: None,
+    };
+    let mut add = uniji_server::repo::detached_git();
+    add.arg("-C")
         .arg(cwd)
         .args([
             "worktree",
@@ -188,26 +240,112 @@ pub(crate) async fn create(
             "--reason",
             PENDING_LOCK_REASON,
         ])
-        .args(["-b", &branch])
-        .arg(&path)
-        .arg("HEAD")
-        .stdout(Stdio::null())
-        .output()
-        .await
-        .map_err(|error| CreateError::Git(error.to_string()))?;
-    if !output.status.success() {
-        return Err(CreateError::Git(crate::redact::child_stderr(
-            &output.stderr,
-        )));
+        .args(["-b", &made.branch])
+        .arg(&made.path)
+        .arg("HEAD");
+    match add_tree(&mut add, &made).await {
+        Ok(()) => Ok(made),
+        Err(CreateError::MadeThenFailed(why)) => {
+            let deleted = crate::worktree_removal::delete_directory(&made.path).await;
+            if let Some(failure) = unregister(&made).await {
+                tracing::warn!(path = %made.path.display(), %failure, "an unused worktree was left registered");
+            }
+            drop_cut_branch(&made, &cut_from).await;
+            Err(CreateError::MadeThenFailed(refusal(why, deleted)))
+        }
+        Err(error) => {
+            drop_cut_branch(&made, &cut_from).await;
+            Err(error)
+        }
     }
-    Ok(ManagedWorktree {
-        path,
-        branch,
-        main_checkout,
-        released: false,
-        last_seen_branch: None,
-        kept: None,
-    })
+}
+
+/// Runs `add`, the `git worktree add` that makes `worktree`.
+///
+/// # Errors
+///
+/// [`CreateError::MadeThenFailed`] when git registered the tree all the same, which the caller
+/// removes, else [`CreateError::Git`]: a directory at its path is then not one git made.
+async fn add_tree(
+    add: &mut tokio::process::Command,
+    worktree: &ManagedWorktree,
+) -> Result<(), CreateError> {
+    let failure = match add.stdout(Stdio::null()).output().await {
+        Ok(output) if output.status.success() => return Ok(()),
+        Ok(output) if output.stderr.is_empty() => output.status.to_string(),
+        Ok(output) => crate::redact::child_stderr(&output.stderr),
+        Err(error) => error.to_string(),
+    };
+    if listing_of(worktree).await.is_some() {
+        Err(CreateError::MadeThenFailed(failure))
+    } else {
+        Err(CreateError::Git(failure))
+    }
+}
+
+/// Deletes the branch a failed `git worktree add -b` may have cut for `worktree`, only while it is
+/// still on `cut_from` and checked out nowhere: the add also fails on a branch it did not cut.
+async fn drop_cut_branch(worktree: &ManagedWorktree, cut_from: &str) {
+    let branch_ref = format!("refs/heads/{}", worktree.branch);
+    let checked_out = format!("branch {branch_ref}");
+    let listed = git_lines(
+        &worktree.main_checkout,
+        &["worktree", "list", "--porcelain"],
+    )
+    .await;
+    if listed.is_some_and(|lines| !lines.contains(&checked_out)) {
+        let _ = git_lines(
+            &worktree.main_checkout,
+            &["update-ref", "-d", &branch_ref, cut_from],
+        )
+        .await;
+    }
+}
+
+/// [`create`], then the files `.worktreeinclude` lists and the `PostWorktreeCreate` hooks.
+///
+/// # Errors
+///
+/// As [`create`], and [`CreateError::Refused`] when a hook refused the tree.
+pub(crate) async fn create_prepared(
+    cwd: &Path,
+    root: &Path,
+    excluded_from_backups: bool,
+    preparing: Preparing<'_>,
+) -> Result<ManagedWorktree, CreateError> {
+    let made = create(cwd, root, excluded_from_backups).await?;
+    if let Err(why) = preparing.prepare(&made, false).await {
+        // git stops at a directory a hook left unwritable.
+        let deleted = crate::worktree_removal::delete_directory(&made.path).await;
+        remove(&made).await;
+        return Err(CreateError::Refused(refusal(why, deleted)));
+    }
+    Ok(made)
+}
+
+/// `why` a tree was refused, and what kept it on disk when it could not be deleted.
+fn refusal(why: String, deleted: Result<(), String>) -> String {
+    match deleted {
+        Ok(()) => why,
+        Err(left) => format!("{why}; the worktree was left behind: {left}"),
+    }
+}
+
+/// What a tree gets between git making it and an agent starting in it.
+#[derive(Clone, Copy)]
+pub(crate) struct Preparing<'a> {
+    pub(crate) hooks: &'a crate::hooks::Hooks,
+    /// The agent about to start.
+    pub(crate) agent: &'a str,
+}
+
+impl Preparing<'_> {
+    async fn prepare(self, worktree: &ManagedWorktree, recreated: bool) -> Result<(), String> {
+        crate::worktree_include::copy(worktree).await;
+        self.hooks
+            .worktree_made(self.agent, worktree, recreated)
+            .await
+    }
 }
 
 /// Keeps Spotlight from indexing a worktree root.
@@ -334,6 +472,35 @@ pub struct Unapplied {
     pub kept_on: String,
 }
 
+/// A tree `rebuild` made, not yet prepared.
+struct Rebuilt {
+    restored: Restored,
+    /// The commit its branch was cut from with it, none of the session's having survived.
+    cut_from: Option<String>,
+    /// The commit its removal ref is on: the snapshot's, or the one it was cut from.
+    commit: String,
+    snapshot_applied: bool,
+}
+
+/// The rebuilds under way, by tree. A second session of the tree waits here for the first to
+/// be done, and one of another tree does not.
+static REBUILDING: Mutex<Option<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> = Mutex::new(None);
+
+async fn one_rebuild_of(path: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    let turn = {
+        let mut held = REBUILDING.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = held.get_or_insert_default();
+        held.retain(|_, turn| turn.strong_count() > 0);
+        let standing = held.get(path).and_then(Weak::upgrade);
+        standing.unwrap_or_else(|| {
+            let turn = Arc::default();
+            held.insert(path.to_path_buf(), Arc::downgrade(&turn));
+            turn
+        })
+    };
+    turn.lock_owned().await
+}
+
 /// An agent refuses to load a session whose `cwd` does not exist, so a session
 /// whose worktree directory is gone gets it back, on the branch it last had checked
 /// out, else the one the daemon minted, when either survived, else one cut from the
@@ -344,30 +511,64 @@ pub(crate) async fn recreate(
     worktree: &ManagedWorktree,
     session_id: &str,
     scratch: &Path,
+    preparing: Preparing<'_>,
 ) -> Result<Restored, CreateError> {
-    let _one_rebuild = crate::worktree_removal::hold_off_removal().await;
-    rebuild(worktree, session_id, scratch).await
+    let _one_rebuild = one_rebuild_of(&worktree.path).await;
+    recreate_alone(worktree, session_id, scratch, preparing).await
 }
 
-/// [`recreate`], for a caller holding [`crate::worktree_removal::hold_off_removal`].
+/// [`recreate`], for a caller holding [`one_rebuild_of`].
+async fn recreate_alone(
+    worktree: &ManagedWorktree,
+    session_id: &str,
+    scratch: &Path,
+    preparing: Preparing<'_>,
+) -> Result<Restored, CreateError> {
+    let rebuilt = {
+        let _no_removal = crate::worktree_removal::hold_off_removal().await;
+        if let Some(standing) = standing(worktree, session_id).await? {
+            return Ok(standing);
+        }
+        rebuild(worktree, session_id, scratch).await?
+    };
+    let prepared = preparing.prepare(worktree, true).await;
+    let _no_removal = crate::worktree_removal::hold_off_removal().await;
+    match prepared {
+        Ok(()) => keep(worktree, session_id, rebuilt).await,
+        Err(why) => {
+            let discarded = discard(worktree, session_id, rebuilt.cut_from.as_deref()).await;
+            Err(CreateError::Refused(refusal(why, discarded)))
+        }
+    }
+}
+
+/// The tree as it is when it is still there, deleting it when its removal began.
+async fn standing(
+    worktree: &ManagedWorktree,
+    session_id: &str,
+) -> Result<Option<Restored>, CreateError> {
+    if !tokio::fs::try_exists(&worktree.path).await.unwrap_or(false) {
+        return Ok(None);
+    }
+    if crate::worktree_removal::removal_begun(&worktree.main_checkout, session_id).await {
+        crate::worktree_removal::finish_removal(worktree, session_id)
+            .await
+            .map_err(CreateError::RemovalUnfinished)?;
+        return Ok(None);
+    }
+    Ok(Some(match hold(worktree, session_id).await {
+        Hold::Held => Restored::AlreadyThere,
+        Hold::Released => Restored::Released,
+    }))
+}
+
+/// Makes a tree that is gone again. Until [`keep`], its removal ref stands and a snapshot it is
+/// rebuilt from keeps its own, so a restart before then starts over.
 async fn rebuild(
     worktree: &ManagedWorktree,
     session_id: &str,
     scratch: &Path,
-) -> Result<Restored, CreateError> {
-    let removing =
-        crate::worktree_removal::removal_begun(&worktree.main_checkout, session_id).await;
-    if tokio::fs::try_exists(&worktree.path).await.unwrap_or(false) {
-        if !removing {
-            return Ok(match hold(worktree, session_id).await {
-                Hold::Held => Restored::AlreadyThere,
-                Hold::Released => Restored::Released,
-            });
-        }
-        crate::worktree_removal::finish_removal(worktree, session_id)
-            .await
-            .map_err(CreateError::RemovalUnfinished)?;
-    }
+) -> Result<Rebuilt, CreateError> {
     crate::worktree_removal::forget_removal(&worktree.main_checkout, session_id)
         .await
         .map_err(CreateError::Git)?;
@@ -377,6 +578,22 @@ async fn rebuild(
     // and a released tree can still hold the daemon's lock.
     unlock(worktree, session_id).await;
     let _ = git_lines(&worktree.main_checkout, &["worktree", "prune"]).await;
+    let commit = if let Some((commit, _)) = &snapshot {
+        commit.clone()
+    } else {
+        let cut_from = surviving.map_or("HEAD".to_owned(), |name| format!("refs/heads/{name}"));
+        let rev = format!("{cut_from}^{{commit}}");
+        git_lines(
+            &worktree.main_checkout,
+            &["rev-parse", "--verify", "-q", &rev],
+        )
+        .await
+        .and_then(|lines| lines.into_iter().next())
+        .ok_or_else(|| CreateError::NoCommits(worktree.main_checkout.clone()))?
+    };
+    crate::worktree_removal::begin_rebuild(&worktree.main_checkout, session_id, &commit)
+        .await
+        .map_err(CreateError::Git)?;
     let mut add = uniji_server::repo::detached_git();
     add.arg("-C")
         .arg(&worktree.main_checkout)
@@ -391,35 +608,90 @@ async fn rebuild(
             .arg(&worktree.path)
             .arg(snapshot.as_ref().map_or("HEAD", |(_, base)| base.as_str())),
     };
-    let output = add
-        .stdout(Stdio::null())
-        .output()
-        .await
-        .map_err(|error| CreateError::Git(error.to_string()))?;
-    if !output.status.success() {
-        return Err(CreateError::Git(crate::redact::child_stderr(
-            &output.stderr,
-        )));
-    }
-    if snapshot.is_some() {
-        match crate::worktree_removal::apply_snapshot(&worktree.path, scratch, session_id).await {
-            Ok(_) => {
-                tracing::info!(%session_id, path = %worktree.path.display(), "applied the archive snapshot to the rebuilt worktree");
+    let cut_from = surviving.is_none().then(|| {
+        snapshot
+            .as_ref()
+            .map_or_else(|| commit.clone(), |(_, base)| base.clone())
+    });
+    match add_tree(&mut add, worktree).await {
+        Ok(()) => {}
+        Err(CreateError::MadeThenFailed(why)) => {
+            let discarded = discard(worktree, session_id, cut_from.as_deref()).await;
+            return Err(CreateError::MadeThenFailed(refusal(why, discarded)));
+        }
+        Err(error) => {
+            if let Some(cut_from) = &cut_from {
+                drop_cut_branch(worktree, cut_from).await;
             }
-            Err(error) => {
-                tracing::warn!(%session_id, path = %worktree.path.display(), %error, "the archive snapshot was not applied; its ref stays");
-                return Ok(Restored::Unrestored(Unapplied {
-                    why: error,
-                    kept_on: crate::worktree_removal::archive_ref(session_id),
-                }));
-            }
+            // The session goes on without its tree, and whatever comes to stand there is its own.
+            crate::worktree_removal::forget_removal(&worktree.main_checkout, session_id)
+                .await
+                .map_err(CreateError::RemovalUnfinished)?;
+            return Err(error);
         }
     }
-    Ok(if surviving.is_some() || snapshot.is_some() {
+    let mut restored = if surviving.is_some() || snapshot.is_some() {
         Restored::Recreated
     } else {
         Restored::Recut
+    };
+    let mut snapshot_applied = false;
+    if let Some((commit, base)) = &snapshot {
+        let applied =
+            crate::worktree_removal::apply_snapshot(&worktree.path, scratch, (commit, base)).await;
+        snapshot_applied = applied.is_ok();
+        if let Err(error) = applied {
+            tracing::warn!(%session_id, path = %worktree.path.display(), %error, "the archive snapshot was not applied; its ref stays");
+            restored = Restored::Unrestored(Unapplied {
+                why: error,
+                kept_on: crate::worktree_removal::archive_ref(session_id),
+            });
+        }
+    }
+    Ok(Rebuilt {
+        restored,
+        cut_from,
+        commit,
+        snapshot_applied,
     })
+}
+
+/// Hands a prepared tree to its session. For a caller holding
+/// [`crate::worktree_removal::hold_off_removal`], as [`discard`] is.
+async fn keep(
+    worktree: &ManagedWorktree,
+    session_id: &str,
+    rebuilt: Rebuilt,
+) -> Result<Restored, CreateError> {
+    crate::worktree_removal::keep_rebuilt(
+        &worktree.main_checkout,
+        session_id,
+        &rebuilt.commit,
+        rebuilt.snapshot_applied,
+    )
+    .await
+    .map_err(CreateError::RemovalUnfinished)?;
+    if rebuilt.snapshot_applied {
+        tracing::info!(%session_id, path = %worktree.path.display(), "applied the archive snapshot to the rebuilt worktree");
+    }
+    Ok(rebuilt.restored)
+}
+
+/// Undoes [`rebuild`] for a tree git or a hook failed. The snapshot stays for the next one.
+///
+/// # Errors
+///
+/// Why the tree is still there. Its removal ref is too, so the next resume deletes it.
+async fn discard(
+    worktree: &ManagedWorktree,
+    session_id: &str,
+    cut_from: Option<&str>,
+) -> Result<(), String> {
+    crate::worktree_removal::finish_removal(worktree, session_id).await?;
+    if let Some(cut_from) = cut_from {
+        drop_cut_branch(worktree, cut_from).await;
+    }
+    Ok(())
 }
 
 async fn surviving_branch(worktree: &ManagedWorktree) -> Option<&str> {
@@ -555,9 +827,9 @@ pub(crate) fn source_of(
 ///
 /// # Errors
 ///
-/// [`CreateError::RemovalUnfinished`]; any other failure is logged and the bind goes on.
+/// One that [`CreateError::holds_the_session`]; any other failure is logged and the bind goes on.
 pub(crate) async fn restore_shared(
-    state: &crate::state::SharedState,
+    state: &std::sync::Arc<crate::state::SharedState>,
     session_id: &str,
 ) -> Result<(), CreateError> {
     let found = {
@@ -567,26 +839,34 @@ pub(crate) async fn restore_shared(
             .filter(|entry| entry.worktree.is_none())
             .and_then(|entry| {
                 let cwd = entry.cwd.as_deref()?;
-                holding(&sessions, cwd).or_else(|| {
+                let (owner, tree) = holding(&sessions, cwd).or_else(|| {
                     entry
                         .source_worktree
                         .clone()
                         .filter(|source| cwd.starts_with(&source.worktree.path))
                         .map(|source| (source.owner.clone(), source.orphaned()))
-                })
+                })?;
+                Some((owner, tree, entry.adapter.clone()))
             })
     };
-    let Some((owner, worktree)) = found else {
+    let Some((owner, worktree, agent)) = found else {
         return Ok(());
     };
-    let _one_rebuild = crate::worktree_removal::hold_off_removal().await;
-    if worktree.path.exists()
-        && !crate::worktree_removal::removal_begun(&worktree.main_checkout, &owner).await
-    {
+    let _one_rebuild = one_rebuild_of(&worktree.path).await;
+    let stands = {
+        let _no_removal = crate::worktree_removal::hold_off_removal().await;
+        worktree.path.exists()
+            && !crate::worktree_removal::removal_begun(&worktree.main_checkout, &owner).await
+    };
+    if stands {
         return Ok(());
     }
     let scratch = crate::checkpoint::scratch_dir(&state.sessions_dir);
-    match rebuild(&worktree, &owner, &scratch).await {
+    let preparing = Preparing {
+        hooks: &state.hooks,
+        agent: &agent,
+    };
+    match recreate_alone(&worktree, &owner, &scratch, preparing).await {
         Ok(Restored::Released) => mark_released(state, &owner).await,
         Ok(Restored::Unrestored(unapplied)) => {
             if let Some(entry) = state.sessions.lock().await.get_mut(session_id) {
@@ -596,7 +876,7 @@ pub(crate) async fn restore_shared(
         Ok(restored) => {
             tracing::info!(%session_id, %owner, path = %worktree.path.display(), ?restored, "rebuilt the worktree a resuming session shares");
         }
-        Err(error @ CreateError::RemovalUnfinished(_)) => return Err(error),
+        Err(error) if error.holds_the_session() => return Err(error),
         Err(error) => {
             tracing::warn!(%session_id, %owner, path = %worktree.path.display(), %error, "could not rebuild the worktree a resuming session shares");
         }
@@ -671,8 +951,11 @@ pub(crate) async fn unlock(worktree: &ManagedWorktree, session_id: &str) {
 }
 
 /// Records that a person took over the worktree `session_id` made, so it is never
-/// relocked or removed again.
-pub(crate) async fn mark_released(state: &crate::state::SharedState, session_id: &str) {
+/// relocked or removed again, and nothing is left to say why an archive kept it.
+pub(crate) async fn mark_released(
+    state: &std::sync::Arc<crate::state::SharedState>,
+    session_id: &str,
+) {
     let mut sessions = state.sessions.lock().await;
     let Some(worktree) = sessions
         .get_mut(session_id)
@@ -684,6 +967,8 @@ pub(crate) async fn mark_released(state: &crate::state::SharedState, session_id:
     worktree.released = true;
     tracing::info!(%session_id, path = %worktree.path.display(), "a person unlocked the session's worktree; it is no longer managed");
     crate::session_file::record_worktree_released(state, session_id).await;
+    drop(sessions);
+    crate::worktree_removal::set_kept(state, session_id, None).await;
 }
 
 /// git lists a worktree by its canonical path, and a removed tree's own path no
@@ -794,6 +1079,27 @@ pub async fn remove_unused(path: &Path) -> Result<(), String> {
 /// Every failed step, each with git's own message and the worktree path: `git worktree
 /// remove` names only the worktree root, and stops at the first entry it cannot delete.
 async fn try_remove(worktree: &ManagedWorktree) -> Result<(), String> {
+    let left = unregister(worktree).await;
+    let deleted = uniji_server::repo::detached_git()
+        .arg("-C")
+        .arg(&worktree.main_checkout)
+        .args(["branch", "-D", &worktree.branch])
+        .stdout(Stdio::null())
+        .output()
+        .await;
+    let failures: Vec<String> = [left, failure_of("branch -D", &worktree.path, deleted)]
+        .into_iter()
+        .flatten()
+        .collect();
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+/// Has git remove the tree and its registration, answering why it could not.
+async fn unregister(worktree: &ManagedWorktree) -> Option<String> {
     let removed = uniji_server::repo::detached_git()
         .arg("-C")
         .arg(&worktree.main_checkout)
@@ -803,25 +1109,7 @@ async fn try_remove(worktree: &ManagedWorktree) -> Result<(), String> {
         .stdout(Stdio::null())
         .output()
         .await;
-    let deleted = uniji_server::repo::detached_git()
-        .arg("-C")
-        .arg(&worktree.main_checkout)
-        .args(["branch", "-D", &worktree.branch])
-        .stdout(Stdio::null())
-        .output()
-        .await;
-    let failures: Vec<String> = [
-        failure_of("worktree remove", &worktree.path, removed),
-        failure_of("branch -D", &worktree.path, deleted),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(failures.join("; "))
-    }
+    failure_of("worktree remove", &worktree.path, removed)
 }
 
 pub(crate) fn failure_of(
@@ -984,6 +1272,54 @@ mod removal_tests {
         assert!(path.exists(), "the person's tree stays");
     }
 
+    fn unhooked() -> Preparing<'static> {
+        static NONE: std::sync::LazyLock<crate::hooks::Hooks> =
+            std::sync::LazyLock::new(crate::hooks::Hooks::default);
+        Preparing {
+            hooks: &NONE,
+            agent: "a",
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rebuild_cut_short_with_no_snapshot_starts_over() {
+        let tmp = tempfile::tempdir().unwrap();
+        let made = create(&repository(tmp.path()), &tmp.path().join("trees"), false)
+            .await
+            .unwrap();
+        name_lock(&made, "s").await;
+        let path = made.path.to_str().unwrap();
+        git(&made.main_checkout, &["worktree", "unlock", path]);
+        git(&made.main_checkout, &["worktree", "remove", path]);
+        let stalling: uniji_config::Hook = serde_json::from_value(serde_json::json!({
+            "event": "PostWorktreeCreate",
+            "command": "sh -c 'touch started; sleep 60'",
+        }))
+        .unwrap();
+        let hooks = crate::hooks::Hooks::new(vec![stalling], None);
+        let stalled = Preparing {
+            hooks: &hooks,
+            agent: "a",
+        };
+        let scratch = tmp.path().join("scratch");
+        let started = async {
+            while !made.path.join("started").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            ended = recreate(&made, "s", &scratch, stalled) => panic!("{ended:?}"),
+            () = started => {}
+        }
+
+        let restored = recreate(&made, "s", &scratch, unhooked()).await.unwrap();
+
+        assert_eq!(restored, Restored::Recreated);
+        assert!(!made.path.join("started").exists(), "the tree is made anew");
+        let again = recreate(&made, "s", &scratch, unhooked()).await.unwrap();
+        assert_eq!(again, Restored::AlreadyThere, "and then kept");
+    }
+
     fn repository(tmp: &Path) -> PathBuf {
         let main_checkout = tmp.join("main");
         std::fs::create_dir_all(&main_checkout).unwrap();
@@ -1027,7 +1363,7 @@ mod removal_tests {
         git(&worktree.main_checkout, &["worktree", "unlock", path]);
         git(&worktree.main_checkout, &["worktree", "remove", path]);
 
-        let restored = recreate(&worktree, "s", &tmp.path().join("scratch"))
+        let restored = recreate(&worktree, "s", &tmp.path().join("scratch"), unhooked())
             .await
             .unwrap();
 
@@ -1053,7 +1389,7 @@ mod removal_tests {
         git(&made.main_checkout, &["worktree", "remove", path]);
         let worktree = made.last_seen_as(seen);
 
-        let restored = recreate(&worktree, "s", &tmp.path().join("scratch"))
+        let restored = recreate(&worktree, "s", &tmp.path().join("scratch"), unhooked())
             .await
             .unwrap();
 
@@ -1106,7 +1442,7 @@ mod removal_tests {
         git(main, &["worktree", "unlock", path]);
         git(main, &["worktree", "remove", path]);
 
-        let restored = recreate(&made, "s", &tmp.path().join("scratch"))
+        let restored = recreate(&made, "s", &tmp.path().join("scratch"), unhooked())
             .await
             .unwrap();
 
@@ -1115,6 +1451,135 @@ mod removal_tests {
             "{restored:?}"
         );
         assert!(made.path.exists(), "the tree is rebuilt all the same");
+    }
+
+    #[tokio::test]
+    async fn a_rebuild_git_refuses_outright_leaves_no_tree_marked_for_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let made = create(&repository(tmp.path()), &tmp.path().join("trees"), false)
+            .await
+            .unwrap();
+        name_lock(&made, "s").await;
+        let main = &made.main_checkout;
+        let path = made.path.to_str().unwrap();
+        git(main, &["worktree", "unlock", path]);
+        git(main, &["worktree", "remove", path]);
+        git(main, &["checkout", "-q", &made.branch]);
+
+        let refused = recreate(&made, "s", &tmp.path().join("scratch"), unhooked())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(refused, CreateError::Git(_)), "{refused:?}");
+        assert!(!made.path.exists());
+        assert!(!crate::worktree_removal::removal_begun(main, "s").await);
+    }
+
+    #[tokio::test]
+    async fn a_directory_git_refuses_to_use_is_not_read_as_a_tree_it_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_checkout = repository(tmp.path());
+        let path = tmp.path().join("theirs");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("notes"), "theirs").unwrap();
+        let theirs = ManagedWorktree {
+            path: path.clone(),
+            branch: "b".to_owned(),
+            main_checkout: main_checkout.clone(),
+            released: false,
+            last_seen_branch: None,
+            kept: None,
+        };
+        let mut add = uniji_server::repo::detached_git();
+        add.arg("-C")
+            .arg(&main_checkout)
+            .args(["worktree", "add", "-q", "-b", "b"])
+            .arg(&path);
+
+        let refused = add_tree(&mut add, &theirs).await.unwrap_err();
+
+        assert!(matches!(refused, CreateError::Git(_)), "{refused:?}");
+    }
+
+    #[tokio::test]
+    async fn a_rebuild_git_cannot_make_leaves_no_branch_to_read_as_the_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let made = create(&repository(tmp.path()), &tmp.path().join("trees"), false)
+            .await
+            .unwrap();
+        name_lock(&made, "s").await;
+        let main = &made.main_checkout;
+        let path = made.path.to_str().unwrap();
+        git(main, &["worktree", "unlock", path]);
+        git(main, &["worktree", "remove", path]);
+        git(main, &["branch", "-D", &made.branch]);
+        let trees = made.path.parent().unwrap();
+        set_mode(trees, 0o500);
+
+        let refused = recreate(&made, "s", &tmp.path().join("scratch"), unhooked()).await;
+
+        set_mode(trees, 0o700);
+        assert!(matches!(refused, Err(CreateError::Git(_))), "{refused:?}");
+        assert_eq!(surviving_branch(&made).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_branch_that_appears_before_the_tree_is_made_keeps_its_commits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let made = create(&repository(tmp.path()), &tmp.path().join("trees"), false)
+            .await
+            .unwrap();
+        name_lock(&made, "s").await;
+        git(
+            &made.path,
+            &["commit", "-q", "--allow-empty", "-m", "session work"],
+        );
+        let main = &made.main_checkout;
+        let branch_ref = format!("refs/heads/{}", made.branch);
+        let work = git_lines(main, &["rev-parse", &branch_ref]).await.unwrap();
+        let path = made.path.to_str().unwrap();
+        git(main, &["worktree", "unlock", path]);
+        git(main, &["worktree", "remove", path]);
+        git(main, &["branch", "-D", &made.branch]);
+        // Runs as the rebuild writes its removal ref, after it found no branch.
+        let hooks = tmp.path().join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let hook = hooks.join("reference-transaction");
+        let script = format!(
+            "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\nwhile read -r _ new name; do\n\
+             case \"$new $name\" in 0000*) ;; *' refs/uniji/removing/'*) \
+             git update-ref {branch_ref} {} ;; esac\ndone\n",
+            work[0]
+        );
+        std::fs::write(&hook, script).unwrap();
+        set_mode(&hook, 0o755);
+        git(main, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+
+        let refused = recreate(&made, "s", &tmp.path().join("scratch"), unhooked()).await;
+
+        let Err(CreateError::Git(said)) = refused else {
+            panic!("{refused:?}");
+        };
+        assert!(said.contains("already exists"), "{said}");
+        let kept = git_lines(main, &["rev-parse", "--verify", "-q", &branch_ref]).await;
+        assert_eq!(kept, Some(work));
+    }
+
+    #[tokio::test]
+    async fn a_cut_branch_is_deleted_only_unmoved_and_checked_out_nowhere() {
+        let tmp = tempfile::tempdir().unwrap();
+        let made = create(&repository(tmp.path()), &tmp.path().join("trees"), false)
+            .await
+            .unwrap();
+        let main = &made.main_checkout;
+        let head = git_lines(main, &["rev-parse", "HEAD"]).await.unwrap();
+
+        drop_cut_branch(&made, &head[0]).await;
+        assert!(surviving_branch(&made).await.is_some(), "checked out");
+
+        assert_eq!(unregister(&made).await, None);
+        drop_cut_branch(&made, &head[0]).await;
+        assert_eq!(surviving_branch(&made).await, None);
     }
 
     #[tokio::test]
@@ -1131,7 +1596,7 @@ mod removal_tests {
         git(&made.main_checkout, &["branch", "-D", "feat/x"]);
         let worktree = made.last_seen_as(Some("feat/x".to_owned()));
 
-        let restored = recreate(&worktree, "s", &tmp.path().join("scratch"))
+        let restored = recreate(&worktree, "s", &tmp.path().join("scratch"), unhooked())
             .await
             .unwrap();
 

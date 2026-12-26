@@ -28,7 +28,7 @@ async fn the_next_session_that_waits_takes_who_needs_you_then_what_is_unread() {
     daemon.prompt(&unread).await;
     let idle = daemon.session(PLAIN, "idle").await;
 
-    let mut client = daemon.connect().await;
+    let mut client = daemon.served.connect().await;
     settle(&mut client, |shell| {
         let sections: Vec<Section> = shell.sections().iter().map(|filed| filed.section).collect();
         sections == [Section::NeedsYou, Section::Unread, Section::Idle]

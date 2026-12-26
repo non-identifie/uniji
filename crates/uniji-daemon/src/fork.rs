@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use agent_client_protocol::v1::schema::Meta;
 use serde_json::{Value, json};
+use uniji_config::StartSource;
 use uniji_protocol::entry::{EntryBody, TranscriptEntry};
 use uniji_protocol::session_options::{
     SessionConfigKind, SessionConfigOption, SessionConfigOptionValue,
@@ -12,16 +13,14 @@ use uniji_protocol::session_options::{
 use uniji_protocol::{
     RpcError,
     prompt::{PromptCapabilities, PromptRequest, check_prompt},
-    request::ClientRequest,
-    session::{
-        ForkHistory, ForkSessionRequest, NewSessionRequest, NewSessionResponse, SessionId, forked,
-    },
+    session::{ForkHistory, ForkSessionRequest, NewSessionRequest, SessionId, forked},
     session_options::InitialSessionConfigOption,
 };
 use uniji_server::air::AirName;
 use uniji_server::fold::minted_message_id;
 
 use crate::adapter::adapter_sender;
+use crate::hooks::Opened;
 use crate::state::{DaemonCommand, SharedState};
 
 /// The adapters that read the AIR cut point; any other one ignores it
@@ -47,6 +46,15 @@ pub fn cut_reader_packages() -> Vec<String> {
 pub(crate) enum Cut {
     BeforeAnyPrompt,
     AfterAgentMessage { message_id: String, kept: usize },
+}
+
+/// The point an agent is asked to fork its session at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentCut {
+    /// After this agent message, as the AIR extension names it.
+    AfterMessage(String),
+    /// At this cursor the agent announced.
+    AtCursor(String),
 }
 
 /// A fork from now is cut at the snapshot's end too, so a turn starting while
@@ -153,33 +161,7 @@ pub(crate) async fn serve(
     title: Option<String>,
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {
-    let (grant, source) = {
-        let sessions = state.sessions.lock().await;
-        let Some(entry) = sessions.get(&params.session_id) else {
-            return Err(RpcError::unknown_session(&params.session_id));
-        };
-        let summary = crate::session_view::summary_of(state, &params.session_id, entry).await;
-        let transcript = entry.transcript.lock().await.clone();
-        (
-            summary.uniji.capabilities.fork,
-            Source {
-                adapter: entry.adapter.clone(),
-                acp_session_id: entry.acp_session_id.clone(),
-                cwd: entry.cwd.clone(),
-                options: entry.config.options().to_vec(),
-                prompt_capabilities: entry.prompt_capabilities.clone().unwrap_or_default(),
-                system_prompt: params
-                    .system_prompt
-                    .clone()
-                    .or_else(|| entry.system_prompt.clone()),
-                setup: entry.client_setup.clone().replaced(
-                    params.mcp_servers.clone(),
-                    params.additional_directories.clone(),
-                ),
-                transcript,
-            },
-        )
-    };
+    let (grant, source) = read_source(&params, state).await?;
     uniji_server::fork::admit(&params, grant.as_ref())?;
     let uniji = params.uniji();
     if let Some(prompt) = &uniji.prompt {
@@ -192,7 +174,7 @@ pub(crate) async fn serve(
         .or(source.cwd.clone());
 
     let source_id = params.session_id.clone();
-    let session_id = match cut {
+    let Opened { session_id, place } = match cut {
         Cut::BeforeAnyPrompt => empty_fork(&source, cwd, title, state).await?,
         Cut::AfterAgentMessage { message_id, kept } => {
             let first_dropped = source
@@ -203,26 +185,90 @@ pub(crate) async fn serve(
                 &params.session_id,
                 source,
                 cwd,
-                message_id,
-                kept,
+                (message_id, kept),
                 title,
+                false,
                 state,
             )
             .await?;
             state
                 .extensions
-                .forked(&params.session_id, &forked, first_dropped)
+                .forked(&params.session_id, &forked.session_id, first_dropped)
                 .await;
             forked
         }
     };
     record_source_worktree(state, &params.session_id, &session_id).await;
     crate::ipc::take_starting_values(&session_id, &params.config_options, state).await;
+    state
+        .hooks
+        .session_started(state, &session_id, StartSource::Fork, place)
+        .await;
     if let Some(prompt) = uniji.prompt.filter(|prompt| !prompt.is_empty()) {
         let first = PromptRequest::new(session_id.clone(), prompt);
         Box::pin(crate::ipc::prompt_fork(first, &source_id, state)).await?;
     }
     response(session_id, ForkHistory::Verbatim, state).await
+}
+
+/// A fork of `params.session_id` for a hook's side chat: cut where the session now stands,
+/// hidden from the list and the bus, carrying no prompt. Refused where the session or the
+/// agent cannot fork, which leaves the caller to start a session of its own.
+pub(crate) async fn side_chat_fork(
+    params: &ForkSessionRequest,
+    state: &Arc<SharedState>,
+) -> Result<SessionId, RpcError> {
+    let (grant, source) = read_source(params, state).await?;
+    uniji_server::fork::admit(params, grant.as_ref())?;
+    let Cut::AfterAgentMessage { message_id, kept } = cut(&source.transcript, None)? else {
+        return Err(RpcError::no_fork_point(
+            "the session has nothing to fork yet",
+            None,
+        ));
+    };
+    let cwd = source.cwd.clone();
+    adapter_fork(
+        &params.session_id,
+        source,
+        cwd,
+        (message_id, kept),
+        None,
+        true,
+        state,
+    )
+    .await
+    .map(|opened| opened.session_id)
+}
+
+async fn read_source(
+    params: &ForkSessionRequest,
+    state: &Arc<SharedState>,
+) -> Result<(Option<uniji_protocol::session::ForkCapability>, Source), RpcError> {
+    let sessions = state.sessions.lock().await;
+    let Some(entry) = sessions.get(&params.session_id) else {
+        return Err(RpcError::unknown_session(&params.session_id));
+    };
+    let summary = crate::session_view::summary_of(state, &params.session_id, entry).await;
+    let transcript = entry.transcript.lock().await.clone();
+    Ok((
+        summary.uniji.capabilities.fork,
+        Source {
+            adapter: entry.adapter.clone(),
+            acp_session_id: entry.acp_session_id.clone(),
+            cwd: entry.cwd.clone(),
+            options: entry.config.options().to_vec(),
+            prompt_capabilities: entry.prompt_capabilities.clone().unwrap_or_default(),
+            system_prompt: params
+                .system_prompt
+                .clone()
+                .or_else(|| entry.system_prompt.clone()),
+            setup: entry.client_setup.clone().replaced(
+                params.mcp_servers.clone(),
+                params.additional_directories.clone(),
+            ),
+            transcript,
+        },
+    ))
 }
 
 /// The fork's options and commands, as its session holds them.
@@ -274,26 +320,22 @@ async fn empty_fork(
     cwd: Option<PathBuf>,
     title: Option<String>,
     state: &Arc<SharedState>,
-) -> Result<SessionId, RpcError> {
-    let created = Box::pin(crate::ipc::handle_request(
-        ClientRequest::NewSession(uniji_protocol::daemon::titled(
-            NewSessionRequest {
-                cwd,
-                config_options: source.options.iter().filter_map(starting_value).collect(),
-                system_prompt: source.system_prompt.clone(),
-                mcp_servers: source.setup.mcp_servers.clone(),
-                additional_directories: source.setup.additional_directories.clone(),
-                ..NewSessionRequest::default()
-            }
-            .with_adapter(source.adapter.clone()),
-            title,
-        )),
-        state,
-    ))
-    .await?;
-    serde_json::from_value::<NewSessionResponse>(created)
-        .map(|created| created.session_id.to_string())
-        .map_err(|error| RpcError::internal_error(error.to_string()))
+) -> Result<Opened, RpcError> {
+    let request = uniji_protocol::daemon::titled(
+        NewSessionRequest {
+            cwd,
+            config_options: source.options.iter().filter_map(starting_value).collect(),
+            system_prompt: source.system_prompt.clone(),
+            mcp_servers: source.setup.mcp_servers.clone(),
+            additional_directories: source.setup.additional_directories.clone(),
+            ..NewSessionRequest::default()
+        }
+        .with_adapter(source.adapter.clone()),
+        title,
+    );
+    let uniji = request.uniji();
+    let opening = crate::ipc::create_session(request, uniji, None, state, StartSource::Fork);
+    Box::pin(opening).await.map(|(_, opened)| opened)
 }
 
 fn starting_value(option: &SessionConfigOption) -> Option<InitialSessionConfigOption> {
@@ -316,11 +358,11 @@ async fn adapter_fork(
     source_id: &str,
     mut source: Source,
     cwd: Option<PathBuf>,
-    cut: String,
-    kept: usize,
+    (cut, kept): (String, usize),
     title: Option<String>,
+    side_chat: bool,
     state: &Arc<SharedState>,
-) -> Result<SessionId, RpcError> {
+) -> Result<Opened, RpcError> {
     let Some(acp_session_id) = source.acp_session_id else {
         return Err(RpcError::fork_unsupported(
             source_id,
@@ -333,6 +375,9 @@ async fn adapter_fork(
             RpcError::internal_error(format!("resolving the working directory: {error}"))
         })?,
     };
+    if !side_chat {
+        crate::shim::refuse_unhooked(state, &source.adapter, Some(&cwd), None).await?;
+    }
     source.transcript.truncate(kept);
     let cmd_tx = adapter_sender(state, Some(&source.adapter))
         .await
@@ -348,6 +393,7 @@ async fn adapter_fork(
             title,
             system_prompt: source.system_prompt,
             setup: source.setup,
+            side_chat,
             reply,
         })
         .map_err(|_| RpcError::unreachable("agent connection is not running"))?;

@@ -4,9 +4,11 @@ use anyhow::{Context, Result, anyhow};
 use uniji_protocol::daemon::{DaemonRequest, ReloadAgentsResponse};
 use uniji_protocol::envelope::ResponsePayload;
 
-/// Asks the instance's running daemon to reread its agents' commands, and answers the ones
-/// that changed; `None` when no daemon runs.
-pub(crate) fn running_daemon(instance: &uniji_config::Instance) -> Result<Option<Vec<String>>> {
+/// Asks the instance's running daemon to reread its agents, and answers what moved; `None`
+/// when no daemon runs.
+pub(crate) fn running_daemon(
+    instance: &uniji_config::Instance,
+) -> Result<Option<ReloadAgentsResponse>> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -25,11 +27,9 @@ pub(crate) fn running_daemon(instance: &uniji_config::Instance) -> Result<Option
                 .send_method(request.method(), request.params())
                 .await?;
             match crate::print::await_response(&mut connection.lines, &id).await? {
-                ResponsePayload::Result(answer) => {
-                    let reloaded: ReloadAgentsResponse = serde_json::from_value(answer)
-                        .context("reading the daemon's answer to the reload")?;
-                    Ok(Some(reloaded.changed))
-                }
+                ResponsePayload::Result(answer) => serde_json::from_value(answer)
+                    .context("reading the daemon's answer to the reload")
+                    .map(Some),
                 ResponsePayload::Error(error) => Err(anyhow!("{}", error.message)),
                 _ => Err(anyhow!(
                     "the daemon answered the reload with an unknown payload"

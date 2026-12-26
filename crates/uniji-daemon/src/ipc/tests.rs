@@ -6,6 +6,7 @@ mod handshake;
 mod profiles;
 mod prompt;
 mod refusals;
+mod seam;
 mod sequence;
 mod session_changes;
 mod session_list;
@@ -14,7 +15,6 @@ mod support;
 mod wire_properties;
 
 use super::agent_tools::*;
-use super::list::*;
 use super::options::*;
 use super::*;
 use std::path::PathBuf;
@@ -42,7 +42,8 @@ use uniji_protocol::{
     },
 };
 
-use crate::permission::{AskScope, RequestedPermission};
+use crate::asks::AskScope;
+use crate::permission::RequestedPermission;
 use crate::pre_acp::text_chunk;
 use crate::proxy::TraceLog;
 use crate::sequence::SequencedEvent;
@@ -53,7 +54,7 @@ use crate::state::ConnectionLease;
 use crate::state::{LabelOrigin, SessionEntry, SharedState, TurnControl};
 use crate::testing::{
     PermissionLog, StubProposal, agent_text, asking_stub_runner, erroring_stub_runner, harness,
-    harness_at, named_failing_runner, said, stub_runner, user_text,
+    harness_at, named_failing_runner, plain_stub_runner, said, stub_runner, user_text,
 };
 use crate::transport::{ByteLines, ByteSink};
 use crate::turn_end::clear_last_error;

@@ -169,7 +169,7 @@ behaviour, the page is.
 
 | Page | Concern |
 | --- | --- |
-| [Transports](./transports.md) | Unix socket and WebSocket, framing, the envelope, the connection lifecycle |
+| [Transports](./transports.md) | Unix socket and WebSocket, framing, the envelope, the connection lifecycle, and the stdio bridge for an ACP v1 editor |
 | [Initialization](./initialization.md) | `initialize`, version negotiation, capabilities |
 | [Subscriptions](./subscriptions.md) | Topics, `seq`, resume, gaps, and reconciling a snapshot with a live stream |
 | [Errors](./errors.md) | Every error code, and when each is used |

@@ -1,0 +1,216 @@
+//! A relayed link that closes, dialled again by the hub.
+
+use super::*;
+
+/// A hub relaying `relayed` in memory, dialling a lost link again after `first`.
+fn redialled(relayed: &'static str, sessions: &'static [&'static str], first: Duration) -> Hubbed {
+    let core_log = Received::default();
+    let log = Received::default();
+    let received = HashMap::from([(CORE, core_log.clone()), (relayed, log.clone())]);
+    let connectors = Connectors::new().with(MEMORY, move |_: Declared| {
+        let link: Box<dyn Link> = Box::new(server(relayed, sessions, log.clone()));
+        async move { Ok(link) }
+    });
+    let declared = Declared {
+        id: BackendId::from(relayed),
+        backend: serde_json::from_value(json!({"kind": "memory", "address": relayed})).unwrap(),
+        credential: Credential::default(),
+    };
+    let relays = Relays::new(Arc::new(connectors), vec![declared]).redialling_after(first);
+    let core = Box::new(server(CORE, &[], core_log));
+    Hubbed::redialling(core, relays, received)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_relayed_link_is_dialled_again_greeted_resubscribed_and_pushed_live() {
+    let mut hub = redialled("beta", &["beta-1"], Duration::from_secs(1));
+    greet(&mut hub).await;
+    call(&mut hub, 1, method::SUBSCRIBE, json!({"topic": "sessions"})).await;
+    listed(&mut hub).await;
+
+    hub.send(
+        &json!({"jsonrpc": "2.0", "id": 2, "method": method::SET_TITLE,
+        "params": {"sessionId": "beta-1", "title": STOP}}),
+    )
+    .await;
+    let lost = backend_changed(&mut hub).await;
+    let back = backend_changed(&mut hub).await;
+
+    assert_eq!(lost["link"], "reconnecting", "{lost}");
+    assert_eq!(
+        (&back["id"], &back["link"], back.get("reason")),
+        (&json!("beta"), &json!("live"), None),
+        "{back}"
+    );
+    assert_eq!(sent(&hub, "beta", method::INITIALIZE).len(), 2);
+    assert_eq!(sent(&hub, "beta", method::SUBSCRIBE).len(), 2);
+    assert_eq!(
+        sent(&hub, "beta", method::INITIALIZE)[1]["params"],
+        sent(&hub, "beta", method::INITIALIZE)[0]["params"],
+        "greeted as the client was"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_relayed_link_is_redialled_on_a_doubling_wait_up_to_its_ceiling() {
+    let mut hub = redialled(GONE, &[], Duration::from_secs(1));
+    greet(&mut hub).await;
+
+    tokio::time::sleep(Duration::from_secs(100)).await;
+
+    assert_eq!(
+        sent(&hub, GONE, method::INITIALIZE).len(),
+        8,
+        "greeted, then redialled at 1, 3, 7, 15, 31, 61 and 91s"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_relayed_server_that_refuses_the_link_is_down_and_not_redialled() {
+    let dialled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&dialled);
+    let connectors = Connectors::new().with(MEMORY, move |_: Declared| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async move { Err::<Box<dyn Link>, _>(Refused("sign in again".into()).into()) }
+    });
+    let declared = Declared {
+        id: BackendId::from("beta"),
+        backend: serde_json::from_value(json!({"kind": "memory", "address": "beta"})).unwrap(),
+        credential: Credential::default(),
+    };
+    let relays =
+        Relays::new(Arc::new(connectors), vec![declared]).redialling_after(Duration::from_secs(1));
+    let core = Box::new(server(CORE, &[], Received::default()));
+    let mut hub = Hubbed::redialling(core, relays, HashMap::new());
+
+    let accepted = greet(&mut hub).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+
+    let refused = &accepted.pointer(BACKENDS).unwrap()[1];
+    assert_eq!(
+        (&refused["link"], &refused["reason"]),
+        (&json!("down"), &json!("sign in again"))
+    );
+    assert_eq!(dialled.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_relayed_server_refused_for_cleartext_is_down_and_not_redialled() {
+    let dialled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&dialled);
+    let connectors = Connectors::new().with(BackendKind::UNIJI, move |declared: Declared| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        crate::backends::uniji(declared)
+    });
+    let declared = Declared {
+        id: BackendId::from("work"),
+        backend: serde_json::from_value(json!({"kind": "uniji", "address": "ws://work:9"}))
+            .unwrap(),
+        credential: Credential {
+            token: Some("device-token".into()),
+            ..Credential::default()
+        },
+    };
+    let relays =
+        Relays::new(Arc::new(connectors), vec![declared]).redialling_after(Duration::from_secs(1));
+    let core = Box::new(server(CORE, &[], Received::default()));
+    let mut hub = Hubbed::redialling(core, relays, HashMap::new());
+
+    let accepted = greet(&mut hub).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+
+    let refused = &accepted.pointer(BACKENDS).unwrap()[1];
+    assert_eq!(refused["link"], "down", "{refused}");
+    let reason = refused["reason"].as_str().unwrap();
+    assert!(reason.contains("to work in cleartext"), "{reason}");
+    assert_eq!(dialled.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_reconnecting_backends_agents_are_listed_as_unavailable() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &["beta-1"])]);
+    greet(&mut hub).await;
+    listed(&mut hub).await;
+    hub.send(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": method::SET_TITLE,
+        "params": {"sessionId": "beta-1", "title": STOP}}),
+    )
+    .await;
+    assert_eq!(backend_changed(&mut hub).await["link"], "reconnecting");
+
+    let (agents, _) = call(&mut hub, 2, method::LIST_AGENTS, Value::Null).await;
+
+    assert_eq!(
+        agents["result"]["agents"][1]["available"], false,
+        "{agents}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_redialled_server_is_handed_its_active_sessions_and_the_clients_presence() {
+    let mut hub = redialled("beta", &["beta-1", "beta-2"], Duration::from_secs(1));
+    greet(&mut hub).await;
+    listed(&mut hub).await;
+    let replaying = json!({"sessionId": "beta-1", "replayFrom": {"start": {}}, "mcpServers": []});
+    call(&mut hub, 1, method::RESUME, replaying).await;
+    call(&mut hub, 2, method::RESUME, json!({"sessionId": "beta-2"})).await;
+    call(&mut hub, 3, method::CLOSE, json!({"sessionId": "beta-2"})).await;
+    hub.send(
+        &json!({"jsonrpc": "2.0", "method": notification::CLIENT_PRESENCE,
+        "params": {"visible": true}}),
+    )
+    .await;
+
+    hub.send(
+        &json!({"jsonrpc": "2.0", "id": 4, "method": method::SET_TITLE,
+        "params": {"sessionId": "beta-1", "title": STOP}}),
+    )
+    .await;
+    backend_changed(&mut hub).await;
+    assert_eq!(backend_changed(&mut hub).await["link"], "live");
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let resumes = sent(&hub, "beta", method::RESUME);
+    assert_eq!(resumes.len(), 3, "{resumes:?}");
+    assert_eq!(
+        resumes[2]["params"],
+        json!({"sessionId": "beta-1", "mcpServers": []}),
+        "resumed again, replaying nothing"
+    );
+    let presence = sent(&hub, "beta", notification::CLIENT_PRESENCE);
+    assert_eq!(presence.len(), 2, "{presence:?}");
+    assert_eq!(presence[1]["params"], json!({"visible": true}));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_redialled_server_is_sent_nothing_until_it_greets_again() {
+    let mut hub = redialled(LATE_AGAIN, &["late-again-1"], Duration::from_secs(1));
+    greet(&mut hub).await;
+    listed(&mut hub).await;
+    hub.send(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": method::SET_TITLE,
+        "params": {"sessionId": "late-again-1", "title": STOP}}),
+    )
+    .await;
+    assert_eq!(backend_changed(&mut hub).await["link"], "reconnecting");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(sent(&hub, LATE_AGAIN, method::INITIALIZE).len(), 2);
+
+    let (agents, _) = call(&mut hub, 2, method::LIST_AGENTS, Value::Null).await;
+    let (titled, _) = call(
+        &mut hub,
+        3,
+        method::SET_TITLE,
+        json!({"sessionId": "late-again-1", "title": "renamed"}),
+    )
+    .await;
+
+    assert_eq!(
+        agents["result"]["agents"][1]["available"], false,
+        "{agents}"
+    );
+    assert!(titled.get("error").is_some(), "{titled}");
+    assert_eq!(sent(&hub, LATE_AGAIN, method::SET_TITLE).len(), 1);
+    tokio::time::sleep(LATE_BY).await;
+    assert_eq!(backend_changed(&mut hub).await["link"], "live");
+}

@@ -113,8 +113,8 @@ The supervisor starts the daemon now and at every login, and restarts it if it s
 | Stop | `brew services stop uniji` | `uniji-service down` |
 | State | `brew services info uniji` | `uniji-service status` |
 
-The daemon reads its configuration when it starts, so restart it after adding or changing
-an agent.
+`uniji agent add` and `uniji agent upgrade` hand the agent to the running daemon. Restart
+it after any other change to the configuration file.
 
 On Linux, a systemd user unit stops at logout and does not start at boot unless lingering
 is on for your user:

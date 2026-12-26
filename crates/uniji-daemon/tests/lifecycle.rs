@@ -6,10 +6,10 @@ use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::sync::broadcast;
+use tokio::sync::broadcast::{self, error::TryRecvError};
 use uniji_daemon::adapter::fail_adapter_sessions;
 use uniji_daemon::ipc::handle_request;
-use uniji_daemon::lifecycle::Lifecycle;
+use uniji_daemon::lifecycle::{CloseReason, Lifecycle};
 use uniji_daemon::proxy::TraceLog;
 use uniji_daemon::restore::restore;
 use uniji_daemon::sequence::SequencedEvent;
@@ -198,7 +198,7 @@ async fn acps_archived_filter_answers_its_rows_and_absent_is_exclude() {
 }
 
 #[tokio::test]
-async fn archiving_an_unbound_session_files_it_without_a_hook() {
+async fn archiving_an_unbound_session_files_it_and_ends_no_session() {
     let (state, mut events) = daemon();
     let session_id = new_session(&state).await;
     let (adapter, generation) = {
@@ -223,10 +223,14 @@ async fn archiving_an_unbound_session_files_it_without_a_hook() {
         matches!(event, Event::SessionChanged(changed) if changed.session.uniji.archived_at.is_some())
     })
     .await;
+    let raised = hooks.try_recv();
     assert!(
-        hooks.try_recv().is_err(),
-        "no agent was released, so no session.closed hook"
+        matches!(raised, Ok(Lifecycle::SessionArchived(_))),
+        "{raised:?}"
     );
+    // Empty, not lagged: no agent was released, so no SessionEnd hook.
+    let after = hooks.try_recv();
+    assert!(matches!(after, Err(TryRecvError::Empty)), "{after:?}");
 }
 
 #[tokio::test]
@@ -276,7 +280,7 @@ async fn an_adapter_exit_after_a_close_leaves_the_session_asleep() {
     );
     assert!(
         hooks.try_recv().is_err(),
-        "its close already emitted the one session.closed hook"
+        "its close already emitted the one SessionEnd hook"
     );
 }
 
@@ -593,7 +597,14 @@ async fn closing_a_bound_session_still_emits_the_client_requested_hook() {
         .await
         .expect("a hook arrives")
         .expect("the hook bus stays open");
-    assert!(matches!(hook, Lifecycle::SessionClosed { .. }));
+    assert!(
+        matches!(
+            &hook,
+            Lifecycle::SessionClosed { session_id: closed, reason: CloseReason::ClientRequested }
+                if *closed == session_id
+        ),
+        "{hook:?}"
+    );
 }
 
 async fn archive(state: &Arc<SharedState>, session_id: &str) -> Result<Value, RpcError> {

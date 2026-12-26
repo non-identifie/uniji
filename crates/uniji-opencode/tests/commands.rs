@@ -12,14 +12,11 @@ use uniji_protocol::entry::{EntryBody, v2};
 use uniji_protocol::envelope::error_code;
 use uniji_protocol::event::Event;
 use uniji_protocol::prompt::{PromptRequest, PromptRequestExt};
-use uniji_protocol::session::{
-    NewSessionRequest, NewSessionResponse, OpenSessionRequest, OpenSessionResponse,
-};
+use uniji_protocol::session::{NewSessionRequest, NewSessionResponse, OpenSessionResponse};
 use uniji_protocol::session_options::SessionOptionsRequest;
 use uniji_server::backend::{Emitted, Withdrawal};
-use uniji_server::snapshot::SnapshotHold;
 
-use crate::common::connected;
+use crate::common::{self, connected, until, until_running};
 
 const SESSION: &str = "ses_cmd";
 
@@ -43,17 +40,7 @@ fn names(commands: &[v2::AvailableCommand]) -> Vec<String> {
 }
 
 async fn opened(hub: &Hub) -> OpenSessionResponse {
-    let reply = hub
-        .open_session(
-            OpenSessionRequest {
-                session_id: SESSION.into(),
-                limit: None,
-            },
-            &SnapshotHold::none(),
-        )
-        .await
-        .expect("opened");
-    serde_json::from_value(reply).expect("an opened session")
+    common::opened(hub, SESSION).await
 }
 
 async fn held() -> (FakeOpenCode, std::sync::Arc<Hub>) {
@@ -106,44 +93,21 @@ async fn until_users(hub: &Hub, ready: impl Fn(&[String]) -> bool) -> Vec<String
 }
 
 async fn until_streams(fake: &FakeOpenCode, count: usize) {
-    for _ in 0..200 {
-        if fake.event_streams() >= count {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("timed out waiting for event stream {count}");
+    until(&format!("event stream {count}"), || {
+        fake.event_streams() >= count
+    })
+    .await;
 }
 
 async fn until_parked(fake: &FakeOpenCode, route: &str) {
-    for _ in 0..200 {
-        if fake.parked(route) > 0 {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("timed out waiting for {route}");
+    until(route, || fake.parked(route) > 0).await;
 }
 
 async fn until_reads(fake: &FakeOpenCode, count: usize) {
-    for _ in 0..200 {
-        if fake.commands_read() >= count {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("timed out waiting for command read {count}");
-}
-
-/// The session's turn started, so every event emitted before that one has been folded.
-async fn until_running(hub: &Hub) {
-    for _ in 0..200 {
-        if opened(hub).await.state.has_turn() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("timed out waiting for the turn to start");
+    until(&format!("command read {count}"), || {
+        fake.commands_read() >= count
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -210,12 +174,7 @@ async fn an_unchanged_set_pushes_nothing() {
     let mut events = hub.events();
 
     fake.emit("command.updated", json!({}));
-    for _ in 0..200 {
-        if fake.commands_read() > reads {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    until_reads(&fake, reads + 1).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     assert!(fake.commands_read() > reads, "the list was read again");
@@ -335,7 +294,7 @@ async fn a_picked_command_runs_on_its_route_and_folds_one_user_message() {
         )]
     );
     assert!(fake.prompts().is_empty(), "nothing went to /prompt");
-    until_running(&hub).await;
+    until_running(&hub, SESSION).await;
     assert_eq!(users(&opened(&hub).await), ["/review src/lib.rs"]);
 }
 
@@ -384,7 +343,7 @@ async fn a_command_is_refused_while_a_turn_runs() {
     let (fake, hub) = held().await;
     opened(&hub).await;
     fake.emit("session.execution.started", json!({"sessionID": SESSION}));
-    until_running(&hub).await;
+    until_running(&hub, SESSION).await;
 
     let refused = hub
         .prompt(PromptRequest::text(SESSION, "/goal"), Withdrawal::never())
@@ -455,7 +414,7 @@ async fn commands_posted_before_their_items_arrive_each_fold_their_own() {
     fake.emit("session.inbox.enqueued", enqueued("msg_1", "Review a."));
     fake.emit("session.inbox.enqueued", enqueued("msg_2", "Goal: b."));
     fake.emit("session.execution.started", json!({"sessionID": SESSION}));
-    until_running(&hub).await;
+    until_running(&hub, SESSION).await;
 
     assert_eq!(users(&opened(&hub).await), ["/review a", "/goal b"]);
 }
@@ -477,12 +436,7 @@ async fn an_item_missed_while_the_stream_was_down_folds_onto_its_command() {
         json!({"id": "msg_1", "type": "user", "text": "Review a.", "time": {"created": 1}}),
     );
     fake.drop_event_streams();
-    for _ in 0..200 {
-        if fake.event_streams() > streams {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    until_streams(&fake, streams + 1).await;
     fake.emit(
         "session.inbox.enqueued",
         enqueued("msg_other", "from elsewhere"),

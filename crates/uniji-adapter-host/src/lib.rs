@@ -28,7 +28,6 @@ pub(crate) mod replay;
 pub mod testing;
 
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -230,10 +229,6 @@ async fn serve(args: StageArgs) -> Result<()> {
         keep: false,
         _lock: lock,
     };
-    for path in [socket.clone(), status_path(socket)] {
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(SOCKET_MODE))
-            .with_context(|| format!("narrowing {}", path.display()))?;
-    }
     std::fs::write(pid_path(socket), std::process::id().to_string())
         .context("writing the host's pid file")?;
 
@@ -295,33 +290,41 @@ fn keep_log(stderr: std::io::PipeReader, log: PathBuf) -> Result<oneshot::Receiv
     Ok(kept)
 }
 
+/// Reads `stderr` to its end whatever becomes of the log: a reader that stopped
+/// would close the adapter's stderr, and its next write would end it.
 fn append_log(stderr: impl std::io::Read, log: &Path) {
     use std::io::{BufRead as _, Write as _};
     let rolled = rolled_path(log);
     let mut reader = std::io::BufReader::new(stderr);
     let mut line = Vec::new();
     let mut written = std::fs::metadata(log).map_or(0, |meta| meta.len());
-    let Ok(mut file) = open_append(log) else {
-        return;
-    };
+    let mut file = open_append(log).ok();
     while reader
         .read_until(b'\n', &mut line)
         .is_ok_and(|read| read > 0)
     {
         if written + line.len() as u64 > LOG_CAP / 2 {
-            let _ = std::fs::rename(log, &rolled);
-            let Ok(fresh) = open_append(log) else {
-                return;
-            };
-            file = fresh;
+            file = roll_log(log, &rolled).ok();
             written = 0;
         }
-        if file.write_all(&line).is_err() {
-            return;
+        if let Some(open) = &mut file
+            && open.write_all(&line).is_err()
+        {
+            file = None;
         }
         written += line.len() as u64;
         line.clear();
     }
+}
+
+/// Moves `log` to `rolled`, or empties it when it cannot be moved, so it stays bounded.
+fn roll_log(log: &Path, rolled: &Path) -> std::io::Result<std::fs::File> {
+    let moved = std::fs::rename(log, rolled);
+    let file = open_append(log)?;
+    if moved.is_err() {
+        file.set_len(0)?;
+    }
+    Ok(file)
 }
 
 fn open_append(log: &Path) -> std::io::Result<std::fs::File> {
@@ -410,6 +413,51 @@ pub(crate) fn log_tail(log: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Counted<R> {
+        read: R,
+        bytes: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl<R: std::io::Read> std::io::Read for Counted<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.read.read(buf)?;
+            self.bytes.set(self.bytes.get() + read);
+            Ok(read)
+        }
+    }
+
+    fn stderr_lines(bytes: u64) -> Vec<u8> {
+        let line = b"an adapter's error line, long enough to fill the log soon\n";
+        line.iter()
+            .copied()
+            .cycle()
+            .take(usize::try_from(bytes).unwrap_or(usize::MAX))
+            .collect()
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_written_still_drains_the_adapters_stderr() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stderr = stderr_lines(4096);
+        let bytes = std::rc::Rc::default();
+        let counted = Counted {
+            read: stderr.as_slice(),
+            bytes: std::rc::Rc::clone(&bytes),
+        };
+        append_log(counted, &dir.path().join("missing").join("stub.1.log"));
+        assert_eq!(bytes.get(), stderr.len());
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_rolled_over_stays_bounded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("stub.1.log");
+        std::fs::create_dir_all(rolled_path(&log).join("held")).expect("a roll that fails");
+        append_log(stderr_lines(LOG_CAP * 2).as_slice(), &log);
+        let kept = std::fs::metadata(&log).expect("the log").len();
+        assert!(kept <= LOG_CAP / 2, "{kept} bytes kept");
+    }
 
     fn stage() -> StageArgs {
         StageArgs {

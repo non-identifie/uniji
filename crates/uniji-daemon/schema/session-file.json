@@ -1715,6 +1715,17 @@
       ],
       "type": "object"
     },
+    "EnumOptionMeta": {
+      "properties": {
+        "preview": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "FileLink": {
       "properties": {
         "end": {
@@ -1756,6 +1767,35 @@
         "start",
         "end",
         "uri"
+      ],
+      "type": "object"
+    },
+    "FinishNotice": {
+      "description": "The word a session owes its parent of how its first prompt's turn ends.",
+      "properties": {
+        "hops": {
+          "description": "The start's count in the message budget.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "how": {
+          "description": "How the turn ended, once it has.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "The title the parent gave at the start. The session's own can be its agent's words, which\nmust not reach a parent in a looser mode unasked.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "hops"
       ],
       "type": "object"
     },
@@ -2177,6 +2217,16 @@
           "anyOf": [
             {
               "$ref": "#/$defs/DiffMeta"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sh.uniji/enumOption": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EnumOptionMeta"
             },
             {
               "type": "null"
@@ -3588,6 +3638,10 @@
         {
           "description": "The session's label was changed by a `rename`.\n\nAn appended record rather than a rewritten header, for the reason\n[`Record::Rebound`] is one: the file is append-only, and the header is\nline 1 and has already been written. Replay applies these in order, so\nthe last one wins and the restored label is the label the daemon held.\n\nCarries the label alone. `label_n` stays what the header minted: it is\nthe ordinal `next_label` counts from, and a rename that freed it would\nlet a later `new_session` mint a second session with the label this one\nstill shows.",
           "properties": {
+            "generated": {
+              "description": "The person asked for the title to be generated rather than typing it.",
+              "type": "boolean"
+            },
             "kind": {
               "const": "renamed",
               "type": "string"
@@ -3609,6 +3663,10 @@
             "kind": {
               "const": "titled",
               "type": "string"
+            },
+            "prompt": {
+              "description": "The title is the first prompt's line, which any agent title replaces.",
+              "type": "boolean"
             },
             "title": {
               "description": "The title the agent volunteered.",
@@ -3705,8 +3763,22 @@
           "type": "object"
         },
         {
-          "description": "What a person is awaited for, or `None` once that is over. Replay keeps\nthe last, and a later `archived` clears it.",
+          "description": "What a person is awaited for, or `None` once that is over. Replay keeps\nthe last, and a later `archived` clears its request but not its dismissal.",
           "properties": {
+            "details": {
+              "description": "What the agent gave to read before acting, as Markdown.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "dismissed": {
+              "description": "The reason a person put aside and has not written since.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "kind": {
               "const": "needs_user",
               "type": "string"
@@ -3783,6 +3855,10 @@
             "kind": {
               "const": "worktree_kept",
               "type": "string"
+            },
+            "passes": {
+              "description": "A later sweep may find the reason gone. Written only when true.",
+              "type": "boolean"
             },
             "reason": {
               "description": "Why the worktree stays.",
@@ -3861,6 +3937,30 @@
           "required": [
             "kind",
             "armed"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The word the session owes its parent of how its first prompt's turn ends, or `None`\nonce it owes none. Replay keeps the last.",
+          "properties": {
+            "kind": {
+              "const": "finish_notice",
+              "type": "string"
+            },
+            "owed": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/FinishNotice"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The notice owed."
+            }
+          },
+          "required": [
+            "kind"
           ],
           "type": "object"
         }
@@ -4742,7 +4842,7 @@
       "type": "object"
     },
     "SessionReference": {
-      "description": "A display-only reference to another session that this tool call operates on,\nsuch as a subagent it created, delegated to, or is waiting on.\n\nThe referenced session MUST already be known to the Client through ordinary\nsession setup or a `subagent_update` announcement. The reference does not\nestablish ownership, grant any Client-initiated controls, or report that the\nreferenced session received or finished any work.",
+      "description": "A display-only reference to a session the tool call operates on.\n\nFor example, a tool call that waits for several subagents can include\none reference for each child.\n\nThe Agent MUST use a session ID the Client already knows from session\nsetup or a `subagent_update` announcement, with one exception. A replayed\ntool call can keep the recorded ID of an unavailable session.\n\nA reference does not announce a session, establish ownership, or give\nthe Client control over it. It does not show whether the session received\nor finished any work.\n\nSee protocol docs: [Sessions](https://agentclientprotocol.com/protocol/v2/tool-calls#sessions)",
       "properties": {
         "_meta": {
           "anyOf": [

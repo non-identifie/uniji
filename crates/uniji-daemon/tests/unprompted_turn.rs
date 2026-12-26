@@ -571,8 +571,13 @@ async fn an_ask_answered_inside_the_first_quiet_window_still_gets_a_full_one() {
 
     tokio::time::sleep(Duration::from_secs(29)).await;
     state
+        .asks
         .permissions
-        .answer(&permission_id, "allow", |_| {})
+        .answer(
+            &permission_id,
+            uniji_server::permission::selected("allow"),
+            |_| {},
+        )
         .expect("the permission is still there to answer");
 
     closes_after_a_quiet_window(&state, &mut events, &session_id).await;
@@ -600,8 +605,13 @@ async fn an_unprompted_turn_waiting_on_a_permission_does_not_go_quiet() {
     stays_open_while_asked(&state, &session_id).await;
 
     state
+        .asks
         .permissions
-        .answer(&permission_id, "allow", |_| {})
+        .answer(
+            &permission_id,
+            uniji_server::permission::selected("allow"),
+            |_| {},
+        )
         .expect("the permission is still there to answer");
 
     closes_after_a_quiet_window(&state, &mut events, &session_id).await;

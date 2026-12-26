@@ -33,6 +33,7 @@ fn translator() -> tui::Translator {
     tui::Translator {
         program: "/nonexistent/uniji-translator".into(),
         data_dir: "/nonexistent".into(),
+        open_within: None,
     }
 }
 
@@ -49,6 +50,9 @@ fn kinds() -> Vec<uniji_cli::ServerKind> {
             login: None,
             translator_dir: Some("translated"),
             keys: &[],
+            session_tools: None,
+            recognise: None,
+            relayed_by_default: false,
         },
         uniji_cli::ServerKind::ssh(),
     ]

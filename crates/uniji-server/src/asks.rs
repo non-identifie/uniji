@@ -200,6 +200,28 @@ impl<T, R> Asks<T, R> {
             .map(|waiting| read(&waiting.asked))
     }
 
+    /// `change` runs under the lock, as [`Self::read`]'s `read` does.
+    pub fn change<U>(&self, id: &str, change: impl FnOnce(&mut T) -> U) -> Option<U> {
+        self.held()
+            .waiting
+            .get_mut(id)
+            .map(|waiting| change(&mut waiting.asked))
+    }
+
+    /// `None` once `id` settled.
+    pub fn scope_of(&self, id: &str) -> Option<AskScope> {
+        self.held().waiting.get(id).map(|waiting| waiting.scope)
+    }
+
+    /// Gives every request `is` picks `scope`.
+    pub fn rescope(&self, scope: AskScope, mut is: impl FnMut(&T) -> bool) {
+        for waiting in self.held().waiting.values_mut() {
+            if is(&waiting.asked) {
+                waiting.scope = scope;
+            }
+        }
+    }
+
     /// Oldest first, as a snapshot lists them.
     pub fn waiting<U>(&self, pick: impl FnMut(&T) -> Option<U>) -> Vec<U> {
         self.held()
@@ -277,6 +299,25 @@ mod tests {
         assert_eq!(settled, [("asked", 0)]);
         assert!(!asks.holds(AskScope::Turn, |_| true));
         assert!(asks.holds(AskScope::Background, |_| true));
+    }
+
+    #[test]
+    fn a_request_is_rescoped_and_changed_in_place() {
+        let asks: Asks<u8, ()> = Asks::default();
+        for (id, asked) in [("a", 1), ("b", 2)] {
+            asks.hold(id, asked, AskScope::Background);
+        }
+        asks.rescope(AskScope::Turn, |asked| *asked == 1);
+        assert_eq!(asks.scope_of("a"), Some(AskScope::Turn));
+        assert_eq!(asks.scope_of("b"), Some(AskScope::Background));
+        assert_eq!(asks.scope_of("c"), None);
+
+        assert_eq!(
+            asks.change("b", |asked| std::mem::replace(asked, 3)),
+            Some(2)
+        );
+        assert_eq!(asks.change("c", |_| ()), None);
+        assert_eq!(asks.waiting(|asked| Some(*asked)), [1, 3]);
     }
 
     #[test]

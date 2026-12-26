@@ -15,10 +15,11 @@ use crate::prompt::{CancelTerminalRequest, CancelToolCallRequest, PromptRequest}
 use crate::push::PushRegisterRequest;
 use crate::sequence::SubscribeRequest;
 use crate::session::{
-    ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, ForkSessionRequest,
-    ListSessionsRequest, MarkReadRequest, NewSessionRequest, OpenSessionRequest, PageRequest,
-    ResumeSessionRequest, RewindRequest, RewindSessionRequest, SetMarkRequest,
-    SetSessionTitleRequest, UnarchiveSessionRequest,
+    ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, DisarmArchiveRequest,
+    DismissAttentionRequest, ForkSessionRequest, GenerateTitleRequest, ListSessionsRequest,
+    MarkReadRequest, NewSessionRequest, OpenSessionRequest, PageRequest, ResumeSessionRequest,
+    RewindRequest, RewindSessionRequest, SetMarkRequest, SetSessionTitleRequest,
+    UnarchiveSessionRequest,
 };
 use crate::session_options::{SessionOptionsRequest, SetSessionConfigOptionRequest};
 
@@ -57,7 +58,8 @@ pub enum ClientRequest {
     Fork(ForkSessionRequest),
     /// Stops the agent behind a session and files the session as closed.
     Close(CloseSessionRequest),
-    /// Brings a closed session back and binds its agent.
+    /// Makes a session active on the connection, binding its agent only when it carries
+    /// `configOptions`.
     Resume(ResumeSessionRequest),
     /// Removes a session and its transcript for good.
     Delete(DeleteSessionRequest),
@@ -69,10 +71,16 @@ pub enum ClientRequest {
     MarkRead(MarkReadRequest),
     /// Pins, parks or unmarks a session on every client.
     SetMark(SetMarkRequest),
+    /// Puts aside what an agent asked of a person, on every client.
+    DismissAttention(DismissAttentionRequest),
+    /// Keeps a session armed to archive when its turn ends.
+    DisarmArchive(DisarmArchiveRequest),
     /// Binds a push endpoint for the events a client asks for.
     PushRegister(PushRegisterRequest),
     /// Sets a session's title, which then outranks any the agent offers.
     SetTitle(SetSessionTitleRequest),
+    /// `session/set_title` with no title: asks the server to generate one now.
+    GenerateTitle(GenerateTitleRequest),
     /// Sets one of the agent's configuration options on a session.
     SetConfigOption(SetSessionConfigOptionRequest),
     /// Answers a pending permission request.
@@ -121,8 +129,10 @@ impl ClientRequest {
             Self::Unarchive(_) => method::UNARCHIVE,
             Self::MarkRead(_) => method::MARK_READ,
             Self::SetMark(_) => method::SET_MARK,
+            Self::DismissAttention(_) => method::DISMISS_ATTENTION,
+            Self::DisarmArchive(_) => method::DISARM_ARCHIVE,
             Self::PushRegister(_) => method::PUSH_REGISTER,
-            Self::SetTitle(_) => method::SET_TITLE,
+            Self::SetTitle(_) | Self::GenerateTitle(_) => method::SET_TITLE,
             Self::SetConfigOption(_) => method::SET_CONFIG_OPTION,
             Self::RespondPermission(_) => method::PERMISSION_RESPOND,
             Self::RespondElicitation(_) => method::ELICITATION_RESPOND,
@@ -164,8 +174,11 @@ impl ClientRequest {
             Self::Unarchive(params) => serde_json::to_value(params),
             Self::MarkRead(params) => serde_json::to_value(params),
             Self::SetMark(params) => serde_json::to_value(params),
+            Self::DismissAttention(params) => serde_json::to_value(params),
+            Self::DisarmArchive(params) => serde_json::to_value(params),
             Self::PushRegister(params) => serde_json::to_value(params),
             Self::SetTitle(params) => serde_json::to_value(params),
+            Self::GenerateTitle(params) => serde_json::to_value(params),
             Self::SetConfigOption(params) => serde_json::to_value(params),
             Self::RespondPermission(params) => serde_json::to_value(params),
             Self::RespondElicitation(params) => serde_json::to_value(params),
@@ -285,6 +298,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn asking_for_a_title_is_a_set_title_with_none() {
+        let request = ClientRequest::GenerateTitle(GenerateTitleRequest::new("s"));
+        assert_eq!(request.method(), "session/set_title");
+        let params = request.params().expect("serializes");
+        assert_eq!(params, json!({"sessionId": "s"}));
+        assert!(GenerateTitleRequest::is_asked_by(&params));
+        for given in [json!(""), json!(null), json!("t")] {
+            assert!(!GenerateTitleRequest::is_asked_by(
+                &json!({"sessionId": "s", "title": given})
+            ));
+        }
+    }
+
+    #[test]
+    fn a_hooks_token_makes_its_title_a_generated_one() {
+        let asked = GenerateTitleRequest::new("s");
+        assert!(!asked.uniji().yields_to_a_person());
+        assert!(asked.clone().generated().uniji().yields_to_a_person());
+        let hooks = asked.from_hook("t".to_string());
+        assert!(hooks.uniji().yields_to_a_person());
+        assert_eq!(
+            serde_json::to_value(hooks).expect("serializes"),
+            json!({"sessionId": "s", "_meta": {"sh.uniji/sessionSetTitle": {"hook": "t"}}})
+        );
+    }
+
     /// Closing names the session and nothing else, and answers with the same
     /// shape of acknowledgement — the release is the whole result, and a client
     /// learns the session row survived by the row still being there.
@@ -318,6 +358,33 @@ mod tests {
         assert_eq!(
             serde_json::to_value(MarkReadResponse::default()).expect("serializes"),
             json!({})
+        );
+    }
+
+    #[test]
+    fn dismissing_a_request_names_the_session_and_the_reason() {
+        let request = ClientRequest::DismissAttention(DismissAttentionRequest {
+            session_id: "s".to_string(),
+            reason: "Merge it".to_string(),
+        });
+
+        assert_eq!(request.method(), "_sh.uniji/session/dismiss_attention");
+        assert_eq!(
+            request.params().expect("serializes"),
+            json!({"sessionId": "s", "reason": "Merge it"})
+        );
+    }
+
+    #[test]
+    fn disarming_an_archive_names_the_session_alone() {
+        let request = ClientRequest::DisarmArchive(DisarmArchiveRequest {
+            session_id: "s".to_string(),
+        });
+
+        assert_eq!(request.method(), "_sh.uniji/session/disarm_archive");
+        assert_eq!(
+            request.params().expect("serializes"),
+            json!({"sessionId": "s"})
         );
     }
 

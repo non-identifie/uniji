@@ -20,6 +20,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use futures::future::BoxFuture;
@@ -229,12 +230,38 @@ struct AdapterHandle {
     next_generation: AtomicU64,
 }
 
+impl AdapterHandle {
+    fn new(runner: AdapterRunner, next_generation: u64) -> Self {
+        Self {
+            runner,
+            held: std::sync::Mutex::new(None),
+            connection: Mutex::new(None),
+            retiring: std::sync::Mutex::default(),
+            next_generation: AtomicU64::new(next_generation),
+        }
+    }
+}
+
+fn check_name(name: &str) -> Result<()> {
+    if name.contains(ADAPTER_ID_SEPARATOR) {
+        return Err(anyhow!(
+            "adapter name {name:?} must not contain {ADAPTER_ID_SEPARATOR:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// The adapters a daemon declares, by name, each spawned on its first session.
 pub struct AdapterRegistry {
-    /// Declaration order, so the default and any listing are deterministic.
-    order: Vec<String>,
-    default_name: Option<String>,
-    handles: HashMap<String, AdapterHandle>,
+    /// The names declared now, in declaration order, so the default and any listing are
+    /// deterministic.
+    declared: std::sync::RwLock<Vec<String>>,
+    /// Every adapter ever declared: one a reload removes keeps its handle, so what it still
+    /// runs keeps serving and a later return does not mint its generations again.
+    handles: std::sync::RwLock<HashMap<String, Arc<AdapterHandle>>>,
+    /// The next generation of each adapter with no handle yet, raised past what a restored
+    /// session or a foreign host holds, so one a reload adds does not mint those again.
+    unhandled_floors: std::sync::Mutex<HashMap<String, u64>>,
     pub(crate) host_acks: uniji_adapter_host::host_ack::HostAckRegistry,
     /// By adapter and generation, kept only while a [`GenerationHold`] can
     /// still read how that connection ended.
@@ -286,8 +313,7 @@ struct Ended {
 impl fmt::Debug for AdapterRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AdapterRegistry")
-            .field("order", &self.order)
-            .field("default_name", &self.default_name)
+            .field("declared", &self.names())
             .finish_non_exhaustive()
     }
 }
@@ -306,29 +332,15 @@ impl AdapterRegistry {
             if handles.contains_key(&name) {
                 return Err(anyhow!("adapter {name:?} declared more than once"));
             }
-            if name.contains(ADAPTER_ID_SEPARATOR) {
-                return Err(anyhow!(
-                    "adapter name {name:?} must not contain {ADAPTER_ID_SEPARATOR:?}"
-                ));
-            }
+            check_name(&name)?;
             order.push(name.clone());
-            handles.insert(
-                name,
-                AdapterHandle {
-                    runner,
-                    held: std::sync::Mutex::new(None),
-                    connection: Mutex::new(None),
-                    retiring: std::sync::Mutex::default(),
-                    next_generation: AtomicU64::new(1),
-                },
-            );
+            handles.insert(name, Arc::new(AdapterHandle::new(runner, 1)));
         }
 
-        let default_name = order.first().cloned();
         Ok(Self {
-            order,
-            default_name,
-            handles,
+            declared: std::sync::RwLock::new(order),
+            handles: std::sync::RwLock::new(handles),
+            unhandled_floors: std::sync::Mutex::default(),
             host_acks: uniji_adapter_host::host_ack::HostAckRegistry::default(),
             generations: Arc::default(),
         })
@@ -362,12 +374,111 @@ impl AdapterRegistry {
     }
 
     /// Declared adapter names, in declaration order.
-    pub(crate) fn names(&self) -> &[String] {
-        &self.order
+    pub(crate) fn names(&self) -> Vec<String> {
+        self.read_declared().clone()
     }
 
-    pub(crate) fn default_name(&self) -> Option<&str> {
-        self.default_name.as_deref()
+    /// The first adapter declared now.
+    pub(crate) fn default_name(&self) -> Option<String> {
+        self.read_declared().first().cloned()
+    }
+
+    pub(crate) fn is_declared(&self, name: &str) -> bool {
+        self.read_declared().iter().any(|declared| declared == name)
+    }
+
+    /// Declares `names`, in that order, giving a name that never had a handle one running
+    /// what `runner_for` builds for it. A name left out keeps its handle and loses only its
+    /// declaration.
+    ///
+    /// # Errors
+    ///
+    /// A name declared twice, one containing the adapter id separator, or a new one with no
+    /// `runner_for`; nothing changes.
+    pub(crate) fn redeclare(
+        &self,
+        names: Vec<String>,
+        runner_for: Option<&(dyn Fn(&str) -> AdapterRunner + Send + Sync)>,
+    ) -> Result<()> {
+        let mut handles = self.write_handles();
+        let mut seen = HashSet::new();
+        for name in &names {
+            if !seen.insert(name.as_str()) {
+                return Err(anyhow!("adapter {name:?} declared more than once"));
+            }
+            check_name(name)?;
+            if runner_for.is_none() && !handles.contains_key(name) {
+                return Err(anyhow!(
+                    "adapter {name:?} is new, and this daemon was given no way to start one"
+                ));
+            }
+        }
+        if let Some(runner_for) = runner_for {
+            let floors = self.lock_floors();
+            for name in &names {
+                if !handles.contains_key(name) {
+                    let next = floors.get(name).copied().unwrap_or(1);
+                    let handle = AdapterHandle::new(runner_for(name), next);
+                    handles.insert(name.clone(), Arc::new(handle));
+                }
+            }
+        }
+        drop(handles);
+        *self
+            .declared
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = names;
+        Ok(())
+    }
+
+    fn handle(&self, name: &str) -> Option<Arc<AdapterHandle>> {
+        self.handles
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)
+            .cloned()
+    }
+
+    fn write_handles(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, HashMap<String, Arc<AdapterHandle>>> {
+        self.handles
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Raises `name`'s next generation to `next` at least, whether or not it has a handle.
+    fn raise_generation(&self, name: &str, next: u64) {
+        let handles = self
+            .handles
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(handle) = handles.get(name) {
+            handle.next_generation.fetch_max(next, Ordering::SeqCst);
+            return;
+        }
+        let mut floors = self.lock_floors();
+        let floor = floors.entry(name.to_string()).or_insert(next);
+        *floor = (*floor).max(next);
+    }
+
+    fn lock_floors(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
+        self.unhandled_floors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn read_declared(&self) -> std::sync::RwLockReadGuard<'_, Vec<String>> {
+        self.declared
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn unknown(&self, name: String) -> AdapterError {
+        AdapterError::Unknown {
+            name,
+            available: self.names(),
+        }
     }
 
     /// Whether this adapter has a live connection. Only meaningful for
@@ -375,7 +486,7 @@ impl AdapterRegistry {
     /// exists solely for the tests that pin lazy spawning.
     #[cfg(test)]
     pub(crate) async fn is_running(&self, name: &str) -> bool {
-        match self.handles.get(name) {
+        match self.handle(name) {
             Some(handle) => handle.connection.lock().await.is_some(),
             None => false,
         }
@@ -392,11 +503,7 @@ impl AdapterRegistry {
     /// `<adapter>:<generation>:<acp id>` and evict it from the session list.
     pub(crate) fn seed_generations(&self, floors: &HashMap<String, u64>) {
         for (name, floor) in floors {
-            let Some(handle) = self.handles.get(name) else {
-                continue;
-            };
-            let next = floor.saturating_add(1);
-            handle.next_generation.fetch_max(next, Ordering::SeqCst);
+            self.raise_generation(name, floor.saturating_add(1));
         }
     }
 
@@ -405,7 +512,7 @@ impl AdapterRegistry {
     /// reads. Guarded on the generation because a respawn may already have
     /// replaced it.
     async fn clear_connection(&self, name: &str, generation: u64) {
-        let Some(handle) = self.handles.get(name) else {
+        let Some(handle) = self.handle(name) else {
             return;
         };
         let mut slot = handle.connection.lock().await;
@@ -427,17 +534,13 @@ impl AdapterRegistry {
     /// Keeps `generation` of `name` from being minted again while a host this
     /// daemon did not adopt still holds its socket path.
     pub(crate) fn reserve_generation(&self, name: &str, generation: u64) {
-        if let Some(handle) = self.handles.get(name) {
-            handle
-                .next_generation
-                .fetch_max(generation.saturating_add(1), Ordering::SeqCst);
-        }
+        self.raise_generation(name, generation.saturating_add(1));
     }
 
     /// Sends `name`'s next session to a fresh connection rather than
     /// `generation`, which keeps serving the sessions already bound to it.
     pub(crate) async fn mark_retiring(&self, name: &str, generation: u64) {
-        let Some(handle) = self.handles.get(name) else {
+        let Some(handle) = self.handle(name) else {
             return;
         };
         if let Some(live) = handle.connection.lock().await.as_mut()
@@ -451,7 +554,7 @@ impl AdapterRegistry {
     /// Ends `name`'s adoption of `generation`, once the re-attach has bound
     /// the sessions it holds.
     pub(crate) async fn adopted(&self, name: &str, generation: u64) {
-        if let Some(handle) = self.handles.get(name)
+        if let Some(handle) = self.handle(name)
             && let Some(live) = handle.connection.lock().await.as_mut()
             && live.generation == generation
         {
@@ -461,14 +564,14 @@ impl AdapterRegistry {
 
     /// Lets go of a retired connection, which ends it once nothing else holds it.
     pub(crate) fn release_retired(&self, name: &str, generation: u64) {
-        if let Some(handle) = self.handles.get(name) {
+        if let Some(handle) = self.handle(name) {
             lock_retiring(&handle.retiring).remove(&generation);
         }
     }
 
     /// [`Self::take_held`]'s answer, leaving it to be taken.
     pub(crate) fn holds_held(&self, name: &str, generation: u64, acp_session_id: &str) -> bool {
-        self.handles.get(name).is_some_and(|handle| {
+        self.handle(name).is_some_and(|handle| {
             lock_held(&handle.held).as_ref().is_some_and(|held| {
                 held.generation == generation && held.sessions.contains(acp_session_id)
             })
@@ -478,7 +581,7 @@ impl AdapterRegistry {
     /// Whether `acp_session_id` lived on `name`'s adopted connection
     /// `generation` when it was adopted; true once, for its first bind.
     pub(crate) fn take_held(&self, name: &str, generation: u64, acp_session_id: &str) -> bool {
-        self.handles.get(name).is_some_and(|handle| {
+        self.handle(name).is_some_and(|handle| {
             lock_held(&handle.held).as_mut().is_some_and(|held| {
                 held.generation == generation && held.sessions.remove(acp_session_id)
             })
@@ -501,7 +604,7 @@ pub async fn sender_for(
     name: &str,
     generation: u64,
 ) -> Option<mpsc::UnboundedSender<DaemonCommand>> {
-    let handle = state.adapters.handles.get(name)?;
+    let handle = state.adapters.handle(name)?;
     if let Some(live) = handle.connection.lock().await.as_ref()
         && live.generation == generation
         && !live.cmd_tx.is_closed()
@@ -519,13 +622,10 @@ pub async fn sender_for(
 /// No adapter is declared as `name`.
 pub(crate) fn declared(state: &SharedState, name: &str) -> Result<(), AdapterError> {
     let registry = &state.adapters;
-    if registry.handles.contains_key(name) {
+    if registry.is_declared(name) {
         return Ok(());
     }
-    Err(AdapterError::Unknown {
-        name: name.to_string(),
-        available: registry.order.clone(),
-    })
+    Err(registry.unknown(name.to_string()))
 }
 
 /// The command channel of an adapter that is already connected, never starting one.
@@ -533,7 +633,7 @@ pub(crate) async fn running_sender(
     state: &Arc<SharedState>,
     name: &str,
 ) -> Option<mpsc::UnboundedSender<DaemonCommand>> {
-    let handle = state.adapters.handles.get(name)?;
+    let handle = state.adapters.handle(name)?;
     let slot = handle.connection.lock().await;
     slot.as_ref()
         .filter(|existing| !existing.cmd_tx.is_closed())
@@ -554,22 +654,22 @@ pub async fn adapter_sender(
     name: Option<&str>,
 ) -> Result<mpsc::UnboundedSender<DaemonCommand>, AdapterError> {
     let registry = &state.adapters;
-    let Some(resolved) = name.or(registry.default_name()).map(str::to_string) else {
+    let Some(resolved) = name.map(str::to_string).or_else(|| registry.default_name()) else {
         return Err(AdapterError::NoneDeclared);
     };
 
-    let Some(handle) = registry.handles.get(&resolved) else {
-        return Err(AdapterError::Unknown {
-            name: resolved,
-            available: registry.order.clone(),
-        });
+    let Some(handle) = registry
+        .handle(&resolved)
+        .filter(|_| registry.is_declared(&resolved))
+    else {
+        return Err(registry.unknown(resolved));
     };
 
     let mut slot = handle.connection.lock().await;
     if let Some(existing) = slot.as_mut()
         && !existing.cmd_tx.is_closed()
         && !existing.retiring
-        && !retire_upgraded(state, handle, &resolved, existing)
+        && !retire_upgraded(state, &handle, &resolved, existing)
     {
         return Ok(existing.cmd_tx.clone());
     }
@@ -584,6 +684,7 @@ pub async fn adapter_sender(
         resolved,
         generation,
         command,
+        None,
         move |ctx| runner(ctx),
     )
     .await
@@ -596,7 +697,7 @@ pub(crate) async fn retire_if_upgraded(
     name: &str,
     generation: u64,
 ) -> bool {
-    let Some(handle) = state.adapters.handles.get(name) else {
+    let Some(handle) = state.adapters.handle(name) else {
         return false;
     };
     // The slot's lock is held across a fresh connection's bring-up.
@@ -605,7 +706,7 @@ pub(crate) async fn retire_if_upgraded(
     }
     let mut slot = handle.connection.lock().await;
     match slot.as_mut() {
-        Some(live) if live.generation == generation => retire_upgraded(state, handle, name, live),
+        Some(live) if live.generation == generation => retire_upgraded(state, &handle, name, live),
         _ => lock_retiring(&handle.retiring).contains_key(&generation),
     }
 }
@@ -635,6 +736,34 @@ fn retire_upgraded(
     true
 }
 
+/// Retires the connection `name` holds now that it is no longer declared, so what it has in
+/// flight finishes there and its host stops once none is left. A directly spawned adapter has
+/// no host to drain, and is left to end with the sessions bound to it.
+pub(crate) async fn retire_undeclared(state: &Arc<SharedState>, name: &str) {
+    let Some(handle) = state.adapters.handle(name) else {
+        return;
+    };
+    let mut slot = handle.connection.lock().await;
+    let Some(live) = slot.as_mut() else {
+        return;
+    };
+    if live.retiring || live.adopting || live.cmd_tx.is_closed() {
+        return;
+    }
+    let Some(acks) = state.adapters.host_acks.get(name, live.generation) else {
+        return;
+    };
+    tracing::info!(adapter = %name, generation = live.generation, "retiring an adapter host whose adapter is no longer declared");
+    live.retiring = true;
+    lock_retiring(&handle.retiring).insert(live.generation, live.cmd_tx.clone());
+    crate::drain::retire(
+        state,
+        name.to_string(),
+        live.generation,
+        acks.socket().to_path_buf(),
+    );
+}
+
 /// The socket of the host behind `live`, when `name` is now declared with another
 /// command, or the program its command starts was replaced after that host started.
 fn outdated_host(state: &SharedState, name: &str, live: &LiveConnection) -> Option<PathBuf> {
@@ -647,6 +776,10 @@ fn outdated_host(state: &SharedState, name: &str, live: &LiveConnection) -> Opti
     outdated.then(|| acks.socket().to_path_buf())
 }
 
+/// How long an adopted host has to answer `initialize`, which it does at once
+/// unless its agent never did.
+const ADOPT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Puts a connection to an adapter host that outlived the previous daemon
 /// behind `name`, under the generation the host reports, as if this daemon had
 /// spawned it. `held` is the ACP sessions the host says its adapter holds.
@@ -658,11 +791,8 @@ pub(crate) async fn adopt(
     run: impl FnOnce(AdapterCtx) -> BoxFuture<'static, Result<()>> + Send + 'static,
 ) -> Result<(), AdapterError> {
     let registry = &state.adapters;
-    let Some(handle) = registry.handles.get(name) else {
-        return Err(AdapterError::Unknown {
-            name: name.to_string(),
-            available: registry.order.clone(),
-        });
+    let Some(handle) = registry.handle(name) else {
+        return Err(registry.unknown(name.to_string()));
     };
     let mut slot = handle.connection.lock().await;
     handle
@@ -674,7 +804,16 @@ pub(crate) async fn adopt(
     });
     tracing::info!(adapter = %name, generation, "adopting a running adapter host");
     let command = state.adapter_command(name).unwrap_or_default();
-    let adopted = bring_up(state, &mut slot, name.to_string(), generation, command, run).await;
+    let adopted = bring_up(
+        state,
+        &mut slot,
+        name.to_string(),
+        generation,
+        command,
+        Some(ADOPT_TIMEOUT),
+        run,
+    )
+    .await;
     if adopted.is_err() {
         *lock_held(&handle.held) = None;
     } else if let Some(live) = slot.as_mut() {
@@ -684,13 +823,15 @@ pub(crate) async fn adopt(
 }
 
 /// Spawns the task driving one connection, publishes it in `slot`, and waits
-/// for it to come up.
+/// for it to come up, for `within` at most. One that did not is out of `slot`
+/// again, and its task ends once its host does.
 async fn bring_up(
     state: &Arc<SharedState>,
     slot: &mut Option<LiveConnection>,
     resolved: String,
     generation: u64,
     command: String,
+    within: Option<Duration>,
     run: impl FnOnce(AdapterCtx) -> BoxFuture<'static, Result<()>> + Send + 'static,
 ) -> Result<mpsc::UnboundedSender<DaemonCommand>, AdapterError> {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -754,7 +895,13 @@ async fn bring_up(
     });
     // Hold the slot lock across the await deliberately: two sessions racing a
     // cold adapter must not spawn two subprocesses.
-    match ready_rx.await {
+    let came_up = match within {
+        None => ready_rx.await,
+        Some(within) => tokio::time::timeout(within, ready_rx)
+            .await
+            .unwrap_or_else(|_| Ok(Err(format!("no answer to `initialize` within {within:?}")))),
+    };
+    match came_up {
         Ok(Ok(())) => Ok(cmd_tx),
         Ok(Err(message)) => {
             // Unpublished so the next session gets a fresh attempt.

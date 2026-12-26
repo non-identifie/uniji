@@ -25,7 +25,7 @@ mod tests {
     use uniji_server::serve::{EVENT_BACKLOG, connection, dispatch, websocket_config};
 
     use crate::backend;
-    use crate::fixtures::{initialize_params, paseo_listing_one_agent};
+    use crate::fixtures::{initialize_params, paseo_listing_one_agent, pumped, started};
     use crate::hub::Hub;
     use crate::snapshot;
     use crate::upstream::{Features, ServerInfo, fake};
@@ -232,9 +232,7 @@ mod tests {
     #[tokio::test]
     async fn a_mark_is_refused_as_an_unserved_verb() {
         let (upstream, _requested) = fake(paseo_listing_one_agent);
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
 
         let error = dispatch(
             &*hub,
@@ -260,21 +258,8 @@ mod tests {
     type Client = tokio_tungstenite::WebSocketStream<TcpStream>;
 
     async fn greeted_client(address: SocketAddr) -> Client {
-        use futures::SinkExt;
-        use tokio_tungstenite::tungstenite::Message;
-
-        let tcp = TcpStream::connect(address).await.expect("connects");
-        let (mut client, _) = tokio_tungstenite::client_async(format!("ws://{address}/"), tcp)
-            .await
-            .expect("upgrades");
-        let initialize = Envelope::request(
-            RequestId::Number(1),
-            method::INITIALIZE,
-            initialize_params(),
-        );
-        let line = serde_json::to_string(&initialize).expect("encodes");
-        client.send(Message::text(line)).await.expect("sends");
-        client.next().await.expect("answered").expect("readable");
+        let mut client = ws_client(address).await;
+        ask(&mut client, 1, method::INITIALIZE, initialize_params()).await;
         client
     }
 
@@ -282,9 +267,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (upstream, _) = fake(paseo_listing_one_agent);
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
         let address = listener.local_addr().expect("bound");
         let serving = tokio::spawn(async move {
@@ -329,9 +312,7 @@ mod tests {
         use std::time::Duration;
 
         let (upstream, _) = fake(paseo_listing_one_agent);
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
         let address = listener.local_addr().expect("bound");
         let metrics = tokio::runtime::Handle::current().metrics();
@@ -364,35 +345,15 @@ mod tests {
 
     async fn serving_one_agent() -> SocketAddr {
         let (upstream, _) = fake(paseo_listing_one_agent);
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
-        let address = listener.local_addr().expect("bound");
-        tokio::spawn(async move {
-            loop {
-                let (stream, _) = listener.accept().await.expect("accepts");
-                tokio::spawn(connection(stream, Arc::clone(&hub), None));
-            }
-        });
-        address
+        let hub = started(upstream).await;
+        listening(hub).await.0
     }
 
     async fn ask(client: &mut Client, id: i64, method: &str, params: Value) -> Value {
-        use futures::SinkExt;
-        use tokio_tungstenite::tungstenite::Message;
-
-        let request = Envelope::request(RequestId::Number(id), method, params);
-        let line = serde_json::to_string(&request).expect("encodes");
-        client.send(Message::text(line)).await.expect("sends");
-        loop {
-            let message = client.next().await.expect("answered").expect("readable");
-            let reply: Value =
-                serde_json::from_str(message.to_text().expect("text")).expect("json");
-            if reply["id"] == json!(id) {
-                return reply;
-            }
-        }
+        frames_through(client, id, method, params)
+            .await
+            .pop()
+            .expect("a reply")
     }
 
     async fn ws_client(address: SocketAddr) -> Client {
@@ -464,20 +425,8 @@ mod tests {
         use tokio_tungstenite::tungstenite::Message;
 
         let (upstream, _) = fake(paseo_listing_one_agent);
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
-        let address = listener.local_addr().expect("bound");
-        let serving = {
-            let hub = Arc::clone(&hub);
-            tokio::spawn(async move {
-                loop {
-                    let (stream, _) = listener.accept().await.expect("accepts");
-                    tokio::spawn(connection(stream, Arc::clone(&hub), None));
-                }
-            })
-        };
+        let hub = started(upstream).await;
+        let (address, serving) = listening(Arc::clone(&hub)).await;
 
         let mut stalled = greeted_client(address).await;
         let flood = "x".repeat(4 * 1024);
@@ -568,9 +517,7 @@ mod tests {
     #[tokio::test]
     async fn json_that_is_not_a_request_is_an_invalid_request_and_the_connection_stays() {
         let (upstream, _) = fake(paseo_listing_one_agent);
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
         let (address, serving) = listening(hub).await;
         let mut client = greeted_client(address).await;
 
@@ -593,9 +540,7 @@ mod tests {
     #[tokio::test]
     async fn a_batch_is_refused_once_and_the_connection_stays() {
         let (upstream, _) = fake(paseo_listing_one_agent);
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
         let (address, serving) = listening(hub).await;
         let mut client = greeted_client(address).await;
 
@@ -632,9 +577,7 @@ mod tests {
                 _ => paseo_listing_one_agent(request),
             },
         );
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
         let (address, serving) = listening(hub).await;
         let mut client = greeted_client(address).await;
 
@@ -670,9 +613,7 @@ mod tests {
                 _ => paseo_listing_one_agent(request),
             },
         );
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
         let (address, serving) = listening(Arc::clone(&hub)).await;
         let mut client = greeted_client(address).await;
 
@@ -749,20 +690,9 @@ mod tests {
         paseo: fn(&Value) -> Vec<Value>,
     ) -> (SocketAddr, mpsc::UnboundedSender<Value>) {
         let (upstream, _) = fake(paseo);
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
-        let (push, pushes) = mpsc::unbounded_channel();
-        tokio::spawn(Arc::clone(&hub).pump(pushes));
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
-        let address = listener.local_addr().expect("bound");
-        tokio::spawn(async move {
-            loop {
-                let (stream, _) = listener.accept().await.expect("accepts");
-                tokio::spawn(connection(stream, Arc::clone(&hub), None));
-            }
-        });
-        (address, push)
+        let hub = started(upstream).await;
+        let push = pumped(&hub);
+        (listening(hub).await.0, push)
     }
 
     fn streamed(event: &Value) -> Value {
@@ -1045,11 +975,8 @@ mod tests {
     #[tokio::test]
     async fn a_replay_numbers_through_the_chunk_it_already_holds() {
         let (upstream, _) = fake(paseo_with_history_running);
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
-        let (push, pushes) = mpsc::unbounded_channel();
-        tokio::spawn(Arc::clone(&hub).pump(pushes));
+        let hub = started(upstream).await;
+        let push = pumped(&hub);
         hub.seed_known("a1").await.expect("seeded");
         let mut events = hub.greet();
         push.send(streamed(
@@ -1120,9 +1047,7 @@ mod tests {
         paseo: fn(&Value) -> Vec<Value>,
     ) -> (Vec<Value>, Arc<std::sync::Mutex<Vec<String>>>) {
         let (upstream, requested) = fake(paseo);
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
         let (address, _serving) = listening(hub).await;
         let mut client = ws_client(address).await;
         ask(&mut client, 1, method::INITIALIZE, bare_initialize()).await;

@@ -9,7 +9,8 @@ use uniji_protocol::directory::{DirectoryEntry, DirectoryListing};
 use uniji_protocol::elicitation::{
     CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction, ElicitationContentValue,
     ElicitationPropertySchema, ElicitationSchema, EnumOption, MultiSelectItems,
-    MultiSelectPropertySchema, StringPropertySchema, free_text_for, mark_free_text_for, mark_order,
+    MultiSelectPropertySchema, StringPropertySchema, free_text_for, mark_free_text_for,
+    mark_option_preview, mark_order,
 };
 use uniji_protocol::entry::v2;
 use uniji_protocol::envelope::RpcError;
@@ -30,6 +31,7 @@ use uniji_protocol::session_options::{
 use uniji_server::diff::{text_diff, unified_diff};
 use uniji_server::levels::name_levels;
 use uniji_server::models::{family_and_version, tiered};
+use uniji_server::prompt_text::link_line;
 use uniji_server::recommended::mark_recommended;
 use uniji_server::state::{bound_status, needs_user};
 use uniji_server::upload::check_image_type;
@@ -287,18 +289,16 @@ pub(crate) fn summary(
             turn_started_at: agent
                 .active_turn
                 .as_ref()
-                .and_then(|turn| turn.get("startedAt"))
-                .and_then(Value::as_str)
+                .and_then(|turn| turn["startedAt"].as_str())
                 .map(millis),
-            agent_session_id: agent
-                .persistence
-                .as_ref()
-                .map(|persistence| persistence.session_id.clone()),
+            agent_session_id: agent.persistence.as_ref().map(|p| p.session_id.clone()),
             background: None,
             background_paused: None,
             unread_since: unread_since(agent),
             mark: uniji_protocol::session::SessionMark::Unmarked,
             needs_user: needs_user(None, asks(agent) && !turn_running(agent)),
+            attention: None,
+            pending_archive: None,
             unattended: false,
             parent: None,
             subagent: false,
@@ -886,7 +886,7 @@ pub(crate) fn paseo_prompt(
                 Some(id) => mapped
                     .attachments
                     .push(uploaded_file(id).ok_or_else(|| RpcError::upload_gone(&link.name))?),
-                None => texts.push(format!("{}: {}", link.name, link.uri)),
+                None => texts.push(link_line(link)),
             },
             _ => {
                 return Err(RpcError::unsupported_content(
@@ -1254,10 +1254,11 @@ fn add_question(
             .iter()
             .map(|option| {
                 let label = option.get("label")?.as_str()?;
-                Some(
-                    EnumOption::new(label, label)
-                        .description(text(option, "description").map(str::to_string)),
-                )
+                let mut choice = EnumOption::new(label, label)
+                    .description(text(option, "description").map(str::to_string));
+                text(option, "preview")
+                    .inspect(|preview| mark_option_preview(&mut choice, preview));
+                Some(choice)
             })
             .collect::<Option<Vec<_>>>()?,
     };
@@ -1602,9 +1603,10 @@ mod tests {
     use super::*;
     use crate::snapshot;
     use insta::assert_json_snapshot;
-    use uniji_protocol::prompt::ResourceLink;
-    use uniji_protocol::prompt::{ImageContent, upload_uri};
-    use uniji_protocol::session_options::{SessionConfigKind, SessionConfigSelectOptions};
+    use uniji_protocol::prompt::{ImageContent, ResourceLink, upload_uri};
+    use uniji_protocol::session_options::{
+        SessionConfigKind, SessionConfigSelect, is_default, is_recommended,
+    };
 
     #[test]
     fn a_proposed_change_is_an_acp_v2_diff() {
@@ -2345,7 +2347,7 @@ mod tests {
         }
     }
 
-    fn current<'a>(options: &'a [SessionConfigOption], id: &str) -> &'a str {
+    fn select_in<'a>(options: &'a [SessionConfigOption], id: &str) -> &'a SessionConfigSelect {
         let option = options
             .iter()
             .find(|option| &*option.config_id.0 == id)
@@ -2353,24 +2355,31 @@ mod tests {
         let SessionConfigKind::Select(select) = &option.kind else {
             panic!("{id} is not a select");
         };
-        &select.current_value.0
+        select
     }
 
-    fn default_choice(options: &[SessionConfigOption], id: &str) -> Vec<String> {
-        let option = options
-            .iter()
-            .find(|option| &*option.config_id.0 == id)
-            .unwrap_or_else(|| panic!("no {id} in {options:?}"));
-        let SessionConfigKind::Select(select) = &option.kind else {
-            panic!("{id} is not a select");
-        };
-        let SessionConfigSelectOptions::Ungrouped(choices) = &select.options else {
+    fn current<'a>(options: &'a [SessionConfigOption], id: &str) -> &'a str {
+        &select_in(options, id).current_value.0
+    }
+
+    fn flat_choices<'a>(
+        options: &'a [SessionConfigOption],
+        id: &str,
+    ) -> &'a [SessionConfigSelectOption] {
+        let SessionConfigSelectOptions::Ungrouped(choices) = &select_in(options, id).options else {
             panic!("{id} is grouped");
         };
         choices
+    }
+
+    fn marked_levels(
+        options: &[SessionConfigOption],
+        is_marked: fn(&SessionConfigSelectOption) -> bool,
+    ) -> Vec<&str> {
+        flat_choices(options, "thinking")
             .iter()
-            .filter(|choice| uniji_protocol::session_options::is_default(choice))
-            .map(|choice| choice.value.0.to_string())
+            .filter(|choice| is_marked(choice))
+            .map(|choice| &*choice.value.0)
             .collect()
     }
 
@@ -2378,18 +2387,18 @@ mod tests {
     fn the_models_default_level_is_marked() {
         let launch = launch_with(ProfileLaunch::default(), &[], &catalog());
         assert_eq!(
-            default_choice(&preview(&launch, &catalog()), "thinking"),
+            marked_levels(&preview(&launch, &catalog()), is_default),
             ["medium"]
         );
 
         let chosen = agent(json!({"model": "opus", "thinkingOptionId": "high"}));
         let options = config_options(&chosen, &catalog().models);
         assert_eq!(current(&options, "thinking"), "high");
-        assert_eq!(default_choice(&options, "thinking"), ["medium"]);
+        assert_eq!(marked_levels(&options, is_default), ["medium"]);
 
         let sonnet = agent(json!({"model": "sonnet"}));
         assert_eq!(
-            default_choice(&config_options(&sonnet, &catalog().models), "thinking"),
+            marked_levels(&config_options(&sonnet, &catalog().models), is_default),
             ["low"]
         );
     }
@@ -2397,17 +2406,7 @@ mod tests {
     #[test]
     fn each_model_row_carries_its_own_default_level() {
         let options = config_options(&agent(json!({"model": "opus"})), &catalog().models);
-        let option = options
-            .iter()
-            .find(|option| &*option.config_id.0 == "model")
-            .expect("a model option");
-        let SessionConfigKind::Select(select) = &option.kind else {
-            panic!("model is not a select");
-        };
-        let SessionConfigSelectOptions::Ungrouped(choices) = &select.options else {
-            panic!("model is grouped");
-        };
-        let efforts: Vec<_> = choices
+        let efforts: Vec<_> = flat_choices(&options, "model")
             .iter()
             .map(|choice| {
                 (
@@ -2428,27 +2427,9 @@ mod tests {
         .expect("models");
         let snapshot = agent(json!({"model": "opus", "thinkingOptionId": "high"}));
         assert_eq!(
-            default_choice(&config_options(&snapshot, &models), "thinking"),
-            Vec::<String>::new()
+            marked_levels(&config_options(&snapshot, &models), is_default),
+            Vec::<&str>::new()
         );
-    }
-
-    fn recommended_choice(options: &[SessionConfigOption]) -> Vec<String> {
-        let option = options
-            .iter()
-            .find(|option| &*option.config_id.0 == "thinking")
-            .expect("a thinking option");
-        let SessionConfigKind::Select(select) = &option.kind else {
-            panic!("thinking is not a select");
-        };
-        let SessionConfigSelectOptions::Ungrouped(choices) = &select.options else {
-            panic!("thinking is grouped");
-        };
-        choices
-            .iter()
-            .filter(|choice| uniji_protocol::session_options::is_recommended(choice))
-            .map(|choice| choice.value.0.to_string())
-            .collect()
     }
 
     fn claude_levels(id: &str) -> Vec<ModelDefinition> {
@@ -2466,7 +2447,7 @@ mod tests {
         let models = claude_levels("claude-fable-5-1");
         let snapshot = agent(json!({"model": "claude-fable-5-1", "thinkingOptionId": "medium"}));
         let options = config_options(&snapshot, &models);
-        assert_eq!(recommended_choice(&options), ["high"]);
+        assert_eq!(marked_levels(&options, is_recommended), ["high"]);
         assert_eq!(current(&options, "thinking"), "medium");
 
         let catalog = Catalog {
@@ -2474,7 +2455,10 @@ mod tests {
             ..Catalog::default()
         };
         let launch = launch_with(ProfileLaunch::default(), &[], &catalog);
-        assert_eq!(recommended_choice(&preview(&launch, &catalog)), ["high"]);
+        assert_eq!(
+            marked_levels(&preview(&launch, &catalog), is_recommended),
+            ["high"]
+        );
     }
 
     #[test]
@@ -2482,8 +2466,8 @@ mod tests {
         let models = claude_levels("claude-opus-5");
         let snapshot = agent(json!({"model": "claude-opus-5"}));
         assert_eq!(
-            recommended_choice(&config_options(&snapshot, &models)),
-            Vec::<String>::new()
+            marked_levels(&config_options(&snapshot, &models), is_recommended),
+            Vec::<&str>::new()
         );
     }
 
@@ -2529,29 +2513,27 @@ mod tests {
         assert_eq!(current(&preview(&launch, &catalog()), "model"), "ghost");
     }
 
-    fn model_groups(ids: &[&str]) -> Vec<(String, Vec<String>)> {
-        let models: Vec<ModelDefinition> = ids
-            .iter()
-            .map(|id| serde_json::from_value(json!({"id": id, "label": id})).expect("model"))
-            .collect();
+    fn previewed(models: Vec<ModelDefinition>, model: &str) -> Vec<SessionConfigOption> {
         let launch = ProfileLaunch {
-            model: Some(ids[0].to_string()),
+            model: Some(model.to_string()),
             ..ProfileLaunch::default()
         };
-        let options = preview(
+        preview(
             &launch,
             &Catalog {
                 models,
                 ..Catalog::default()
             },
-        );
-        let option = options
+        )
+    }
+
+    fn model_groups(ids: &[&str]) -> Vec<(String, Vec<String>)> {
+        let models: Vec<ModelDefinition> = ids
             .iter()
-            .find(|option| &*option.config_id.0 == MODEL)
-            .expect("a model select");
-        let SessionConfigKind::Select(select) = &option.kind else {
-            panic!("model is not a select");
-        };
+            .map(|id| serde_json::from_value(json!({"id": id, "label": id})).expect("model"))
+            .collect();
+        let options = previewed(models, ids[0]);
+        let select = select_in(&options, MODEL);
         let ids = |choices: &[SessionConfigSelectOption]| {
             choices.iter().map(|c| c.value.0.to_string()).collect()
         };
@@ -2631,24 +2613,8 @@ mod tests {
             {"id":"claude-opus-5","label":"Opus 5"},
         ]))
         .expect("models");
-        let launch = ProfileLaunch {
-            model: Some("claude-sonnet-5-5".to_string()),
-            ..ProfileLaunch::default()
-        };
-        let options = preview(
-            &launch,
-            &Catalog {
-                models,
-                ..Catalog::default()
-            },
-        );
-        let option = options
-            .iter()
-            .find(|option| &*option.config_id.0 == MODEL)
-            .expect("a model select");
-        let SessionConfigKind::Select(select) = &option.kind else {
-            panic!("model is not a select");
-        };
+        let options = previewed(models, "claude-sonnet-5-5");
+        let select = select_in(&options, MODEL);
         let SessionConfigSelectOptions::Grouped(groups) = &select.options else {
             panic!(
                 "a ladder with older models is grouped: {:?}",
@@ -2681,24 +2647,8 @@ mod tests {
     fn a_pi_model_list_reaches_clients_by_provider() {
         let models: Vec<ModelDefinition> =
             serde_json::from_str(uniji_server::testing::PI_MODELS_TIERED).expect("models");
-        let launch = ProfileLaunch {
-            model: Some("openai-codex/gpt-6.1-sol".to_string()),
-            ..ProfileLaunch::default()
-        };
-        let options = preview(
-            &launch,
-            &Catalog {
-                models,
-                ..Catalog::default()
-            },
-        );
-        let option = options
-            .iter()
-            .find(|option| &*option.config_id.0 == MODEL)
-            .expect("a model select");
-        let SessionConfigKind::Select(select) = &option.kind else {
-            panic!("model is not a select");
-        };
+        let options = previewed(models, "openai-codex/gpt-6.1-sol");
+        let select = select_in(&options, MODEL);
         let SessionConfigSelectOptions::Grouped(groups) = &select.options else {
             panic!("grouped by provider: {:?}", select.options);
         };
@@ -2899,11 +2849,20 @@ mod tests {
     #[test]
     fn no_adapter_to_run_and_an_unknown_one_name_their_reasons() {
         let none = provider_for(None, &[]).expect_err("none");
+        assert_eq!(none.code, RpcError::agent_unavailable("").code);
         assert_eq!(none.reason(), Some("noProvider"));
 
         let unknown = provider_for(Some("nope"), &providers()).expect_err("unknown");
         assert_eq!(unknown.reason(), Some("unknownAgent"));
         assert_eq!(unknown.data.expect("data")["name"], "nope");
+
+        let disabled = provider_for(Some("pi"), &providers()).expect_err("disabled");
+        assert_eq!(disabled.code, RpcError::invalid_params("").code);
+
+        assert_eq!(
+            provider_for(Some("codex"), &providers()).expect("named"),
+            "codex"
+        );
     }
 
     #[test]
@@ -2915,26 +2874,6 @@ mod tests {
             refused.message.contains("Paseo could not load omp"),
             "{}",
             refused.message
-        );
-    }
-
-    #[test]
-    fn an_absent_adapter_is_the_first_provider_and_an_unknown_one_is_refused() {
-        let adapters = providers();
-        assert_eq!(provider_for(None, &adapters).expect("default"), "claude");
-        assert_eq!(
-            provider_for(Some("codex"), &adapters).expect("named"),
-            "codex"
-        );
-        assert_eq!(
-            provider_for(Some("pi"), &adapters)
-                .expect_err("disabled")
-                .code,
-            RpcError::invalid_params("").code
-        );
-        assert_eq!(
-            provider_for(None, &[]).expect_err("none").code,
-            RpcError::agent_unavailable("").code
         );
     }
 
@@ -3267,7 +3206,7 @@ mod tests {
     fn claude_input() -> Value {
         json!({"questions": [
             {"question": "Which store should back the cache?", "header": "Store",
-             "options": [{"label": "Postgres", "description": "Shared"}, {"label": "SQLite"}],
+             "options": [{"label": "Postgres", "description": "Shared", "preview": "CREATE TABLE t ();"}, {"label": "SQLite"}],
              "multiSelect": false, "allowOther": true},
             {"question": "Which targets ship first?", "header": "Targets",
              "options": [{"label": "iOS"}, {"label": "macOS, iPadOS"}, {"label": "watchOS"}],

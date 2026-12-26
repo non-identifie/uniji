@@ -60,6 +60,10 @@ pub struct Attached {
     /// The replay buffer filled, so updates were not kept.
     #[serde(default)]
     pub overflowed: bool,
+    /// The highest sequence a daemon acknowledged to the host: everything it still
+    /// keeps follows it.
+    #[serde(default)]
+    pub acked: u64,
 }
 
 /// The last a host says before it closes a connection because its adapter exited.

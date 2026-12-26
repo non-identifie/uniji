@@ -1,4 +1,4 @@
-//! Close, archive, rename, fork, delete and rewind on the gateway's socket, which serves them as
+//! Close, archive, rename, fork, delete, rewind and a model pick on the gateway's socket, which serves them as
 //! `session.detach` and `session.mutate`.
 
 use crate::common;
@@ -10,13 +10,18 @@ use uniji_protocol::envelope::RpcError;
 use uniji_protocol::event::Event;
 use uniji_protocol::prompt::{PromptRequest, PromptRequestExt};
 use uniji_protocol::session::{
-    ArchiveSessionRequest, DeleteSessionRequest, ForkSessionRequest, ListSessionsRequest,
-    ListSessionsResponse, RewindMode, RewindRequest, SetSessionTitleRequest,
-    UnarchiveSessionRequest,
+    ArchiveSessionRequest, DeleteSessionRequest, ForkSessionRequest, RewindMode, RewindRequest,
+    SetSessionTitleRequest, UnarchiveSessionRequest,
+};
+use uniji_protocol::session_options::{
+    SessionConfigKind, SessionConfigOption, SessionConfigOptionValue,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionRequestExt,
 };
 use uniji_server::backend::Withdrawal;
 
-use common::{TAPE, answer_turn, connected_to, opened, prompt, runtime, session, user_messages};
+use common::{
+    TAPE, answer_turn, connected_to, methods, opened, prompt, runtime, sent, session, user_messages,
+};
 
 const GENERATION: u64 = 7;
 const REVISION: u64 = 4;
@@ -55,19 +60,8 @@ fn moved(reason: &str, revision: u64, generation: u64) -> Value {
     })
 }
 
-fn sent(fake: &FakeHermes, method: &str) -> Vec<Value> {
-    fake.requests()
-        .into_iter()
-        .filter(|request| request["method"] == method)
-        .map(|request| request["params"].clone())
-        .collect()
-}
-
-fn methods(fake: &FakeHermes) -> Vec<String> {
-    fake.requests()
-        .iter()
-        .filter_map(|request| request["method"].as_str().map(ToString::to_string))
-        .collect()
+fn not_found() -> Value {
+    json!({"code": 4001, "message": "not_found", "data": {"reason": "not_found"}})
 }
 
 fn without_request_id(mut params: Value) -> Value {
@@ -78,6 +72,14 @@ fn without_request_id(mut params: Value) -> Value {
         .expect("a request_id");
     assert!(id.as_str().is_some_and(|id| !id.is_empty()), "{id}");
     params
+}
+
+/// The `session.mutate` calls sent, without their request ids.
+fn mutations(fake: &FakeHermes) -> Vec<Value> {
+    sent(fake, "session.mutate")
+        .into_iter()
+        .map(without_request_id)
+        .collect()
 }
 
 fn assert_detached_then_mutated(fake: &FakeHermes) {
@@ -231,10 +233,7 @@ async fn deleting_a_relayed_session_detaches_it_then_deletes_it_by_mutation() {
         vec![json!({"session_id": runtime(), "subscription_id": SUBSCRIPTION})]
     );
     assert_eq!(
-        sent(&fake, "session.mutate")
-            .into_iter()
-            .map(without_request_id)
-            .collect::<Vec<_>>(),
+        mutations(&fake),
         vec![json!({
             "session_id": runtime(),
             "expected_revision": REVISION,
@@ -299,10 +298,7 @@ async fn archiving_a_relayed_session_archives_it_by_mutation_then_detaches_it() 
         .expect("archived");
 
     assert_eq!(
-        sent(&fake, "session.mutate")
-            .into_iter()
-            .map(without_request_id)
-            .collect::<Vec<_>>(),
+        mutations(&fake),
         vec![json!({
             "session_id": runtime(),
             "expected_revision": REVISION,
@@ -381,10 +377,7 @@ async fn unarchiving_on_the_gateways_socket_clears_the_flag_by_mutation() {
         .expect("unarchived");
 
     assert_eq!(
-        sent(&fake, "session.mutate")
-            .into_iter()
-            .map(without_request_id)
-            .collect::<Vec<_>>(),
+        mutations(&fake),
         vec![json!({
             "session_id": session(),
             "expected_revision": 0,
@@ -398,10 +391,7 @@ async fn unarchiving_on_the_gateways_socket_clears_the_flag_by_mutation() {
 async fn an_archive_the_gateway_refuses_fails_with_its_reason() {
     let (fake, hub) = connected_to(&relayed_tape()).await;
     fake.answer_next_error("session.archive", unknown_method("session.archive"));
-    fake.answer_next_error(
-        "session.mutate",
-        json!({"code": 4001, "message": "not_found", "data": {"reason": "not_found"}}),
-    );
+    fake.answer_next_error("session.mutate", not_found());
 
     let error = hub
         .archive(ArchiveSessionRequest::new(session()))
@@ -536,10 +526,7 @@ async fn renaming_a_relayed_session_renames_it_by_mutation() {
         .expect("renamed");
 
     assert_eq!(
-        sent(&fake, "session.mutate")
-            .into_iter()
-            .map(without_request_id)
-            .collect::<Vec<_>>(),
+        mutations(&fake),
         vec![json!({
             "session_id": runtime(),
             "expected_revision": REVISION,
@@ -596,10 +583,7 @@ async fn forking_a_relayed_session_branches_it_by_mutation() {
 
     assert_eq!(forked["sessionId"], FORK);
     assert_eq!(
-        sent(&fake, "session.mutate")
-            .into_iter()
-            .map(without_request_id)
-            .collect::<Vec<_>>(),
+        mutations(&fake),
         vec![json!({
             "session_id": runtime(),
             "expected_revision": REVISION,
@@ -628,14 +612,8 @@ async fn a_relayed_fork_into_another_directory_moves_the_branch_there() {
     fork.cwd = Some(cwd.to_string_lossy().into_owned());
     hub.fork(fork).await.expect("forked");
 
-    let listed: ListSessionsResponse = serde_json::from_value(
-        hub.list_sessions(ListSessionsRequest::default())
-            .await
-            .expect("listed"),
-    )
-    .expect("a list");
+    let listed = common::listed(&hub).await;
     let forked = listed
-        .sessions
         .iter()
         .find(|session| session.id == FORK)
         .expect("the fork is listed");
@@ -748,11 +726,239 @@ async fn a_relayed_fork_into_a_directory_hermes_refuses_leaves_no_session_and_pu
         };
         assert!(!mentions_fork, "{event:?}");
     }
-    let listed: ListSessionsResponse = serde_json::from_value(
-        hub.list_sessions(ListSessionsRequest::default())
-            .await
-            .expect("listed"),
+    let listed = common::listed(&hub).await;
+    assert!(listed.iter().all(|session| session.id != FORK));
+}
+
+#[tokio::test]
+async fn a_relayed_fork_hermes_cannot_move_or_delete_names_the_branch_it_leaves() {
+    let cwd = std::env::temp_dir().join("uniji-hermes-relayed-fork-left");
+    std::fs::create_dir_all(&cwd).expect("a directory");
+    let (fake, hub) = relayed().await;
+    answer_relayed_branch(&fake);
+    fake.answer_next_error(
+        "session.mutate",
+        json!({"code": 4001, "message": "invalid_params", "data": {"reason": "invalid_params"}}),
+    );
+    fake.answer_next("session.mutate", Err((5000, "the store is locked")));
+
+    let mut fork = ForkSessionRequest::new(session());
+    fork.cwd = Some(cwd.to_string_lossy().into_owned());
+    let error = hub.fork(fork).await.expect_err("refused");
+
+    assert_eq!(
+        error.data.as_ref().map(|data| data["reason"].clone()),
+        Some(json!("cwdUnavailable"))
+    );
+    assert!(
+        error
+            .message
+            .contains(&format!("the fork {FORK} it made is left behind")),
+        "{error:?}"
+    );
+}
+
+fn picked_sonnet() -> SetSessionConfigOptionRequest {
+    SetSessionConfigOptionRequest::new(
+        session(),
+        "model",
+        SessionConfigOptionValue::Id {
+            value: "anthropic:claude-sonnet-5".into(),
+        },
     )
-    .expect("a list");
-    assert!(listed.sessions.iter().all(|session| session.id != FORK));
+}
+
+fn model_of(options: &[SessionConfigOption]) -> String {
+    let model = options
+        .iter()
+        .find(|option| &*option.config_id.0 == "model")
+        .expect("the model");
+    let SessionConfigKind::Select(select) = &model.kind else {
+        panic!("a select")
+    };
+    select.current_value.0.to_string()
+}
+
+#[tokio::test]
+async fn a_relayed_model_pick_is_a_model_mutation() {
+    let (fake, hub) = relayed().await;
+    fake.answer_next(
+        "session.mutate",
+        Ok(
+            json!({"session_id": runtime(), "operation": "model", "model": "claude-sonnet-5",
+                  "revision": REVISION + 1, "execution_generation": GENERATION + 1}),
+        ),
+    );
+
+    hub.set_config_option(picked_sonnet()).await.expect("set");
+
+    assert_eq!(
+        mutations(&fake),
+        [json!({
+            "session_id": runtime(), "operation": "model",
+            "payload": {"model": "claude-sonnet-5", "provider": "anthropic"},
+            "expected_revision": REVISION, "expected_generation": GENERATION,
+        })]
+    );
+    assert_eq!(sent(&fake, "config.set"), Vec::<Value>::new());
+    assert_eq!(
+        model_of(&opened(&hub).await.config_options),
+        "anthropic:claude-sonnet-5"
+    );
+}
+
+#[tokio::test]
+async fn a_relayed_model_hermes_wants_confirmed_or_cannot_run_changes_nothing() {
+    let (fake, hub) = relayed().await;
+    let before = model_of(&opened(&hub).await.config_options);
+    fake.answer_next(
+        "session.mutate",
+        Ok(json!({"session_id": runtime(), "operation": "model",
+                  "status": "confirmation_required",
+                  "confirm": "token", "confirm_message": "claude-sonnet-5 costs more"})),
+    );
+    let guarded = hub
+        .set_config_option(picked_sonnet())
+        .await
+        .expect_err("refused");
+    fake.answer_next_error(
+        "session.mutate",
+        json!({"code": 4001, "message": "provider_reauth_required", "data": {
+            "reason": "provider_reauth_required", "field": "anthropic",
+            "detail": "sign in to Anthropic again",
+        }}),
+    );
+    let signed_out = hub
+        .set_config_option(picked_sonnet())
+        .await
+        .expect_err("refused");
+
+    assert_eq!(guarded.reason(), Some("optionRefused"));
+    assert!(guarded.message.contains("costs more"), "{guarded:?}");
+    assert_eq!(signed_out.reason(), Some("optionRefused"));
+    assert!(signed_out.message.contains("sign in"), "{signed_out:?}");
+    assert_eq!(model_of(&opened(&hub).await.config_options), before);
+}
+
+#[tokio::test]
+async fn a_confirmed_relayed_model_pick_sends_back_the_token_hermes_gave() {
+    let (fake, hub) = relayed().await;
+    fake.answer_next(
+        "session.mutate",
+        Ok(json!({"session_id": runtime(), "operation": "model",
+                  "status": "confirmation_required", "confirm": "token",
+                  "confirm_message": "!!! LARGE CONTEXT MODEL SWITCH !!!\n\nThis session is long."})),
+    );
+    let held = hub
+        .set_config_option(picked_sonnet())
+        .await
+        .expect_err("held");
+    assert_eq!(
+        held.data,
+        Some(
+            json!({"reason": "optionRefused", "detail": "This session is long.", "confirm": "token"})
+        )
+    );
+    fake.answer_next(
+        "session.mutate",
+        Ok(
+            json!({"session_id": runtime(), "operation": "model", "model": "claude-sonnet-5",
+                  "revision": REVISION + 1, "execution_generation": GENERATION}),
+        ),
+    );
+
+    hub.set_config_option(picked_sonnet().with_confirm(Some("token".into())))
+        .await
+        .expect("set");
+
+    assert_eq!(
+        sent(&fake, "session.mutate")
+            .iter()
+            .map(|sent| sent["payload"].clone())
+            .collect::<Vec<_>>(),
+        [
+            json!({"model": "claude-sonnet-5", "provider": "anthropic"}),
+            json!({"model": "claude-sonnet-5", "provider": "anthropic", "confirm": "token"}),
+        ]
+    );
+    assert_eq!(
+        model_of(&opened(&hub).await.config_options),
+        "anthropic:claude-sonnet-5"
+    );
+}
+
+#[tokio::test]
+async fn a_model_pick_on_a_runtime_gone_resumes_the_session_and_is_sent_again() {
+    let (fake, hub) = relayed().await;
+    let resumes = sent(&fake, "session.resume").len();
+    fake.answer_next_error("session.mutate", not_found());
+    fake.answer_next(
+        "session.mutate",
+        Ok(
+            json!({"session_id": runtime(), "operation": "model", "model": "claude-sonnet-5",
+                  "revision": REVISION + 1, "execution_generation": GENERATION}),
+        ),
+    );
+
+    hub.set_config_option(picked_sonnet()).await.expect("set");
+
+    assert_eq!(sent(&fake, "session.resume").len(), resumes + 1);
+    assert_eq!(sent(&fake, "session.mutate").len(), 2);
+    assert_eq!(
+        model_of(&opened(&hub).await.config_options),
+        "anthropic:claude-sonnet-5"
+    );
+}
+
+#[tokio::test]
+async fn a_model_pick_refused_as_gone_twice_says_so() {
+    let (fake, hub) = relayed().await;
+    fake.answer_next_error("session.mutate", not_found());
+    fake.answer_next_error("session.mutate", not_found());
+
+    let error = hub
+        .set_config_option(picked_sonnet())
+        .await
+        .expect_err("refused");
+
+    assert_eq!(error, RpcError::unknown_session(&session()));
+    assert_eq!(sent(&fake, "session.mutate").len(), 2);
+}
+
+#[tokio::test]
+async fn a_deferred_model_hermes_does_not_apply_goes_back_to_the_one_it_kept() {
+    for outcome in [
+        json!({"operation": "model", "status": "refused", "reason": "model_resolution_failed",
+               "target_model": "claude-sonnet-5",
+               "model": "claude-opus-5-5", "provider": "anthropic"}),
+        json!({"operation": "model", "status": "confirmation_required", "confirm": "token",
+               "target_model": "claude-sonnet-5",
+               "committed_model": "claude-opus-5-5", "committed_provider": "anthropic"}),
+    ] {
+        let (fake, hub) = relayed().await;
+        fake.answer_next(
+            "session.mutate",
+            Ok(
+                json!({"session_id": runtime(), "operation": "model", "status": "deferred",
+                      "model": "claude-sonnet-5", "revision": REVISION,
+                      "execution_generation": GENERATION}),
+            ),
+        );
+        hub.set_config_option(picked_sonnet()).await.expect("set");
+        let mut events = hub.events();
+
+        fake.push(json!({"jsonrpc": "2.0", "method": "event", "params": {
+            "type": "session.updated", "session_id": runtime(), "payload": outcome,
+        }}));
+
+        let changed = common::until(&mut events, |event| match event {
+            Event::SessionConfigChanged(changed) => Some(changed.clone()),
+            _ => None,
+        })
+        .await;
+        assert_eq!(
+            model_of(&changed.config_options),
+            "anthropic:claude-opus-5-5"
+        );
+    }
 }

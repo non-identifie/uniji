@@ -98,7 +98,10 @@ pub(crate) fn install_binary(
     }
     let command = install_root.join(relative_cmd);
     let partial = partial_dir(install_root);
-    let _ = std::fs::remove_dir_all(&partial);
+    match std::fs::remove_dir_all(&partial) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
+    }
     std::fs::create_dir_all(&partial)?;
     let placed = unpack(archive, &bytes, &partial)
         .and_then(|()| make_executable(&partial, relative_cmd))
@@ -521,6 +524,30 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o111, 0);
+    }
+
+    #[test]
+    fn a_stale_staging_directory_that_cannot_be_removed_stops_the_install() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("dir");
+        let root = root(&dir);
+        let locked = partial_dir(&root).join("locked");
+        std::fs::create_dir_all(&locked).expect("creates");
+        std::fs::write(locked.join("leftover"), b"stale").expect("writes");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).expect("locks");
+        let bytes = tar_gz(&[("agent", b"new")]);
+        let installed = install_binary(
+            &Fixed(bytes.clone()),
+            &target("https://example.com/a.tar.gz", &bytes),
+            &root,
+        );
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("unlocks");
+
+        assert!(
+            matches!(installed, Err(InstallError::Io(_))),
+            "{installed:?}"
+        );
+        assert!(!root.exists());
     }
 
     #[test]

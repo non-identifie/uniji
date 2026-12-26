@@ -4,12 +4,12 @@ use crate::common;
 
 use serde_json::{Value, json};
 use uniji_protocol::envelope::error_code;
-use uniji_protocol::prompt::PromptDelivery;
+use uniji_protocol::prompt::{ContentBlock, PromptDelivery, ResourceLink};
 use uniji_server::backend::{Backend, Withdrawal};
 
 use common::{
-    connected, opened, prompt, prompt_and_finish, steer_with, until_tool_call, until_turn_end,
-    user_messages,
+    connected, opened, prompt, prompt_and_finish, sent, steer_with, until_tool_call,
+    until_turn_end, user_messages,
 };
 
 const STEER: &str = "Also include the word steered.";
@@ -70,6 +70,40 @@ async fn a_steer_is_sent_with_the_runtime_id() {
     };
     assert_ne!(steer["params"]["session_id"], json!(common::session()));
     assert_eq!(steer["params"]["text"], STEER);
+}
+
+#[tokio::test]
+async fn a_steer_s_link_reaches_hermes_in_its_text() {
+    let (fake, hub) = running().await;
+    let mut events = hub.events();
+    prompt(&hub, "run a shell call").await;
+    until_tool_call(&mut events).await;
+    let mut steer = steer_with(STEER);
+    steer
+        .prompt
+        .push(ContentBlock::ResourceLink(ResourceLink::new(
+            "spec",
+            "https://example.com/spec",
+        )));
+
+    hub.steer(steer, Withdrawal::never())
+        .await
+        .expect("steered");
+    until_turn_end(&mut events).await;
+
+    let requests = fake.requests();
+    let sent = requests
+        .iter()
+        .find(|request| request["method"] == "session.steer")
+        .expect("a steer");
+    assert_eq!(
+        sent["params"]["text"],
+        format!("{STEER}\n\nspec: https://example.com/spec")
+    );
+    let entries = opened(&hub).await.transcript;
+    let messages = user_messages(&entries);
+    let recorded = &messages.last().expect("the steer").body;
+    assert_eq!(common::content(recorded), common::text_and_spec(STEER));
 }
 
 fn submitted(fake: &uniji_hermes::testing::FakeHermes) -> Vec<Value> {
@@ -154,11 +188,7 @@ async fn a_steer_with_no_turn_running_is_a_prompt() {
     until_tool_call(&mut events).await;
 
     assert_eq!(submitted(&fake).last(), Some(&json!("run a shell call")));
-    assert!(
-        fake.requests()
-            .iter()
-            .all(|request| request["method"] != "session.steer")
-    );
+    assert_eq!(sent(&fake, "session.steer").len(), 0);
 }
 
 #[tokio::test]
@@ -248,11 +278,7 @@ async fn a_steer_carrying_an_upload_is_refused_before_hermes_is_asked() {
         .expect_err("refused");
 
     assert_eq!(refused.reason(), Some("unsupportedContent"));
-    assert!(
-        fake.requests()
-            .iter()
-            .all(|request| request["method"] != "session.steer")
-    );
+    assert_eq!(sent(&fake, "session.steer").len(), 0);
 }
 
 #[tokio::test]
@@ -263,12 +289,10 @@ async fn a_relayed_steer_carries_the_generation_the_resume_named() {
 
     steered(&hub).await;
 
-    let steer = fake
-        .requests()
-        .into_iter()
-        .find(|request| request["method"] == "session.steer")
-        .expect("a steer");
-    assert_eq!(steer["params"]["execution_generation"], json!(7));
+    assert_eq!(
+        sent(&fake, "session.steer")[0]["execution_generation"],
+        json!(7)
+    );
 }
 
 #[tokio::test]
@@ -277,12 +301,10 @@ async fn an_in_process_steer_names_no_generation() {
 
     steered(&hub).await;
 
-    let steer = fake
-        .requests()
-        .into_iter()
-        .find(|request| request["method"] == "session.steer")
-        .expect("a steer");
-    assert_eq!(steer["params"].get("execution_generation"), None);
+    assert_eq!(
+        sent(&fake, "session.steer")[0].get("execution_generation"),
+        None
+    );
 }
 
 #[tokio::test]

@@ -15,6 +15,7 @@ use tokio_tungstenite::Connector;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::{self, Message};
+use uniji_protocol::envelope::error_code;
 use uniji_server::serve::websocket_config;
 
 use crate::login::Origin;
@@ -71,6 +72,11 @@ pub(crate) enum Inbound {
     Closed(Option<String>),
 }
 
+/// One page of a stored conversation, read without attaching to it.
+pub(crate) const TRANSCRIPT: &str = "session.transcript";
+/// What the gateway's socket answers a method only the dashboard's own socket serves.
+pub(crate) const UNKNOWN_METHOD: &str = "unknown_method";
+
 type Waiter = oneshot::Sender<Result<Value, GatewayError>>;
 
 pub(crate) struct Gateway {
@@ -81,6 +87,7 @@ pub(crate) struct Gateway {
     abandoned: Arc<Notify>,
     /// The profile each runtime of a named profile lives in, on a gateway serving several.
     routes: std::sync::Mutex<HashMap<String, String>>,
+    pages: tokio::sync::OnceCell<bool>,
 }
 
 /// Opens the socket `url` names with `ticket`, waits for `gateway.ready`, and
@@ -147,6 +154,7 @@ pub(crate) async fn connect(
         next_id: AtomicU64::new(1),
         abandoned,
         routes: std::sync::Mutex::new(HashMap::new()),
+        pages: tokio::sync::OnceCell::new(),
     });
     let ready = async {
         loop {
@@ -236,6 +244,21 @@ impl Gateway {
                 )))
             }
         }
+    }
+
+    /// Whether Hermes serves `session.transcript`, which 1.1.1 does not: asked once, with no
+    /// session, which one that serves it refuses for its params.
+    pub(crate) async fn pages_transcripts(&self) -> bool {
+        let asked =
+            self.pages
+                .get_or_try_init(async || match self.call(TRANSCRIPT, json!({})).await {
+                    Err(GatewayError::Rpc { code, reason, .. }) => Ok(code
+                        != error_code::METHOD_NOT_FOUND
+                        && reason.as_deref() != Some(UNKNOWN_METHOD)),
+                    Ok(_) => Ok(true),
+                    Err(error) => Err(error),
+                });
+        *asked.await.unwrap_or(&false)
     }
 
     /// Whether Hermes still answers on this socket within `deadline`; one that does not is

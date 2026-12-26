@@ -229,6 +229,58 @@ async fn a_list_filtered_by_state_keeps_the_sessions_in_it() {
 }
 
 #[tokio::test]
+async fn a_bounded_archived_list_keeps_the_latest_and_says_how_many_it_left_out() {
+    let daemon = common::start_daemon(stub(None)).await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let live = started(&daemon, None, dir.path(), None).await;
+    let older = started(&daemon, None, dir.path(), None).await;
+    let newer = started(&daemon, None, dir.path(), None).await;
+    for id in [&older, &newer] {
+        session::archive(
+            &daemon.instance.socket(),
+            &session::Which::Id(id.clone()),
+            &|_| None,
+            &mut Vec::new(),
+        )
+        .await
+        .expect("archived");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let listed = |limit| {
+        let socket = daemon.instance.socket();
+        async move {
+            let mut out = Vec::new();
+            let filters = session::Filters {
+                archived: true,
+                limit: Some(limit),
+                ..session::Filters::default()
+            };
+            session::list(&socket, &filters, true, &mut out)
+                .await
+                .expect("listed");
+            serde_json::from_slice::<serde_json::Value>(&out).expect("json")
+        }
+    };
+
+    let cut = listed(1).await;
+    let mut kept: Vec<&str> = cut["sessions"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| row["sessionId"].as_str().expect("an id"))
+        .collect();
+    kept.sort_unstable();
+    let mut expected = vec![live.as_str(), newer.as_str()];
+    expected.sort_unstable();
+    assert_eq!(kept, expected);
+    assert_eq!(cut["archivedLeftOut"], 1);
+
+    let whole = listed(2).await;
+    assert_eq!(whole["sessions"].as_array().expect("rows").len(), 3);
+    assert!(whole.get("archivedLeftOut").is_none(), "{whole}");
+}
+
+#[tokio::test]
 async fn a_list_leaves_archived_sessions_out_unless_asked() {
     let daemon = common::start_daemon(stub(None)).await;
     let dir = tempfile::tempdir().expect("temp dir");
@@ -238,6 +290,7 @@ async fn a_list_leaves_archived_sessions_out_unless_asked() {
         &daemon.instance.socket(),
         &session::Which::Id(archived.clone()),
         &|_| None,
+        &mut Vec::new(),
     )
     .await
     .expect("archived");

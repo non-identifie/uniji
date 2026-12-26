@@ -1,0 +1,2 @@
+{"kind":"header","version":1,"sessionId":"stub:1:finish-notice","title":"Session 1","titleN":1,"adapter":"stub","generation":1,"createdAt":5,"acpSessionId":"finish-notice","cwd":"/w","repo":"r","parent":"stub:1:parent"}
+{"kind":"finish_notice","owed":{"title":"Review the parser","hops":1,"how":"finished its turn."}}

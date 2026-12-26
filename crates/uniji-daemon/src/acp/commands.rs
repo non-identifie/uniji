@@ -73,9 +73,6 @@ pub(super) fn spawn_command(
         | DaemonCommand::ArchiveAcpSession { .. }
         | DaemonCommand::UnarchiveAcpSession { .. } => {}
         DaemonCommand::Auth(command) => offers.auth.serve(command, cx.clone(), state.clone()),
-        new @ DaemonCommand::NewSession { .. } => {
-            spawn_new(new, cx, state, adapter, generation, offers);
-        }
         DaemonCommand::BindOffer {
             acp_session_id,
             reply,
@@ -105,6 +102,27 @@ pub(super) fn spawn_command(
                 "the agent serves no fork",
             )));
         }
+        ask @ (DaemonCommand::NewSession { .. } | DaemonCommand::ForkSession { .. }) => {
+            spawn_new_or_fork(ask, cx, state, adapter, generation, offers);
+        }
+        rewound @ DaemonCommand::RebindRewound { .. } => {
+            spawn_rebind_rewound(rewound, cx, state, adapter, generation, offers);
+        }
+        resume @ DaemonCommand::ResumeSession { .. } => {
+            spawn_resume(resume, cx, state, adapter, generation, rebind, offers);
+        }
+    }
+}
+
+fn spawn_new_or_fork(
+    command: DaemonCommand,
+    cx: &ConnectionTo<Agent>,
+    state: &Arc<SharedState>,
+    adapter: &str,
+    generation: u64,
+    offers: Offers,
+) {
+    let (origin, cwd, worktree, title, asked, reply) = match command {
         DaemonCommand::ForkSession {
             acp_session_id,
             cwd,
@@ -113,9 +131,10 @@ pub(super) fn spawn_command(
             title,
             system_prompt,
             setup,
+            side_chat,
             reply,
             ..
-        } => spawn_session_task(
+        } => (
             Origin::Fork {
                 acp_session_id,
                 cut,
@@ -127,68 +146,47 @@ pub(super) fn spawn_command(
             BindAsk {
                 system_prompt,
                 setup,
+                side_chat,
             },
             reply,
-            cx,
-            state,
-            adapter,
-            generation,
-            offers,
         ),
-        rewound @ DaemonCommand::RebindRewound { .. } => {
-            spawn_rebind_rewound(rewound, cx, state, adapter, generation, offers);
-        }
-        resume @ DaemonCommand::ResumeSession { .. } => {
-            spawn_resume(resume, cx, state, adapter, generation, rebind, offers);
-        }
-    }
-}
-
-fn spawn_new(
-    command: DaemonCommand,
-    cx: &ConnectionTo<Agent>,
-    state: &Arc<SharedState>,
-    adapter: &str,
-    generation: u64,
-    offers: Offers,
-) {
-    let DaemonCommand::NewSession {
-        cwd,
-        worktree,
-        notify,
-        scripted,
-        unattended,
-        parent,
-        title,
-        config,
-        system_prompt,
-        setup,
-        reply,
-    } = command
-    else {
-        return;
-    };
-    spawn_session_task(
-        Origin::New {
+        DaemonCommand::NewSession {
+            cwd,
+            worktree,
             notify,
             scripted,
             unattended,
+            side_chat,
+            source,
             parent,
+            title,
             config,
-        },
-        cwd,
-        worktree,
-        title,
-        BindAsk {
             system_prompt,
             setup,
-        },
-        reply,
-        cx,
-        state,
-        adapter,
-        generation,
-        offers,
+            reply,
+        } => (
+            Origin::New {
+                notify,
+                scripted,
+                unattended,
+                source,
+                parent,
+                config,
+            },
+            cwd,
+            worktree,
+            title,
+            BindAsk {
+                system_prompt,
+                setup,
+                side_chat,
+            },
+            reply,
+        ),
+        _ => return,
+    };
+    spawn_session_task(
+        origin, cwd, worktree, title, asked, reply, cx, state, adapter, generation, offers,
     );
 }
 

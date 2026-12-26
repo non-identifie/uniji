@@ -11,24 +11,27 @@ use uniji_protocol::{
     permission::{PermissionAnswer, RespondPermissionRequest, RespondPermissionResponse},
 };
 
+use uniji_server::permission::{cancelled, selected};
+
 use super::dispatch::encode_result;
-use crate::permission::AnswerError;
+use crate::asks::AnswerError;
 use crate::session_view::publish_session_changed;
 use crate::state::SharedState;
 
 /// Resolves a pending elicitation with what a client answered, refusing —
 /// never repairing — a response that does not fit the form.
-pub(super) async fn respond_elicitation(
+pub(crate) async fn respond_elicitation(
     params: RespondElicitationRequest,
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {
     let elicitation_id = params.elicitation_id;
     let session_id = state
+        .asks
         .elicitations
-        .respond(&elicitation_id.0, params.response, |resolved| {
+        .answer(&elicitation_id.0, params.response, |resolved| {
             state.publish(Event::ElicitationResolved(resolved));
         })
-        .map_err(|err| err.into_rpc(&elicitation_id.0))?;
+        .map_err(|err| crate::elicitation_lease::refusal(err, &elicitation_id.0))?;
     crate::needs_user_tool::clear(state, &session_id).await;
     publish_session_changed(state, &session_id).await;
     encode_result(&RespondElicitationResponse {})
@@ -45,7 +48,7 @@ pub(super) async fn respond_elicitation(
 /// neighbour would be the daemon choosing an answer. An outcome other than
 /// `selected` or `cancelled` is `invalid_params`. An answer
 /// the agent could not be handed leaves the request pending.
-pub(super) async fn respond_permission(
+pub(crate) async fn respond_permission(
     params: RespondPermissionRequest,
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {
@@ -56,20 +59,26 @@ pub(super) async fn respond_permission(
     let resolved = match &answer {
         PermissionAnswer::Selected(option_id) => {
             state
+                .asks
                 .permissions
-                .answer(&params.permission_id, option_id, announce)
+                .answer(&params.permission_id, selected(option_id), announce)
         }
-        PermissionAnswer::Dismissed => state.permissions.dismiss(&params.permission_id, announce),
+        PermissionAnswer::Dismissed => {
+            state
+                .asks
+                .permissions
+                .answer(&params.permission_id, cancelled(), announce)
+        }
     };
     let session_id = resolved.map_err(|err| match err {
         AnswerError::NotPending(outcome) => {
-            RpcError::unknown_permission(&params.permission_id, outcome.as_ref())
+            RpcError::unknown_permission(&params.permission_id, outcome.as_deref())
         }
         AnswerError::AgentGone => RpcError::unreachable(format!(
             "the agent that asked for permission {} is gone",
             params.permission_id
         )),
-        AnswerError::UnknownOption { offered } => RpcError::invalid_params(format!(
+        AnswerError::Refused(offered) => RpcError::invalid_params(format!(
             "option {:?} was not offered for permission {}; the agent offered {}",
             match &answer {
                 PermissionAnswer::Selected(option_id) => option_id.as_str(),

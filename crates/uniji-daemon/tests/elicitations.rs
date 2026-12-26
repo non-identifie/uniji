@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
-use uniji_daemon::elicitation_lease::{Asked, ElicitationLease, RecordedElicitation};
+use uniji_daemon::asks::AskScope;
+use uniji_daemon::asks::{Lease, Recorded};
+use uniji_daemon::elicitation_lease::{Asked, Elicitation};
 use uniji_daemon::ipc::handle_request;
-use uniji_daemon::permission::AskScope;
 use uniji_daemon::restore::restore;
 use uniji_daemon::sequence::SequencedEvent;
 use uniji_daemon::session_file::record_entry;
@@ -1079,10 +1080,10 @@ async fn a_lease_dropped_after_an_answer_records_that_answer() {
         .expect("the session")
         .transcript
         .clone();
-    let (params, _answer) = state.elicitations.register(
+    let (params, _answer) = state.asks.elicitations.register(
         None,
+        session_id.clone(),
         Asked {
-            session_id: session_id.clone(),
             tool_call_id: None,
             message: "Which?".to_string(),
             requested_schema: uniji_protocol::elicitation::ElicitationSchema::new(),
@@ -1110,10 +1111,10 @@ async fn a_lease_dropped_after_an_answer_records_that_answer() {
         EntryBody::Elicitation(held)
     })
     .await;
-    let lease = ElicitationLease::new(
+    let lease = Lease::<Elicitation>::new(
         state.clone(),
-        params.elicitation_id.clone(),
-        Some(RecordedElicitation {
+        params.elicitation_id.to_string(),
+        Some(Recorded {
             session_id: session_id.clone(),
             transcript,
             entry_id,

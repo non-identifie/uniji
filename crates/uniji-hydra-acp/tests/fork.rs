@@ -190,6 +190,31 @@ async fn a_hydra_without_fork_grants_none_and_is_sent_none() {
 }
 
 #[tokio::test]
+async fn a_hydra_restarted_without_fork_grants_none_after_the_reconnect() {
+    let hydra = started().await;
+    let hub = connected_to(&hydra).await;
+    assert!(listed_fork(&hub).await.is_some());
+
+    hydra.lack_fork();
+    hydra.set_version("0.2.0");
+    hydra.drop_connections();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while listed_fork(&hub).await.is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the reconnect read hydra's new initialize");
+
+    assert_eq!(hub.upstream_capability().version.as_deref(), Some("0.2.0"));
+    let reply = fork(&hub, json!({"sessionId": SESSION})).await;
+    assert_eq!(
+        reply["error"]["data"]["reason"], "forkUnsupported",
+        "{reply}"
+    );
+}
+
+#[tokio::test]
 async fn a_fork_from_before_a_prompt_is_a_copy_through_the_one_before() {
     let hydra = started().await;
     let hub = connected_to(&hydra).await;
@@ -289,6 +314,32 @@ async fn a_fork_whose_rewind_is_refused_is_deleted() {
         "{reply}"
     );
     assert_eq!(hydra.deletes(), vec![json!({"sessionId": "hydra_fork_1"})]);
+}
+
+#[tokio::test]
+async fn a_refused_fork_whose_delete_fails_names_the_fork_it_leaves() {
+    let hydra = started().await;
+    let hub = connected_to(&hydra).await;
+    let ids = prompted(&hub, &["one"]).await;
+    hydra.refuse_next_rewind("hydra_fork_1", -32602, "keepThrough must be null");
+    hydra.refuse_next_delete(-32603, "the store is locked");
+
+    let reply = fork(
+        &hub,
+        json!({"sessionId": SESSION, "_meta": {"sh.uniji/sessionFork": {"messageId": ids[0]}}}),
+    )
+    .await;
+
+    assert_eq!(
+        reply["error"]["code"],
+        json!(error_code::INVALID_PARAMS),
+        "{reply}"
+    );
+    let message = reply["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("the fork hydra_fork_1 it made is left behind"),
+        "{reply}"
+    );
 }
 
 #[tokio::test]

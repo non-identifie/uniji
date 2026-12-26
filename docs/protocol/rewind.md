@@ -138,6 +138,9 @@ The result is `{}` once the agent has rewound. A server checks, in this order:
 4. A `messageId` that names no prompt in the session's transcript, or a prompt
    the agent cannot cut before, is refused with `INVALID_PARAMS` (-32602),
    reason `noForkPoint`.
+5. A `mode` that touches the conversation, on a session whose agent would run
+   none of the hooks the server holds its tool calls to, is refused with
+   `AGENT_UNAVAILABLE` (-31004), reason `hooksNotLoaded`.
 
 Nothing is sent to the agent for a refusal a server can make on its own, and
 a refused rewind changes nothing and publishes nothing.
@@ -174,6 +177,10 @@ the turn ends with its own `_sh.uniji/turn_end` and `idle`. With it go:
 A rewind with no turn running discards none of these. One that fails after it
 stopped the turn leaves the turn stopped and these discarded, and the
 transcript and the files as they were.
+
+A rewind that passes every check also clears an
+[armed archive](./session-state.md#pending-archive), whether or not a turn is
+running: the hooks a server runs as a turn ends can hold the archive past it.
 
 ### When a rewind fails
 

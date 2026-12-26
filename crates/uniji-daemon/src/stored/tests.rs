@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use uniji_protocol::elicitation::PropertyMeta;
+use uniji_protocol::elicitation::{EnumOptionMeta, PropertyMeta};
 use uniji_protocol::entry::{
     BodyPatch, Delivery, DiffChangeMeta, EntryBody, MediaMeta, MessageMeta, v2,
 };
@@ -114,6 +114,12 @@ fn every_meta_member_the_wire_defines_has_a_stored_spelling() {
         },
     );
     assert_key_names(
+        key::ENUM_OPTION,
+        &EnumOptionMeta {
+            preview: Some("p".into()),
+        },
+    );
+    assert_key_names(
         key::CHOICE,
         &ChoiceMeta {
             default: Some(true),
@@ -169,6 +175,10 @@ const NEVER_STORED: &[&str] = &[
     key::SESSION_REWIND,
     key::SESSION_LIST,
     key::SESSION_SET_TITLE,
+    key::SESSION_SET_CONFIG_OPTION,
+    key::SESSION_ARCHIVE,
+    key::ARCHIVE_FORCE,
+    key::GENERATE_TITLE,
     key::FORM,
     key::PERMISSION,
     key::ELICITATION,

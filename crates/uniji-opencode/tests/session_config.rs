@@ -13,18 +13,15 @@ use uniji_protocol::envelope::error_code;
 use uniji_protocol::event::Event;
 use uniji_protocol::initialize::SessionOptionsSupport;
 use uniji_protocol::prompt::{PromptRequest, PromptRequestExt};
-use uniji_protocol::session::{
-    ListSessionsRequest, NewSessionRequest, OpenSessionRequest, SessionInfo,
-};
+use uniji_protocol::session::{ListSessionsRequest, NewSessionRequest, SessionInfo};
 use uniji_protocol::session_options::SessionConfigOptionValue;
 use uniji_protocol::session_options::{
     InitialSessionConfigOption, SessionOptionsRequest, SetSessionConfigOptionRequest,
 };
 use uniji_server::backend::{Emitted, Withdrawal};
 use uniji_server::features::Advertises;
-use uniji_server::snapshot::SnapshotHold;
 
-use crate::common::{connected, snapshots};
+use crate::common::{connected, open, snapshots, until};
 
 const CWD: &str = "/Users/demo/Code/app";
 
@@ -95,17 +92,7 @@ fn starting(config_id: &str, value: &str) -> InitialSessionConfigOption {
 }
 
 async fn opened(hub: &Hub, id: &str) -> Value {
-    let opened = hub
-        .open_session(
-            OpenSessionRequest {
-                session_id: id.into(),
-                limit: None,
-            },
-            &SnapshotHold::none(),
-        )
-        .await
-        .expect("opened");
-    opened["configOptions"].clone()
+    open(hub, id).await["configOptions"].clone()
 }
 
 async fn created(hub: &Hub) -> String {
@@ -473,16 +460,6 @@ fn model_reads(fake: &FakeOpenCode) -> usize {
         .iter()
         .filter(|target| target.split('?').next() == Some(MODELS))
         .count()
-}
-
-async fn until(what: &str, ready: impl Fn() -> bool) {
-    for _ in 0..400 {
-        if ready() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("timed out waiting for {what}");
 }
 
 async fn until_followed(fake: &FakeOpenCode) {

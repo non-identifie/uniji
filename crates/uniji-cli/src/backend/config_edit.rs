@@ -64,13 +64,13 @@ pub(crate) fn insert_backend(
     checked(document.to_string(), path)
 }
 
-/// Sets `relay = true` on a backend the file already declares.
-pub(crate) fn set_relay(source: &str, id: &str, path: &Path) -> Result<String> {
+/// Sets `relay` on a backend the file already declares.
+pub(crate) fn set_relay(source: &str, id: &str, relay: bool, path: &Path) -> Result<String> {
     let shown = path.display().to_string();
     let mut document = document(source, path)?;
     let (backends, inline) = table_at(document.as_table_mut(), false, "servers", &shown)?;
     let (table, _) = table_at(backends, inline, id, &shown)?;
-    table.insert("relay", value(true));
+    table.insert("relay", value(relay));
     checked(document.to_string(), path)
 }
 

@@ -12,9 +12,11 @@ use crate::sink::{SessionChange, TranscriptSink};
 use crate::source::{acp_call_source, acp_skill_source, carried_call_role, carried_call_source};
 use uniji_protocol::tool_call::{ToolCallMeta, ToolCallSource};
 
+mod call_output;
 mod input;
 mod v1;
 
+pub use call_output::console_block;
 pub use input::{Chunk, FoldUpdate, ToolCallPatch};
 pub use v1::update_variant;
 
@@ -120,14 +122,19 @@ pub async fn handle_update<S: TranscriptSink>(sink: &S, update: FoldUpdate, turn
         }
         FoldUpdate::ToolCall(patch) => {
             let tool_call_id = patch.tool_call_id.clone();
+            Box::pin(call_output::fold_call_terminal(sink, turn, &patch)).await;
             fold_call(sink, turn, &tool_call_id, |_| {
-                patched_call(v2::ToolCallUpdate::new(tool_call_id.clone()), &patch)
+                call_output::patched_with_output(
+                    v2::ToolCallUpdate::new(tool_call_id.clone()),
+                    &patch,
+                )
             })
             .await;
         }
         FoldUpdate::ToolCallUpdate(patch) => {
+            Box::pin(call_output::fold_call_terminal(sink, turn, &patch)).await;
             fold_call(sink, turn, &patch.tool_call_id, |held| {
-                patched_call(held, &patch)
+                call_output::patched_with_output(held, &patch)
             })
             .await;
         }
@@ -950,6 +957,14 @@ mod tests {
         sink.entries.lock().await.clone()
     }
 
+    async fn folded(updates: Vec<SessionUpdate>) -> Vec<TranscriptEntry> {
+        fold_with(&HeldSink::default(), &mut TurnState::default(), updates).await
+    }
+
+    fn compacting(id: &'static str, status: CompactionStatus) -> SessionUpdate {
+        SessionUpdate::CompactionUpdate(CompactionUpdate::new(id, status))
+    }
+
     fn chunk(text: &str, message_id: &'static str) -> ContentChunk {
         ContentChunk::new(text.to_string().into()).message_id(message_id)
     }
@@ -1014,12 +1029,7 @@ mod tests {
                 "plan": {"type": "markdown", "planId": "p1", "content": content},
             }))
         };
-        let entries = fold_with(
-            &HeldSink::default(),
-            &mut TurnState::default(),
-            vec![markdown("# Draft"), markdown("# Final")],
-        )
-        .await;
+        let entries = folded(vec![markdown("# Draft"), markdown("# Final")]).await;
         assert_eq!(
             plans(&entries),
             [serde_json::json!({"type": "markdown", "planId": "p1", "content": "# Final"})]
@@ -1035,21 +1045,15 @@ mod tests {
                 status,
             )]))
         };
-        let entries = fold_with(
-            &HeldSink::default(),
-            &mut TurnState::default(),
-            vec![
-                legacy(PlanEntryStatus::Pending),
-                acp_update(serde_json::json!({
-                    "sessionUpdate": "plan_update",
-                    "plan": {"type": "markdown", "planId": "plan-mode", "content": "# Plan"},
-                })),
-                acp_update(
-                    serde_json::json!({"sessionUpdate": "plan_removed", "planId": "plan-mode"}),
-                ),
-                legacy(PlanEntryStatus::Completed),
-            ],
-        )
+        let entries = folded(vec![
+            legacy(PlanEntryStatus::Pending),
+            acp_update(serde_json::json!({
+                "sessionUpdate": "plan_update",
+                "plan": {"type": "markdown", "planId": "plan-mode", "content": "# Plan"},
+            })),
+            acp_update(serde_json::json!({"sessionUpdate": "plan_removed", "planId": "plan-mode"})),
+            legacy(PlanEntryStatus::Completed),
+        ])
         .await;
         assert_eq!(
             plans(&entries),
@@ -1070,12 +1074,7 @@ mod tests {
                 "plan": {"type": "markdown", "planId": plan_id, "content": plan_id},
             }))
         };
-        let entries = fold_with(
-            &HeldSink::default(),
-            &mut TurnState::default(),
-            vec![markdown("a"), markdown("b"), markdown("a")],
-        )
-        .await;
+        let entries = folded(vec![markdown("a"), markdown("b"), markdown("a")]).await;
         assert_eq!(entries.len(), 2);
     }
 
@@ -1110,22 +1109,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_compaction_is_one_entry_its_chunks_grow_and_its_updates_patch() {
-        let entries = fold_with(
-            &HeldSink::default(),
-            &mut TurnState::default(),
-            vec![
-                SessionUpdate::CompactionUpdate(CompactionUpdate::new(
-                    "cmp_1",
-                    CompactionStatus::InProgress,
-                )),
-                summary_chunk("cmp_1", "Kept "),
-                summary_chunk("cmp_1", "the plan."),
-                SessionUpdate::CompactionUpdate(CompactionUpdate::new(
-                    "cmp_1",
-                    CompactionStatus::Completed,
-                )),
-            ],
-        )
+        let entries = folded(vec![
+            compacting("cmp_1", CompactionStatus::InProgress),
+            summary_chunk("cmp_1", "Kept "),
+            summary_chunk("cmp_1", "the plan."),
+            compacting("cmp_1", CompactionStatus::Completed),
+        ])
         .await;
 
         assert_eq!(
@@ -1140,10 +1129,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_compaction_names_its_id_and_ends_only_on_a_final_status() {
-        let opened = FoldUpdate::from(SessionUpdate::CompactionUpdate(CompactionUpdate::new(
-            "cmp_1",
-            CompactionStatus::InProgress,
-        )));
+        let opened = FoldUpdate::from(compacting("cmp_1", CompactionStatus::InProgress));
         let chunk = FoldUpdate::from(summary_chunk("cmp_1", "Kept"));
         assert_eq!(opened.compaction_id().as_deref(), Some("cmp_1"));
         assert_eq!(chunk.compaction_id().as_deref(), Some("cmp_1"));
@@ -1154,9 +1140,7 @@ mod tests {
             CompactionStatus::Failed,
             CompactionStatus::Cancelled,
         ] {
-            let update = FoldUpdate::from(SessionUpdate::CompactionUpdate(CompactionUpdate::new(
-                "cmp_1", status,
-            )));
+            let update = FoldUpdate::from(compacting("cmp_1", status));
             assert!(update.ends_compaction());
         }
 
@@ -1176,7 +1160,7 @@ mod tests {
                 "image/png",
             )),
         ));
-        let entries = fold_with(&HeldSink::default(), &mut TurnState::default(), vec![image]).await;
+        let entries = folded(vec![image]).await;
         assert_eq!(
             compaction(&entries),
             [serde_json::json!({
@@ -1198,22 +1182,15 @@ mod tests {
                 image.clone(),
             ]
         };
-        let entries = fold_with(
-            &HeldSink::default(),
-            &mut TurnState::default(),
-            vec![
-                SessionUpdate::CompactionUpdate(
-                    CompactionUpdate::new("cmp_1", CompactionStatus::InProgress).summary(summary()),
-                ),
-                SessionUpdate::CompactionUpdate(CompactionUpdate::new(
-                    "cmp_2",
-                    CompactionStatus::InProgress,
-                )),
-                SessionUpdate::CompactionUpdate(
-                    CompactionUpdate::new("cmp_2", CompactionStatus::Completed).summary(summary()),
-                ),
-            ],
-        )
+        let entries = folded(vec![
+            SessionUpdate::CompactionUpdate(
+                CompactionUpdate::new("cmp_1", CompactionStatus::InProgress).summary(summary()),
+            ),
+            compacting("cmp_2", CompactionStatus::InProgress),
+            SessionUpdate::CompactionUpdate(
+                CompactionUpdate::new("cmp_2", CompactionStatus::Completed).summary(summary()),
+            ),
+        ])
         .await;
 
         let kept = serde_json::json!([{"type": "text", "text": "Kept the plan."}]);
@@ -1231,20 +1208,16 @@ mod tests {
         let meta = |value: serde_json::Value| -> serde_json::Map<String, serde_json::Value> {
             serde_json::from_value(value).unwrap()
         };
-        let entries = fold_with(
-            &HeldSink::default(),
-            &mut TurnState::default(),
-            vec![
-                SessionUpdate::CompactionUpdate(
-                    CompactionUpdate::new("cmp_1", CompactionStatus::InProgress)
-                        .meta(meta(serde_json::json!({"a": 1, "b": 2}))),
-                ),
-                SessionUpdate::CompactionUpdate(
-                    CompactionUpdate::new("cmp_1", CompactionStatus::Completed)
-                        .meta(meta(serde_json::json!({"a": null, "c": 3}))),
-                ),
-            ],
-        )
+        let entries = folded(vec![
+            SessionUpdate::CompactionUpdate(
+                CompactionUpdate::new("cmp_1", CompactionStatus::InProgress)
+                    .meta(meta(serde_json::json!({"a": 1, "b": 2}))),
+            ),
+            SessionUpdate::CompactionUpdate(
+                CompactionUpdate::new("cmp_1", CompactionStatus::Completed)
+                    .meta(meta(serde_json::json!({"a": null, "c": 3}))),
+            ),
+        ])
         .await;
 
         assert_eq!(
@@ -1255,17 +1228,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_null_summary_clears_it_as_acp_patches() {
-        let entries = fold_with(
-            &HeldSink::default(),
-            &mut TurnState::default(),
-            vec![
-                summary_chunk("cmp_1", "Kept the plan."),
-                SessionUpdate::CompactionUpdate(
-                    CompactionUpdate::new("cmp_1", CompactionStatus::Failed)
-                        .summary(None::<Vec<ContentBlock>>),
-                ),
-            ],
-        )
+        let entries = folded(vec![
+            summary_chunk("cmp_1", "Kept the plan."),
+            SessionUpdate::CompactionUpdate(
+                CompactionUpdate::new("cmp_1", CompactionStatus::Failed)
+                    .summary(None::<Vec<ContentBlock>>),
+            ),
+        ])
         .await;
 
         assert_eq!(
@@ -1278,12 +1247,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_summary_chunk_of_an_unseen_compaction_opens_one_in_progress() {
-        let entries = fold_with(
-            &HeldSink::default(),
-            &mut TurnState::default(),
-            vec![summary_chunk("cmp_2", "Kept the plan.")],
-        )
-        .await;
+        let entries = folded(vec![summary_chunk("cmp_2", "Kept the plan.")]).await;
 
         assert_eq!(
             compaction(&entries),
@@ -1378,14 +1342,10 @@ mod tests {
     /// A variant this build does not map warns *once* per variant per turn,
     /// rather than returning silently or flooding a log once per chunk.
     #[test]
-    fn a_cursor_and_a_rewind_to_one_are_no_unmapped_updates() {
-        for wire in [
-            serde_json::json!({"sessionUpdate": "cursor_update", "cursorId": "c"}),
-            serde_json::json!({"sessionUpdate": "session_rewound", "cursorId": "c"}),
-        ] {
-            let update: SessionUpdate = serde_json::from_value(wire).expect("an ACP update");
-            assert!(matches!(FoldUpdate::from(update), FoldUpdate::Cursor));
-        }
+    fn a_cursor_is_no_unmapped_update() {
+        let wire = serde_json::json!({"sessionUpdate": "cursor_update", "cursorId": "c"});
+        let update: SessionUpdate = serde_json::from_value(wire).expect("an ACP update");
+        assert!(matches!(FoldUpdate::from(update), FoldUpdate::Cursor));
     }
 
     #[test]

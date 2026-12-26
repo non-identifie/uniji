@@ -260,7 +260,9 @@ pub(crate) async fn read_hosts(hosts_dir: &Path) -> Result<Vec<Reading>> {
                     }
                     _ => Reading::Silent { socket },
                 },
-                Err(hosted::Unreachable::NoAnswer(_)) => Reading::Silent { socket },
+                Err(hosted::Unreachable::NoAnswer(_) | hosted::Unreachable::CannotConnect(_)) => {
+                    Reading::Silent { socket }
+                }
             };
             (order, reading)
         });

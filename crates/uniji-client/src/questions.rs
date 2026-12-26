@@ -75,6 +75,18 @@ impl Questions {
         }
     }
 
+    /// Whether `id` still waits for an answer, neither withdrawn nor answered.
+    #[must_use]
+    pub fn holds(&self, id: &RequestId) -> bool {
+        self.0.contains_key(id)
+    }
+
+    /// Whether `id` was held, and is not any more: the caller answered it, so no withdrawal
+    /// answers it again.
+    pub fn answered(&mut self, id: &RequestId) -> bool {
+        self.0.remove(id).is_some()
+    }
+
     fn hold(&mut self, id: &RequestId, method: &'static str) -> Heard {
         self.0.insert(id.clone(), method);
         Heard::Held

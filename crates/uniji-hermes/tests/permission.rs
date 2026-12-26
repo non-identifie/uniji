@@ -11,42 +11,11 @@ use std::time::Duration;
 
 use insta::assert_json_snapshot;
 use serde_json::{Value, json};
-use uniji_hermes::testing::FakeHermes;
 use uniji_protocol::event::Event;
-use uniji_protocol::permission::{PermissionRequestedNotification, RespondPermissionRequest};
+use uniji_protocol::permission::RespondPermissionRequest;
 use uniji_server::backend::Backend;
 
-use common::{connected, opened, runtime, session, until};
-
-fn approval(choices: &[&str]) -> Value {
-    json!({
-        "session_id": runtime(),
-        "request_id": "req-1",
-        "command": "rm -rf /tmp/scratch",
-        "description": "Delete a directory",
-        "choices": choices,
-    })
-}
-
-fn asked_by(
-    fake: &Arc<FakeHermes>,
-    id: &'static str,
-    method: &'static str,
-    params: Value,
-) -> tokio::task::JoinHandle<Value> {
-    let fake = Arc::clone(fake);
-    tokio::spawn(async move { fake.ask(id, method, params).await })
-}
-
-async fn requested(
-    events: &mut tokio::sync::broadcast::Receiver<uniji_server::backend::Emitted>,
-) -> PermissionRequestedNotification {
-    until(events, |event| match event {
-        Event::PermissionRequested(asked) => Some(asked.clone()),
-        _ => None,
-    })
-    .await
-}
+use common::{approval, asked_by, connected, opened, requested, runtime, session, until};
 
 fn selected(option: &str) -> uniji_protocol::entry::v2::RequestPermissionOutcome {
     serde_json::from_value(json!({"outcome": "selected", "optionId": option})).expect("an outcome")
@@ -376,8 +345,9 @@ async fn an_approval_asked_on_a_dropped_socket_is_answered_on_the_one_that_raise
     let first = requested(&mut events).await;
 
     fake.drop_connections();
-    until(&mut events, |event| {
-        matches!(event, Event::PermissionResolved(_)).then_some(())
+    let dropped = until(&mut events, |event| match event {
+        Event::PermissionResolved(resolved) => Some(resolved.outcome.clone()),
+        _ => None,
     })
     .await;
     let stale = hub
@@ -397,6 +367,10 @@ async fn an_approval_asked_on_a_dropped_socket_is_answered_on_the_one_that_raise
     .await
     .expect("answered");
 
+    assert_eq!(
+        serde_json::to_value(dropped).expect("json")["outcome"],
+        "cancelled"
+    );
     assert_eq!(
         stale.code,
         uniji_protocol::envelope::error_code::UNKNOWN_PERMISSION

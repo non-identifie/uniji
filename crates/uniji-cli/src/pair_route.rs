@@ -126,7 +126,7 @@ impl Restart {
     /// `service`.
     fn of(job: &Path, service: impl FnOnce() -> PathBuf) -> Self {
         let label = job.file_stem().unwrap_or_default().to_string_lossy();
-        if label.starts_with("homebrew.") {
+        if label.starts_with("sh.brew.") || label.starts_with("homebrew.") {
             return Self {
                 program: "brew".into(),
                 args: ["services", "restart", "uniji"].map(str::to_owned).into(),
@@ -172,8 +172,8 @@ trait Machine {
     /// The restart of whatever supervises the daemon.
     fn supervisor(&self) -> Option<Restart>;
     fn restart(&self, restart: &Restart) -> Result<()>;
-    /// The tunnel's address, once the daemon has written it.
-    fn await_tunnel(&self) -> Option<String>;
+    /// The tunnel's address, once the daemon has written it, or `None` past the wait.
+    fn await_tunnel(&self) -> Result<Option<String>>;
 }
 
 struct ThisMachine<'a> {
@@ -212,18 +212,27 @@ impl Machine for ThisMachine<'_> {
         Ok(())
     }
 
-    fn await_tunnel(&self) -> Option<String> {
+    fn await_tunnel(&self) -> Result<Option<String>> {
         let file = self.instance.opentunnel_address_file();
-        let deadline = Instant::now() + TUNNEL_WAIT;
-        loop {
-            if let Ok(address) = crate::pair::tunnel_address(&file) {
-                return Some(address);
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(250));
+        poll_until(Instant::now() + TUNNEL_WAIT, || {
+            crate::pair::written_tunnel_address(&file)
+        })
+    }
+}
+
+/// Read until `read` answers, `deadline` passes, or it fails, which ends the wait at once.
+fn poll_until(
+    deadline: Instant,
+    mut read: impl FnMut() -> Result<Option<String>>,
+) -> Result<Option<String>> {
+    loop {
+        if let Some(address) = read()? {
+            return Ok(Some(address));
         }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
@@ -258,11 +267,21 @@ fn answer_within(command: &mut Command, limit: Duration) -> Option<String> {
         let read = std::io::Read::read_to_string(&mut stdout, &mut text);
         let _ = sender.send(read.is_ok().then_some(text));
     });
+    let deadline = std::time::Instant::now() + limit;
     let text = printed.recv_timeout(limit).ok().flatten();
-    if text.is_none() {
-        let _ = child.kill();
-    }
-    let succeeded = child.wait().is_ok_and(|status| status.success());
+    let succeeded = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if text.is_some() && std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
     text.filter(|_| succeeded)
 }
 
@@ -408,7 +427,7 @@ fn turn_on(
         err,
         "waiting for the tunnel; the first time takes about 20 seconds"
     )?;
-    machine.await_tunnel().ok_or_else(|| {
+    machine.await_tunnel()?.ok_or_else(|| {
         Failure::error(
             ExitKind::TimedOut,
             "the tunnel is not up after 60 seconds. A running daemon keeps trying, and its log \
@@ -562,6 +581,8 @@ mod tests {
     fn each_supervisor_is_restarted_its_own_way() {
         let service = || PathBuf::from("/opt/bin/uniji-service");
         for (job, shown) in [
+            ("sh.brew.uniji.plist", "brew services restart uniji"),
+            ("sh.brew.uniji.service", "brew services restart uniji"),
             ("homebrew.mxcl.uniji.plist", "brew services restart uniji"),
             ("homebrew.uniji.service", "brew services restart uniji"),
             ("sh.uniji.daemon.plist", "uniji-service restart"),
@@ -610,8 +631,8 @@ mod tests {
                 assert!(!self.0.exists(), "the old address is still there");
                 Ok(())
             }
-            fn await_tunnel(&self) -> Option<String> {
-                Some("wss://new.opentunnel.xyz".into())
+            fn await_tunnel(&self) -> Result<Option<String>> {
+                Ok(Some("wss://new.opentunnel.xyz".into()))
             }
         }
         let dir = tempfile::tempdir().expect("tempdir");
@@ -641,6 +662,12 @@ mod tests {
             Some("hi")
         );
         assert_eq!(sh("exec sleep 30"), None);
+        let started = std::time::Instant::now();
+        assert_eq!(sh("printf hi; exec >&-; sleep 30"), None);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "a child that closed stdout and kept running was waited on"
+        );
         assert_eq!(sh("printf hi; exit 1"), None);
         assert_eq!(
             answer_within(&mut Command::new("no-such-program-here"), soon),
@@ -684,14 +711,14 @@ mod tests {
         }
         fn supervisor(&self) -> Option<Restart> {
             self.supervised
-                .then(|| Restart::of(Path::new("homebrew.mxcl.uniji.plist"), PathBuf::new))
+                .then(|| Restart::of(Path::new("sh.brew.uniji.plist"), PathBuf::new))
         }
         fn restart(&self, restart: &Restart) -> Result<()> {
             self.restarts.borrow_mut().push(restart.shown());
             Ok(())
         }
-        fn await_tunnel(&self) -> Option<String> {
-            self.tunnel.clone()
+        fn await_tunnel(&self) -> Result<Option<String>> {
+            Ok(self.tunnel.clone())
         }
     }
 
@@ -924,6 +951,27 @@ mod tests {
             ..UNASKED
         };
         assert_eq!(code(&run(&case, &machine)), 8);
+    }
+
+    #[test]
+    fn an_address_file_that_cannot_be_read_ends_the_wait_with_its_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unreadable = dir.path().to_path_buf();
+        let far = Instant::now() + Duration::from_secs(600);
+        let error = poll_until(far, || crate::pair::written_tunnel_address(&unreadable))
+            .expect_err("a directory is not an address");
+        assert!(error.to_string().contains("reading"), "{error:#}");
+    }
+
+    #[test]
+    fn a_missing_address_file_is_waited_on_until_the_deadline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("address");
+        let waited = poll_until(Instant::now(), || {
+            crate::pair::written_tunnel_address(&missing)
+        })
+        .expect("waits");
+        assert_eq!(waited, None);
     }
 
     #[test]

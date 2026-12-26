@@ -50,6 +50,8 @@
 
 pub mod asks;
 pub mod backends;
+#[cfg(test)]
+mod captured;
 pub mod daemon;
 pub mod hub;
 pub mod link;
@@ -78,8 +80,8 @@ use uniji_protocol::push::ClientPresenceNotification;
 use uniji_protocol::request::ClientRequest;
 
 /// A backend turned this client away for a reason dialling again only repeats:
-/// a refused device token, a kind this build leaves out, or a local daemon
-/// that advertises no agents.
+/// a refused device token, one `ws://` would carry in cleartext, a kind this build
+/// leaves out, or a local daemon that advertises no agents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused(pub String);
 

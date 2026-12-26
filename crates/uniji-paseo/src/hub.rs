@@ -3384,7 +3384,7 @@ impl Hub {
                 match self.read_within(root, &path, LOOKUP_READ).await {
                     Ok(bytes) => Some(Found::at(&path, sniff::media_type(&bytes, &path))),
                     Err(error) if refused_too_large(&error) => {
-                        Some(Found::at(&path, media::mime_for(&path)))
+                        Some(Found::at(&path, upload::mime_for(&path)))
                     }
                     Err(_) => None,
                 }
@@ -3529,7 +3529,7 @@ impl Hub {
                 .ok_or_else(|| RpcError::resource_not_found(uri))?;
             return Ok(Source::File {
                 path: path.to_path_buf(),
-                mime_type: media::mime_for(path).to_string(),
+                mime_type: upload::mime_for(path).to_string(),
             });
         }
         Err(RpcError::invalid_params(format!(
@@ -4264,7 +4264,7 @@ fn refused_too_large(error: &anyhow::Error) -> bool {
 /// Paseo refuses a file over its `maxBytes` unread, so such a file's name is all there is to type
 /// it by: one that names no media type may be text.
 fn named_as_text(path: &Path) -> bool {
-    media::mime_for(path) == "application/octet-stream"
+    upload::mime_for(path) == "application/octet-stream"
 }
 
 async fn canonical_within_any(roots: &[PathBuf], path: &Path) -> Option<PathBuf> {
@@ -4347,6 +4347,7 @@ mod tests {
     use uniji_protocol::session::SessionArchiveFilter;
 
     use super::*;
+    use crate::fixtures::{pumped, started, started_as_app};
     use crate::snapshot;
 
     #[tokio::test(start_paused = true)]
@@ -4404,11 +4405,7 @@ mod tests {
     }
 
     fn agent(id: &str, updated_at: &str) -> AgentSnapshot {
-        serde_json::from_value(json!({
-            "id": id, "provider": "claude", "cwd": "/w", "createdAt": "2026-09-28T14:00:00Z",
-            "updatedAt": updated_at, "status": "idle",
-        }))
-        .expect("agent")
+        agent_with(id, json!({"updatedAt": updated_at}))
     }
 
     fn headlines(out: &[Emitted]) -> Vec<(Option<String>, Option<Seq>)> {
@@ -4605,9 +4602,7 @@ mod tests {
                     _ => vec![json!({"type": "reply", "payload": {"entries": []}})],
                 },
             );
-        Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        started(upstream).await;
         assert!(
             requested
                 .lock()
@@ -4643,14 +4638,7 @@ mod tests {
         .await
         .expect("startup's listing ends")
         .expect("started");
-        let pages = move || {
-            requested
-                .lock()
-                .expect("unpoisoned")
-                .iter()
-                .filter(|kind| *kind == "fetch_agents_request")
-                .count()
-        };
+        let pages = move || times(&requested, "fetch_agents_request");
         (hub, pages)
     }
 
@@ -4716,9 +4704,7 @@ mod tests {
                 _ => vec![json!({"type": "reply", "payload": {"entries": []}})],
             }
         });
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
         assert!(hub.inner.lock().await.summaries.contains_key("a2"));
         cut_short.store(true, std::sync::atomic::Ordering::SeqCst);
 
@@ -6463,14 +6449,7 @@ mod tests {
                 _ => vec![json!({"type": "reply", "payload": {"entries": []}})],
             }
         });
-        Hub::start_hosted(
-            upstream,
-            ServerInfo::default(),
-            Host::default(),
-            Kept::default(),
-        )
-        .await
-        .expect("started")
+        started_as_app(upstream).await
     }
 
     fn refusing(error: &'static str) -> impl Fn(&Value) -> Vec<Value> + Send + 'static {
@@ -6562,8 +6541,7 @@ mod tests {
             .transcripts
             .insert("a1".into(), Transcript::new("a1".into(), None));
         let mut events = hub.events.subscribe();
-        let (pushes, inbox) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(Arc::clone(&hub).pump(inbox));
+        let pushes = pumped(&hub);
 
         pushes
             .send(json!({"type": "agent_stream", "payload": {
@@ -6626,10 +6604,7 @@ mod tests {
         let image = png(30, 20);
         let reads = Arc::new(AtomicU64::new(0));
         let counted = Arc::clone(&reads);
-        let answer = paseo(
-            vec![paseo_agent("a1", "claude")],
-            &Arc::new(std::sync::Mutex::new(Vec::new())),
-        );
+        let answer = paseo_idle(vec![paseo_agent("a1", "claude")]);
         let (upstream, _) = crate::upstream::fake(move |request| {
             if request["type"] == "file_explorer_request" {
                 counted.fetch_add(1, Ordering::Relaxed);
@@ -6637,26 +6612,15 @@ mod tests {
             }
             answer(request)
         });
-        let hub = Hub::start_hosted(
-            upstream,
-            ServerInfo::default(),
-            Host::default(),
-            Kept::default(),
-        )
-        .await
-        .expect("started");
+        let hub = started_as_app(upstream).await;
         let uri = holding_attachment(&hub).await;
 
-        hub.open_session(open_params(), &SnapshotHold::none())
-            .await
-            .expect("opened");
+        open(&hub).await;
         blob_of(embedded_fetch(&hub, &uri, None).await);
         blob_of(embedded_fetch(&hub, &uri, None).await);
         assert_eq!(reads.load(Ordering::Relaxed), 1);
 
-        hub.open_session(open_params(), &SnapshotHold::none())
-            .await
-            .expect("reopened");
+        open(&hub).await;
         blob_of(embedded_fetch(&hub, &uri, None).await);
         assert_eq!(reads.load(Ordering::Relaxed), 2);
     }
@@ -6937,11 +6901,10 @@ mod tests {
     }
 
     fn using(id: &str, updated_at: &str, last_usage: &Value) -> AgentSnapshot {
-        serde_json::from_value(json!({
-            "id": id, "provider": "claude", "cwd": "/w", "createdAt": "2026-09-28T14:00:00Z",
-            "updatedAt": updated_at, "status": "idle", "lastUsage": last_usage,
-        }))
-        .expect("agent")
+        agent_with(
+            id,
+            json!({"updatedAt": updated_at, "lastUsage": last_usage}),
+        )
     }
 
     fn usage_pushes(out: &[Emitted]) -> Vec<SessionUsage> {
@@ -6964,14 +6927,6 @@ mod tests {
         }
     }
 
-    fn watched(id: &str) -> Inner {
-        let mut inner = Inner::default();
-        inner
-            .transcripts
-            .insert(id.into(), Transcript::new(id.into(), None));
-        inner
-    }
-
     const MID_TURN: &str = r#"{"contextWindowMaxTokens":1000000,"contextWindowUsedTokens":124452}"#;
     const IDLE: &str = r#"{"inputTokens":18,"cachedInputTokens":712211,"outputTokens":3487,
         "totalCostUsd":0.905,"contextWindowMaxTokens":1000000,"contextWindowUsedTokens":83769}"#;
@@ -6982,7 +6937,7 @@ mod tests {
 
     #[test]
     fn a_reading_is_kept_across_a_snapshot_with_none() {
-        let mut inner = watched("a1");
+        let mut inner = opened();
         let mut out = Vec::new();
         Hub::upsert(
             &mut inner,
@@ -7013,7 +6968,7 @@ mod tests {
 
     #[test]
     fn an_unchanged_reading_is_not_pushed() {
-        let mut inner = watched("a1");
+        let mut inner = opened();
         Hub::upsert(
             &mut inner,
             using("a1", "2026-09-28T14:02:00Z", &parsed(IDLE)),
@@ -7035,7 +6990,7 @@ mod tests {
 
     #[test]
     fn a_later_snapshot_with_the_same_reading_keeps_its_time() {
-        let mut inner = watched("a1");
+        let mut inner = opened();
         Hub::upsert(
             &mut inner,
             using("a1", "2026-09-28T14:02:00Z", &parsed(IDLE)),
@@ -7062,7 +7017,7 @@ mod tests {
             json!({"contextWindowUsedTokens": 5}),
             json!({"contextWindowUsedTokens": -1, "contextWindowMaxTokens": 10}),
         ] {
-            let mut inner = watched("a1");
+            let mut inner = opened();
             let mut out = Vec::new();
             Hub::upsert(
                 &mut inner,
@@ -7080,7 +7035,7 @@ mod tests {
             json!("garbage"),
             json!({"contextWindowUsedTokens": 83_769.5, "contextWindowMaxTokens": 1_000_000}),
         ] {
-            let mut inner = watched("a1");
+            let mut inner = opened();
             Hub::upsert(
                 &mut inner,
                 using("a1", "2026-09-28T14:01:00Z", &last_usage),
@@ -7092,7 +7047,7 @@ mod tests {
 
     #[test]
     fn a_removed_agent_forgets_its_reading() {
-        let mut inner = watched("a1");
+        let mut inner = opened();
         Hub::upsert(
             &mut inner,
             using("a1", "2026-09-28T14:01:00Z", &parsed(IDLE)),
@@ -7175,6 +7130,10 @@ mod tests {
             }
             _ => vec![json!({"type": "reply", "payload": {"entries": []}})],
         }
+    }
+
+    fn paseo_idle(agents: Vec<Value>) -> impl Fn(&Value) -> Vec<Value> + use<> {
+        paseo(agents, &Reports::default())
     }
 
     fn paseo_agent(id: &str, provider: &str) -> Value {
@@ -7321,14 +7280,7 @@ mod tests {
             Arc::new(std::sync::Mutex::new(vec![usage_report("claude:a", 31.0)]));
         let (upstream, requested) = crate::upstream::fake(paseo(Vec::new(), &reports));
         let hub = Hub::start(upstream, USAGE).await.expect("started");
-        let read = || {
-            requested
-                .lock()
-                .expect("unpoisoned")
-                .iter()
-                .filter(|kind| *kind == USAGE_REPORTS)
-                .count()
-        };
+        let read = || times(&requested, USAGE_REPORTS);
 
         tokio::spawn(Arc::clone(&hub).read_accounts());
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -7376,11 +7328,8 @@ mod tests {
         let mut agent = paseo_agent("a1", "claude");
         agent["status"] = json!(status);
         agent["pendingPermissions"] = pending;
-        let reports: Reports = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (upstream, requested) = crate::upstream::fake(paseo(vec![agent], &reports));
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let (upstream, requested) = crate::upstream::fake(paseo_idle(vec![agent]));
+        let hub = started(upstream).await;
         (hub, requested)
     }
 
@@ -7396,11 +7345,16 @@ mod tests {
     }
 
     fn sent(requested: &std::sync::Mutex<Vec<String>>, kind: &str) -> bool {
+        times(requested, kind) > 0
+    }
+
+    fn times(requested: &std::sync::Mutex<Vec<String>>, kind: &str) -> usize {
         requested
             .lock()
             .expect("unpoisoned")
             .iter()
-            .any(|sent| sent == kind)
+            .filter(|sent| *sent == kind)
+            .count()
     }
 
     /// No fold, so nothing reads where Paseo recorded the message.
@@ -7424,6 +7378,12 @@ mod tests {
         json!({"name": "compact", "description": "Summarise", "argumentHint": "focus on"})
     }
 
+    fn listing_compact() -> Listed {
+        Arc::new(std::sync::Mutex::new(
+            json!({"commands": [compact()], "error": null}),
+        ))
+    }
+
     async fn hub_listing(listed: &Listed) -> (Arc<Hub>, Arc<std::sync::Mutex<Vec<String>>>) {
         hub_listing_for(listed, paseo_agent("a1", "claude")).await
     }
@@ -7441,8 +7401,7 @@ mod tests {
         agent: Value,
         kept: Kept,
     ) -> (Arc<Hub>, Arc<std::sync::Mutex<Vec<String>>>) {
-        let reports: Reports = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let answer = paseo(vec![agent], &reports);
+        let answer = paseo_idle(vec![agent]);
         let listed = Arc::clone(listed);
         let (upstream, requested) = crate::upstream::fake(move |request| {
             match request["type"].as_str().unwrap_or_default() {
@@ -7470,6 +7429,25 @@ mod tests {
         serde_json::from_value(json!({"sessionId": "a1"})).expect("open params")
     }
 
+    async fn open(hub: &Hub) -> Value {
+        hub.open_session(open_params(), &SnapshotHold::none())
+            .await
+            .expect("opened")
+    }
+
+    async fn resumed(hub: &Hub, id: &str) -> Value {
+        hub.resume(ResumeSessionRequest {
+            system_prompt: None,
+            mcp_servers: None,
+            additional_directories: None,
+            session_id: id.to_string(),
+            replay_from: None,
+            config_options: Vec::new(),
+        })
+        .await
+        .expect("resumed")
+    }
+
     #[tokio::test]
     async fn opening_a_session_does_not_log_its_pending_permission_as_arriving_again() {
         let (captured, _guard) = Captured::start();
@@ -7479,9 +7457,7 @@ mod tests {
         )
         .await;
 
-        hub.open_session(open_params(), &SnapshotHold::none())
-            .await
-            .expect("opened");
+        open(&hub).await;
 
         let log = captured.lines();
         let raised = saying(
@@ -7502,21 +7478,8 @@ mod tests {
         ));
         let (hub, _) = hub_listing(&listed).await;
 
-        let opened = hub
-            .open_session(open_params(), &SnapshotHold::none())
-            .await
-            .expect("opened");
-        let resumed = hub
-            .resume(ResumeSessionRequest {
-                system_prompt: None,
-                mcp_servers: None,
-                additional_directories: None,
-                session_id: "a1".to_string(),
-                replay_from: None,
-                config_options: Vec::new(),
-            })
-            .await
-            .expect("resumed");
+        let opened = open(&hub).await;
+        let resumed = resumed(&hub, "a1").await;
 
         let _snapshots = snapshot::settings().bind_to_scope();
         assert_json_snapshot!(commands_in(&opened));
@@ -7524,27 +7487,17 @@ mod tests {
     }
 
     fn listed_requests(requested: &std::sync::Mutex<Vec<String>>) -> usize {
-        requested
-            .lock()
-            .expect("unpoisoned")
-            .iter()
-            .filter(|kind| *kind == "list_commands_request")
-            .count()
+        times(requested, "list_commands_request")
     }
 
     #[tokio::test]
     async fn opening_a_closed_session_lists_nothing_and_returns_the_kept_list() {
-        let listed: Listed = Arc::new(std::sync::Mutex::new(
-            json!({"commands": [compact()], "error": null}),
-        ));
+        let listed = listing_compact();
         let mut closed = paseo_agent("a1", "claude");
         closed["status"] = json!("closed");
         let (hub, requested) = hub_listing_for(&listed, closed).await;
 
-        let opened = hub
-            .open_session(open_params(), &SnapshotHold::none())
-            .await
-            .expect("opened");
+        let opened = open(&hub).await;
         assert_eq!(
             commands_in(&opened),
             Value::Null,
@@ -7560,10 +7513,7 @@ mod tests {
                 ))],
             ),
         );
-        let reopened = hub
-            .open_session(open_params(), &SnapshotHold::none())
-            .await
-            .expect("reopened");
+        let reopened = open(&hub).await;
 
         assert_eq!(commands_in(&reopened)[0]["name"], "review");
         assert_eq!(listed_requests(&requested), 0);
@@ -7571,15 +7521,10 @@ mod tests {
 
     #[tokio::test]
     async fn opening_a_loaded_session_still_lists() {
-        let listed: Listed = Arc::new(std::sync::Mutex::new(
-            json!({"commands": [compact()], "error": null}),
-        ));
+        let listed = listing_compact();
         let (hub, requested) = hub_listing(&listed).await;
 
-        let opened = hub
-            .open_session(open_params(), &SnapshotHold::none())
-            .await
-            .expect("opened");
+        let opened = open(&hub).await;
 
         assert_eq!(commands_in(&opened)[0]["name"], "compact");
         assert_eq!(listed_requests(&requested), 1);
@@ -7587,9 +7532,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_session_carries_the_commands_paseo_lists() {
-        let listed: Listed = Arc::new(std::sync::Mutex::new(
-            json!({"commands": [compact()], "error": null}),
-        ));
+        let listed = listing_compact();
         let (hub, requested) = hub_listing(&listed).await;
 
         let created = hub
@@ -7609,7 +7552,7 @@ mod tests {
         patient: bool,
         create: impl Fn(&Value) -> Vec<Value> + Send + 'static,
     ) -> (Arc<Hub>, Arc<std::sync::Mutex<Vec<Value>>>) {
-        let answer = paseo(Vec::new(), &Arc::new(std::sync::Mutex::new(Vec::new())));
+        let answer = paseo_idle(Vec::new());
         let creates = Arc::new(std::sync::Mutex::new(Vec::new()));
         let kept = Arc::clone(&creates);
         let answering = move |request: &Value| {
@@ -7645,9 +7588,7 @@ mod tests {
         } else {
             crate::upstream::fake(answering)
         };
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
         (hub, creates)
     }
 
@@ -7756,8 +7697,7 @@ mod tests {
     async fn hub_making_worktrees(
         checkout_is_git: bool,
     ) -> (Arc<Hub>, Arc<std::sync::Mutex<Option<Value>>>) {
-        let reports: Reports = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let answer = paseo(Vec::new(), &reports);
+        let answer = paseo_idle(Vec::new());
         let created = Arc::new(std::sync::Mutex::new(None));
         let kept = Arc::clone(&created);
         let (upstream, _) = crate::upstream::fake(move |request| {
@@ -7786,9 +7726,7 @@ mod tests {
                 _ => answer(request),
             }
         });
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
         (hub, created)
     }
 
@@ -7850,8 +7788,7 @@ mod tests {
     }
 
     async fn listed_is_git(git_root: &'static str, path: &str) -> Value {
-        let reports: Reports = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let answer = paseo(Vec::new(), &reports);
+        let answer = paseo_idle(Vec::new());
         let (upstream, _) = crate::upstream::fake(move |request| {
             match request["type"].as_str().unwrap_or_default() {
                 "project.list.request" => vec![json!({"type": "reply", "payload": {
@@ -7869,9 +7806,7 @@ mod tests {
                 _ => answer(request),
             }
         });
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
         let listing = hub
             .list_directory(ListDirectoryRequest::at(path))
             .await
@@ -7881,11 +7816,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_relative_path_is_refused_before_paseo_is_asked() {
-        let answer = paseo(Vec::new(), &Arc::new(std::sync::Mutex::new(Vec::new())));
+        let answer = paseo_idle(Vec::new());
         let (upstream, requested) = crate::upstream::fake(answer);
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
         let before = requested.lock().expect("unpoisoned").len();
 
         let refused = hub
@@ -7912,7 +7845,7 @@ mod tests {
         agents: Vec<Value>,
         refusing: bool,
     ) -> (Arc<Hub>, Arc<std::sync::Mutex<Vec<Value>>>) {
-        let answer = paseo(agents.clone(), &Arc::new(std::sync::Mutex::new(Vec::new())));
+        let answer = paseo_idle(agents.clone());
         let handed_back = Arc::new(std::sync::Mutex::new(Vec::new()));
         let kept = Arc::clone(&handed_back);
         let (upstream, requested) = crate::upstream::fake_delaying(None, move |request| {
@@ -7934,9 +7867,7 @@ mod tests {
                 _ => answer(request),
             }
         });
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
         let cwds: HashSet<&str> = agents
             .iter()
             .filter(|agent| agent.get("archivedAt").is_none())
@@ -8020,7 +7951,7 @@ mod tests {
         agents: Vec<Value>,
         delay: Option<Duration>,
     ) -> (Arc<Hub>, Arc<std::sync::Mutex<Vec<String>>>) {
-        let answer = paseo(agents, &Arc::new(std::sync::Mutex::new(Vec::new())));
+        let answer = paseo_idle(agents);
         let delayed = delay.map(|delay| ("checkout_status_request", delay));
         let (upstream, requested) = crate::upstream::fake_delaying(delayed, move |request| {
             match request["type"].as_str().unwrap_or_default() {
@@ -8031,19 +7962,12 @@ mod tests {
                 _ => answer(request),
             }
         });
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
         (hub, requested)
     }
 
     fn checkout_reads(requested: &std::sync::Mutex<Vec<String>>) -> usize {
-        requested
-            .lock()
-            .expect("unpoisoned")
-            .iter()
-            .filter(|kind| *kind == "checkout_status_request")
-            .count()
+        times(requested, "checkout_status_request")
     }
 
     async fn settled_checkout_reads(requested: &std::sync::Mutex<Vec<String>>, expected: usize) {
@@ -8061,10 +7985,7 @@ mod tests {
         recall: &Arc<Recall>,
         answering: bool,
     ) -> (Arc<Hub>, Arc<std::sync::Mutex<Vec<String>>>) {
-        let answer = paseo(
-            vec![paseo_agent("a1", "claude")],
-            &Arc::new(std::sync::Mutex::new(Vec::new())),
-        );
+        let answer = paseo_idle(vec![paseo_agent("a1", "claude")]);
         let (upstream, requested) = crate::upstream::fake_delaying(None, move |request| {
             match request["type"].as_str().unwrap_or_default() {
                 "checkout_status_request" | "fetch_agent_timeline_request" if !answering => {
@@ -8163,16 +8084,7 @@ mod tests {
         let (hub, requested) = hub_reading_checkouts(vec![paseo_agent("a1", "claude")]).await;
         settled_checkout_reads(&requested, 1).await;
 
-        hub.resume(ResumeSessionRequest {
-            system_prompt: None,
-            mcp_servers: None,
-            additional_directories: None,
-            session_id: "a1".to_string(),
-            replay_from: None,
-            config_options: Vec::new(),
-        })
-        .await
-        .expect("resumed");
+        resumed(&hub, "a1").await;
 
         assert_eq!(checkout_reads(&requested), 1);
     }
@@ -8184,8 +8096,7 @@ mod tests {
             paseo_agent("a2", "claude"),
         ])
         .await;
-        let (pushes, inbox) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(Arc::clone(&hub).pump(inbox));
+        let pushes = pumped(&hub);
 
         let mut renamed = paseo_agent("a1", "claude");
         renamed["title"] = json!("renamed");
@@ -8195,16 +8106,7 @@ mod tests {
         while checkout_reads(&requested) == 0 {
             tokio::task::yield_now().await;
         }
-        hub.resume(ResumeSessionRequest {
-            system_prompt: None,
-            mcp_servers: None,
-            additional_directories: None,
-            session_id: "a2".to_string(),
-            replay_from: None,
-            config_options: Vec::new(),
-        })
-        .await
-        .expect("resumed");
+        resumed(&hub, "a2").await;
 
         let inner = hub.inner.lock().await;
         assert_eq!(branch_of(&inner.summaries["a2"]), Some("main".to_string()));
@@ -8237,24 +8139,12 @@ mod tests {
 
     #[tokio::test]
     async fn resuming_an_archived_session_carries_the_commands_paseo_lists() {
-        let listed: Listed = Arc::new(std::sync::Mutex::new(
-            json!({"commands": [compact()], "error": null}),
-        ));
+        let listed = listing_compact();
         let mut archived = paseo_agent("a1", "claude");
         archived["archivedAt"] = json!("2026-10-11T12:00:00Z");
         let (hub, requested) = hub_listing_for(&listed, archived).await;
 
-        let resumed = hub
-            .resume(ResumeSessionRequest {
-                system_prompt: None,
-                mcp_servers: None,
-                additional_directories: None,
-                session_id: "a1".to_string(),
-                replay_from: None,
-                config_options: Vec::new(),
-            })
-            .await
-            .expect("resumed");
+        let resumed = resumed(&hub, "a1").await;
 
         assert!(sent(&requested, "refresh_agent_request"));
         assert_eq!(commands_in(&resumed)[0]["name"], "compact");
@@ -8273,29 +8163,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_preview_lists_the_commands_a_session_of_the_provider_listed() {
-        let listed: Listed = Arc::new(std::sync::Mutex::new(
-            json!({"commands": [compact()], "error": null}),
-        ));
+        let listed = listing_compact();
         let (hub, _) = hub_listing(&listed).await;
         assert_eq!(previewed_commands(&hub).await, Value::Null);
 
-        hub.open_session(open_params(), &SnapshotHold::none())
-            .await
-            .expect("opened");
+        open(&hub).await;
 
         assert_eq!(previewed_commands(&hub).await[0]["name"], "compact");
     }
 
     #[tokio::test]
     async fn a_preview_naming_a_session_answers_its_current_set() {
-        let listed: Listed = Arc::new(std::sync::Mutex::new(
-            json!({"commands": [compact()], "error": null}),
-        ));
+        let listed = listing_compact();
         let (hub, _) = hub_listing(&listed).await;
-        let opened = hub
-            .open_session(open_params(), &SnapshotHold::none())
-            .await
-            .expect("opened");
+        let opened = open(&hub).await;
 
         let current = hub
             .current_options(&open_params().session_id)
@@ -8313,19 +8194,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_listing_leaves_the_previews_commands() {
-        let listed: Listed = Arc::new(std::sync::Mutex::new(
-            json!({"commands": [compact()], "error": null}),
-        ));
+        let listed = listing_compact();
         let (hub, _) = hub_listing(&listed).await;
-        hub.open_session(open_params(), &SnapshotHold::none())
-            .await
-            .expect("opened");
+        open(&hub).await;
         *listed.lock().expect("unpoisoned") =
             json!({"commands": [], "error": "agent is not loaded"});
 
-        hub.open_session(open_params(), &SnapshotHold::none())
-            .await
-            .expect("opened again");
+        open(&hub).await;
 
         assert_eq!(previewed_commands(&hub).await[0]["name"], "compact");
     }
@@ -8333,9 +8208,7 @@ mod tests {
     #[tokio::test]
     async fn a_kept_translator_lists_the_commands_after_reopening() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let listed: Listed = Arc::new(std::sync::Mutex::new(
-            json!({"commands": [compact()], "error": null}),
-        ));
+        let listed = listing_compact();
         {
             let (hub, _) = hub_listing_kept(
                 &listed,
@@ -8343,9 +8216,7 @@ mod tests {
                 Kept::open(dir.path().to_path_buf()),
             )
             .await;
-            hub.open_session(open_params(), &SnapshotHold::none())
-                .await
-                .expect("opened");
+            open(&hub).await;
         }
 
         let (reopened, _) = hub_listing_kept(
@@ -8365,10 +8236,7 @@ mod tests {
         ));
         let (hub, _) = hub_listing(&listed).await;
 
-        let opened = hub
-            .open_session(open_params(), &SnapshotHold::none())
-            .await
-            .expect("opened");
+        let opened = open(&hub).await;
 
         assert_eq!(
             commands_in(&opened),
@@ -8411,14 +8279,7 @@ mod tests {
     const SILENCE: Duration = Duration::from_millis(100);
 
     async fn listed_times(requested: &std::sync::Mutex<Vec<String>>, lists: usize) {
-        let counted = || {
-            requested
-                .lock()
-                .expect("unpoisoned")
-                .iter()
-                .filter(|kind| *kind == "list_commands_request")
-                .count()
-        };
+        let counted = || times(requested, "list_commands_request");
         tokio::time::timeout(Duration::from_secs(2), async {
             while counted() < lists {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -8430,16 +8291,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_turn_end_announces_commands_only_when_the_list_changed() {
-        let listed: Listed = Arc::new(std::sync::Mutex::new(
-            json!({"commands": [compact()], "error": null}),
-        ));
+        let listed = listing_compact();
         let (hub, requested) = hub_listing(&listed).await;
-        let (pushes, inbox) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(Arc::clone(&hub).pump(inbox));
+        let pushes = pumped(&hub);
         let mut events = hub.events.subscribe();
-        hub.open_session(open_params(), &SnapshotHold::none())
-            .await
-            .expect("opened");
+        open(&hub).await;
         drained(&mut events);
 
         end_a_turn(&pushes, "t1");
@@ -8485,8 +8341,7 @@ mod tests {
     #[tokio::test]
     async fn a_replaced_timeline_tells_clients_to_reread() {
         let (hub, _) = hub_with_agent("idle", json!([])).await;
-        let (pushes, inbox) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(Arc::clone(&hub).pump(inbox));
+        let pushes = pumped(&hub);
         let mut events = hub.events.subscribe();
 
         pushes
@@ -8502,8 +8357,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_replacement_during_an_open_fetches_the_history_again() {
-        let reports: Reports = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let answer = paseo(vec![paseo_agent("a1", "claude")], &reports);
+        let answer = paseo_idle(vec![paseo_agent("a1", "claude")]);
         let replaced = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fetched = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (now_replaced, now_fetched) = (Arc::clone(&replaced), Arc::clone(&fetched));
@@ -8523,11 +8377,8 @@ mod tests {
             }
             answer(request)
         });
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
-        let (pushes, inbox) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(Arc::clone(&hub).pump(inbox));
+        let hub = started(upstream).await;
+        let pushes = pumped(&hub);
         let opening = tokio::spawn({
             let hub = Arc::clone(&hub);
             async move { transcript(&hub).await }
@@ -8547,16 +8398,7 @@ mod tests {
             .expect("pump alive");
 
         let entries = opening.await.expect("joined");
-        let texts: Vec<String> = entries
-            .iter()
-            .filter_map(|entry| match &entry.body {
-                EntryBody::UserMessage(message) => serde_json::to_value(&message.content)
-                    .ok()
-                    .and_then(|content| content[0]["text"].as_str().map(str::to_string)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(texts, ["after"]);
+        assert_eq!(user_texts(&entries), ["after"]);
     }
 
     /// Paseo's page of `epoch`: one user message per `(text, seq)`.
@@ -8605,8 +8447,7 @@ mod tests {
         Arc<std::sync::atomic::AtomicBool>,
         Arc<AtomicU64>,
     ) {
-        let reports: Reports = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let answer = paseo(vec![paseo_agent("a1", "claude")], &reports);
+        let answer = paseo_idle(vec![paseo_agent("a1", "claude")]);
         let reloaded = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fetches = Arc::new(AtomicU64::new(0));
         let (now_reloaded, counter) = (Arc::clone(&reloaded), Arc::clone(&fetches));
@@ -8621,11 +8462,8 @@ mod tests {
             }
             answer(request)
         });
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
-        let (pushes, inbox) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(Arc::clone(&hub).pump(inbox));
+        let hub = started(upstream).await;
+        let pushes = pumped(&hub);
         (hub, pushes, reloaded, fetches)
     }
 
@@ -8688,22 +8526,15 @@ mod tests {
 
     #[tokio::test]
     async fn an_open_that_changes_the_list_tells_the_clients_already_holding_the_session() {
-        let listed: Listed = Arc::new(std::sync::Mutex::new(
-            json!({"commands": [compact()], "error": null}),
-        ));
+        let listed = listing_compact();
         let (hub, _) = hub_listing(&listed).await;
         let mut events = hub.events.subscribe();
-        hub.open_session(open_params(), &SnapshotHold::none())
-            .await
-            .expect("opened");
+        open(&hub).await;
         drained(&mut events);
 
         *listed.lock().expect("unpoisoned") = json!({"commands": [
             {"name": "review", "description": "Review", "argumentHint": ""}], "error": null});
-        let reopened = hub
-            .open_session(open_params(), &SnapshotHold::none())
-            .await
-            .expect("reopened");
+        let reopened = open(&hub).await;
 
         assert_eq!(commands_in(&reopened)[0]["name"], "review");
         let changed = commands_changed(&mut events, HEARD)
@@ -8714,14 +8545,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_listing_older_than_the_one_kept_is_dropped() {
-        let listed: Listed = Arc::new(std::sync::Mutex::new(
-            json!({"commands": [compact()], "error": null}),
-        ));
+        let listed = listing_compact();
         let (hub, _) = hub_listing(&listed).await;
         let mut events = hub.events.subscribe();
-        hub.open_session(open_params(), &SnapshotHold::none())
-            .await
-            .expect("opened");
+        open(&hub).await;
         drained(&mut events);
         let newer = vec![v2::AvailableCommand::Command(v2::Command::new(
             "review", "Review",
@@ -8741,9 +8568,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_steer_with_no_turn_running_is_a_prompt() {
-        let reports: Reports = Arc::new(std::sync::Mutex::new(Vec::new()));
         let behaviors = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let answer = paseo(vec![paseo_agent("a1", "claude")], &reports);
+        let answer = paseo_idle(vec![paseo_agent("a1", "claude")]);
         let (upstream, _) = crate::upstream::fake({
             let behaviors = Arc::clone(&behaviors);
             move |request| {
@@ -8754,9 +8580,7 @@ mod tests {
                 answer(request)
             }
         });
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
 
         assert_ne!(message_id_of(hub.steer(steer_params()).await), "");
 
@@ -8770,8 +8594,7 @@ mod tests {
             paseo_agent("a2", "claude"),
         ]));
         let fetches = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let reports: Reports = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let answer = paseo(Vec::new(), &reports);
+        let answer = paseo_idle(Vec::new());
         let (listing, fetching) = (Arc::clone(&agents), Arc::clone(&fetches));
         let (upstream, _) = crate::upstream::fake(move |request| {
             if request["type"] != "fetch_agents_request" {
@@ -8787,9 +8610,7 @@ mod tests {
                 "pageInfo": {"hasMore": false},
             }})]
         });
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
         let mut events = hub.events.subscribe();
         agents
             .lock()
@@ -8835,14 +8656,9 @@ mod tests {
     async fn listing_by_cwd_returns_only_the_sessions_working_there() {
         let mut elsewhere = paseo_agent("a2", "claude");
         elsewhere["cwd"] = json!("/work/other");
-        let reports: Reports = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (upstream, _) = crate::upstream::fake(paseo(
-            vec![paseo_agent("a1", "claude"), elsewhere],
-            &reports,
-        ));
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let (upstream, _) =
+            crate::upstream::fake(paseo_idle(vec![paseo_agent("a1", "claude"), elsewhere]));
+        let hub = started(upstream).await;
 
         let listed = hub
             .list_sessions(ListSessionsRequest::new().cwd(PathBuf::from("/tmp")))
@@ -8869,17 +8685,14 @@ mod tests {
     async fn hub_whose_upstream_fails(kind: &'static str) -> Arc<Hub> {
         let mut agent = paseo_agent("a1", "claude");
         agent["status"] = json!("running");
-        let reports: Reports = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let answer = paseo(vec![agent], &reports);
+        let answer = paseo_idle(vec![agent]);
         let (upstream, _) = crate::upstream::fake(move |request| {
             if request["type"] == kind {
                 return vec![json!({"type": "rpc_error", "payload": {"error": "agent gone"}})];
             }
             answer(request)
         });
-        Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started")
+        started(upstream).await
     }
 
     #[tokio::test]
@@ -8906,8 +8719,7 @@ mod tests {
     }
 
     async fn row_after_seed(subagents_reply: Value, agents: Vec<Value>) -> Vec<SessionInfo> {
-        let reports: Reports = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let answer = paseo(agents, &reports);
+        let answer = paseo_idle(agents);
         let (upstream, _) = crate::upstream::fake(move |request| {
             if request["type"] == "agent.provider_subagents.list.request" {
                 let mut reply = subagents_reply.clone();
@@ -8931,12 +8743,11 @@ mod tests {
     /// Paseo loads the parent to answer, so asking for a closed agent would resume it.
     #[tokio::test]
     async fn a_closed_or_errored_agent_is_not_seeded() {
-        let reports: Reports = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut closed = paseo_agent("c1", "claude");
         closed["status"] = json!("closed");
         let mut errored = paseo_agent("e1", "claude");
         errored["status"] = json!("error");
-        let answer = paseo(vec![closed, errored, paseo_agent("a1", "claude")], &reports);
+        let answer = paseo_idle(vec![closed, errored, paseo_agent("a1", "claude")]);
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = Arc::clone(&asked);
         let (upstream, _) = crate::upstream::fake(move |request| {
@@ -8947,9 +8758,7 @@ mod tests {
             }
             answer(request)
         });
-        Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        started(upstream).await;
 
         assert_eq!(*asked.lock().expect("unpoisoned"), [json!("a1")]);
     }
@@ -8993,8 +8802,7 @@ mod tests {
         };
         let mut busy = paseo_agent("a1", "claude");
         busy["status"] = json!("running");
-        let reports: Reports = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let answer = paseo(vec![busy], &reports);
+        let answer = paseo_idle(vec![busy]);
         let subagents = json!([running("a1"), running("ghost")]);
         let (upstream, _) = crate::upstream::fake(move |request| {
             if request["type"] == "agent.provider_subagents.list.request" {
@@ -9005,9 +8813,7 @@ mod tests {
             answer(request)
         });
 
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
 
         let inner = hub.inner.lock().await;
         assert!(inner.subagents.contains_key("a1"));
@@ -9017,8 +8823,7 @@ mod tests {
     #[tokio::test]
     async fn marking_read_clears_paseo_attention() {
         let cleared = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let reports: Reports = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let answer = paseo(vec![paseo_agent("a1", "claude")], &reports);
+        let answer = paseo_idle(vec![paseo_agent("a1", "claude")]);
         let seen = Arc::clone(&cleared);
         let (upstream, _) = crate::upstream::fake(move |request| {
             if request["type"] == "clear_agent_attention" {
@@ -9026,9 +8831,7 @@ mod tests {
             }
             answer(request)
         });
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
 
         let answered = hub
             .mark_read(MarkReadRequest {
@@ -9161,8 +8964,7 @@ mod tests {
     }
 
     async fn opened_hub_among(agents: Vec<Value>, echo: bool) -> Arc<Hub> {
-        let reports: Reports = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let answer = paseo(agents, &reports);
+        let answer = paseo_idle(agents);
         let (push, pushes) = tokio::sync::mpsc::unbounded_channel();
         let (upstream, _) = crate::upstream::fake(move |request| {
             if echo && request["type"] == "send_agent_message_request" {
@@ -9176,19 +8978,9 @@ mod tests {
             }
             answer(request)
         });
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
         tokio::spawn(Arc::clone(&hub).pump(pushes));
-        hub.open_session(
-            OpenSessionRequest {
-                session_id: "a1".into(),
-                limit: None,
-            },
-            &SnapshotHold::none(),
-        )
-        .await
-        .expect("opened");
+        open(&hub).await;
         hub
     }
 
@@ -9218,10 +9010,9 @@ mod tests {
         others: Vec<Value>,
         on_steer: fn(&Value) -> Vec<Value>,
     ) -> Arc<Hub> {
-        let reports: Reports = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut agent = paseo_agent("a1", "claude");
         agent["status"] = json!("running");
-        let answer = paseo([vec![agent], others].concat(), &reports);
+        let answer = paseo_idle([vec![agent], others].concat());
         let (push, pushes) = tokio::sync::mpsc::unbounded_channel();
         let first = push.clone();
         let (upstream, _) = crate::upstream::fake(move |request| {
@@ -9232,19 +9023,9 @@ mod tests {
             }
             answer(request)
         });
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
         tokio::spawn(Arc::clone(&hub).pump(pushes));
-        hub.open_session(
-            OpenSessionRequest {
-                session_id: "a1".into(),
-                limit: None,
-            },
-            &SnapshotHold::none(),
-        )
-        .await
-        .expect("opened");
+        open(&hub).await;
         let _ = first.send(user_message("t1", "go", &json!("theirs")));
         hub
     }
@@ -9259,20 +9040,9 @@ mod tests {
         ] {
             let mut agent = paseo_agent("a1", "claude");
             agent["status"] = json!(of_paseo);
-            let (upstream, _) = crate::upstream::fake(paseo(vec![agent], &Reports::default()));
-            let hub = Hub::start(upstream, ServerInfo::default())
-                .await
-                .expect("started");
-            let opened = hub
-                .open_session(
-                    OpenSessionRequest {
-                        session_id: "a1".into(),
-                        limit: None,
-                    },
-                    &SnapshotHold::none(),
-                )
-                .await
-                .expect("opened");
+            let (upstream, _) = crate::upstream::fake(paseo_idle(vec![agent]));
+            let hub = started(upstream).await;
+            let opened = open(&hub).await;
             assert_eq!(opened["state"], status);
         }
     }
@@ -9285,16 +9055,7 @@ mod tests {
     }
 
     async fn transcript(hub: &Hub) -> Vec<uniji_protocol::entry::TranscriptEntry> {
-        let opened = hub
-            .open_session(
-                OpenSessionRequest {
-                    session_id: "a1".into(),
-                    limit: None,
-                },
-                &SnapshotHold::none(),
-            )
-            .await
-            .expect("opened");
+        let opened = open(hub).await;
         serde_json::from_value::<OpenSessionResponse>(opened)
             .expect("an opened session")
             .transcript
@@ -9365,16 +9126,7 @@ mod tests {
     }
 
     async fn user_message_ids(hub: &Hub) -> Vec<String> {
-        let opened = hub
-            .open_session(
-                OpenSessionRequest {
-                    session_id: "a1".into(),
-                    limit: None,
-                },
-                &SnapshotHold::none(),
-            )
-            .await
-            .expect("opened");
+        let opened = open(hub).await;
         serde_json::from_value::<OpenSessionResponse>(opened)
             .expect("an opened session")
             .transcript
@@ -9402,16 +9154,7 @@ mod tests {
 
     /// Each prompt's sending session, `None` for a person's.
     async fn prompt_senders(hub: &Hub) -> Vec<Option<String>> {
-        let opened = hub
-            .open_session(
-                OpenSessionRequest {
-                    session_id: "a1".into(),
-                    limit: None,
-                },
-                &SnapshotHold::none(),
-            )
-            .await
-            .expect("opened");
+        let opened = open(hub).await;
         serde_json::from_value::<OpenSessionResponse>(opened)
             .expect("an opened session")
             .transcript
@@ -9487,8 +9230,7 @@ mod tests {
 
     /// A translator keeping under `dir`, whose Paseo's timeline for `a1` is `history`.
     async fn kept_hub(dir: &Path, history: Vec<Value>, failing: Option<&'static str>) -> Arc<Hub> {
-        let reports: Reports = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let answer = paseo(vec![paseo_agent("a1", "claude")], &reports);
+        let answer = paseo_idle(vec![paseo_agent("a1", "claude")]);
         let (upstream, _) = crate::upstream::fake(move |request| {
             if failing.is_some_and(|kind| request["type"] == kind) {
                 return vec![json!({"type": "rpc_error", "payload": {"error": "agent gone"}})];
@@ -9644,17 +9386,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_prompt_whose_reply_is_lost_keeps_its_attachments() {
-        let reports: Reports = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let answer = paseo(vec![paseo_agent("a1", "claude")], &reports);
+        let answer = paseo_idle(vec![paseo_agent("a1", "claude")]);
         let (upstream, _) = crate::upstream::fake(move |request| {
             if request["type"] == "send_agent_message_request" {
                 return Vec::new();
             }
             answer(request)
         });
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
         hub.inner.lock().await.kept.keep_upload(
             "a1",
             "u1".into(),
@@ -9683,11 +9422,10 @@ mod tests {
         reply: Option<&str>,
         delay: Option<Duration>,
     ) -> (Arc<Hub>, Sent) {
-        let reports: Reports = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut agent = paseo_agent("a1", "claude");
         agent["status"] = json!(status);
         agent["capabilities"] = capabilities;
-        let answer = paseo(vec![agent], &reports);
+        let answer = paseo_idle(vec![agent]);
         let reply: Option<Value> = reply.map(|reply| serde_json::from_str(reply).expect("JSON"));
         let sent: Sent = Arc::default();
         let log = Arc::clone(&sent);
@@ -9702,9 +9440,7 @@ mod tests {
             }
             answer(request)
         });
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
         (hub, sent)
     }
 
@@ -9892,8 +9628,7 @@ mod tests {
     async fn a_replacement_after_our_own_rewind_pushes_again_harmlessly() {
         let caps = json!({"supportsRewindConversation": true});
         let (hub, _) = rewind_hub("idle", caps, REWOUND).await;
-        let (pushes, inbox) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(Arc::clone(&hub).pump(inbox));
+        let pushes = pumped(&hub);
         let mut events = hub.events.subscribe();
         hub.rewind(rewind_to_m1(RewindMode::Conversation))
             .await
@@ -9966,12 +9701,11 @@ mod tests {
     }
 
     async fn fork_hub_over(info: ServerInfo, context: Value, timeline: Value) -> (Arc<Hub>, Sent) {
-        let reports: Reports = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut agent = paseo_agent("a1", "claude");
         agent["workspaceId"] = json!("w1");
         agent["model"] = json!("opus");
         agent["currentModeId"] = json!("plan");
-        let answer = paseo(vec![agent], &reports);
+        let answer = paseo_idle(vec![agent]);
         let sent: Sent = Arc::default();
         let log = Arc::clone(&sent);
         let (upstream, _) = crate::upstream::fake(move |request| {
@@ -10418,9 +10152,7 @@ mod tests {
             }
             crate::fixtures::paseo_listing_one_agent(request)
         });
-        let hub = Hub::start(upstream, ServerInfo::default())
-            .await
-            .expect("started");
+        let hub = started(upstream).await;
         let title = |title: &str| SetSessionTitleRequest::new("a1", title);
 
         hub.rename(title("Mine")).await.expect("renamed");
@@ -10442,6 +10174,7 @@ mod file_link_tests {
     use uniji_server::file_links::host_media_id;
 
     use super::*;
+    use crate::fixtures::pumped;
 
     const ROOT: &str = "/w/proj";
     /// What the fake explorer refuses as Paseo refuses a file over `maxBytes`.
@@ -10465,6 +10198,14 @@ mod file_link_tests {
         files: Vec<(String, Vec<u8>)>,
     ) -> (Arc<Hub>, Arc<std::sync::Mutex<Vec<Value>>>) {
         paseo_over(host, root, files, Vec::new(), None).await
+    }
+
+    async fn hub_on_disk(root: &Path) -> (Arc<Hub>, Arc<std::sync::Mutex<Vec<Value>>>) {
+        let host = Host {
+            files: HostFiles::OnThisDisk,
+            ..Host::default()
+        };
+        hub_over(host, root.to_string_lossy().into_owned(), Vec::new()).await
     }
 
     /// [`hub_over`], whose timeline for every agent is `timeline`, answered after `delay`.
@@ -10556,8 +10297,7 @@ mod file_link_tests {
     /// Plays a turn whose reply is `text`, and returns what it emitted up to its end.
     async fn reply(hub: &Arc<Hub>, text: &str) -> Vec<Event> {
         let mut events = hub.events.subscribe();
-        let (pushes, inbox) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(Arc::clone(hub).pump(inbox));
+        let pushes = pumped(hub);
         for event in [
             json!({"type": "timeline", "turnId": "t1",
                 "item": {"type": "assistant_message", "text": text}}),
@@ -10801,11 +10541,7 @@ mod file_link_tests {
         std::fs::write(root.join("docs/index.md"), "# Docs\n").expect("written");
         std::fs::write(root.join("index.md"), "# Root\n").expect("written");
         std::os::unix::fs::symlink(root.join("docs/chapter"), root.join("alias")).expect("linked");
-        let host = Host {
-            files: HostFiles::OnThisDisk,
-            ..Host::default()
-        };
-        let (hub, _) = hub_over(host, root.to_string_lossy().into_owned(), Vec::new()).await;
+        let (hub, _) = hub_on_disk(&root).await;
         open_in(&hub, &root.to_string_lossy()).await;
 
         reply(&hub, "See `alias/../index.md`.").await;
@@ -10827,11 +10563,7 @@ mod file_link_tests {
         let root = dir.path().canonicalize().expect("canonical");
         let shot = root.join("shot.png");
         std::fs::write(&shot, png()).expect("written");
-        let host = Host {
-            files: HostFiles::OnThisDisk,
-            ..Host::default()
-        };
-        let (hub, _) = hub_over(host, root.to_string_lossy().into_owned(), Vec::new()).await;
+        let (hub, _) = hub_on_disk(&root).await;
         open_in(&hub, &root.to_string_lossy()).await;
         reply(&hub, "See `shot.png`.").await;
         let media = media_uri(&host_media_id(&shot));
@@ -10866,8 +10598,7 @@ mod file_link_tests {
         .await;
         open_in(&hub, ROOT).await;
         let mut events = hub.events.subscribe();
-        let (pushes, inbox) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(Arc::clone(&hub).pump(inbox));
+        let pushes = pumped(&hub);
         for event in [
             json!({"type": "timeline", "turnId": "t1",
                 "item": {"type": "assistant_message", "text": "See `notes.md`."}}),
@@ -10950,8 +10681,7 @@ mod file_link_tests {
             .await
             .agents
             .insert("a1".into(), agent_in(ROOT));
-        let (pushes, inbox) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(Arc::clone(&hub).pump(inbox));
+        let pushes = pumped(&hub);
         let opening = tokio::spawn({
             let hub = Arc::clone(&hub);
             async move { hub.seed_known("a1").await }
@@ -11043,11 +10773,7 @@ mod file_link_tests {
         big_png.resize(over, 0);
         std::fs::write(root.join("big.png"), &big_png).expect("written");
         std::fs::write(root.join("big.log"), vec![b'a'; over]).expect("written");
-        let host = Host {
-            files: HostFiles::OnThisDisk,
-            ..Host::default()
-        };
-        let (hub, _) = hub_over(host, root.to_string_lossy().into_owned(), Vec::new()).await;
+        let (hub, _) = hub_on_disk(&root).await;
 
         let media = fetched(&hub, &file_uri(&root.join("big.png")), None).await;
         let text = fetched(&hub, &file_uri(&root.join("big.log")), None).await;
@@ -11089,11 +10815,7 @@ mod file_link_tests {
         std::fs::write(root.join("src/main.rs"), "fn main() {}\n").expect("file");
         std::fs::write(root.join("clip.pdf"), b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n").expect("file");
         let outside = tempfile::NamedTempFile::new().expect("outside");
-        let host = Host {
-            files: HostFiles::OnThisDisk,
-            ..Host::default()
-        };
-        let (hub, reads) = hub_over(host, root.display().to_string(), Vec::new()).await;
+        let (hub, reads) = hub_on_disk(&root).await;
         let cwd = root.join("src");
         open_in(&hub, &cwd.display().to_string()).await;
 

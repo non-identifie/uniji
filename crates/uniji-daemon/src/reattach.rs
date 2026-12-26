@@ -35,6 +35,30 @@ pub struct Reattached {
     pub retiring: Vec<(String, u64)>,
 }
 
+impl Reattached {
+    fn merge(&mut self, other: Self) {
+        let Self {
+            adopted,
+            stopped,
+            removed,
+            bound,
+            handed,
+            waiting,
+            retiring,
+        } = other;
+        self.adopted.extend(adopted);
+        self.stopped.extend(stopped);
+        self.removed.extend(removed);
+        self.bound.extend(bound);
+        self.handed.extend(handed);
+        self.waiting.extend(waiting);
+        self.retiring.extend(retiring);
+    }
+}
+
+/// An adapter's name, one of its hosts, and the restored sessions whose turn that host runs.
+type Chosen = (String, Answered, Vec<String>);
+
 struct Answered {
     socket: PathBuf,
     stream: UnixStream,
@@ -102,7 +126,7 @@ pub(crate) async fn reattach(
 
     let chosen = newest_per_adapter(state, by_adapter, &unsettled, &mut report).await;
 
-    let (mut deferred, mut left_running, cut_off) =
+    let (mut deferred, left_running, cut_off) =
         sort_unsettled(state, &chosen, &waiting, unsettled).await;
     settle_restored(state, cut_off).await;
 
@@ -114,7 +138,42 @@ pub(crate) async fn reattach(
         crate::drain::wait_out(state, socket, theirs);
     }
 
-    for (name, newest, turns) in chosen {
+    let mut by_name: HashMap<String, Vec<Chosen>> = HashMap::new();
+    for host in chosen {
+        by_name.entry(host.0.clone()).or_default().push(host);
+    }
+    // Side by side, so agents that never finished starting cost one wait between them.
+    let taken = join_all(
+        by_name
+            .into_values()
+            .map(|hosts| take_back(state, hosts, deferred.clone(), left_running.clone())),
+    )
+    .await;
+    for theirs in taken {
+        report.merge(theirs);
+    }
+
+    abandon_unbound_tasks(state, &report.bound).await;
+
+    report.adopted.sort();
+    report.bound.sort();
+    report.handed.sort();
+    report.stopped.sort();
+    report.removed.sort();
+    report.retiring.sort();
+    report
+}
+
+/// Adopts one adapter's hosts in the order given, stopping each that cannot be.
+/// `deferred` and `left_running` hold every adapter's sessions; only its own are read.
+async fn take_back(
+    state: &Arc<SharedState>,
+    hosts: Vec<Chosen>,
+    mut deferred: Unsettled,
+    mut left_running: Unsettled,
+) -> Reattached {
+    let mut report = Reattached::default();
+    for (name, newest, turns) in hosts {
         let turns: Vec<String> = turns
             .into_iter()
             .filter(|session_id| deferred.contains_key(session_id))
@@ -128,8 +187,9 @@ pub(crate) async fn reattach(
         let generation = attached.generation;
         let held = sessions_to_bind(state, &name, &attached, retiring, &left_running).await;
         let run_socket = socket.clone();
+        let floor = attached.acked;
         let run = move |ctx| {
-            Box::pin(crate::acp::run_attached(ctx, stream, run_socket))
+            Box::pin(crate::acp::run_attached(ctx, stream, run_socket, floor))
                 as BoxFuture<'static, anyhow::Result<()>>
         };
         let inherited = Inherited::of(state, &name, &attached).await;
@@ -162,7 +222,7 @@ pub(crate) async fn reattach(
                         };
                         state.push.restored(session_id, waiting);
                     }
-                    resume_host(state, &name, &socket).await;
+                    resume_host(state, &name, &socket, floor).await;
                     report.handed.extend(turns);
                     if retiring {
                         retire(state, &name, generation, socket).await;
@@ -188,15 +248,6 @@ pub(crate) async fn reattach(
             }
         }
     }
-
-    abandon_unbound_tasks(state, &report.bound).await;
-
-    report.adopted.sort();
-    report.bound.sort();
-    report.handed.sort();
-    report.stopped.sort();
-    report.removed.sort();
-    report.retiring.sort();
     report
 }
 
@@ -265,6 +316,9 @@ async fn sort_hosts(
                 remove_host_files(&socket);
                 report.removed.push(socket);
             }
+            Err(Unreachable::CannotConnect(why)) => {
+                tracing::warn!(socket = %socket.display(), %why, "leaving an adapter host this daemon cannot connect to");
+            }
             Err(Unreachable::NoAnswer(why)) => {
                 tracing::warn!(socket = %socket.display(), %why, "stopping an adapter host that does not answer");
                 stop(&socket, report);
@@ -319,7 +373,7 @@ async fn newest_per_adapter(
     by_adapter: HashMap<String, Vec<Answered>>,
     unsettled: &Unsettled,
     report: &mut Reattached,
-) -> Vec<(String, Answered, Vec<String>)> {
+) -> Vec<Chosen> {
     let mut chosen = Vec::new();
     for (name, mut hosts) in by_adapter {
         hosts.sort_by_key(|host| std::cmp::Reverse(host.attached.generation));
@@ -362,7 +416,7 @@ async fn newest_per_adapter(
 /// missed its acknowledgement.
 async fn sort_unsettled(
     state: &SharedState,
-    chosen: &[(String, Answered, Vec<String>)],
+    chosen: &[Chosen],
     waiting: &[(PathBuf, Vec<String>)],
     unsettled: Unsettled,
 ) -> (Unsettled, Unsettled, Unsettled) {
@@ -386,10 +440,7 @@ async fn sort_unsettled(
 
 /// The restored sessions held by a host the daemon adopts, whose background
 /// work outlives the restart with it; a retiring host keeps it until it ends.
-async fn sessions_kept_by_their_host(
-    state: &SharedState,
-    chosen: &[(String, Answered, Vec<String>)],
-) -> HashSet<String> {
+async fn sessions_kept_by_their_host(state: &SharedState, chosen: &[Chosen]) -> HashSet<String> {
     let mut kept = HashSet::new();
     for (name, host, _) in chosen {
         kept.extend(sessions_holding(state, name, &host.attached.sessions).await);
@@ -451,9 +502,9 @@ async fn retire(state: &Arc<SharedState>, adapter: &str, generation: u64, socket
     crate::drain::retire(state, adapter.to_owned(), generation, socket);
 }
 
-async fn resume_host(state: &Arc<SharedState>, adapter: &str, socket: &Path) {
+async fn resume_host(state: &Arc<SharedState>, adapter: &str, socket: &Path, floor: u64) {
     if let Some(cmd_tx) = crate::adapter::running_sender(state, adapter).await {
-        let acked = uniji_adapter_host::host_ack::read_ack(socket);
+        let acked = uniji_adapter_host::host_ack::resume_point(socket, floor);
         let _ = cmd_tx.send(crate::state::DaemonCommand::ResumeHost { acked });
     }
 }
@@ -587,7 +638,6 @@ fn refusal(state: &SharedState, attached: &Attached, socket: &Path) -> Option<Re
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -616,17 +666,11 @@ mod tests {
     }
     use crate::adapter::running_sender;
     use crate::ipc::handle_request;
-    use crate::proxy::TraceLog;
-    use crate::testing::{Gate, HostedStub, harness, stub_runner};
+    use crate::testing::{Gate, HostedStub, harness, plain_stub_runner};
     use uniji_adapter_host::hosted::host_paths;
 
     fn daemon() -> Arc<SharedState> {
-        let runner = stub_runner(
-            "spawned",
-            None,
-            TraceLog::new(),
-            Arc::new(AtomicUsize::new(0)),
-        );
+        let runner = plain_stub_runner("spawned", None);
         harness(vec![("stub".to_string(), runner)]).0
     }
 

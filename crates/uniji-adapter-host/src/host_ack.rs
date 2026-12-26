@@ -22,13 +22,32 @@ pub fn ack_path(socket: &Path) -> PathBuf {
     socket.with_extension("ack")
 }
 
-/// The sequence last persisted for the host at `socket`, or `0` when none was.
+/// The sequence last persisted for the host at `socket`, or `0` when none was or the
+/// file cannot be read.
 #[must_use]
 pub fn read_ack(socket: &Path) -> u64 {
-    std::fs::read_to_string(ack_path(socket))
-        .ok()
-        .and_then(|text| text.trim().parse().ok())
-        .unwrap_or(0)
+    resume_point(socket, 0)
+}
+
+/// Where the host at `socket` resumes from: the sequence last persisted for it, or
+/// `floor`, the last one the host heard acknowledged, when the file cannot be read.
+#[must_use]
+pub fn resume_point(socket: &Path, floor: u64) -> u64 {
+    persisted_ack(socket).unwrap_or_else(|error| {
+        tracing::warn!(socket = %socket.display(), %error, floor, "could not read an adapter host acknowledgement; resuming from the host's");
+        floor
+    })
+}
+
+fn persisted_ack(socket: &Path) -> Result<u64, String> {
+    match std::fs::read_to_string(ack_path(socket)) {
+        Ok(text) => text
+            .trim()
+            .parse()
+            .map_err(|error| format!("{error}: {text:?}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Takes the host's sequence number out of a relayed message's `params`, dropping a
@@ -101,17 +120,37 @@ struct Acks {
     stopped: bool,
     retired: bool,
     routed: HashMap<String, usize>,
+    /// The routed updates on their way to a channel, by the session each is for.
+    dispatching: HashMap<u64, String>,
     connection: Option<ConnectionTo<Agent>>,
 }
 
 impl Acks {
+    /// Acks what was still on its way to the session's last route, which no channel
+    /// will take now.
     fn unroute(&mut self, acp_session_id: &str) {
-        if let Some(count) = self.routed.get_mut(acp_session_id) {
-            *count -= 1;
-            if *count == 0 {
-                self.routed.remove(acp_session_id);
-            }
+        let Some(count) = self.routed.get_mut(acp_session_id) else {
+            return;
+        };
+        *count -= 1;
+        if *count > 0 {
+            return;
         }
+        self.routed.remove(acp_session_id);
+        let watermark = &mut self.watermark;
+        self.dispatching.retain(|seq, session| {
+            let stranded = session.as_str() == acp_session_id;
+            if stranded {
+                watermark.done(*seq);
+            }
+            !stranded
+        });
+    }
+
+    /// The watermark, when it moved past `before`.
+    fn moved_from(&self, before: u64) -> Option<u64> {
+        let acked = self.watermark.acked();
+        (acked > before).then_some(acked)
     }
 }
 
@@ -171,7 +210,13 @@ impl HostAcks {
     /// The acknowledgements to the host at `socket`, starting from what is persisted for it.
     #[must_use]
     pub fn new(socket: PathBuf) -> Self {
-        let acked = read_ack(&socket);
+        Self::resuming(socket, 0)
+    }
+
+    /// As [`Self::new`], starting from [`resume_point`] with the host's `floor`.
+    #[must_use]
+    pub fn resuming(socket: PathBuf, floor: u64) -> Self {
+        let acked = resume_point(&socket, floor);
         Self(Arc::new(Inner {
             socket,
             acks: Mutex::new(Acks {
@@ -180,6 +225,7 @@ impl HostAcks {
                 stopped: false,
                 retired: false,
                 routed: HashMap::new(),
+                dispatching: HashMap::new(),
                 connection: None,
             }),
             wake: Notify::new(),
@@ -296,11 +342,40 @@ impl HostAcks {
     }
 
     /// A routed session's channel acks its updates itself, once they are in
-    /// the transcript.
+    /// the transcript. Until the channel takes one, the session's last route acks it
+    /// as it goes.
     pub fn done_unless_routed(&self, acp_session_id: Option<&str>, seq: u64) {
-        let routed = acp_session_id.is_some_and(|id| self.acks().routed.contains_key(id));
-        if !routed {
-            self.done(seq);
+        let mut acks = self.acks();
+        if let Some(id) = acp_session_id.filter(|id| acks.routed.contains_key(*id)) {
+            acks.dispatching.insert(seq, id.to_owned());
+            return;
+        }
+        drop(acks);
+        self.done(seq);
+    }
+
+    /// A channel has taken the routed update stamped `seq`, and acks it from here on.
+    pub fn taken(&self, seq: u64) {
+        self.acks().dispatching.remove(&seq);
+    }
+
+    /// The update stamped `seq` reached a channel already closed, which will never
+    /// record it. Nothing happens once the daemon is leaving, as with [`Route::discard`].
+    pub fn abandoned(&self, seq: u64) {
+        let acked = {
+            let mut acks = self.acks();
+            if acks.stopped {
+                return;
+            }
+            acks.watermark.done(seq)
+        };
+        self.advanced(acked);
+    }
+
+    fn advanced(&self, acked: Option<u64>) {
+        if let Some(acked) = acked {
+            self.0.acked.send_replace(acked);
+            self.0.wake.notify_one();
         }
     }
 
@@ -360,23 +435,25 @@ pub struct Route {
 
 impl Route {
     /// Stops routing the session and acks `seqs`, which its channel took and
-    /// will never record. Nothing happens once the daemon is leaving: it drops
-    /// every channel, and the next daemon records what they held.
+    /// will never record, with what was still on its way to it. Nothing happens
+    /// once the daemon is leaving: it drops every channel, and the next daemon
+    /// records what they held.
     pub fn discard(mut self, seqs: impl Iterator<Item = u64>) {
         let acked = {
             let mut acks = self.acks.acks();
             if acks.stopped {
                 return;
             }
+            let before = acks.watermark.acked();
             if let Some(acp_session_id) = self.acp_session_id.take() {
                 acks.unroute(&acp_session_id);
             }
-            seqs.filter_map(|seq| acks.watermark.done(seq)).last()
+            for seq in seqs {
+                acks.watermark.done(seq);
+            }
+            acks.moved_from(before)
         };
-        if let Some(acked) = acked {
-            self.acks.0.acked.send_replace(acked);
-            self.acks.0.wake.notify_one();
-        }
+        self.acks.advanced(acked);
     }
 }
 
@@ -388,9 +465,14 @@ impl Drop for Route {
         let mut acks = self.acks.acks();
         // Still routed while the daemon leaves, or what arrives next is acked with nobody to record
         // it.
-        if !acks.stopped {
-            acks.unroute(&acp_session_id);
+        if acks.stopped {
+            return;
         }
+        let before = acks.watermark.acked();
+        acks.unroute(&acp_session_id);
+        let acked = acks.moved_from(before);
+        drop(acks);
+        self.acks.advanced(acked);
     }
 }
 
@@ -457,6 +539,27 @@ mod tests {
         assert_eq!(watermark.done(2), None);
         assert_eq!(watermark.done(4), None);
         assert_eq!(watermark.acked(), 2);
+    }
+
+    #[test]
+    fn a_corrupt_acknowledgement_file_resumes_from_the_hosts_floor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("stub.1.sock");
+        std::fs::write(ack_path(&socket), "not a number").expect("a corrupt ack");
+        assert_eq!(resume_point(&socket, 40), 40);
+        let acks = HostAcks::resuming(socket, 40);
+        acks.done(42);
+        assert_eq!(acks.acked(), 40, "41 is not done yet");
+        acks.done(41);
+        assert_eq!(acks.acked(), 42);
+    }
+
+    #[test]
+    fn a_readable_acknowledgement_file_wins_over_the_hosts_floor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("stub.1.sock");
+        std::fs::write(ack_path(&socket), "45").expect("an ack");
+        assert_eq!(resume_point(&socket, 40), 45);
     }
 
     #[test]
@@ -536,5 +639,51 @@ mod tests {
         drop(route);
         acks.done_unless_routed(Some("routed"), 3);
         assert_eq!(acks.acked(), 3);
+    }
+
+    #[test]
+    fn a_closing_route_acks_an_update_still_on_its_way_to_its_channel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let acks = HostAcks::new(dir.path().join("stub.1.sock"));
+        let route = acks.route("s");
+        acks.done_unless_routed(Some("s"), 1);
+        acks.done_unless_routed(Some("s"), 2);
+        acks.taken(1);
+        route.discard(std::iter::empty());
+        assert_eq!(acks.acked(), 0, "the channel took 1, and acks it itself");
+        acks.done(1);
+        assert_eq!(acks.acked(), 2, "2 was acked as the route closed");
+    }
+
+    #[test]
+    fn a_dropped_route_acks_what_was_on_its_way_once_no_other_routes_the_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let acks = HostAcks::new(dir.path().join("stub.1.sock"));
+        let (first, second) = (acks.route("child"), acks.route("child"));
+        acks.done_unless_routed(Some("child"), 1);
+        drop(first);
+        assert_eq!(acks.acked(), 0, "still routed");
+        drop(second);
+        assert_eq!(acks.acked(), 1);
+    }
+
+    #[test]
+    fn a_leaving_daemon_acks_nothing_on_its_way_to_a_channel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let acks = HostAcks::new(dir.path().join("stub.1.sock"));
+        let route = acks.route("s");
+        acks.done_unless_routed(Some("s"), 1);
+        acks.stop();
+        route.discard(std::iter::empty());
+        acks.abandoned(1);
+        assert_eq!(acks.acked(), 0);
+    }
+
+    #[test]
+    fn an_update_a_closed_channel_was_handed_is_acked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let acks = HostAcks::new(dir.path().join("stub.1.sock"));
+        acks.abandoned(1);
+        assert_eq!(acks.acked(), 1);
     }
 }

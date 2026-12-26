@@ -7,6 +7,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use tokio::io::AsyncWrite;
 
+use uniji_protocol::archive::is_archive_checking;
 use uniji_protocol::envelope::{Envelope, ResponsePayload};
 use uniji_protocol::prompt::{
     CancelSessionNotification, PromptRequest, PromptRequestExt, name_sender,
@@ -21,6 +22,9 @@ use super::{Env, Which, call, caller, connect, refused, resolve, write};
 use crate::document;
 use crate::exit::{ExitKind, Failure};
 use crate::terminal::neutralize;
+
+const ARCHIVE_HELD: &str = "not archived yet: the session's agent checks first, or its turn has \
+                            still to end; `uniji session list` shows it until then\n";
 
 /// `uniji session show`: the session's row, or with `json` the wire's row as is.
 ///
@@ -82,16 +86,25 @@ pub async fn rename(socket: &Path, which: &Which, env: Env<'_>, title: &str) -> 
     Ok(())
 }
 
-/// `uniji session archive`.
+/// `uniji session archive`. An archive the server holds is said on `said`, since the session is
+/// still listed.
 ///
 /// # Errors
 ///
 /// As [`show`], or when the server refuses the archive.
-pub async fn archive(socket: &Path, which: &Which, env: Env<'_>) -> Result<()> {
+pub async fn archive(
+    socket: &Path,
+    which: &Which,
+    env: Env<'_>,
+    said: &mut (impl AsyncWrite + Unpin),
+) -> Result<()> {
     let mut connection = connect(socket).await?;
     let row = resolve(&mut connection, which, env).await?;
     let request = ArchiveSessionRequest::new(row.id);
-    call(&mut connection, "archive", ClientRequest::Archive(request)).await?;
+    let answer = call(&mut connection, "archive", ClientRequest::Archive(request)).await?;
+    if serde_json::from_value(answer).is_ok_and(|answer| is_archive_checking(&answer)) {
+        return write(said, ARCHIVE_HELD).await;
+    }
     Ok(())
 }
 
@@ -99,13 +112,17 @@ pub async fn archive(socket: &Path, which: &Which, env: Env<'_>) -> Result<()> {
 ///
 /// # Errors
 ///
-/// When no daemon runs. Nothing answers a cancel, so a session with no turn running is not
-/// refused.
+/// When no daemon runs or no session has `id`. Nothing answers a cancel, so a session with no
+/// turn running is not refused.
 pub async fn cancel(socket: &Path, id: &str) -> Result<()> {
     let mut connection = connect(socket).await?;
+    super::learn_routes(&mut connection).await?;
     resume(&mut connection, id, "cancel").await?;
     let cancel = CancelSessionNotification::new(id.to_string());
     connection.writer.send_cancel(cancel).await?;
+    // A connection's frames are read in order, so a list answered says the cancel was taken;
+    // closing at once can drop it before a relayed server is sent it.
+    super::rows(&mut connection).await?;
     Ok(())
 }
 
@@ -126,7 +143,7 @@ pub async fn close(socket: &Path, id: &str) -> Result<()> {
 ///
 /// # Errors
 ///
-/// When no daemon runs, or the server refuses the fork.
+/// When no daemon runs, no session has `id`, or the server refuses the fork.
 pub async fn fork(
     socket: &Path,
     id: &str,
@@ -134,6 +151,7 @@ pub async fn fork(
     out: &mut (impl AsyncWrite + Unpin),
 ) -> Result<()> {
     let mut connection = connect(socket).await?;
+    super::learn_routes(&mut connection).await?;
     let request = ForkSessionRequest::new(id.to_string());
     let forked = call(&mut connection, "fork", ClientRequest::Fork(request)).await?;
     let session_id = serde_json::from_value::<ForkSessionResponse>(forked)

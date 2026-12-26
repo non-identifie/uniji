@@ -158,6 +158,9 @@ of one elicitation stops no turn ([elicitation.md](./elicitation.md#cancelling))
   [session-state.md](./session-state.md#where-a-client-reads-it) says.
 - A server MUST sweep again when the turn ends, however it ends, so that a
   request the agent raised after the cancel was served is resolved too.
+- A request the agent sent before the cancel, but that the server held only
+  after the cancel's sweep, MUST be resolved as soon as it is held, as that
+  sweep would have resolved it, rather than left for the turn's end.
 - Background work's permissions and elicitations MUST stay pending through
   both sweeps, as ACP has it: a cancel covers foreground work only. Which work a
   request belongs to is read as [session-state.md](./session-state.md#state)

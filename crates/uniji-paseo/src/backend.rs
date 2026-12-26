@@ -1,6 +1,7 @@
 //! The translator as what `uniji-server` serves.
 
 use std::future::{Future, ready};
+use std::path::PathBuf;
 
 use serde_json::json;
 use uniji_protocol::account::AccountListResponse;
@@ -30,7 +31,6 @@ pub(crate) fn implementation() -> Implementation {
     Implementation::new("uniji-paseo", env!("CARGO_PKG_VERSION"))
 }
 
-/// Paseo's wire carries no compaction, so none is advertised.
 const ENTRY_KINDS: &[&str] = &[
     "user_message",
     "session_message",
@@ -159,7 +159,7 @@ impl Backend for Hub {
         }
     }
 
-    async fn current_options(&self, session_id: SessionId) -> Reply {
+    async fn current_options(&self, session_id: SessionId, _roots: Vec<PathBuf>) -> Reply {
         Hub::current_options(self, &session_id).await
     }
 

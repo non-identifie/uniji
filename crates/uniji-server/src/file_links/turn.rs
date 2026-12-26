@@ -47,6 +47,15 @@ impl Linked {
         self.applied(held, None)
     }
 
+    /// [`Self::applies_to`] for an entry the caller knows to be the same one, rebuilt under
+    /// another turn number.
+    #[must_use]
+    pub fn applies_again(&self, held: &TranscriptEntry) -> Option<EntryBody> {
+        let mut moved = held.clone();
+        moved.turn = self.turn;
+        self.applied(&moved, None)
+    }
+
     /// [`Self::applies_to`] for an entry known by its place rather than its id: `nth` is which of
     /// its turn's agent messages holding its text it is.
     fn applied(&self, held: &TranscriptEntry, nth: Option<usize>) -> Option<EntryBody> {
@@ -306,6 +315,11 @@ mod tests {
         }
     }
 
+    async fn linked_in(entries: &[TranscriptEntry], mut lookup: Fake) -> Vec<Linked> {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        link_turn(entries, &mut lookup, deadline).await
+    }
+
     fn entry(id: EntryId, body: EntryBody) -> TranscriptEntry {
         entry_in(0, id, body)
     }
@@ -348,17 +362,12 @@ mod tests {
             entry(2, turn_end()),
             entry(3, message("`a.md` and `shot.png`")),
         ];
-        let mut lookup = fake(&[
+        let lookup = fake(&[
             ("a.md", "/w/a.md", "text/markdown"),
             ("shot.png", "/w/shot.png", "image/png"),
         ]);
 
-        let linked = link_turn(
-            &entries,
-            &mut lookup,
-            Instant::now() + Duration::from_secs(1),
-        )
-        .await;
+        let linked = linked_in(&entries, lookup).await;
 
         assert_eq!(linked.len(), 1);
         assert_eq!(linked[0].entry, 3);
@@ -382,17 +391,12 @@ mod tests {
     #[tokio::test]
     async fn a_location_links_only_a_text_file() {
         let entries = [entry(1, call_at("/w/a.rs")), entry(2, call_at("/w/b.png"))];
-        let mut lookup = fake(&[
+        let lookup = fake(&[
             ("/w/a.rs", "/w/a.rs", "text/plain"),
             ("/w/b.png", "/w/b.png", "image/png"),
         ]);
 
-        let linked = link_turn(
-            &entries,
-            &mut lookup,
-            Instant::now() + Duration::from_secs(1),
-        )
-        .await;
+        let linked = linked_in(&entries, lookup).await;
 
         assert_eq!(linked.len(), 1);
         let body = linked[0].applies_to(&entries[0]).expect("applies");
@@ -421,14 +425,9 @@ mod tests {
     #[tokio::test]
     async fn a_body_whose_text_changed_since_it_was_read_takes_no_links() {
         let entries = [entry(1, message("`a.md`"))];
-        let mut lookup = fake(&[("a.md", "/w/a.md", "text/markdown")]);
+        let lookup = fake(&[("a.md", "/w/a.md", "text/markdown")]);
 
-        let linked = link_turn(
-            &entries,
-            &mut lookup,
-            Instant::now() + Duration::from_secs(1),
-        )
-        .await;
+        let linked = linked_in(&entries, lookup).await;
 
         assert!(linked[0].applies_to(&entry(1, message("`a.md`"))).is_some());
         assert_eq!(
@@ -440,13 +439,8 @@ mod tests {
     #[tokio::test]
     async fn a_body_rewritten_around_the_same_text_keeps_its_links() {
         let entries = [entry(1, message("`a.md`"))];
-        let mut lookup = fake(&[("a.md", "/w/a.md", "text/markdown")]);
-        let linked = link_turn(
-            &entries,
-            &mut lookup,
-            Instant::now() + Duration::from_secs(1),
-        )
-        .await;
+        let lookup = fake(&[("a.md", "/w/a.md", "text/markdown")]);
+        let linked = linked_in(&entries, lookup).await;
         let rewritten = EntryBody::AgentMessage(v2::AgentMessage::new("m").content(vec![
             "`a.md`".into(),
             v2::ContentBlock::ResourceLink(
@@ -467,18 +461,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn links_apply_again_to_the_same_entry_under_another_turn_number() {
+        let entries = [entry(1, message("`a.md`"))];
+        let lookup = fake(&[("a.md", "/w/a.md", "text/markdown")]);
+        let linked = linked_in(&entries, lookup).await;
+        let mut renumbered = entry(1, message("`a.md`"));
+        renumbered.turn += 1;
+
+        assert_eq!(linked[0].applies_to(&renumbered), None);
+        let body = linked[0].applies_again(&renumbered).expect("applies");
+        assert_eq!(message_links(&body).len(), 1);
+    }
+
+    #[tokio::test]
     async fn kept_links_reach_a_refolded_entry_still_holding_the_text_they_were_found_in() {
         let entries = [entry(1, message("`a.md`")), entry(2, call_at("/w/a.rs"))];
-        let mut lookup = fake(&[
+        let lookup = fake(&[
             ("a.md", "/w/a.md", "text/markdown"),
             ("/w/a.rs", "/w/a.rs", "text/plain"),
         ]);
-        let linked = link_turn(
-            &entries,
-            &mut lookup,
-            Instant::now() + Duration::from_secs(1),
-        )
-        .await;
+        let linked = linked_in(&entries, lookup).await;
         let kept: Vec<Linked> =
             serde_json::from_value(serde_json::to_value(&linked).expect("serializes"))
                 .expect("reads back");
@@ -516,16 +518,11 @@ mod tests {
     #[tokio::test]
     async fn kept_links_reach_no_entry_of_another_turn_or_call_holding_the_same_text() {
         let entries = [entry(1, message("`a.md`")), entry(2, call_at("/w/a.rs"))];
-        let mut lookup = fake(&[
+        let lookup = fake(&[
             ("a.md", "/w/a.md", "text/markdown"),
             ("/w/a.rs", "/w/a.rs", "text/plain"),
         ]);
-        let kept = link_turn(
-            &entries,
-            &mut lookup,
-            Instant::now() + Duration::from_secs(1),
-        )
-        .await;
+        let kept = linked_in(&entries, lookup).await;
         let refolded = [
             entry_in(1, 7, message("`a.md`")),
             entry_in(1, 8, call_at("/w/a.rs")),
@@ -589,18 +586,8 @@ mod tests {
     #[tokio::test]
     async fn the_latest_kept_links_for_an_entry_win() {
         let entries = [entry(1, message("`a.md`"))];
-        let earlier = link_turn(
-            &entries,
-            &mut fake(&[("a.md", "/w/old/a.md", "text/markdown")]),
-            Instant::now() + Duration::from_secs(1),
-        )
-        .await;
-        let later = link_turn(
-            &entries,
-            &mut fake(&[("a.md", "/w/new/a.md", "text/markdown")]),
-            Instant::now() + Duration::from_secs(1),
-        )
-        .await;
+        let earlier = linked_in(&entries, fake(&[("a.md", "/w/old/a.md", "text/markdown")])).await;
+        let later = linked_in(&entries, fake(&[("a.md", "/w/new/a.md", "text/markdown")])).await;
         let kept = [earlier, later].concat();
 
         let relinked = relinked(&entries, &kept);

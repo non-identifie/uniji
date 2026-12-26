@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 use std::time::Duration;
-use uniji_server::snapshot::SnapshotHold;
 
 use serde_json::{Value, json};
 use uniji_opencode::Hub;
@@ -14,30 +13,17 @@ use uniji_protocol::elicitation::{
 use uniji_protocol::entry::{EntryBody, v2};
 use uniji_protocol::envelope::error_code;
 use uniji_protocol::permission::RespondPermissionRequest;
-use uniji_protocol::session::{
-    ListSessionsRequest, OpenSessionRequest, OpenSessionResponse, SessionState,
-};
+use uniji_protocol::session::{ListSessionsRequest, OpenSessionResponse, SessionState};
 
-use crate::common::connected;
+use crate::common::{self, SESSION, connected, followed, streaming};
 
-const SESSION: &str = "ses_1";
 /// The backend's `per_1` and `frm_1` under their session: `docs/protocol/permissions.md` § A
 /// question's id.
 const PERMISSION: &str = "ses_1/per_1";
 const FORM: &str = "ses_1/frm_1";
 
 async fn opened(hub: &Hub) -> OpenSessionResponse {
-    let reply = hub
-        .open_session(
-            OpenSessionRequest {
-                session_id: SESSION.into(),
-                limit: None,
-            },
-            &SnapshotHold::none(),
-        )
-        .await
-        .expect("opened");
-    serde_json::from_value(reply).expect("an opened session")
+    common::opened(hub, SESSION).await
 }
 
 async fn until_opened(
@@ -53,25 +39,6 @@ async fn until_opened(
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("timed out waiting for {what}");
-}
-
-async fn streaming(fake: &FakeOpenCode) {
-    for _ in 0..200 {
-        if fake.event_streams() == 1 {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("timed out waiting for the event stream");
-}
-
-async fn followed() -> (FakeOpenCode, Arc<Hub>) {
-    let (fake, hub) = connected().await;
-    hub.set_reconnect_delay(Duration::from_millis(20));
-    fake.set_messages(SESSION, Vec::new());
-    opened(&hub).await;
-    streaming(&fake).await;
-    (fake, hub)
 }
 
 fn request(id: &str) -> Value {
@@ -584,17 +551,7 @@ async fn a_permission_asked_before_the_session_opens_still_folds_once_it_does() 
     fake.emit("permission.asked", root_request("per_1"));
     until_requires_action(&hub).await;
 
-    let held = hub
-        .open_session(
-            OpenSessionRequest {
-                session_id: ROOT.into(),
-                limit: None,
-            },
-            &SnapshotHold::none(),
-        )
-        .await
-        .expect("opened");
-    let held: OpenSessionResponse = serde_json::from_value(held).expect("an opened session");
+    let held = common::opened(&hub, ROOT).await;
 
     assert_eq!(held.pending_permissions.len(), 1);
     assert_eq!(permission_entries(&held), 1);

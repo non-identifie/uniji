@@ -73,7 +73,7 @@ pub(crate) async fn stop_turn(
 ///
 /// **Acknowledges that the adapter took it, never the stop**, as [`cancel`]
 /// does: the call's final status arrives as its own update.
-pub(super) async fn cancel_tool_call(
+pub(crate) async fn cancel_tool_call(
     params: CancelToolCallRequest,
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {
@@ -113,7 +113,7 @@ pub(super) async fn cancel_tool_call(
 
 /// Refused locally unless the held `terminal_update` advertises `capabilities.cancel`
 /// and has no `exitStatus`, so the adapter only hears what ACP lets a client send.
-pub(super) async fn cancel_terminal(
+pub(crate) async fn cancel_terminal(
     params: CancelTerminalRequest,
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {

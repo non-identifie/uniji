@@ -11,7 +11,7 @@ use uniji_daemon::adapter::AdapterRunner;
 use uniji_daemon::ipc;
 use uniji_daemon::sequence::SequencedEvent;
 use uniji_daemon::state::SharedState;
-use uniji_daemon::testing::{harness_at, harness_with_specs};
+use uniji_daemon::testing::{harness_at, harness_hooked, harness_with_specs};
 use uniji_protocol::initialize::AdvertisedAgent;
 use uniji_protocol::session::SessionId;
 
@@ -66,6 +66,22 @@ pub(crate) async fn start_daemon_keeping(adapters: Vec<(String, AdapterRunner)>)
         .map(|(name, _)| AdvertisedAgent::new(name.clone(), String::new()))
         .collect();
     let (state, events) = harness_at(dir.path().join("data/sessions"), adapters);
+    serve(dir, state, events, specs).await
+}
+
+/// A daemon running `hooks`.
+#[allow(
+    dead_code,
+    reason = "each test binary compiles this module; not all read it"
+)]
+pub(crate) async fn start_daemon_hooked(
+    runner: AdapterRunner,
+    hooks: Vec<uniji_config::Hook>,
+) -> TestDaemon {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let adapters = vec![("default".to_string(), runner)];
+    let specs = vec![AdvertisedAgent::new("default", String::new())];
+    let (state, events) = harness_hooked(dir.path().join("data/sessions"), adapters, hooks);
     serve(dir, state, events, specs).await
 }
 

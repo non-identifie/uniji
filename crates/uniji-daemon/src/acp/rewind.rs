@@ -14,6 +14,7 @@ use super::agent_session::{
 use super::bind::install_bound;
 use super::offers::Offers;
 use crate::config::SessionConfig;
+use crate::fork::AgentCut;
 use crate::session_file::persist_rewound;
 use crate::state::{DaemonCommand, SharedState};
 
@@ -23,7 +24,7 @@ struct RewoundTarget {
     session_id: SessionId,
     acp_session_id: String,
     cwd: std::path::PathBuf,
-    cut: Option<String>,
+    cut: Option<AgentCut>,
     from: uniji_protocol::entry::EntryId,
     files: Option<crate::checkpoint::Restore>,
 }
@@ -69,7 +70,8 @@ pub(super) fn spawn_rebind_rewound(
     let state = state.clone();
     tokio::spawn(async move {
         let _held = held;
-        let _ = reply.send(rebind_rewound(&adapter, generation, cx, state, target, offers).await);
+        let rebound = rebind_rewound(&adapter, generation, cx, state, target, offers);
+        let _ = reply.send(Box::pin(rebound).await);
     });
 }
 
@@ -103,6 +105,7 @@ async fn rebind_rewound(
         .unwrap_or_default();
     let instructions = crate::system_prompt::for_agent(system_prompt.as_deref());
     let handed = setup.handed(servers, state.extensions.declared_directories(offers.setup));
+    let _bind = state.hooks.binding(adapter, &cwd);
     let opened = if let Some(cut) = cut {
         fork_session(&cx, &cwd, acp_session_id, cut, handed, instructions).await
     } else {

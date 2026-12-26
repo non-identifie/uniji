@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::watch;
 use uniji_protocol::entry::{EntryBody, EntryId, TranscriptEntry, v2};
+use uniji_protocol::tool_call::ToolCallStep;
 use uniji_server::air::AirName;
 use uniji_server::fold::amend_held_call;
 use uniji_server::sink::TranscriptSink;
@@ -324,9 +325,21 @@ impl CallReading {
 pub struct AsyncTasks {
     tasks: HashMap<String, Task>,
     ended: VecDeque<String>,
+    steps: HashMap<String, Steps>,
 }
 
 const ENDED_KEPT: usize = 64;
+
+/// A sub-agent's steps: how many its call holds, and those not on it yet.
+#[derive(Debug, Clone, Default)]
+struct Steps {
+    sent: usize,
+    waiting: Vec<ToolCallStep>,
+}
+
+/// Steps wait until they are more than one in this many of those sent: each send rewrites the
+/// call's whole list, so sending every step grows the session file with the square of them.
+const SENT_PER_WAITING: usize = 10;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Applied {
@@ -563,6 +576,7 @@ impl AsyncTasks {
         Self {
             tasks,
             ended: VecDeque::new(),
+            steps: HashMap::new(),
         }
     }
 
@@ -674,6 +688,37 @@ impl AsyncTasks {
             subagent.nested.push(nested.to_string());
         }
         new
+    }
+
+    /// Adds a step `child` took, and answers the ones its call is to be given now, if any.
+    #[must_use]
+    pub(crate) fn note_step(&mut self, child: &str, step: ToolCallStep) -> Vec<ToolCallStep> {
+        let steps = self.steps.entry(child.to_string()).or_default();
+        steps.waiting.push(step);
+        if steps.waiting.len() * SENT_PER_WAITING <= steps.sent {
+            return Vec::new();
+        }
+        steps.sent += steps.waiting.len();
+        std::mem::take(&mut steps.waiting)
+    }
+
+    /// The steps `child`'s call is still owed, once the child has ended.
+    #[must_use]
+    pub(crate) fn last_steps(&mut self, child: &str) -> Vec<ToolCallStep> {
+        self.steps
+            .remove(child)
+            .map(|steps| steps.waiting)
+            .unwrap_or_default()
+    }
+
+    /// Every step still owed to a call, by child, for when no later one will send it.
+    #[must_use]
+    pub(crate) fn owed_steps(&mut self) -> Vec<(String, Vec<ToolCallStep>)> {
+        self.steps
+            .drain()
+            .map(|(child, steps)| (child, steps.waiting))
+            .filter(|(_, waiting)| !waiting.is_empty())
+            .collect()
     }
 
     /// The report a sub-agent wrote, if any.
@@ -837,6 +882,7 @@ pub(crate) async fn settle_abandoned(
     let Some(calls) = calls else {
         return;
     };
+    crate::air_subagents::send_owed_steps(state, session_id, transcript).await;
     cancel_calls(state, session_id, transcript, calls).await;
     crate::subagent_sessions::end_abandoned(state, session_id).await;
     crate::session_file::record_background(state, session_id, Vec::new()).await;

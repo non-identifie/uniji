@@ -36,8 +36,8 @@ use uniji_protocol::{
     push::{ClientPresenceNotification, PushEvent, PushKey, PushRegisterRequest},
     request::ClientRequest,
     session::{
-        ListSessionsRequest, NewSessionRequest, NewSessionResponse, ResumeSessionRequest,
-        SessionId, SessionInfo, SessionMark, SetMarkRequest,
+        DismissAttentionRequest, ListSessionsRequest, NewSessionRequest, NewSessionResponse,
+        ResumeSessionRequest, SessionId, SessionInfo, SessionMark, SetMarkRequest,
     },
 };
 use uniji_server::devices::{DEVICES_FILE, DeviceStore};
@@ -169,17 +169,19 @@ async fn register_as(
     events: &[PushEvent],
     send_token: &str,
     key: Option<PushKey>,
-) -> Result<Value, uniji_protocol::RpcError> {
-    handle_request(
-        ClientRequest::PushRegister(PushRegisterRequest {
-            push_url: service.url.clone(),
-            send_token: send_token.to_string(),
-            events: events.to_vec(),
-            key,
-        }),
-        state,
-    )
-    .await
+) -> Result<Vec<PushEvent>, uniji_protocol::RpcError> {
+    state
+        .push
+        .register(
+            PushRegisterRequest {
+                push_url: service.url.clone(),
+                send_token: send_token.to_string(),
+                events: events.to_vec(),
+                key,
+            },
+            None,
+        )
+        .await
 }
 
 async fn new_session_with(state: &Arc<SharedState>, notify: Option<bool>) -> SessionId {
@@ -713,6 +715,8 @@ async fn a_parked_session_sends_only_needs_you() {
     assert_eq!(service.events(), Vec::<String>::new());
 }
 
+const REASON: &str = "The draft is ready for a read";
+
 async fn needs_user(state: &Arc<SharedState>, session: &SessionId) {
     let tokens = state.extensions.session_tokens();
     let token = tokens.mint().expect("mints");
@@ -720,7 +724,8 @@ async fn needs_user(state: &Arc<SharedState>, session: &SessionId) {
     uniji_daemon::ipc::handle_daemon_request(
         DaemonRequest::NeedsUser(NeedsUserRequest {
             token,
-            reason: "The draft is ready for a read".to_string(),
+            reason: REASON.to_string(),
+            details: None,
         }),
         state,
     )
@@ -765,6 +770,31 @@ async fn a_real_prompt_lets_the_same_reason_be_told_again() {
 
     service.until_pushed(2).await;
     assert_eq!(service.events(), ["needsUser", "needsUser"]);
+}
+
+#[tokio::test]
+async fn a_dismissed_request_repeated_pushes_nothing() {
+    let dir = temp();
+    let service = PushService::start().await;
+    let (state, _events, _wake) = plain(dir.path());
+    register(&state, &service, &ALL).await;
+    let session = new_session(&state).await;
+    needs_user(&state, &session).await;
+    service.until_pushed(1).await;
+
+    handle_request(
+        ClientRequest::DismissAttention(DismissAttentionRequest {
+            session_id: session.clone(),
+            reason: REASON.to_string(),
+        }),
+        &state,
+    )
+    .await
+    .expect("dismisses");
+    needs_user(&state, &session).await;
+
+    tokio::time::sleep(NEVER).await;
+    assert_eq!(service.events(), ["needsUser"]);
 }
 
 #[tokio::test]

@@ -230,8 +230,8 @@ pub fn present(raw: &[SessionConfigOption]) -> Vec<SessionConfigOption> {
     present_with(raw, &[])
 }
 
-/// [`present`], and when `listed` names the models, their display names and order stay as the
-/// agent sent them.
+/// [`present`], except that when `listed` names the models, each model stays one choice as the
+/// agent sent it, its label shortened, grouped by vendor with ranked families laddered.
 #[must_use]
 pub fn present_with(
     raw: &[SessionConfigOption],
@@ -861,15 +861,24 @@ mod tests {
         .category(category)
     }
 
+    fn models(current: &str, choices: &[(&str, &str)]) -> SessionConfigOption {
+        let category = SessionConfigOptionCategory::Model;
+        cursor_select("model", "Model", category, current, choices)
+    }
+
+    fn named(id: &str) -> ListedModel {
+        ListedModel {
+            id: id.into(),
+            parameters: Vec::new(),
+        }
+    }
+
     fn cursor_session() -> Vec<SessionConfigOption> {
         use uniji_protocol::session_options::SessionConfigOptionCategory::{
-            Model, ModelConfig, ThoughtLevel,
+            ModelConfig, ThoughtLevel,
         };
         vec![
-            cursor_select(
-                "model",
-                "Model",
-                Model,
+            models(
                 "claude-opus-5-5",
                 &[
                     ("default", "Auto"),
@@ -992,13 +1001,7 @@ mod tests {
                 option.config_id
             );
         }
-        for option in &present_with(
-            &raw,
-            &[ListedModel {
-                id: "composer-2.5".into(),
-                parameters: Vec::new(),
-            }],
-        ) {
+        for option in &present_with(&raw, &[named("composer-2.5")]) {
             assert!(
                 matches!(option.kind, SessionConfigKind::Boolean(_)),
                 "{:?} stayed a select beside a list",
@@ -1071,13 +1074,7 @@ mod tests {
         );
 
         let composer = vec![
-            cursor_select(
-                "model",
-                "Model",
-                uniji_protocol::session_options::SessionConfigOptionCategory::Model,
-                "composer-2.5",
-                &[("composer-2.5", "Composer 2.5")],
-            ),
+            models("composer-2.5", &[("composer-2.5", "Composer 2.5")]),
             cursor_select(
                 "fast",
                 "Fast",
@@ -1097,11 +1094,7 @@ mod tests {
 
     #[test]
     fn a_parameterized_catalogue_groups_vendors_without_changing_the_model() {
-        use uniji_protocol::session_options::SessionConfigOptionCategory::Model;
-        let raw = vec![cursor_select(
-            "model",
-            "Model",
-            Model,
+        let raw = vec![models(
             "grok-4.7",
             &[
                 ("grok-4.7", "Grok 4.7"),
@@ -1112,13 +1105,7 @@ mod tests {
                 ("composer-2.5", "Composer 2.5"),
             ],
         )];
-        let shown = present_with(
-            &raw,
-            &[ListedModel {
-                id: "grok-4.7".into(),
-                parameters: Vec::new(),
-            }],
-        );
+        let shown = present_with(&raw, &[named("grok-4.7")]);
         let select = model(&shown);
         let SessionConfigSelectOptions::Grouped(groups) = &select.options else {
             panic!("vendors are groups");
@@ -1151,12 +1138,8 @@ mod tests {
 
     #[test]
     fn a_parameterized_catalogue_uses_the_existing_ladder_for_ranked_families() {
-        use uniji_protocol::session_options::SessionConfigOptionCategory::Model;
         use uniji_protocol::session_options::ladder_stop;
-        let raw = vec![cursor_select(
-            "model",
-            "Model",
-            Model,
+        let raw = vec![models(
             "claude-opus-5-5",
             &[
                 ("claude-opus-5-5", "Claude Opus 5.5"),
@@ -1166,13 +1149,7 @@ mod tests {
                 ("grok-4.7", "Grok 4.7"),
             ],
         )];
-        let shown = present_with(
-            &raw,
-            &[ListedModel {
-                id: "claude-opus-5-5".into(),
-                parameters: Vec::new(),
-            }],
-        );
+        let shown = present_with(&raw, &[named("claude-opus-5-5")]);
         let select = model(&shown);
         let SessionConfigSelectOptions::Grouped(groups) = &select.options else {
             panic!("vendors are groups");
@@ -1210,12 +1187,8 @@ mod tests {
 
     #[test]
     fn a_single_vendor_catalogue_still_gets_its_ladder() {
-        use uniji_protocol::session_options::SessionConfigOptionCategory::Model;
         use uniji_protocol::session_options::ladder_stop;
-        let raw = vec![cursor_select(
-            "model",
-            "Model",
-            Model,
+        let raw = vec![models(
             "claude-opus-5-5",
             &[
                 ("claude-opus-5-5", "Claude Opus 5.5"),
@@ -1223,13 +1196,7 @@ mod tests {
                 ("claude-haiku-5-5", "Claude Haiku 5.5"),
             ],
         )];
-        let shown = present_with(
-            &raw,
-            &[ListedModel {
-                id: "claude-opus-5-5".into(),
-                parameters: Vec::new(),
-            }],
-        );
+        let shown = present_with(&raw, &[named("claude-opus-5-5")]);
         let SessionConfigSelectOptions::Grouped(groups) = &model(&shown).options else {
             panic!("one vendor is still a group");
         };
@@ -1249,12 +1216,8 @@ mod tests {
 
     #[test]
     fn each_vendor_of_a_catalogue_lands_on_its_own_default() {
-        use uniji_protocol::session_options::SessionConfigOptionCategory::Model;
         use uniji_protocol::session_options::is_default;
-        let raw = vec![cursor_select(
-            "model",
-            "Model",
-            Model,
+        let raw = vec![models(
             "default",
             &[
                 ("default", "Auto"),
@@ -1278,13 +1241,7 @@ mod tests {
                 ("mistral-large-4-0", "Mistral Large 4"),
             ],
         )];
-        let shown = present_with(
-            &raw,
-            &[ListedModel {
-                id: "default".into(),
-                parameters: Vec::new(),
-            }],
-        );
+        let shown = present_with(&raw, &[named("default")]);
         let SessionConfigSelectOptions::Grouped(groups) = &model(&shown).options else {
             panic!("vendors are groups");
         };
@@ -1332,12 +1289,9 @@ mod tests {
 
     #[test]
     fn a_parameterized_catalogue_marks_the_recommended_level() {
-        use uniji_protocol::session_options::SessionConfigOptionCategory::{Model, ThoughtLevel};
+        use uniji_protocol::session_options::SessionConfigOptionCategory::ThoughtLevel;
         let raw = vec![
-            cursor_select(
-                "model",
-                "Model",
-                Model,
+            models(
                 "claude-opus-5-5",
                 &[
                     ("claude-opus-5-5", "Claude Opus 5.5"),
@@ -1352,13 +1306,7 @@ mod tests {
                 &[("low", "Low"), ("medium", "Medium"), ("high", "High")],
             ),
         ];
-        let shown = present_with(
-            &raw,
-            &[ListedModel {
-                id: "claude-opus-5-5".into(),
-                parameters: Vec::new(),
-            }],
-        );
+        let shown = present_with(&raw, &[named("claude-opus-5-5")]);
         let SessionConfigKind::Select(effort) = &option(&shown, "effort").kind else {
             panic!("effort is a select");
         };

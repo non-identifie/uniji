@@ -17,7 +17,7 @@ use crate::attach::{
     ACK_METHOD, ATTACH_METHOD, Attached, HOST_WIRE_VERSION, HOST_WRAPPED_DATA, HostIdentity,
     RESUME_METHOD, TURN_ENDED_METHOD,
 };
-use crate::replay::{Pushed, ReplayBuffer, session_of, stamp};
+use crate::replay::{Pushed, ReplayBuffer, session_of, stamp, stampable};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum FromDaemon {
@@ -453,6 +453,7 @@ impl Ledger {
             cancelled: self.cancelled_turns(),
             asking: self.asking_sessions(),
             overflowed: self.replay.overflowed(),
+            acked: self.replay.acked(),
         }
     }
 
@@ -574,7 +575,7 @@ fn standing_line(session_id: &str, update: &Value) -> Vec<u8> {
 
 fn relayed(pushed: Pushed) -> FromAdapter {
     match pushed {
-        Pushed::Kept(line) => FromAdapter::Forward(line),
+        Pushed::Kept(line) | Pushed::Unstamped(line) => FromAdapter::Forward(line),
         Pushed::Overflowed(line) => FromAdapter::Overflowed(line),
     }
 }
@@ -610,7 +611,10 @@ fn turn_ended(
             "stopReason".to_owned(),
             stop.cloned().unwrap_or(Value::Null),
         );
-        if let Some(meta) = result.and_then(|result| result.get("_meta")) {
+        if let Some(meta) = result
+            .and_then(|result| result.get("_meta"))
+            .filter(|meta| meta.is_object())
+        {
             params.insert("_meta".to_owned(), meta.clone());
         }
     }
@@ -642,12 +646,6 @@ fn seq_holder(reply: &mut serde_json::Map<String, Value>) -> Option<&mut Value> 
 }
 
 /// A holder `stamp` would skip leaves a kept frame the daemon can never acknowledge.
-fn stampable(holder: &Value) -> bool {
-    holder
-        .as_object()
-        .is_some_and(|fields| fields.get("_meta").is_none_or(Value::is_object))
-}
-
 fn encode(frame: serde_json::Map<String, Value>) -> Vec<u8> {
     let mut line = Value::Object(frame).to_string().into_bytes();
     line.push(b'\n');
@@ -965,6 +963,18 @@ mod tests {
     }
 
     #[test]
+    fn a_detached_prompt_whose_result_meta_is_no_object_still_ends_its_turn() {
+        let mut ledger = Ledger::default();
+        let sent = prompt(&mut ledger, 4, "a");
+        ledger.detach();
+        let ended = forwarded_to_daemon(ledger.take_adapter_line(&line(
+            &json!({"id": sent["id"], "result": {"stopReason": "end_turn", "_meta": "x"}}),
+        )));
+        assert_eq!(ended["params"]["_meta"]["sh.uniji/hostSeq"], json!(1));
+        assert_eq!(ledger.turns(), vec!["a".to_string()]);
+    }
+
+    #[test]
     fn an_attached_prompt_reply_carries_a_host_seq_and_is_kept_until_acked() {
         let mut ledger = Ledger::default();
         let sent = prompt(&mut ledger, 4, "a");
@@ -1025,19 +1035,27 @@ mod tests {
     }
 
     #[test]
-    fn an_attached_prompt_error_whose_data_meta_is_not_an_object_wraps_its_data() {
-        let mut ledger = Ledger::default();
-        let sent = prompt(&mut ledger, 4, "a");
-        let data = json!({"_meta": null, "why": "quota"});
-        let reply = forwarded_to_daemon(ledger.take_adapter_line(&line(&json!({
-            "id": sent["id"],
-            "error": {"code": -32603, "message": "boom", "data": data},
-        }))));
-        assert_eq!(reply["error"]["data"]["sh.uniji/data"], data);
-        assert_eq!(
-            reply["error"]["data"]["_meta"]["sh.uniji/hostSeq"],
-            json!(1)
-        );
+    fn an_attached_prompt_error_whose_data_cannot_hold_a_host_seq_wraps_it() {
+        for data in [
+            None,
+            Some(json!("quota")),
+            Some(json!({"_meta": null, "why": "quota"})),
+        ] {
+            let mut error = json!({"code": -32603, "message": "boom"});
+            if let Some(data) = &data {
+                error["data"] = data.clone();
+            }
+            let mut ledger = Ledger::default();
+            let sent = prompt(&mut ledger, 4, "a");
+            let reply = forwarded_to_daemon(
+                ledger.take_adapter_line(&line(&json!({"id": sent["id"], "error": error}))),
+            );
+            let replied = &reply["error"]["data"];
+            assert_eq!(replied.get("sh.uniji/data"), data.as_ref(), "{data:?}");
+            assert_eq!(replied["_meta"]["sh.uniji/hostSeq"], json!(1), "{data:?}");
+            let handed = frame(&ledger.resumed_from(0)[0]);
+            assert_eq!(handed["params"]["error"], error, "{data:?}");
+        }
     }
 
     #[test]
@@ -1050,36 +1068,6 @@ mod tests {
         );
         assert_eq!(reply["result"], result);
         assert_eq!(ledger.resumed_from(0), Vec::<Vec<u8>>::new());
-    }
-
-    #[test]
-    fn an_attached_prompt_error_without_data_gets_data_for_its_host_seq() {
-        let mut ledger = Ledger::default();
-        let sent = prompt(&mut ledger, 4, "a");
-        let reply = forwarded_to_daemon(ledger.take_adapter_line(&line(
-            &json!({"id": sent["id"], "error": {"code": -32603, "message": "boom"}}),
-        )));
-        assert_eq!(
-            reply["error"]["data"]["_meta"]["sh.uniji/hostSeq"],
-            json!(1)
-        );
-    }
-
-    #[test]
-    fn an_attached_prompt_error_with_scalar_data_wraps_it_beside_its_host_seq() {
-        let mut ledger = Ledger::default();
-        let sent = prompt(&mut ledger, 4, "a");
-        let error = json!({"code": -32603, "message": "boom", "data": "quota"});
-        let reply = forwarded_to_daemon(
-            ledger.take_adapter_line(&line(&json!({"id": sent["id"], "error": error}))),
-        );
-        assert_eq!(reply["error"]["data"]["sh.uniji/data"], json!("quota"));
-        assert_eq!(
-            reply["error"]["data"]["_meta"]["sh.uniji/hostSeq"],
-            json!(1)
-        );
-        let handed = frame(&ledger.resumed_from(0)[0]);
-        assert_eq!(handed["params"]["error"], error);
     }
 
     #[test]
@@ -1150,15 +1138,6 @@ mod tests {
             ledger.take_adapter_line(&status),
             FromAdapter::Forward(status)
         );
-        let update = forwarded_to_daemon(ledger.take_adapter_line(&line(
-            &json!({"method": "session/update", "params": {"sessionId": "a", "update": {}}}),
-        )));
-        assert_eq!(update["params"]["_meta"]["sh.uniji/hostSeq"], json!(1));
-    }
-
-    #[test]
-    fn an_adapter_notification_is_stamped() {
-        let mut ledger = Ledger::default();
         let update = forwarded_to_daemon(ledger.take_adapter_line(&line(
             &json!({"method": "session/update", "params": {"sessionId": "a", "update": {}}}),
         )));
@@ -1239,17 +1218,9 @@ mod tests {
                 "availableCommands": [{"name": "review", "description": "run review"}]}),
         ));
         ledger.take_adapter_line(&agent_says("a"));
-        ledger.take_daemon_line(&line(
-            &json!({"method": "_sh.uniji/ack", "params": {"seq": 99}}),
-        ));
 
-        let updates: Vec<Value> = ledger
-            .resumed_from(99)
-            .iter()
-            .map(|line| frame(line)["params"]["update"].clone())
-            .collect();
         assert_eq!(
-            updates,
+            resent_once_acked(&mut ledger),
             vec![
                 json!({"sessionUpdate": "usage_update", "used": 1, "size": 10}),
                 json!({"sessionUpdate": "available_commands_update",
@@ -1270,17 +1241,9 @@ mod tests {
         ] {
             ledger.take_adapter_line(&agent_update("a", &update));
         }
-        ledger.take_daemon_line(&line(
-            &json!({"method": "_sh.uniji/ack", "params": {"seq": 99}}),
-        ));
 
-        let updates: Vec<Value> = ledger
-            .resumed_from(99)
-            .iter()
-            .map(|line| frame(line)["params"]["update"].clone())
-            .collect();
         assert_eq!(
-            updates,
+            resent_once_acked(&mut ledger),
             vec![
                 json!({"sessionUpdate": "usage_update", "used": 2, "size": 10,
                 "cost": {"amount": 0.5, "currency": "USD"}})
@@ -1294,7 +1257,8 @@ mod tests {
                 "_claude/origin": {"kind": "task-notification"}}})
     }
 
-    fn resent_updates(ledger: &Ledger) -> Vec<Value> {
+    fn resent_once_acked(ledger: &mut Ledger) -> Vec<Value> {
+        ledger.take_daemon_line(&line(&json!({"method": ACK_METHOD, "params": {"seq": 99}})));
         ledger
             .resumed_from(99)
             .iter()
@@ -1311,11 +1275,8 @@ mod tests {
             "a",
             &json!({"sessionUpdate": "session_info_update", "title": "Only a title"}),
         ));
-        ledger.take_daemon_line(&line(
-            &json!({"method": "_sh.uniji/ack", "params": {"seq": 99}}),
-        ));
         assert_eq!(
-            resent_updates(&ledger),
+            resent_once_acked(&mut ledger),
             vec![json!({"sessionUpdate": "session_info_update",
                 "_meta": {"promptSuggestions": {"suggestions": [{"text": "next"}]}}})]
         );
@@ -1330,11 +1291,8 @@ mod tests {
             &json!({"sessionUpdate": "session_info_update",
                 "_meta": {"promptSuggestions": null}}),
         ));
-        ledger.take_daemon_line(&line(
-            &json!({"method": "_sh.uniji/ack", "params": {"seq": 99}}),
-        ));
         assert_eq!(
-            resent_updates(&ledger),
+            resent_once_acked(&mut ledger),
             vec![json!({"sessionUpdate": "session_info_update",
                 "_meta": {"promptSuggestions": {"suggestions": [{"text": "next"}]}}})]
         );
@@ -1347,10 +1305,7 @@ mod tests {
         ledger.take_daemon_line(&line(
             &json!({"id": 1, "method": "session/prompt", "params": {"sessionId": "a"}}),
         ));
-        ledger.take_daemon_line(&line(
-            &json!({"method": "_sh.uniji/ack", "params": {"seq": 99}}),
-        ));
-        assert_eq!(resent_updates(&ledger), Vec::<Value>::new());
+        assert_eq!(resent_once_acked(&mut ledger), Vec::<Value>::new());
     }
 
     #[test]
@@ -1358,11 +1313,8 @@ mod tests {
         let mut ledger = Ledger::default();
         ledger.take_adapter_line(&agent_state("a", "running"));
         ledger.take_adapter_line(&agent_state("a", "idle"));
-        ledger.take_daemon_line(&line(
-            &json!({"method": "_sh.uniji/ack", "params": {"seq": 99}}),
-        ));
         assert_eq!(
-            resent_updates(&ledger),
+            resent_once_acked(&mut ledger),
             vec![json!({"sessionUpdate": "state_update"})]
         );
     }
@@ -1375,10 +1327,7 @@ mod tests {
             &json!({"id": 1, "method": "session/close", "params": {"sessionId": "a"}}),
         ));
         ledger.take_adapter_line(&line(&json!({"id": 1, "result": {}})));
-        ledger.take_daemon_line(&line(
-            &json!({"method": "_sh.uniji/ack", "params": {"seq": 99}}),
-        ));
-        assert_eq!(ledger.resumed_from(99), Vec::<Vec<u8>>::new());
+        assert_eq!(resent_once_acked(&mut ledger), Vec::<Value>::new());
     }
 
     #[test]
@@ -1431,6 +1380,7 @@ mod tests {
                 cancelled: Vec::new(),
                 asking: Vec::new(),
                 overflowed: false,
+                acked: 0,
             }
         );
     }

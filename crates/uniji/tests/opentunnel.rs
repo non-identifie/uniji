@@ -3,8 +3,6 @@
 #![cfg(feature = "opentunnel")]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-mod support;
-
 use std::net::{SocketAddr, TcpListener};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -20,7 +18,7 @@ struct Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        support::stop(&mut self.child);
+        crate::support::stop(&mut self.child);
     }
 }
 

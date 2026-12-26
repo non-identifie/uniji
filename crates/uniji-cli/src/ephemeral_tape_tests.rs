@@ -95,6 +95,7 @@ async fn an_ephemeral_run_prints_the_reply_and_leaves_nothing_behind() {
         &uniji_daemon::adapter_env::AdapterEnv::default(),
         data_dir.path(),
         semver::Version::new(0, 1, 0),
+        Vec::new(),
     )
     .expect("the core starts");
     let mut out = Watched {

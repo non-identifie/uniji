@@ -4,34 +4,28 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Size;
 use serde_json::{Value, json};
-use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
-use uniji_client::daemon::Wanted;
 use uniji_client::merge::Opened;
 use uniji_client::{Incoming, LineSink, LineSource, Link, handshake};
-use uniji_daemon::ipc::{self, handle_request};
-use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{CancelLog, PromptLog, Wake, harness_with_specs, waking_stub_runner};
 use uniji_protocol::envelope::Envelope;
 use uniji_protocol::initialize::{AdvertisedAgent, Implementation, protocol_version};
 use uniji_protocol::prompt::{PromptRequest, PromptRequestExt as _};
 use uniji_protocol::request::ClientRequest;
-use uniji_protocol::session::{
-    NewSessionRequest, NewSessionResponse, OpenSessionRequest, SessionId,
-};
+use uniji_protocol::session::{OpenSessionRequest, SessionId};
 use uniji_tui::keymap::Action;
 use uniji_tui::rows::Level;
 use uniji_tui::sessions::Section;
 use uniji_tui::{Client, Pane, Shell};
 
-use crate::support::{frame, settle};
+use crate::frames::press;
+use crate::support::{self, Served, declared, frame, serving, settle, transcript_read};
 
 const ADAPTER: &str = "waking";
 const WINDOW: Size = Size {
@@ -42,17 +36,12 @@ const WINDOW: Size = Size {
 /// A daemon whose one adapter answers a prompt at once, and says what a case
 /// hands its wake outside any prompt.
 pub(crate) struct Daemon {
-    instance: uniji_config::Instance,
-    wanted: Wanted,
-    pub(crate) state: Arc<SharedState>,
+    pub(crate) served: Served,
     wake: Wake,
-    _dir: tempfile::TempDir,
 }
 
 pub(crate) async fn start_daemon() -> Daemon {
     let dir = tempfile::tempdir().expect("temp dir");
-    let instance = uniji_config::Instance::at(dir.path().join("data"));
-    std::fs::create_dir_all(instance.data_dir()).expect("a data dir");
     let wake = Wake::new();
     let runner = waking_stub_runner(
         ADAPTER,
@@ -65,57 +54,15 @@ pub(crate) async fn start_daemon() -> Daemon {
     let specs = vec![AdvertisedAgent::new(ADAPTER, "stub-command")];
     let (state, _events) = harness_with_specs(vec![(ADAPTER.to_string(), runner)], specs.clone());
 
-    let socket = instance.socket();
-    tokio::spawn({
-        let path = socket.clone();
-        let state = Arc::clone(&state);
-        async move {
-            let _ = ipc::serve(path, state).await;
-        }
-    });
-    for _ in 0..100 {
-        if UnixStream::connect(&socket).await.is_ok() {
-            return Daemon {
-                instance,
-                wanted: Wanted {
-                    client: Implementation::new("test-client", "0"),
-                    adapters: crate::support::declared(&specs),
-                    settings: Vec::new(),
-                },
-                state,
-                wake,
-                _dir: dir,
-            };
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    Daemon {
+        served: serving(dir, state, declared(&specs)).await,
+        wake,
     }
-    panic!("the daemon did not bind {}", socket.display());
 }
 
 impl Daemon {
-    pub(crate) async fn connect(&self) -> Client {
-        Client::connect(&self.instance, &self.wanted)
-            .await
-            .expect("connects")
-    }
-
-    pub(crate) async fn ask(&self, request: ClientRequest) -> Value {
-        handle_request(request, &self.state)
-            .await
-            .expect("the daemon serves the request")
-    }
-
     pub(crate) async fn session(&self) -> SessionId {
-        let request = NewSessionRequest {
-            cwd: Some(std::env::temp_dir()),
-            ..NewSessionRequest::default()
-        }
-        .with_adapter(ADAPTER.to_string());
-        let made = self.ask(ClientRequest::NewSession(request)).await;
-        serde_json::from_value::<NewSessionResponse>(made)
-            .expect("decodes")
-            .session_id
-            .to_string()
+        self.served.session(ADAPTER, std::env::temp_dir()).await
     }
 
     /// A turn that has ended before this returns: the stub says `hello from
@@ -123,11 +70,12 @@ impl Daemon {
     /// turn's last record, so the transcript is read until it holds as many
     /// turn ends as prompts.
     pub(crate) async fn prompt(&self, id: &str, text: &str) {
-        self.ask(ClientRequest::Prompt(PromptRequest::text(
-            id.to_string(),
-            text.to_string(),
-        )))
-        .await;
+        self.served
+            .ask(ClientRequest::Prompt(PromptRequest::text(
+                id.to_string(),
+                text.to_string(),
+            )))
+            .await;
         let open = || {
             ClientRequest::OpenSession(OpenSessionRequest {
                 session_id: id.to_string(),
@@ -135,7 +83,7 @@ impl Daemon {
             })
         };
         for _ in 0..500 {
-            let opened = self.ask(open()).await;
+            let opened = self.served.ask(open()).await;
             let kinds: Vec<&str> = opened["transcript"]
                 .as_array()
                 .into_iter()
@@ -153,7 +101,8 @@ impl Daemon {
 
     /// The id the agent knows the session by, which the wake speaks on.
     pub(crate) async fn agent_session(&self, id: &str) -> String {
-        self.state
+        self.served
+            .state
             .sessions
             .lock()
             .await
@@ -183,14 +132,6 @@ impl Daemon {
             .raw(agent_session, &chunk)
             .expect("the stub is connected");
     }
-}
-
-fn press(shell: &mut Shell, code: KeyCode) {
-    shell.press(KeyEvent::new(code, KeyModifiers::NONE));
-}
-
-fn loaded(shell: &Shell) -> bool {
-    matches!(shell.transcript(), Some(Opened::Loaded(_)))
 }
 
 /// The transcript's lines as drawn in [`WINDOW`], under its title.
@@ -229,10 +170,7 @@ fn below(shell: &Shell) -> usize {
 }
 
 pub(crate) async fn open_first(client: &mut Client) {
-    settle(client, |shell| shell.selected().is_some()).await;
-    client.shell_mut().resize(WINDOW);
-    press(client.shell_mut(), KeyCode::Enter);
-    settle(client, loaded).await;
+    support::open_first(client, WINDOW).await;
 }
 
 type Sending<'a> = Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
@@ -390,7 +328,7 @@ async fn an_update_the_daemon_could_not_type_is_a_row() {
         )
         .expect("the stub is connected");
 
-    let mut client = daemon.connect().await;
+    let mut client = daemon.served.connect().await;
     open_first(&mut client).await;
     settle(&mut client, |shell| draws(shell, "cannot read")).await;
 
@@ -414,7 +352,7 @@ async fn scroll_holds_its_place_while_a_turn_streams() {
     }
     let agent_session = daemon.agent_session(&id).await;
 
-    let mut client = daemon.connect().await;
+    let mut client = daemon.served.connect().await;
     open_first(&mut client).await;
     assert!(
         client.shell().follows(),
@@ -488,7 +426,7 @@ async fn fold_levels_change_what_is_drawn() {
     let id = daemon.session().await;
     daemon.prompt(&id, "go").await;
 
-    let mut client = daemon.connect().await;
+    let mut client = daemon.served.connect().await;
     open_first(&mut client).await;
     let shell = client.shell_mut();
     assert_eq!(shell.level(), Level::Minimal);
@@ -532,12 +470,12 @@ async fn a_transcript_read_at_the_front_is_marked_read() {
     daemon.prompt(&id, "go").await;
     let filed = |shell: &Shell| shell.sections().first().map(|filed| filed.section);
 
-    let mut client = daemon.connect().await;
+    let mut client = daemon.served.connect().await;
     settle(&mut client, |shell| filed(shell) == Some(Section::Unread)).await;
 
     press(client.shell_mut(), KeyCode::Enter);
     settle(&mut client, |shell| filed(shell) == Some(Section::Idle)).await;
-    assert!(loaded(client.shell()));
+    assert!(transcript_read(client.shell()));
 
     client.shell_mut().run(Action::Sessions);
     assert_eq!(client.shell().front(), Pane::List);

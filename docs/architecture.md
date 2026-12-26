@@ -74,12 +74,15 @@ given an address (`--listen` or `listener.address`); a bare port binds loopback.
 hand a connection to `uniji-server`'s connection loop with the daemon as its backend, so a
 socket client and a phone are served by one implementation, the one every translator uses.
 
-On WebSocket, `uniji-server`'s `http` reads the request head. A request for an MCP
-endpoint goes to an HTTP server (the tools the daemon hands its agents). A `POST /pair`
+On WebSocket, `uniji-server`'s `http` reads the request head. A `POST /pair`
 trades a pairing code for a device token over plain HTTP and closes. Anything else is a
 protocol upgrade, which `uniji-server`'s `pair` admits only with a known device token. Device tokens live in a store the
 command line writes (`uniji pair`) and the daemon watches, so a revoked device is cut
 off without a restart.
+
+Beside a WebSocket listener, the daemon binds a second one on `127.0.0.1`, at the next
+port, whatever address the first binds. It serves only the MCP endpoints, the tools the
+daemon hands its agents, over HTTP.
 
 ### The adapter hosts
 

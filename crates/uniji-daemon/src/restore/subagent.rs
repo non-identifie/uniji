@@ -5,6 +5,7 @@ impl ReplayedFile {
     pub(super) fn into_child(self) -> RestoredChild {
         RestoredChild {
             ended: self.cut_off.is_none_or(|cut| cut.left != Left::OpenTurn),
+            config: self.standing.config,
             header: self.header,
             path: self.path,
             last_activity_at: self.last_activity_at,

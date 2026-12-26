@@ -17,12 +17,17 @@ use uniji_protocol::{Envelope, RpcError, event::Event, prompt::PromptRequest};
 use uniji_server::sender::Sender;
 
 use crate::declared_setup::DeclaredSetup;
+use crate::hooks::Contributors;
 use crate::ipc::Insertion;
 use crate::lifecycle::Lifecycle;
 use crate::mcp_http::{HttpMount, Mount};
+use crate::peer_requests::PeerRequests;
 use crate::session_token::SessionTokens;
 use crate::state::SharedState;
 use uniji_protocol::daemon::Profile;
+
+pub use crate::hooks::{Answerer, ContributedHook};
+pub use crate::peer_requests::Unanswered;
 
 /// Builds an extension once the daemon knows its sessions directory.
 pub type Factory = Box<dyn FnOnce(&Path) -> Arc<dyn DaemonExtension> + Send>;
@@ -94,6 +99,12 @@ pub trait DaemonExtension: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// The hooks it contributes now, in the order they run, after the person's own. Asked at
+    /// each event, so it must not block.
+    fn hooks(&self) -> Vec<ContributedHook> {
+        Vec::new()
+    }
+
     /// Runs under the session's transcript lock, so it must not block.
     fn annotate(&self, _session_id: &str, _body: &mut EntryBody) {}
 
@@ -142,13 +153,14 @@ impl From<Value> for Reply {
     }
 }
 
-/// A connection an extension can notify on its own.
+/// A connection an extension can notify, and ask, on its own.
 #[derive(Clone)]
 pub struct Peer {
     pub(crate) id: ConnectionId,
     pub(crate) profile: Profile,
     pub(crate) protocol_version: uniji_protocol::initialize::UnijiVersion,
     pub(crate) notices: mpsc::UnboundedSender<Notice>,
+    pub(crate) requests: Arc<PeerRequests>,
 }
 
 impl std::fmt::Debug for Peer {
@@ -191,7 +203,8 @@ impl Peer {
             .is_ok()
     }
 
-    /// [`Self::notify`], resolving once the connection's queue has room for it.
+    /// [`Self::notify`], resolving once the notice is queued on the connection, and false if it
+    /// never is. It waits for no room: a full queue ends the connection.
     pub async fn deliver(&self, method: &str, params: Value) -> bool {
         let (taken, queued) = oneshot::channel();
         let sent = self.notices.send(Notice {
@@ -293,7 +306,7 @@ impl Drop for PendingServers {
 /// reach it on, and the tokens that bind those servers to sessions.
 #[derive(Default)]
 pub struct Extensions {
-    linked: OnceLock<Vec<Arc<dyn DaemonExtension>>>,
+    linked: Contributors,
     /// Turned off: they serve nothing, and follow the sessions' lifecycle only.
     switched_off: OnceLock<Vec<Arc<dyn DaemonExtension>>>,
     socket: OnceLock<PathBuf>,
@@ -373,7 +386,7 @@ impl Extensions {
                 .server_name()
                 .is_none_or(|server| self.offers(server))
         });
-        if self.linked.set(on).is_err() {
+        if self.linked.0.set(on).is_err() {
             tracing::warn!("extensions were already linked; the later set is ignored");
             return;
         }
@@ -430,7 +443,12 @@ impl Extensions {
     }
 
     fn all(&self) -> &[Arc<dyn DaemonExtension>] {
-        self.linked.get().map_or(&[], Vec::as_slice)
+        self.linked.0.get().map_or(&[], Vec::as_slice)
+    }
+
+    /// The linked extensions as the hooks' runner asks them, those linked later included.
+    pub(crate) fn contributors(&self) -> Contributors {
+        self.linked.clone()
     }
 
     /// Every linked extension, those turned off included, so the state they
@@ -700,7 +718,8 @@ impl Host {
     }
 
     /// Files the session under *Needs you* until its next turn starts, as the
-    /// agent's `request_attention` does. A reason over one line is cut to fit.
+    /// agent's `request_attention` does. A reason over one line is cut to fit,
+    /// and one the person dismissed stays quiet until they write.
     ///
     /// # Errors
     ///
@@ -715,7 +734,13 @@ impl Host {
             .chars()
             .take(crate::needs_user_tool::REASON_MAX_CHARS)
             .collect::<String>();
-        crate::needs_user_tool::set(&self.state, session_id, reason).await
+        crate::needs_user_tool::set(
+            &self.state,
+            session_id,
+            crate::attention::Request::new(reason, None),
+        )
+        .await
+        .map(|_shown| ())
     }
 
     /// Queues behind a running turn rather than steering it. The recorded message carries

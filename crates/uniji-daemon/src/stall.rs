@@ -182,7 +182,7 @@ pub(crate) struct Stalls {
     /// Holds a session's open or page between reading its snapshot and answering, the window
     /// in which a record can land above the reply's `seq`.
     pub(crate) snapshot: Registry,
-    /// Holds a permission request between applying its call and registering it.
+    /// Holds a permission or elicitation between arriving and being registered.
     pub(crate) ask: Registry,
 }
 
@@ -190,7 +190,7 @@ impl Default for Stalls {
     fn default() -> Self {
         Self {
             publish: Registry::new("publish_session_changed"),
-            ask: Registry::new("await_permission"),
+            ask: Registry::new("await_ask"),
             list: Slot::new("list_sessions"),
             transcript: Registry::new("persist_record"),
             hand_off: Registry::new("hand_off"),

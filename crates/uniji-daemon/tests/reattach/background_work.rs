@@ -476,18 +476,51 @@ fn steps(entries: &[uniji_protocol::entry::TranscriptEntry]) -> serde_json::Valu
         .unwrap_or_default()
 }
 
+async fn child_model(state: &Arc<SharedState>, root: &str) -> serde_json::Value {
+    let (prefix, _) = root.rsplit_once(':').expect("an adapter's session id");
+    let opened = uniji_daemon::ipc::handle_request(
+        uniji_protocol::request::ClientRequest::OpenSession(
+            uniji_protocol::session::OpenSessionRequest {
+                session_id: format!("{prefix}:{CHILD}"),
+                limit: None,
+            },
+        ),
+        state,
+    )
+    .await
+    .expect("the sub-agent opens");
+    opened["configOptions"][0]["currentValue"].clone()
+}
+
 #[test]
 fn a_sub_agent_outlives_the_restart_that_reads_it() {
     let restart = Restart::gated();
     let (id, acp) = restart.first_daemon(async |state| {
         let id = new_session(&state).await;
         let acp = leave_sub_agent(&restart, &state, &id).await;
+        let model = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "config_option_update",
+            "configOptions": [{
+                "id": "model", "name": "Model", "category": "model", "type": "select",
+                "currentValue": "haiku", "options": [{"value": "haiku", "name": "Haiku 5.5"}],
+            }],
+        }))
+        .expect("a config update");
+        restart
+            .wake()
+            .say(CHILD, model)
+            .expect("the child says its model");
+        until("the child's model", async || {
+            child_model(&state, &id).await == "haiku"
+        })
+        .await;
         (id, acp)
     });
 
     restart.second_daemon(async |state, _| {
         assert_eq!(background(&state, &id).await, Some(1));
         assert_eq!(status(&state, &id).await, SessionState::Idle);
+        assert_eq!(child_model(&state, &id).await, "haiku");
 
         let transcript = state
             .sessions

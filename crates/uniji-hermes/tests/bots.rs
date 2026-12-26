@@ -1,7 +1,6 @@
 //! A bot's canonical chat as a row.
 
 use crate::common;
-use uniji_server::snapshot::SnapshotHold;
 
 use insta::assert_json_snapshot;
 use serde_json::{Value, json};
@@ -10,13 +9,12 @@ use uniji_hermes::testing::FakeHermes;
 use uniji_protocol::file::FetchFileRequest;
 use uniji_protocol::prompt::PromptRequestExt;
 use uniji_protocol::session::{
-    ArchiveSessionRequest, DeleteSessionRequest, ListSessionsRequest, ListSessionsResponse,
-    OpenSessionRequest, ResumeSessionRequest, SessionInfo, SessionMark, SetMarkRequest,
-    SetSessionTitleRequest, UnarchiveSessionRequest,
+    ArchiveSessionRequest, DeleteSessionRequest, ResumeSessionRequest, SessionInfo, SessionMark,
+    SetMarkRequest, SetSessionTitleRequest, UnarchiveSessionRequest,
 };
 use uniji_protocol::session_options::SessionConfigOptionCategory;
 
-use common::connected;
+use common::{connected, listed, sent};
 
 const BOT: &str = "20261107_bot";
 const OPS: &str = "20261107_ops";
@@ -57,26 +55,10 @@ fn with_roster(fake: &FakeHermes, profiles: &[Value]) {
     fake.session_row(row(OPS));
 }
 
-async fn listed(hub: &Hub) -> Vec<SessionInfo> {
-    let reply = hub
-        .list_sessions(ListSessionsRequest::default())
-        .await
-        .expect("lists");
-    let result: ListSessionsResponse = serde_json::from_value(reply).expect("a list result");
-    result.sessions
-}
-
 fn bots(rows: &[SessionInfo]) -> Vec<&SessionInfo> {
     rows.iter()
-        .filter(|row| uniji_hermes::bot::of(row).is_some())
+        .filter(|row| uniji_server::bot::of(row).is_some())
         .collect()
-}
-
-fn lists(fake: &FakeHermes) -> usize {
-    fake.requests()
-        .iter()
-        .filter(|request| request["method"] == "session.list")
-        .count()
 }
 
 async fn juno() -> (FakeHermes, std::sync::Arc<Hub>) {
@@ -104,8 +86,86 @@ async fn only_canonical_chats_list() {
     assert!(
         rows.iter()
             .filter(|row| row.id == "hidden-1")
-            .all(|row| uniji_hermes::bot::of(row).is_none())
+            .all(|row| uniji_server::bot::of(row).is_none())
     );
+}
+
+fn visible_chat() -> Value {
+    json!({"sessions": [
+        {"id": BOT, "title": "Bot Chat", "source": "local", "message_count": 5},
+    ]})
+}
+
+#[tokio::test]
+async fn a_canonical_chat_stored_visible_lists_once_as_its_bot() {
+    let (fake, hub) = connected().await;
+    with_roster(&fake, &[profile("default", Some("Juno"), Some(BOT))]);
+    fake.answer_next("session.list", Ok(visible_chat()));
+
+    let rows = listed(&hub).await;
+
+    let titles: Vec<&str> = rows
+        .iter()
+        .filter(|row| row.id == BOT)
+        .map(|row| row.title.as_str())
+        .collect();
+    assert_eq!(titles, ["Juno"]);
+}
+
+#[tokio::test]
+async fn a_failed_roster_read_on_relist_leaves_a_visible_chat_its_bot() {
+    let (fake, hub) = juno().await;
+    let before = sent(&fake, "session.list").len();
+    fake.answer_next("profiles.list", Err((-32000, "state.db is locked")));
+    fake.answer_next("session.list", Ok(visible_chat()));
+    let mut events = hub.events();
+
+    fake.push(common::event_frame("sessions.changed", &json!({}), 1));
+
+    let demoted = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+        loop {
+            if let Ok((uniji_protocol::event::Event::SessionChanged(changed), _)) =
+                events.recv().await
+                && changed.session.id == BOT
+                && uniji_server::bot::of(&changed.session).is_none()
+            {
+                return changed.session.title;
+            }
+        }
+    })
+    .await;
+    assert!(
+        sent(&fake, "session.list").len() > before,
+        "the change relisted nothing"
+    );
+    assert!(demoted.is_err(), "sent as a plain session: {demoted:?}");
+}
+
+#[tokio::test]
+async fn a_bot_read_mid_turn_is_unread_once_its_reply_lands() {
+    let (fake, hub) = juno().await;
+    let mut events = hub.events();
+    let mut replied = row(BOT);
+    replied["last_read_at"] = json!(1_794_000_101.0);
+    replied["last_active"] = json!(1_794_000_108.0);
+    with_roster(&fake, &[profile("default", Some("Juno"), Some(BOT))]);
+    fake.session_row(replied);
+
+    fake.push(common::event_frame("sessions.changed", &json!({}), 1));
+
+    let unread = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Ok((uniji_protocol::event::Event::SessionChanged(changed), _)) =
+                events.recv().await
+                && changed.session.id == BOT
+            {
+                return changed.session.uniji.unread_since;
+            }
+        }
+    })
+    .await
+    .expect("the bot's row moves");
+    assert_eq!(unread, Some(1_794_000_108_000));
 }
 
 #[tokio::test]
@@ -248,12 +308,7 @@ async fn a_bot_row_reads_the_described_model_when_the_roster_names_none() {
     let rows = listed(&hub).await;
 
     assert_eq!(model_of(bots(&rows)[0]), [r#"Label("GPT-6.2 Sol")"#]);
-    let described = fake
-        .requests()
-        .into_iter()
-        .find(|request| request["method"] == "profiles.describe")
-        .expect("described");
-    assert_eq!(described["params"]["name"], "ops");
+    assert_eq!(sent(&fake, "profiles.describe")[0]["name"], "ops");
 }
 
 #[tokio::test]
@@ -301,7 +356,7 @@ async fn a_bot_without_an_avatar_has_none() {
     let rows = listed(&hub).await;
 
     assert_eq!(
-        uniji_hermes::bot::of(bots(&rows)[0]).and_then(|bot| bot.avatar),
+        uniji_server::bot::of(bots(&rows)[0]).and_then(|bot| bot.avatar),
         None
     );
 }
@@ -362,12 +417,7 @@ async fn a_close_before_any_list_still_refuses() {
         refused.code,
         uniji_protocol::envelope::error_code::INVALID_PARAMS
     );
-    assert!(
-        !fake
-            .requests()
-            .iter()
-            .any(|request| request["method"] == "session.archive")
-    );
+    assert_eq!(sent(&fake, "session.archive").len(), 0);
 }
 
 #[tokio::test]
@@ -378,28 +428,15 @@ async fn resume_carries_the_rows_source() {
         Ok(json!({"session_id": "rt-1", "messages": []})),
     );
 
-    let _ = hub
-        .open_session(
-            OpenSessionRequest {
-                session_id: BOT.into(),
-                limit: None,
-            },
-            &SnapshotHold::none(),
-        )
-        .await;
+    let _ = common::open(&hub, BOT).await;
 
-    let resume = fake
-        .requests()
-        .into_iter()
-        .find(|request| request["method"] == "session.resume")
-        .expect("a resume");
-    assert_eq!(resume["params"]["source"], "desktop");
+    assert_eq!(sent(&fake, "session.resume")[0]["source"], "desktop");
 }
 
 #[tokio::test]
 async fn resuming_a_listed_bot_lists_nothing_again() {
     let (fake, hub) = juno().await;
-    let lists_before = lists(&fake);
+    let lists_before = sent(&fake, "session.list").len();
     fake.answer_next(
         "session.resume",
         Ok(json!({"session_id": "rt-1", "messages": []})),
@@ -409,7 +446,7 @@ async fn resuming_a_listed_bot_lists_nothing_again() {
         .await
         .expect("resumes");
 
-    assert_eq!(lists(&fake), lists_before);
+    assert_eq!(sent(&fake, "session.list").len(), lists_before);
 }
 
 #[tokio::test]
@@ -446,23 +483,11 @@ async fn an_open_before_any_list_carries_the_source_and_profile() {
         Ok(json!({"session_id": "rt-1", "messages": []})),
     );
 
-    let _ = hub
-        .open_session(
-            OpenSessionRequest {
-                session_id: OPS.into(),
-                limit: None,
-            },
-            &SnapshotHold::none(),
-        )
-        .await;
+    let _ = common::open(&hub, OPS).await;
 
-    let resume = fake
-        .requests()
-        .into_iter()
-        .find(|request| request["method"] == "session.resume")
-        .expect("a resume");
-    assert_eq!(resume["params"]["source"], "desktop");
-    assert_eq!(resume["params"]["profile"], "ops");
+    let resume = &sent(&fake, "session.resume")[0];
+    assert_eq!(resume["source"], "desktop");
+    assert_eq!(resume["profile"], "ops");
 }
 
 #[tokio::test]
@@ -549,7 +574,7 @@ fn avatar_is(fake: &FakeHermes, blob: &str) {
 }
 
 fn bot_avatar(rows: &[SessionInfo]) -> String {
-    uniji_hermes::bot::of(bots(rows)[0])
+    uniji_server::bot::of(bots(rows)[0])
         .and_then(|bot| bot.avatar)
         .expect("an avatar")
 }
@@ -645,16 +670,7 @@ fn resumed(rows: &Value) -> Value {
 }
 
 async fn opened_bot(hub: &Hub) -> uniji_protocol::session::OpenSessionResponse {
-    let opened = hub
-        .open_session(
-            OpenSessionRequest {
-                session_id: BOT.into(),
-                limit: None,
-            },
-            &SnapshotHold::none(),
-        )
-        .await
-        .expect("opens");
+    let opened = common::open(hub, BOT).await.expect("opens");
     serde_json::from_value(opened).expect("an open result")
 }
 
@@ -671,6 +687,36 @@ fn deliveries(
             _ => None,
         })
         .collect()
+}
+
+async fn until_replaced(
+    events: &mut tokio::sync::broadcast::Receiver<uniji_server::backend::Emitted>,
+) {
+    common::until(events, |event| match event {
+        uniji_protocol::event::Event::TranscriptReplaced(params) if params.session_id == BOT => {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+}
+
+/// Whether the bot's transcript is replaced within 500 ms.
+async fn replaced_shortly(
+    events: &mut tokio::sync::broadcast::Receiver<uniji_server::backend::Emitted>,
+) -> bool {
+    tokio::time::timeout(std::time::Duration::from_millis(500), async {
+        loop {
+            if let Ok((uniji_protocol::event::Event::TranscriptReplaced(params), _)) =
+                events.recv().await
+                && params.session_id == BOT
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .is_ok()
 }
 
 #[derive(Debug, PartialEq)]
@@ -750,13 +796,7 @@ async fn a_row_continuing_the_last_turn_replaces_the_transcript() {
 
     fake.push(common::event_frame("sessions.changed", &json!({}), 1));
 
-    common::until(&mut events, |event| match event {
-        uniji_protocol::event::Event::TranscriptReplaced(params) if params.session_id == BOT => {
-            Some(())
-        }
-        _ => None,
-    })
-    .await;
+    until_replaced(&mut events).await;
 }
 
 fn bot_event(kind: &str, payload: &Value, seq: u64) -> Value {
@@ -800,18 +840,8 @@ async fn a_turn_run_here_is_not_read_again() {
     fake.push(common::event_frame("sessions.changed", &json!({}), 1));
     common::seen(&fake, "session.resume", 2).await;
 
-    let replaced = tokio::time::timeout(std::time::Duration::from_millis(500), async {
-        loop {
-            if let Ok((uniji_protocol::event::Event::TranscriptReplaced(params), _)) =
-                events.recv().await
-                && params.session_id == BOT
-            {
-                return;
-            }
-        }
-    })
-    .await;
-    assert!(replaced.is_err(), "the turn run here was read again");
+    let replaced = replaced_shortly(&mut events).await;
+    assert!(!replaced, "the turn run here was read again");
     assert_eq!(user_texts(&opened_bot(&hub).await).len(), 1);
 }
 
@@ -833,13 +863,7 @@ async fn a_compression_replaces_rather_than_folds() {
 
     fake.push(common::event_frame("sessions.changed", &json!({}), 1));
 
-    common::until(&mut events, |event| match event {
-        uniji_protocol::event::Event::TranscriptReplaced(params) if params.session_id == BOT => {
-            Some(())
-        }
-        _ => None,
-    })
-    .await;
+    until_replaced(&mut events).await;
     let read = opened_bot(&hub).await;
     assert_eq!(deliveries(&read), Vec::new());
     assert_eq!(read.transcript.len(), 2, "the kept row and its turn end");
@@ -976,12 +1000,36 @@ async fn a_failed_roster_read_keeps_the_bots_and_their_refusals() {
         refused.code,
         uniji_protocol::envelope::error_code::INVALID_PARAMS
     );
-    assert!(
-        !fake
-            .requests()
-            .iter()
-            .any(|request| request["method"] == "session.archive")
-    );
+    assert_eq!(sent(&fake, "session.archive").len(), 0);
+}
+
+async fn listing(hub: &Hub) -> uniji_protocol::session::ListSessionsResponse {
+    let answer = hub
+        .list_sessions(uniji_protocol::session::ListSessionsRequest::default())
+        .await
+        .expect("a list");
+    serde_json::from_value(answer).expect("decodes")
+}
+
+#[tokio::test]
+async fn a_first_list_that_cannot_read_the_roster_is_partial_until_one_can() {
+    let (fake, hub) = connected().await;
+    fake.answer_next("profiles.list", Err((-32000, "state.db is locked")));
+
+    let first = listing(&hub).await;
+    assert_eq!(bots(&first.sessions).len(), 0);
+    assert!(first.partial(), "a list without its bots says so");
+
+    with_roster(&fake, &[profile("default", Some("Juno"), Some(BOT))]);
+    let next = listing(&hub).await;
+    assert_eq!(bots(&next.sessions).len(), 1);
+    assert!(!next.partial());
+}
+
+#[tokio::test]
+async fn a_host_that_serves_no_roster_lists_whole() {
+    let (_fake, hub) = connected().await;
+    assert!(!listing(&hub).await.partial());
 }
 
 #[tokio::test]
@@ -1094,19 +1142,9 @@ async fn a_turn_started_during_a_reread_keeps_its_entries() {
     .expect("accepted");
     fake.release("session.resume");
 
-    let replaced = tokio::time::timeout(std::time::Duration::from_millis(500), async {
-        loop {
-            if let Ok((uniji_protocol::event::Event::TranscriptReplaced(params), _)) =
-                events.recv().await
-                && params.session_id == BOT
-            {
-                return;
-            }
-        }
-    })
-    .await;
+    let replaced = replaced_shortly(&mut events).await;
     assert!(
-        replaced.is_err(),
+        !replaced,
         "the transcript was replaced under a running turn"
     );
     let read = opened_bot(&hub).await;
@@ -1131,18 +1169,7 @@ async fn reread_answered(answer: Value) -> bool {
     fake.push(common::event_frame("sessions.changed", &json!({}), 1));
     common::seen(&fake, "session.resume", 2).await;
 
-    tokio::time::timeout(std::time::Duration::from_millis(500), async {
-        loop {
-            if let Ok((uniji_protocol::event::Event::TranscriptReplaced(params), _)) =
-                events.recv().await
-                && params.session_id == BOT
-            {
-                return;
-            }
-        }
-    })
-    .await
-    .is_ok()
+    replaced_shortly(&mut events).await
 }
 
 #[tokio::test]
@@ -1212,13 +1239,6 @@ fn handed_back() -> Value {
     json!({"session_id": "rt-1", "subscription_id": "sub-1", "detached": true})
 }
 
-fn sent(fake: &FakeHermes, method: &str) -> Vec<Value> {
-    fake.requests()
-        .into_iter()
-        .filter(|request| request["method"] == method)
-        .collect()
-}
-
 #[tokio::test]
 async fn an_idle_bot_chat_hands_its_lease_back() {
     let (fake, hub) = juno().await;
@@ -1238,7 +1258,7 @@ async fn an_idle_bot_chat_hands_its_lease_back() {
     .await;
     assert_eq!(status, uniji_protocol::session::SessionState::Asleep);
     let _snapshots = common::snapshots().bind_to_scope();
-    assert_json_snapshot!(sent(&fake, "session.detach")[0]["params"]);
+    assert_json_snapshot!(sent(&fake, "session.detach")[0]);
     assert_eq!(sent(&fake, "session.close").len(), 0);
     assert_eq!(sent(&fake, "session.archive").len(), 0);
 }
@@ -1314,13 +1334,7 @@ async fn a_delivery_on_a_released_bot_chat_replaces_the_transcript() {
 
     fake.push(common::event_frame("sessions.changed", &json!({}), 1));
 
-    common::until(&mut events, |event| match event {
-        uniji_protocol::event::Event::TranscriptReplaced(params) if params.session_id == BOT => {
-            Some(())
-        }
-        _ => None,
-    })
-    .await;
+    until_replaced(&mut events).await;
     fake.answer_next("session.resume", Ok(leased(&delivery_rows())));
     assert_eq!(deliveries(&opened_bot(&hub).await).len(), 1);
     assert_eq!(sent(&fake, "session.resume").len(), 2);
@@ -1382,4 +1396,161 @@ async fn a_released_bot_chat_held_again_replaces_the_transcript() {
             .any(|event| matches!(event, uniji_protocol::event::Event::TranscriptEntry(_))),
         "a re-held chat published its history: {told:?}"
     );
+}
+
+/// `rows` of the store as `session.transcript` pages them, each a prompt and its reply.
+fn stored_turns(range: std::ops::Range<u64>) -> Vec<Value> {
+    range
+        .flat_map(|at| {
+            let stamp = 1_794_000_000 + at * 10;
+            [
+                json!({"row_kind": "message", "role": "user", "text": format!("prompt {at}"),
+                       "row_id": at * 2 + 1, "timestamp": stamp}),
+                json!({"row_kind": "message", "role": "assistant", "text": format!("reply {at}"),
+                       "row_id": at * 2 + 2, "timestamp": stamp + 1}),
+            ]
+        })
+        .collect()
+}
+
+fn answer_page(fake: &FakeHermes, rows: &[Value], next: Option<&str>) {
+    fake.answer_next(
+        "session.transcript",
+        Ok(json!({"rows": rows, "next_cursor": next, "reset": false})),
+    );
+}
+
+fn answer_newest(fake: &FakeHermes, rows: &[Value], next: Option<&str>) {
+    let mut answer = leased(&json!([]));
+    answer["messages_omitted"] = json!(true);
+    answer["execution_generation"] = json!(1);
+    fake.answer_next("session.resume", Ok(answer));
+    answer_page(fake, rows, next);
+}
+
+/// Juno on a Hermes that pages a transcript, whose newest page starts at turn 2.
+async fn paged_juno() -> (FakeHermes, std::sync::Arc<Hub>) {
+    let (fake, hub) = juno().await;
+    fake.answer_next("session.transcript", Err((-32602, "invalid params")));
+    answer_newest(&fake, &stored_turns(2..5), Some("before-2"));
+    (fake, hub)
+}
+
+fn prompted(opened: &uniji_protocol::session::OpenSessionResponse) -> Vec<String> {
+    opened
+        .transcript
+        .iter()
+        .filter(|entry| matches!(entry.body, uniji_protocol::entry::EntryBody::UserMessage(_)))
+        .filter_map(|entry| entry.body.text())
+        .collect()
+}
+
+async fn newest_page(hub: &Hub) -> uniji_protocol::session::OpenSessionResponse {
+    let request = uniji_protocol::session::OpenSessionRequest {
+        session_id: BOT.to_string(),
+        limit: Some(200),
+    };
+    let opened = hub
+        .open_session(request, &uniji_server::snapshot::SnapshotHold::none())
+        .await
+        .expect("opens");
+    serde_json::from_value(opened).expect("an open result")
+}
+
+#[tokio::test]
+async fn a_delivery_joins_a_paged_chat_whose_newest_page_moved_on() {
+    let (fake, hub) = paged_juno().await;
+    let before = newest_page(&hub).await;
+    let mut events = hub.events();
+    with_roster(&fake, &[moved_roster(3)]);
+    let mut moved = stored_turns(3..5);
+    moved.push(json!({
+        "row_kind": "message", "role": "user", "display_kind": "internal_notification",
+        "text": "[Cronjob \"Morning digest\" output \u{2014} scheduled job, not the user.]\n\nSources: 14",
+        "row_id": 90, "timestamp": 1_794_000_100,
+    }));
+    answer_newest(&fake, &moved, Some("before-3"));
+
+    fake.push(common::event_frame("sessions.changed", &json!({}), 1));
+
+    assert_eq!(told(&mut events).await, Told::Joined);
+    let after = newest_page(&hub).await;
+    assert_eq!(
+        after.transcript[..before.transcript.len()],
+        before.transcript
+    );
+    answer_page(&fake, &stored_turns(0..2), None);
+    opened_bot(&hub).await;
+    let pages = sent(&fake, "session.transcript");
+    assert_eq!(pages.last().expect("a page")["cursor"], "before-2");
+}
+
+#[tokio::test]
+async fn a_paged_chat_compressed_since_is_replaced_by_its_newest_page() {
+    let (fake, hub) = paged_juno().await;
+    newest_page(&hub).await;
+    let mut events = hub.events();
+    with_roster(&fake, &[moved_roster(3)]);
+    let mut renumbered = stored_turns(2..5);
+    for row in &mut renumbered {
+        row["row_id"] = json!(row["row_id"].as_u64().expect("a row") + 100);
+    }
+    answer_newest(&fake, &renumbered, Some("before-2b"));
+
+    fake.push(common::event_frame("sessions.changed", &json!({}), 1));
+
+    until_replaced(&mut events).await;
+    let after = newest_page(&hub).await;
+    assert_eq!(prompted(&after), ["prompt 2", "prompt 3", "prompt 4"]);
+    answer_page(&fake, &stored_turns(0..2), None);
+    opened_bot(&hub).await;
+    let pages = sent(&fake, "session.transcript");
+    assert_eq!(pages.last().expect("a page")["cursor"], "before-2b");
+}
+
+#[tokio::test]
+async fn a_prompt_recorded_live_is_still_rewound_once_its_paged_chat_was_let_go() {
+    let (fake, hub) = paged_juno().await;
+    newest_page(&hub).await;
+    fake.answer_next(
+        "prompt.submit",
+        Ok(json!({"status": "streaming", "user_row_id": 11})),
+    );
+    hub.prompt(
+        uniji_protocol::prompt::PromptRequest::text(BOT, "prompt 5"),
+        uniji_server::backend::Withdrawal::never(),
+    )
+    .await
+    .expect("accepted");
+    let shown = newest_page(&hub).await;
+    let live = shown
+        .transcript
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.body {
+            uniji_protocol::entry::EntryBody::UserMessage(message) => {
+                Some(message.message_id.to_string())
+            }
+            _ => None,
+        })
+        .expect("the prompt");
+    let mut events = hub.events();
+    fake.drop_connections();
+    common::until(&mut events, |event| {
+        matches!(event, uniji_protocol::event::Event::TranscriptReplaced(_)).then_some(())
+    })
+    .await;
+    fake.answer_next("session.transcript", Err((-32602, "invalid params")));
+    answer_newest(&fake, &stored_turns(2..6), Some("before-2"));
+
+    hub.rewind(uniji_protocol::session::RewindRequest {
+        session_id: BOT.to_string(),
+        message_id: live,
+        mode: uniji_protocol::session::RewindMode::Conversation,
+    })
+    .await
+    .expect("rewound");
+
+    let left = newest_page(&hub).await;
+    assert_eq!(prompted(&left), ["prompt 2", "prompt 3", "prompt 4"]);
 }

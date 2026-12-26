@@ -7,6 +7,7 @@ use std::time::Duration;
 use uniji_config::{BackendKind, Credential};
 
 use super::*;
+use crate::captured::Captured;
 use crate::link::ChannelLink;
 
 const SOON: Duration = Duration::from_secs(5);
@@ -21,11 +22,17 @@ type Received = Arc<Mutex<Vec<Value>>>;
 /// A server without accounts.
 const BARE: &str = "bare";
 
+/// A server still reading its agents' list: every list it answers is partial.
+const READING: &str = "reading";
+
 /// Renaming a session to it stops the server: it closes its link and answers nothing.
 const STOP: &str = "stop";
 
 /// A server that answers with something other than an object.
 const ODD: &str = "odd";
+
+/// A server that lists its sessions without `_meta`, as a foreign one may.
+const NO_META: &str = "no-meta";
 
 /// A server whose handshake carries no capabilities.
 const EMPTY: &str = "empty";
@@ -39,8 +46,20 @@ const SILENT: &str = "silent";
 /// A server that answers `initialize` once [`LATE_BY`] has passed.
 const LATE: &str = "late";
 
+/// A server that answers a repeated `initialize` once [`LATE_BY`] has passed.
+const LATE_AGAIN: &str = "late-again";
+
 /// Past the hub's own wait for a greeting.
 const LATE_BY: Duration = Duration::from_secs(20);
+
+/// A server that answers its first `session/list` once [`SLOW_BY`] has passed.
+const SLOW: &str = "slow";
+
+/// Past a connection's first-list wait, inside a later list's.
+const SLOW_BY: Duration = Duration::from_secs(5);
+
+/// Past every test's own waits, so a lost link stays lost unless a test redials it.
+const NOT_REDIALLED: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A server that closes its link on `initialize`.
 const GONE: &str = "gone";
@@ -59,6 +78,10 @@ const UPSTREAM_UP: &str = "upstream-up";
 /// A server whose one agent cannot run.
 const NO_AGENT: &str = "no-agent";
 
+mod daemons;
+mod partial;
+mod redial;
+
 fn sent_to(received: &Received, method: &str) -> usize {
     let frames = received.lock().unwrap();
     frames
@@ -76,7 +99,8 @@ async fn hangs_up(
     sink: &mut Box<dyn LineSink>,
 ) -> bool {
     let method = frame["method"].as_str().unwrap_or_default();
-    if method == method::INITIALIZE && name == LATE {
+    let again = name == LATE_AGAIN && sent_to(received, method) > 1;
+    if method == method::INITIALIZE && (name == LATE || again) {
         tokio::time::sleep(LATE_BY).await;
     }
     if method == method::INITIALIZE {
@@ -144,6 +168,7 @@ fn server(name: &'static str, sessions: &[&str], received: Received) -> ChannelL
         let (mut sink, mut source) = Box::new(server_side).split();
         let base = if name == CORE { 100 } else { 5 };
         let (mut listed, mut accounted) = (base, base);
+        let mut slowed = false;
         let stamped = |method: &str, mut params: Value, seq: u64, topic: &str| {
             params["_meta"]["sh.uniji/seq"] = json!({"seq": seq, "topic": topic});
             json!({"jsonrpc": "2.0", "method": method, "params": params})
@@ -156,6 +181,10 @@ fn server(name: &'static str, sessions: &[&str], received: Received) -> ChannelL
             };
             if method == method::INITIALIZE && name == SILENT {
                 continue;
+            }
+            if method == method::LIST_SESSIONS && name == SLOW && !slowed {
+                slowed = true;
+                tokio::time::sleep(SLOW_BY).await;
             }
             if hangs_up(name, &frame, &received, &mut sink).await {
                 return;
@@ -196,6 +225,9 @@ fn server(name: &'static str, sessions: &[&str], received: Received) -> ChannelL
                         "method": "session/request_permission", "params": {"from": name}}));
                     answered(json!({"topic": frame["params"]["topic"], "seq": listed}))
                 }
+                method::LIST_SESSIONS if name == NO_META => answered(json!({"sessions": rows})),
+                method::LIST_SESSIONS if name == READING => answered(json!({"sessions": rows,
+                    "_meta": {"sh.uniji/sessionList": {"seq": listed, "partial": true}}})),
                 method::LIST_SESSIONS => answered(json!({"sessions": rows,
                     "_meta": {"sh.uniji/sessionList": {"seq": listed}}})),
                 method::LIST_AGENTS => answered(json!({"agents": agents})),
@@ -264,13 +296,13 @@ fn handshake_of(name: &str, agents: Value) -> Value {
     json!({"protocolVersion": 1, "capabilities": capabilities})
 }
 
-/// The entry a server lists itself under, every one of them by the name the core has.
+/// The entry a server lists itself under, by its name.
 fn own_backend(name: &str) -> Value {
-    json!({"id": CORE, "name": name, "kind": "uniji", "link": "live"})
+    json!({"id": name, "name": name, "kind": "uniji", "link": "live"})
 }
 
 fn agents_of(name: &str) -> Value {
-    json!([{"name": "claude", "command": "c", "available": name != NO_AGENT, "backend": CORE}])
+    json!([{"name": "claude", "command": "c", "available": name != NO_AGENT, "backend": name}])
 }
 
 fn row(id: &str) -> Value {
@@ -344,8 +376,18 @@ impl Hubbed {
         relays: Relays,
         received: HashMap<&'static str, Received>,
     ) -> Self {
+        Self::redialling(core, relays.redialling_after(NOT_REDIALLED), received)
+    }
+
+    fn redialling(
+        core: Box<dyn Link>,
+        relays: Relays,
+        received: HashMap<&'static str, Received>,
+    ) -> Self {
         let (client, hub_side) = ChannelLink::pair();
-        tokio::spawn(async move { serve(Box::new(hub_side), core, &relays).await });
+        tokio::spawn(async move {
+            serve(Box::new(hub_side), core, &relays, Box::new(|_, _| None)).await;
+        });
         let (sink, source) = Box::new(client).split();
         Self {
             sink,
@@ -380,34 +422,9 @@ impl Hubbed {
     }
 }
 
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn a_second_servers_session_under_a_listed_id_is_left_out_and_logged() {
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .without_time()
-        .with_writer(move || writer.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
-    // Workaround: while only one dispatcher is registered, a callsite another test's thread
-    // reaches first caches that thread's lack of interest; a second one keeps it consulted.
-    // https://github.com/tokio-rs/tracing/blob/tracing-core-0.1.37/tracing-core/src/callsite.rs
-    let _second_dispatcher = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let captured = Captured::start();
     let mut hub = Hubbed::serving(&["shared"], &[("beta", &["shared", "beta-1"])])
         .greeted()
         .await;
@@ -417,14 +434,8 @@ async fn a_second_servers_session_under_a_listed_id_is_left_out_and_logged() {
     let listed = hub.next().await;
 
     assert_eq!(listed["id"], 7);
-    let ids: Vec<_> = listed["result"]["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| row["sessionId"].clone())
-        .collect();
-    assert_eq!(ids, [json!("shared"), json!("beta-1")]);
-    let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(listed_ids(&listed), [json!("shared"), json!("beta-1")]);
+    let log = captured.log();
     assert!(log.contains("left out a session"), "{log}");
     assert!(
         log.contains("server=beta") && log.contains("session=\"shared\""),
@@ -485,7 +496,7 @@ async fn listed(hub: &mut Hubbed) -> Value {
 }
 
 #[tokio::test]
-async fn a_relayed_server_whose_list_fails_makes_the_merged_list_partial() {
+async fn a_relayed_server_whose_list_fails_makes_the_merged_list_partial_by_name() {
     let mut hub = Hubbed::serving(&["own"], &[(BROKEN, &[])]).greeted().await;
 
     let listed = listed(&mut hub).await;
@@ -499,8 +510,29 @@ async fn a_relayed_server_whose_list_fails_makes_the_merged_list_partial() {
         "{listed}"
     );
     assert_eq!(
+        listed["result"]["_meta"]["sh.uniji/sessionList"]["partialBackends"],
+        json!([BROKEN]),
+        "only the failed server's part may yet hold a row: {listed}"
+    );
+    assert_eq!(
         listed["result"]["_meta"]["sh.uniji/sessionList"]["seq"], 0,
         "the hub's own count, before any event: {listed}"
+    );
+}
+
+#[tokio::test]
+async fn an_empty_list_without_meta_is_an_answer_beside_a_failed_server() {
+    let mut hub = Hubbed::serving_as(NO_META, &[], &[(BROKEN, &[])])
+        .greeted()
+        .await;
+
+    let listed = listed(&mut hub).await;
+
+    assert!(listed.get("error").is_none(), "{listed}");
+    assert_eq!(listed["result"]["sessions"], json!([]), "{listed}");
+    assert_eq!(
+        listed["result"]["_meta"]["sh.uniji/sessionList"]["partial"], true,
+        "{listed}"
     );
 }
 
@@ -1073,13 +1105,11 @@ async fn a_relayed_server_that_stops_keeps_its_rows_and_refuses_by_name() {
     .await;
 
     assert!(stopped.get("error").is_some(), "{stopped}");
-    let ids: Vec<_> = after["result"]["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| row["sessionId"].clone())
-        .collect();
-    assert_eq!(ids, [json!("own"), json!("beta-1")], "{after}");
+    assert_eq!(
+        listed_ids(&after),
+        [json!("own"), json!("beta-1")],
+        "{after}"
+    );
     assert_eq!(
         meta_of(&after["result"]["sessions"][1]),
         (json!("beta/claude"), json!("beta/acct"))
@@ -1087,6 +1117,11 @@ async fn a_relayed_server_that_stops_keeps_its_rows_and_refuses_by_name() {
     assert_eq!(
         after["result"]["_meta"]["sh.uniji/sessionList"]["partial"],
         true
+    );
+    assert_eq!(
+        after["result"]["_meta"]["sh.uniji/sessionList"]["partialBackends"],
+        json!(["beta"]),
+        "the core's part is whole: {after}"
     );
     let message = refused["error"]["message"].as_str().unwrap_or_default();
     assert!(message.contains("beta"), "{refused}");
@@ -1499,7 +1534,7 @@ async fn a_handshake_answered_past_the_deadline_is_pushed_as_live() {
 }
 
 #[tokio::test]
-async fn a_relayed_backends_link_going_down_is_pushed() {
+async fn a_relayed_backends_lost_link_is_pushed_as_reconnecting() {
     let mut hub = Hubbed::serving(&[], &[("beta", &["beta-1"])]);
     greet(&mut hub).await;
     listed(&mut hub).await;
@@ -1509,15 +1544,15 @@ async fn a_relayed_backends_link_going_down_is_pushed() {
         "params": {"sessionId": "beta-1", "title": STOP}}),
     )
     .await;
-    let down = backend_changed(&mut hub).await;
+    let lost = backend_changed(&mut hub).await;
 
     assert_eq!(
-        (&down["id"], &down["link"]),
-        (&json!("beta"), &json!("down"))
+        (&lost["id"], &lost["link"]),
+        (&json!("beta"), &json!("reconnecting"))
     );
     assert!(
-        down["since"].is_u64() && down["reason"].is_string(),
-        "{down}"
+        lost["since"].is_u64() && lost["reason"].is_string(),
+        "{lost}"
     );
 }
 
@@ -1544,16 +1579,7 @@ async fn a_relayed_server_reporting_its_upstream_lost_is_pushed_and_keeps_its_ro
         )
     );
     assert!(down["since"].is_u64(), "{down}");
-    let ids: Vec<_> = listing["result"]["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| row["sessionId"].clone())
-        .collect();
-    assert!(
-        ids.contains(&json!("beta/beta-1")) || ids.contains(&json!("beta-1")),
-        "{listing}"
-    );
+    assert_eq!(listed_ids(&listing), [json!("beta-1")], "{listing}");
 
     assert_eq!(
         listing["result"]["_meta"]["sh.uniji/sessionList"]["partial"], true,
@@ -1582,13 +1608,13 @@ async fn a_relayed_server_announcing_its_stop_is_pushed_as_restarting() {
     )
     .await;
     let restarting = backend_changed(&mut hub).await;
-    let down = backend_changed(&mut hub).await;
+    let lost = backend_changed(&mut hub).await;
 
     assert_eq!(restarting["id"], "beta", "not the one beta names itself");
     assert_eq!(restarting["link"], "restarting");
-    assert_eq!(down["link"], "down");
-    assert_eq!(down["capabilities"], served_by("beta"), "as last known");
-    assert_eq!(down["since"], restarting["since"], "one drop, one date");
+    assert_eq!(lost["link"], "reconnecting");
+    assert_eq!(lost["capabilities"], served_by("beta"), "as last known");
+    assert_eq!(lost["since"], restarting["since"], "one drop, one date");
 }
 
 #[tokio::test]
@@ -1598,7 +1624,10 @@ async fn a_link_lost_before_the_handshake_is_answered_is_in_the_answer_alone() {
     let accepted = greet(&mut hub).await;
     let (_, told) = call(&mut hub, 1, method::LIST_AGENTS, Value::Null).await;
 
-    assert_eq!(accepted.pointer(BACKENDS).unwrap()[1]["link"], "down");
+    assert_eq!(
+        accepted.pointer(BACKENDS).unwrap()[1]["link"],
+        "reconnecting"
+    );
     assert_eq!(told, Vec::<Value>::new());
 }
 
@@ -1764,7 +1793,7 @@ async fn a_link_lost_during_a_repeated_handshake_is_pushed_and_keeps_its_agents(
     let accepted = next_unhurried(&mut hub).await;
 
     assert_eq!(pushed["method"], notification::BACKEND_CHANGED, "{pushed}");
-    assert_eq!(pushed["params"]["backend"]["link"], "down");
+    assert_eq!(pushed["params"]["backend"]["link"], "reconnecting");
     let lost = &accepted.pointer(ADVERTISED).unwrap()[1];
     assert_eq!(
         (&lost["name"], &lost["available"]),
@@ -1841,7 +1870,7 @@ async fn a_relayed_server_without_a_credential_is_down_naming_it_and_the_others_
     assert_eq!(links, [(CORE, "live"), ("bare", "down"), ("beta", "live")]);
     let reason = backends[1]["reason"].as_str().unwrap();
     assert!(
-        reason.contains("bare") && reason.contains("uniji server add bare --relay"),
+        reason.contains("bare") && reason.contains("uniji server add bare`"),
         "{reason}"
     );
     assert_eq!(
@@ -1891,4 +1920,39 @@ async fn a_connection_that_greets_no_relayed_server_opens_no_link_to_one() {
             "{profile}"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connections_first_list_leaves_out_a_slow_relay_within_the_connect_budget() {
+    let mut hub = Hubbed::serving(&["core-1"], &[(SLOW, &["slow-1"])])
+        .greeted()
+        .await;
+    let started = tokio::time::Instant::now();
+
+    let (listed, _) = call(&mut hub, 1, method::LIST_SESSIONS, json!({})).await;
+
+    assert!(started.elapsed() < SLOW_BY, "{:?}", started.elapsed());
+    assert_eq!(
+        names(&listed, "/result/sessions", "sessionId"),
+        [json!("core-1")]
+    );
+    assert_eq!(
+        listed["result"]["_meta"]["sh.uniji/sessionList"]["partial"],
+        true
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_list_waits_for_a_slow_relay() {
+    let mut hub = Hubbed::serving(&["core-1"], &[(SLOW, &["slow-1"])])
+        .greeted()
+        .await;
+    call(&mut hub, 1, method::LIST_SESSIONS, json!({})).await;
+
+    let (listed, _) = call(&mut hub, 2, method::LIST_SESSIONS, json!({})).await;
+
+    assert_eq!(
+        names(&listed, "/result/sessions", "sessionId"),
+        [json!("core-1"), json!("slow-1")]
+    );
 }

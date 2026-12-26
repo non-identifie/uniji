@@ -2,18 +2,18 @@
 
 use crate::common;
 
-use std::sync::Arc;
-
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use uniji_protocol::entry::EntryBody;
 use uniji_protocol::event::Event;
-use uniji_protocol::prompt::{PromptRequest, PromptRequestExt};
 use uniji_protocol::session::OpenSessionRequest;
 use uniji_server::backend::{Emitted, Withdrawal};
 use uniji_server::snapshot::SnapshotHold;
 
-use common::{connected, event_frame, opened, seen, session, until, user_messages};
+use common::{
+    connected, event_frame, opened, push_turn_end, seen, session, spawn_prompt, until,
+    until_folded, user_messages,
+};
 
 fn stored_prompt(row: u64, text: &str) -> Value {
     json!({"id": row, "role": "user", "content": text, "active": 1,
@@ -22,18 +22,6 @@ fn stored_prompt(row: u64, text: &str) -> Value {
 
 const OTHER: &str = "20261029_other";
 const OTHER_RUNTIME: &str = "rt-other";
-
-fn spawn_prompt(
-    hub: &Arc<uniji_hermes::Hub>,
-    text: &str,
-) -> tokio::task::JoinHandle<Result<Value, uniji_protocol::envelope::RpcError>> {
-    let hub = Arc::clone(hub);
-    let text = text.to_string();
-    tokio::spawn(async move {
-        hub.prompt(PromptRequest::text(session(), text), Withdrawal::never())
-            .await
-    })
-}
 
 async fn read_made(fake: &uniji_hermes::testing::FakeHermes, count: usize) {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -97,15 +85,7 @@ async fn a_turn_whose_stored_prompt_is_synthetic_or_already_shown_records_none()
     ]);
 
     fake.push(event_frame("message.start", &json!({}), 1));
-    fake.push(event_frame(
-        "session.usage",
-        &json!({"usage": {"context_used": 10, "context_max": 100}}),
-        2,
-    ));
-    until(&mut events, |event| {
-        matches!(event, Event::SessionUsageChanged(_)).then_some(())
-    })
-    .await;
+    until_folded(&fake, &mut events, 2).await;
 
     assert_eq!(user_messages(&opened(&hub).await.transcript).len(), before);
 }
@@ -119,33 +99,16 @@ async fn a_queued_prompt_waits_through_another_clients_turn_for_its_own() {
     common::prompt(&hub, "first").await;
     let mut events = hub.events();
     fake.push(event_frame("message.start", &json!({}), 1));
-    let queued = {
-        let hub = Arc::clone(&hub);
-        tokio::spawn(async move {
-            hub.prompt(
-                PromptRequest::text(session(), "second"),
-                Withdrawal::never(),
-            )
-            .await
-        })
-    };
+    let queued = spawn_prompt(&hub, "second", Withdrawal::never());
     seen(&fake, "prompt.submit", 2).await;
-    fake.push(event_frame(
-        "message.complete",
-        &json!({"status": "complete"}),
-        2,
-    ));
+    push_turn_end(&fake, 2);
 
     fake.store(vec![stored_prompt(9001, "from hermex")]);
     fake.push(event_frame("message.start", &json!({}), 3));
     assert_eq!(next_user_message(&mut events).await, "from hermex");
     assert!(!queued.is_finished());
 
-    fake.push(event_frame(
-        "message.complete",
-        &json!({"status": "complete"}),
-        4,
-    ));
+    push_turn_end(&fake, 4);
     fake.store(vec![stored_prompt(9003, "second")]);
     fake.push(event_frame("message.start", &json!({}), 5));
     queued.await.expect("joined").expect("accepted");
@@ -167,13 +130,7 @@ async fn a_prompt_hermes_queues_behind_a_turn_the_client_has_not_heard_waits_for
     opened(&hub).await;
     let before = user_messages(&opened(&hub).await.transcript).len();
     fake.answer_next("prompt.submit", Ok(json!({"status": "queued"})));
-    let prompt = {
-        let hub = Arc::clone(&hub);
-        tokio::spawn(async move {
-            hub.prompt(PromptRequest::text(session(), "mine"), Withdrawal::never())
-                .await
-        })
-    };
+    let prompt = spawn_prompt(&hub, "mine", Withdrawal::never());
     seen(&fake, "prompt.submit", 1).await;
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(!prompt.is_finished());
@@ -198,13 +155,7 @@ async fn a_turn_hermes_starts_itself_leaves_a_queued_prompt_waiting() {
     let (fake, hub) = connected().await;
     opened(&hub).await;
     fake.answer_next("prompt.submit", Ok(json!({"status": "queued"})));
-    let prompt = {
-        let hub = Arc::clone(&hub);
-        tokio::spawn(async move {
-            hub.prompt(PromptRequest::text(session(), "mine"), Withdrawal::never())
-                .await
-        })
-    };
+    let prompt = spawn_prompt(&hub, "mine", Withdrawal::never());
     seen(&fake, "prompt.submit", 1).await;
     let mut events = hub.events();
     fake.store(vec![
@@ -213,22 +164,10 @@ async fn a_turn_hermes_starts_itself_leaves_a_queued_prompt_waiting() {
     ]);
 
     fake.push(event_frame("message.start", &json!({}), 1));
-    fake.push(event_frame(
-        "session.usage",
-        &json!({"usage": {"context_used": 10, "context_max": 100}}),
-        2,
-    ));
-    until(&mut events, |event| {
-        matches!(event, Event::SessionUsageChanged(_)).then_some(())
-    })
-    .await;
+    until_folded(&fake, &mut events, 2).await;
     assert!(!prompt.is_finished());
 
-    fake.push(event_frame(
-        "message.complete",
-        &json!({"status": "complete"}),
-        3,
-    ));
+    push_turn_end(&fake, 3);
     fake.store(vec![stored_prompt(9002, "mine")]);
     fake.push(event_frame("message.start", &json!({}), 4));
     prompt.await.expect("joined").expect("accepted");
@@ -242,15 +181,7 @@ async fn a_slow_read_of_a_foreign_prompt_holds_up_no_other_session() {
         "session.resume",
         Ok(json!({"session_id": OTHER_RUNTIME, "messages": [], "running": false})),
     );
-    hub.open_session(
-        OpenSessionRequest {
-            session_id: OTHER.into(),
-            limit: None,
-        },
-        &SnapshotHold::none(),
-    )
-    .await
-    .expect("opens");
+    common::open(&hub, OTHER).await.expect("opens");
     let mut events = hub.events();
     fake.store(vec![stored_prompt(9001, "from hermex")]);
     fake.hold_reads();
@@ -289,15 +220,11 @@ async fn a_turn_another_client_starts_while_the_clients_prompt_awaits_its_answer
         Ok(json!({"status": "queued"})),
     );
 
-    let prompt = spawn_prompt(&hub, "mine");
+    let prompt = spawn_prompt(&hub, "mine", Withdrawal::never());
     assert_eq!(next_user_message(&mut events).await, "from hermex");
     assert!(!prompt.is_finished());
 
-    fake.push(event_frame(
-        "message.complete",
-        &json!({"status": "complete"}),
-        2,
-    ));
+    push_turn_end(&fake, 2);
     fake.store(vec![
         stored_prompt(9002, "mine"),
         stored_prompt(9001, "from hermex"),
@@ -323,15 +250,7 @@ async fn the_clients_turn_starting_ahead_of_its_answer_is_the_clients_without_a_
 
     common::prompt(&hub, "mine").await;
     let mut events = hub.events();
-    fake.push(event_frame(
-        "session.usage",
-        &json!({"usage": {"context_used": 10, "context_max": 100}}),
-        2,
-    ));
-    until(&mut events, |event| {
-        matches!(event, Event::SessionUsageChanged(_)).then_some(())
-    })
-    .await;
+    until_folded(&fake, &mut events, 2).await;
 
     let prompts = prompt_texts(&opened(&hub).await.transcript);
     assert_eq!(prompts[before..], ["mine"]);
@@ -344,29 +263,17 @@ async fn a_foreign_turn_heard_while_the_store_is_unreadable_leaves_the_clients_p
     opened(&hub).await;
     let before = prompt_texts(&opened(&hub).await.transcript).len();
     fake.answer_next("prompt.submit", Ok(json!({"status": "queued"})));
-    let prompt = spawn_prompt(&hub, "mine");
+    let prompt = spawn_prompt(&hub, "mine", Withdrawal::never());
     seen(&fake, "prompt.submit", 1).await;
     let mut events = hub.events();
 
     fake.push(event_frame("message.start", &json!({}), 1));
-    fake.push(event_frame(
-        "session.usage",
-        &json!({"usage": {"context_used": 10, "context_max": 100}}),
-        2,
-    ));
-    until(&mut events, |event| {
-        matches!(event, Event::SessionUsageChanged(_)).then_some(())
-    })
-    .await;
+    until_folded(&fake, &mut events, 2).await;
     assert_eq!(fake.reads().len(), 1);
     assert!(!prompt.is_finished());
     assert_eq!(prompt_texts(&opened(&hub).await.transcript).len(), before);
 
-    fake.push(event_frame(
-        "message.complete",
-        &json!({"status": "complete"}),
-        3,
-    ));
+    push_turn_end(&fake, 3);
     fake.store(vec![stored_prompt(9002, "mine")]);
     fake.push(event_frame("message.start", &json!({}), 4));
     prompt.await.expect("joined").expect("accepted");
@@ -382,9 +289,9 @@ async fn a_queued_prompt_takes_its_turn_wherever_it_waits() {
     opened(&hub).await;
     fake.answer_next("prompt.submit", Ok(json!({"status": "queued"})));
     fake.answer_next("prompt.submit", Ok(json!({"status": "queued"})));
-    let first = spawn_prompt(&hub, "first");
+    let first = spawn_prompt(&hub, "first", Withdrawal::never());
     seen(&fake, "prompt.submit", 1).await;
-    let second = spawn_prompt(&hub, "second");
+    let second = spawn_prompt(&hub, "second", Withdrawal::never());
     seen(&fake, "prompt.submit", 2).await;
 
     fake.store(vec![stored_prompt(9001, "second")]);
@@ -392,11 +299,7 @@ async fn a_queued_prompt_takes_its_turn_wherever_it_waits() {
     second.await.expect("joined").expect("accepted");
     assert!(!first.is_finished());
 
-    fake.push(event_frame(
-        "message.complete",
-        &json!({"status": "complete"}),
-        2,
-    ));
+    push_turn_end(&fake, 2);
     fake.store(vec![stored_prompt(9002, "first")]);
     fake.push(event_frame("message.start", &json!({}), 3));
     first.await.expect("joined").expect("accepted");
@@ -407,7 +310,7 @@ async fn a_queued_prompt_fails_rather_than_waits_when_the_socket_drops() {
     let (fake, hub) = connected().await;
     opened(&hub).await;
     fake.answer_next("prompt.submit", Ok(json!({"status": "queued"})));
-    let prompt = spawn_prompt(&hub, "mine");
+    let prompt = spawn_prompt(&hub, "mine", Withdrawal::never());
     seen(&fake, "prompt.submit", 1).await;
 
     fake.drop_connections();

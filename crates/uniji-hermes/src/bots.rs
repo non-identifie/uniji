@@ -6,14 +6,13 @@ use std::hash::BuildHasher;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use crate::bot::Bot;
 use crate::gateway::Gateway;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use uniji_server::bot::{Bot, avatar_uri};
 
 use crate::translate::{self, Reading};
 
-const AVATAR_PREFIX: &str = "uniji://media/bot-avatar/";
 const CANONICAL_TITLE: &str = "Bot Chat";
 
 /// Desktop's order: `apps/desktop/src/plugins/hermes-bots/labels.ts` `displayName`.
@@ -78,6 +77,11 @@ pub(crate) fn rows<S: BuildHasher>(
         .collect()
 }
 
+/// A canonical chat stored without `hidden` is in `session.list` too, under the same id.
+pub(crate) fn drop_listed(listed: &mut Vec<Value>, bots: &[Value]) {
+    listed.retain(|row| !bots.iter().any(|bot| bot["id"] == row["id"]));
+}
+
 /// Hermes' identity for a bot's chat, read off a stored row: hidden and titled exactly so.
 pub(crate) fn is_canonical(stored: &Value) -> bool {
     let hidden = match &stored["hidden"] {
@@ -139,26 +143,15 @@ pub(crate) fn is_bot(row: &Value) -> bool {
     row["bot_profile"].is_string()
 }
 
+pub(crate) fn held<S: BuildHasher>(rows: &HashMap<String, Value, S>) -> Vec<Value> {
+    rows.values().filter(|row| is_bot(row)).cloned().collect()
+}
+
 pub(crate) fn bot(row: &Value) -> Option<Bot> {
     row["bot_profile"].as_str()?;
     Some(Bot {
         avatar: row["bot_avatar"].as_str().map(ToString::to_string),
     })
-}
-
-/// Clients cache an avatar by uri, so the content's stamp is what makes a new image a new uri.
-pub(crate) fn avatar_uri(profile: &str, stamp: Option<&str>) -> String {
-    match stamp {
-        Some(stamp) => format!("{AVATAR_PREFIX}{profile}?v={stamp}"),
-        None => format!("{AVATAR_PREFIX}{profile}"),
-    }
-}
-
-/// The profile an avatar uri names, whatever version it carries.
-pub(crate) fn avatar_profile(uri: &str) -> Option<&str> {
-    let named = uri.strip_prefix(AVATAR_PREFIX)?;
-    let profile = named.split_once('?').map_or(named, |(profile, _)| profile);
-    (!profile.is_empty()).then_some(profile)
 }
 
 pub(crate) fn avatar_stamp(data_url: &str) -> String {
@@ -192,10 +185,10 @@ fn phrase(reading: Reading) -> Option<String> {
             delivery: Some(name),
             ..
         } => return Some(name),
-        Reading::User { text, .. }
-        | Reading::Assistant {
+        Reading::User { text, .. } => text,
+        Reading::Assistant {
             reply: Some(text), ..
-        } => text,
+        } => crate::media::without_tags(&text),
         Reading::Assistant { reply: None, .. } | Reading::Tool => return None,
     };
     uniji_server::headline::first_line(&text).map(ToString::to_string)
@@ -209,19 +202,6 @@ pub(crate) fn data_url(url: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_avatar_uri_names_its_profile_whatever_its_version() {
-        let stamp = avatar_stamp("data:image/png;base64,iVBOR");
-        let uri = avatar_uri("marcel", Some(&stamp));
-        assert_eq!(uri, format!("uniji://media/bot-avatar/marcel?v={stamp}"));
-        assert_eq!(avatar_profile(&uri), Some("marcel"));
-        assert_eq!(
-            avatar_profile("uniji://media/bot-avatar/marcel"),
-            Some("marcel")
-        );
-        assert_eq!(avatar_profile("uniji://media/bot-avatar/?v=1"), None);
-    }
 
     #[test]
     fn the_stamp_follows_the_bytes() {
@@ -261,6 +241,15 @@ mod tests {
             headline(&[delivery, reply]).as_deref(),
             Some("All quiet overnight.")
         );
+    }
+
+    #[test]
+    fn a_reply_that_only_hands_over_a_file_leaves_the_headline_before_it() {
+        let rows = [
+            json!({"id": 1, "role": "assistant", "content": "MEDIA:/a.png\nHere it is."}),
+            json!({"id": 2, "role": "assistant", "content": "MEDIA:/b.png"}),
+        ];
+        assert_eq!(headline(&rows).as_deref(), Some("Here it is."));
     }
 
     #[test]

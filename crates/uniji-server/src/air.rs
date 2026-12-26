@@ -99,6 +99,8 @@ air_names! {
     /// What a choice is, such as a mode that approves by itself. A server relays
     /// it and a client reads it.
     Kind = "kind", [Read], [CLAUDE, CODEX];
+    /// What an approval's heading and reason read as.
+    Permission = "permission", [Read], [CLAUDE, CODEX];
     /// The free-text companion of a question, under a property's `_meta` itself.
     /// Codex's carries no question, so its companion is read from its own `_meta`.
     CustomAnswer = "_askUserQuestionCustomAnswer", [Read], [CLAUDE];
@@ -174,6 +176,13 @@ pub fn prompt_suggestions(payload: &Value) -> Option<Vec<String>> {
             .map(|suggestion| suggestion.text)
             .collect(),
     )
+}
+
+/// Why the agent asks rather than runs, read from an [`AirName::Permission`] payload.
+#[must_use]
+pub fn permission_reason(payload: &Value) -> Option<&str> {
+    let reason = payload.get("description")?.as_str()?.trim();
+    (!reason.is_empty()).then_some(reason)
 }
 
 const ADAPTERS: [&str; 2] = [CLAUDE, CODEX];

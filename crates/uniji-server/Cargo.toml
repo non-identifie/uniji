@@ -18,7 +18,7 @@ path = "src/lib.rs"
 
 [dependencies]
 uniji-protocol = { workspace = true }
-agent-client-protocol = { workspace = true, features = ["unstable_session_cursors", "unstable_session_rewind"] }
+agent-client-protocol = { workspace = true, features = ["unstable_session_cursors"] }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-tungstenite = { workspace = true }
 futures = { workspace = true }

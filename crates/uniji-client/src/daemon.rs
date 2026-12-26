@@ -214,6 +214,7 @@ pub async fn reach_socket(instance: &Instance) -> Result<Option<UnixStream>> {
     let Some(job) = instance.supervisor_job() else {
         return Ok(None);
     };
+    ensure_job_runs_daemon(&job)?;
     let stream = wait_for_socket(socket_path, SUPERVISED_WAIT)
         .await
         .with_context(|| {
@@ -238,6 +239,7 @@ async fn reach_or_start(
     }
 
     if let Some(job) = instance.supervisor_job() {
+        ensure_job_runs_daemon(&job)?;
         let stream = wait_for_socket(socket_path, SUPERVISED_WAIT)
             .await
             .with_context(|| {
@@ -258,6 +260,29 @@ async fn reach_or_start(
     adopt_spawned(socket_path, stream, wanted, agents, child, &log).await
 }
 
+/// Refuses at once a job that runs a Uniji subcommand other than `daemon`: it never binds the
+/// socket, so waiting on it only ends in blaming a healthy job. A job whose command cannot be
+/// read, or is not a plain Uniji invocation such as a shell wrapper, is waited for as before.
+fn ensure_job_runs_daemon(job: &Path) -> Result<()> {
+    let Some(command) = uniji_config::job_command(job) else {
+        return Ok(());
+    };
+    let [program, subcommand, ..] = command.as_slice() else {
+        return Ok(());
+    };
+    let program = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if program.starts_with("uniji") && !subcommand.starts_with('-') && subcommand != "daemon" {
+        bail!(
+            "{} serves no daemon: it runs `{program} {subcommand}`",
+            job.display()
+        );
+    }
+    Ok(())
+}
+
 fn spawned_failed(log: &Path) -> String {
     format!(
         "the daemon Uniji just started did not come up — see {}",
@@ -275,16 +300,21 @@ async fn adopt_spawned(
     child: u32,
     log: &Path,
 ) -> Result<(Connection, bool)> {
-    let ours = stream
-        .peer_cred()
-        .ok()
-        .and_then(|peer| peer.pid())
-        .is_some_and(|pid| u32::try_from(pid).is_ok_and(|pid| pid == child));
+    let ours = bound_by_child(&stream.peer_cred().map(|peer| peer.pid()), child);
     match probe(stream, wanted, agents).await {
         Probe::Healthy(connection) => Ok((*connection, ours)),
         Probe::Mismatched(running) => Err(mismatched(socket_path, &running, &wanted.adapters)),
         Probe::Unidentified(reason) if ours => Err(anyhow!(reason)).context(spawned_failed(log)),
         Probe::Unidentified(reason) => Err(unidentified(socket_path, &reason)),
+    }
+}
+
+/// Whether the socket's peer is `child`. One that cannot be read counts as `child`, since
+/// disowning it would leave a redial refusing to restart the daemon this call started.
+fn bound_by_child(peer: &std::io::Result<Option<i32>>, child: u32) -> bool {
+    match peer {
+        Ok(Some(pid)) => u32::try_from(*pid).is_ok_and(|pid| pid == child),
+        Ok(None) | Err(_) => true,
     }
 }
 
@@ -406,16 +436,17 @@ fn unidentified(socket_path: &Path, reason: &str) -> anyhow::Error {
     )
 }
 
+/// Completes `initialize` over a connected socket, as [`crate::handshake`] does.
+///
 /// # Errors
 ///
-/// When the far end refuses or never answers `initialize`.
+/// As [`crate::handshake`].
 pub async fn handshake_on(stream: UnixStream, client: &Implementation) -> Result<Connection> {
     handshake(UnixLink::new(stream), client).await
 }
 
-/// Starts a daemon logging to `daemon.log` in the data directory, and returns
-/// that path: the only log location a client can know for certain.
-/// The daemon's log, and the process id of the daemon started.
+/// Starts a daemon logging to `daemon.log` in the data directory, the only log location a
+/// client can know for certain, and returns that path and the daemon's process id.
 fn spawn_daemon(
     instance: &Instance,
     settings: &[uniji_config::layers::Setting],
@@ -509,10 +540,8 @@ mod tests {
 
     use super::*;
 
-    /// One binary now: a client that has to bring up a daemon re-invokes its
-    /// own executable with the `daemon` subcommand. Looking for a sibling
-    /// a sibling daemon executable would find nothing, breaking the one-command
-    /// entry point.
+    /// A client brings up a daemon by running its own executable with the `daemon`
+    /// subcommand: there is no sibling daemon executable to find.
     #[test]
     fn the_daemon_is_spawned_as_this_binary_with_the_daemon_subcommand() {
         let command = daemon_command();
@@ -675,6 +704,14 @@ mod tests {
         advertising_daemon(socket_path, declared, received)
     }
 
+    fn running(command: &str) -> (tempfile::TempDir, PathBuf, tokio::task::JoinHandle<()>) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let socket_path = dir.path().join("uniji.sock");
+        let agents = [adapter("default", command)];
+        let daemon = initializing_daemon(&socket_path, &agents, Arc::default());
+        (dir, socket_path, daemon)
+    }
+
     fn advertising_daemon(
         socket_path: &Path,
         declared: Vec<(&str, serde_json::Value)>,
@@ -772,15 +809,75 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_job_that_runs_no_daemon_is_named_without_the_wait() {
+        let home = tempfile::tempdir().expect("temp dir");
+        let instance = Instance::at(home.path().join(".uniji-fixtures"));
+        std::fs::create_dir_all(instance.data_dir()).expect("data dir");
+        let jobs = home.path().join("Library/LaunchAgents");
+        std::fs::create_dir_all(&jobs).expect("job dir");
+        std::fs::write(
+            jobs.join("sh.uniji.fixtures.daemon.plist"),
+            "<plist><dict><key>ProgramArguments</key><array>\
+             <string>/opt/bin/uniji</string><string>fixtures</string>\
+             <string>--listen</string><string>127.0.0.1:8430</string>\
+             </array></dict></plist>",
+        )
+        .expect("job file");
+
+        let started = Instant::now();
+        let by_connect = connect_or_spawn(&instance, &wanting("some-adapter"))
+            .await
+            .expect_err("refuses a job that serves no daemon")
+            .to_string();
+        let by_socket = reach_socket(&instance)
+            .await
+            .expect_err("refuses a job that serves no daemon")
+            .to_string();
+
+        assert!(started.elapsed() < Duration::from_secs(5), "waited");
+        for message in [by_connect, by_socket] {
+            assert!(
+                message.ends_with(
+                    "sh.uniji.fixtures.daemon.plist serves no daemon: it runs `uniji fixtures`"
+                ),
+                "{message}"
+            );
+        }
+        assert!(
+            !instance.daemon_log().exists(),
+            "the client started a daemon of its own"
+        );
+    }
+
+    #[test]
+    fn a_job_is_refused_only_when_it_plainly_runs_another_uniji_subcommand() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let verdict = |exec: &str| {
+            let job = dir.path().join("job.service");
+            std::fs::write(&job, format!("[Service]\nExecStart={exec}\n")).expect("job file");
+            ensure_job_runs_daemon(&job)
+        };
+
+        assert!(verdict("/bin/uniji daemon --listen 127.0.0.1:1").is_ok());
+        assert!(verdict("/bin/uniji-private daemon --instance fixtures").is_ok());
+        assert!(verdict("/bin/sh -c 'exec /bin/uniji daemon'").is_ok());
+        assert!(verdict("/bin/uniji --instance x daemon").is_ok());
+        assert!(ensure_job_runs_daemon(&dir.path().join("absent.service")).is_ok());
+
+        let refused = verdict("/bin/uniji fixtures --instance daemon --token s3cret")
+            .expect_err("a fixtures job serves no daemon")
+            .to_string();
+        assert!(
+            refused.ends_with("serves no daemon: it runs `uniji fixtures`"),
+            "{refused}"
+        );
+    }
+
     #[tokio::test]
     async fn a_daemon_that_answers_initialize_is_handed_over() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let socket_path = dir.path().join("uniji.sock");
-        let _daemon = initializing_daemon(
-            &socket_path,
-            &[adapter("default", "some-adapter")],
-            Arc::default(),
-        );
+        let (dir, _, _daemon) = running("some-adapter");
 
         let connection = connect_or_spawn(&Instance::at(dir.path()), &wanting("some-adapter"))
             .await
@@ -795,13 +892,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_daemon_this_client_did_not_start_is_never_started_again() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let socket_path = dir.path().join("uniji.sock");
-        let daemon = initializing_daemon(
-            &socket_path,
-            &[adapter("default", "some-adapter")],
-            Arc::default(),
-        );
+        let (dir, socket_path, daemon) = running("some-adapter");
 
         let (local, connection) =
             LocalDaemon::reach(&Instance::at(dir.path()), &wanting("some-adapter"))
@@ -830,13 +921,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_daemon_found_in_place_of_one_this_client_started_is_not_its_own() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let socket_path = dir.path().join("uniji.sock");
-        let daemon = initializing_daemon(
-            &socket_path,
-            &[adapter("default", "some-adapter")],
-            Arc::default(),
-        );
+        let (dir, socket_path, daemon) = running("some-adapter");
         let local = LocalDaemon {
             instance: Instance::at(dir.path()),
             wanted: wanting("some-adapter"),
@@ -893,13 +978,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_daemon_bound_by_another_process_after_a_spawn_is_not_this_clients() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let socket_path = dir.path().join("uniji.sock");
-        let _daemon = initializing_daemon(
-            &socket_path,
-            &[adapter("default", "some-adapter")],
-            Arc::default(),
-        );
+        let (dir, socket_path, _daemon) = running("some-adapter");
         let wanted = wanting("some-adapter");
         let log = dir.path().join("daemon.log");
         let reach = || async { UnixStream::connect(&socket_path).await.expect("listens") };
@@ -929,15 +1008,17 @@ mod tests {
         assert!(started, "the spawned process bound the socket");
     }
 
+    #[test]
+    fn a_peer_that_cannot_be_read_counts_as_the_spawned_daemon() {
+        assert!(bound_by_child(&Err(std::io::Error::other("no cred")), 7));
+        assert!(bound_by_child(&Ok(None), 7));
+        assert!(bound_by_child(&Ok(Some(7)), 7));
+        assert!(!bound_by_child(&Ok(Some(8)), 7));
+    }
+
     #[tokio::test]
     async fn a_daemon_bound_after_a_spawn_is_judged_by_whose_agents_count() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let socket_path = dir.path().join("uniji.sock");
-        let _daemon = initializing_daemon(
-            &socket_path,
-            &[adapter("default", "agent acp")],
-            Arc::default(),
-        );
+        let (dir, socket_path, _daemon) = running("agent acp");
         let stream = UnixStream::connect(&socket_path).await.expect("listens");
 
         let Err(error) = adopt_spawned(
@@ -1018,12 +1099,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_local_daemon_running_other_agents_is_reached_and_again_after_a_lost_link() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let _daemon = initializing_daemon(
-            &dir.path().join("uniji.sock"),
-            &[adapter("default", "agent acp")],
-            Arc::default(),
-        );
+        let (dir, _, _daemon) = running("agent acp");
 
         let (local, connection) =
             LocalDaemon::reach(&Instance::at(dir.path()), &wanting("other-adapter"))

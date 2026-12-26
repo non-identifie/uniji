@@ -26,12 +26,16 @@ name = "integration"
 path = "tests/integration.rs"
 
 [dependencies]
+agent-client-protocol = { workspace = true, features = ["unstable_session_fork"] }
+base64 = { workspace = true }
+futures = { workspace = true }
 uniji-config = { workspace = true }
 uniji-protocol = { workspace = true }
 jiff = { workspace = true }
 semver = { workspace = true }
 uniji-client = { workspace = true }
 uniji-adapter-host = { workspace = true }
+uniji-ahp = { workspace = true }
 uniji-daemon = { workspace = true }
 uniji-server = { workspace = true }
 uniji-tui = { workspace = true }
@@ -65,10 +69,12 @@ clap_mangen = "0.3.4"
 rmcp = { version = "3.8", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server", "client"] }
 tempfile = { workspace = true }
 futures = { workspace = true }
+rustix = { workspace = true, features = ["pty"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 # The in-process stub agents: the round-trip is exercised end to end over a real
 # socket without `npx`, a network, or a subscription.
 uniji-daemon = { workspace = true, features = ["testing"] }
+uniji-ahp = { workspace = true, features = ["testing"] }
 
 [lints.rust]
 unsafe_code = "forbid"

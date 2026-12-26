@@ -8,14 +8,10 @@ use uniji_opencode::Hub;
 use uniji_opencode::testing::FakeOpenCode;
 use uniji_protocol::event::Event;
 use uniji_protocol::prompt::{CancelTerminalRequest, CancelToolCallRequest};
-use uniji_protocol::session::{
-    ArchiveSessionRequest, ListSessionsRequest, ListSessionsResponse, OpenSessionRequest,
-    OpenSessionResponse,
-};
+use uniji_protocol::session::ArchiveSessionRequest;
 use uniji_server::backend::Emitted;
-use uniji_server::snapshot::SnapshotHold;
 
-use crate::common::connected;
+use crate::common::{connected, list_all, open, opened};
 
 const SESSION: &str = "ses_01JCAAAAAAAAAAAAAAAAAAAAAA";
 const POLL: Duration = Duration::from_millis(20);
@@ -40,33 +36,14 @@ fn job(id: &str, kind: &str, status: &str) -> Value {
 }
 
 async fn listed_background(hub: &Hub) -> Option<u32> {
-    let reply: Value = hub
-        .list_sessions(
-            ListSessionsRequest::default()
-                .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-        )
+    list_all(hub)
         .await
-        .expect("listed");
-    serde_json::from_value::<ListSessionsResponse>(reply)
-        .expect("a sessions result")
         .sessions
         .into_iter()
         .find(|session| session.id == SESSION)
         .expect("listed")
         .uniji
         .background
-}
-
-async fn open(hub: &Hub) {
-    hub.open_session(
-        OpenSessionRequest {
-            session_id: SESSION.into(),
-            limit: None,
-        },
-        &SnapshotHold::none(),
-    )
-    .await
-    .expect("opened");
 }
 
 async fn changed_to(events: &mut broadcast::Receiver<Emitted>, wanted: Option<u32>) {
@@ -105,7 +82,7 @@ async fn running_jobs_are_counted_on_the_row_until_they_end() {
     );
     let mut events = hub.events();
 
-    open(&hub).await;
+    open(&hub, SESSION).await;
 
     changed_to(&mut events, Some(2)).await;
     assert_eq!(listed_background(&hub).await, Some(2));
@@ -136,7 +113,7 @@ async fn a_count_whose_row_could_not_be_read_is_published_on_the_next_poll() {
     hub.set_job_poll(POLL);
     fake.set_jobs(SESSION, vec![job("1", "shell", "running")]);
     let mut events = hub.events();
-    open(&hub).await;
+    open(&hub, SESSION).await;
     changed_to(&mut events, Some(1)).await;
 
     fake.fail_session_reads(1);
@@ -151,7 +128,7 @@ async fn a_released_session_is_no_longer_polled() {
     hub.set_job_poll(POLL);
     fake.set_jobs(SESSION, vec![job("1", "shell", "running")]);
     let mut events = hub.events();
-    open(&hub).await;
+    open(&hub, SESSION).await;
     changed_to(&mut events, Some(1)).await;
 
     hub.archive(ArchiveSessionRequest::new(SESSION))
@@ -205,19 +182,8 @@ fn backgrounded(fake: &FakeOpenCode) {
 
 /// The shell's call and its terminal, as JSON, read from the held transcript.
 async fn call_and_terminal(hub: &Hub) -> (Value, Value) {
-    let reply = hub
-        .open_session(
-            OpenSessionRequest {
-                session_id: SESSION.into(),
-                limit: None,
-            },
-            &SnapshotHold::none(),
-        )
-        .await
-        .expect("opened");
-    let opened: OpenSessionResponse = serde_json::from_value(reply).expect("an opened session");
     let mut found = (Value::Null, Value::Null);
-    for entry in opened.transcript {
+    for entry in opened(hub, SESSION).await.transcript {
         let body = serde_json::to_value(&entry.body).expect("an entry");
         if body["toolCallId"] == CALL {
             found.0 = body;
@@ -326,7 +292,7 @@ async fn cancelling_a_background_shells_terminal_stops_it() {
     backgrounded(&fake);
     fake.set_shell_output(SHELL, "serving on :8080\n");
     fake.set_jobs(SESSION, vec![job("1", "shell", "running")]);
-    open(&hub).await;
+    open(&hub, SESSION).await;
     until(&hub, "the terminal stoppable", |_, terminal| {
         terminal["capabilities"] == json!({"cancel": {}})
     })
@@ -351,7 +317,7 @@ async fn cancelling_a_background_shells_terminal_stops_it() {
 async fn a_terminal_that_is_not_a_running_shell_cannot_be_cancelled() {
     let (fake, hub) = connected().await;
     backgrounded(&fake);
-    open(&hub).await;
+    open(&hub, SESSION).await;
 
     let refused = hub
         .cancel_terminal(CancelTerminalRequest::new(SESSION, CALL))
@@ -370,7 +336,7 @@ async fn stopping_a_background_shell_removes_it_and_drops_the_count() {
     fake.set_shell_output(SHELL, "serving on :8080\n");
     fake.set_jobs(SESSION, vec![job("1", "shell", "running")]);
     let mut events = hub.events();
-    open(&hub).await;
+    open(&hub, SESSION).await;
     changed_to(&mut events, Some(1)).await;
     until(&hub, "the shell followed", |call, _| {
         call["capabilities"] == json!({"cancel": {}})
@@ -422,7 +388,7 @@ async fn a_stopped_shell_keeps_its_end_and_terminal_across_a_history_read() {
     backgrounded(&fake);
     fake.set_shell_output(SHELL, "serving on :8080\n");
     fake.set_jobs(SESSION, vec![job("1", "shell", "running")]);
-    open(&hub).await;
+    open(&hub, SESSION).await;
     until(&hub, "the shell followed", |call, _| {
         call["capabilities"] == json!({"cancel": {}})
     })
@@ -459,7 +425,7 @@ async fn a_stopped_shell_keeps_its_end_and_terminal_across_a_history_read() {
 async fn a_call_that_is_not_a_running_shell_cannot_be_cancelled() {
     let (fake, hub) = connected().await;
     backgrounded(&fake);
-    open(&hub).await;
+    open(&hub, SESSION).await;
 
     let refused = hub
         .cancel_tool_call(CancelToolCallRequest::new(SESSION, CALL))

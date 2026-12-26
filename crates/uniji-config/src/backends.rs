@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 /// What answers at a server's address: the `kind` values of the
 /// `uniji://server/add` link. Open: a build registers the kinds it connects to, and
-/// every build connects to [`Self::UNIJI`] and [`Self::SSH`].
+/// every build connects to [`Self::UNIJI`], `ahp` and [`Self::SSH`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct BackendKind(Cow<'static, str>);
@@ -93,9 +93,9 @@ impl JsonSchema for BackendKind {
     }
 }
 
-/// The servers this machine's clients connect to, and the daemon for one marked `relay`,
-/// not what its own daemon runs: that is `[agents]`.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
+/// The servers this machine's clients connect to, and the daemon for one it relays, not
+/// what its own daemon runs: that is `[agents]`.
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
 #[serde(rename = "UserServer", rename_all = "kebab-case")]
 pub struct UserBackend {
     /// What answers at the address.
@@ -117,13 +117,47 @@ pub struct UserBackend {
     pub off: bool,
     /// Whether the daemon connects to it and serves its sessions beside its own, with the
     /// credential in the daemon's `secrets.json`. A client on this machine then reaches it
-    /// through the daemon alone. Refused on a `uniji` or `ssh` server.
+    /// through the daemon alone. Unset, the default instance relays a kind its build relays
+    /// by default and any other instance does not. `true` is refused on an `ssh` server.
     #[serde(default)]
     #[schemars(extend("x-read-by" = "daemon, client"))]
-    pub relay: bool,
-    #[serde(flatten, skip_serializing)]
+    pub relay: Option<bool>,
+    #[serde(flatten)]
     #[schemars(skip)]
     pub(crate) unknown: BTreeMap<String, toml::Value>,
+}
+
+/// Every declared key, its own `[servers.<id>.<kind>]` table included, and no unknown one.
+impl Serialize for UserBackend {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "kebab-case")]
+        struct Declared<'a> {
+            kind: &'a BackendKind,
+            address: &'a str,
+            name: Option<&'a str>,
+            ssh: Option<&'a SshServer>,
+            off: bool,
+            relay: Option<bool>,
+            #[serde(flatten)]
+            own_table: BTreeMap<&'a str, &'a toml::Value>,
+        }
+        Declared {
+            kind: &self.kind,
+            address: &self.address,
+            name: self.name.as_deref(),
+            ssh: self.ssh.as_ref(),
+            off: self.off,
+            relay: self.relay,
+            own_table: self
+                .unknown
+                .get_key_value(self.kind.as_str())
+                .map(|(key, table)| (key.as_str(), table))
+                .into_iter()
+                .collect(),
+        }
+        .serialize(serializer)
+    }
 }
 
 /// `[servers.<id>.ssh]`: the keys only an `ssh` server reads. Refuses an unknown key.
@@ -149,7 +183,7 @@ impl UserBackend {
             name: None,
             ssh: None,
             off: false,
-            relay: false,
+            relay: None,
             unknown: BTreeMap::new(),
         }
     }
@@ -169,10 +203,17 @@ impl UserBackend {
             .as_str()
     }
 
-    /// Whether the daemon relays it: marked `relay`, and not `off`.
+    /// Whether `relay` reads true, as written or as [`crate::UserConfig::relay_by_default`]
+    /// settled it.
+    #[must_use]
+    pub fn relays(&self) -> bool {
+        self.relay == Some(true)
+    }
+
+    /// Whether the daemon relays it: [`Self::relays`], and not `off`.
     #[must_use]
     pub fn is_relayed(&self) -> bool {
-        self.relay && !self.off
+        self.relays() && !self.off
     }
 
     /// The `uniji` binary its `[servers.<id>.ssh]` names, if any.

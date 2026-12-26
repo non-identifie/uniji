@@ -12,6 +12,8 @@ use uniji_protocol::session::SessionId;
 struct Held {
     session: Option<SessionId>,
     dropped: CancellationToken,
+    /// Written to the token file; a relayed session's token is minted again after a restart.
+    kept: bool,
     /// Kept on disk but refused: its session's file is there and did not restore.
     dormant: bool,
 }
@@ -21,6 +23,7 @@ impl Held {
         Self {
             session,
             dropped: CancellationToken::new(),
+            kept: true,
             dormant: false,
         }
     }
@@ -87,6 +90,7 @@ impl SessionTokens {
         };
         let bound: HashMap<&String, &SessionId> = tokens
             .iter()
+            .filter(|(_, held)| held.kept)
             .filter_map(|(token, held)| held.session.as_ref().map(|id| (token, id)))
             .collect();
         let written = serde_json::to_vec(&bound)
@@ -141,6 +145,26 @@ impl SessionTokens {
     pub fn mint(&self) -> std::io::Result<String> {
         let token = random_hex(16)?;
         self.held().insert(token.clone(), Held::new(None));
+        Ok(token)
+    }
+
+    /// Holds `token`, minted elsewhere, bound to no session, so the servers it opens see it held.
+    pub fn hold(&self, token: &str) {
+        self.held()
+            .entry(token.to_string())
+            .or_insert_with(|| Held::new(None));
+    }
+
+    /// Mints a token bound to `session_id` that the token file does not keep.
+    ///
+    /// # Errors
+    ///
+    /// When the system has no randomness to give.
+    pub fn mint_unkept(&self, session_id: SessionId) -> std::io::Result<String> {
+        let token = random_hex(16)?;
+        let mut held = Held::new(Some(session_id));
+        held.kept = false;
+        self.held().insert(token.clone(), held);
         Ok(token)
     }
 
@@ -214,7 +238,7 @@ fn drop_where(tokens: &mut HashMap<String, Held>, drop: impl Fn(&Held) -> bool) 
 }
 
 /// Owner-only, and swapped in whole so a crash never leaves half a file.
-fn write_private(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let staged = file.with_extension("json.tmp");
     let mut out = std::fs::OpenOptions::new()
         .write(true)

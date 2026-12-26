@@ -2,18 +2,17 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
+use ratatui::layout::Size;
 use serde_json::json;
 
 use uniji_client::merge::ListState;
 use uniji_protocol::account::{Account, AccountReport, UnavailableReason};
+use uniji_tui::Shell;
 use uniji_tui::keymap::Action;
-use uniji_tui::{Capabilities, Shell};
 use uniji_usage::source::fake::FakeSource;
 
 use crate::daemon::{start_daemon, start_daemon_reading};
-use crate::support::settle;
+use crate::support::{frame, settle};
 
 const DAY: u64 = 24 * 60 * 60 * 1000;
 
@@ -43,11 +42,7 @@ fn weekly(now: u64) -> Account {
 }
 
 fn text(shell: &Shell) -> String {
-    let mut terminal = Terminal::new(TestBackend::new(120, 24)).expect("a terminal");
-    terminal
-        .draw(|frame| shell.draw(frame, Capabilities::FLOOR))
-        .expect("draws");
-    terminal.backend().to_string()
+    frame(shell, Size::new(120, 24)).join("\n")
 }
 
 fn first_report(shell: &Shell) -> Option<&AccountReport> {
@@ -59,7 +54,7 @@ fn first_report(shell: &Shell) -> Option<&AccountReport> {
 async fn a_reading_is_drawn() {
     let account = weekly(now());
     let daemon = start_daemon_reading(FakeSource::answering(vec![account.clone()])).await;
-    let mut client = daemon.connect().await;
+    let mut client = daemon.served.connect().await;
     settle(&mut client, |shell| shell.offers(Action::Usage)).await;
 
     client.shell_mut().run(Action::Usage);
@@ -85,7 +80,7 @@ async fn a_reading_is_drawn() {
         },
         ..account
     };
-    uniji_daemon::usage::serving(&daemon.state, vec![expired]);
+    uniji_daemon::usage::serving(&daemon.served.state, vec![expired]);
     settle(&mut client, |shell| {
         matches!(first_report(shell), Some(AccountReport::Unavailable { .. }))
     })
@@ -98,7 +93,7 @@ async fn a_reading_is_drawn() {
     );
     assert!(!drawn.contains("Weekly"), "replaced whole: {drawn}");
 
-    uniji_daemon::usage::serving(&daemon.state, Vec::new());
+    uniji_daemon::usage::serving(&daemon.served.state, Vec::new());
     settle(&mut client, |shell| !shell.offers(Action::Usage)).await;
     assert!(!client.shell().showing_usage(), "the view closes with it");
     assert!(!text(client.shell()).contains("Usage"));
@@ -112,7 +107,7 @@ async fn a_backend_without_usage_shows_none() {
         (unadvertised, None),
         (advertised_and_empty, Some(Vec::new())),
     ] {
-        let mut client = daemon.connect().await;
+        let mut client = daemon.served.connect().await;
         settle(&mut client, |shell| {
             matches!(shell.reading().list, ListState::Loaded(_))
         })

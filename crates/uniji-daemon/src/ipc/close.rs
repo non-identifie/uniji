@@ -55,7 +55,7 @@ use crate::state::{DaemonCommand, SessionEntry, SharedState, TurnControl};
 /// turn end on a session it just closed. Closing that window means the event
 /// stream carrying a binding generation, which is a wider change than this
 /// verb.
-pub(super) async fn close(
+pub(crate) async fn close(
     params: CloseSessionRequest,
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {
@@ -87,7 +87,7 @@ pub(crate) async fn archive(
     encode_result(&ArchiveSessionResponse::new())
 }
 
-pub(super) async fn unarchive(
+pub(crate) async fn unarchive(
     params: UnarchiveSessionRequest,
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {
@@ -130,6 +130,15 @@ pub(super) enum Release {
     Archive,
 }
 
+impl Release {
+    const fn cutting_a_turn(self) -> &'static str {
+        match self {
+            Self::Close => "was closed before its turn ended",
+            Self::Archive => "was archived before its turn ended",
+        }
+    }
+}
+
 /// Closes or archives one session, as `kind` says; false when no such session is there.
 pub(super) async fn release(
     session_id: &SessionId,
@@ -151,6 +160,7 @@ pub(super) async fn release(
     // so a concurrent bind cannot publish a sender after this close observed `None`.
     let _binding = binding.lock().await;
     crate::archive_tool::disarm(state, session_id).await;
+    crate::finish_notice::released(state, session_id, kind.cutting_a_turn()).await;
 
     if let Some(turn) = turn.filter(TurnControl::is_running) {
         // Failure is logged rather than returned: the caller asked for the
@@ -200,7 +210,7 @@ pub(super) async fn release(
         state.resolve_pending_asks(session_id);
     }
 
-    let (closed_now, abandoned_calls, transcript) = {
+    let (closed_now, due, abandoned_calls, transcript) = {
         let mut sessions = state.sessions.lock().await;
         let Some(entry) = sessions.get_mut(session_id) else {
             return false;
@@ -223,7 +233,12 @@ pub(super) async fn release(
             entry.unread_since = None;
             crate::session_file::record_closed(state, session_id, Some(at)).await;
         }
-        (closed_now, abandoned_calls, Arc::clone(&entry.transcript))
+        let transcript = Arc::clone(&entry.transcript);
+        let due = closed_now
+            .then(|| crate::hooks::Archiving::of(state, &sessions, session_id))
+            .flatten()
+            .and_then(|archiving| state.hooks.await_removal(archiving));
+        (closed_now, due.map(Box::new), abandoned_calls, transcript)
     };
     crate::air_tasks::settle_abandoned(state, session_id, &transcript, abandoned_calls).await;
 
@@ -239,6 +254,9 @@ pub(super) async fn release(
     if released || closed_now {
         publish_session_changed(state, session_id).await;
         tracing::info!(session_id = %params.session_id, "closed the session at a client's request");
+    }
+    if let Some(due) = due {
+        crate::hooks::raise_archived(state, *due);
     }
     let state = Arc::clone(state);
     tokio::spawn(async move { crate::worktree_removal::sweep(&state).await });
@@ -298,7 +316,7 @@ pub(super) async fn reopen_unless(
         let Some(entry) = sessions.get_mut(session_id) else {
             return Err(RpcError::unknown_session(session_id));
         };
-        if revive == Revive::No && entry.archived_at.is_some() {
+        if revive.refuses(entry.archived_at) {
             return Err(archived(session_id));
         }
         let reopened = entry.archived_at.take().is_some();

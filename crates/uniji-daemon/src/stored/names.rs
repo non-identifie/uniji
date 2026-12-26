@@ -67,6 +67,7 @@ pub(super) const META: &[Name] = &[
     alike_with(key::LOCATION, &[alike("uri")]),
     alike_with(key::DIFF_CHANGE, &[alike("unplaced")]),
     alike_with(key::PROPERTY, &[alike("freeTextFor")]),
+    alike_with(key::ENUM_OPTION, &[alike("preview")]),
     alike_with(
         key::CHOICE,
         &[alike("default"), alike("recommended"), alike("ladder")],

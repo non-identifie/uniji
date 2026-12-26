@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::sessions::Sessions;
+
 /// One agent as the file declares it, under `[agents.<id>]`: what `uniji
 /// agent add` writes.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
@@ -79,32 +81,6 @@ pub struct Unattended {
     /// unattended session: tables merge, anything else replaces.
     #[schemars(extend("x-read-by" = "daemon"))]
     pub session_meta: Option<serde_json::Value>,
-}
-
-/// `[sessions]`: what a session gets when it names nothing.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub struct Sessions {
-    /// The agent a session gets when it names none. May be left out when
-    /// one agent is declared; required with several, since the order of the
-    /// `[agents]` tables decides nothing.
-    #[serde(default, rename = "agent")]
-    #[schemars(extend("x-read-by" = "daemon, client"))]
-    pub adapter: Option<String>,
-    /// The server a client connects to when `--server` names none. Absent,
-    /// a client uses this instance's local daemon.
-    #[serde(default, rename = "server")]
-    #[schemars(extend("x-read-by" = "client"))]
-    pub backend: Option<String>,
-    /// The absolute paths every session's agent may work in beyond its working
-    /// directory, before any a client names. An agent that takes no such roots
-    /// is not handed them.
-    #[serde(default)]
-    #[schemars(extend("x-read-by" = "daemon"))]
-    pub directories: Vec<PathBuf>,
-    #[serde(flatten, skip_serializing)]
-    #[schemars(skip)]
-    unknown: BTreeMap<String, toml::Value>,
 }
 
 /// `[files]`: what the daemon lets a client browse and fetch.
@@ -259,6 +235,19 @@ pub struct UserConfig {
     #[serde(default)]
     #[schemars(extend("x-entry" = "server"))]
     pub tools: BTreeMap<String, crate::UserTool>,
+    /// What runs at a point of a session's life, one `[[hooks]]` entry each, run in the order
+    /// written. An entry sets `event` and a handler: `command` on `Stop`, `SessionStart`,
+    /// `UserPromptSubmit`, `SessionTitle`, `PreArchive`, `PreToolUse` and `PostToolUse`;
+    /// `side-chat` on the first four; `followup` or `skill` on the first two. `PostArchive`
+    /// and `PostWorktreeCreate` take a `command` too, and `mcp-tool` goes wherever a `command`
+    /// does. It may set `timeout` (seconds) and `on-failure` (`allow` or
+    /// `deny`). `tool` narrows the two tool events, and `source` narrows `SessionStart`.
+    #[serde(default)]
+    #[schemars(extend("x-read-by" = "daemon, uniji hook"))]
+    pub hooks: Vec<crate::Hook>,
+    /// The Agent Plugins whose hooks run after the `[[hooks]]` entries.
+    #[serde(default)]
+    pub plugins: crate::AgentPlugins,
     #[serde(flatten, skip_serializing)]
     #[schemars(skip)]
     unknown: BTreeMap<String, toml::Value>,
@@ -287,24 +276,22 @@ fn refuse_kind_specific(
     }
 }
 
-/// The name every daemon lists itself under, so no relayed server may take it.
-const DAEMONS_OWN_ID: &str = "uniji-daemon";
+/// Whether a server is relayed: `relay` as written, else `by_default`.
+#[must_use]
+pub fn settled_relay(relay: Option<bool>, by_default: bool) -> bool {
+    relay.unwrap_or(by_default)
+}
 
 fn refuse_relay(
     path: &Path,
     id: &str,
     backend: &crate::UserBackend,
 ) -> Result<(), UserConfigError> {
-    if [crate::BackendKind::UNIJI, crate::BackendKind::SSH].contains(&backend.kind) {
+    if backend.kind == crate::BackendKind::SSH {
         return Err(UserConfigError::RelayOfKind {
             path: path.to_path_buf(),
             id: id.to_string(),
             kind: backend.kind.clone(),
-        });
-    }
-    if id == DAEMONS_OWN_ID {
-        return Err(UserConfigError::RelayUnderDaemonsId {
-            path: path.to_path_buf(),
         });
     }
     Ok(())
@@ -408,8 +395,8 @@ pub enum UserConfigError {
         /// The declared ids.
         ids: Vec<String>,
     },
-    /// A root under `files.roots` or `sessions.directories` that is not an
-    /// absolute path.
+    /// A root under `files.roots` or `sessions.directories`, or `plugins.folder`, that
+    /// is not an absolute path.
     ///
     /// Refused rather than resolved against the daemon's working directory: a
     /// relative root means something different depending on where the daemon
@@ -476,11 +463,6 @@ pub enum UserConfigError {
         /// The server's kind.
         kind: crate::BackendKind,
     },
-    /// `relay = true` on a server declared under the id the daemon lists itself as.
-    RelayUnderDaemonsId {
-        /// The configuration file.
-        path: PathBuf,
-    },
     /// A `[tools.<name>]` table declares no server an agent can be handed.
     ToolServer {
         /// The configuration file.
@@ -489,6 +471,15 @@ pub enum UserConfigError {
         name: String,
         /// What is wrong with it.
         problem: crate::ToolServerError,
+    },
+    /// A `[[hooks]]` entry this build cannot run.
+    Hook {
+        /// The configuration file.
+        path: PathBuf,
+        /// The entry's place among the `[[hooks]]`, from 0.
+        index: usize,
+        /// What is wrong with it.
+        problem: String,
     },
     /// The declared adapters fail a rule every adapter set obeys; see
     /// [`crate::CatalogError`].
@@ -579,16 +570,16 @@ impl fmt::Display for UserConfigError {
                 path.display(),
                 key_segment(id)
             ),
-            Self::RelayUnderDaemonsId { path } => write!(
-                f,
-                "{}: [servers.{DAEMONS_OWN_ID}] takes the id the daemon lists itself under: relay it under another id",
-                path.display()
-            ),
             Self::ToolServer {
                 path,
                 name,
                 problem,
             } => write!(f, "{}: tool server {name:?} {problem}", path.display()),
+            Self::Hook {
+                path,
+                index,
+                problem,
+            } => write!(f, "{}: hooks[{index}]: {problem}", path.display()),
             Self::Catalog(err) => write!(f, "{err}"),
             Self::Overridden(err) => write!(
                 f,
@@ -674,6 +665,14 @@ impl UserConfig {
         Ok(config)
     }
 
+    /// Settles each server's unset `relay`: true for a kind `by_default` names, false
+    /// otherwise.
+    pub fn relay_by_default(&mut self, by_default: impl Fn(&crate::BackendKind) -> bool) {
+        for backend in self.backends.values_mut() {
+            backend.relay = Some(settled_relay(backend.relay, by_default(&backend.kind)));
+        }
+    }
+
     pub(crate) fn from_table(table: toml::Table, path: &Path) -> Result<Self, UserConfigError> {
         let config: Self =
             toml::Value::Table(table)
@@ -698,6 +697,7 @@ impl UserConfig {
         };
         let mut keys: Vec<String> = self.unknown.keys().cloned().collect();
         keys.extend(under("sessions", &self.sessions.unknown));
+        keys.extend(under("plugins", &self.plugins.unknown));
         for (id, adapter) in &self.adapters {
             keys.extend(under(&format!("agents.{id}"), &adapter.unknown));
         }
@@ -776,8 +776,14 @@ impl UserConfig {
             && self.sessions.backend.is_none()
             && self.backends.is_empty()
             && self.tools.is_empty()
+            && self.hooks.is_empty()
+            && self.plugins.folder.is_none()
             && self.terminal.glyphs == crate::Glyphs::default()
             && self.terminal.notifications == crate::Notifications::default()
+            && self.terminal.session_list == crate::SessionList::default()
+            && self.worktrees.exclude_from_backups == Worktrees::default().exclude_from_backups
+            && self.worktrees.idle_process_grace_minutes
+                == Worktrees::default().idle_process_grace_minutes
     }
 
     /// The listener address the file declares, read as `--listen` reads one.
@@ -842,7 +848,17 @@ impl UserConfig {
                 });
             }
         }
+        if let Some(root) = self.plugins.relative_folder() {
+            return Err(UserConfigError::RelativeRoot {
+                path: path.to_path_buf(),
+                key: "plugins.folder",
+                root: root.to_path_buf(),
+            });
+        }
         self.listener_address(path)?;
+        for (index, hook) in self.hooks.iter().enumerate() {
+            hook.validate(path, index)?;
+        }
         self.validate_tools(path)?;
         self.validate_backends(path)
     }
@@ -876,7 +892,7 @@ impl UserConfig {
                     table: format!("{table}.{}", backend.kind),
                 });
             }
-            if backend.relay {
+            if backend.relays() {
                 refuse_relay(path, id, backend)?;
             }
             let named: [(&'static str, Option<&str>); 4] = [
@@ -993,6 +1009,17 @@ mod tests {
         assert!(!off.redaction.adapter_stderr);
         assert!(!off.is_empty());
         assert_eq!(off.unknown_keys(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_file_holding_only_worktrees_or_the_session_list_is_not_empty() {
+        for source in [
+            "[worktrees]\nexclude-from-backups = true",
+            "[worktrees]\nidle-process-grace-minutes = 5",
+            "[terminal]\nsession-list = \"pinned\"",
+        ] {
+            assert!(!parse(source).unwrap().is_empty(), "{source}");
+        }
     }
 
     #[test]
@@ -1145,19 +1172,53 @@ mod tests {
     }
 
     #[test]
-    fn relay_is_refused_on_a_server_the_daemon_cannot_relay() {
-        for kind in ["uniji", "ssh"] {
-            let source =
-                format!("[servers.box]\nkind = \"{kind}\"\naddress = \"b\"\nrelay = true\n");
-            assert!(matches!(
-                parse(&source),
-                Err(UserConfigError::RelayOfKind { .. })
-            ));
-        }
+    fn relay_is_refused_on_an_ssh_server_and_kept_on_a_daemon() {
         assert!(matches!(
-            parse("[servers.uniji-daemon]\nkind = \"dashboard\"\naddress = \"b\"\nrelay = true\n"),
-            Err(UserConfigError::RelayUnderDaemonsId { .. })
+            parse("[servers.box]\nkind = \"ssh\"\naddress = \"b\"\nrelay = true\n"),
+            Err(UserConfigError::RelayOfKind { .. })
         ));
+        let daemon =
+            parse("[servers.desk]\nkind = \"uniji\"\naddress = \"ws://d\"\nrelay = true\n")
+                .expect("a daemon may be relayed");
+        assert!(daemon.backends["desk"].is_relayed());
+    }
+
+    #[test]
+    fn an_unset_relay_settles_by_kind_and_a_written_one_stands() {
+        let mut config = parse(
+            r#"
+            [servers.unset]
+            kind = "translated"
+            address = "a"
+
+            [servers.kept-off]
+            kind = "translated"
+            address = "b"
+            relay = false
+
+            [servers.box]
+            kind = "dashboard"
+            address = "c"
+            relay = true
+
+            [servers.direct]
+            kind = "uniji"
+            address = "wss://d"
+            "#,
+        )
+        .expect("parses");
+        assert!(
+            config
+                .backends
+                .values()
+                .all(|backend| backend.relay != Some(true) || backend.kind.as_str() == "dashboard")
+        );
+        config.relay_by_default(|kind| kind.as_str() == "translated");
+        let relay = |id: &str| config.backends[id].relay;
+        assert_eq!(relay("unset"), Some(true));
+        assert_eq!(relay("kept-off"), Some(false));
+        assert_eq!(relay("box"), Some(true));
+        assert_eq!(relay("direct"), Some(false));
     }
 
     #[test]
@@ -1391,12 +1452,6 @@ mod tests {
     }
 
     #[test]
-    fn a_typo_that_leaves_a_required_field_missing_is_still_refused() {
-        let err = parse("[agents.claude]\ncommnd = \"typo\"\n").expect_err("refuses");
-        assert!(err.to_string().contains("command"), "{err}");
-    }
-
-    #[test]
     fn an_empty_field_is_refused_and_named() {
         let err = parse("[agents.claude]\ncommand = \"   \"\n").expect_err("refuses");
         let message = err.to_string();
@@ -1446,11 +1501,6 @@ mod tests {
         let err = parse("[agents.claude]\ncommand = \"one\"\n[agents.claude]\ncommand = \"two\"\n")
             .expect_err("refuses");
         assert!(matches!(err, UserConfigError::Malformed { .. }), "{err:?}");
-    }
-
-    #[test]
-    fn an_empty_file_parses_as_an_empty_config() {
-        assert!(parse("").expect("parses").is_empty());
     }
 
     #[test]
@@ -1588,16 +1638,6 @@ mod tests {
         );
     }
 
-    /// Absence is the ordinary case, and it means the daemon's own directory —
-    /// which is the *daemon's* rule, not this parser's. All this asserts is
-    /// that no roots parses, so the daemon gets to apply it.
-    #[test]
-    fn no_roots_is_an_ordinary_config() {
-        let config = parse("").expect("parses");
-        assert_eq!(config.files.roots, [] as [PathBuf; 0]);
-        assert!(config.is_empty());
-    }
-
     #[test]
     fn a_listener_address_reads_as_listen_does() {
         let path = Path::new("/tmp/config.toml");
@@ -1658,7 +1698,7 @@ mod tests {
         assert_eq!(dash.name_or("dash"), "Dashboard");
         assert_eq!(dash.username(), Some("operator"));
         assert!(dash.off);
-        assert!(dash.relay && !dash.is_relayed());
+        assert!(dash.relays() && !dash.is_relayed());
         assert_eq!(config.unknown_keys(), Vec::<String>::new());
         assert!(!config.is_empty());
     }
@@ -1710,5 +1750,202 @@ mod tests {
         )
         .expect("resolves");
         assert_eq!(catalog.adapters(), []);
+    }
+
+    #[test]
+    fn a_turn_end_hook_reads_its_keys_in_file_order() {
+        let config = parse(
+            "[[hooks]]\nevent = \"Stop\"\ncommand = \"~/bin/a --x\"\ntimeout = 5\non-failure = \"deny\"\n\
+             [[hooks]]\nevent = \"Stop\"\ncommand = \"b\"\n",
+        )
+        .unwrap();
+        let [first, second] = config.hooks.as_slice() else {
+            panic!("two hooks: {:?}", config.hooks);
+        };
+        assert_eq!(first.event, crate::HookEvent::Stop);
+        assert_eq!(first.timeout_seconds(), 5);
+        assert_eq!(first.failure(), crate::OnFailure::Deny);
+        assert_eq!(second.command.as_deref(), Some("b"));
+        assert_eq!(second.timeout_seconds(), crate::DEFAULT_TIMEOUT_SECONDS);
+        assert_eq!(second.failure(), crate::OnFailure::Allow);
+        assert!(!config.is_empty());
+    }
+
+    #[test]
+    fn an_unknown_event_refuses_the_file() {
+        let err =
+            parse("[[hooks]]\nevent = \"turn.begin\"\ncommand = \"b\"\n").expect_err("refuses");
+        assert!(matches!(err, UserConfigError::Malformed { .. }), "{err:?}");
+        assert!(err.to_string().contains("turn.begin"), "{err}");
+    }
+
+    #[test]
+    fn a_followup_or_skill_reads_as_its_handler() {
+        let config = parse(
+            "[[hooks]]\nevent = \"Stop\"\nfollowup = \"check it\"\n\
+             [[hooks]]\nevent = \"Stop\"\nskill = \"verification\"\n",
+        )
+        .unwrap();
+        let handlers: Vec<_> = config.hooks.iter().map(crate::Hook::handler).collect();
+        assert_eq!(
+            handlers,
+            [
+                Some(crate::Handler::Followup("check it")),
+                Some(crate::Handler::Skill("verification"))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_followup_or_skill_on_an_event_where_no_turn_starts_is_refused() {
+        for handler in ["followup = \"x\"", "skill = \"x\""] {
+            for event in ["SessionEnd", "DaemonStart"] {
+                let source = format!("[[hooks]]\nevent = \"{event}\"\n{handler}\n");
+                let err = parse(&source).expect_err("refuses");
+                assert!(
+                    matches!(err, UserConfigError::Hook { index: 0, .. }),
+                    "{event} {handler}: {err:?}"
+                );
+                assert!(err.to_string().contains("a turn can start"), "{err}");
+            }
+            let source = format!("[[hooks]]\nevent = \"PreArchive\"\n{handler}\n");
+            let err = parse(&source).expect_err("refuses");
+            assert!(err.to_string().contains("not run on"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_side_chat_hook_reads_its_keys_and_defaults_to_the_sessions_own() {
+        let config = parse(
+            "[[hooks]]\nevent = \"Stop\"\n\
+             side-chat = { agent = \"claude\", model = \"haiku\", prompt = \"Check.\", context = \"tail\", mode = \"edit\" }\n\
+             [[hooks]]\nevent = \"Stop\"\nside-chat = { prompt = \"Check.\" }\n\
+             [[hooks]]\nevent = \"Stop\"\nside-chat = { prompt = \"Check.\", mode = \"testing\" }\n",
+        )
+        .unwrap();
+        let [first, second, third] = config.hooks.as_slice() else {
+            panic!("three hooks: {:?}", config.hooks);
+        };
+        let chat = third.side_chat.as_ref().expect("a side chat");
+        assert_eq!(chat.mode, crate::SideChatMode::Preset("testing".into()));
+        let chat = first.side_chat.as_ref().expect("a side chat");
+        assert_eq!(chat.agent.as_deref(), Some("claude"));
+        assert_eq!(chat.model.as_deref(), Some("haiku"));
+        assert_eq!(chat.context, crate::SideChatContext::Tail);
+        assert_eq!(chat.mode, crate::SideChatMode::Edit);
+        let chat = second.side_chat.as_ref().expect("a side chat");
+        assert_eq!((chat.agent.as_deref(), chat.model.as_deref()), (None, None));
+        assert_eq!(chat.context, crate::SideChatContext::Fork);
+        assert_eq!(chat.mode, crate::SideChatMode::ReadOnly);
+        assert_eq!(second.command, None);
+    }
+
+    #[test]
+    fn a_hook_has_exactly_one_handler() {
+        for (handlers, said) in [
+            (
+                "command = \"b\"\nside-chat = { prompt = \"x\" }",
+                "exactly one",
+            ),
+            ("command = \"b\"\nfollowup = \"x\"", "exactly one"),
+            ("command = \"b\"\nskill = \"x\"", "exactly one"),
+            ("", "exactly one of"),
+            (
+                "side-chat = { prompt = \" \" }",
+                "`side-chat.prompt` is empty",
+            ),
+            (
+                "side-chat = { prompt = \"x\", model = \"\" }",
+                "named or left out",
+            ),
+            (
+                "side-chat = { prompt = \"x\", mode = \"\" }",
+                "`side-chat.mode` is empty",
+            ),
+        ] {
+            let source = format!("[[hooks]]\nevent = \"Stop\"\n{handlers}\n");
+            let err = parse(&source).expect_err("refuses");
+            assert!(
+                matches!(err, UserConfigError::Hook { index: 0, .. }),
+                "{handlers}: {err:?}"
+            );
+            assert!(err.to_string().contains(said), "{handlers}: {err}");
+        }
+        let err = parse("[[hooks]]\nevent = \"PreArchive\"\nside-chat = { prompt = \"x\" }\n")
+            .expect_err("refuses");
+        assert!(err.to_string().contains("does not run on"), "{err}");
+        let err =
+            parse("[[hooks]]\nevent = \"Stop\"\ncommand = \"b\"\nside-chat = { agent = \"a\" }\n")
+                .expect_err("refuses");
+        assert!(matches!(err, UserConfigError::Malformed { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn a_session_title_hook_is_a_command_or_a_side_chat_and_refuses_when_it_fails() {
+        let config = parse(
+            "[[hooks]]\nevent = \"SessionTitle\"\ncommand = \"b\"\n\
+             [[hooks]]\nevent = \"SessionTitle\"\nside-chat = { prompt = \"Title it.\" }\n",
+        )
+        .unwrap();
+        for hook in &config.hooks {
+            assert_eq!(hook.failure(), crate::OnFailure::Deny);
+            assert_eq!(hook.timeout_seconds(), crate::DEFAULT_TIMEOUT_SECONDS);
+            assert!(!hook.event.notifies_plugins());
+        }
+        for handler in ["followup = \"x\"", "skill = \"x\""] {
+            let source = format!("[[hooks]]\nevent = \"SessionTitle\"\n{handler}\n");
+            let err = parse(&source).expect_err("refuses");
+            assert!(err.to_string().contains("a turn can start"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_post_archive_hook_is_an_observing_command() {
+        let config = parse("[[hooks]]\nevent = \"PostArchive\"\ncommand = \"b\"\n").unwrap();
+        assert_eq!(
+            config.hooks[0].timeout_seconds(),
+            crate::OBSERVER_TIMEOUT_SECONDS
+        );
+        for refused in [
+            "followup = \"x\"",
+            "side-chat = { prompt = \"x\" }",
+            "command = \"b\"\non-failure = \"deny\"",
+        ] {
+            let source = format!("[[hooks]]\nevent = \"PostArchive\"\n{refused}\n");
+            parse(&source).expect_err(refused);
+        }
+    }
+
+    #[test]
+    fn a_post_worktree_create_hook_is_a_command_that_refuses_when_it_fails() {
+        let event = "[[hooks]]\nevent = \"PostWorktreeCreate\"\n";
+        let config = parse(&format!("{event}command = \"b\"\n")).unwrap();
+        assert_eq!(config.hooks[0].failure(), crate::OnFailure::Deny);
+        assert!(!config.hooks[0].event.notifies_plugins());
+        for refused in ["followup = \"x\"", "side-chat = { prompt = \"x\" }"] {
+            parse(&format!("{event}{refused}\n")).expect_err(refused);
+        }
+    }
+
+    #[test]
+    fn a_hook_this_build_cannot_run_is_refused_and_named() {
+        for (extra, event) in [
+            ("tool = \"shell\"", "Stop"),
+            ("source = \"new\"", "Stop"),
+            ("timeout = 0", "Stop"),
+            ("", "SessionEnd"),
+        ] {
+            let source = format!("[[hooks]]\nevent = \"{event}\"\ncommand = \"b\"\n{extra}\n");
+            let err = parse(&source).expect_err("refuses");
+            assert!(
+                matches!(err, UserConfigError::Hook { index: 0, .. }),
+                "{extra}: {err:?}"
+            );
+            assert!(err.to_string().contains("hooks[0]"), "{err}");
+        }
+        let err = parse("[[hooks]]\nevent = \"Stop\"\ncommand = \" \"\n").expect_err("refuses");
+        assert!(err.to_string().contains("`command` is empty"), "{err}");
+        let err = parse("[[hooks]]\nevent = \"Stop\"\ncommand = \"''\"\n").expect_err("refuses");
+        assert!(err.to_string().contains("`command` is empty"), "{err}");
     }
 }

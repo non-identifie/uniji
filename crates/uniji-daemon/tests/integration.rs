@@ -6,7 +6,9 @@ mod acp_client_walk;
 mod acp_coverage;
 mod agent_auth;
 mod agent_error;
+mod agent_plugin_hooks;
 mod air_names;
+mod archive_guard;
 mod archive_tool;
 mod async_tasks;
 mod auth_status;
@@ -31,6 +33,7 @@ mod fetch;
 #[cfg(feature = "testing")]
 mod file_links;
 #[cfg(feature = "testing")]
+mod finish_notice;
 mod fixture_fork;
 #[cfg(feature = "testing")]
 mod fixture_rewind;
@@ -38,11 +41,15 @@ mod fixture_rewind;
 mod fork;
 #[cfg(feature = "testing")]
 mod format_version;
+mod hooks;
 mod hub;
 mod legacy_replay;
 mod lifecycle;
 mod mark;
+mod mcp_tool_hooks;
 mod message_hops;
+#[cfg(feature = "testing")]
+mod mode_escalation;
 mod named_sender;
 mod needs_user_tool;
 mod no_adapter;
@@ -50,8 +57,11 @@ mod no_registry_at_start;
 mod page;
 #[cfg(feature = "testing")]
 mod permissions;
+mod post_archive;
+mod post_worktree_create;
 mod pre_acp_replay;
 #[cfg(feature = "testing")]
+mod prompt_and_start_hooks;
 mod prompt_content;
 mod prompt_insertion;
 mod prompt_key;
@@ -62,6 +72,7 @@ mod push;
 mod push_relayed;
 mod queued_prompt;
 mod reattach;
+mod relayed_tools;
 mod request_starves_events;
 mod restart;
 mod rewind;
@@ -83,14 +94,19 @@ mod session_parent;
 mod session_repo;
 mod session_restore;
 mod session_title;
+mod shim_check;
 mod socket_handshake;
 mod stalled_client;
 mod start_self;
 #[cfg(feature = "testing")]
 mod steer;
 mod subagent_sessions;
+mod support;
 mod system_prompt;
 mod terminal_cancel;
+#[cfg(feature = "testing")]
+mod title_request;
+mod tool_hooks;
 mod unprompted_turn;
 #[cfg(unix)]
 mod worktree_removal;

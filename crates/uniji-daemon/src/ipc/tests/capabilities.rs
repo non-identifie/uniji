@@ -37,6 +37,10 @@ async fn initialize_declares_a_baseline_prompt_delete_archive_titles_system_prom
             .with(key::SESSION_OPTIONS)
             .with(key::START_KEY)
             .with(key::PAGE)
+            .with(key::ARCHIVE_FORCE)
+            .with(key::GENERATE_TITLE)
+            .with(key::ATTENTION)
+            .with(key::PENDING_ARCHIVE)
             .with_marks(&[
                 uniji_protocol::initialize::MarkKind::Pinned,
                 uniji_protocol::initialize::MarkKind::Parked
@@ -49,6 +53,10 @@ async fn initialize_declares_a_baseline_prompt_delete_archive_titles_system_prom
             "sh.uniji/sessionOptions": {},
             "sh.uniji/startKey": {},
             "sh.uniji/page": {},
+            "sh.uniji/archiveForce": {},
+            "sh.uniji/generateTitle": {},
+            "sh.uniji/attention": {},
+            "sh.uniji/pendingArchive": {},
             "sh.uniji/mark": {"marks": ["pinned", "parked"]},
         }})
     );
@@ -236,8 +244,15 @@ async fn adapter_list_answers_the_declared_adapters() {
         .expect("lists");
     let listed: uniji_protocol::session::AgentList =
         serde_json::from_value(listed).expect("decodes");
+    let named_for_the_daemon: Vec<_> = declared
+        .into_iter()
+        .map(|mut agent| {
+            agent.backend = Some(state.own_id.clone());
+            agent
+        })
+        .collect();
 
-    assert_eq!(listed.agents, declared);
+    assert_eq!(listed.agents, named_for_the_daemon);
 }
 
 #[tokio::test]
@@ -286,6 +301,54 @@ async fn initialize_declares_shutdown_and_reload() {
         .expect("the daemon's own capabilities");
     assert!(meta.contains_key(uniji_protocol::daemon::key::SHUTDOWN));
     assert!(meta.contains_key(uniji_protocol::daemon::key::RELOAD_AGENTS));
+}
+
+#[tokio::test]
+async fn discovering_servers_is_declared_and_answered_only_with_the_builds_look() {
+    use uniji_protocol::daemon::{
+        DaemonRequest, DiscoverServersResponse, DiscoveredServer, key, method,
+    };
+
+    let state = test_state();
+    let declares = |result: InitializeResponse| {
+        result
+            .capabilities
+            .meta
+            .is_some_and(|meta| meta.contains_key(key::DISCOVER_SERVERS))
+    };
+    assert!(!declares(initialize_result_from(&state).await));
+    let refused = crate::ipc::handle_daemon_request(DaemonRequest::DiscoverServers, &state)
+        .await
+        .expect_err("no look to run");
+    assert_eq!(
+        refused,
+        RpcError::method_not_found(method::DISCOVER_SERVERS)
+    );
+
+    let found = DiscoveredServer {
+        kind: "sample".to_string(),
+        address: "http://127.0.0.1:8080".to_string(),
+        command: "uniji server add --kind sample --address http://127.0.0.1:8080 --relay"
+            .to_string(),
+    };
+    let answered = found.clone();
+    assert!(
+        state
+            .relays
+            .discover_with(crate::discover::Discoverer::new(move || vec![
+                answered.clone()
+            ]))
+    );
+    assert!(declares(initialize_result_from(&state).await));
+    let answer = crate::ipc::handle_daemon_request(DaemonRequest::DiscoverServers, &state)
+        .await
+        .expect("answered");
+    assert_eq!(
+        serde_json::from_value::<DiscoverServersResponse>(answer).expect("decodes"),
+        DiscoverServersResponse {
+            servers: vec![found]
+        }
+    );
 }
 
 #[tokio::test]

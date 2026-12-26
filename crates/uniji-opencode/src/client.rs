@@ -15,9 +15,13 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
+use uniji_server::credential::{CleartextCredential, refuse_cleartext};
 
 /// The release of `opencode serve` this crate was read against: the `OpenCode` backend page § Version pin
 pub const KNOWN_VERSION: &str = "2.6.3";
+/// Where [`KNOWN_VERSION`] names the session making an MCP tool call, in the call's `_meta`
+/// (`packages/core/src/mcp/client.ts`).
+pub const SESSION_ID_META: &str = "ai.opencode/sessionID";
 /// The major of [`KNOWN_VERSION`]: any release of it is served, with a warning unless it is the one read against.
 pub const KNOWN_MAJOR: &str = "2";
 /// The oldest release served.
@@ -71,6 +75,9 @@ pub enum Error {
     /// The server is of the right major but older than [`MINIMUM_VERSION`].
     #[error(transparent)]
     TooOld(#[from] uniji_server::pipe::TooOld),
+    /// The token would cross to the server in cleartext, so nothing was sent.
+    #[error(transparent)]
+    Cleartext(#[from] CleartextCredential),
     /// The server answered a status the translator does not read.
     #[error("the OpenCode server answered {status} to {path}")]
     Unexpected {
@@ -180,8 +187,7 @@ impl Client {
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_string();
-        uniji_server::credential::refuse_cleartext(secure, &host)
-            .map_err(|refused| Error::Unreachable(refused.into()))?;
+        refuse_cleartext(secure, &host)?;
         let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
         let authorization = format!(
             "Basic {}",
@@ -623,16 +629,10 @@ mod tests {
             token: "t".into(),
         };
 
-        let Err(Error::Unreachable(refused)) = Client::new(login("http://opencode.example.com"))
-        else {
-            panic!("a cleartext public host was accepted");
-        };
-        assert!(
-            refused
-                .downcast_ref::<uniji_server::credential::CleartextCredential>()
-                .is_some(),
-            "{refused:#}"
-        );
+        assert!(matches!(
+            Client::new(login("http://opencode.example.com")),
+            Err(Error::Cleartext(_))
+        ));
         assert!(Client::new(login("http://100.100.1.2:4096")).is_ok());
         assert!(Client::new(login("https://opencode.example.com")).is_ok());
     }
