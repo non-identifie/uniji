@@ -192,10 +192,16 @@ export function judge(due: Due, report: string | undefined): Judged {
 
 const MAX_REPORT_BYTES = 4 * 1024 * 1024;
 
-function readReport(dir: string, { backend, to }: Due): string | undefined {
-  const path = join(dir, `report-${backend}`, `${backend}-${to}.md`);
-  if (!existsSync(path) || !statSync(path).isFile() || statSync(path).size > MAX_REPORT_BYTES) return undefined;
-  return readFileSync(path, "utf8");
+const isReadable = (path: string) => existsSync(path) && statSync(path).isFile() && statSync(path).size <= MAX_REPORT_BYTES;
+
+/**
+ * download-artifact extracts a lone artifact into `dir` itself, and several into a directory each.
+ * https://github.com/actions/download-artifact/blob/v8/src/download-artifact.ts
+ */
+export function readReport(dir: string, { backend, to }: Due): string | undefined {
+  const name = `${backend}-${to}.md`;
+  const path = [join(dir, `report-${backend}`, name), join(dir, name)].find(isReadable);
+  return path && readFileSync(path, "utf8");
 }
 
 const caseTable = (cases: Judged["cases"]) => [

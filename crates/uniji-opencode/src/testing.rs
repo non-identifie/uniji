@@ -1045,10 +1045,10 @@ impl Shared {
                 locked(&self.views).push((id.to_string(), sent));
                 no_content()
             }
-            ("DELETE", "") if let Some(status) = *locked(&self.deletion_refusal) => {
-                json_response(status, "Refused", &json!({}))
-            }
             ("DELETE", "") => {
+                if let Some(status) = *locked(&self.deletion_refusal) {
+                    return json_response(status, "Refused", &json!({}));
+                }
                 for page in locked(&self.pages).iter_mut() {
                     page.retain(|row| row["id"] != id);
                 }
@@ -1057,10 +1057,10 @@ impl Shared {
                 no_content()
             }
             ("GET", "message") => self.messages_page(id, query),
-            ("POST", "prompt") if let Some(status) = *locked(&self.prompt_refusal) => {
-                json_response(status, "Refused", &json!({}))
-            }
             ("POST", "prompt") => {
+                if let Some(status) = *locked(&self.prompt_refusal) {
+                    return json_response(status, "Refused", &json!({}));
+                }
                 let mut prompts = locked(&self.prompts);
                 let sent: Value = serde_json::from_str(body).unwrap_or_default();
                 let message = format!("msg_sent_{}", prompts.len() + 1);
