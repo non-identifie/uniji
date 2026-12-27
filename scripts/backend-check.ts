@@ -22,6 +22,7 @@ import {
   exitCode,
   onInterrupt,
   removeOtherStagings,
+  required,
   stageFresh,
   stageNpm,
   stopOnSignals,
@@ -175,12 +176,13 @@ export const cloneFor = (spec: Spec): string | undefined => spec.upstream && clo
 async function readyClone(run: Exec, spec: Spec): Promise<string | undefined> {
   const clone = cloneFor(spec);
   if (!spec.upstream || !clone) return undefined;
-  if (clone !== spec.install) await ensureClone(run, spec.upstream, clone);
+  if (clone !== spec.install) await ensureClone(run, spec.upstream, clone, spec.wire !== undefined);
   await run(["git", "-C", clone, "fetch", "--quiet", "--tags"]);
   return clone;
 }
 
-const isLive = (spec: Spec | undefined) =>
+/** Whether a check stages the release; otherwise it replays tapes, which read the same for every version. */
+export const isLive = (spec: Spec | undefined) =>
   spec !== undefined &&
   (spec.npm !== undefined || spec.release !== undefined || spec.vscodeServer === true || spec.orcaApp === true);
 
@@ -329,9 +331,9 @@ async function releaseNotes(run: Exec, backend: Backend, from: string, to: strin
   if (!clone) return notesUrl(to);
   if (notes) return notes(run, clone, from, to);
   if (backend !== "paseo") {
-    return (await run(["git", "-C", clone, "log", "--oneline", `v${from}..v${to}`])).stdout;
+    return required(run, ["git", "-C", clone, "log", "--oneline", `v${from}..v${to}`], "git log");
   }
-  const changelog = (await run(["git", "-C", clone, "show", `v${to}:CHANGELOG.md`])).stdout;
+  const changelog = await required(run, ["git", "-C", clone, "show", `v${to}:CHANGELOG.md`], `the changelog of v${to}`);
   const start = changelog.indexOf(`## ${to}`);
   if (start < 0) return "";
   const next = changelog.indexOf("\n## ", start + 1);
@@ -429,6 +431,8 @@ export async function runCheck(
   mkdirSync(outDir, { recursive: true });
   const results = join(outDir, `${backend}-${to}.jsonl`);
   rmSync(results, { force: true });
+  const path = join(outDir, `${backend}-${to}.md`);
+  rmSync(path, { force: true });
   const pgidFile = join(outDir, `${backend}-${to}.pgid`);
   rmSync(pgidFile, { force: true });
   rmSync(`${pgidFile}.hosts`, { force: true });
@@ -468,12 +472,11 @@ export async function runCheck(
   const excluded = spec.exclude.map((pattern) => `:(exclude,glob)${pattern}`);
   const surface = wire?.surface ?? spec.surface;
   const diff = clone
-    ? (await run(["git", "-C", clone, "diff", `v${from}`, `v${to}`, "--", ...surface, ...excluded])).stdout
+    ? await required(run, ["git", "-C", clone, "diff", `v${from}`, `v${to}`, "--", ...surface, ...excluded], "git diff")
     : "(no clone to diff)";
   const notes = await releaseNotes(run, backend, from, to);
 
   const report = assembleReport({ backend, from, to, readings, diff, wire: wire?.section, notes, unchecked, live });
-  const path = join(outDir, `${backend}-${to}.md`);
   writeFileSync(path, report.markdown);
   const status: Status = unchecked !== undefined ? "unchecked" : report.ok ? "green" : "red";
   return { ...report, status, path };

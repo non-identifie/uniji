@@ -229,14 +229,16 @@ fn server(name: &'static str, sessions: &[&str], received: Received) -> ChannelL
             if hangs_up(name, &frame, &received, &mut sink).await {
                 return;
             }
+            if let Some((code, message)) = refusal(name, method, &frame) {
+                let refused = json!({"jsonrpc": "2.0", "id": id,
+                    "error": {"code": code, "message": message}});
+                sink.send_line(&refused.to_string()).await.unwrap();
+                continue;
+            }
             let mut told = Vec::new();
             let agents = agents_of(name);
             let answered = |result: Value| json!({"jsonrpc": "2.0", "id": id, "result": result});
             let answer = match method {
-                _ if let Some((code, message)) = refusal(name, method, &frame) => {
-                    json!({"jsonrpc": "2.0", "id": id,
-                        "error": {"code": code, "message": message}})
-                }
                 method::INITIALIZE | method::LIST_SESSIONS | method::SUBSCRIBE if name == ODD => {
                     answered(json!(7))
                 }

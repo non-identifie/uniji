@@ -97,7 +97,8 @@ send ([session-setup.md](./session-setup.md#a-session-active-on-a-connection)):
 - The connection receives the topic's events from then on, Uniji's own
   included, which an ACP client ignores as it ignores any extension.
 - Its `session/close`, `session/archive` or `session/delete` of the session ends
-  that delivery, so no event of the session follows the reply. A session
+  that delivery, so no event of the session follows the reply. An archive
+  answered `checking: true` ends nothing: the session is not archived yet. A session
   resumed again is active once, as ACP has a resume of an active session
   synchronize it again, so its first close ends the delivery.
 - A `session/close` from another connection stops the agent and ends nothing on

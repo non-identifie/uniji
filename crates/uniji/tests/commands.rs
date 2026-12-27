@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::process::Command;
 
-fn uniji(home: &Path, args: &[&str]) -> (bool, String) {
+pub(crate) fn uniji(home: &Path, args: &[&str]) -> (bool, String) {
     let (code, printed) = uniji_exiting(home, args);
     (code == Some(0), printed)
 }
@@ -57,25 +57,6 @@ fn each_one_shot_command_runs_its_verb() {
 }
 
 #[test]
-fn the_released_build_has_no_translator_verb() {
-    let home = tempfile::tempdir().expect("a home");
-    for verb in [
-        &["translator", "run", "translated"][..],
-        &["translator", "rotate-token", "translated"],
-    ] {
-        let (succeeded, printed) = uniji(home.path(), verb);
-        assert!(!succeeded, "{printed}");
-        assert!(
-            printed.contains("unrecognized subcommand 'translator'"),
-            "{printed}"
-        );
-    }
-    let (succeeded, reference) = uniji(home.path(), &["docs", "--all"]);
-    assert!(succeeded, "{reference}");
-    assert!(!reference.contains("uniji translator"), "{reference}");
-}
-
-#[test]
 fn revoking_a_device_never_paired_exits_ten_naming_it() {
     let home = tempfile::tempdir().expect("a home");
     let (code, printed) = uniji_exiting(home.path(), &["device", "revoke", "kitchen-ipad"]);
@@ -92,84 +73,6 @@ fn removing_a_backend_never_added_fails_naming_it() {
     let (succeeded, printed) = uniji(home.path(), &["server", "remove", "nowhere"]);
     assert!(!succeeded, "{printed}");
     assert!(printed.contains("no server nowhere"), "{printed}");
-}
-
-fn kind_fields<'a>(value: &'a serde_json::Value, found: &mut Vec<&'a serde_json::Value>) {
-    match value {
-        serde_json::Value::Object(object) => {
-            if let Some(kind) = object.get("properties").and_then(|p| p.get("kind")) {
-                found.push(kind);
-            }
-            object.values().for_each(|v| kind_fields(v, found));
-        }
-        serde_json::Value::Array(items) => items.iter().for_each(|v| kind_fields(v, found)),
-        _ => {}
-    }
-}
-
-/// The released build ships no translator, so it offers the `uniji` and `ssh`
-/// kinds only.
-#[test]
-fn the_released_build_offers_the_uniji_ahp_and_ssh_kinds_only() {
-    let home = tempfile::tempdir().expect("a home");
-    let (_, docs) = uniji(home.path(), &["config", "docs"]);
-    assert!(
-        docs.contains("  kind  (uniji, ahp, ssh, required, read by daemon, client)"),
-        "{docs}"
-    );
-    let (_, help) = uniji(home.path(), &["server", "add", "--help"]);
-    assert!(
-        help.contains("[possible values: uniji, ahp, ssh]"),
-        "{help}"
-    );
-    let (_, reference) = uniji(home.path(), &["docs", "--all"]);
-    assert!(
-        reference.contains("(one of `uniji`, `ahp`, `ssh`)"),
-        "{reference}"
-    );
-    let schemas: Vec<serde_json::Value> = reference
-        .split("```json\n")
-        .skip(1)
-        .filter_map(|block| block.split_once("\n```"))
-        .filter(|(block, _)| block.contains("ServerKind"))
-        .map(|(block, _)| serde_json::from_str(block).expect("a JSON schema"))
-        .collect();
-    assert!(
-        schemas.len() >= 2,
-        "config check and server list each name the server kinds: {reference}"
-    );
-    for schema in &schemas {
-        let kind = &schema["$defs"]["ServerKind"];
-        assert!(
-            kind["description"]
-                .as_str()
-                .is_some_and(|text| text.contains("connects to uniji, ahp and ssh;")),
-            "{schema}"
-        );
-        assert!(
-            kind["enum"].is_null(),
-            "an unserved kind is printed too: {schema}"
-        );
-        let mut kinds = Vec::new();
-        kind_fields(schema, &mut kinds);
-        assert!(!kinds.is_empty(), "{schema}");
-        for kind in kinds {
-            assert_eq!(kind["$ref"], "#/$defs/ServerKind", "{schema}");
-        }
-    }
-    for kind in ["gopher", "relay-acp"] {
-        let (succeeded, printed) = uniji(
-            home.path(),
-            &["server", "add", "--kind", kind, "--address", "desk"],
-        );
-        assert!(!succeeded, "{printed}");
-        assert!(
-            printed.contains(&format!(
-                "this uniji connects to uniji, ahp and ssh servers only, not {kind}"
-            )),
-            "{printed}"
-        );
-    }
 }
 
 #[test]

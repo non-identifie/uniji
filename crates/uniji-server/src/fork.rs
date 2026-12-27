@@ -7,15 +7,34 @@ use uniji_protocol::session::{ForkCapability, ForkHistory, ForkSessionRequest};
 ///
 /// # Errors
 ///
-/// `fork_unsupported` when `grant` names no fork history, or names only a context fork and
-/// the request carries no prompt.
+/// `fork_unsupported` when `grant` names no fork history, when it names only a context fork and
+/// the request carries no prompt, and for a side chat it does not grant or that carries no
+/// prompt. `invalid_params` for a side chat that names a prompt to cut before.
 pub fn admit(params: &ForkSessionRequest, grant: Option<&ForkCapability>) -> Result<(), RpcError> {
+    let side_chat = params.asks_a_side_chat();
+    if side_chat && params.cuts_before_a_prompt() {
+        return Err(RpcError::invalid_params(
+            "a side chat names its message in sideChat, not a cursorId or a messageId to cut before",
+        ));
+    }
     let Some(grant) = grant.filter(|grant| !grant.history.is_empty()) else {
         return Err(RpcError::fork_unsupported(
             &params.session_id,
             "it grants no fork",
         ));
     };
+    if side_chat && !grant.side_chat {
+        return Err(RpcError::fork_unsupported(
+            &params.session_id,
+            "it serves no side chat",
+        ));
+    }
+    if side_chat && !params.prompted() {
+        return Err(RpcError::fork_unsupported(
+            &params.session_id,
+            "a side chat needs a prompt",
+        ));
+    }
     let carries_without_prompt = grant
         .history
         .iter()
@@ -60,6 +79,7 @@ pub fn discarded<T>(refused: RpcError, forked: &str, deleted: Result<T, RpcError
 #[cfg(test)]
 mod tests {
     use uniji_protocol::prompt::ContentBlock;
+    use uniji_protocol::session::SideChatRequest;
 
     use super::*;
 
@@ -74,7 +94,19 @@ mod tests {
     fn grant(history: &[ForkHistory]) -> ForkCapability {
         ForkCapability {
             history: history.to_vec(),
+            side_chat: false,
         }
+    }
+
+    fn serving_side_chats() -> ForkCapability {
+        ForkCapability {
+            side_chat: true,
+            ..grant(&[ForkHistory::Verbatim])
+        }
+    }
+
+    fn side_chat(prompt: Option<&str>) -> ForkSessionRequest {
+        fork(prompt).with_side_chat(SideChatRequest::default())
     }
 
     fn refused(result: Result<(), RpcError>) -> bool {
@@ -102,6 +134,31 @@ mod tests {
     fn a_copy_or_a_summary_needs_no_prompt() {
         for history in [ForkHistory::Verbatim, ForkHistory::Summary] {
             assert!(admit(&fork(None), Some(&grant(&[history, ForkHistory::Context]))).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_side_chat_needs_a_session_that_serves_it_and_a_prompt() {
+        let plain = grant(&[ForkHistory::Verbatim]);
+        assert!(refused(admit(&side_chat(Some("why?")), Some(&plain))));
+        assert!(refused(admit(&side_chat(Some("why?")), None)));
+        let serving = serving_side_chats();
+        assert!(refused(admit(&side_chat(None), Some(&serving))));
+        assert!(admit(&side_chat(Some("why?")), Some(&serving)).is_ok());
+    }
+
+    #[test]
+    fn a_side_chat_cut_before_a_prompt_is_refused() {
+        let serving = serving_side_chats();
+        let by_message = side_chat(Some("why?")).with_message_id("m");
+        let mut by_cursor = side_chat(Some("why?"));
+        by_cursor.cursor_id =
+            Some(uniji_protocol::session::prompt_cursor("m", true, &[]).cursor_id);
+        let by_cursor = at_cursor(by_cursor).expect("a cursor this server mints");
+        for both in [by_message, by_cursor] {
+            let error = admit(&both, Some(&serving)).expect_err("refused");
+            assert_eq!(error.code, uniji_protocol::error_code::INVALID_PARAMS);
+            assert_eq!(error.reason(), None);
         }
     }
 

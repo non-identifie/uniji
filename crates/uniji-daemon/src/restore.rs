@@ -33,6 +33,7 @@ use crate::state::{LabelOrigin, RESTORED_GENERATION, SessionEntry};
 use crate::stored::FORMAT_VERSION;
 use crate::worktree::KeptTree;
 
+mod backing;
 mod cut_off;
 mod files;
 mod newest;
@@ -40,6 +41,7 @@ mod subagent;
 
 use newest::NewestDeclarations;
 
+use backing::Backing;
 pub use cut_off::{CutOff, Unsettled};
 pub(crate) use cut_off::{Left, settle_restored};
 use cut_off::{close_cut_off, cut_off_in};
@@ -270,6 +272,7 @@ impl ReplayedFile {
             unattended: header.unattended,
             parent: header.parent,
             origin: header.origin,
+            inherits_through: header.inherits_through,
             generation: RESTORED_GENERATION,
             created_at: header.created_at,
             acp_session_id: header.acp_session_id,
@@ -521,7 +524,7 @@ fn replay(contents: &str, path: &str) -> Option<Replay> {
         tracing::warn!(%path, "skipping a transcript with no header line");
         return None;
     };
-    header.acp_session_id = backing.acp_session_id.or(header.acp_session_id.take());
+    backing.stand_behind(&mut header);
     Some(Replay {
         header,
         entries,
@@ -659,38 +662,6 @@ fn raise_generation(generations: &mut HashMap<String, u64>, header: &SessionHead
         .entry(header.adapter.clone())
         .and_modify(|highest| *highest = (*highest).max(header.generation))
         .or_insert(header.generation);
-}
-
-/// What the replayed records say backs the session now. Later rebinds win.
-#[derive(Default)]
-struct Backing {
-    acp_session_id: Option<String>,
-    /// Cleared by the `context_lost` entry that reports it.
-    context_lost: Option<String>,
-}
-
-impl Backing {
-    fn rebound(&mut self, acp_session_id: String, context_lost: Option<String>) {
-        self.acp_session_id = Some(acp_session_id);
-        if context_lost.is_some() {
-            self.context_lost = context_lost;
-        }
-    }
-
-    fn rewound(&mut self, entries: &mut Entries, acp_session_id: String, from: EntryId) {
-        if let Some(at) = entries.iter().position(|entry| entry.id == from) {
-            entries.truncate(at);
-        }
-        self.acp_session_id = Some(acp_session_id);
-    }
-
-    fn saw(&mut self, entry: &TranscriptEntry) {
-        if matches!(&entry.body, EntryBody::Error(error)
-            if error.code.as_deref() == Some(uniji_protocol::entry::CONTEXT_LOST))
-        {
-            self.context_lost = None;
-        }
-    }
 }
 
 /// One replayed transcript.
@@ -860,6 +831,7 @@ mod daemon_tests {
                 unattended: false,
                 parent: None,
                 origin: None,
+                inherits_through: None,
                 subagent: false,
             })),
             line(
@@ -1018,6 +990,7 @@ mod daemon_tests {
                     unattended: false,
                     parent: None,
                     origin: None,
+                    inherits_through: None,
                     subagent: false,
                 })),
                 line(
@@ -2341,6 +2314,7 @@ mod daemon_tests {
                     unattended: false,
                     parent: None,
                     origin: None,
+                    inherits_through: None,
                     subagent: false,
                 }))
             ),
@@ -2535,6 +2509,7 @@ mod daemon_tests {
                     unattended: false,
                     parent: None,
                     origin: None,
+                    inherits_through: None,
                     subagent: false,
                 })),
                 line(
@@ -2613,6 +2588,7 @@ mod daemon_tests {
                     unattended: false,
                     parent: None,
                     origin: None,
+                    inherits_through: None,
                     subagent: false,
                 })),
                 serde_json::json!({

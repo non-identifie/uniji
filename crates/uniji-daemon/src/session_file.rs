@@ -134,6 +134,10 @@ pub struct SessionHeader {
     /// sub-agent, whose `parent` is its origin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<uniji_protocol::session::SessionOrigin>,
+    /// The agent message ending the history the agent holds from before the transcript starts: a
+    /// side chat's, and its forks'. Written only when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherits_through: Option<String>,
     /// An agent's own sub-agent, whose `parent` delegated to it: restored beside the session
     /// list, never into it. Written only when true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1259,6 +1263,7 @@ mod tests {
             unattended: false,
             parent: None,
             origin: None,
+            inherits_through: None,
             subagent: false,
         }
     }
@@ -2041,23 +2046,10 @@ mod tests {
     async fn a_legacy_file_replays_into_the_entries_a_restore_builds() {
         let file = [
             serde_json::to_string(&Record::Header(SessionHeader {
-                version: crate::stored::FORMAT_VERSION,
-                session_id: "legacy".to_string(),
-                label: "Session 1".to_string(),
-                label_n: 1,
                 adapter: "claude".to_string(),
-                generation: 1,
                 created_at: 1,
                 acp_session_id: None,
-                cwd: None,
-                worktree: None,
-                repo: None,
-                notify: true,
-                scripted: false,
-                unattended: false,
-                parent: None,
-                origin: None,
-                subagent: false,
+                ..header("legacy")
             }))
             .expect("serializes"),
             serde_json::to_string(&Record::Entry(EntryRecord::Legacy(LegacyEntry {
@@ -2216,23 +2208,9 @@ mod tests {
     #[test]
     fn a_header_writes_and_reads_its_stamp() {
         let header = SessionHeader {
-            version: crate::stored::FORMAT_VERSION,
-            session_id: "s".to_string(),
-            label: "Session 1".to_string(),
-            label_n: 1,
-            adapter: "stub".to_string(),
-            generation: 1,
             created_at: 1_700_000_000_123,
             acp_session_id: None,
-            cwd: None,
-            worktree: None,
-            repo: None,
-            notify: true,
-            scripted: false,
-            unattended: false,
-            parent: None,
-            origin: None,
-            subagent: false,
+            ..header("s")
         };
 
         let line = serde_json::to_string(&Record::Header(header.clone())).expect("serialises");

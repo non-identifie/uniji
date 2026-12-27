@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `session::named`, `session::every`, `session::is_archived` and `instance_in`: what a verb a build
+  adds needs to read the daemon's sessions, in the instance it was started for.
 - `uniji session tail --turns <N>` prints the last N turns, a running one marked, with a line per
   tool call. The session server's `read_reply` takes `turns` too, and answers at most 50,000
   characters, saying what it cut. `session::tail` takes the turns asked for (**breaking**).

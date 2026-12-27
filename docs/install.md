@@ -29,7 +29,7 @@ uniji --version
 ```
 
 The installer downloads the release for this machine, checks it against the release's
-checksums, and puts `uniji` and `uniji-service` in `~/.local/bin`. It says so when that
+checksums, and puts `uniji`, `uniji-translator` and `uniji-service` in `~/.local/bin`. It says so when that
 directory is not on your `PATH`. `UNIJI_BIN_DIR` installs them elsewhere, and
 `UNIJI_VERSION` picks a release other than the latest.
 
@@ -176,7 +176,7 @@ With the installer:
 
 ```sh
 uniji-service uninstall
-rm ~/.local/bin/uniji ~/.local/bin/uniji-service
+rm ~/.local/bin/uniji ~/.local/bin/uniji-translator ~/.local/bin/uniji-service
 ```
 
 ## Where clients reach it

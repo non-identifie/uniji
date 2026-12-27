@@ -18,7 +18,7 @@ merge their session lists.
 
 ## The crates
 
-Eleven crates make up the `uniji` binary, from the wire up. Size is a rough T-shirt over `src/`, tests excluded:
+Eleven crates make up the `uniji` binary, from the wire up, and `uniji-translator` ships beside it. Size is a rough T-shirt over `src/`, tests excluded:
 S under 5,000 lines, M up to 15,000, L up to 30,000, XL beyond.
 
 | Crate | Owns | Size |
@@ -33,6 +33,7 @@ S under 5,000 lines, M up to 15,000, L up to 30,000, XL beyond.
 | `uniji-client` | Reaching a server: finding or starting the local daemon, the links (Unix socket, WebSocket, a child process over `ssh`), the handshake, the merge of several servers' lists, and the fold of the open session. | M |
 | `uniji-tui` | The terminal client: the shell's state, the session list, the transcript's rows, the composer. | L |
 | `uniji-cli` | The command line: what the arguments mean and which crate they reach. `run_with` is where another build links extensions in. | L |
+| `uniji-translator` | A second binary, released beside `uniji`: the translators that serve the Uniji protocol from another daemon's sessions. The command line starts it as a child process, one per server it relays or connects to. | S |
 | `uniji` | The binary: an async runtime around `uniji_cli::run`. | S |
 
 An arrow reads "depends on". Left out to keep it readable: every crate below `uniji`

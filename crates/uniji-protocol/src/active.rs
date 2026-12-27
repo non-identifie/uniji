@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 
+use crate::archive::ends_activity;
 use crate::envelope::RpcError;
 use crate::method;
 use serde_json::Value;
@@ -56,7 +57,7 @@ impl ActiveSessions {
                     self.activate(session_id);
                 }
             }
-            method::CLOSE | method::ARCHIVE | method::DELETE => {
+            method::CLOSE | method::ARCHIVE | method::DELETE if ends_activity(result) => {
                 if let Some(session_id) = session_id {
                     self.end(session_id);
                 }
@@ -111,9 +112,12 @@ pub fn named(value: &Value) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used)]
+
     use serde_json::json;
 
     use super::*;
+    use crate::archive::archive_checking;
 
     fn on(id: &str) -> Value {
         json!({"sessionId": id})
@@ -153,6 +157,17 @@ mod tests {
         active.settle(method::ARCHIVE, Some("forked"), Some(&json!({})));
         active.settle(method::DELETE, Some("old"), Some(&json!({})));
         assert_eq!(active, ActiveSessions::default());
+    }
+
+    #[test]
+    fn an_archive_answered_checking_leaves_its_session_active() {
+        let mut active = ActiveSessions::default();
+        active.settle(method::RESUME, Some("s1"), Some(&json!({})));
+        let checking = serde_json::to_value(archive_checking()).expect("encodes");
+
+        active.settle(method::ARCHIVE, Some("s1"), Some(&checking));
+
+        assert!(active.holds("s1"));
     }
 
     #[test]

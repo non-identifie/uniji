@@ -10,7 +10,7 @@ pub fn starts_under(mut row: SessionInfo, origin: Option<SessionOrigin>) -> Sess
         origin.filter(|from| !from.session_id.is_empty() && from.session_id != row.id)
     {
         row.uniji.parent = Some(origin.session_id.clone());
-        row.uniji.origin = Some(origin);
+        row.uniji.origin = Some(Box::new(origin));
     }
     row
 }
@@ -40,7 +40,10 @@ mod tests {
         let placed = starts_under(row(), Some(SessionOrigin::forked("source")));
 
         assert_eq!(placed.uniji.parent.as_deref(), Some("source"));
-        assert_eq!(placed.uniji.origin, Some(SessionOrigin::forked("source")));
+        assert_eq!(
+            placed.uniji.origin.as_deref(),
+            Some(&SessionOrigin::forked("source"))
+        );
     }
 
     #[test]

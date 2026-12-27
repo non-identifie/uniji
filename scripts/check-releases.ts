@@ -5,24 +5,27 @@ import { appendFileSync, existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 import { ADAPTERS, isAdapter } from "./adapter-check.ts";
-import { BACKENDS, type Backend, latest, newestReleaseTag } from "./backend-check.ts";
+import { BACKENDS, type Backend, isLive, latest, newestReleaseTag } from "./backend-check.ts";
 import { VERSIONS, verdictOf } from "./backend-versions.ts";
-import { ROOT, cell, compare, exec } from "./release-check.ts";
+import { ROOT, cell, compare } from "./release-check.ts";
 import { newestServer } from "./vscode-server.ts";
 
 const RECORDS = "docs/backends/checks";
-const LABEL = "backend-check";
+export const LABEL = "backend-check";
 const BRANCHES = "backend-check/";
 const CI = ".github/workflows/ci.yml";
 
-/** Every backend with a check that runs on Linux. */
+const PROBED = Object.keys(BACKENDS) as Backend[];
+const REPLAY_ONLY: string[] = PROBED.filter((backend) => !isLive(BACKENDS[backend]));
+
+/** Every backend whose release a check on Linux can run. */
 export const CHECKED: string[] = [
   ...ADAPTERS,
-  ...(Object.keys(BACKENDS) as Backend[]).filter((backend) => !BACKENDS[backend].orcaApp),
+  ...PROBED.filter((backend) => isLive(BACKENDS[backend]) && !BACKENDS[backend].orcaApp),
 ].toSorted();
 
 const VERSION = /^\d{1,9}\.\d{1,9}\.\d{1,9}(-[0-9A-Za-z.]{1,40})?$/;
-const isVersion = (value: unknown): value is string => typeof value === "string" && VERSION.test(value);
+export const isVersion = (value: unknown): value is string => typeof value === "string" && VERSION.test(value);
 
 export type Due = { backend: string; from: string; to: string; beside?: string };
 
@@ -48,13 +51,15 @@ export function formatRecord(entries: PublicRecord): string {
 /** The record, refused whole when an entry is not one this script would write. */
 export function parseRecord(toml: string): PublicRecord {
   const entries = Bun.TOML.parse(toml) as PublicRecord;
+  // A replay-only backend's entry claims a check that never ran its release.
+  for (const backend of REPLAY_ONLY) delete entries[backend];
   for (const [backend, entry] of Object.entries(entries)) {
     if (!CHECKED.includes(backend) || !isVersion(entry.version)) throw new Error(`${VERSIONS} holds a malformed entry for ${JSON.stringify(backend)}`);
   }
   return entries;
 }
 
-const recordPath = (backend: string, version: string) => `${RECORDS}/${backend}-${version}.md`;
+export const recordPath = (backend: string, version: string) => `${RECORDS}/${backend}-${version}.md`;
 
 export function parseDue(json: string): Due[] {
   const list: unknown = JSON.parse(json);
@@ -67,7 +72,7 @@ export function parseDue(json: string): Due[] {
   });
 }
 
-const releaseMarker = (checks: { backend: string; to: string }[]) =>
+export const releaseMarker = (checks: { backend: string; to: string }[]) =>
   `<!-- backend-check: ${checks.map(({ backend, to }) => `${backend} ${to}`).join(", ")} -->`;
 
 /** The `<backend> <version>` pairs a pull request's first line says it records. */
@@ -107,13 +112,8 @@ async function newestOf(backend: string, token: string): Promise<string> {
   if (spec.npm) return latest(spec.npm);
   if (spec.vscodeServer) return newestServer();
   // A tag is pushed before its release has its files.
-  if (spec.release) {
-    const { tag_name: tag } = await github(token)("GET", `/repos/${spec.release}/releases/latest`);
-    return newestReleaseTag([String(tag)]);
-  }
-  const listed = await exec(["git", "ls-remote", "--tags", "--refs", `https://github.com/${spec.upstream}.git`, "v*"], { timeoutMs: 60_000 });
-  if (listed.code !== 0) throw new Error(`git ls-remote exited ${listed.code}: ${listed.stderr.trim().slice(0, 200)}`);
-  return newestReleaseTag(listed.stdout.split("\n").map((line) => line.split("refs/tags/")[1] ?? ""));
+  const { tag_name: tag } = await github(token)("GET", `/repos/${spec.release}/releases/latest`);
+  return newestReleaseTag([String(tag)]);
 }
 
 const READ_ATTEMPTS = 3;
@@ -215,18 +215,25 @@ export function recordOf(check: Judged, runUrl: string, today: string): string {
 }
 
 const REPORT_EXCERPT = 30_000;
+const ISSUE_ROWS = 50;
+/** A fence must outrun the longest run it quotes, so long runs would double the body. */
+const LONG_BACKTICKS = /`{9,}/g;
 
 export function issueOf(check: Judged, runUrl: string): { title: string; body: string } {
   const { backend, from, to, status, refused, cases, report } = check;
   const title = status === "red" ? `🐛 ${backend} ${to} fails its backend check` : `⚠️ ${backend} ${to} could not be checked`;
   const cut = report.length > REPORT_EXCERPT ? " Cut here; the run keeps the whole report." : "";
+  const excerpt = report.slice(0, REPORT_EXCERPT).replace(LONG_BACKTICKS, "`".repeat(8));
+  const shown = cases.toSorted((a, b) => Number(a.ok) - Number(b.ok)).slice(0, ISSUE_ROWS);
+  const left = cases.length - shown.length;
   const body = [
     `<!-- backend-check: ${backend} -->`,
     `The check of ${backend} ${to}, from ${from}, reads **${status === "red" ? "red" : "not checked"}** in [this run](${runUrl}).`,
     "Each run that reads the same edits this issue, and the first green one closes it.",
     ...(refused ? ["", `No verdict was read: ${refused}.`] : []),
-    ...(cases.length ? ["", ...caseTable(cases)] : []),
-    ...(report ? ["", `The report, as the check wrote it.${cut}`, "", fenced(report.slice(0, REPORT_EXCERPT))] : []),
+    ...(shown.length ? ["", ...caseTable(shown)] : []),
+    ...(left ? ["", `${left} more case rows are left out; the run's report holds them all.`] : []),
+    ...(report ? ["", `The report, as the check wrote it.${cut}`, "", fenced(excerpt)] : []),
     "",
   ].join("\n");
   return { title, body };
@@ -241,7 +248,7 @@ export class GitHubError extends Error {
   }
 }
 
-const github =
+export const github =
   (token: string): Api =>
   async (method, path, body) => {
     const answer = await fetch(`https://api.github.com${path}`, {
@@ -263,7 +270,7 @@ type Pull = {
   user: { login: string };
   head: { ref: string; sha: string; repo: { full_name: string } | null };
 };
-type Issue = { number: number; body: string | null; pull_request?: unknown };
+type Issue = { number: number; title: string; body: string | null; pull_request?: unknown };
 
 /** Only an account that can write to the repository can push such a branch to it. */
 async function openRecords(api: Api, repo: string): Promise<Pull[]> {
@@ -284,8 +291,13 @@ export type Target = {
   today: string;
 };
 
-const names = (checks: Due[]) =>
+export const names = (checks: { backend: string; to: string }[]) =>
   checks.length > 2 ? `${checks.length} backend checks` : checks.map(({ backend, to }) => `${backend} ${to}`).join(" and ");
+
+async function recordAt(api: Api, repo: string, ref: string): Promise<PublicRecord> {
+  const file = await api("GET", `/repos/${repo}/contents/${VERSIONS}?ref=${ref}`);
+  return file ? parseRecord(Buffer.from(file.content, "base64").toString("utf8")) : {};
+}
 
 /** Opens one pull request recording every green check, and returns its number. */
 async function openRecord(target: Target, greens: Judged[]): Promise<number> {
@@ -293,8 +305,7 @@ async function openRecord(target: Target, greens: Judged[]): Promise<number> {
   const git = `/repos/${repo}/git`;
   const head = (await api("GET", `${git}/ref/heads/main`)).object.sha;
   const base = await api("GET", `${git}/commits/${head}`);
-  const file = await api("GET", `/repos/${repo}/contents/${VERSIONS}?ref=${head}`);
-  const entries = file ? parseRecord(Buffer.from(file.content, "base64").toString("utf8")) : {};
+  const entries = await recordAt(api, repo, head);
 
   const written = new Map<string, string | null>();
   for (const check of greens) {
@@ -324,15 +335,24 @@ async function openRecord(target: Target, greens: Judged[]): Promise<number> {
   }
 }
 
-async function openIssues({ api, repo, login }: Target): Promise<Issue[]> {
-  const issues: Issue[] = await api("GET", `/repos/${repo}/issues?state=open&labels=${LABEL}&creator=${encodeURIComponent(login)}&sort=created&direction=asc&per_page=100`);
+async function openIssues(api: Api, repo: string, creator?: string): Promise<Issue[]> {
+  const by = creator ? `&creator=${encodeURIComponent(creator)}` : "";
+  const issues: Issue[] = await api("GET", `/repos/${repo}/issues?state=open&labels=${LABEL}${by}&sort=created&direction=asc&per_page=100`);
   return issues.filter((issue) => issue.pull_request === undefined);
 }
 
 const isAbout = (backend: string) => (issue: Issue) => recordedBy(issue.body)[0] === backend;
 
-/** Writes each verdict to GitHub: greens to one pull request, the rest to one issue per backend. */
-export async function file(target: Target, checks: Judged[]): Promise<void> {
+async function closeIssue({ api, repo }: Target, number: number, comment: string): Promise<void> {
+  await api("POST", `/repos/${repo}/issues/${number}/comments`, { body: comment });
+  await api("PATCH", `/repos/${repo}/issues/${number}`, { state: "closed", state_reason: "completed" });
+}
+
+/**
+ * Writes each verdict to GitHub: greens to one pull request, the rest to one issue per backend.
+ * Returns the issues GitHub would not take.
+ */
+export async function file(target: Target, checks: Judged[]): Promise<string[]> {
   const { api, repo, login, runUrl } = target;
   const own = (await openRecords(api, repo)).filter(({ user }) => user.login === login);
   const recordedIn = (check: Due) => own.find(({ body }) => recordedBy(body).includes(`${check.backend} ${check.to}`))?.number;
@@ -340,22 +360,63 @@ export async function file(target: Target, checks: Judged[]): Promise<void> {
   const fresh = greens.filter((check) => recordedIn(check) === undefined);
   const opened = fresh.length ? await openRecord(target, fresh) : undefined;
 
-  const issues = await openIssues(target);
+  const issues = await openIssues(api, repo, login);
+  const refused: string[] = [];
   for (const check of checks) {
     const about = issues.filter(isAbout(check.backend));
-    if (check.status === "green") {
-      for (const { number } of about) {
-        await api("POST", `/repos/${repo}/issues/${number}/comments`, {
-          body: `${check.backend} ${check.to} reads green in [this run](${runUrl}), recorded in #${recordedIn(check) ?? opened}.`,
-        });
-        await api("PATCH", `/repos/${repo}/issues/${number}`, { state: "closed", state_reason: "completed" });
+    try {
+      if (check.status === "green") {
+        for (const { number } of about) {
+          await closeIssue(target, number, `${check.backend} ${check.to} reads green in [this run](${runUrl}), recorded in #${recordedIn(check) ?? opened}.`);
+        }
+        continue;
       }
-      continue;
+      const issue = issueOf(check, runUrl);
+      if (about[0]) await api("PATCH", `/repos/${repo}/issues/${about[0].number}`, issue);
+      else await api("POST", `/repos/${repo}/issues`, { ...issue, labels: [LABEL] });
+    } catch (error) {
+      if (!(error instanceof GitHubError)) throw error;
+      refused.push(`the issue on ${check.backend} ${check.to} was not written: ${error.message}`);
     }
-    const issue = issueOf(check, runUrl);
-    if (about[0]) await api("PATCH", `/repos/${repo}/issues/${about[0].number}`, issue);
-    else await api("POST", `/repos/${repo}/issues`, { ...issue, labels: [LABEL] });
   }
+  return refused;
+}
+
+const ISSUE_VERSION = /^\S+ \S+ (\S+) (?:fails its backend check|could not be checked)$/u;
+
+/** The open issues the record has caught up with: it holds their version or a newer one, or the newest release. */
+export function resolved(issues: Issue[], record: PublicRecord, newest: Record<string, Newest>) {
+  return issues.flatMap(({ number, title, body }) => {
+    const backend = recordedBy(body)[0];
+    const recorded = backend ? record[backend]?.version : undefined;
+    if (!backend || !recorded) return [];
+    const version = title.match(ISSUE_VERSION)?.[1];
+    const latestRelease = versionOf(newest[backend]);
+    const passed = isVersion(version) && compare(recorded, version) >= 0;
+    // A withdrawn release is never checked again, so nothing else would close its issue.
+    const current = latestRelease !== undefined && compare(recorded, latestRelease) >= 0;
+    return passed || current ? [{ number, backend, recorded }] : [];
+  });
+}
+
+/** Closes what a run that stopped halfway, or a withdrawn release, left open; returns what GitHub refused. */
+export async function closeResolved(target: Target, read: (backend: string) => Promise<string>): Promise<string[]> {
+  const { api, repo, login } = target;
+  const issues = await openIssues(api, repo, login);
+  if (!issues.length) return [];
+  const record = await recordAt(api, repo, "main");
+  const named = [...new Set(issues.map(({ body }) => recordedBy(body)[0]))].filter((backend) => backend !== undefined && record[backend]);
+  const newest = Object.fromEntries(await Promise.all(named.map(async (backend) => [backend, await readNewest(backend as string, read)] as const)));
+  const refused: string[] = [];
+  for (const { number, backend, recorded } of resolved(issues, record, newest)) {
+    try {
+      await closeIssue(target, number, `The record holds ${backend} ${recorded}, so this no longer holds.`);
+    } catch (error) {
+      if (!(error instanceof GitHubError)) throw error;
+      refused.push(`#${number} was not closed: ${error.message}`);
+    }
+  }
+  return refused;
 }
 
 const MAX_FILES = 100;
@@ -385,22 +446,47 @@ async function ciOf({ runs, repo }: Target, sha: string): Promise<CiReading> {
 
 type Settled = "merged" | "closed" | "waiting" | { stuck: string };
 
-/** Merges a record whose CI passed; one that no longer applies is closed, so the next run checks its releases again. */
-async function settleOne(target: Target, listed: Pull): Promise<Settled> {
+/** Whether `main` holds a commit the head was not tested with. */
+async function isBehind({ api, repo }: Target, sha: string): Promise<boolean> {
+  return (await api("GET", `/repos/${repo}/compare/main...${sha}`)).behind_by > 0;
+}
+
+async function closeRecord({ api, repo }: Target, pull: Pull, why: string): Promise<Settled> {
+  await api("POST", `/repos/${repo}/issues/${pull.number}/comments`, { body: why });
+  await api("PATCH", `/repos/${repo}/pulls/${pull.number}`, { state: "closed" });
+  await api("DELETE", `/repos/${repo}/git/refs/heads/${pull.head.ref}`);
+  return "closed";
+}
+
+/**
+ * Merges a record whose CI passed; one that no longer holds is closed, so the next run checks its releases again.
+ * One whose CI failed before `main` moved is updated once: `updated` holds the head it had.
+ */
+async function settleOne(target: Target, listed: Pull, updated: Map<number, string>): Promise<Settled> {
   const { api, repo, login } = target;
   if (listed.user.login !== login) return { stuck: `it was opened by ${listed.user.login}` };
   const pull: Pull = await api("GET", `/repos/${repo}/pulls/${listed.number}`);
+  const replayed = recordedBy(pull.body).find((check) => REPLAY_ONLY.includes(check.split(" ")[0] as string));
+  if (replayed) return closeRecord(target, pull, `The check of ${replayed.split(" ")[0]} does not run the release here, so this is not merged. The next run checks the other releases again.`);
   const other = await foreign(api, repo, pull.number);
   if (other) return { stuck: other };
-  if (pull.mergeable === false) {
-    await api("POST", `/repos/${repo}/issues/${pull.number}/comments`, { body: "The record moved since, so this no longer applies. The next run checks these releases again." });
-    await api("PATCH", `/repos/${repo}/pulls/${pull.number}`, { state: "closed" });
-    await api("DELETE", `/repos/${repo}/git/refs/heads/${pull.head.ref}`);
-    return "closed";
-  }
+  if (pull.mergeable === false) return closeRecord(target, pull, "The record moved since, so this no longer applies. The next run checks these releases again.");
+  // GitHub answers an update before the branch moves.
+  if (updated.get(pull.number) === pull.head.sha) return "waiting";
   const ci = await ciOf(target, pull.head.sha);
-  if (ci === "failed") return { stuck: "its CI failed" };
   if (ci === "pending" || pull.mergeable == null) return "waiting";
+  if (ci === "failed") {
+    if (updated.has(pull.number) || !(await isBehind(target, pull.head.sha))) return { stuck: "its CI failed" };
+    try {
+      await api("PUT", `/repos/${repo}/pulls/${pull.number}/update-branch`, { expected_head_sha: pull.head.sha });
+    } catch (error) {
+      if (error instanceof GitHubError) return { stuck: `its CI failed, and its branch could not be updated: ${error.message}` };
+      throw error;
+    }
+    updated.set(pull.number, pull.head.sha);
+    console.log(`#${pull.number}: its CI failed and main has moved since, so its branch is updated`);
+    return "waiting";
+  }
   const recorded = recordedBy(pull.body);
   try {
     await api("PUT", `/repos/${repo}/pulls/${pull.number}/merge`, {
@@ -420,11 +506,12 @@ async function settleOne(target: Target, listed: Pull): Promise<Settled> {
 /** Settles every open record until none waits on CI or `waitMs` has passed, and returns what is left for the next run. */
 export async function settleRecords(target: Target, waitMs: number, pollMs = 30_000): Promise<string[]> {
   const deadline = Date.now() + waitMs;
+  const updated = new Map<number, string>();
   for (;;) {
     const stuck: string[] = [];
     const waiting: number[] = [];
     for (const pull of await openRecords(target.api, target.repo)) {
-      const settled = await settleOne(target, pull);
+      const settled = await settleOne(target, pull, updated);
       if (settled === "waiting") waiting.push(pull.number);
       else if (typeof settled === "object") stuck.push(`#${pull.number} is not merged: ${settled.stuck}`);
       else console.log(`#${pull.number}: ${settled}`);
@@ -455,7 +542,8 @@ async function planMain(only: string): Promise<number> {
   const due = planned.due.filter(({ backend }) => !only || backend === only);
   for (const line of planned.unread) annotate("warning", line);
   for (const { backend, from, to } of due) console.log(`due: ${backend} ${from} → ${to}`);
-  const settle = due.length > 0 || pulls.length > 0;
+  const issues = await openIssues(github(token), repo);
+  const settle = due.length > 0 || pulls.length > 0 || resolved(issues, record, Object.fromEntries(readings)).length > 0;
   appendFileSync(setting("GITHUB_OUTPUT"), `due=${JSON.stringify(due)}\nsettle=${settle}\n`);
   return planned.unread.length && !settle ? 1 : 0;
 }
@@ -476,8 +564,9 @@ async function settleMain(reports: string): Promise<number> {
   };
   const checks = parseDue(setting("DUE")).map((due) => judge(due, readReport(reports, due)));
   for (const { backend, to, verdict, refused } of checks) console.log(`${backend} ${to}: ${refused ?? verdict}`);
-  await file(target, checks);
-  const stuck = await settleRecords(target, CI_WAIT_MS);
+  const refused = await file(target, checks);
+  const stuck = [...refused, ...(await settleRecords(target, CI_WAIT_MS))];
+  stuck.push(...(await closeResolved(target, (backend) => newestOf(backend, setting("GH_TOKEN")))));
   for (const line of stuck) annotate("error", line);
   return stuck.length ? 1 : 0;
 }

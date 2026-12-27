@@ -722,9 +722,9 @@ async fn a_live_sub_agent_is_a_listed_row_until_it_ends() {
     );
     assert_eq!(
         arrived.uniji.origin,
-        Some(uniji_protocol::session::SessionOrigin::subagent(
+        Some(Box::new(uniji_protocol::session::SessionOrigin::subagent(
             root.session_id.as_str()
-        ))
+        )))
     );
     assert_eq!(arrived.title, "Map the parser");
     let listed = root.listed(&child).await.expect("listed while it runs");

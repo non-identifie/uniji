@@ -33,6 +33,7 @@ fn header(session_id: &str, label_n: u64) -> String {
         unattended: false,
         parent: None,
         origin: None,
+        inherits_through: None,
         subagent: false,
     }))
 }

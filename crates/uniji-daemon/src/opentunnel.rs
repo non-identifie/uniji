@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
+#[cfg(feature = "opentunnel")]
 use uniji_server::devices::DeviceStore;
 
 use crate::Listeners;

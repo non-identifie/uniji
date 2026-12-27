@@ -55,6 +55,7 @@ fn seed_session(instance: &Instance, session_id: &str) {
         unattended: false,
         parent: None,
         origin: None,
+        inherits_through: None,
         subagent: false,
     });
     let sessions = instance.sessions_dir();

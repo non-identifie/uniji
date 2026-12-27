@@ -23,7 +23,7 @@ const KEYS = ["version", "checked", "record", "source", "installed"] as const;
 
 const HEADER = [
   "# The version of each backend a green `just backend-check … --accept` read, and the",
-  "# record that backs it. Written by `--accept` only.",
+  "# record that backs it. Written by `--accept`, or copied from the public repository's record.",
 ].join("\n");
 
 const DROPPED = new Set(["Protocol diff", "Contract diff", "Source diff", "Release notes", "Probe output", "Live dashboard"]);

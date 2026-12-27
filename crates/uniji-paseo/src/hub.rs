@@ -9815,9 +9815,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_paseo_serving_fork_context_grants_a_context_fork() {
-        let context = Some(ForkCapability {
-            history: vec![uniji_protocol::session::ForkHistory::Context],
-        });
+        let context = Some(ForkCapability::carrying(vec![
+            uniji_protocol::session::ForkHistory::Context,
+        ]));
         for (info, granted) in [(FORKING, context), (ServerInfo::default(), None)] {
             let (hub, _) = fork_hub(info, Value::Null).await;
 

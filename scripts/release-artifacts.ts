@@ -1,4 +1,4 @@
-// Build the release tarballs (`uniji`, signed and notarized on macOS) and their checksums under
+// Build the release tarballs (`uniji` and `uniji-translator`, signed and notarized on macOS) and their checksums under
 // `target/release-artifacts/<version>/`. `bun scripts/release-artifacts.ts <version> [--sha <sha>]` runs every
 // stage for every target on one machine; the release workflow runs one stage per job:
 // `<version> stage <target>`, `<version> sign`, `<version> pack`, `<version> publish <notes-file>`.
@@ -15,7 +15,7 @@ export type Target = (typeof TARGETS)[number];
 const isMacos = (target: Target) => target.endsWith("-apple-darwin");
 
 export const RELEASES = "non-identifie/uniji";
-export const BINARIES = ["uniji"] as const;
+export const BINARIES = ["uniji", "uniji-translator"] as const;
 export type Binary = (typeof BINARIES)[number];
 export const GENERATED = {
   "completions/uniji.bash": ["completions", "bash"],

@@ -32,12 +32,18 @@ pub(super) fn listing(
                 "title": session.title,
                 "cwd": session.cwd,
                 "parent": session.uniji.parent,
-                "origin": session.uniji.origin,
+                "origin": origin_of(session),
             })
         })
         .collect();
     serde_json::to_string(&serde_json::json!({"sessions": rows, "left_out": left_out}))
         .map_err(|error| error.to_string())
+}
+
+/// Without what a side chat was asked about, whose text has no bound where the listing does.
+fn origin_of(session: &SessionInfo) -> Option<serde_json::Value> {
+    let origin = session.uniji.origin.as_ref()?;
+    Some(serde_json::json!({"sessionId": origin.session_id, "kind": origin.kind}))
 }
 
 /// The details of the session `id` names, or of `caller` without one.
@@ -96,7 +102,7 @@ pub(super) fn started_in(id: &str, listed: Result<Vec<SessionInfo>, String>) -> 
 
 #[cfg(test)]
 mod tests {
-    use uniji_protocol::session::SessionOrigin;
+    use uniji_protocol::session::{SessionOrigin, SideChatRequest};
 
     use super::*;
 
@@ -167,7 +173,14 @@ mod tests {
                 session.title = "t".repeat(80);
                 session.cwd = Some(format!("/{}", "d".repeat(119)).into());
                 session.uniji.parent = Some(session.id.clone());
-                session.uniji.origin = Some(SessionOrigin::subagent(session.id.clone()));
+                let asked = SideChatRequest {
+                    message_id: Some("bebcf8e7-25e6-4c43-b72b-492e9fbb4147".to_string()),
+                    selection: Some("s".repeat(10_000)),
+                };
+                session.uniji.origin = Some(Box::new(SessionOrigin::side_chat(
+                    session.id.clone(),
+                    asked,
+                )));
                 session
             })
             .collect();

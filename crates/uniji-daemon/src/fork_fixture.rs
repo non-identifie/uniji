@@ -58,10 +58,7 @@ impl ForkFixture {
     }
 
     pub(crate) fn capability(&self) -> Option<ForkCapability> {
-        self.lock()
-            .granted
-            .clone()
-            .map(|history| ForkCapability { history })
+        self.lock().granted.clone().map(ForkCapability::carrying)
     }
 
     fn receive(&self) -> bool {

@@ -3,7 +3,7 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, posix } from "node:path";
 
-import { type Exec, ROOT, cell, compare, stageFresh } from "./release-check.ts";
+import { type Exec, ROOT, cell, compare, required, stageFresh, tail } from "./release-check.ts";
 
 const REPO = "stablyai/orca";
 const CRATE = join(ROOT, "crates/uniji-orca/src");
@@ -59,8 +59,8 @@ export function releasePages(tags: string[], from: string, to: string): string {
 }
 
 export async function orcaNotes(run: Exec, clone: string, from: string, to: string): Promise<string> {
-  const tags = (await run(["git", "-C", clone, "tag", "--list", "v*"])).stdout.split("\n");
-  return releasePages(tags, from, to);
+  const tags = await required(run, ["git", "-C", clone, "tag", "--list", "v*"], "git tag");
+  return releasePages(tags.split("\n"), from, to);
 }
 
 export type Translator = {
@@ -140,14 +140,17 @@ type Side = { version: string; host: Host; offers: Map<string, boolean> };
 
 async function readSide(run: Exec, clone: string, version: string, capabilities: string[]): Promise<Side> {
   const tag = `v${version}`;
+  // A file the tag lacks reads empty; `git show` alone cannot tell that from a failure.
   const show = async (path: string) => {
-    const shown = await run(["git", "-C", clone, "show", `${tag}:${path}`]);
-    return shown.code === 0 ? shown.stdout : "";
+    const listed = await required(run, ["git", "-C", clone, "ls-tree", "--name-only", tag, "--", path], `git ls-tree ${tag}`);
+    return listed.trim() ? required(run, ["git", "-C", clone, "show", `${tag}:${path}`], `git show ${tag}:${path}`) : "";
   };
   const host = readHost(await show(PROTOCOL_FILE), await show(CATALOG));
   const offers = new Map<string, boolean>();
   for (const capability of capabilities) {
     const found = await run(["git", "-C", clone, "grep", "-q", "-F", `'${capability}'`, tag, "--", "src"]);
+    // 1 is no match.
+    if (found.code > 1) throw new Error(`git grep ${tag} failed:\n${tail(found.stderr, 40)}`);
     offers.set(capability, found.code === 0);
   }
   return { version, host, offers };

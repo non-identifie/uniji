@@ -13,7 +13,7 @@
 //!
 //! [`run`] is the public build. A build that links more passes it to [`run_with`] as
 //! [`Extras`]: the daemon extensions it serves and the verbs that reach them. The translators
-//! are a binary the public build leaves out, which [`translator::program`] finds.
+//! are a binary released beside this one, which [`translator::program`] finds.
 //!
 //! The Rust API carries no stability promise: a release may change a type, a function or a
 //! module without a version. A release promises the command line `uniji docs` prints, less
@@ -72,6 +72,7 @@ pub mod start;
 pub mod terminal;
 mod tool;
 pub mod tool_schema;
+pub mod translated;
 pub mod translator;
 pub mod tui;
 
@@ -87,6 +88,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use uniji_config::DeclaredAdapter;
 
+pub use instance_args::instance_in;
 pub use logging::{log_filter, start_logging};
 pub use secret_prompt::device_name;
 pub use server_kind::ServerKind;
@@ -182,7 +184,7 @@ pub struct Extras {
     pub daemon: Option<fn() -> DaemonExtras>,
     /// Verbs beside the core ones. A name a core verb already has is refused.
     pub commands: Vec<ExtraCommand>,
-    /// Server kinds beside `uniji`, `ahp` and `ssh`, which every build connects to.
+    /// Server kinds beside those every build connects to.
     pub kinds: Vec<server_kind::ServerKind>,
 }
 
@@ -439,6 +441,11 @@ enum Command {
         #[command(subcommand)]
         stage: HostCmd,
     },
+
+    /// (experimental) A host-side translator serving the Uniji protocol from another
+    /// daemon, and its listener token.
+    #[command(subcommand, subcommand_required = true, arg_required_else_help = true)]
+    Translator(translator::TranslatorAction),
 
     /// (experimental) Uniji's hook in agents' own configuration.
     #[command(subcommand, subcommand_required = true, arg_required_else_help = true)]
@@ -736,14 +743,6 @@ enum ConfigAction {
     /// Validate the file and print what it resolves to: agents, default and
     /// roots. Exits non-zero when Uniji would refuse to start on it.
     Check(JsonArg),
-}
-
-/// # Errors
-///
-/// When the instance named by `--instance` or `--data-dir` cannot be resolved.
-pub fn instance_of(matches: &clap::ArgMatches) -> Result<uniji_config::Instance> {
-    use clap::FromArgMatches as _;
-    InstanceArgs::from_arg_matches(matches)?.resolve()
 }
 
 /// Where a translator keeps its listener token in `dir`, creating `dir` private.
@@ -1624,6 +1623,9 @@ where
             .await?
         }
         Some(Command::Tool(action)) => tool::run(action, &instance()?).await,
+        Some(Command::Translator(action)) => {
+            translator::run(action, cli.instance, &mut std::io::stdout().lock())
+        }
         Some(Command::SessionMcp) => serve_session_tools().await,
         Some(Command::Hooks(action)) => shim::run(action, &mut std::io::stdout().lock()),
         Some(Command::Hook(args)) => {
@@ -1714,7 +1716,7 @@ mod tests {
 
     #[test]
     fn the_public_build_has_no_extension_verbs() {
-        for verb in ["review-mcp", "fixtures", "translator"] {
+        for verb in ["review-mcp", "fixtures"] {
             let Err(error) = Cli::try_parse_argv(["uniji", verb]) else {
                 panic!("{verb} parsed");
             };
@@ -1856,13 +1858,11 @@ mod tests {
     #[test]
     fn help_names_the_tier() {
         let help = help_of(&[]);
-        for experimental in ["translator", "fixtures"] {
-            if let Some(line) = help_line(&help, experimental) {
-                assert!(line.contains("(experimental)"), "{line}");
-            }
+        for experimental in ["agent-host", "translator"] {
+            let line =
+                help_line(&help, experimental).unwrap_or_else(|| panic!("{experimental}: {help}"));
+            assert!(line.contains("(experimental)"), "{line}");
         }
-        let group = help_line(&help, "agent-host").unwrap_or_else(|| panic!("{help}"));
-        assert!(group.contains("(experimental)"), "{group}");
         for public in ["daemon", "run", "pair", "session", "device", "config"] {
             let line = help_line(&help, public).unwrap_or_else(|| panic!("{public}: {help}"));
             assert!(!line.contains("experimental"), "{line}");

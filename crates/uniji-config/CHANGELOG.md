@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `Store`: a JSON object kept in one private file, written under a lock and replaced by rename.
 - `Instance::relayed_attention_file`: where the daemon keeps what relayed sessions ask of a person.
 - `Sessions::auto_title`: whether the daemon titles a session nobody has named.
 - `HookEvent::SessionTitle` and `SessionTitleInput`: a hook that answers a session's title, as a

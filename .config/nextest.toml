@@ -1,0 +1,22 @@
+# Tests known to fail now and then: each runs again when it fails, and the run names it as flaky.
+# Generated: a change made here is overwritten.
+
+[[profile.default.overrides]]
+filter = "binary_id(=uniji-daemon::integration) & test(=worktree_removal::a_process_listening_from_the_tree_keeps_it)"
+retries = 2
+
+[[profile.default.overrides]]
+filter = "binary_id(=uniji-daemon::integration) & test(=worktree_removal::a_process_only_sitting_in_the_tree_keeps_it_through_the_grace_then_runs_on)"
+retries = 2
+
+[[profile.default.overrides]]
+filter = "binary_id(=uniji-daemon::integration) & test(=socket_handshake::no_notification_precedes_the_initialize_result)"
+retries = 2
+
+[[profile.default.overrides]]
+filter = "binary_id(=uniji-adapter-host) & test(=relay::tests::adapter_output_while_detached_does_not_stall_the_host)"
+retries = 2
+
+[[profile.default.overrides]]
+filter = "binary_id(=uniji-translator::integration) & test(=translator_backend::a_declared_paseo_backend_is_reached)"
+retries = 2

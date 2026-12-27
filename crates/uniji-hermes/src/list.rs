@@ -73,9 +73,7 @@ pub(crate) fn rewind_capability() -> RewindCapability {
 }
 
 pub(crate) fn fork_capability() -> ForkCapability {
-    ForkCapability {
-        history: vec![ForkHistory::Verbatim],
-    }
+    ForkCapability::carrying(vec![ForkHistory::Verbatim])
 }
 
 pub(crate) fn prompt_capabilities() -> PromptCapabilities {

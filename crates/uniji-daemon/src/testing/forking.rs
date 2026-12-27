@@ -46,6 +46,25 @@ impl CursorStub {
     }
 }
 
+/// The modes a [`ForkLog::with_modes`] agent declares, and the ones it was set to.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ModeStub {
+    declared: Option<(&'static str, &'static [&'static str])>,
+    refuses: bool,
+    set: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+}
+
+impl ModeStub {
+    fn state(&self) -> Option<SessionModeState> {
+        let (current, ids) = self.declared?;
+        let modes = ids.iter().map(|id| SessionMode::new(*id, *id)).collect();
+        Some(SessionModeState::new(current, modes))
+    }
+}
+
+/// The ACP session a prompt was sent to, and the prompt's text blocks.
+type PromptTaken = (String, Vec<String>);
+
 /// Every `session/fork` a [`forking_stub_runner`] answered: the session it
 /// forked and the `_meta` it carried. Also what it was asked to close, how
 /// many sessions it created, and the gate a `hold` prompt waits on.
@@ -59,6 +78,8 @@ pub struct ForkLog {
     pub(super) refuses: bool,
     pub(super) reply: &'static str,
     pub(super) cursors: CursorStub,
+    pub(super) modes: ModeStub,
+    pub(super) prompts: Arc<std::sync::Mutex<Vec<PromptTaken>>>,
     pub(super) setups: SetupLog,
     pub(super) system_prompts: SystemPromptLog,
 }
@@ -76,6 +97,8 @@ impl Default for ForkLog {
             refuses: false,
             reply: "answered",
             cursors: CursorStub::default(),
+            modes: ModeStub::default(),
+            prompts: Arc::default(),
         }
     }
 }
@@ -154,6 +177,55 @@ impl ForkLog {
         log
     }
 
+    /// A log whose agent starts every session, a fork included, in `current` among `modes`.
+    #[must_use]
+    pub fn with_modes(current: &'static str, modes: &'static [&'static str]) -> Self {
+        Self {
+            modes: ModeStub {
+                declared: Some((current, modes)),
+                ..ModeStub::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    /// The same log, whose agent refuses every `session/set_mode`.
+    #[must_use]
+    pub fn refusing_modes(mut self) -> Self {
+        self.modes.refuses = true;
+        self
+    }
+
+    /// Each `session/set_mode` answered: the ACP session and the mode.
+    #[must_use]
+    pub fn modes_set(&self) -> Vec<(String, String)> {
+        self.modes
+            .set
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Every prompt taken, oldest first.
+    #[must_use]
+    pub fn prompts(&self) -> Vec<PromptTaken> {
+        self.prompts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn record_prompt(&self, request: &PromptRequest) {
+        let texts = request.prompt.iter().filter_map(|block| match block {
+            ContentBlock::Text(text) => Some(text.text.clone()),
+            _ => None,
+        });
+        self.prompts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((request.session_id.to_string(), texts.collect()));
+    }
+
     /// Each `session/fork` asked for at a cursor: the ACP session and the cursor.
     #[must_use]
     pub fn forked_at(&self) -> Vec<(String, String)> {
@@ -201,7 +273,7 @@ impl ForkLog {
 /// An agent named `name` advertising `sessionCapabilities.fork` and `close`,
 /// answering each prompt with one agent message stamped `am-<n>`, except a
 /// `hold` prompt, which runs until `session/cancel`, a `hold in a tool` one, which reports a
-/// tool call first, and a
+/// tool call first, an `ask first` one, which asks permission before it ends, and a
 /// `hold until released` one, which also waits for [`ForkLog::release_held`].
 pub(crate) fn forking_stub_agent(
     id_prefix: &'static str,
@@ -244,7 +316,10 @@ pub(crate) fn forking_stub_agent(
                         .record("session/new", request.system_prompt.as_ref());
                     log.created.fetch_add(1, Ordering::SeqCst);
                     let n = next_session.fetch_add(1, Ordering::SeqCst);
-                    responder.respond(NewSessionResponse::new(format!("{id_prefix}-{n}")))
+                    responder.respond(
+                        NewSessionResponse::new(format!("{id_prefix}-{n}"))
+                            .modes(log.modes.state()),
+                    )
                 })
                 .await
                 .if_request(async |request: CloseSessionRequest, responder| {
@@ -268,11 +343,33 @@ pub(crate) fn forking_stub_agent(
                         ));
                     }
                     let n = next_session.fetch_add(1, Ordering::SeqCst);
-                    responder.respond(ForkSessionResponse::new(format!("{id_prefix}-{n}")))
+                    responder.respond(
+                        ForkSessionResponse::new(format!("{id_prefix}-{n}"))
+                            .modes(log.modes.state()),
+                    )
+                })
+                .await
+                .if_request(async |request: SetSessionModeRequest, responder| {
+                    if log.modes.refuses {
+                        return responder.respond_with_result(Err(
+                            agent_client_protocol::Error::internal_error(),
+                        ));
+                    }
+                    log.modes
+                        .set
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push((request.session_id.to_string(), request.mode_id.to_string()));
+                    responder.respond(SetSessionModeResponse::new())
                 })
                 .await
                 .if_request(async |request: PromptRequest, responder| {
+                    log.record_prompt(&request);
                     answer_forking_prompt(request, responder, &connection, &log, &next_message)
+                })
+                .await
+                .if_response_to::<RequestPermissionRequest, _>(async |result, router| {
+                    router.route_with_result(result)
                 })
                 .await
                 .otherwise_ignore()
@@ -292,6 +389,24 @@ fn answer_forking_prompt(
     if let Some(cursor) = log.cursors.before_prompt(&session_id, &request.prompt) {
         connection
             .send_notification(SessionNotification::new(request.session_id.clone(), cursor))?;
+    }
+    if matches!(request.prompt.as_slice(), [ContentBlock::Text(block)] if block.text == "ask first")
+    {
+        let peer = connection.clone();
+        connection.spawn(async move {
+            let asked = RequestPermissionRequest::new(
+                request.session_id,
+                ToolCallUpdate::new("asked", ToolCallUpdateFields::new().title("Write a file")),
+                vec![PermissionOption::new(
+                    "allow",
+                    "Allow",
+                    PermissionOptionKind::AllowOnce,
+                )],
+            );
+            peer.send_request(asked).block_task().await?;
+            responder.respond(PromptResponse::new(StopReason::EndTurn))
+        })?;
+        return Ok(());
     }
     let held = match request.prompt.as_slice() {
         [ContentBlock::Text(block)] if block.text == "hold" => Some(None),

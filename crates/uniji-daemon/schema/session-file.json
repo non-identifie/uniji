@@ -2524,6 +2524,11 @@
           "type": "string"
         },
         {
+          "const": "side_chat",
+          "description": "It is a side chat of the other session.",
+          "type": "string"
+        },
+        {
           "description": "A kind this version does not know, kept as received.",
           "type": "string"
         }
@@ -4784,6 +4789,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "inheritsThrough": {
+          "description": "The agent message ending the history the agent holds from before the transcript starts: a\nside chat's, and its forks'. Written only when there is one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "notify": {
           "description": "Whether this session may reach a phone. Written only when false, and a\ntranscript from before the field reads true.",
           "type": "boolean"
@@ -4902,6 +4914,20 @@
         "kind": {
           "$ref": "#/$defs/OriginKind",
           "description": "How the session came from it."
+        },
+        "messageId": {
+          "description": "The message a side chat was asked about.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selection": {
+          "description": "The text a side chat was asked about.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "sessionId": {
           "description": "Its id, which the server may no longer list.",

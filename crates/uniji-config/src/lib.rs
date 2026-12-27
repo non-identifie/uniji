@@ -62,7 +62,7 @@ pub use instance::{Instance, InstanceError, instances_parent, is_instance_dir_na
 pub use paths::{NoDataDir, PRIVATE_DIR_MODE, config_dir, config_path, create_private_dir};
 pub use secrets::SecretStore;
 pub use sessions::Sessions;
-pub use store::StoreError;
+pub use store::{Store, StoreError};
 pub use terminal::{Glyphs, Notifications, SessionList, Terminal};
 pub use tool_hooks::{
     FileModifyInput, FileModifyResult, FileOperation, FileReadInput, FileReadResult, McpInput,

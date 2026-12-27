@@ -107,6 +107,12 @@ same versions, since the crate's version is the wire's.
   `started`, `forked` and `subagent` ([session-state.md](./session-state.md#origin)), and a
   fork carries its source as `parent`, where it carried none. A client that does not read
   `origin` draws a fork under its source, as it draws a started session.
+- `session/fork` takes `sideChat: {messageId?, selection?}` and makes a side chat, whose agent
+  holds the source's history and whose transcript starts empty
+  ([fork.md](./fork.md#side-chats)), where `capabilities.fork.sideChat` is `true`. `origin`
+  gains the kind `side_chat`, with `messageId` and `selection`
+  ([session-state.md](./session-state.md#origin)). A client that knows neither reads the side
+  chat as a session with no origin.
 
 ## 0.1.1
 

@@ -97,6 +97,7 @@ mod session_restore;
 mod session_title;
 mod set_parent;
 mod shim_check;
+mod side_chat;
 mod socket_handshake;
 mod stalled_client;
 mod start_self;

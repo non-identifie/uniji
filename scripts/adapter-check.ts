@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 
 import { liveTurn } from "./adapter-live.ts";
 import { probeAdapter } from "./adapter-probe.ts";
-import { type Exec, ROOT, type Status, cell, checkTags, cloneOf, compare, ensureClone, exec, removeOtherStagings, stageNpm, tail } from "./release-check.ts";
+import { type Exec, ROOT, type Status, cell, checkTags, cloneOf, compare, ensureClone, exec, removeOtherStagings, required, stageNpm, tail } from "./release-check.ts";
 
 export const ADAPTERS = ["claude-agent-acp", "codex-acp"] as const;
 export type Adapter = (typeof ADAPTERS)[number];
@@ -318,12 +318,6 @@ export function assembleAdapterReport(input: ReportInput): { markdown: string; s
     ...fenced("text", input.sourceStat),
   ].join("\n");
   return { markdown, status };
-}
-
-async function required(run: Exec, argv: string[], what: string, options?: Parameters<Exec>[1]): Promise<string> {
-  const done = await run(argv, options);
-  if (done.code !== 0) throw new Error(`${what} failed:\n${tail(`${done.stdout}\n${done.stderr}`, 40)}`);
-  return done.stdout;
 }
 
 const EXAMPLE_BUDGET_MS = 20 * 60_000;

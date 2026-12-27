@@ -461,6 +461,13 @@ fn subscription_specimens(snap: &mut Snapshot) {
     snap.literal("EntryOp::Patch", &EntryOp::Patch);
 }
 
+fn asked_about() -> SideChatRequest {
+    SideChatRequest {
+        message_id: Some("m1".to_string()),
+        selection: Some("a queue".to_string()),
+    }
+}
+
 fn fork_specimens(snap: &mut Snapshot) {
     snap.shape(
         "ForkSessionRequest",
@@ -479,6 +486,16 @@ fn fork_specimens(snap: &mut Snapshot) {
         .with_history(ForkHistory::Verbatim),
     );
     snap.shape(
+        "ForkSessionRequest::side_chat",
+        &ForkSessionRequest::new(sid())
+            .with_side_chat(asked_about())
+            .with_prompt(vec![ContentBlock::from("why a queue?")]),
+    );
+    snap.shape(
+        "SessionOrigin::side_chat",
+        &SessionOrigin::side_chat(sid(), asked_about()),
+    );
+    snap.shape(
         "ForkSessionResponse",
         &forked("s2".to_string(), ForkHistory::Verbatim),
     );
@@ -489,6 +506,7 @@ fn fork_specimens(snap: &mut Snapshot) {
         "ForkCapability",
         &ForkCapability {
             history: vec![ForkHistory::Verbatim, ForkHistory::Context],
+            side_chat: true,
         },
     );
 }
@@ -1048,7 +1066,7 @@ fn session_summary() -> SessionInfo {
             pending_archive: Some(PendingArchive::Armed),
             unattended: true,
             parent: Some("s0".to_string()),
-            origin: Some(SessionOrigin::subagent("s0")),
+            origin: Some(Box::new(SessionOrigin::subagent("s0"))),
             subagent: true,
         },
         extensions: serde_json::Map::new(),
@@ -1233,6 +1251,25 @@ fn session_opened_result() -> OpenSessionResponse {
 
 fn sessions_result() -> ListSessionsResponse {
     ListSessionsResponse::new(vec![session_summary()], 1)
+}
+
+/// A session serving side chats, and a side chat of it.
+fn side_chat_rows() -> Vec<SessionInfo> {
+    let mut parent = SessionInfo {
+        id: "s0".to_string(),
+        ..session_summary()
+    };
+    parent.uniji.capabilities.fork = Some(ForkCapability {
+        history: vec![ForkHistory::Verbatim],
+        side_chat: true,
+    });
+    parent.uniji.parent = None;
+    parent.uniji.origin = None;
+    parent.uniji.subagent = false;
+    let mut asked = session_summary();
+    asked.uniji.origin = Some(Box::new(SessionOrigin::side_chat("s0", asked_about())));
+    asked.uniji.subagent = false;
+    vec![parent, asked]
 }
 
 fn prompt_params() -> PromptRequest {

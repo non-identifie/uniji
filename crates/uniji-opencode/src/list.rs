@@ -109,9 +109,7 @@ pub(crate) fn rewind_capability() -> RewindCapability {
 }
 
 pub(crate) fn fork_capability() -> ForkCapability {
-    ForkCapability {
-        history: vec![ForkHistory::Verbatim],
-    }
+    ForkCapability::carrying(vec![ForkHistory::Verbatim])
 }
 
 /// `time.idle` is the latest turn end, and a session no one has viewed since reads unread.

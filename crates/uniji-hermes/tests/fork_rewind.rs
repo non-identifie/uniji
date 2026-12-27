@@ -316,7 +316,7 @@ async fn a_fork_branches_the_stored_session_and_is_listed() {
     assert_eq!(row.uniji.parent, Some(common::session()));
     assert_eq!(
         row.uniji.origin,
-        Some(SessionOrigin::forked(common::session()))
+        Some(Box::new(SessionOrigin::forked(common::session())))
     );
     let fork = common::open(&hub, FORK).await.expect("opened");
     assert!(
@@ -350,7 +350,7 @@ async fn a_fork_stays_under_its_source_once_hermes_lists_it() {
     assert_eq!(row.uniji.parent, Some(common::session()));
     assert_eq!(
         row.uniji.origin,
-        Some(SessionOrigin::forked(common::session()))
+        Some(Box::new(SessionOrigin::forked(common::session())))
     );
 }
 

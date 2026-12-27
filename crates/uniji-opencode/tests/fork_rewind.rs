@@ -167,7 +167,10 @@ async fn a_fork_is_listed_under_its_source() {
     let row = listed.sessions.iter().find(|row| row.id == id);
     let forked = &row.expect("the fork").uniji;
     assert_eq!(forked.parent.as_deref(), Some(SESSION));
-    assert_eq!(forked.origin, Some(SessionOrigin::forked(SESSION)));
+    assert_eq!(
+        forked.origin,
+        Some(Box::new(SessionOrigin::forked(SESSION)))
+    );
 }
 
 #[tokio::test]

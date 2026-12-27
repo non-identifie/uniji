@@ -315,7 +315,8 @@ pub(super) async fn open_agent_session(
             acp_session_id,
             cut,
             seed,
-            source: _,
+            from: _,
+            inherits_through: _,
         } => {
             let (session, declared) = fork_session(
                 cx,

@@ -9,7 +9,7 @@ so a session says which kinds it serves
 **`session/fork` is ACP's unstable method, extended**.
 The request takes the shape of ACP's
 [session fork RFD](https://agentclientprotocol.com/rfds/session-fork), with
-Uniji's `messageId`, `prompt` and `history` in one object under
+Uniji's `messageId`, `prompt`, `history` and `sideChat` in one object under
 `_meta["sh.uniji/sessionFork"]`. ACP forks at an earlier position
 through an unstable [session cursor](https://agentclientprotocol.com/protocol/v2/draft/prompt-lifecycle#session-cursors-unstable)
 the server announces ([rewind.md](./rewind.md#cursors)); Uniji takes one, and
@@ -63,12 +63,14 @@ ACP stabilise either, ACP's logic wins.
 | `messageId` | params | string | absent: the fork holds everything up to now | the `messageId` of a `user_message` entry in the source's transcript | The fork holds the session up to before that prompt, as [`_sh.uniji/session/rewind`](./rewind.md) means it |
 | `prompt` | params | array of `ContentBlock` | absent: no first turn | as on `session/prompt`; an empty array reads as absent | The fork's first prompt. A `context` fork requires it |
 | `history` | params | `"verbatim"`, `"summary"`, `"context"` | the server's choice | | The [kind of history](#history-kinds) the client prefers |
+| `sideChat` | params | `{messageId?, selection?}` | absent: an ordinary fork | only where [`capabilities.fork.sideChat`](#which-sessions-can-fork) is `true`; requires `prompt` | Makes the fork a [side chat](#side-chats) |
 | `history` | result | `"verbatim"`, `"summary"`, `"context"` | required | | The kind of history the fork carries |
 
 - The fork is a session like any other. Creating it publishes what a
   `session/new` publishes, `_sh.uniji/session/changed` on the `sessions` topic,
   and it appears in `session/list`.
-- The fork's `origin` is its source, of kind `forked`, and it starts under it, as
+- The fork's `origin` is its source, of kind `forked`, or `side_chat` for a
+  [side chat](#side-chats), and it starts under it, as
   its `parent` ([session-state.md](./session-state.md#origin)). A server whose
   agent keeps no source omits both.
 - The source session's transcript and row are unchanged by the fork.
@@ -98,6 +100,35 @@ ACP stabilise either, ACP's logic wins.
 - A refused fork makes no session and publishes nothing, except one whose
   `prompt` a check on the server denies: the fork is made by then and stays,
   without the prompt, and the refusal has reason `promptDenied`.
+
+### Side chats
+
+A side chat is a question asked beside a session: its agent holds the source's
+history, and **its own transcript starts empty**, at its `prompt`. `sideChat` asks
+for one.
+
+| `sideChat` | Type | Default | Limit | |
+| --- | --- | --- | --- | --- |
+| `messageId` | string | absent: asked about the session up to now | the `messageId` of a message in the source's transcript, a person's or the agent's | The message asked about. The agent holds the source through that message's turn, the turn included |
+| `selection` | string | absent: nothing is quoted | a blank one reads as absent | The text selected in the source. The server quotes it to the agent ahead of the first prompt |
+
+- No entry of the source is in the side chat's transcript, whichever kind of history
+  its agent was given, and a server that restarts still shows none.
+- The `selection` is not in the prompt's entry. It is kept in the side chat's
+  [`origin`](./session-state.md#origin), with the `messageId`.
+- A side chat starts in the agent's lowest-risk mode, a read-only one where it offers
+  one, rather than in its source's, since the two share a directory. The request's
+  `configOptions` are set after, so one that names a mode wins. A server MUST NOT send
+  the prompt of a side chat whose agent refused that lowest-risk mode: it refuses the fork with
+  `AGENT_UNAVAILABLE` (-31004), reason `agentFailed`, and keeps no session.
+- It is a session like any other in what follows: it is listed, prompted and followed,
+  and its permission requests reach clients.
+- A side chat without a `prompt`, or from a session that does not serve one, is refused
+  with `INVALID_PARAMS` (-32602), reason `forkUnsupported`.
+- `sideChat` beside `sh.uniji/sessionFork`'s own `messageId` or a `cursorId`, which
+  name a prompt to cut before, is refused with `INVALID_PARAMS` (-32602).
+- A `sideChat.messageId` that names no message in the source, or whose turn the agent
+  cannot cut after, is refused as `noForkPoint`.
 
 ### History kinds
 
@@ -129,10 +160,13 @@ server that makes no fork, as a read-only one, declares none. The capability
 grants no session a fork.
 
 `capabilities.fork` ([session-state.md](./session-state.md#capabilities))
-is `{"history": [...]}`, listing the kinds a fork of the session can carry. An
-absent or `null` member means the session cannot fork. A list is never empty.
+is `{"history": [...], "sideChat": true}`. `history` lists the kinds a fork of the
+session can carry, and is never empty. `sideChat`, absent when `false`, says a fork
+can be a [side chat](#side-chats). An absent or `null` `fork` means the session cannot
+fork.
 
-- A client MUST offer fork only on a session whose member is present.
+- A client MUST offer fork only on a session whose member is present, and a side
+  chat only on one whose `sideChat` is `true`.
 - A fork the session does not grant is refused with `INVALID_PARAMS`
   (-32602), reason `forkUnsupported`, with nothing sent to the agent. So is a fork without `prompt`
   from a session whose only kind is `context`.

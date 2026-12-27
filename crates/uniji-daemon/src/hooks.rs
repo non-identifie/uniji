@@ -65,12 +65,12 @@ pub(crate) async fn last_prompt_was_a_hooks(transcript: &crate::session_file::Tr
     held.iter()
         .rev()
         .find(|entry| entry.body.is_prompt())
-        .is_some_and(|entry| match &entry.body {
-            EntryBody::UserMessage(message) => {
-                matches!(&message.meta, MaybeUndefined::Value(meta) if meta.contains_key(HOOK_META))
-            }
-            _ => false,
-        })
+        .is_some_and(|entry| is_a_hooks_prompt(&entry.body))
+}
+
+pub(crate) fn is_a_hooks_prompt(body: &EntryBody) -> bool {
+    matches!(body, EntryBody::UserMessage(message)
+        if matches!(&message.meta, MaybeUndefined::Value(meta) if meta.contains_key(HOOK_META)))
 }
 
 /// The `[[hooks]]` the daemon was started with, in the file's order, and what runs after them:

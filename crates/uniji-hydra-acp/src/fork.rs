@@ -12,7 +12,7 @@ pub(crate) fn grant(served: Option<ForkServed>) -> Option<ForkCapability> {
     if served.synthesis {
         history.push(ForkHistory::Summary);
     }
-    Some(ForkCapability { history })
+    Some(ForkCapability::carrying(history))
 }
 
 /// Where the fork's history ends.

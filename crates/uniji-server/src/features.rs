@@ -104,6 +104,7 @@ const KEYS: &[&str] = &[
     "turn.steer",
     "turn.rewind",
     "turn.fork",
+    "turn.sideChat",
     "session.options",
     "session.follow",
     "session.delete",
@@ -361,6 +362,8 @@ async fn advertised<A: Advertises>(translator: &A) -> Result<BTreeSet<String>, S
         read("turn.steer", turn.steer.is_some());
         read("turn.rewind", turn.rewind.is_some());
         read("turn.fork", turn.fork.is_some());
+        let side_chats = turn.fork.as_ref().is_some_and(|fork| fork.side_chat);
+        read("turn.sideChat", side_chats);
         if session.status().is_bound() {
             for (key, granted) in prompt_rows(&session.uniji.prompt_capabilities) {
                 read(key, granted);

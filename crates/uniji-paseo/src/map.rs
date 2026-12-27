@@ -126,9 +126,9 @@ pub(crate) fn rewind_capability(
 }
 
 pub(crate) fn fork_capability(features: Features) -> Option<ForkCapability> {
-    features.fork_context.then(|| ForkCapability {
-        history: vec![ForkHistory::Context],
-    })
+    features
+        .fork_context
+        .then(|| ForkCapability::carrying(vec![ForkHistory::Context]))
 }
 
 /// The `agent.fork_context.request` members cutting the history at the row
@@ -2058,7 +2058,7 @@ mod tests {
         let fork = agent(json!({"labels": {"uniji.forked-from": "a0", "surface": "app"}}));
         let row = summary_of(&fork, &[]).uniji;
         assert_eq!(row.parent.as_deref(), Some("a0"));
-        assert_eq!(row.origin, Some(SessionOrigin::forked("a0")));
+        assert_eq!(row.origin, Some(Box::new(SessionOrigin::forked("a0"))));
 
         let started = agent(json!({"labels": {"paseo.parent-agent-id": "a0"}}));
         let row = summary_of(&started, &[]).uniji;

@@ -106,21 +106,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_core_build_offers_uniji_ahp_and_ssh() {
-        let names = crate::server_kind::names(&crate::server_kind::every(&[]));
-        assert_eq!(
-            names,
-            [
-                BackendKind::UNIJI,
-                BackendKind::named("ahp"),
-                BackendKind::SSH
-            ]
-        );
-    }
-
-    #[test]
     fn a_kind_left_out_is_refused_naming_the_kinds_offered() {
-        let core = crate::server_kind::every(&[]);
+        let core = [ServerKind::uniji(), ServerKind::ahp(), ServerKind::ssh()];
         registered(&BackendKind::SSH, &core).unwrap();
         let other = BackendKind::named("gopher");
         let refused = registered(&other, &core).unwrap_err().to_string();

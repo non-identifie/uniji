@@ -1,6 +1,9 @@
 //! A hook's `side-chat` handler: a turn on a session of its own, whose reply is the hook's
 //! answer. The session is hidden from the list, the bus, the hooks and the disk for the
 //! daemon's life, and is deleted once the reply is read.
+//!
+//! A side chat a person asks for is an ordinary session `crate::fork` makes. What it shares with a
+//! hook's is here: the mode it starts in.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,11 +14,11 @@ use uniji_config::{HookInput, SideChat, SideChatContext, SideChatMode};
 use uniji_protocol::RpcError;
 use uniji_protocol::entry::{EntryBody, TranscriptEntry};
 use uniji_protocol::mode_risk::ModeRisk;
-use uniji_protocol::prompt::{PromptRequest, PromptRequestExt};
+use uniji_protocol::prompt::{ContentBlock, PromptRequest, PromptRequestExt};
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{DeleteSessionRequest, ForkSessionRequest, SessionId};
 use uniji_protocol::session_options::{
-    SessionConfigKind, SessionConfigOptionCategory, SessionConfigOptionValue,
+    SessionConfigId, SessionConfigKind, SessionConfigOptionCategory, SessionConfigOptionValue,
     SessionConfigSelectOptions, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
 };
 
@@ -47,7 +50,7 @@ pub(crate) struct Source {
     /// The session it may fork, absent outside Uniji.
     session_id: Option<SessionId>,
     adapter: String,
-    model: Option<(uniji_protocol::session_options::SessionConfigId, String)>,
+    model: Option<(SessionConfigId, String)>,
     cwd: Option<std::path::PathBuf>,
     transcript: Vec<TranscriptEntry>,
     /// A prompt the side chat judges before the session has it.
@@ -314,39 +317,7 @@ async fn choose_mode(
     session_id: &SessionId,
     mode: &SideChatMode,
 ) -> Result<(), String> {
-    let found = {
-        let sessions = state.sessions.lock().await;
-        sessions.get(session_id).and_then(|entry| {
-            entry.config.options().iter().find_map(|option| {
-                match (&option.category, &option.kind) {
-                    (
-                        Some(SessionConfigOptionCategory::Mode),
-                        SessionConfigKind::Select(select),
-                    ) => {
-                        let ids: Vec<String> = match &select.options {
-                            SessionConfigSelectOptions::Ungrouped(choices) => choices
-                                .iter()
-                                .map(|choice| choice.value.0.to_string())
-                                .collect(),
-                            SessionConfigSelectOptions::Grouped(groups) => groups
-                                .iter()
-                                .flat_map(|group| &group.options)
-                                .map(|choice| choice.value.0.to_string())
-                                .collect(),
-                            _ => Vec::new(),
-                        };
-                        Some((
-                            option.config_id.clone(),
-                            select.current_value.0.to_string(),
-                            ids,
-                        ))
-                    }
-                    _ => None,
-                }
-            })
-        })
-    };
-    let Some((config_id, current, ids)) = found else {
+    let Some(offered) = offered_modes(state, session_id).await else {
         return match mode {
             SideChatMode::ReadOnly => {
                 Err("the agent has no read-only preset; name a `mode` for this side chat".into())
@@ -355,22 +326,107 @@ async fn choose_mode(
             _ => Ok(()),
         };
     };
-    let Some(chosen) = mode_at(&ids, mode) else {
+    let Some(chosen) = mode_at(&offered.ids, mode) else {
         let wanted = String::from(mode.clone());
         return Err(format!(
             "the agent has no mode fitting {wanted}: {}",
-            ids.join(", ")
+            offered.ids.join(", ")
         ));
     };
-    if chosen == current {
+    set_mode(state, session_id, &offered, &chosen).await
+}
+
+/// Puts a side chat a person asked for in its agent's lowest-risk mode, where it offers any.
+pub(crate) async fn start_safest(
+    state: &Arc<SharedState>,
+    session_id: &SessionId,
+) -> Result<(), String> {
+    let Some(offered) = offered_modes(state, session_id).await else {
+        return Ok(());
+    };
+    match safest(&offered.ids, &offered.current) {
+        Some(chosen) => set_mode(state, session_id, &offered, chosen).await,
+        None => Ok(()),
+    }
+}
+
+/// The lowest-risk mode, the current one where another is no safer.
+fn safest<'a>(ids: &'a [String], current: &str) -> Option<&'a String> {
+    ids.iter()
+        .min_by_key(|id| (ModeRisk::of_target(id), *id != current))
+}
+
+/// The selection a side chat was asked about, as the agent reads it ahead of the first prompt.
+/// `None` once the transcript holds a prompt no hook sent.
+pub(crate) async fn quoted_selection(
+    state: &SharedState,
+    session_id: &str,
+) -> Option<ContentBlock> {
+    let sessions = state.sessions.lock().await;
+    let entry = sessions.get(session_id)?;
+    let selection = entry.origin.as_ref()?.selection.as_deref()?;
+    let transcript = entry.transcript.lock().await;
+    let asked = |body: &EntryBody| body.is_prompt() && !crate::hooks::is_a_hooks_prompt(body);
+    if transcript.iter().any(|held| asked(&held.body)) {
+        return None;
+    }
+    let quoted: Vec<String> = selection.lines().map(|line| format!("> {line}")).collect();
+    Some(ContentBlock::from(format!(
+        "This question is about this part of the conversation:\n\n{}",
+        quoted.join("\n")
+    )))
+}
+
+/// The modes an agent offers in a session, and the one it is in.
+struct OfferedModes {
+    config_id: SessionConfigId,
+    current: String,
+    ids: Vec<String>,
+}
+
+async fn offered_modes(state: &SharedState, session_id: &str) -> Option<OfferedModes> {
+    let sessions = state.sessions.lock().await;
+    let options = sessions.get(session_id)?.config.options();
+    options
+        .iter()
+        .find_map(|option| match (&option.category, &option.kind) {
+            (Some(SessionConfigOptionCategory::Mode), SessionConfigKind::Select(select)) => {
+                let ids = match &select.options {
+                    SessionConfigSelectOptions::Ungrouped(choices) => choices
+                        .iter()
+                        .map(|choice| choice.value.0.to_string())
+                        .collect(),
+                    SessionConfigSelectOptions::Grouped(groups) => groups
+                        .iter()
+                        .flat_map(|group| &group.options)
+                        .map(|choice| choice.value.0.to_string())
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                Some(OfferedModes {
+                    config_id: option.config_id.clone(),
+                    current: select.current_value.0.to_string(),
+                    ids,
+                })
+            }
+            _ => None,
+        })
+}
+
+async fn set_mode(
+    state: &Arc<SharedState>,
+    session_id: &SessionId,
+    offered: &OfferedModes,
+    chosen: &str,
+) -> Result<(), String> {
+    if chosen == offered.current {
         return Ok(());
     }
-    let set_id = config_id.clone();
     let set = SetSessionConfigOptionRequest::new(
         session_id.clone(),
-        config_id,
+        offered.config_id.clone(),
         SessionConfigOptionValue::Id {
-            value: chosen.as_str().into(),
+            value: chosen.into(),
         },
     );
     let answered = crate::ipc::set_config_option(set, state)
@@ -381,7 +437,7 @@ async fn choose_mode(
     match answered
         .config_options
         .iter()
-        .find(|option| option.config_id == set_id)
+        .find(|option| option.config_id == offered.config_id)
         .map(|option| &option.kind)
     {
         Some(SessionConfigKind::Select(select)) if *select.current_value.0 == *chosen => Ok(()),
@@ -500,7 +556,7 @@ mod tests {
 
     use uniji_config::SideChatMode;
 
-    use super::{TAIL_CHARS, mode_at, tail_of};
+    use super::{TAIL_CHARS, mode_at, safest, tail_of};
     use crate::testing::{agent_text, user_text};
 
     fn entry(id: u64, body: uniji_protocol::entry::EntryBody) -> TranscriptEntry {
@@ -553,6 +609,29 @@ mod tests {
             Some("acceptEdits")
         );
         assert_eq!(at(&asks_only, preset("plan")), None);
+    }
+
+    #[test]
+    fn the_safest_mode_is_the_read_only_one_else_the_one_asking_most() {
+        let ids = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+        for (offered, current, expected) in [
+            (
+                &["bypassPermissions", "default", "plan"][..],
+                "default",
+                Some("plan"),
+            ),
+            (
+                &["full-access", "acceptEdits", "default"],
+                "full-access",
+                Some("default"),
+            ),
+            (&["custom-mode", "default"], "custom-mode", Some("default")),
+            (&["first", "second"], "second", Some("second")),
+            (&[], "gone", None),
+        ] {
+            let offered = ids(offered);
+            assert_eq!(safest(&offered, current).map(String::as_str), expected);
+        }
     }
 
     #[test]

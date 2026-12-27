@@ -44,7 +44,7 @@ msrv:
     #!/usr/bin/env bash
     set -euo pipefail
     version="$(sed -nE 's/^rust-version = "([^"]+)"/\1/p' Cargo.toml)"
-    rustup toolchain install "$version" --profile minimal
+    rustup run "$version" cargo --version > /dev/null 2>&1 || rustup toolchain install "$version" --profile minimal
     RUSTUP_TOOLCHAIN="$version" cargo check --workspace --all-features --locked
 
 # Render the README's demo, dark and light, to assets/ from the tapes in demo/ (needs vhs, ttyd and uniji on PATH, and a demo link)

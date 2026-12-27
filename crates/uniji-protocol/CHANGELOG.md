@@ -71,6 +71,12 @@ which is their source; an entry here lists what changed in the Rust API.
   (**breaking**: a struct literal names the field).
 - `SessionInfoMeta` gains `origin`, a `session::SessionOrigin` with an `OriginKind`
   (**breaking**: a literal names it).
+- `session::SideChatRequest` is `SessionForkMeta::side_chat`, set with
+  `ForkSessionRequest::with_side_chat`. `ForkCapability` gains `side_chat`, and
+  `ForkCapability::carrying` builds one without it. `SessionOrigin` gains `message_id` and
+  `selection`, `OriginKind` gains `SideChat`, and `SessionOrigin::side_chat` builds one
+  (**breaking**: a literal of `SessionForkMeta`, `ForkCapability` or `SessionOrigin` names the
+  new members).
 
 ## 0.1.1
 

@@ -480,9 +480,7 @@ impl Backend for Stub {
 
 fn granting(history: &[ForkHistory]) -> Stub {
     Stub {
-        fork: Some(ForkCapability {
-            history: history.to_vec(),
-        }),
+        fork: Some(ForkCapability::carrying(history.to_vec())),
         ..Stub::default()
     }
 }

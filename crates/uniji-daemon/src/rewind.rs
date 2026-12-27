@@ -255,7 +255,14 @@ async fn resolve(params: &RewindRequest, state: &Arc<SharedState>) -> Result<Tar
         RewindMode::Conversation => entry.agent_cursors.at(from),
         _ => None,
     };
-    let cut = match (cut(&transcript, Some(&params.message_id)), cursor) {
+    let cut = match (
+        cut(
+            &transcript,
+            Some(&params.message_id),
+            entry.inherits_through.as_deref(),
+        ),
+        cursor,
+    ) {
         (Ok(Cut::BeforeAnyPrompt), _) => None,
         (Ok(Cut::AfterAgentMessage { message_id, .. }), _) => {
             Some(AgentCut::AfterMessage(message_id))

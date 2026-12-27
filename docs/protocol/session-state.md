@@ -100,7 +100,7 @@ any other key of `_meta`:
 | `pendingArchive` | string | absent: none waits | `armed`, `checking` | The archive the running turn holds ([Pending archive](#pending-archive)) |
 | `unattended` | boolean | absent: `false` | | The session was started unattended ([Unattended](#unattended)) |
 | `parent` | string | absent: none | | The id of the session this one sits under ([Parent](#parent)) |
-| `origin` | `{sessionId, kind}` | absent: made from nothing | `kind`: `started`, `forked`, `subagent` | The session this one came from, and how ([Origin](#origin)) |
+| `origin` | `{sessionId, kind, messageId?, selection?}` | absent: made from nothing | `kind`: `started`, `forked`, `subagent`, `side_chat` | The session this one came from, and how ([Origin](#origin)) |
 | `subagent` | boolean | absent: `false` | | The session is an agent's own sub-agent ([Sub-agent](#sub-agent)) |
 
 Every timestamp Uniji defines is Unix epoch milliseconds. `updatedAt` is ACP's,
@@ -197,7 +197,7 @@ served.
 | `cancel` | [`session/cancel`](./cancellation.md). ACP's name |
 | `steer` | [A `session/prompt` delivered as a steer](./steering.md). Uniji's own |
 | `rewind` | [`_sh.uniji/session/rewind`](./rewind.md) in each mode its `modes` lists. Uniji's own |
-| `fork` | [`session/fork`](./fork.md), carrying a kind its `history` lists. ACP's draft method, extended |
+| `fork` | [`session/fork`](./fork.md), carrying a kind its `history` lists, and a [side chat](./fork.md#side-chats) where its `sideChat` is `true`. ACP's draft method, extended |
 
 - Every member MUST be absent while the session is unbound, so `{}` for every
   `_sh.uniji/asleep` or `_sh.uniji/lost` session, since what the next bind serves
@@ -404,11 +404,15 @@ session or to the top level ([session-setup.md](./session-setup.md#moving-a-sess
 | `started` | was started by the other's agent, as `session/new`'s `parent` says ([session-setup.md](./session-setup.md#creating-a-session)) or as the server knows itself |
 | `forked` | is a fork of the other ([fork.md](./fork.md)) |
 | `subagent` | is a [sub-agent](#sub-agent) of the other's agent |
+| `side_chat` | is a [side chat](./fork.md#side-chats) of the other |
 
 - The server sets it when it creates the session, MUST NOT change it, and keeps
   it for as long as it keeps the session. It is the history where `parent` is
   the place.
 - A fork's origin is the session it was forked from, itself a fork or not.
+- A side chat's origin also holds the `messageId` and the `selection` it was asked
+  about, as the request named them, each absent when it named none. No other kind
+  carries either.
 - **It outlives the session it names.** The `sessionId` MAY name a session no
   longer listed.
 - A server omits it on a session made from nothing, and on one whose source it

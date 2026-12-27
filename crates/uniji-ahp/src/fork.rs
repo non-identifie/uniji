@@ -15,7 +15,7 @@ pub(crate) fn grant(agent: Option<&AgentInfo>) -> Option<ForkCapability> {
     .into_iter()
     .filter_map(|(served, history)| served.unwrap_or(false).then_some(history))
     .collect();
-    (!history.is_empty()).then_some(ForkCapability { history })
+    (!history.is_empty()).then_some(ForkCapability::carrying(history))
 }
 
 /// The history the fork carries: the one asked for when granted and usable, else the first

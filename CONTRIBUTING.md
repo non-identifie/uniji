@@ -29,7 +29,8 @@ titled that way at merge.
 `just check` runs what CI runs: formatting, Clippy, rustdoc, the tests and `cargo deny`,
 on the toolchain `rust-toolchain.toml` pins. The tests need
 [cargo-nextest](https://nexte.st) at the version `mise.toml` pins, which `mise install`
-provides.
+provides. A test listed in `.config/nextest.toml` is known to fail now and then: it runs again
+when it fails, and the summary names it as flaky.
 
 ## The README demo
 

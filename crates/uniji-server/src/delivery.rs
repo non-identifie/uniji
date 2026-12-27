@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 use uniji_protocol::active::{self, ActiveSessions};
+use uniji_protocol::archive::ends_activity;
 use uniji_protocol::event::Event;
 use uniji_protocol::method;
 use uniji_protocol::sequence::{Seq, Topic};
@@ -251,7 +252,8 @@ impl Delivery {
                 }
             }
             SetUpVerb::Resumed(session_id) => self.active.activate(session_id),
-            SetUpVerb::Ended(session_id) => self.active.end(session_id),
+            SetUpVerb::Ended(session_id) if ends_activity(result) => self.active.end(session_id),
+            SetUpVerb::Ended(_) => {}
         }
     }
 
@@ -436,6 +438,18 @@ mod tests {
             delivery.answered(&verb, None);
             assert_eq!(delivery.verdict(Some(&session("s1")), None), Verdict::Drop);
         }
+    }
+
+    #[test]
+    fn an_archive_answered_checking_keeps_its_delivery() {
+        let mut delivery = Delivery::promoted(true);
+        delivery.answered(&SetUpVerb::Resumed("s1".into()), Some(&json!({})));
+        let checking =
+            serde_json::to_value(uniji_protocol::archive::archive_checking()).expect("encodes");
+
+        delivery.answered(&SetUpVerb::Ended("s1".into()), Some(&checking));
+
+        assert!(delivery.wants(Some(&session("s1")), Some(1)));
     }
 
     #[test]

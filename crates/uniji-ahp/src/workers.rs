@@ -125,7 +125,7 @@ pub(crate) fn row(
     row.uniji.background = None;
     row.uniji.unread_since = None;
     row.uniji.parent = Some(worker.parent.clone());
-    row.uniji.origin.clone_from(&worker.origin);
+    row.uniji.origin = worker.origin.clone().map(Box::new);
     row.uniji.subagent = worker.kind == Kind::Subagent;
     row
 }

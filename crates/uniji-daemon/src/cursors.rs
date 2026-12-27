@@ -67,7 +67,7 @@ fn before_prompt(
         return None;
     }
     let message_id = message.message_id.to_string();
-    let forks = crate::fork::cut_at(transcript, at).is_some();
+    let forks = crate::fork::cut_at(transcript, at, entry.inherits_through.as_deref()).is_some();
     let rewinds = forks || entry.agent_cursors.at(transcript[at].id).is_some();
     let restores = checkpoints.contains(&message_id);
     let modes: Vec<RewindMode> = [

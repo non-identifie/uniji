@@ -36,6 +36,13 @@ export const exec: Exec = async (argv, options = {}) => {
   return { code: timedOut ? TIMED_OUT : code, stdout, stderr };
 };
 
+/** The command's output, thrown rather than returned empty when it fails. */
+export async function required(run: Exec, argv: string[], what: string, options?: Parameters<Exec>[1]): Promise<string> {
+  const done = await run(argv, options);
+  if (done.code !== 0) throw new Error(`${what} failed:\n${tail(`${done.stdout}\n${done.stderr}`, 40)}`);
+  return done.stdout;
+}
+
 type Version = { core: number[]; pre: string[] };
 
 function parse(version: string): Version {

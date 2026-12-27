@@ -125,8 +125,29 @@ impl Filters {
     }
 }
 
-pub(crate) fn is_archived(row: &SessionInfo) -> bool {
+/// Whether the session is archived.
+#[must_use]
+pub fn is_archived(row: &SessionInfo) -> bool {
     row.archived == Some(true) || row.uniji.archived_at.is_some()
+}
+
+/// The row of the session `which` names, archived or not. It starts no daemon.
+///
+/// # Errors
+///
+/// When no daemon listens at `socket`, the session is not listed, or `which` is the calling
+/// session and `env` is not inside one.
+pub async fn named(socket: &Path, which: &Which, env: Env<'_>) -> Result<SessionInfo> {
+    resolve(&mut connect(socket).await?, which, env).await
+}
+
+/// Every session the daemon at `socket` holds, archived ones included. It starts no daemon.
+///
+/// # Errors
+///
+/// When no daemon listens at `socket`, or it refuses the listing.
+pub async fn every(socket: &Path) -> Result<Vec<SessionInfo>> {
+    rows(&mut connect(socket).await?).await
 }
 
 /// Never starts a daemon: a listing that spawned one would list nothing.

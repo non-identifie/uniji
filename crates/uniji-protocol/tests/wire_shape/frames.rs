@@ -417,7 +417,11 @@ fn results(transcript: Vec<TranscriptEntry>) -> Vec<(&'static str, Value)> {
                 result
             }),
         ),
-        (method::LIST_SESSIONS, to_json(&sessions_result())),
+        (method::LIST_SESSIONS, {
+            let mut listed = sessions_result();
+            listed.sessions.extend(side_chat_rows());
+            to_json(&listed)
+        }),
         (
             method::NEW_SESSION,
             to_json(

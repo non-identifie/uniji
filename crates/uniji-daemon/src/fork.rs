@@ -14,7 +14,8 @@ use uniji_protocol::{
     RpcError,
     prompt::{PromptCapabilities, PromptRequest, check_prompt},
     session::{
-        ForkHistory, ForkSessionRequest, NewSessionRequest, SessionId, SessionOrigin, forked,
+        DeleteSessionRequest, ForkHistory, ForkSessionRequest, NewSessionRequest, SessionId,
+        SessionOrigin, forked,
     },
     session_options::InitialSessionConfigOption,
 };
@@ -62,27 +63,77 @@ pub enum AgentCut {
 /// A fork from now is cut at the snapshot's end too, so a turn starting while
 /// the adapter forks stays out of its context. A turn the adapter cannot keep
 /// whole is refused rather than cut short: a tool call has no `messageId`.
-pub(crate) fn cut(transcript: &[TranscriptEntry], before: Option<&str>) -> Result<Cut, RpcError> {
+///
+/// `inherited` is the session's `SessionHeader::inherits_through`.
+pub(crate) fn cut(
+    transcript: &[TranscriptEntry],
+    before: Option<&str>,
+    inherited: Option<&str>,
+) -> Result<Cut, RpcError> {
     let at = match before {
         None => transcript.len(),
         Some(before) => prompt_position(transcript, before)?,
     };
-    cut_at(transcript, at).ok_or_else(|| {
-        let point = before.map_or_else(|| "now".to_string(), |id| format!("before prompt {id}"));
-        RpcError::no_fork_point(
-            format!(
-                "a fork {point} needs the turn before it to have ended on an agent message the agent can cut after"
-            ),
-            None,
-        )
+    cut_at(transcript, at, inherited).ok_or_else(|| {
+        uncuttable(&before.map_or_else(|| "now".to_string(), |id| format!("before prompt {id}")))
     })
 }
 
+/// Where a side chat asked about the message `about` is cut: after its turn, or now.
+fn side_chat_cut(
+    transcript: &[TranscriptEntry],
+    about: Option<&str>,
+    inherited: Option<&str>,
+) -> Result<Cut, RpcError> {
+    let Some(about) = about else {
+        return cut(transcript, None, inherited);
+    };
+    let turn = transcript
+        .iter()
+        .find(|entry| is_message(&entry.body, about))
+        .map(|entry| entry.turn)
+        .ok_or_else(|| RpcError::no_fork_point(format!("no message {about}"), None))?;
+    let after = transcript
+        .iter()
+        .rposition(|entry| entry.turn == turn)
+        .map_or(0, |last| last + 1);
+    cut_at(transcript, after, inherited)
+        .ok_or_else(|| uncuttable(&format!("after the turn of message {about}")))
+}
+
+fn is_message(body: &EntryBody, id: &str) -> bool {
+    match body {
+        EntryBody::AgentMessage(message) => *message.message_id.0 == *id,
+        _ => body
+            .prompt_message_id()
+            .is_some_and(|prompt| *prompt.0 == *id),
+    }
+}
+
+fn uncuttable(point: &str) -> RpcError {
+    RpcError::no_fork_point(
+        format!(
+            "a fork {point} needs the turn before it to have ended on an agent message the agent can cut after"
+        ),
+        None,
+    )
+}
+
 /// How to cut before the entry at `at`, or `None` where no agent can.
-pub(crate) fn cut_at(transcript: &[TranscriptEntry], at: usize) -> Option<Cut> {
+pub(crate) fn cut_at(
+    transcript: &[TranscriptEntry],
+    at: usize,
+    inherited: Option<&str>,
+) -> Option<Cut> {
     let preceding = &transcript[..at];
     if !preceding.iter().any(|entry| entry.body.is_prompt()) {
-        return Some(Cut::BeforeAnyPrompt);
+        return Some(match inherited {
+            Some(message_id) => Cut::AfterAgentMessage {
+                message_id: message_id.to_string(),
+                kept: 0,
+            },
+            None => Cut::BeforeAnyPrompt,
+        });
     }
     finished_on_stamped_agent_message(preceding).map(|message_id| Cut::AfterAgentMessage {
         message_id,
@@ -156,6 +207,18 @@ struct Source {
     system_prompt: Option<Box<uniji_protocol::session::SystemPrompt>>,
     setup: crate::client_setup::ClientSetup,
     transcript: Vec<TranscriptEntry>,
+    inherits_through: Option<String>,
+}
+
+/// What an [`adapter_fork`] makes of its source.
+struct Forking {
+    message_id: String,
+    kept: usize,
+    origin: SessionOrigin,
+    inherits_through: Option<String>,
+    title: Option<String>,
+    /// A hook's side chat.
+    hidden: bool,
 }
 
 pub(crate) async fn serve(
@@ -170,29 +233,65 @@ pub(crate) async fn serve(
         crate::ipc::refuse_unservable(prompt, &params.session_id, state).await?;
         check_prompt(prompt, &source.prompt_capabilities)?;
     }
-    let cut = cut(&source.transcript, uniji.message_id.as_deref())?;
+    let inherited = source.inherits_through.as_deref();
+    let cut = match &uniji.side_chat {
+        Some(asked) => side_chat_cut(&source.transcript, asked.message_id.as_deref(), inherited)?,
+        None => cut(&source.transcript, uniji.message_id.as_deref(), inherited)?,
+    };
     let cwd = crate::ipc::validated_cwd(params.cwd.clone().map(PathBuf::from))
         .await?
         .or(source.cwd.clone());
 
+    let state = state.clone();
+    // A connection that closes drops its request, and a side chat left half made would stand in
+    // its source's mode.
+    tokio::spawn(async move { make(params, source, cut, cwd, title, &state).await })
+        .await
+        .map_err(|error| RpcError::internal_error(format!("the fork did not finish: {error}")))?
+}
+
+async fn make(
+    params: ForkSessionRequest,
+    source: Source,
+    cut: Cut,
+    cwd: Option<PathBuf>,
+    title: Option<String>,
+    state: &Arc<SharedState>,
+) -> Result<Value, RpcError> {
+    let uniji = params.uniji();
     let source_id = params.session_id.clone();
+    let is_side_chat = uniji.side_chat.is_some();
+    let origin = match uniji.side_chat {
+        Some(asked) => SessionOrigin::side_chat(source_id.clone(), asked),
+        None => SessionOrigin::forked(source_id.clone()),
+    };
     let Opened { session_id, place } = match cut {
-        Cut::BeforeAnyPrompt => empty_fork(&source_id, &source, cwd, title, state).await?,
+        Cut::BeforeAnyPrompt => empty_fork(origin, &source, cwd, title, state).await?,
+        Cut::AfterAgentMessage { message_id, .. } if is_side_chat => {
+            let side_chat = Forking {
+                inherits_through: Some(message_id.clone()),
+                message_id,
+                kept: 0,
+                origin,
+                title,
+                hidden: false,
+            };
+            adapter_fork(source, cwd, side_chat, state).await?
+        }
         Cut::AfterAgentMessage { message_id, kept } => {
             let first_dropped = source
                 .transcript
                 .get(kept)
                 .map_or(u64::MAX, |entry| entry.id);
-            let forked = adapter_fork(
-                &params.session_id,
-                source,
-                cwd,
-                (message_id, kept),
+            let fork = Forking {
+                message_id,
+                kept,
+                origin,
+                inherits_through: source.inherits_through.clone(),
                 title,
-                false,
-                state,
-            )
-            .await?;
+                hidden: false,
+            };
+            let forked = adapter_fork(source, cwd, fork, state).await?;
             state
                 .extensions
                 .forked(&params.session_id, &forked.session_id, first_dropped)
@@ -201,6 +300,12 @@ pub(crate) async fn serve(
         }
     };
     record_source_worktree(state, &params.session_id, &session_id).await;
+    if is_side_chat && let Err(untaken) = crate::side_chat::start_safest(state, &session_id).await {
+        let refused = RpcError::agent_failed(untaken, None);
+        let deleting = DeleteSessionRequest::new(session_id.clone());
+        let deleted = crate::ipc::delete(deleting, state).await;
+        return Err(uniji_server::fork::discarded(refused, &session_id, deleted));
+    }
     crate::ipc::take_starting_values(&session_id, &params.config_options, state).await;
     state
         .hooks
@@ -222,24 +327,26 @@ pub(crate) async fn side_chat_fork(
 ) -> Result<SessionId, RpcError> {
     let (grant, source) = read_source(params, state).await?;
     uniji_server::fork::admit(params, grant.as_ref())?;
-    let Cut::AfterAgentMessage { message_id, kept } = cut(&source.transcript, None)? else {
+    let Cut::AfterAgentMessage { message_id, kept } =
+        cut(&source.transcript, None, source.inherits_through.as_deref())?
+    else {
         return Err(RpcError::no_fork_point(
             "the session has nothing to fork yet",
             None,
         ));
     };
     let cwd = source.cwd.clone();
-    adapter_fork(
-        &params.session_id,
-        source,
-        cwd,
-        (message_id, kept),
-        None,
-        true,
-        state,
-    )
-    .await
-    .map(|opened| opened.session_id)
+    let hidden = Forking {
+        message_id,
+        kept,
+        origin: SessionOrigin::forked(params.session_id.clone()),
+        inherits_through: source.inherits_through.clone(),
+        title: None,
+        hidden: true,
+    };
+    adapter_fork(source, cwd, hidden, state)
+        .await
+        .map(|opened| opened.session_id)
 }
 
 async fn read_source(
@@ -269,6 +376,7 @@ async fn read_source(
                 params.additional_directories.clone(),
             ),
             transcript,
+            inherits_through: entry.inherits_through.clone(),
         },
     ))
 }
@@ -318,7 +426,7 @@ async fn record_source_worktree(state: &SharedState, source_id: &str, fork_id: &
 }
 
 async fn empty_fork(
-    source_id: &str,
+    origin: SessionOrigin,
     source: &Source,
     cwd: Option<PathBuf>,
     title: Option<String>,
@@ -337,13 +445,8 @@ async fn empty_fork(
         title,
     );
     let uniji = request.uniji();
-    let opening = crate::ipc::create_session(
-        request,
-        uniji,
-        Some(SessionOrigin::forked(source_id)),
-        state,
-        StartSource::Fork,
-    );
+    let opening =
+        crate::ipc::create_session(request, uniji, Some(origin), state, StartSource::Fork);
     Box::pin(opening).await.map(|(_, opened)| opened)
 }
 
@@ -364,17 +467,14 @@ fn starting_value(option: &SessionConfigOption) -> Option<InitialSessionConfigOp
 }
 
 async fn adapter_fork(
-    source_id: &str,
     mut source: Source,
     cwd: Option<PathBuf>,
-    (cut, kept): (String, usize),
-    title: Option<String>,
-    side_chat: bool,
+    fork: Forking,
     state: &Arc<SharedState>,
 ) -> Result<Opened, RpcError> {
     let Some(acp_session_id) = source.acp_session_id else {
         return Err(RpcError::fork_unsupported(
-            source_id,
+            &fork.origin.session_id,
             "the session has no agent session to fork",
         ));
     };
@@ -384,25 +484,26 @@ async fn adapter_fork(
             RpcError::internal_error(format!("resolving the working directory: {error}"))
         })?,
     };
-    if !side_chat {
+    if !fork.hidden {
         crate::shim::refuse_unhooked(state, &source.adapter, Some(&cwd), None).await?;
     }
-    source.transcript.truncate(kept);
+    source.transcript.truncate(fork.kept);
     let cmd_tx = adapter_sender(state, Some(&source.adapter))
         .await
         .map_err(|error| error.unavailable())?;
     let (reply, replied) = tokio::sync::oneshot::channel();
     cmd_tx
         .send(DaemonCommand::ForkSession {
-            source: source_id.to_string(),
+            origin: fork.origin,
+            inherits_through: fork.inherits_through,
             acp_session_id,
             cwd,
-            cut,
+            cut: fork.message_id,
             seed: source.transcript,
-            title,
+            title: fork.title,
             system_prompt: source.system_prompt,
             setup: source.setup,
-            side_chat,
+            side_chat: fork.hidden,
             reply,
         })
         .map_err(|_| RpcError::unreachable("agent connection is not running"))?;

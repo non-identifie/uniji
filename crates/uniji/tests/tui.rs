@@ -141,6 +141,10 @@ impl Terminal {
         let dir = home.join("config").join("uniji");
         std::fs::create_dir_all(&dir).expect("a config dir");
         std::fs::write(dir.join("config.toml"), config).expect("writes the config");
+        // With no server declared, the first launch asks about the ones this machine runs.
+        let data = home.join("data");
+        uniji_config::create_private_dir(&data).expect("a data directory");
+        std::fs::write(uniji_cli::discover::offered_marker(&data), "").expect("marks it offered");
         let path = format!(
             "{}:{}",
             home.join("bin").display(),

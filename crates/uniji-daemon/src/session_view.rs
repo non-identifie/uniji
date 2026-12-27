@@ -84,6 +84,7 @@ pub(crate) async fn summary_of(
         let mut capabilities = SessionInfoCapabilities::bound(entry.steer_handle.is_some());
         capabilities.fork = entry.forks.then(|| ForkCapability {
             history: vec![ForkHistory::Verbatim],
+            side_chat: !entry.is_a_side_chat(),
         });
         capabilities.rewind = entry.forks.then(|| RewindCapability {
             modes: if entry.worktree.is_some() {
@@ -143,7 +144,7 @@ pub(crate) async fn summary_of(
             pending_archive: entry.pending_archive.clone(),
             unattended: entry.unattended,
             parent: entry.parent.clone(),
-            origin: entry.origin.clone(),
+            origin: entry.origin.clone().map(Box::new),
             subagent: false,
         },
         extensions: serde_json::Map::new(),

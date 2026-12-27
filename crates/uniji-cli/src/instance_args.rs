@@ -24,6 +24,14 @@ impl InstanceArgs {
         )?)
     }
 
+    /// The instance of the daemon that started this process, unless another is named.
+    fn hosting(&self) -> Result<uniji_config::Instance> {
+        let socket = self.socket()?;
+        socket
+            .parent()
+            .map_or_else(|| self.resolve(), |dir| Ok(uniji_config::Instance::at(dir)))
+    }
+
     /// The socket of the daemon hosting the agent this runs under, unless an instance is
     /// named, else the instance's.
     pub(crate) fn socket(&self) -> Result<PathBuf> {
@@ -35,4 +43,14 @@ impl InstanceArgs {
         }
         Ok(self.resolve()?.socket())
     }
+}
+
+/// The instance an [`ExtraCommand`](crate::ExtraCommand) acts on: the one its command line names,
+/// else that of the daemon whose agent, hook or plugin it runs as, else the default one.
+///
+/// # Errors
+///
+/// When the instance cannot be resolved.
+pub fn instance_in(matches: &clap::ArgMatches) -> Result<uniji_config::Instance> {
+    <InstanceArgs as clap::FromArgMatches>::from_arg_matches(matches)?.hosting()
 }

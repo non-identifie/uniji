@@ -96,9 +96,9 @@ pub(super) fn spawn_command(
                 let _ = reply.send(answer);
             });
         }
-        DaemonCommand::ForkSession { source, reply, .. } if !offers.verbs.fork => {
+        DaemonCommand::ForkSession { origin, reply, .. } if !offers.verbs.fork => {
             let _ = reply.send(Err(RpcError::fork_unsupported(
-                &source,
+                &origin.session_id,
                 "the agent serves no fork",
             )));
         }
@@ -124,7 +124,8 @@ fn spawn_new_or_fork(
 ) {
     let (origin, cwd, worktree, title, asked, reply) = match command {
         DaemonCommand::ForkSession {
-            source,
+            origin: from,
+            inherits_through,
             acp_session_id,
             cwd,
             cut,
@@ -136,7 +137,8 @@ fn spawn_new_or_fork(
             reply,
         } => (
             Origin::Fork {
-                source,
+                from,
+                inherits_through,
                 acp_session_id,
                 cut,
                 seed,

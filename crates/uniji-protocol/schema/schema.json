@@ -1586,6 +1586,10 @@
             "$ref": "#/$defs/ForkHistory"
           },
           "type": "array"
+        },
+        "sideChat": {
+          "description": "A fork can be a side chat. Absent when false.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -2140,6 +2144,11 @@
         {
           "const": "subagent",
           "description": "It is a sub-agent of the other session's agent.",
+          "type": "string"
+        },
+        {
+          "const": "side_chat",
+          "description": "It is a side chat of the other session.",
           "type": "string"
         },
         {
@@ -3109,6 +3118,17 @@
             "array",
             "null"
           ]
+        },
+        "sideChat": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SideChatRequest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Makes the fork a side chat: its agent holds the source's history, and its transcript\nstarts empty. Refused beside `messageId`, and without a `prompt`."
         }
       },
       "type": "object"
@@ -3668,6 +3688,20 @@
           "$ref": "#/$defs/OriginKind",
           "description": "How the session came from it."
         },
+        "messageId": {
+          "description": "The message a side chat was asked about.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selection": {
+          "description": "The text a side chat was asked about.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "sessionId": {
           "description": "Its id, which the server may no longer list.",
           "type": "string"
@@ -3970,6 +4004,26 @@
         }
       ],
       "description": "A config option's current value, as a row shows it."
+    },
+    "SideChatRequest": {
+      "description": "What a side chat is asked about.",
+      "properties": {
+        "messageId": {
+          "description": "The `messageId` of a message in the source's transcript, a person's or the agent's: the\nagent holds the session through that message's turn. Absent holds every turn.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selection": {
+          "description": "The text selected in the source, quoted to the agent ahead of the prompt. A blank one\nreads as absent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     },
     "SteerCapability": {
       "description": "A `session/prompt` delivered as a steer is served.",

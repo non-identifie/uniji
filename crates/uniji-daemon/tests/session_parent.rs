@@ -74,7 +74,7 @@ async fn a_start_naming_a_parent_lists_under_it() {
         place_of(&child),
         (
             Some(parent.clone()),
-            Some(SessionOrigin::started(parent.clone()))
+            Some(Box::new(SessionOrigin::started(parent.clone())))
         )
     );
     assert_eq!(place_of(&parent), (None, None));

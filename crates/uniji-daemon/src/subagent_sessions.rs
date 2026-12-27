@@ -255,6 +255,7 @@ pub(crate) async fn spawn(
             unattended: false,
             parent: Some(parent.to_string()),
             origin: None,
+            inherits_through: None,
             subagent: true,
         },
     )
@@ -493,7 +494,7 @@ async fn summary_of(
             pending_archive: None,
             unattended: false,
             parent: Some(child.parent.clone()),
-            origin: Some(SessionOrigin::subagent(child.parent.clone())),
+            origin: Some(Box::new(SessionOrigin::subagent(child.parent.clone()))),
             subagent: true,
         },
         extensions: serde_json::Map::new(),

@@ -4,6 +4,7 @@
 use agent_client_protocol_schema::v2::{ArchiveSessionRequest, ArchiveSessionResponse};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::meta::{self, key};
 
@@ -65,4 +66,12 @@ pub fn is_archive_checking(response: &ArchiveSessionResponse) -> bool {
     meta::get::<SessionArchiveResponseMeta>(response.meta.as_ref(), key::SESSION_ARCHIVE)
         .and_then(|held| held.checking)
         .unwrap_or(false)
+}
+
+/// Whether `result`, answering a close, an archive or a delete, ended its session's activity on
+/// the connection: an archive still checking ended nothing.
+#[must_use]
+pub fn ends_activity(result: &Value) -> bool {
+    !ArchiveSessionResponse::deserialize(result)
+        .is_ok_and(|response| is_archive_checking(&response))
 }

@@ -265,6 +265,8 @@ pub struct SessionEntry {
     pub parent: Option<SessionId>,
     /// The session this one came from. Kept in the session's header.
     pub origin: Option<uniji_protocol::session::SessionOrigin>,
+    /// `SessionHeader::inherits_through`
+    pub inherits_through: Option<String>,
     /// Live state, not persisted: a dead adapter cannot report its tasks' ends.
     pub async_tasks: crate::air_tasks::AsyncTasks,
     /// Live state, not persisted: an agent predicts for the session it is running.
@@ -945,6 +947,12 @@ impl std::fmt::Debug for SessionEntry {
 }
 
 impl SessionEntry {
+    pub(crate) fn is_a_side_chat(&self) -> bool {
+        self.origin
+            .as_ref()
+            .is_some_and(|origin| origin.kind == uniji_protocol::session::OriginKind::SideChat)
+    }
+
     /// Whether one of the session's sub-agents runs in the child session `child`.
     pub(crate) fn routes_child(&self, child: &str) -> bool {
         self.turn
@@ -1816,8 +1824,10 @@ pub enum DaemonCommand {
     /// ACP `session/fork` of `acp_session_id`, cut after the agent message
     /// `cut` names, the new session starting from `seed`.
     ForkSession {
-        /// The session forked.
-        source: SessionId,
+        /// The session forked, and how.
+        origin: uniji_protocol::session::SessionOrigin,
+        /// `SessionHeader::inherits_through`
+        inherits_through: Option<String>,
         /// The agent's id for the session forked.
         acp_session_id: String,
         /// Where the fork runs.

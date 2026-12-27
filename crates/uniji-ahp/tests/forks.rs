@@ -407,9 +407,10 @@ async fn the_grant_names_each_history_the_agent_advertises() {
 
     assert_eq!(
         grant,
-        Some(ForkCapability {
-            history: vec![ForkHistory::Verbatim, ForkHistory::Context],
-        })
+        Some(ForkCapability::carrying(vec![
+            ForkHistory::Verbatim,
+            ForkHistory::Context
+        ]))
     );
     let rows = rows(&hub).await;
     assert!(

@@ -123,7 +123,9 @@ from a successful `session/new` or `session/resume` on that connection, or a
 successful `session/fork` for the session it answers with, as ACP's draft
 lifecycle makes a fork's new session active, until a `session/close`,
 `session/archive` or `session/delete` of it on that connection, or the end of
-the connection. A refused request changes nothing.
+the connection. A refused request changes nothing, and neither does an archive
+answered [`checking: true`](#a-guarded-archive), whose session is not archived
+yet.
 
 - A `session/prompt`, `session/set_config_option`, `tool_call/cancel` or
   `terminal/cancel` naming a session not active on the connection MUST be

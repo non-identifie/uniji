@@ -42,12 +42,14 @@ use crate::session_options::{InitialSessionConfigOption, SessionConfigOption};
 
 mod attention;
 mod cursor;
+mod origin;
 mod pending_archive;
 mod placement;
 mod title;
 
 pub use attention::*;
 pub use cursor::*;
+pub use origin::*;
 pub use pending_archive::*;
 pub use placement::*;
 pub use title::*;
@@ -290,61 +292,11 @@ pub struct SessionInfoMeta {
     /// The session this one came from, and how. Set once, at its creation; absent for a session
     /// made from nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin: Option<SessionOrigin>,
+    pub origin: Option<Box<SessionOrigin>>,
     /// An agent's own sub-agent: listed while it runs or needs its reader, and taking no prompt,
     /// mark or archive. Absent when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub subagent: bool,
-}
-
-/// The session another one came from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionOrigin {
-    /// Its id, which the server may no longer list.
-    pub session_id: SessionId,
-    /// How the session came from it.
-    pub kind: OriginKind,
-}
-
-impl SessionOrigin {
-    /// The origin of a session `session_id`'s agent started.
-    pub fn started(session_id: impl Into<SessionId>) -> Self {
-        Self::of(session_id, OriginKind::Started)
-    }
-
-    /// The origin of a fork of `session_id`.
-    pub fn forked(session_id: impl Into<SessionId>) -> Self {
-        Self::of(session_id, OriginKind::Forked)
-    }
-
-    /// The origin of a sub-agent of `session_id`'s agent.
-    pub fn subagent(session_id: impl Into<SessionId>) -> Self {
-        Self::of(session_id, OriginKind::Subagent)
-    }
-
-    fn of(session_id: impl Into<SessionId>, kind: OriginKind) -> Self {
-        Self {
-            session_id: session_id.into(),
-            kind,
-        }
-    }
-}
-
-/// How a session came from another.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum OriginKind {
-    /// The other session's agent started it.
-    Started,
-    /// It is a fork of the other session.
-    Forked,
-    /// It is a sub-agent of the other session's agent.
-    Subagent,
-    /// A kind this version does not know, kept as received.
-    #[serde(untagged)]
-    Other(String),
 }
 
 /// The schema of a member that is always sent, as `null` when it has no value.
@@ -542,9 +494,24 @@ pub enum RewindDuringTurn {
 
 /// Whether a session can fork, and the histories a fork of it can carry.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct ForkCapability {
     /// The histories a fork can carry.
     pub history: Vec<ForkHistory>,
+    /// A fork can be a side chat. Absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub side_chat: bool,
+}
+
+impl ForkCapability {
+    /// Forks carrying one of `history`, none of them a side chat.
+    #[must_use]
+    pub fn carrying(history: Vec<ForkHistory>) -> Self {
+        Self {
+            history,
+            side_chat: false,
+        }
+    }
 }
 
 /// `session/cancel` is served.
@@ -1400,6 +1367,10 @@ pub struct SessionForkMeta {
     /// fork carries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<ForkHistory>,
+    /// Makes the fork a side chat: its agent holds the source's history, and its transcript
+    /// starts empty. Refused beside `messageId`, and without a `prompt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_chat: Option<SideChatRequest>,
 }
 
 /// What Uniji adds to `session/fork`'s result, under [`key::SESSION_FORK`].
@@ -1457,6 +1428,29 @@ impl ForkSessionRequest {
         meta::member(self.meta.as_ref(), key::SESSION_FORK, "prompt")
             .and_then(Value::as_array)
             .is_some_and(|prompt| !prompt.is_empty())
+    }
+
+    /// Whether a side chat is asked for, read without decoding the prompt.
+    #[must_use]
+    pub fn asks_a_side_chat(&self) -> bool {
+        meta::member(self.meta.as_ref(), key::SESSION_FORK, "sideChat")
+            .is_some_and(|asked| !asked.is_null())
+    }
+
+    /// Whether the fork is cut before a prompt `messageId` names.
+    #[must_use]
+    pub fn cuts_before_a_prompt(&self) -> bool {
+        meta::member(self.meta.as_ref(), key::SESSION_FORK, "messageId")
+            .is_some_and(|message_id| !message_id.is_null())
+    }
+
+    /// Sets `sideChat`, keeping every other member.
+    #[must_use]
+    pub fn with_side_chat(mut self, asked: SideChatRequest) -> Self {
+        meta::update::<SessionForkMeta>(&mut self.meta, key::SESSION_FORK, |held| {
+            held.side_chat = Some(asked);
+        });
+        self
     }
 
     /// Sets `messageId`, keeping every other member.

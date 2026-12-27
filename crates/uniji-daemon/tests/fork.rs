@@ -322,7 +322,7 @@ async fn a_fork_before_the_first_prompt_is_an_empty_session_where_the_source_run
 async fn placed_under(state: &Arc<SharedState>, fork: &str, source: &str) {
     let row = summary(state, fork).await.expect("listed").uniji;
     assert_eq!(row.parent.as_deref(), Some(source));
-    assert_eq!(row.origin, Some(SessionOrigin::forked(source)));
+    assert_eq!(row.origin, Some(Box::new(SessionOrigin::forked(source))));
 }
 
 #[tokio::test]

@@ -459,6 +459,7 @@ fn capabilities_read_an_absent_fork_as_unsupported() {
         read.fork,
         Some(ForkCapability {
             history: vec![ForkHistory::Verbatim, ForkHistory::Context],
+            side_chat: false,
         })
     );
 }

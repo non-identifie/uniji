@@ -30,7 +30,7 @@ pub enum StoreError {
     Malformed {
         /// The file.
         path: PathBuf,
-        /// What it keeps: `credentials` or `secrets`.
+        /// What it keeps, such as `credentials` or `secrets`.
         kind: &'static str,
         /// What the parser reported.
         detail: String,
@@ -42,8 +42,9 @@ pub enum StoreError {
     Reserved,
 }
 
+/// One JSON object in one private file, for what a program keeps beside the daemon's own files.
 #[derive(Debug, Clone)]
-pub(crate) struct Store<T> {
+pub struct Store<T> {
     path: PathBuf,
     lock_file: &'static str,
     kind: &'static str,
@@ -51,7 +52,10 @@ pub(crate) struct Store<T> {
 }
 
 impl<T: Default + Serialize + DeserializeOwned> Store<T> {
-    pub(crate) fn at(path: PathBuf, lock_file: &'static str, kind: &'static str) -> Self {
+    /// The store kept in the file at `path`, locked by `lock_file` beside it; nothing is read or
+    /// created yet. `kind` is what an error calls the file.
+    #[must_use]
+    pub fn at(path: PathBuf, lock_file: &'static str, kind: &'static str) -> Self {
         Self {
             path,
             lock_file,
@@ -60,11 +64,18 @@ impl<T: Default + Serialize + DeserializeOwned> Store<T> {
         }
     }
 
-    pub(crate) fn path(&self) -> &Path {
+    /// The file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
         &self.path
     }
 
-    pub(crate) fn all(&self) -> Result<T, StoreError> {
+    /// What the file holds; the default when it is missing.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be read or does not hold a `T`.
+    pub fn all(&self) -> Result<T, StoreError> {
         let source = match std::fs::read(&self.path) {
             Ok(source) => source,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
@@ -73,7 +84,13 @@ impl<T: Default + Serialize + DeserializeOwned> Store<T> {
         serde_json::from_slice(&source).map_err(|err| self.malformed(&err))
     }
 
-    pub(crate) fn update(&self, change: impl FnOnce(&mut T) -> bool) -> Result<bool, StoreError> {
+    /// Applies `change` under the lock, and writes the file when it returns `true`, which this
+    /// then returns.
+    ///
+    /// # Errors
+    ///
+    /// When the file or its directory cannot be read, created, locked or written.
+    pub fn update(&self, change: impl FnOnce(&mut T) -> bool) -> Result<bool, StoreError> {
         if let Some(dir) = self.path.parent() {
             crate::create_private_dir(dir).map_err(|source| io("creating", dir, source))?;
         }

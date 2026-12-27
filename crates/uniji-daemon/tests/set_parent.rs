@@ -97,7 +97,10 @@ async fn a_moved_session_is_listed_under_its_new_parent_and_keeps_its_origin() {
     assert_eq!(answer, Ok(json!({})));
     let moved = row(&state, &child).await.uniji;
     assert_eq!(moved.parent, Some(other));
-    assert_eq!(moved.origin, Some(SessionOrigin::started(starter)));
+    assert_eq!(
+        moved.origin,
+        Some(Box::new(SessionOrigin::started(starter)))
+    );
 
     set_parent(&state, &child, None).await.expect("moves out");
     assert_eq!(row(&state, &child).await.uniji.parent, None);

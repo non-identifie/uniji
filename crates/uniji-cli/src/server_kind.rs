@@ -1,6 +1,6 @@
 //! A server kind a build connects to, and what `uniji server add` and the terminal client
-//! do for it. Every build registers `uniji`, `ahp` and `ssh`; a build that links more passes
-//! its own through [`crate::Extras::kinds`].
+//! do for it. Every build registers `uniji`, `ahp`, `ssh` and [`crate::translated`]'s; a build that
+//! links more passes its own through [`crate::Extras::kinds`].
 
 use std::collections::BTreeMap;
 
@@ -183,9 +183,10 @@ impl ServerKind {
     }
 }
 
-/// `uniji`, `ahp`, then `extra`, then `ssh`, in the order a build lists them.
+/// `uniji`, `ahp`, the translated kinds, then `extra`, then `ssh`, in the order a build lists them.
 pub(crate) fn every(extra: &[ServerKind]) -> Vec<ServerKind> {
     let mut kinds = vec![ServerKind::uniji(), ServerKind::ahp()];
+    kinds.extend(crate::translated::kinds());
     kinds.extend_from_slice(extra);
     kinds.push(ServerKind::ssh());
     kinds

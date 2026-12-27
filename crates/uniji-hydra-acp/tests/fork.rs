@@ -147,9 +147,10 @@ async fn a_session_grants_a_copy_and_a_summary_as_hydra_advertises_them() {
     let hub = connected_to(&hydra).await;
     assert_eq!(
         listed_fork(&hub).await,
-        Some(ForkCapability {
-            history: vec![ForkHistory::Verbatim, ForkHistory::Summary]
-        })
+        Some(ForkCapability::carrying(vec![
+            ForkHistory::Verbatim,
+            ForkHistory::Summary
+        ]))
     );
 
     let copying = started().await;
@@ -157,9 +158,7 @@ async fn a_session_grants_a_copy_and_a_summary_as_hydra_advertises_them() {
     let hub = connected_to(&copying).await;
     assert_eq!(
         listed_fork(&hub).await,
-        Some(ForkCapability {
-            history: vec![ForkHistory::Verbatim]
-        })
+        Some(ForkCapability::carrying(vec![ForkHistory::Verbatim]))
     );
 }
 
@@ -471,7 +470,7 @@ async fn an_unprompted_fork_is_listed_under_its_source() {
         place(&id),
         (
             Some(SESSION.to_string()),
-            Some(SessionOrigin::forked(SESSION))
+            Some(Box::new(SessionOrigin::forked(SESSION)))
         )
     );
     assert_eq!(place(SESSION), (None, None));

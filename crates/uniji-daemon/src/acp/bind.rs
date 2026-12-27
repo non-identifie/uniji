@@ -82,7 +82,8 @@ pub(super) enum Origin {
         config: Vec<InitialSessionConfigOption>,
     },
     Fork {
-        source: SessionId,
+        from: SessionOrigin,
+        inherits_through: Option<String>,
         acp_session_id: String,
         cut: String,
         seed: Vec<TranscriptEntry>,
@@ -119,7 +120,13 @@ async fn spawn_session(
     );
     let from = match &origin {
         Origin::New { from, .. } => from.clone(),
-        Origin::Fork { source, .. } => Some(SessionOrigin::forked(source.clone())),
+        Origin::Fork { from, .. } => Some(from.clone()),
+    };
+    let inherits_through = match &origin {
+        Origin::New { .. } => None,
+        Origin::Fork {
+            inherits_through, ..
+        } => inherits_through.clone(),
     };
     let parent = from.as_ref().map(|from| from.session_id.clone());
     let source = match &origin {
@@ -193,6 +200,7 @@ async fn spawn_session(
             unattended,
             parent: parent.clone(),
             origin: from.clone(),
+            inherits_through: inherits_through.clone(),
             subagent: false,
         },
     )
@@ -297,6 +305,7 @@ async fn spawn_session(
                 unattended,
                 parent,
                 origin: from,
+                inherits_through,
             });
         let summary = summary_of(&state, &session_id, entry.get()).await;
         state.publish(Event::SessionChanged(SessionChangedNotification {
@@ -386,6 +395,9 @@ pub(super) async fn resume_session(
     // Persisted before the session takes a turn, or the next restart resumes the refused id.
     if let Some(rebound) = &bound.rebound_to {
         persist_rebound(&state, &session_id, rebound, bound.context_lost.as_deref()).await;
+        if let Some(entry) = state.sessions.lock().await.get_mut(&session_id) {
+            entry.inherits_through = None;
+        }
     }
     let prompt_tx = install_bound(
         generation,
