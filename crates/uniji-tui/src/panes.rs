@@ -85,6 +85,10 @@ impl Shell {
         }
     }
 
+    pub(crate) fn list_drawn(&self) -> bool {
+        !matches!(self.panes(self.window_area()), Panes::Transcript(_))
+    }
+
     pub(crate) fn draw_panes(&self, frame: &mut Frame, area: Rect, capabilities: Capabilities) {
         match self.panes(area) {
             Panes::Beside {

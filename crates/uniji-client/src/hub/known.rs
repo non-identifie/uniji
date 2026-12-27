@@ -79,6 +79,11 @@ impl KnownRows {
         self.rows.retain(|row| id(row) != Some(session));
     }
 
+    /// `session`'s row, as its server sent it.
+    pub(super) fn row(&self, session: &str) -> Option<&Value> {
+        self.rows.iter().find(|row| id(row) == Some(session))
+    }
+
     /// The rows a list asked with `params` would hold.
     pub(super) fn matching(&self, params: Option<&Value>) -> Vec<Value> {
         let cwd = params

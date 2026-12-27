@@ -1,13 +1,9 @@
 //! hydra's permission requests, error codes and absences through the
 //! translator, against a scripted hydra.
 
-use crate::common;
-use uniji_protocol::initialize::InitializeRequestExt;
-
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{call, served};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use uniji_hydra_acp::Hub;
@@ -15,12 +11,13 @@ use uniji_hydra_acp::testing::FakeHydra;
 use uniji_protocol::entry::{EntryBody, v2};
 use uniji_protocol::envelope::error_code;
 use uniji_protocol::event::Event;
-use uniji_protocol::initialize::{Implementation, InitializeRequest, InitializeResponse};
+use uniji_protocol::initialize::InitializeResponse;
 use uniji_protocol::permission::{PermissionRequestedNotification, RespondPermissionRequest};
 use uniji_protocol::prompt::{PromptRequest, PromptRequestExt};
 use uniji_protocol::session::{OpenSessionRequest, OpenSessionResponse};
 use uniji_server::backend::Emitted;
 use uniji_server::snapshot::SnapshotHold;
+use uniji_server::testing::ServedClient;
 
 const TOKEN: &str = "secret";
 const SESSION: &str = "hydra_session_1";
@@ -270,16 +267,10 @@ async fn hydras_error_codes_are_remapped_off_unijis() {
 #[tokio::test]
 async fn what_hydra_cannot_serve_is_absent_to_the_client() {
     let (_hydra, hub) = connected().await;
-    let mut client = served(hub).await;
-    let params = serde_json::to_value(InitializeRequest::uniji_client(Implementation::new(
-        "uniji-test",
-        "0.0.0",
-    )))
-    .expect("serialises");
+    let mut client = ServedClient::greeted(hub).await;
 
-    let initialized = call(&mut client, 1, "initialize", params).await;
     let result: InitializeResponse =
-        serde_json::from_value(initialized["result"].clone()).expect("an initialize result");
+        serde_json::from_value(client.greeting().clone()).expect("an initialize result");
 
     let declared = serde_json::to_value(&result.capabilities).unwrap_or_default()["_meta"].clone();
     for absent in ["sh.uniji/directories", "sh.uniji/accounts"] {
@@ -292,18 +283,14 @@ async fn what_hydra_cannot_serve_is_absent_to_the_client() {
             "{limited}"
         );
     }
-    for (id, (verb, params)) in [
+    for (verb, params) in [
         ("_sh.uniji/directory/list", json!({})),
         (
             "_sh.uniji/elicitation/respond",
             json!({"elicitationId": "e1", "response": {"action": "decline"}}),
         ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let id = u64::try_from(id).expect("small") + 2;
-        let refused: Value = call(&mut client, id, verb, params).await;
+    ] {
+        let refused: Value = client.call(verb, params).await;
         assert_eq!(
             refused["error"]["code"],
             error_code::METHOD_NOT_FOUND,

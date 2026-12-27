@@ -8,9 +8,11 @@ use ahp_types::state::{
     ChatInputAnswer, ChatInputQuestion, ChatInputRequest, ChatInputResponseKind,
 };
 use serde_json::{Map, Value, json};
-use uniji_protocol::elicitation::{CreateElicitationResponse, ElicitationRequestedNotification};
-
-const FREE_TEXT: &str = "_other";
+use uniji_protocol::elicitation::{
+    CreateElicitationResponse, ElicitationPropertySchema, ElicitationRequestedNotification,
+    EnumOption, StringPropertySchema,
+};
+use uniji_server::form::{Form, choice};
 
 /// What an answer needs to reach the host: the request it completes and how each question is
 /// answered.
@@ -18,7 +20,15 @@ const FREE_TEXT: &str = "_other";
 pub(crate) struct Question {
     pub elicitation_id: String,
     pub request_id: String,
-    kinds: Vec<(String, Kind)>,
+    fields: Vec<Field>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Field {
+    id: String,
+    kind: Kind,
+    /// The key of its "type your own" field.
+    other: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -26,8 +36,8 @@ enum Kind {
     Text,
     Number,
     Boolean,
-    Selected { free_text: bool },
-    SelectedMany { free_text: bool },
+    Selected,
+    SelectedMany,
 }
 
 /// The form `request` asks, in `chat`; a question of a kind AHP added after this build is left out.
@@ -36,27 +46,33 @@ pub(crate) fn raised(
     chat: &str,
     request: &ChatInputRequest,
 ) -> Option<(Question, ElicitationRequestedNotification)> {
-    let mut properties = Map::new();
-    let mut order = Vec::new();
-    let mut required = Vec::new();
-    let mut kinds = Vec::new();
+    let mut asked = Vec::new();
     for question in request.questions.iter().flatten() {
-        let Some((id, kind, property, free_text)) = property(question) else {
+        let Some(property) = property(question) else {
             tracing::warn!(chat, "left an input question unraised: its kind is unknown");
             continue;
         };
-        if question_required(question) {
-            required.push(id.clone());
-        }
-        order.push(id.clone());
-        properties.insert(id.clone(), property);
-        if let Some(free_text) = free_text {
-            let other = format!("{id}{FREE_TEXT}");
-            order.push(other.clone());
-            properties.insert(other, free_text);
-        }
-        kinds.push((id, kind));
+        asked.push((question_required(question), property));
     }
+    let mut form = Form::new(asked.iter().map(|(_, asked)| asked.id.as_str()));
+    let mut fields = Vec::new();
+    for (required, asked) in asked {
+        let property: ElicitationPropertySchema = serde_json::from_value(asked.form)
+            .inspect_err(|error| tracing::warn!(chat, %error, "left an input request unraised"))
+            .ok()?;
+        form.ask(&asked.id, property, required);
+        let other = asked
+            .free_text
+            .then(|| form.offer_free_text(&asked.id, own_words()));
+        fields.push(Field {
+            id: asked.id,
+            kind: asked.kind,
+            other,
+        });
+    }
+    let mut schema = form.finish();
+    // A request with no question is a URL to open, and an empty schema would be left off the wire.
+    schema.required.get_or_insert_with(Vec::new);
     let message = request
         .message
         .clone()
@@ -79,12 +95,7 @@ pub(crate) fn raised(
         "elicitationId": elicitation_id,
         "mode": "form",
         "message": message,
-        "requestedSchema": {
-            "type": "object",
-            "properties": properties,
-            "required": required,
-            "_meta": { "sh.uniji/form": { "order": order } },
-        },
+        "requestedSchema": schema,
     }))
     .inspect_err(|error| tracing::warn!(chat, %error, "left an input request unraised"))
     .ok()?;
@@ -92,7 +103,7 @@ pub(crate) fn raised(
         Question {
             elicitation_id,
             request_id: request.id.clone(),
-            kinds,
+            fields,
         },
         notification,
     ))
@@ -112,16 +123,18 @@ pub(crate) fn completion(
     let answers = (kind == ChatInputResponseKind::Accept).then(|| {
         let content = &response["content"];
         question
-            .kinds
+            .fields
             .iter()
-            .filter_map(|(id, kind)| {
-                let other = content[format!("{id}{FREE_TEXT}")]
-                    .as_str()
+            .filter_map(|field| {
+                let other = field
+                    .other
+                    .as_ref()
+                    .and_then(|other| content[other].as_str())
                     .filter(|text| !text.is_empty());
-                let answered = answer(*kind, &content[id], other)?;
+                let answered = answer(field.kind, &content[&field.id], other)?;
                 serde_json::from_value::<ChatInputAnswer>(answered)
                     .ok()
-                    .map(|answered| (id.clone(), answered))
+                    .map(|answered| (field.id.clone(), answered))
             })
             .collect::<HashMap<_, _>>()
     });
@@ -134,6 +147,7 @@ pub(crate) fn completion(
 
 /// How a request completed elsewhere reads as the form's answer.
 pub(crate) fn response(
+    question: &Question,
     kind: Option<&ChatInputResponseKind>,
     answers: Option<&HashMap<String, ChatInputAnswer>>,
 ) -> CreateElicitationResponse {
@@ -149,7 +163,12 @@ pub(crate) fn response(
             .flatten()
             .filter_map(|(id, answer)| {
                 let answer = serde_json::to_value(answer).ok()?;
-                (answer["state"] == "submitted").then(|| fields(id, &answer["value"]))
+                let other = question
+                    .fields
+                    .iter()
+                    .find(|field| field.id == *id)
+                    .and_then(|field| field.other.as_deref());
+                (answer["state"] == "submitted").then(|| content_of(id, other, &answer["value"]))
             })
             .flatten()
             .collect();
@@ -160,33 +179,29 @@ pub(crate) fn response(
 
 /// A submitted answer as the form's fields: typed text goes back to its companion field, and
 /// out of the choices it was recorded among.
-fn fields(id: &str, submitted: &Value) -> Vec<(String, Value)> {
-    let typed = submitted["freeformValues"][0].as_str();
+fn content_of(id: &str, other: Option<&str>, submitted: &Value) -> Vec<(String, Value)> {
     let mut value = submitted["value"].clone();
-    if let (Some(typed), Some(chosen)) = (typed, value.as_array_mut()) {
+    let Some((other, typed)) = other.zip(submitted["freeformValues"][0].as_str()) else {
+        return vec![(id.to_string(), value)];
+    };
+    if let Some(chosen) = value.as_array_mut() {
         chosen.retain(|choice| choice.as_str() != Some(typed));
     }
-    let mut fields = Vec::new();
-    if typed.is_none() || value.as_str() != typed {
-        fields.push((id.to_string(), value));
+    let mut content = Vec::new();
+    if value.as_str() != Some(typed) {
+        content.push((id.to_string(), value));
     }
-    if let Some(typed) = typed {
-        fields.push((format!("{id}{FREE_TEXT}"), json!(typed)));
-    }
-    fields
+    content.push((other.to_string(), json!(typed)));
+    content
 }
 
 fn answer(kind: Kind, value: &Value, other: Option<&str>) -> Option<Value> {
-    let (kind, value, free) = match kind {
-        Kind::Text => ("text", value.as_str()?.into(), false),
-        Kind::Number => ("number", value.as_f64()?.into(), false),
-        Kind::Boolean => ("boolean", value.as_bool()?.into(), false),
-        Kind::Selected { free_text } => (
-            "selected",
-            value.as_str().or(other.filter(|_| free_text))?.into(),
-            free_text,
-        ),
-        Kind::SelectedMany { free_text } => ("selected-many", value.clone(), free_text),
+    let (kind, value) = match kind {
+        Kind::Text => ("text", value.as_str()?.into()),
+        Kind::Number => ("number", value.as_f64()?.into()),
+        Kind::Boolean => ("boolean", value.as_bool()?.into()),
+        Kind::Selected => ("selected", value.as_str().or(other)?.into()),
+        Kind::SelectedMany => ("selected-many", value.clone()),
     };
     if kind == "selected-many" && !value.is_array() && other.is_none() {
         return None;
@@ -195,7 +210,7 @@ fn answer(kind: Kind, value: &Value, other: Option<&str>) -> Option<Value> {
     if kind == "selected-many" && !answered["value"].is_array() {
         answered["value"] = json!([]);
     }
-    if free && let Some(other) = other {
+    if let Some(other) = other {
         answered["freeformValues"] = json!([other]);
     }
     Some(json!({ "state": "submitted", "value": answered }))
@@ -228,8 +243,25 @@ fn question_message(question: &ChatInputQuestion) -> Option<String> {
     }
 }
 
-/// A question's id, answer kind, form property, and its "type your own" property when it takes one.
-fn property(question: &ChatInputQuestion) -> Option<(String, Kind, Value, Option<Value>)> {
+struct Property {
+    id: String,
+    kind: Kind,
+    form: Value,
+    free_text: bool,
+}
+
+impl Property {
+    fn closed(id: &str, kind: Kind, property: Value) -> Self {
+        Self {
+            id: id.to_string(),
+            kind,
+            form: property,
+            free_text: false,
+        }
+    }
+}
+
+fn property(question: &ChatInputQuestion) -> Option<Property> {
     let titled = |mut property: Value, title: Option<&String>, message: &str| {
         if let Some(title) = title {
             property["title"] = json!(title);
@@ -243,11 +275,10 @@ fn property(question: &ChatInputQuestion) -> Option<(String, Kind, Value, Option
             if let Some(default) = &question.default_value {
                 property["default"] = json!(default);
             }
-            (
-                question.id.clone(),
+            Property::closed(
+                &question.id,
                 Kind::Text,
                 titled(property, question.title.as_ref(), &question.message),
-                None,
             )
         }
         ChatInputQuestion::Number(question) => number(question, false, titled),
@@ -257,25 +288,22 @@ fn property(question: &ChatInputQuestion) -> Option<(String, Kind, Value, Option
             if let Some(default) = question.default_value {
                 property["default"] = json!(default);
             }
-            (
-                question.id.clone(),
+            Property::closed(
+                &question.id,
                 Kind::Boolean,
                 titled(property, question.title.as_ref(), &question.message),
-                None,
             )
         }
         ChatInputQuestion::SingleSelect(question) => {
-            let free_text = question.allow_freeform_input == Some(true);
             let property = json!({ "type": "string", "oneOf": choices(&question.options) });
-            (
-                question.id.clone(),
-                Kind::Selected { free_text },
-                titled(property, question.title.as_ref(), &question.message),
-                free_text.then(|| other(&question.id)),
-            )
+            Property {
+                id: question.id.clone(),
+                kind: Kind::Selected,
+                form: titled(property, question.title.as_ref(), &question.message),
+                free_text: question.allow_freeform_input == Some(true),
+            }
         }
         ChatInputQuestion::MultiSelect(question) => {
-            let free_text = question.allow_freeform_input == Some(true);
             let mut property = json!({
                 "type": "array", "items": { "anyOf": choices(&question.options) },
             });
@@ -285,12 +313,12 @@ fn property(question: &ChatInputQuestion) -> Option<(String, Kind, Value, Option
             if let Some(max) = question.max {
                 property["maxItems"] = json!(max);
             }
-            (
-                question.id.clone(),
-                Kind::SelectedMany { free_text },
-                titled(property, question.title.as_ref(), &question.message),
-                free_text.then(|| other(&question.id)),
-            )
+            Property {
+                id: question.id.clone(),
+                kind: Kind::SelectedMany,
+                form: titled(property, question.title.as_ref(), &question.message),
+                free_text: question.allow_freeform_input == Some(true),
+            }
         }
         ChatInputQuestion::Unknown(_) => return None,
     })
@@ -300,7 +328,7 @@ fn number(
     question: &ahp_types::state::ChatInputNumberQuestion,
     integer: bool,
     titled: impl Fn(Value, Option<&String>, &str) -> Value,
-) -> (String, Kind, Value, Option<Value>) {
+) -> Property {
     let bound = |value: f64| {
         if integer {
             // AHP carries every number as f64; an integer property's bounds are whole.
@@ -321,32 +349,24 @@ fn number(
     if let Some(default) = question.default_value {
         property["default"] = bound(default);
     }
-    (
-        question.id.clone(),
+    Property::closed(
+        &question.id,
         Kind::Number,
         titled(property, question.title.as_ref(), &question.message),
-        None,
     )
 }
 
-fn choices(options: &[ahp_types::state::ChatInputOption]) -> Vec<Value> {
+fn choices(options: &[ahp_types::state::ChatInputOption]) -> Vec<EnumOption> {
     options
         .iter()
-        .map(|option| {
-            let mut choice = json!({ "const": option.id, "title": option.label });
-            if let Some(description) = &option.description {
-                choice["description"] = json!(description);
-            }
-            choice
-        })
+        .map(|option| choice(&option.id, &option.label, option.description.as_deref()))
         .collect()
 }
 
-fn other(id: &str) -> Value {
-    json!({
-        "type": "string", "title": "Other", "description": "Type your own",
-        "_meta": { "sh.uniji/property": { "freeTextFor": id } },
-    })
+fn own_words() -> StringPropertySchema {
+    StringPropertySchema::new()
+        .title("Other".to_string())
+        .description("Type your own".to_string())
 }
 
 #[cfg(test)]
@@ -399,7 +419,17 @@ mod tests {
         }))
         .expect("answers");
 
+        let request: ChatInputRequest = serde_json::from_value(json!({
+            "id": "q", "questions": [
+                { "kind": "multi-select", "id": "many", "message": "Many",
+                  "allowFreeformInput": true, "options": [{ "id": "x", "label": "X" }] }
+            ]
+        }))
+        .expect("a request");
+        let (question, _) = raised("s", "ahp-chat:/c", &request).expect("raised");
+
         let recorded = serde_json::to_value(response(
+            &question,
             Some(&ChatInputResponseKind::Accept),
             Some(&answers),
         ))

@@ -1,5 +1,7 @@
 //! The method names a client calls, each answered with a result.
 
+use crate::meta::key;
+
 /// Opens a connection and exchanges both sides' capabilities.
 pub const INITIALIZE: &str = "initialize";
 /// ACP's `session/list`: the sessions a server holds, in one page.
@@ -17,8 +19,8 @@ pub const PROMPT: &str = "session/prompt";
 /// Store a file a client sends and answer the `resource_link` that names it.
 /// Only on a server that advertises `sh.uniji/upload`.
 pub const FILE_UPLOAD: &str = "_sh.uniji/file/upload";
-/// Return the bytes a `resource_link` names, or a text file in a browsable
-/// root. Only on a server that advertises `sh.uniji/fetch`.
+/// Return the bytes a `resource_link` names, or a text file or an image in a
+/// browsable root. Only on a server that advertises `sh.uniji/fetch`.
 pub const FILE_FETCH: &str = "_sh.uniji/file/fetch";
 /// Answer a pending permission request. The first valid answer wins.
 pub const PERMISSION_RESPOND: &str = "_sh.uniji/permission/respond";
@@ -52,9 +54,12 @@ pub const ARCHIVE: &str = "session/archive";
 pub const UNARCHIVE: &str = "session/unarchive";
 /// Clear a session's `unreadSince` on every client.
 pub const MARK_READ: &str = "_sh.uniji/session/mark_read";
-/// Pin, park or unmark a session on every client. Served only where
+/// Pin, set aside or unmark a session on every client. Served only where
 /// `capabilities.session._meta["sh.uniji/mark"]` lists a mark.
 pub const SET_MARK: &str = "_sh.uniji/session/set_mark";
+/// Move a session under another one, or to the top level, on every client. Only on a server that
+/// advertises `capabilities.session._meta["sh.uniji/parent"]`.
+pub const SET_PARENT: &str = "_sh.uniji/session/set_parent";
 /// Put aside what an agent asked of a person, on every client. Only on a server that advertises
 /// `capabilities.session._meta["sh.uniji/attention"]`.
 pub const DISMISS_ATTENTION: &str = "_sh.uniji/session/dismiss_attention";
@@ -110,6 +115,7 @@ pub const ALL: &[&str] = &[
     UNARCHIVE,
     MARK_READ,
     SET_MARK,
+    SET_PARENT,
     DISMISS_ATTENTION,
     DISARM_ARCHIVE,
     PUSH_REGISTER,
@@ -122,6 +128,66 @@ pub const ALL: &[&str] = &[
     AUTH_LOGIN,
     AUTH_LOGOUT,
 ];
+
+/// What a hub relaying other servers routes a request by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Route {
+    /// The server holding the session `sessionId` names, else the hub's own core.
+    Session,
+    /// The server of the agent it names.
+    Agent(ByAgent),
+    /// The session when `sessionId` names one, else the agent.
+    SessionOrAgent(ByAgent),
+    /// The server that asked the question this params member names, else the core.
+    Question(&'static str),
+    /// Every server.
+    Every,
+    /// The hub's own core.
+    Core,
+}
+
+/// Where a request names its agent, and where one naming none goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ByAgent {
+    /// The `_meta` member holding `agent`; `None` for `agent` in the params.
+    pub under: Option<&'static str>,
+    /// Whether naming none reaches the default agent's server rather than the core.
+    pub or_default: bool,
+}
+
+/// The route of a method in [`ALL`]; `None` for any other.
+#[must_use]
+pub fn route(method: &str) -> Option<Route> {
+    Some(match method {
+        OPEN_SESSION | PAGE | PROMPT | FILE_UPLOAD | SET_TITLE | TOOL_CALL_CANCEL
+        | TERMINAL_CANCEL | REWIND | SESSION_REWIND | FORK | CLOSE | RESUME | DELETE | ARCHIVE
+        | UNARCHIVE | MARK_READ | SET_MARK | SET_PARENT | DISMISS_ATTENTION | DISARM_ARCHIVE
+        | SET_CONFIG_OPTION => Route::Session,
+        NEW_SESSION => Route::Agent(ByAgent {
+            under: Some(key::SESSION_NEW),
+            or_default: true,
+        }),
+        LIST_DIRECTORY => Route::Agent(ByAgent {
+            under: None,
+            or_default: false,
+        }),
+        SESSION_OPTIONS => Route::SessionOrAgent(ByAgent {
+            under: Some(key::SESSION_OPTIONS),
+            or_default: true,
+        }),
+        FILE_FETCH => Route::SessionOrAgent(ByAgent {
+            under: None,
+            or_default: false,
+        }),
+        PERMISSION_RESPOND => Route::Question("permissionId"),
+        ELICITATION_RESPOND => Route::Question("elicitationId"),
+        INITIALIZE | LIST_SESSIONS | LIST_AGENTS | LIST_ACCOUNTS | SUBSCRIBE => Route::Every,
+        PUSH_REGISTER | AUTH_STATUS | AUTH_LOGIN | AUTH_LOGOUT => Route::Core,
+        _ => return None,
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -137,6 +203,13 @@ mod tests {
         assert_eq!(method::RESUME, "session/resume");
         assert_eq!(method::DELETE, "session/delete");
         assert_eq!(notification::SESSION_DELETED, "_sh.uniji/session/deleted");
+    }
+
+    #[test]
+    fn every_method_states_a_route() {
+        for name in method::ALL {
+            assert!(method::route(name).is_some(), "{name} states no route");
+        }
     }
 
     #[test]

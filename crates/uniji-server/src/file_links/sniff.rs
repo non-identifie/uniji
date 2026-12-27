@@ -60,6 +60,16 @@ pub fn is_text(mime_type: &str) -> bool {
     mime_type.starts_with("text/")
 }
 
+/// Whether a `uniji://file/` path serves a file of `mime_type`, as [`media_type`] reads it.
+/// The protocol specification's *Files* page § Reading a file in a browsable root
+pub fn is_served_by_path(mime_type: &str) -> bool {
+    is_text(mime_type)
+        || matches!(
+            mime_type,
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        )
+}
+
 /// A head cut inside a character still reads as text.
 fn reads_as_text(head: &[u8]) -> bool {
     !head.contains(&0)
@@ -125,6 +135,29 @@ mod tests {
         assert!(is_text("text/markdown"));
         assert!(!is_text("image/png"));
         assert!(!is_text("application/octet-stream"));
+    }
+
+    #[test]
+    fn a_path_serves_text_and_four_image_types_told_by_their_bytes() {
+        for (head, name, mime_type) in [
+            (&b"plain words"[..], "a.png", "text/plain"),
+            (b"\x89PNG\r\n\x1a\n", "a.txt", "image/png"),
+            (b"\xff\xd8\xff\xe0\0\x10JFIF", "a", "image/jpeg"),
+            (b"GIF89a\x01\0\x01\0", "a", "image/gif"),
+            (b"RIFF\x04\0\0\0WEBPVP8 ", "a", "image/webp"),
+        ] {
+            let read = type_of(head, name);
+            assert_eq!(read, mime_type);
+            assert!(is_served_by_path(&read), "{read}");
+        }
+        for head in [
+            &b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n"[..],
+            b"BM\0\0\0\0",
+            b"\x00\x01\x02",
+        ] {
+            let read = type_of(head, "a.png");
+            assert!(!is_served_by_path(&read), "{read}");
+        }
     }
 
     #[cfg(unix)]

@@ -51,9 +51,21 @@ pub struct TitleRequests {
     issued: u64,
     landed: u64,
     persons_landed: u64,
+    /// Whether `[sessions] auto-title` is having one generated.
+    automatic: bool,
 }
 
 impl TitleRequests {
+    /// Whether an automatic title may start now, which it then counts as doing until
+    /// [`Self::automatic_ended`].
+    pub(crate) fn start_automatic(&mut self) -> bool {
+        !std::mem::replace(&mut self.automatic, true)
+    }
+
+    pub(crate) fn automatic_ended(&mut self) {
+        self.automatic = false;
+    }
+
     /// The ticket of a request arriving now.
     pub(crate) fn issue(&mut self) -> u64 {
         self.issued += 1;

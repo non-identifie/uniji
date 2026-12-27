@@ -297,7 +297,7 @@ impl Hooks {
                     hook: spelled,
                     detail: failure.to_string(),
                 };
-                self.show_once(state, session_id, &failed, 1, false);
+                self.show_failure(state, session_id, &failed, 1, false);
             }
         };
         let objected = self
@@ -456,7 +456,7 @@ impl Hooks {
                 hook: &named.hook,
                 detail: named.detail.clone(),
             };
-            self.show_once(
+            self.show_failure(
                 state,
                 &turn.envelope.session_id,
                 &failed,
@@ -593,7 +593,8 @@ impl Hooks {
         }
     }
 
-    fn show_once(
+    /// Shows a session its first failure of an event, and each one that holds its armed archive.
+    fn show_failure(
         &self,
         state: &SharedState,
         session_id: &SessionId,
@@ -606,7 +607,7 @@ impl Hooks {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert((session_id.clone(), first.event));
-        if !unseen {
+        if !unseen && !holding {
             return;
         }
         let more = match failed {

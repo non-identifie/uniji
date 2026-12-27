@@ -15,6 +15,7 @@ mod list;
 mod open;
 mod options;
 mod paging;
+mod protocol;
 mod questions;
 mod results;
 mod resume;

@@ -141,7 +141,7 @@ enum Answer {
     OptionSet(SessionKey, Result<(), NotSet>),
     Rewound(SessionKey, Result<(), String>),
     Forked(SessionKey, Result<String, String>),
-    Acted(&'static str, Result<(), String>),
+    Acted(SessionKey, &'static str, Result<(), String>),
     MarkedRead((SessionKey, u64), Result<(), String>),
 }
 
@@ -440,7 +440,9 @@ impl Client {
             Answer::OptionSet(session, answer) => self.shell.option_set(&session, answer),
             Answer::Rewound(session, answer) => self.shell.rewound(&session, answer),
             Answer::Forked(session, answer) => self.shell.forked(&session, answer),
-            Answer::Acted(not_done, answer) => self.shell.acted(not_done, answer),
+            Answer::Acted(session, not_done, answer) => {
+                self.shell.acted(&session, not_done, answer);
+            }
             Answer::MarkedRead(stamp, answer) => {
                 self.marked_read.answered(&stamp, answer.is_ok());
                 self.shell.marked_read(&stamp.0, answer);
@@ -581,22 +583,22 @@ impl Client {
                     prompt,
                 } => self.fork(session, &message, prompt),
                 Request::Rename { session, title } => self.act(
-                    &session.backend,
+                    session.clone(),
                     "Not renamed",
                     ClientRequest::SetTitle(SetSessionTitleRequest::new(session.id, title)),
                 ),
                 Request::Archive(session) => self.act(
-                    &session.backend,
+                    session.clone(),
                     "Not archived",
                     ClientRequest::Archive(ArchiveSessionRequest::new(session.id)),
                 ),
                 Request::Restore(session) => self.act(
-                    &session.backend,
+                    session.clone(),
                     "Not restored",
                     ClientRequest::Unarchive(UnarchiveSessionRequest::new(session.id)),
                 ),
                 Request::Delete(session) => self.act(
-                    &session.backend,
+                    session.clone(),
                     "Not deleted",
                     ClientRequest::Delete(DeleteSessionRequest::new(session.id)),
                 ),
@@ -608,15 +610,15 @@ impl Client {
 impl Client {
     /// Sends a row's action to its backend, and hands a refusal to the shell
     /// after `not_done`.
-    fn act(&self, backend: &BackendId, not_done: &'static str, request: ClientRequest) {
-        let answered = self.merge.request(backend, request);
+    fn act(&self, session: SessionKey, not_done: &'static str, request: ClientRequest) {
+        let answered = self.merge.request(&session.backend, request);
         let answering = self.answering.clone();
         tokio::spawn(async move {
             let answer = answered
                 .await
                 .map(drop)
                 .map_err(|error| format!("{error:#}"));
-            let _ = answering.send(Answer::Acted(not_done, answer));
+            let _ = answering.send(Answer::Acted(session, not_done, answer));
         });
     }
 

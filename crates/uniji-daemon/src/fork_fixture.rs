@@ -11,10 +11,9 @@ use uniji_protocol::{
     RpcError,
     event::Event,
     prompt::PromptRequest,
-    request::ClientRequest,
     session::{
         ForkCapability, ForkHistory, ForkSessionRequest, NewSessionRequest, NewSessionResponse,
-        SessionChangedNotification,
+        SessionChangedNotification, SessionOrigin,
     },
 };
 
@@ -122,16 +121,20 @@ pub(crate) async fn serve(
         kept.truncate(cut);
     }
 
-    let created = Box::pin(crate::ipc::handle_request(
-        ClientRequest::NewSession(uniji_protocol::daemon::titled(
-            NewSessionRequest {
-                cwd: params.cwd.clone().map(PathBuf::from).or(cwd),
-                ..NewSessionRequest::default()
-            }
-            .with_adapter(adapter),
-            title,
-        )),
-        state,
+    let request = uniji_protocol::daemon::titled(
+        NewSessionRequest {
+            cwd: params.cwd.clone().map(PathBuf::from).or(cwd),
+            ..NewSessionRequest::default()
+        }
+        .with_adapter(adapter),
+        title,
+    );
+    let started = request.uniji();
+    let created = Box::pin(crate::ipc::make_session(
+        request,
+        started,
+        Some(SessionOrigin::forked(params.session_id.clone())),
+        Arc::clone(state),
     ))
     .await?;
     let session_id = serde_json::from_value::<NewSessionResponse>(created)

@@ -47,7 +47,7 @@ pub(crate) struct Told {
 #[derive(Debug)]
 struct Seen {
     needs_you: bool,
-    parked: bool,
+    set_aside: bool,
     told_reason: Option<String>,
     last_prompt_at: Option<u64>,
 }
@@ -57,14 +57,14 @@ impl Seen {
         let meta = &row.info.uniji;
         let needs_you =
             !sessions::archived(&row.info) && sessions::asks(&row.info) == Section::NeedsYou;
-        let parked = meta.mark == SessionMark::Parked;
+        let set_aside = meta.mark == SessionMark::SetAside;
         let told_reason = match &meta.needs_user {
-            Some(reason) if needs_you || parked => Some(reason.clone()),
+            Some(reason) if needs_you || set_aside => Some(reason.clone()),
             _ => was.and_then(|was| was.reason_still_told(row)),
         };
         Self {
             needs_you,
-            parked,
+            set_aside,
             told_reason,
             last_prompt_at: meta.last_prompt_at,
         }
@@ -106,7 +106,7 @@ impl Told {
 
 /// Whether `row`, which needs its reader, asks what it had not when it was
 /// read as `was`: a request that blocks it, or a reason not already told. A
-/// session that waited already asks anew only with a new reason, and unparking
+/// session that waited already asks anew only with a new reason, and bringing back
 /// one that awaited a person all along asks nothing.
 fn asks_anew(row: &MergedSession, was: Option<&Seen>) -> bool {
     let meta = &row.info.uniji;
@@ -114,7 +114,7 @@ fn asks_anew(row: &MergedSession, was: Option<&Seen>) -> bool {
     let told = was.and_then(|was| was.reason_still_told(row));
     match was {
         Some(was) if was.needs_you => meta.needs_user.is_some() && meta.needs_user != told,
-        Some(was) if was.parked => blocked,
+        Some(was) if was.set_aside => blocked,
         _ => blocked || meta.needs_user != told,
     }
 }
@@ -239,14 +239,14 @@ mod tests {
     }
 
     #[test]
-    fn unparking_or_a_retold_reason_asks_nothing_new() {
+    fn bringing_back_or_a_retold_reason_asks_nothing_new() {
         let mut told = Told::default();
         let awaiting = json!({"needsUser": "review it", "lastPromptAt": 5});
-        let parked = row(
+        let set_aside = row(
             "a",
-            &json!({"needsUser": "review it", "lastPromptAt": 5, "mark": "parked"}),
+            &json!({"needsUser": "review it", "lastPromptAt": 5, "mark": "set_aside"}),
         );
-        started(&mut told, &[parked]);
+        started(&mut told, &[set_aside]);
         assert_eq!(
             started(&mut told, &[row("a", &awaiting)]),
             Vec::<String>::new()

@@ -3,6 +3,12 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
+    '.github/workflows/backend-check.yml':
+        - 'actions/checkout@v7'
+        - 'actions/create-github-app-token@v3'
+        - 'actions/download-artifact@v8'
+        - 'actions/upload-artifact@v7'
+        - 'jdx/mise-action@v5'
     '.github/workflows/ci.yml':
         - 'actions/checkout@v7'
         - 'swatinem/rust-cache@v2'
@@ -24,6 +30,11 @@ dependencies:
         commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'
         owner_id: 44036562
         repo_id: 197814629
+    'actions/create-github-app-token@v3':
+        ref: 'v3'
+        commit: 'sha1-acaece7d8da19e4b5d04e168913c70a76932682e'
+        owner_id: 44036562
+        repo_id: 642580244
     'actions/download-artifact@v8':
         ref: 'v8'
         commit: 'sha1-9000827ccba6bdab643e8b6fd33ac0654aef8333'

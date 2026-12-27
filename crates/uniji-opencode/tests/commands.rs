@@ -11,7 +11,7 @@ use uniji_opencode::testing::FakeOpenCode;
 use uniji_protocol::entry::{EntryBody, v2};
 use uniji_protocol::envelope::error_code;
 use uniji_protocol::event::Event;
-use uniji_protocol::prompt::{PromptRequest, PromptRequestExt};
+use uniji_protocol::prompt::{ContentBlock, PromptRequest, PromptRequestExt, ResourceLink};
 use uniji_protocol::session::{NewSessionRequest, NewSessionResponse, OpenSessionResponse};
 use uniji_protocol::session_options::SessionOptionsRequest;
 use uniji_server::backend::{Emitted, Withdrawal};
@@ -448,4 +448,28 @@ async fn an_item_missed_while_the_stream_was_down_folds_onto_its_command() {
 
     let held = until_users(&hub, |users| users.len() == 2).await;
     assert_eq!(held, ["/review a", "from elsewhere"]);
+}
+
+#[tokio::test]
+async fn a_commands_arguments_carry_its_links() {
+    let (fake, hub) = held().await;
+    opened(&hub).await;
+
+    hub.prompt(
+        PromptRequest::new(
+            SESSION,
+            vec![
+                ContentBlock::from("/review".to_string()),
+                ContentBlock::ResourceLink(ResourceLink::new("spec", "https://example.com/spec")),
+            ],
+        ),
+        Withdrawal::never(),
+    )
+    .await
+    .expect("accepted");
+
+    assert_eq!(
+        fake.command_runs()[0].1["text"],
+        "spec: https://example.com/spec"
+    );
 }

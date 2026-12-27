@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 
+use serde::Deserialize as _;
 use serde_json::Value;
 use uniji_protocol::entry::{EntryBody, EntryId, TranscriptEntry};
 use uniji_protocol::sequence::Seq;
@@ -13,6 +14,16 @@ use uniji_protocol::sequence::Seq;
 use super::{Record, SessionHeader, lift_entry};
 use crate::pre_acp;
 use crate::stored::{StoredChunk, StoredPatch};
+
+/// A session's kept tasks, without those this build cannot read.
+pub(super) fn readable_tasks<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<crate::air_tasks::KeptTask>, D::Error> {
+    Ok(Vec::<Value>::deserialize(deserializer)?
+        .into_iter()
+        .filter_map(|task| serde_json::from_value(task).ok())
+        .collect())
+}
 
 /// The lines of a session file that hold a record, each one ordinal.
 ///

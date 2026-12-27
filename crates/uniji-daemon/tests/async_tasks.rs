@@ -1,6 +1,7 @@
 //! An adapter's background shell, read through AIR's `asyncTasks`, holds an
 //! idle session in background work and its call in progress until it ends.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,7 +27,7 @@ use uniji_protocol::{
     },
 };
 
-const SOON: Duration = Duration::from_secs(5);
+const SOON: Duration = Duration::from_secs(20);
 const CALL: &str = "call_bg";
 const TASK: &str = "task_bg";
 
@@ -674,6 +675,87 @@ async fn a_background_shells_output_streams_into_its_calls_terminal_while_it_run
         call_status(&state, &session_id).await.as_deref(),
         Some("completed")
     );
+}
+
+const CAP: usize = 1 << 20;
+const CUT_MARK: &str = "[output cut at 1 MiB]\n";
+
+async fn follow_output(state: &Arc<SharedState>, wake: &Wake, output: &Path) -> SessionId {
+    let (session_id, acp) = new_session(state).await;
+    wake.say(
+        &acp,
+        SessionUpdate::ToolCall(ToolCall::new(CALL, "make watch")),
+    )
+    .expect("the stub is up");
+    wake.raw(
+        &acp,
+        &json!({
+            "sessionUpdate": "async_task_spawned", "asyncTaskId": TASK, "name": "make watch",
+            "taskType": "shell", "description": "", "showInTranscript": false,
+            "canStop": true, "toolCallId": CALL, "outputFilePath": output,
+        }),
+    )
+    .expect("the stub is up");
+    session_id
+}
+
+async fn until_held(state: &Arc<SharedState>, session_id: &str, what: &str, wanted: &str) {
+    until(what, async || {
+        terminal(state, session_id)
+            .await
+            .is_some_and(|terminal| output_of(&terminal) == wanted)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_background_shells_output_past_a_mebibyte_ends_with_one_line_saying_so() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let output = dir.path().join("task_bg.output");
+    let first = "x".repeat(700 * 1024);
+    std::fs::write(&output, &first).expect("the output file is written");
+    let (state, _events, wake) = setup();
+    let session_id = follow_output(&state, &wake, &output).await;
+    until_held(&state, &session_id, "the first output", &first).await;
+
+    std::fs::write(&output, first.repeat(2)).expect("the output file grows");
+    let cut = format!("{}\n{CUT_MARK}", "x".repeat(CAP));
+    until_held(&state, &session_id, "the cut output", &cut).await;
+
+    let ended = format!("{}\n[exited with code 0]\n", first.repeat(2));
+    std::fs::write(&output, ended).expect("the output file ends");
+    let acp = state.sessions.lock().await[&session_id]
+        .acp_session_id
+        .clone()
+        .expect("a bound session");
+    wake.raw(&acp, &task_state("completed"))
+        .expect("the stub is up");
+    until("the terminal to exit with its task", async || {
+        terminal(&state, &session_id)
+            .await
+            .is_some_and(|terminal| terminal["exitStatus"] == json!({}))
+    })
+    .await;
+    let held = terminal(&state, &session_id).await.expect("a terminal");
+    assert!(
+        output_of(&held) == cut,
+        "nothing follows the mark, and it is there once"
+    );
+}
+
+#[tokio::test]
+async fn a_background_shells_output_of_exactly_a_mebibyte_is_marked_once_more_follows() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let output = dir.path().join("task_bg.output");
+    let full = "x\n".repeat(CAP / 2);
+    std::fs::write(&output, &full).expect("the output file is written");
+    let (state, _events, wake) = setup();
+    let session_id = follow_output(&state, &wake, &output).await;
+    until_held(&state, &session_id, "the whole output, unmarked", &full).await;
+
+    std::fs::write(&output, format!("{full}more\n")).expect("the output file grows");
+    let cut = format!("{full}{CUT_MARK}");
+    until_held(&state, &session_id, "the mark", &cut).await;
 }
 
 async fn is_running(state: &Arc<SharedState>, session_id: &str) -> bool {

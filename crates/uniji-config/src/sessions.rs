@@ -27,6 +27,12 @@ pub struct Sessions {
     #[serde(default)]
     #[schemars(extend("x-read-by" = "daemon"))]
     pub directories: Vec<PathBuf>,
+    /// Whether the daemon generates a title, once a turn ends, for a session that has
+    /// only its first prompt line or its agent's own title. Off by default, because
+    /// each title takes a call to a model.
+    #[serde(default)]
+    #[schemars(extend("x-read-by" = "daemon"))]
+    pub auto_title: bool,
     #[serde(flatten, skip_serializing)]
     #[schemars(skip)]
     pub(crate) unknown: BTreeMap<String, toml::Value>,

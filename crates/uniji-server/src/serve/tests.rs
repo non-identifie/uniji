@@ -543,11 +543,24 @@ async fn a_cancel_sent_as_a_request_is_an_unknown_method() {
 }
 
 #[tokio::test]
-async fn an_unserved_cancel_or_options_looks_at_the_session_first() {
+async fn an_undeclared_upload_is_an_unknown_method_whatever_session_it_names() {
+    let params = json!({
+        "sessionId": "nope", "name": "a.png", "mimeType": "image/png", "data": "iVBORw==",
+    });
+    let refused = dispatch(&Stub::default(), &(), method::FILE_UPLOAD, params)
+        .await
+        .expect_err("not served");
+    assert_eq!(
+        refused.code,
+        uniji_protocol::envelope::error_code::METHOD_NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn an_unserved_cancel_looks_at_the_session_first() {
     for (verb, mut params) in [
         (method::TOOL_CALL_CANCEL, json!({"toolCallId": "call"})),
         (method::TERMINAL_CANCEL, json!({"terminalId": "term"})),
-        (method::SESSION_OPTIONS, json!({})),
     ] {
         params["sessionId"] = json!("nope");
         let unlisted = dispatch(&Stub::default(), &(), verb, params.clone()).await;

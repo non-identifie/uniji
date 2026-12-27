@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use uniji_protocol::RpcError;
-use uniji_protocol::session::NewSessionRequest;
+use uniji_protocol::session::{NewSessionRequest, SessionOrigin};
 
 use crate::state::SharedState;
 
@@ -28,7 +28,7 @@ pub(crate) async fn new_session(
                     "no session {parent} to start from"
                 )));
             }
-            crate::ipc::make_session(params, uniji, parent, held).await
+            crate::ipc::make_session(params, uniji, parent.map(SessionOrigin::started), held).await
         };
         match key {
             Some(key) => state.start_keys.once(key.to_string(), making).await,

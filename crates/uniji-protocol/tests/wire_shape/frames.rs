@@ -132,9 +132,10 @@ fn capabilities() -> AgentCapabilities {
             .with(uniji_protocol::meta::key::WORKTREE)
             .with(uniji_protocol::meta::key::START_KEY)
             .with(uniji_protocol::meta::key::PAGE)
+            .with(uniji_protocol::meta::key::PARENT)
             .with(uniji_protocol::meta::key::ATTENTION)
             .with(uniji_protocol::meta::key::PENDING_ARCHIVE)
-            .with_marks(&[MarkKind::Pinned, MarkKind::Parked]),
+            .with_marks(&[MarkKind::Pinned, MarkKind::SetAside]),
     )
 }
 
@@ -531,6 +532,7 @@ fn acknowledgements() -> Vec<(&'static str, Value)> {
         (method::DELETE, to_json(&DeleteSessionResponse::new())),
         (method::MARK_READ, to_json(&MarkReadResponse {})),
         (method::SET_MARK, to_json(&SetMarkResponse {})),
+        (method::SET_PARENT, to_json(&SetParentResponse {})),
         (
             method::DISMISS_ATTENTION,
             to_json(&DismissAttentionResponse {}),

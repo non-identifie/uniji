@@ -14,7 +14,7 @@ use uniji_protocol::prompt::IdempotencyKey;
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{
     ListSessionsRequest, ListSessionsResponse, NewSessionRequest, NewSessionResponse, SessionInfo,
-    SessionNewMeta,
+    SessionNewMeta, SessionOrigin,
 };
 
 fn daemon() -> Arc<SharedState> {
@@ -66,13 +66,18 @@ async fn a_start_naming_a_parent_lists_under_it() {
     let child = start(&state, under(&parent)).await.expect("starts");
 
     let rows = rows(&state).await;
-    let parent_of = |id: &str| {
-        rows.iter()
-            .find(|row| row.id == id)
-            .map(|row| row.uniji.parent.clone())
+    let place_of = |id: &str| {
+        let row = rows.iter().find(|row| row.id == id).expect("listed");
+        (row.uniji.parent.clone(), row.uniji.origin.clone())
     };
-    assert_eq!(parent_of(&child), Some(Some(parent.clone())));
-    assert_eq!(parent_of(&parent), Some(None));
+    assert_eq!(
+        place_of(&child),
+        (
+            Some(parent.clone()),
+            Some(SessionOrigin::started(parent.clone()))
+        )
+    );
+    assert_eq!(place_of(&parent), (None, None));
 }
 
 #[tokio::test]

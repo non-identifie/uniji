@@ -123,6 +123,8 @@ pub fn print_code(
         )?;
     } else {
         emit(&link, out)?;
+        writeln!(out, "Address  {address}")?;
+        writeln!(out, "Code     {code}")?;
         writeln!(
             out,
             "good once, for {} minutes",
@@ -324,22 +326,6 @@ pub(crate) fn devices_path(instance: &uniji_config::Instance) -> Result<PathBuf>
     let dir = instance.data_dir();
     uniji_config::create_private_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir.join(uniji_server::devices::DEVICES_FILE))
-}
-
-/// The `wss://` address the daemon's tunnel answers at, for `uniji pair` with no address.
-///
-/// # Errors
-///
-/// When the daemon has not brought the tunnel up yet, or the file cannot be read.
-pub fn tunnel_address(address_file: &Path) -> Result<String> {
-    match written_tunnel_address(address_file)? {
-        Some(address) => Ok(address),
-        None if address_file.exists() => bail!("{} is empty", address_file.display()),
-        None => bail!(
-            "the daemon has not brought its tunnel up yet; is it running with `opentunnel.on` set? \
-             Its log says why"
-        ),
-    }
 }
 
 /// The tunnel's address, or `None` while the daemon has not written one. Only a missing or

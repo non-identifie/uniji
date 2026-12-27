@@ -1,0 +1,3 @@
+{"kind":"header","version":2,"sessionId":"stub:1:moved","title":"Session 1","titleN":1,"adapter":"stub","generation":1,"createdAt":5,"acpSessionId":"moved","cwd":"/w","repo":"r","parent":"stub:1:starter","origin":{"sessionId":"stub:1:starter","kind":"started"}}
+{"kind":"moved","parent":null}
+{"kind":"moved","parent":"stub:1:above"}

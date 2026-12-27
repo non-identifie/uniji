@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use uniji_daemon::ipc::handle_request;
-use uniji_daemon::relay_callers;
+use uniji_daemon::session_home;
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{
     Altered, NewSessionLog, boot_restored, fixture_git, harness_at, logging_stub_runner,
@@ -352,7 +352,7 @@ async fn relayed_sharer(session: &Session, cwd: &Path) -> (Arc<SharedState>, Str
 /// Waits until `holds` of how many unarchived rows the live relayed servers list.
 async fn until_listed(session: &Session, holds: impl Fn(usize) -> bool) {
     let open = || {
-        relay_callers::listed(&session.state)
+        session_home::listed(&session.state)
             .iter()
             .filter(|row| row.uniji.archived_at.is_none())
             .count()
@@ -432,7 +432,7 @@ async fn a_relayed_server_that_listed_in_part_keeps_the_tree() {
         &session.tmp.path().join("relay-tokens.json"),
         Altered::ListedInPart,
     );
-    let server = relay_callers::server_of(&session.state, &sharer).await;
+    let server = session_home::server_of(&session.state, &sharer).await;
     assert_eq!(server.expect("it listed"), None, "the part leaves it out");
 
     archive(&session.state, &session.id).await;

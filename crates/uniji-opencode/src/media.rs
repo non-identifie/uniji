@@ -2,26 +2,26 @@
 //! The `OpenCode` backend page § Media
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uniji_protocol::envelope::{RpcError, TooLarge, TooLargeOf};
 use uniji_protocol::prompt::{ContentBlock, upload_id};
 use uniji_server::held::Uploads;
+use uniji_server::prompt_text::text_with_links;
 use uniji_server::upload::{decoded_size, extension_for};
 
 /// What `OpenCode` takes in one file (`MAX_ATTACHMENT_BYTES`, `packages/core/src/session/prompt.ts`).
 pub(crate) const MAX_FILE: u64 = 20 * 1024 * 1024;
 
-/// The uploads this translator holds, shared by every session it follows.
-#[derive(Clone, Default)]
-pub(crate) struct Held(Arc<Mutex<Uploads>>);
-
-impl Held {
-    pub(crate) fn lock(&self) -> MutexGuard<'_, Uploads> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
+pub(crate) fn command_arguments(args: &str, prompt: &[ContentBlock]) -> String {
+    let typed = (!args.is_empty()).then(|| ContentBlock::from(args.to_string()));
+    let links = prompt
+        .iter()
+        .filter(|block| matches!(block, ContentBlock::ResourceLink(_)));
+    let parts: Vec<ContentBlock> = typed.into_iter().chain(links.cloned()).collect();
+    text_with_links(&parts)
 }
 
 /// A file as a `data:` URI, which `OpenCode`'s prompt route takes for any type and sniffs the type of.
@@ -68,6 +68,8 @@ enum Kept {
 
 /// What a prompt sends as `files`, and what its transcript entry links once `OpenCode` took it.
 pub(crate) struct Outgoing {
+    /// The prompt's text, its links as lines of it: an upload's goes in `files`.
+    pub text: String,
     pub files: Vec<Value>,
     kept: Vec<Kept>,
 }
@@ -75,11 +77,11 @@ pub(crate) struct Outgoing {
 impl Outgoing {
     /// Refuses a file over the limit and an upload no longer held, before anything is sent.
     pub(crate) fn of(
-        held: &Held,
+        held: &Uploads,
         session_id: &str,
         prompt: &[ContentBlock],
     ) -> Result<Self, RpcError> {
-        let uploads = held.lock();
+        let uploads = held.prompt_files(session_id, prompt)?;
         let mut files = Vec::new();
         let mut kept: Vec<Kept> = Vec::new();
         for item in prompt {
@@ -99,11 +101,11 @@ impl Outgoing {
                     let Some(id) = upload_id(&link.uri) else {
                         continue;
                     };
-                    let held = uploads
-                        .unsent(session_id, id)
-                        .ok_or_else(|| RpcError::upload_gone(&link.name))?;
+                    let Some(file) = uploads.get(id) else {
+                        continue;
+                    };
                     files.push(json!({
-                        "uri": data_uri(&held.mime_type, &held.base64),
+                        "uri": data_uri(&file.mime_type, &file.base64),
                         "name": link.name,
                     }));
                     if !kept
@@ -119,31 +121,34 @@ impl Outgoing {
                 _ => {}
             }
         }
-        Ok(Self { files, kept })
+        Ok(Self {
+            text: text_with_links(prompt),
+            files,
+            kept,
+        })
     }
 
     /// Holds what was sent for `_sh.uniji/file/fetch`, as sent, and returns the links the transcript shows.
-    pub(crate) fn recorded(self, held: &Held, session_id: &str) -> Vec<ContentBlock> {
-        let mut uploads = held.lock();
+    pub(crate) fn recorded(self, held: &Uploads, session_id: &str) -> Vec<ContentBlock> {
         self.kept
             .into_iter()
             .filter_map(|kept| match kept {
                 Kept::Upload { id, link } => {
-                    uploads.sent(std::slice::from_ref(&id));
+                    held.sent(std::slice::from_ref(&id));
                     Some(*link)
                 }
                 Kept::Inline {
                     name,
                     mime_type,
                     base64,
-                } => keep(&mut uploads, session_id, &name, &mime_type, base64),
+                } => keep(held, session_id, &name, &mime_type, base64),
             })
             .collect()
     }
 }
 
 fn keep<T: DeserializeOwned>(
-    uploads: &mut Uploads,
+    uploads: &Uploads,
     session_id: &str,
     name: &str,
     mime_type: &str,
@@ -155,12 +160,12 @@ fn keep<T: DeserializeOwned>(
 /// The media `OpenCode` stored, held once however often its message is read again.
 #[derive(Default)]
 pub(crate) struct Linked {
-    held: Held,
+    held: Arc<Uploads>,
     linked: HashMap<String, Value>,
 }
 
 impl Linked {
-    pub(crate) fn new(held: Held) -> Self {
+    pub(crate) fn new(held: Arc<Uploads>) -> Self {
         Self {
             held,
             linked: HashMap::new(),
@@ -182,13 +187,8 @@ impl Linked {
             || format!("file.{}", extension_for(mime_type)),
             ToString::to_string,
         );
-        let link: ContentBlock = keep(
-            &mut self.held.lock(),
-            session_id,
-            &name,
-            mime_type,
-            base64.to_string(),
-        )?;
+        let link: ContentBlock =
+            keep(&self.held, session_id, &name, mime_type, base64.to_string())?;
         let link = serde_json::to_value(link).ok()?;
         self.linked.insert(key, link.clone());
         Some(link)

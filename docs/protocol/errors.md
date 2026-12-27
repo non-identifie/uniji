@@ -162,7 +162,7 @@ under `-32600` are for a developer:
 | `-32602` | `nothingToName` | | The session has no message to generate a title from | `session/set_title` |
 | `-32602` | `sessionAsleep` | | No agent is bound to the session, and the request needs one | `session/set_title` |
 | `-32602` | `sessionReadOnly` | `detail?` | The agent will not let this connection drive the session | `session/prompt` |
-| `-32602` | `sessionArchived` | | The session is archived, and takes no such change until it is resumed | `_sh.uniji/session/set_mark` |
+| `-32602` | `sessionArchived` | | The session is archived, and takes no such change until it is resumed | `_sh.uniji/session/set_mark`, `_sh.uniji/session/set_parent` |
 | `-32602` | `tooManyBindings` | `limit` | The server holds as many push bindings as it takes | `_sh.uniji/push/register` |
 | `-32602` | `accessRevoked` | | The access the connection was admitted with has been revoked since | `_sh.uniji/push/register` |
 
@@ -199,6 +199,7 @@ of params that decode:
 | `_sh.uniji/file/fetch` | A `uri` outside the schemes the server issues; a file over `maxSize`; a `preview` of a file the server cannot draw a still of |
 | `session/set_title` | A title empty after trimming, or longer than 200 characters; no `title`, on a server that generates none; [a title that could not be generated](./session-setup.md#asking-for-a-title) |
 | `_sh.uniji/session/set_mark` | A mark the server does not know or does not serve; an archived session (`sessionArchived`) |
+| `_sh.uniji/session/set_parent` | A `parent` the server does not list, that is the session itself or under it, or that is a sub-agent; a sub-agent as the session; either one archived (`sessionArchived`) ([session-setup.md](./session-setup.md#moving-a-session)) |
 | `_sh.uniji/permission/respond` | An `optionId` the agent did not offer for that permission; an outcome other than `selected` or `cancelled`; `cancelled` on a server whose agent takes only an offered option ([permissions.md](./permissions.md#cancelling)) |
 | `_sh.uniji/elicitation/respond` | A response that does not fit the form (`answerRefused`); a required field left out, where the server checks it (`answerRequired`); a response the agent refused (`answerRefused`) |
 | `session/set_config_option` | Beyond [ACP's own](https://agentclientprotocol.com/protocol/v2/error#invalid-parameters): a value not of `type` `id` for the synthesised legacy `mode` option; a refusal by the agent, carrying its message ([session-config-options.md](./session-config-options.md)) |

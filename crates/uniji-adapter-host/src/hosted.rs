@@ -431,10 +431,7 @@ mod tests {
     /// A process that outlives a TERM, reparented away so its end is reaped at once.
     fn stubborn_process() -> u32 {
         let output = std::process::Command::new("sh")
-            .args([
-                "-c",
-                r#"(trap "" TERM; exec sleep 30) >/dev/null 2>&1 & echo $!"#,
-            ])
+            .args(["-c", r#"trap "" TERM; sleep 30 >/dev/null 2>&1 & echo $!"#])
             .output()
             .expect("sh runs");
         String::from_utf8_lossy(&output.stdout)

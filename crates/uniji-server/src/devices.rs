@@ -20,6 +20,8 @@ pub const DEVICES_FILE: &str = "devices.json";
 const LOCK_FILE: &str = "devices.lock";
 /// How long a minted pairing code stays redeemable.
 pub const CODE_LIFETIME: Duration = Duration::from_secs(300);
+/// How long an expired code is still told from an unknown one.
+const EXPIRED_CODE_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 /// Crockford's base32, so a code read aloud or typed has no 0/O or 1/I/L to confuse.
 pub(crate) const CODE_ALPHABET: &str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const CODE_LEN: usize = 10;
@@ -87,6 +89,8 @@ struct Contents {
     devices: Vec<Device>,
     #[serde(default)]
     codes: Vec<PendingCode>,
+    #[serde(default)]
+    expired: Vec<ExpiredCode>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -95,12 +99,20 @@ struct PendingCode {
     expires_at: u64,
 }
 
+#[derive(Serialize, Deserialize)]
+struct ExpiredCode {
+    code_hash: String,
+    expired_at: u64,
+}
+
 /// What a pairing trade answers.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Redemption {
     Token(String),
-    /// The code is unknown, used or expired.
+    /// The code is unknown or used, or expired longer ago than [`EXPIRED_CODE_KEPT`].
     Refused,
+    /// The code went unused past its [`CODE_LIFETIME`]; counted as a refusal.
+    Expired,
     /// Too many codes were refused lately, from this source or from all of them; this
     /// one was not read.
     Throttled,
@@ -223,7 +235,7 @@ impl DeviceStore {
     pub fn mint_code(&self) -> Result<String> {
         let code = mint_code()?;
         self.update(|contents, now| {
-            prune(contents, now);
+            retire_expired(contents, now);
             contents.codes.push(PendingCode {
                 code: code.clone(),
                 expires_at: now + CODE_LIFETIME.as_secs(),
@@ -247,12 +259,12 @@ impl DeviceStore {
     ) -> Result<Option<String>> {
         Ok(match self.trade(code, name, replacing, source)? {
             Redemption::Token(token) => Some(token),
-            Redemption::Refused | Redemption::Throttled => None,
+            Redemption::Refused | Redemption::Expired | Redemption::Throttled => None,
         })
     }
 
     /// A `replacing` token that names a device re-keys that device instead of
-    /// adding one. A refused code leaves the file unwritten and counts toward
+    /// adding one. A refused or expired code leaves the file unwritten and counts toward
     /// `source`'s [`PAIR_FAILURE_LIMIT`] and the [`PAIR_FAILURE_TOTAL`]; the counts are
     /// read and written under the file lock, so concurrent trades cannot slip past them.
     pub(crate) fn trade(
@@ -269,11 +281,15 @@ impl DeviceStore {
         if self.refusals().throttled(source, (self.clock)()) {
             return Ok(Redemption::Throttled);
         }
+        let mut refusal = Redemption::Refused;
         let redeemed = self.change_if(|contents, now| {
-            prune(contents, now);
+            retire_expired(contents, now);
             let Some(index) = contents.codes.iter().position(|pending| {
                 constant_time_eq(pending.code.as_bytes(), presented.as_bytes())
             }) else {
+                if has_expired(contents, &presented) {
+                    refusal = Redemption::Expired;
+                }
                 return Ok(None);
             };
             contents.codes.swap_remove(index);
@@ -293,7 +309,7 @@ impl DeviceStore {
         Ok(redeemed.map_or_else(
             || {
                 self.refusals().refuse(source, (self.clock)());
-                Redemption::Refused
+                refusal
             },
             Redemption::Token,
         ))
@@ -487,7 +503,16 @@ fn find_token(devices: &[Device], token: &str) -> Option<usize> {
         .position(|device| constant_time_eq(device.token_hash.as_bytes(), presented.as_bytes()))
 }
 
-/// A token is 256 random bits, so a fast hash leaves nothing to brute-force.
+fn has_expired(contents: &Contents, code: &str) -> bool {
+    let presented = hash_token(code);
+    contents
+        .expired
+        .iter()
+        .any(|expired| constant_time_eq(expired.code_hash.as_bytes(), presented.as_bytes()))
+}
+
+/// A token is 256 random bits, so a fast hash leaves nothing to brute-force; an expired code,
+/// which is shorter, opens nothing.
 fn hash_token(token: &str) -> String {
     data_encoding::HEXLOWER.encode(&Sha256::digest(token.as_bytes()))
 }
@@ -499,8 +524,21 @@ fn forget_before(refused: &mut VecDeque<u64>, now: u64) {
     }
 }
 
-fn prune(contents: &mut Contents, now: u64) {
-    contents.codes.retain(|pending| now < pending.expires_at);
+/// Moves each expired code to its hash, and forgets the hashes past [`EXPIRED_CODE_KEPT`].
+fn retire_expired(contents: &mut Contents, now: u64) {
+    let (pending, expired): (Vec<_>, Vec<_>) = std::mem::take(&mut contents.codes)
+        .into_iter()
+        .partition(|code| now < code.expires_at);
+    contents.codes = pending;
+    contents
+        .expired
+        .extend(expired.into_iter().map(|code| ExpiredCode {
+            code_hash: hash_token(&code.code),
+            expired_at: code.expires_at,
+        }));
+    contents
+        .expired
+        .retain(|code| now < code.expired_at.saturating_add(EXPIRED_CODE_KEPT.as_secs()));
 }
 
 fn device_name(name: &str) -> String {
@@ -619,6 +657,67 @@ mod tests {
                 .expect("reads")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn an_expired_code_reads_as_expired_and_a_wrong_one_as_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = Arc::new(AtomicU64::new(1_000));
+        let store = clocked(store_at(&dir), &now);
+        let code = store.mint_code().expect("mints");
+        let trade = || store.trade(&code, "a", None, HERE).expect("reads");
+        let expiry = 1_000 + CODE_LIFETIME.as_secs();
+        now.store(expiry, Ordering::SeqCst);
+        assert_eq!(trade(), Redemption::Expired);
+        assert_eq!(refuse(&store, HERE), Redemption::Refused);
+
+        store.mint_code().expect("mints");
+        assert_eq!(trade(), Redemption::Expired, "after another mint");
+
+        now.store(expiry + EXPIRED_CODE_KEPT.as_secs() - 1, Ordering::SeqCst);
+        assert_eq!(trade(), Redemption::Expired, "until it is forgotten");
+        now.store(expiry + EXPIRED_CODE_KEPT.as_secs(), Ordering::SeqCst);
+        assert_eq!(trade(), Redemption::Refused, "once forgotten");
+    }
+
+    #[test]
+    fn a_used_code_reads_as_refused_after_its_lifetime() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = Arc::new(AtomicU64::new(1_000));
+        let store = clocked(store_at(&dir), &now);
+        let code = store.mint_code().expect("mints");
+        let trade = || store.trade(&code, "a", None, HERE).expect("reads");
+        assert!(matches!(trade(), Redemption::Token(_)));
+        now.store(1_000 + CODE_LIFETIME.as_secs(), Ordering::SeqCst);
+        assert_eq!(trade(), Redemption::Refused);
+    }
+
+    #[test]
+    fn expired_codes_count_against_their_sources_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = Arc::new(AtomicU64::new(1_000));
+        let store = clocked(store_at(&dir), &now);
+        let code = store.mint_code().expect("mints");
+        now.store(1_000 + CODE_LIFETIME.as_secs(), Ordering::SeqCst);
+        let trade = |source| store.trade(&code, "a", None, source).expect("reads");
+        for _ in 0..PAIR_FAILURE_LIMIT {
+            assert_eq!(trade(peer(1)), Redemption::Expired);
+        }
+        assert_eq!(trade(peer(1)), Redemption::Throttled);
+        assert_eq!(trade(peer(2)), Redemption::Expired);
+    }
+
+    #[test]
+    fn an_expired_code_is_kept_only_as_a_hash() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = Arc::new(AtomicU64::new(1_000));
+        let store = clocked(store_at(&dir), &now);
+        let code = store.mint_code().expect("mints");
+        now.store(1_000 + CODE_LIFETIME.as_secs(), Ordering::SeqCst);
+        store.mint_code().expect("mints");
+        let written = std::fs::read_to_string(store.path()).expect("reads");
+        assert!(!written.contains(&code), "{written}");
+        assert!(written.contains(&hash_token(&code)), "{written}");
     }
 
     #[test]

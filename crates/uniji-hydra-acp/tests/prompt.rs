@@ -976,3 +976,24 @@ async fn a_prompt_naming_an_unlisted_sender_is_refused_unsent() {
     assert_eq!(refused.code, error_code::INVALID_PARAMS);
     assert_eq!(hydra.prompts(), Vec::<serde_json::Value>::new());
 }
+
+#[tokio::test]
+async fn a_resume_sends_the_reading_before_it_answers() {
+    let (hydra, hub) = connected().await;
+    hydra.record(
+        SESSION,
+        json!({"sessionUpdate": "usage_update", "used": 10, "size": 100}),
+    );
+    open(&hub).await;
+    let mut client = uniji_server::testing::ServedClient::greeted(hub).await;
+
+    client.resume(SESSION).await;
+
+    let before_the_answer = client.take_passed_over();
+    assert!(
+        before_the_answer
+            .iter()
+            .any(|frame| frame["params"]["update"]["sessionUpdate"] == "usage_update"),
+        "{before_the_answer:?}"
+    );
+}

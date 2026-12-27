@@ -27,11 +27,25 @@ impl Shell {
         }
     }
 
-    /// Takes the answer to a row's action: a refusal is said under the list's
-    /// header, after `not_done`.
-    pub fn acted(&mut self, not_done: &str, answer: Result<(), String>) {
-        if let Err(reason) = answer {
-            self.list_said = Some(format!("{not_done}: {reason}"));
+    /// Takes the answer to a row's action on `session`: a refusal is said after
+    /// `not_done`, under the list's header, or over the draft where `session` is
+    /// open with no list drawn. Any answer clears the last one over its draft.
+    pub fn acted(&mut self, session: &SessionKey, not_done: &str, answer: Result<(), String>) {
+        if let Some(draft) = self.drafts.get_mut(session) {
+            draft.said.take_if(|said| said.words.starts_with(not_done));
+        }
+        let Err(reason) = answer else {
+            return;
+        };
+        let words = format!("{not_done}: {reason}");
+        if self.open().is_some_and(|open| open.key == *session) && !self.list_drawn() {
+            self.list_said.take_if(|said| said.starts_with(not_done));
+            self.drafts.entry(session.clone()).or_default().said = Some(Said {
+                words,
+                failed: true,
+            });
+        } else {
+            self.list_said = Some(words);
         }
     }
 

@@ -13,18 +13,23 @@ use uniji_client::backends::{Connectors, Declared};
 use uniji_client::hub::Relays;
 use uniji_client::{ChannelLink, Link};
 use uniji_config::{BackendKind, Credential};
-use uniji_daemon::ipc::handle_request;
+use uniji_daemon::ipc::{handle_daemon_request, handle_request};
 use uniji_daemon::push::{Timings, follow_relays};
 use uniji_daemon::state::{SharedState, TurnControl};
 use uniji_daemon::testing::{Gate, brief_stub_runner, harness_pushing};
 use uniji_daemon::transport::{ByteLines, ByteSink};
+use uniji_protocol::daemon::{DaemonRequest, NeedsUserRequest};
 use uniji_protocol::meta::key;
 use uniji_protocol::{
+    method,
     prompt::{PromptRequest, PromptRequestExt},
     push::{PushEvent, PushRegisterRequest},
     request::ClientRequest,
     session::{NewSessionRequest, NewSessionResponse, SessionId},
 };
+
+use crate::hub::Client;
+use crate::relayed_tools::bound;
 
 /// Generous, since only a failure waits it out and the gate runs under load.
 const SOON: Duration = Duration::from_secs(30);
@@ -76,16 +81,28 @@ impl Server {
 
     /// Runs one turn on a new session, held open until the hub's watch link has read it.
     async fn turn(&self) -> SessionId {
+        let session = self.session().await;
+        self.starts_a_turn(&session).await;
+        tokio::time::sleep(SEEN).await;
+        self.turn.open();
+        self.until(&session, false).await;
+        session
+    }
+
+    async fn session(&self) -> SessionId {
         let created = handle_request(
             ClientRequest::NewSession(NewSessionRequest::default()),
             &self.state,
         )
         .await
         .expect("the adapter starts");
-        let session = serde_json::from_value::<NewSessionResponse>(created)
+        serde_json::from_value::<NewSessionResponse>(created)
             .expect("decodes")
             .session_id
-            .to_string();
+            .to_string()
+    }
+
+    async fn starts_a_turn(&self, session: &SessionId) {
         let prompting = Arc::clone(&self.state);
         let prompted = session.clone();
         tokio::spawn(async move {
@@ -95,11 +112,14 @@ impl Server {
             )
             .await;
         });
-        self.until(&session, true).await;
-        tokio::time::sleep(SEEN).await;
+        self.until(session, true).await;
+    }
+
+    /// Ends the running turn on `session`, holding the next one.
+    async fn ends_its_turn(&self, session: &SessionId) {
         self.turn.open();
-        self.until(&session, false).await;
-        session
+        self.until(session, false).await;
+        self.turn.close();
     }
 
     async fn until(&self, session: &str, running: bool) {
@@ -339,4 +359,120 @@ async fn a_relayed_daemon_and_a_server_with_a_push_companion_push_themselves() {
         ["finished"],
         "only the translator's turn, the last, pushes"
     );
+}
+
+const REASON: &str = "Pull request ready to merge";
+
+/// The agent of `session` asks for a person during its turn, which then ends; answers the call.
+async fn asks_in_a_turn(hub: &Arc<SharedState>, server: &Server, session: &SessionId) -> Value {
+    let request = NeedsUserRequest {
+        token: bound(hub, session),
+        reason: REASON.to_string(),
+        details: None,
+    };
+    let answer = handle_daemon_request(DaemonRequest::NeedsUser(request), hub)
+        .await
+        .expect("asked");
+    server.ends_its_turn(session).await;
+    answer
+}
+
+#[tokio::test]
+async fn a_relayed_sessions_request_pushes_once_unless_its_server_pushes_itself() {
+    let service = PushService::start().await;
+    let (hub, _dir) = hub(&service).await;
+    let companion = Server::start("companion");
+    let translator = Server::start("translator");
+    relay(
+        &hub,
+        &[
+            ("companion", &companion, Greeting::Companion),
+            ("translator", &translator, Greeting::Translator),
+        ],
+    );
+
+    for server in [&companion, &translator] {
+        let session = server.session().await;
+        server.starts_a_turn(&session).await;
+        asks_in_a_turn(&hub, server, &session).await;
+    }
+    service.until_pushed(1).await;
+    tokio::time::sleep(NEVER).await;
+
+    assert_eq!(service.events(), ["needsUser"], "the translator's alone");
+}
+
+#[tokio::test]
+async fn a_relayed_reason_repeated_pushes_nothing_once_dismissed_and_again_once_a_person_wrote() {
+    let service = PushService::start().await;
+    let (hub, _dir) = hub(&service).await;
+    let translator = Server::start("translator");
+    relay(&hub, &[("translator", &translator, Greeting::Translator)]);
+    let session = translator.session().await;
+    translator.starts_a_turn(&session).await;
+    asks_in_a_turn(&hub, &translator, &session).await;
+    service.until_pushed(1).await;
+    let mut person = Client::to(&hub).await;
+    let resumed = json!({"sessionId": session});
+    person.call(method::RESUME, resumed).await;
+    let dismissal = json!({"sessionId": session, "reason": REASON});
+    person.call(method::DISMISS_ATTENTION, dismissal).await;
+
+    translator.starts_a_turn(&session).await;
+    let answer = asks_in_a_turn(&hub, &translator, &session).await;
+    assert_eq!(answer, json!({"dismissed": true}));
+    tokio::time::sleep(NEVER).await;
+    assert_eq!(service.events(), ["needsUser"], "not even a finish");
+
+    let prompt = PromptRequest::text(session.clone(), "go on".to_string());
+    let prompt = serde_json::to_value(prompt).expect("encodes");
+    let asked = person.ask(method::PROMPT, prompt).await;
+    translator.until(&session, true).await;
+    person.answer(asked).await;
+    let answer = asks_in_a_turn(&hub, &translator, &session).await;
+    assert_eq!(answer, json!({}));
+    service.until_pushed(2).await;
+    assert_eq!(service.events(), ["needsUser", "needsUser"]);
+}
+
+#[tokio::test]
+async fn a_turn_queued_behind_a_relayed_request_pushes_its_own_end_and_no_request() {
+    let service = PushService::start().await;
+    let (hub, _dir) = hub(&service).await;
+    let translator = Server::start("translator");
+    relay(&hub, &[("translator", &translator, Greeting::Translator)]);
+    let session = translator.session().await;
+    translator.starts_a_turn(&session).await;
+    let queued = tokio::spawn({
+        let server = Arc::clone(&translator.state);
+        let prompt = PromptRequest::text(session.clone(), "and the docs".to_string());
+        async move { handle_request(ClientRequest::Prompt(prompt), &server).await }
+    });
+    tokio::time::timeout(SOON, async {
+        while translator.state.sessions.lock().await[&session]
+            .turn
+            .as_ref()
+            .map(TurnControl::accepted_turns)
+            != Some(2)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the prompt waits behind the turn");
+    let request = NeedsUserRequest {
+        token: bound(&hub, &session),
+        reason: REASON.to_string(),
+        details: None,
+    };
+    handle_daemon_request(DaemonRequest::NeedsUser(request), &hub)
+        .await
+        .expect("asked");
+
+    translator.turn.open();
+    queued.await.expect("joins").expect("accepted");
+    service.until_pushed(1).await;
+    tokio::time::sleep(NEVER).await;
+
+    assert_eq!(service.events(), ["finished"]);
 }

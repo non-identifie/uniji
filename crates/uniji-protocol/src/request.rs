@@ -18,7 +18,7 @@ use crate::session::{
     ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, DisarmArchiveRequest,
     DismissAttentionRequest, ForkSessionRequest, GenerateTitleRequest, ListSessionsRequest,
     MarkReadRequest, NewSessionRequest, OpenSessionRequest, PageRequest, ResumeSessionRequest,
-    RewindRequest, RewindSessionRequest, SetMarkRequest, SetSessionTitleRequest,
+    RewindRequest, RewindSessionRequest, SetMarkRequest, SetParentRequest, SetSessionTitleRequest,
     UnarchiveSessionRequest,
 };
 use crate::session_options::{SessionOptionsRequest, SetSessionConfigOptionRequest};
@@ -69,8 +69,10 @@ pub enum ClientRequest {
     Unarchive(UnarchiveSessionRequest),
     /// Clears a session's unread mark on every client.
     MarkRead(MarkReadRequest),
-    /// Pins, parks or unmarks a session on every client.
+    /// Pins, sets aside or unmarks a session on every client.
     SetMark(SetMarkRequest),
+    /// Moves a session under another one, or to the top level.
+    SetParent(SetParentRequest),
     /// Puts aside what an agent asked of a person, on every client.
     DismissAttention(DismissAttentionRequest),
     /// Keeps a session armed to archive when its turn ends.
@@ -129,6 +131,7 @@ impl ClientRequest {
             Self::Unarchive(_) => method::UNARCHIVE,
             Self::MarkRead(_) => method::MARK_READ,
             Self::SetMark(_) => method::SET_MARK,
+            Self::SetParent(_) => method::SET_PARENT,
             Self::DismissAttention(_) => method::DISMISS_ATTENTION,
             Self::DisarmArchive(_) => method::DISARM_ARCHIVE,
             Self::PushRegister(_) => method::PUSH_REGISTER,
@@ -174,6 +177,7 @@ impl ClientRequest {
             Self::Unarchive(params) => serde_json::to_value(params),
             Self::MarkRead(params) => serde_json::to_value(params),
             Self::SetMark(params) => serde_json::to_value(params),
+            Self::SetParent(params) => serde_json::to_value(params),
             Self::DismissAttention(params) => serde_json::to_value(params),
             Self::DisarmArchive(params) => serde_json::to_value(params),
             Self::PushRegister(params) => serde_json::to_value(params),
@@ -392,13 +396,13 @@ mod tests {
     fn setting_a_mark_names_the_session_and_the_mark() {
         let request = ClientRequest::SetMark(SetMarkRequest {
             session_id: "s".to_string(),
-            mark: crate::session::SessionMark::Parked,
+            mark: crate::session::SessionMark::SetAside,
         });
 
         assert_eq!(request.method(), "_sh.uniji/session/set_mark");
         assert_eq!(
             request.params().expect("serializes"),
-            json!({"sessionId": "s", "mark": "parked"})
+            json!({"sessionId": "s", "mark": "set_aside"})
         );
         assert_eq!(
             serde_json::to_value(SetMarkResponse::default()).expect("serializes"),

@@ -11,7 +11,7 @@ use uniji_protocol::sequence::Seq;
 use uniji_protocol::session::{
     Checkout, ListSessionsRequest, ListSessionsRequestExt, ListSessionsResponse,
     SessionChangedNotification, SessionDeletedNotification, SessionInfo, SessionInfoMeta,
-    SessionState, SettingReading, SettingValue, WorktreeKind,
+    SessionOrigin, SessionState, SettingReading, SettingValue, WorktreeKind,
 };
 use uniji_protocol::session_options::{
     SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
@@ -514,7 +514,7 @@ fn row_summary(row: &Value) -> Option<SessionInfo> {
     let text = |key: &str| row.get(key).and_then(Value::as_str);
     let updated_at = text("updatedAt");
     let last_activity_at = updated_at.and_then(millis);
-    Some(uniji_server::grants::bound_only(SessionInfo {
+    let row = uniji_server::grants::bound_only(SessionInfo {
         id: text("sessionId")?.to_string(),
         title: text("title").unwrap_or_default().to_string(),
         cwd: text("cwd").map(PathBuf::from),
@@ -554,10 +554,13 @@ fn row_summary(row: &Value) -> Option<SessionInfo> {
             pending_archive: None,
             unattended: false,
             parent: None,
+            origin: None,
             subagent: false,
         },
         extensions: serde_json::Map::new(),
-    }))
+    });
+    let source = text("forkedFromSessionId").map(SessionOrigin::forked);
+    Some(uniji_server::origin::starts_under(row, source))
 }
 
 /// hydra has no verb to hand a workspace back, so an archived session's tree is reported

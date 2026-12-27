@@ -43,7 +43,7 @@ empty ([The entry screen](#the-entry-screen)).
 - **A root exposes everything under it, dotfiles included.** Every connection the
   server admits can list every name below a root, and on a server whose
   `sh.uniji/fetch` has [`paths`](./files.md#reading-a-file-in-a-browsable-root) can
-  read every text file there: a `.env`, an `.ssh` directory's configuration, a
+  read every text file and image there: a `.env`, an `.ssh` directory's configuration, a
   repository's `.git/config`. Neither method hides one, so an operator declares
   roots that hold nothing the connections must not read. A server MAY keep its
   own data out of them.

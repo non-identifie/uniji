@@ -6,6 +6,7 @@
 //! to a `uniji` backend is [`crate::WebSocketLink`], and a translator started
 //! as a child process is [`ChildLink`].
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -196,7 +197,7 @@ impl Link for UnixLink {
     fn split(self: Box<Self>) -> (Box<dyn LineSink>, Box<dyn LineSource>) {
         let (read_half, write_half) = self.stream.into_split();
         (
-            Box::new(StreamSink(write_half)),
+            Box::new(StreamSink::new(write_half)),
             Box::new(StreamSource(BufReader::new(read_half).lines())),
         )
     }
@@ -279,7 +280,7 @@ fn held(last_error: &Mutex<Option<String>>) -> Option<String> {
 impl Link for ChildLink {
     fn split(self: Box<Self>) -> (Box<dyn LineSink>, Box<dyn LineSource>) {
         (
-            Box::new(StreamSink(self.stdin)),
+            Box::new(StreamSink::new(self.stdin)),
             Box::new(ChildSource {
                 lines: StreamSource(BufReader::new(self.stdout).lines()),
                 child: self.child,
@@ -349,16 +350,28 @@ impl LineSource for ChildSource {
 }
 
 #[derive(Debug)]
-struct StreamSink<W>(W);
+struct StreamSink<W> {
+    writer: W,
+    /// What is left to write of the lines sent, so one dropped half-written is finished first.
+    unwritten: VecDeque<u8>,
+}
+
+impl<W> StreamSink<W> {
+    fn new(writer: W) -> Self {
+        Self {
+            writer,
+            unwritten: VecDeque::new(),
+        }
+    }
+}
 
 impl<W: AsyncWrite + Unpin + Send + fmt::Debug> LineSink for StreamSink<W> {
     fn send_line<'a>(&'a mut self, line: &'a str) -> Sending<'a> {
         Box::pin(async move {
-            let mut framed = String::with_capacity(line.len() + 1);
-            framed.push_str(line);
-            framed.push('\n');
-            self.0.write_all(framed.as_bytes()).await?;
-            self.0.flush().await
+            self.unwritten.extend(line.as_bytes());
+            self.unwritten.push_back(b'\n');
+            self.writer.write_all_buf(&mut self.unwritten).await?;
+            self.writer.flush().await
         })
     }
 }
@@ -387,6 +400,27 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_line_dropped_half_written_does_not_cut_into_the_next() {
+        let (ours, theirs) = tokio::io::duplex(4);
+        let mut sink = StreamSink::new(ours);
+        let write = tokio::time::timeout(Duration::from_millis(20), sink.send_line("dropped"));
+        write.await.expect_err("the pipe is full");
+
+        let reading = tokio::spawn(async move {
+            let mut lines = BufReader::new(theirs).lines();
+            [lines.next_line().await, lines.next_line().await].map(|line| line.unwrap())
+        });
+        sink.send_line("next").await.expect("written");
+        drop(sink);
+
+        let read = reading.await.unwrap();
+        assert_eq!(
+            read,
+            [Some("dropped".to_string()), Some("next".to_string())]
+        );
+    }
 
     fn sh(script: &str) -> tokio::process::Command {
         let mut command = tokio::process::Command::new("sh");

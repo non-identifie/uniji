@@ -64,6 +64,7 @@ use uniji_server::upload;
 use uniji_protocol::account::AccountListResponse;
 
 use crate::accounts;
+use crate::file_links::Lookup;
 use crate::fold::{self, CANCELLED, END_TURN, Echo, Emitted, Transcript, millis};
 use crate::held::HeldFiles;
 use crate::kept::{Kept, KeptImage, SentImage};
@@ -89,6 +90,8 @@ const HEADLINE_TAIL: u64 = 20;
 #[derive(Default)]
 struct Inner {
     agents: HashMap<String, AgentSnapshot>,
+    /// Whether the last read of Paseo's list reached its last page.
+    whole: bool,
     /// When a message Paseo accepted was sent, until a turn end folds or a
     /// newer snapshot reads idle: the snapshot's status can lag the reply.
     turns_sent: HashMap<String, u64>,
@@ -448,6 +451,11 @@ fn too_large(limit: u64, reads: &str, size: Option<u64>, message: String) -> Rpc
     )
 }
 
+fn over_limit(uri: &str, size: u64, limit: u64, reads: &str) -> RpcError {
+    let message = format!("{uri} is {size} bytes, over the {limit} {reads}");
+    too_large(limit, reads, Some(size), message)
+}
+
 fn value<T: serde::Serialize>(result: &T) -> Reply {
     serde_json::to_value(result).map_err(|error| RpcError::internal_error(error.to_string()))
 }
@@ -503,6 +511,24 @@ async fn recorded(events: &mut broadcast::Receiver<Emitted>, session_id: &str, m
             Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
             Err(broadcast::error::RecvError::Closed) => return,
         }
+    }
+}
+
+/// Where Paseo's links go: the agent's fold, and the store a restart reads.
+struct Folded<'h> {
+    hub: &'h Hub,
+    agent_id: &'h str,
+}
+
+impl file_links::Gains for Folded<'_> {
+    async fn gain(&self, linked: Vec<file_links::Linked>) {
+        let mut inner = self.hub.inner.lock().await;
+        let Some(transcript) = inner.transcripts.get_mut(self.agent_id) else {
+            return;
+        };
+        let out = transcript.link(&linked, now());
+        inner.kept.keep_links(self.agent_id, &linked);
+        self.hub.send(out);
     }
 }
 
@@ -647,6 +673,7 @@ impl Hub {
             drop(inner);
             cursor = pager.follow(more, next);
             if cursor.is_none() {
+                self.inner.lock().await.whole = !pager.cut_short;
                 return Ok((due, unresolved));
             }
         }
@@ -2239,24 +2266,18 @@ impl Hub {
 
     pub(crate) async fn list_sessions(&self, params: ListSessionsRequest) -> Reply {
         uniji_server::check_list_sessions(&params)?;
-        // Read before the rows: `listed` is set only after the last page is upserted.
-        let listed = self.listed.borrow().is_some();
-        let whole = if !params.uniji().rereads() {
-            listed
-        } else if !listed {
-            // The read in flight began at open, so it is already a whole one.
-            let mut listing = self.listed.subscribe();
-            matches!(
-                listing.wait_for(Option::is_some).await.as_deref(),
-                Ok(Some(Ok(())))
-            )
-        } else {
-            if let Err(error) = self.reread_agents().await {
+        if params.uniji().rereads() {
+            let listed = self.listed.borrow().is_some();
+            if !listed {
+                // The read in flight began at open, so it is already a whole one.
+                let _ = self.listed.subscribe().wait_for(Option::is_some).await;
+            } else if let Err(error) = self.reread_agents().await {
                 tracing::warn!("re-reading Paseo's agent list: {error:#}");
             }
-            true
-        };
-        let result = Self::list_of(&*self.inner.lock().await, &params).with_partial(!whole);
+        }
+        let inner = self.inner.lock().await;
+        let result = Self::list_of(&inner, &params).with_partial(!inner.whole);
+        drop(inner);
         value(&result)
     }
 
@@ -2267,9 +2288,11 @@ impl Hub {
         let mut inner = self.inner.lock().await;
         let touched = inner.reread_touched.take().unwrap_or_default();
         let mut out = Vec::new();
-        Self::reread(&mut inner, entries?, &touched, &mut out)?;
+        let reread =
+            entries.and_then(|entries| Self::reread(&mut inner, entries, &touched, &mut out));
+        inner.whole = reread.is_ok();
         self.send(out);
-        Ok(())
+        reread
     }
 
     fn reread(
@@ -2816,6 +2839,9 @@ impl Hub {
     }
 
     pub(crate) async fn session_options(&self, params: SessionOptionsRequest) -> Reply {
+        if let Some(session_id) = &params.session_id {
+            return self.current_options(session_id).await;
+        }
         let SessionOptionsMeta {
             adapter,
             config_options: starting,
@@ -2836,7 +2862,7 @@ impl Hub {
     }
 
     /// `session/options` naming a session: its set as `session/open` reads it.
-    pub(crate) async fn current_options(&self, id: &str) -> Reply {
+    async fn current_options(&self, id: &str) -> Reply {
         let agent = self.known(id).await?;
         let models = self.models(&agent).await;
         let available_commands = self.commands_for_open(id).await;
@@ -3289,44 +3315,40 @@ impl Hub {
             .project_roots()
             .await
             .map_err(|error| upstream_failure(&error))?;
+        let (limit, reads) = Self::read_limit(params.preview);
         let (path, bytes, mime_type) = match self.host.files {
             HostFiles::OnThisDisk => {
                 let path = canonical_within_any(&roots, path)
                     .await
                     .ok_or_else(not_found)?;
-                let bytes = read_regular(&path, upload::MAX_UPLOAD + 1)
-                    .await
-                    .ok_or_else(not_found)?;
-                let mime_type = sniff::media_type(&bytes, &path);
-                if !sniff::is_text(&mime_type) {
+                let mime_type = sniff::media_type_of(&path).await.map_err(|_| not_found())?;
+                if !sniff::is_served_by_path(&mime_type) {
                     return Err(not_found());
                 }
-                let size = match tokio::fs::metadata(&path).await {
-                    Ok(metadata) => metadata.len(),
-                    Err(_) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-                };
-                uniji_server::fetch::within(uri, size, upload::MAX_UPLOAD)?;
+                let metadata = tokio::fs::metadata(&path).await.map_err(|_| not_found())?;
+                if metadata.len() > limit {
+                    return Err(over_limit(uri, metadata.len(), limit, reads));
+                }
+                let bytes = read_regular(&path, limit + 1).await.ok_or_else(not_found)?;
+                // The file may grow while it is read.
+                let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                if read > limit {
+                    return Err(over_limit(uri, read, limit, reads));
+                }
                 (path, bytes, mime_type)
             }
             HostFiles::ThroughPaseo => {
                 let path = file_links::lexical(path).ok_or_else(not_found)?;
                 let root = innermost(&roots, &path).ok_or_else(not_found)?;
-                let bytes = match self.read_within(root, &path, upload::MAX_UPLOAD).await {
+                let bytes = match self.read_within(root, &path, limit).await {
                     Ok(bytes) => bytes.to_vec(),
-                    Err(error) if refused_too_large(&error) && !named_as_text(&path) => {
+                    Err(error) if refused_too_large(&error) && !may_be_served(&path) => {
                         return Err(not_found());
                     }
-                    Err(error) => {
-                        return Err(scoped_read_refused(
-                            uri,
-                            upload::MAX_UPLOAD,
-                            "a fetch returns",
-                            &error,
-                        ));
-                    }
+                    Err(error) => return Err(scoped_read_refused(uri, limit, reads, &error)),
                 };
                 let mime_type = sniff::media_type(&bytes, &path);
-                if !sniff::is_text(&mime_type) {
+                if !sniff::is_served_by_path(&mime_type) {
                     return Err(not_found());
                 }
                 (path, bytes, mime_type)
@@ -3334,11 +3356,11 @@ impl Hub {
         };
         let links = match (&params.preview, std::str::from_utf8(&bytes)) {
             (None, Ok(text)) if mime_type == "text/markdown" => {
-                let mut lookup = crate::file_links::Lookup::new(
-                    self,
-                    path.parent().map(Path::to_path_buf),
-                    roots.clone(),
-                );
+                let mut lookup = Lookup {
+                    hub: self,
+                    cwd: path.parent().map(Path::to_path_buf),
+                    roots: roots.clone(),
+                };
                 file_links::markdown_file_links(text, &mut lookup, file_links::DEADLINE).await
             }
             _ => Vec::new(),
@@ -3414,11 +3436,11 @@ impl Hub {
             let Some(transcript) = inner.transcripts.get(agent_id) else {
                 return;
             };
-            if !transcript.turn_is_open() || !file_links::turn_names_files(transcript.entries()) {
+            if !transcript.turn_is_open() {
                 return;
             }
             (
-                transcript.entries().to_vec(),
+                file_links::open_turn(transcript.entries()).to_vec(),
                 Self::cwd_of(&inner, agent_id),
             )
         };
@@ -3444,7 +3466,6 @@ impl Hub {
                 })
                 .skip(ended_in_history)
                 .map(|turn| &turn[..turn.len() - 1])
-                .filter(|turn| file_links::turn_names_files(turn))
                 .map(<[TranscriptEntry]>::to_vec)
                 .collect();
             (turns, Self::cwd_of(&inner, agent_id))
@@ -3461,36 +3482,28 @@ impl Hub {
         entries: &[TranscriptEntry],
         cwd: Option<PathBuf>,
     ) {
-        let until = tokio::time::Instant::now() + file_links::DEADLINE;
-        let roots = match tokio::time::timeout_at(until, self.project_roots()).await {
-            Ok(Ok(roots)) => roots,
-            Ok(Err(error)) => {
-                tracing::warn!(
-                    agent = agent_id,
-                    "no project list to link files under: {error:#}"
-                );
-                return;
-            }
-            Err(_) => {
-                tracing::warn!(
-                    agent = agent_id,
-                    "no project list in time to link files under"
-                );
-                return;
-            }
+        let lookup = async {
+            let roots = self
+                .project_roots()
+                .await
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        agent = agent_id,
+                        "no project list to link files under: {error:#}"
+                    );
+                })
+                .ok()?;
+            Some(Lookup {
+                hub: self,
+                cwd,
+                roots,
+            })
         };
-        let mut lookup = crate::file_links::Lookup::new(self, cwd, roots);
-        let linked = file_links::link_turn(entries, &mut lookup, until).await;
-        if linked.is_empty() {
-            return;
-        }
-        let mut inner = self.inner.lock().await;
-        let Some(transcript) = inner.transcripts.get_mut(agent_id) else {
-            return;
+        let gains = Folded {
+            hub: self,
+            agent_id,
         };
-        let out = transcript.link(&linked, now());
-        inner.kept.keep_links(agent_id, &linked);
-        self.send(out);
+        file_links::link_ending(entries, lookup, &gains).await;
     }
 
     /// A host file an agent's message shows resolves only in the session whose transcript holds it.
@@ -3665,18 +3678,12 @@ impl Hub {
         };
         let size = std::fs::metadata(path).map_err(gone)?.len();
         if size > limit {
-            return Err(too_large(
-                limit,
-                reads,
-                Some(size),
-                format!("{uri} is {size} bytes, over the {limit} {reads}"),
-            ));
+            return Err(over_limit(uri, size, limit, reads));
         }
         std::fs::read(path).map_err(gone)
     }
 
     pub(crate) async fn upload(&self, params: UploadFileRequest) -> Reply {
-        self.known(&params.session_id).await?;
         let bytes = upload::decode_upload(&params, upload::MAX_UPLOAD)?;
         let modified_at = jiff::Timestamp::now().to_string();
         let payload = self
@@ -4263,8 +4270,9 @@ fn refused_too_large(error: &anyhow::Error) -> bool {
 
 /// Paseo refuses a file over its `maxBytes` unread, so such a file's name is all there is to type
 /// it by: one that names no media type may be text.
-fn named_as_text(path: &Path) -> bool {
-    upload::mime_for(path) == "application/octet-stream"
+fn may_be_served(path: &Path) -> bool {
+    let named = upload::mime_for(path);
+    named == "application/octet-stream" || sniff::is_served_by_path(named)
 }
 
 async fn canonical_within_any(roots: &[PathBuf], path: &Path) -> Option<PathBuf> {
@@ -4347,7 +4355,7 @@ mod tests {
     use uniji_protocol::session::SessionArchiveFilter;
 
     use super::*;
-    use crate::fixtures::{pumped, started, started_as_app};
+    use crate::fixtures::{paseo_listing_one_agent, pumped, started, started_as_app};
     use crate::snapshot;
 
     #[tokio::test(start_paused = true)]
@@ -4717,6 +4725,53 @@ mod tests {
             hub.inner.lock().await.summaries.contains_key("a2"),
             "an agent past the pages read is not deleted"
         );
+    }
+
+    async fn listed_partial(hub: &Hub, reread: bool) -> (Vec<String>, bool) {
+        let params: ListSessionsRequest =
+            serde_json::from_value(json!({"_meta": {"sh.uniji/sessionList": {"reread": reread}}}))
+                .expect("list request");
+        let listed = hub.list_sessions(params).await.expect("listed");
+        let ids = listed["sessions"]
+            .as_array()
+            .expect("sessions")
+            .iter()
+            .map(|row| row["sessionId"].as_str().expect("an id").to_owned())
+            .collect();
+        let partial = listed["_meta"]["sh.uniji/sessionList"]["partial"] == true;
+        (ids, partial)
+    }
+
+    #[tokio::test]
+    async fn a_failed_reread_answers_partial() {
+        let refusing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let refuses = Arc::clone(&refusing);
+        let (upstream, _requested) = crate::upstream::fake(move |request| {
+            if request["type"] == "fetch_agents_request"
+                && refuses.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return vec![json!({"type": "rpc_error", "payload": {"error": "busy"}})];
+            }
+            paseo_listing_one_agent(request)
+        });
+        let hub = started(upstream).await;
+        let held = vec!["a1".to_owned()];
+        assert_eq!(listed_partial(&hub, false).await, (held.clone(), false));
+
+        refusing.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(listed_partial(&hub, true).await, (held.clone(), true));
+        assert_eq!(listed_partial(&hub, false).await, (held.clone(), true));
+
+        refusing.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(listed_partial(&hub, true).await, (held.clone(), false));
+        assert_eq!(listed_partial(&hub, false).await, (held, false));
+    }
+
+    #[tokio::test]
+    async fn a_first_read_cut_short_answers_partial() {
+        let (hub, _pages) = paged_hub(Some("c1")).await;
+
+        assert!(listed_partial(&hub, false).await.1);
     }
 
     #[test]
@@ -8172,6 +8227,13 @@ mod tests {
         assert_eq!(previewed_commands(&hub).await[0]["name"], "compact");
     }
 
+    fn asking(session_id: &str) -> SessionOptionsRequest {
+        SessionOptionsRequest {
+            session_id: Some(session_id.into()),
+            ..SessionOptionsRequest::default()
+        }
+    }
+
     #[tokio::test]
     async fn a_preview_naming_a_session_answers_its_current_set() {
         let listed = listing_compact();
@@ -8179,14 +8241,14 @@ mod tests {
         let opened = open(&hub).await;
 
         let current = hub
-            .current_options(&open_params().session_id)
+            .session_options(asking(&open_params().session_id))
             .await
             .expect("the session is known");
 
         assert_eq!(current["configOptions"], opened["configOptions"]);
         assert_eq!(commands_in(&current)[0]["name"], "compact");
         let unknown = hub
-            .current_options("no-such-session")
+            .session_options(asking("no-such-session"))
             .await
             .expect_err("unknown");
         assert_eq!(unknown, RpcError::unknown_session("no-such-session"));
@@ -9788,6 +9850,7 @@ mod tests {
         assert_eq!(create["workspaceId"], "w1");
         assert_eq!(create["initialPrompt"], "Try it with a queue");
         assert_eq!(create["attachments"], json!([chat_history()]));
+        assert_eq!(create["labels"], json!({"uniji.forked-from": "a1"}));
         assert!(hub.held("a2").await.is_some(), "listed before the reply");
     }
 
@@ -10637,6 +10700,22 @@ mod file_link_tests {
     }
 
     #[tokio::test]
+    async fn a_file_a_turn_names_twice_is_asked_for_once() {
+        let files = vec![(format!("{ROOT}/notes.md"), b"# Notes\n".to_vec())];
+        let (hub, reads) = hub_over(Host::default(), ROOT.into(), files).await;
+        open_in(&hub, ROOT).await;
+
+        reply(
+            &hub,
+            &format!("`notes.md`, `notes.md:1` and `{ROOT}/notes.md`"),
+        )
+        .await;
+
+        assert_eq!(message_links_of(&hub).await.len(), 3);
+        assert_eq!(reads.lock().expect("unpoisoned").len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_transcript_folded_again_carries_the_links_its_turn_gained() {
         const TEXT: &str = "See `notes.md` and `shot.png`.";
         let files = vec![
@@ -10742,21 +10821,29 @@ mod file_link_tests {
     }
 
     #[tokio::test]
-    async fn a_path_fetch_over_the_limit_is_too_large_only_when_it_may_be_text() {
+    async fn a_path_fetch_over_the_limit_is_too_large_only_when_it_may_be_served() {
         let (hub, _) = hub_over(
             Host::default(),
             ROOT.into(),
             vec![
+                (format!("{ROOT}/big.tiff"), TOO_LARGE_FILE.to_vec()),
                 (format!("{ROOT}/big.png"), TOO_LARGE_FILE.to_vec()),
                 (format!("{ROOT}/big.log"), TOO_LARGE_FILE.to_vec()),
             ],
         )
         .await;
 
-        let media = fetched(&hub, &file_uri(Path::new(&format!("{ROOT}/big.png"))), None).await;
+        let media = fetched(
+            &hub,
+            &file_uri(Path::new(&format!("{ROOT}/big.tiff"))),
+            None,
+        )
+        .await;
+        let image = fetched(&hub, &file_uri(Path::new(&format!("{ROOT}/big.png"))), None).await;
         let text = fetched(&hub, &file_uri(Path::new(&format!("{ROOT}/big.log"))), None).await;
 
         assert_eq!(refused_code(media), error_code::RESOURCE_NOT_FOUND);
+        assert_eq!(image.expect_err("refused").reason(), Some("tooLarge"));
         assert_eq!(
             text.expect_err("refused").reason(),
             Some("tooLarge"),
@@ -10772,31 +10859,81 @@ mod file_link_tests {
         let mut big_png = png();
         big_png.resize(over, 0);
         std::fs::write(root.join("big.png"), &big_png).expect("written");
+        std::fs::write(root.join("big.bin"), vec![0; over]).expect("written");
         std::fs::write(root.join("big.log"), vec![b'a'; over]).expect("written");
         let (hub, _) = hub_on_disk(&root).await;
 
-        let media = fetched(&hub, &file_uri(&root.join("big.png")), None).await;
+        let media = fetched(&hub, &file_uri(&root.join("big.bin")), None).await;
+        let image = fetched(&hub, &file_uri(&root.join("big.png")), None).await;
         let text = fetched(&hub, &file_uri(&root.join("big.log")), None).await;
 
         assert_eq!(refused_code(media), error_code::RESOURCE_NOT_FOUND);
+        assert_eq!(image.expect_err("refused").reason(), Some("tooLarge"));
         assert_eq!(text.expect_err("refused").reason(), Some("tooLarge"));
     }
 
     #[tokio::test]
-    async fn a_path_fetch_reads_only_a_text_file_inside_a_project() {
-        let (hub, _) = hub_over(
+    async fn a_path_fetch_serves_an_image_through_paseo_and_on_this_disk() {
+        const JPEG: &[u8] = b"\xff\xd8\xff\xe0\0\x10JFIF";
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let root = dir.path().canonicalize().expect("canonical");
+        std::fs::write(root.join("shot.png"), png()).expect("written");
+        std::fs::write(root.join("photo.jpg"), JPEG).expect("written");
+        std::fs::write(root.join("notes.png"), b"plain words").expect("written");
+        let outside = tempfile::tempdir().expect("outside");
+        std::fs::write(outside.path().join("out.png"), png()).expect("written");
+        std::os::unix::fs::symlink(outside.path().join("out.png"), root.join("out.png"))
+            .expect("linked");
+        let (on_disk, _) = hub_on_disk(&root).await;
+        let (through_paseo, _) = hub_over(
             Host::default(),
             ROOT.into(),
             vec![
                 (format!("{ROOT}/shot.png"), png()),
+                (format!("{ROOT}/photo.jpg"), JPEG.to_vec()),
+                (format!("{ROOT}/notes.png"), b"plain words".to_vec()),
+                (format!("{ROOT}/out.png"), LINK_OUT.to_vec()),
+            ],
+        )
+        .await;
+
+        for (hub, root) in [
+            (&on_disk, root.as_path()),
+            (&through_paseo, Path::new(ROOT)),
+        ] {
+            for (name, bytes, mime_type) in [
+                ("shot.png", png(), "image/png"),
+                ("photo.jpg", JPEG.to_vec(), "image/jpeg"),
+                ("notes.png", b"plain words".to_vec(), "text/plain"),
+            ] {
+                let read = blob(fetched(hub, &file_uri(&root.join(name)), None).await);
+                assert_eq!(read, (bytes, mime_type.to_string()), "{name}");
+            }
+            let out = fetched(hub, &file_uri(&root.join("out.png")), None).await;
+            assert_eq!(refused_code(out), error_code::RESOURCE_NOT_FOUND);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_path_fetch_reads_only_text_or_an_image_inside_a_project() {
+        let (hub, _) = hub_over(
+            Host::default(),
+            ROOT.into(),
+            vec![
+                (
+                    format!("{ROOT}/paper.pdf"),
+                    b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec(),
+                ),
+                ("/etc/shot.png".into(), png()),
                 ("/etc/hosts".into(), b"127.0.0.1\n".to_vec()),
             ],
         )
         .await;
 
         for path in [
-            format!("{ROOT}/shot.png"),
+            format!("{ROOT}/paper.pdf"),
             "/etc/hosts".into(),
+            "/etc/shot.png".into(),
             format!("{ROOT}/gone.md"),
         ] {
             assert_eq!(

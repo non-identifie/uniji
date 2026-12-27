@@ -1,7 +1,7 @@
 //! The worker chats a chat names as sub-agents, and the rows they are listed as.
 
 use ahp_types::state::{BackgroundWork, ChatState, ResponsePart, ToolCallState, ToolResultContent};
-use uniji_protocol::session::{SessionInfo, SessionInfoCapabilities, SessionState};
+use uniji_protocol::session::{SessionInfo, SessionInfoCapabilities, SessionOrigin, SessionState};
 
 /// A worker chat a sub-agent runs in, as the chat that spawned it names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +28,8 @@ pub(crate) struct Worker {
     /// The chat's own agent, when the host names one; else its parent's.
     pub provider: Option<String>,
     pub parent: String,
+    /// Kept when `parent` moves; absent for a chat the host names no source of.
+    pub origin: Option<SessionOrigin>,
     pub title: String,
     pub created_at: u64,
     /// The state its row was last announced in.
@@ -123,6 +125,7 @@ pub(crate) fn row(
     row.uniji.background = None;
     row.uniji.unread_since = None;
     row.uniji.parent = Some(worker.parent.clone());
+    row.uniji.origin.clone_from(&worker.origin);
     row.uniji.subagent = worker.kind == Kind::Subagent;
     row
 }

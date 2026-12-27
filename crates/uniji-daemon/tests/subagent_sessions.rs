@@ -19,6 +19,7 @@ use uniji_daemon::testing::{CancelLog, Gate, PromptLog, Wake, waking_stub_runner
 use uniji_protocol::entry::{TranscriptEntry, v2};
 use uniji_protocol::{
     elicitation::{CreateElicitationResponse, ElicitationAction, RespondElicitationRequest},
+    error_code,
     event::Event,
     permission::RespondPermissionRequest,
     prompt::CancelSessionNotification,
@@ -27,7 +28,7 @@ use uniji_protocol::{
     session::{
         ArchiveSessionRequest, DismissAttentionRequest, ListSessionsRequest, ListSessionsResponse,
         NewSessionRequest, NewSessionResponse, OpenSessionRequest, OpenSessionResponse, SessionId,
-        SessionInfo, SessionMark, SessionState, SetMarkRequest,
+        SessionInfo, SessionMark, SessionState, SetMarkRequest, SetParentRequest,
     },
     session_options::{SessionConfigOptionValue, SetSessionConfigOptionRequest},
 };
@@ -719,6 +720,12 @@ async fn a_live_sub_agent_is_a_listed_row_until_it_ends() {
         arrived.uniji.parent.as_deref(),
         Some(root.session_id.as_str())
     );
+    assert_eq!(
+        arrived.uniji.origin,
+        Some(uniji_protocol::session::SessionOrigin::subagent(
+            root.session_id.as_str()
+        ))
+    );
     assert_eq!(arrived.title, "Map the parser");
     let listed = root.listed(&child).await.expect("listed while it runs");
     assert_eq!(listed.uniji.state, Some(SessionState::Running));
@@ -929,7 +936,7 @@ async fn the_parents_call_names_the_childs_session() {
 }
 
 #[tokio::test]
-async fn a_sub_agent_takes_no_prompt_mark_or_archive() {
+async fn a_sub_agent_takes_no_prompt_mark_move_or_archive() {
     let mut root = Root::new().await;
     let child = root.child(CHILD);
     let prompted = root.prompt().await;
@@ -963,6 +970,19 @@ async fn a_sub_agent_takes_no_prompt_mark_or_archive() {
     )
     .await;
     assert!(mark.is_err(), "a mark is refused");
+    for (moved, parent) in [(&child, None), (&root.session_id, Some(&child))] {
+        let refused = handle_request(
+            ClientRequest::SetParent(SetParentRequest {
+                session_id: moved.clone(),
+                parent: parent.cloned(),
+            }),
+            &root.state,
+        )
+        .await
+        .expect_err("a move of it, or onto it, is refused");
+        assert_eq!(refused.code, error_code::INVALID_PARAMS);
+        assert!(refused.message.contains("sub-agent"), "{}", refused.message);
+    }
     let dismissal = handle_request(
         ClientRequest::DismissAttention(DismissAttentionRequest {
             session_id: child.clone(),

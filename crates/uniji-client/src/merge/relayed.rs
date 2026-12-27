@@ -7,7 +7,7 @@ use uniji_protocol::backend::{AdvertisedBackend, BackendLink};
 use uniji_protocol::initialize::{AgentCapabilities, AgentCapabilitiesExt as _};
 use uniji_protocol::session::SessionInfo;
 
-use super::{Backend, BackendId, LinkState, Listing};
+use super::{Backend, BackendId, LinkState, Listing, Merge};
 
 /// A server whose sessions are kept as last known: a backend whose link is down, or a server
 /// a live backend relays and reports not `live` (`docs/protocol/servers.md`).
@@ -245,5 +245,22 @@ impl Backend {
         }
         self.listing = Listing::Loaded;
         self.stale = false;
+        self.whole = false;
+    }
+}
+
+impl Merge {
+    /// Whether `backend`'s rows are a partial list's, while the whole one is asked for once.
+    pub fn is_rereading(&self, backend: &BackendId) -> bool {
+        self.lock()
+            .iter()
+            .any(|held| held.id == *backend && held.rereading)
+    }
+
+    /// Whether `backend`'s last list was whole, so that a session it lacks is not there.
+    pub fn is_whole(&self, backend: &BackendId) -> bool {
+        self.lock()
+            .iter()
+            .any(|held| held.id == *backend && held.whole)
     }
 }

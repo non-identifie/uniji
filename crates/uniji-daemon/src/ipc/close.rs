@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -16,8 +17,12 @@ use uniji_protocol::{
 
 use super::dispatch::encode_result;
 use super::prompt::{Revive, archived};
+use crate::session_file::Transcript;
 use crate::session_view::publish_session_changed;
 use crate::state::{DaemonCommand, SessionEntry, SharedState, TurnControl};
+
+/// How long a close waits on the agent to end a cancelled turn.
+const TURN_STOP: Duration = Duration::from_secs(5);
 
 /// Releases the ACP session bound behind one Uniji session.
 ///
@@ -38,7 +43,8 @@ use crate::state::{DaemonCommand, SessionEntry, SharedState, TurnControl};
 /// only notices a closed channel once that turn ends, so a close on a busy
 /// session would leave the agent working for a session nobody is watching —
 /// the opposite of freeing it. The cancel is best-effort: an agent already
-/// unreachable is one more reason to release, not a reason to refuse.
+/// unreachable, or that does not stop within [`TURN_STOP`], is one more reason
+/// to release, not a reason to refuse.
 ///
 /// **Already unbound is a no-op, not a refusal** — the one place this parts
 /// company with `cancel`. Cancelling names an action that either happened or
@@ -139,6 +145,29 @@ impl Release {
     }
 }
 
+/// Ends the running turn before its session is released, so that the turn's `idle` comes ahead of
+/// the `asleep` row, whether or not the agent answers its cancel.
+// docs/protocol/session-setup.md § Closing a session
+async fn end_turn(
+    state: &Arc<SharedState>,
+    session_id: &SessionId,
+    transcript: &Arc<Transcript>,
+    turn: &TurnControl,
+) {
+    let stopping = async {
+        super::cancel::stop_turn(state, session_id, || turn.cancel_all()).await?;
+        turn.stopped().await
+    };
+    match tokio::time::timeout(TURN_STOP, stopping).await {
+        Ok(Ok(())) => return,
+        Ok(Err(error)) => {
+            tracing::warn!(%session_id, %error, "could not stop the running turn; releasing anyway");
+        }
+        Err(_) => tracing::warn!(%session_id, "the running turn did not stop; releasing anyway"),
+    }
+    crate::turn_end::cut(state, session_id, transcript, turn).await;
+}
+
 /// Closes or archives one session, as `kind` says; false when no such session is there.
 pub(super) async fn release(
     session_id: &SessionId,
@@ -148,12 +177,16 @@ pub(super) async fn release(
     let params = CloseSessionRequest::new(session_id.clone());
     // Read out and release: the cancel notification travels the turn's own
     // path, which nothing may find the session-list lock held on.
-    let (binding, turn) = {
+    let (binding, turn, transcript) = {
         let sessions = state.sessions.lock().await;
         let Some(entry) = sessions.get(session_id) else {
             return false;
         };
-        (entry.binding.clone(), entry.turn.clone())
+        (
+            entry.binding.clone(),
+            entry.turn.clone(),
+            Arc::clone(&entry.transcript),
+        )
     };
 
     // Held across the release, in `bind_session`'s order (this lock, then the session list),
@@ -163,15 +196,7 @@ pub(super) async fn release(
     crate::finish_notice::released(state, session_id, kind.cutting_a_turn()).await;
 
     if let Some(turn) = turn.filter(TurnControl::is_running) {
-        // Failure is logged rather than returned: the caller asked for the
-        // session to be released, and it is about to be.
-        if let Err(err) = turn.cancel() {
-            tracing::warn!(
-                session_id = %params.session_id,
-                %err,
-                "could not stop the running turn before closing; releasing anyway"
-            );
-        }
+        end_turn(state, session_id, &transcript, &turn).await;
     }
 
     let released = {

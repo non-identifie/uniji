@@ -504,6 +504,51 @@ async fn a_listing_in_flight_keeps_a_session_created_meanwhile() {
 }
 
 #[tokio::test]
+async fn a_rename_pushed_while_the_list_is_read_is_not_undone_by_the_older_page() {
+    let (fake, hub) = connected().await;
+    streaming(&fake).await;
+    list_all(&hub).await;
+    let mut events = hub.events();
+    fake.hold_next_project_read();
+    let listing = tokio::spawn({
+        let hub = std::sync::Arc::clone(&hub);
+        async move { list_all(&hub).await }
+    });
+    until("the parked listing", || fake.parked_project_reads() == 1).await;
+
+    let renamed = json!({"sessionID": ROOT, "title": "Renamed meanwhile"});
+    fake.emit("session.renamed", renamed);
+    assert_eq!(next_changed(&mut events).await.title, "Renamed meanwhile");
+    fake.release_project_read();
+
+    let listed = listing.await.expect("the listing finished");
+    let row = listed.sessions.iter().find(|row| row.id == ROOT);
+    assert_eq!(row.expect("listed").title, "Renamed meanwhile");
+    fake.emit("session.execution.started", json!({"sessionID": ROOT}));
+    assert_eq!(next_changed(&mut events).await.title, "Renamed meanwhile");
+}
+
+#[tokio::test]
+async fn a_session_deleted_while_the_list_is_read_is_not_listed_by_the_older_page() {
+    let (fake, hub) = connected().await;
+    list_all(&hub).await;
+    fake.hold_next_project_read();
+    let listing = tokio::spawn({
+        let hub = std::sync::Arc::clone(&hub);
+        async move { list_all(&hub).await }
+    });
+    until("the parked listing", || fake.parked_project_reads() == 1).await;
+
+    hub.delete(uniji_protocol::session::DeleteSessionRequest::new(ROOT))
+        .await
+        .expect("deleted");
+    fake.release_project_read();
+
+    let listed = listing.await.expect("the listing finished");
+    assert!(listed.sessions.iter().all(|row| row.id != ROOT));
+}
+
+#[tokio::test]
 async fn a_subagents_child_created_elsewhere_publishes_nothing() {
     let (fake, hub) = connected().await;
     streaming(&fake).await;

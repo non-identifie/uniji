@@ -13,7 +13,7 @@ use crate::login::{PatchAnswer, RouteAnswer};
 const WRITE_ATTEMPTS: usize = 3;
 
 impl Hub {
-    /// The protocol specification's *Session setup* page, § Pinning or parking a session
+    /// The protocol specification's *Session setup* page, § Pinning or setting aside a session
     ///
     /// # Errors
     ///
@@ -66,9 +66,8 @@ impl Hub {
                     let Some(now) = self.dashboard_get(&read).await else {
                         return Ok(());
                     };
-                    if let Some(row) = locked(&self.rows).get_mut(id) {
-                        list::place(row, &now);
-                    }
+                    let place = move |row: &mut Value| list::place(row, &now);
+                    self.list.lock().alter(id, place);
                     self.changed(id).await;
                     return Ok(());
                 }

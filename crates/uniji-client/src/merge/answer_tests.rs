@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 
 use tokio::sync::mpsc;
 use uniji_protocol::envelope::RpcError;
+use uniji_protocol::session::CloseSessionRequest;
 
 use super::tests::*;
 use super::*;
@@ -337,4 +338,103 @@ async fn a_reply_that_cannot_be_written_ends_the_link() {
         closed.load(std::sync::atomic::Ordering::Relaxed),
         "the server sees the connection close"
     );
+}
+
+fn set_option(session: &str) -> ClientRequest {
+    ClientRequest::SetConfigOption(
+        serde_json::from_value(serde_json::json!({
+            "sessionId": session, "configId": "mode", "type": "id", "value": "plan",
+        }))
+        .expect("decodes"),
+    )
+}
+
+fn entries(merge: &Merge) -> [usize; 3] {
+    let held = &merge.lock()[0];
+    [
+        held.waiting.len(),
+        held.option_sets.len(),
+        held.settles.len(),
+    ]
+}
+
+#[tokio::test]
+async fn a_dropped_request_leaves_nothing_waiting() {
+    let (connection, _link) = serving(vec![resumed()], Duration::ZERO);
+    let mut merge = Merge::new(vec![("local".into(), connection)]);
+    settle(&mut merge, is_loaded).await;
+    let local = BackendId::from("local");
+    let written = |request| tokio::time::timeout(SETTLE, merge.send(&local, request));
+    let idle = entries(&merge);
+
+    let set = written(set_option("a"))
+        .await
+        .expect("written in time")
+        .expect("written");
+    let close = ClientRequest::Close(CloseSessionRequest::new("a"));
+    let closing = written(close)
+        .await
+        .expect("written in time")
+        .expect("written");
+    assert_ne!(entries(&merge), idle, "both requests wait");
+
+    drop(set);
+    drop(closing);
+    assert_eq!(entries(&merge), idle);
+}
+
+/// Each link's ids start at 1, so a lost link's request shares its id with one on the next.
+#[tokio::test]
+async fn a_request_dropped_after_its_link_was_lost_leaves_the_next_links_request() {
+    let (first, cut) = serving(vec![resumed()], Duration::ZERO);
+    let (second, _second_link) = serving(vec![resumed()], Duration::ZERO);
+    let second = Mutex::new(Some(second));
+    let redial: Redial = Box::new(move || {
+        let next = second.lock().expect("not poisoned").take();
+        Box::pin(async move { next.ok_or_else(|| anyhow!("dialled once")) })
+    });
+    let reach = Reach::Redialled {
+        connected: Some(Box::new(first)),
+        redial,
+    };
+    let mut merge = Merge::reaching(vec![("local".into(), reach)]);
+    settle(&mut merge, is_loaded).await;
+    let local = BackendId::from("local");
+    let close = || ClientRequest::Close(CloseSessionRequest::new("a"));
+    let ids = |merge: &Merge| merge.lock()[0].waiting.keys().cloned().collect::<Vec<_>>();
+
+    let lost = merge.send(&local, close()).await.expect("written");
+    let lost_ids = ids(&merge);
+    let _ = cut.send(Incoming::Closed { reason: None });
+    settle(&mut merge, |merge| {
+        merge.link(&"local".into()) == Some(LinkState::Live) && ids(merge).is_empty()
+    })
+    .await;
+    settle(&mut merge, |merge| !merge.is_rereading(&"local".into())).await;
+    let kept = merge.send(&local, close()).await.expect("written");
+    assert_eq!(ids(&merge), lost_ids, "the two requests share an id");
+
+    drop(lost);
+    assert_eq!(ids(&merge), lost_ids);
+    drop(kept);
+    assert_eq!(ids(&merge), []);
+}
+
+/// Whether the server closed the session is unknown, so the next request resumes it again.
+#[tokio::test]
+async fn a_dropped_close_leaves_its_session_to_be_resumed_again() {
+    let (connection, _link) = serving(vec![resumed()], Duration::ZERO);
+    let mut merge = Merge::new(vec![("local".into(), connection)]);
+    settle(&mut merge, is_loaded).await;
+    let resume = ClientRequest::Resume(ResumeSessionRequest::of("a"));
+    merge
+        .request(&"local".into(), resume)
+        .await
+        .expect("resumes");
+    assert!(merge.lock()[0].active.holds("a"));
+
+    let close = ClientRequest::Close(CloseSessionRequest::new("a"));
+    drop(merge.send(&"local".into(), close).await.expect("written"));
+
+    assert!(!merge.lock()[0].active.holds("a"));
 }

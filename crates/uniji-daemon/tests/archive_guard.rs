@@ -548,6 +548,56 @@ async fn a_check_shows_on_the_row_until_the_agent_arms_and_the_turn_archives() {
 }
 
 #[tokio::test]
+async fn a_swipe_repeated_during_a_check_sends_no_second_one_and_the_session_archives() {
+    let daemon = guarded(UNTIL_NOTED);
+    let (session_id, token) = started(&daemon.state).await;
+    swipe(&daemon.state, &session_id, false)
+        .await
+        .expect("answered");
+    until_prompted(&daemon.prompts).await;
+
+    let repeated = swipe(&daemon.state, &session_id, false)
+        .await
+        .expect("answered");
+
+    let response = serde_json::from_value(repeated).expect("decodes");
+    assert!(is_archive_checking(&response));
+    tool(&daemon.state, &token, None, Some("PR merged"), false)
+        .await
+        .expect("arms");
+    daemon.gate.open();
+    until_archived(&daemon.state, &session_id).await;
+    assert_eq!(daemon.prompts.prompts().len(), 1);
+}
+
+#[tokio::test]
+async fn a_swipe_on_an_armed_session_leaves_it_armed() {
+    let daemon = guarded(UNTIL_NOTED);
+    let (session_id, token) = started(&daemon.state).await;
+    swipe(&daemon.state, &session_id, false)
+        .await
+        .expect("answered");
+    until_prompted(&daemon.prompts).await;
+    tool(&daemon.state, &token, None, Some("PR merged"), false)
+        .await
+        .expect("arms");
+
+    let repeated = swipe(&daemon.state, &session_id, false)
+        .await
+        .expect("answered");
+
+    let response = serde_json::from_value(repeated).expect("decodes");
+    assert!(is_archive_checking(&response));
+    assert_eq!(
+        pending(&daemon.state, &session_id).await,
+        Some(PendingArchive::Armed)
+    );
+    daemon.gate.open();
+    until_archived(&daemon.state, &session_id).await;
+    assert_eq!(daemon.prompts.prompts().len(), 1);
+}
+
+#[tokio::test]
 async fn a_check_that_archives_nothing_leaves_the_row_with_its_turn() {
     let daemon = guarded(UNTIL_NOTED);
     let (session_id, _token) = started(&daemon.state).await;

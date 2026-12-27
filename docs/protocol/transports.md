@@ -138,7 +138,11 @@ each session's stream to v1 as it goes.
 - A prompt is answered when its turn ends: with the turn's stop reason, `end_turn` for
   one v1 does not name, or with the turn's error when it failed. One sent while a turn
   runs is queued by the server and answered at the end of its own turn, and one the
-  server drops before the agent has it is answered `cancelled`.
+  server drops before the agent has it is answered `cancelled`. An `idle` with no stop
+  reason ends no turn: the server lost sight of it while the agent may still be working
+  ([prompt-turn.md](./prompt-turn.md#an-agent-that-exits)). The prompt is answered with
+  the error `AGENT_UNAVAILABLE` (-31004), reason `unanswered`, whose message says so and to
+  load the session again.
   Loading a session leaves its running prompt waiting on that turn, and replays the
   prompt with the rest of the transcript.
 - It exits 0 when the client closes its input, and fails naming the reason on standard

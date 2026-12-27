@@ -26,6 +26,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use uniji_protocol::active::ActiveSessions;
 use uniji_protocol::envelope::{Envelope, RequestId, ResponsePayload, RpcError};
 use uniji_protocol::event::Event;
+use uniji_protocol::file::UploadFileRequest;
 use uniji_protocol::initialize::{
     AccountsCapability, AdvertisedAgent, AgentCapabilities, AgentCapabilitiesExt, Implementation,
     InitializeResponse, InitializeResponseMeta, SubscriptionsCapability, negotiate,
@@ -618,7 +619,7 @@ async fn answer_in_order<B: Backend>(
             send(&outbound, &Envelope::error(id, refused));
             continue;
         }
-        if served_beside(&method) || backend.serves_beside(&method) {
+        if served_beside(&method) || backend_serves_beside(&*backend, &method, &params) {
             let request = (id, method, params);
             queued.run_beside(request, Arc::clone(&backend), greeting, &outbound);
             continue;
@@ -661,6 +662,13 @@ fn served_beside(method: &str) -> bool {
         method,
         method::AUTH_STATUS | method::AUTH_LOGIN | method::AUTH_LOGOUT
     )
+}
+
+/// [`Backend::serves_beside`], but for a `session/options` naming a session, which keeps its order.
+fn backend_serves_beside<B: Backend>(backend: &B, method: &str, params: &Value) -> bool {
+    let names_a_session = method == method::SESSION_OPTIONS
+        && params.get("sessionId").is_some_and(|id| !id.is_null());
+    !names_a_session && backend.serves_beside(method)
 }
 
 /// Acts on a `$/cancel_request` or a response, neither of which waits on a request before it.
@@ -1706,7 +1714,13 @@ async fn dispatch_serving<B: Backend>(
         method::OPEN_SESSION => backend.open_session(decode(params)?, hold).await,
         method::PAGE => backend.page(decode(params)?, hold).await,
         method::PROMPT => inserted(backend, decode(params)?, Withdrawal::never()).await,
-        method::FILE_UPLOAD => backend.upload(decode(params)?).await,
+        method::FILE_UPLOAD => {
+            let params: UploadFileRequest = decode(params)?;
+            if backend.capabilities().upload().is_some() {
+                backend.known_session(&params.session_id).await?;
+            }
+            backend.upload(params).await
+        }
         method::FILE_FETCH => backend.fetch(decode(params)?).await,
         method::REWIND => backend.rewind(decode(params)?).await,
         method::SESSION_REWIND => {
@@ -1748,14 +1762,7 @@ async fn dispatch_serving<B: Backend>(
         method::SESSION_OPTIONS => {
             let params: SessionOptionsRequest = decode_optional(params)?;
             offers_setup(backend, &[], &params.additional_directories)?;
-            match params.session_id {
-                Some(session_id) => {
-                    backend
-                        .current_options(session_id, params.additional_directories)
-                        .await
-                }
-                None => backend.session_options(params).await,
-            }
+            backend.session_options(params).await
         }
         method::LIST_DIRECTORY => backend.list_directory(decode_optional(params)?).await,
         method::LIST_AGENTS => encode(&AgentList {
@@ -1789,6 +1796,7 @@ async fn dispatch_serving<B: Backend>(
         method::UNARCHIVE => backend.unarchive(decode(params)?).await,
         method::MARK_READ => backend.mark_read(decode(params)?).await,
         method::SET_MARK => backend.set_mark(decode(params)?).await,
+        method::SET_PARENT => backend.set_parent(decode(params)?).await,
         method::DISMISS_ATTENTION => backend.dismiss_attention(decode(params)?).await,
         method::DISARM_ARCHIVE => backend.disarm_archive(decode(params)?).await,
         method::PUSH_REGISTER => backend.push_register(client, decode(params)?).await,

@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::broadcast::Receiver;
 use uniji_protocol::event::Event;
+use uniji_protocol::file::UploadFileRequest;
 use uniji_protocol::session::SessionInfo;
 use uniji_server::backend::{Backend, Emitted};
 
@@ -108,6 +109,37 @@ fn row_of<'a>(rows: &'a [Value], id: &str) -> Option<&'a Value> {
 }
 
 #[tokio::test]
+async fn deleting_a_session_drops_its_sub_agents_uploads() {
+    let host =
+        host_with_chat(chat_state(&json!([]), &delegating())).with_snapshot(WORKER, worker_chat());
+    let hub = hub(&host).await;
+    open(&hub).await;
+    let upload = UploadFileRequest {
+        session_id: WORKER.to_string(),
+        name: "dot.png".to_string(),
+        mime_type: "image/png".to_string(),
+        data: "iVBORw==".to_string(),
+    };
+    let link = Backend::upload(hub.as_ref(), upload)
+        .await
+        .expect("uploaded");
+
+    let delete = serde_json::from_value(json!({ "sessionId": SESSION })).expect("a delete");
+    Backend::delete(hub.as_ref(), delete)
+        .await
+        .expect("deleted");
+
+    let fetch = serde_json::from_value(json!({ "uri": link["uri"] })).expect("a fetch");
+    let refused = Backend::fetch(hub.as_ref(), fetch)
+        .await
+        .expect_err("released");
+    assert_eq!(
+        refused.code,
+        uniji_protocol::envelope::error_code::RESOURCE_NOT_FOUND
+    );
+}
+
+#[tokio::test]
 async fn a_sub_agents_worker_chat_is_its_own_session_under_its_parent() {
     let host =
         host_with_chat(chat_state(&json!([]), &delegating())).with_snapshot(WORKER, worker_chat());
@@ -120,6 +152,11 @@ async fn a_sub_agents_worker_chat_is_its_own_session_under_its_parent() {
     let meta = &worker["_meta"]["sh.uniji/session"];
     assert_eq!(meta["subagent"], true, "{worker:#}");
     assert_eq!(meta["parent"], SESSION, "{worker:#}");
+    assert_eq!(
+        meta["origin"],
+        json!({ "sessionId": SESSION, "kind": "subagent" }),
+        "{worker:#}"
+    );
     assert_eq!(meta["state"], "running", "{worker:#}");
     assert_eq!(worker["title"], "Explore the crates");
     let parent = row_of(&rows, SESSION).expect("the parent is listed");

@@ -4,8 +4,6 @@ use std::path::Path;
 
 use ahp_types::state::{SessionStatus, SessionSummary};
 use serde_json::json;
-use uniji_protocol::event::Event;
-use uniji_protocol::session::SessionChangedNotification;
 
 use super::{Hub, locked};
 use crate::list;
@@ -13,17 +11,13 @@ use crate::list;
 impl Hub {
     /// Lists a session made here, unless the host announced it before answering that it was made.
     pub(super) fn drafted(&self, summary: &SessionSummary) {
-        {
-            let mut rows = locked(&self.rows);
-            if rows.contains_key(&summary.resource) {
-                return;
-            }
-            locked(&self.made).insert(summary.resource.clone(), summary.clone());
-            rows.insert(summary.resource.clone(), summary.clone());
+        let mut listed = self.list.lock();
+        if listed.contains_key(&summary.resource) {
+            return;
         }
-        self.emit_list(Event::SessionChanged(SessionChangedNotification {
-            session: self.row(summary),
-        }));
+        locked(&self.made).insert(summary.resource.clone(), summary.clone());
+        listed.put(&summary.resource, summary.clone());
+        listed.send_changed(self.row(summary));
     }
 }
 

@@ -1,14 +1,12 @@
 //! A prompt delivered as a steer through the translator, under each of hydra's
 //! `_session/steering` outcomes.
 
-use crate::common;
 use uniji_server::backend::Withdrawal;
 use uniji_server::snapshot::SnapshotHold;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{call, handshaken, resumed};
 use serde_json::{Value, json};
 use uniji_hydra_acp::Hub;
 use uniji_hydra_acp::testing::FakeHydra;
@@ -19,6 +17,7 @@ use uniji_protocol::prompt::{
     CancelSessionNotification, PromptRequest, PromptRequestExt, PromptResponse,
 };
 use uniji_protocol::session::{OpenSessionRequest, OpenSessionResponse};
+use uniji_server::testing::ServedClient;
 
 const TOKEN: &str = "secret";
 const SESSION: &str = "hydra_session_1";
@@ -38,15 +37,14 @@ async fn running(hub: &Hub) {
 }
 
 async fn steer(hub: &Arc<Hub>, text: &str) -> Value {
-    let mut client = handshaken(Arc::clone(hub)).await;
-    resumed(&mut client, 100, SESSION).await;
-    call(
-        &mut client,
-        1,
-        "session/prompt",
-        serde_json::to_value(PromptRequest::text(SESSION, text).steering()).expect("encodes"),
-    )
-    .await
+    let mut client = ServedClient::greeted(Arc::clone(hub)).await;
+    client.resume(SESSION).await;
+    client
+        .call(
+            "session/prompt",
+            serde_json::to_value(PromptRequest::text(SESSION, text).steering()).expect("encodes"),
+        )
+        .await
 }
 
 fn message_id(reply: &Value) -> String {

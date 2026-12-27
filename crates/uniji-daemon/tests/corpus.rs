@@ -128,6 +128,8 @@ fn kept(row: &Value) -> Value {
         (session, "unreadSince"),
         (session, "mark"),
         (session, "needsUser"),
+        (session, "parent"),
+        (session, "origin"),
         (daemon, "scripted"),
     ] {
         held.insert(name.to_string(), from[name].clone());

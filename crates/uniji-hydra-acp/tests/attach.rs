@@ -1,18 +1,16 @@
 //! Opening hydra sessions through the translator, against a scripted hydra.
 
-use crate::common;
-use uniji_protocol::initialize::InitializeRequestExt;
 use uniji_server::snapshot::SnapshotHold;
 
 use std::time::Duration;
 
-use common::{call, served};
 use serde_json::{Value, json};
 use uniji_hydra_acp::Hub;
 use uniji_hydra_acp::testing::FakeHydra;
 use uniji_protocol::envelope::RpcError;
-use uniji_protocol::initialize::{Implementation, InitializeRequest, InitializeResponse};
+use uniji_protocol::initialize::InitializeResponse;
 use uniji_protocol::session::{OpenSessionRequest, OpenSessionResponse};
+use uniji_server::testing::ServedClient;
 
 const TOKEN: &str = "secret";
 const SESSION: &str = "hydra_session_1";
@@ -113,23 +111,13 @@ async fn the_token_rides_as_a_subprotocol_beside_acp_v1() {
 async fn uniji_server_serves_the_hub_to_a_uniji_client() {
     let (hydra, hub) = connected().await;
     record_turn_ending_at(&hydra, 1);
-    let mut client = served(hub).await;
-    let params = serde_json::to_value(InitializeRequest::uniji_client(Implementation::new(
-        "uniji-test",
-        "0.0.0",
-    )))
-    .expect("serialises");
+    let mut client = ServedClient::greeted(hub).await;
 
-    let initialized = call(&mut client, 1, "initialize", params).await;
     let result: InitializeResponse =
-        serde_json::from_value(initialized["result"].clone()).expect("an initialize result");
-    let opened = call(
-        &mut client,
-        2,
-        "_sh.uniji/session/open",
-        json!({"sessionId": SESSION}),
-    )
-    .await;
+        serde_json::from_value(client.greeting().clone()).expect("an initialize result");
+    let opened = client
+        .call("_sh.uniji/session/open", json!({"sessionId": SESSION}))
+        .await;
     let opened: OpenSessionResponse =
         serde_json::from_value(opened["result"].clone()).expect("a session/open result");
 

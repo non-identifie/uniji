@@ -17,7 +17,8 @@
       "default": {
         "agent": null,
         "server": null,
-        "directories": []
+        "directories": [],
+        "auto-title": false
       }
     },
     "agents": {
@@ -168,6 +169,12 @@
             "type": "string"
           },
           "default": [],
+          "x-read-by": "daemon"
+        },
+        "auto-title": {
+          "description": "Whether the daemon generates a title, once a turn ends, for a session that has\nonly its first prompt line or its agent's own title. Off by default, because\neach title takes a call to a model.",
+          "type": "boolean",
+          "default": false,
           "x-read-by": "daemon"
         }
       }

@@ -32,29 +32,31 @@ use ahp_types::{ActionEnvelope, StateAction};
 use data_encoding::HEXLOWER;
 use serde_json::json;
 use tokio::sync::broadcast;
-use uniji_protocol::entry::v2;
 use uniji_protocol::envelope::{RpcError, error_code};
 use uniji_protocol::event::Event;
 use uniji_protocol::file::{FetchFileRequest, UploadFileRequest};
-use uniji_protocol::permission::RespondPermissionRequest;
+use uniji_protocol::permission::{
+    PermissionAnswer, PermissionRequestedNotification, RespondPermissionRequest,
+};
 use uniji_protocol::prompt::{
-    CancelSessionNotification, PromptDelivery, PromptRequest, PromptRequestExt, PromptResponse,
+    CancelSessionNotification, PromptDelivery, PromptRequest, PromptResponse,
 };
 use uniji_protocol::session::{
     DeleteSessionRequest, DeleteSessionResponse, ForkCapability, ForkHistory, ForkSessionRequest,
     ListSessionsRequest, ListSessionsRequestExt, ListSessionsResponse, MarkReadRequest,
-    MarkReadResponse, NewSessionRequest, NewSessionResponse, OpenSessionRequest,
-    OpenSessionResponse, PageRequest, PageResponse, ResumeSessionRequest, ResumeSessionResponse,
-    RewindRequest, RewindResponse, SessionChangedNotification, SessionCost,
-    SessionDeletedNotification, SessionInfo, SessionUsage, SessionUsageChangedNotification,
+    MarkReadResponse, NewSessionRequest, NewSessionResponse, OpenSessionRequest, PageRequest,
+    ResumeSessionRequest, ResumeSessionResponse, RewindRequest, RewindResponse, SessionCost,
+    SessionInfo, SessionOrigin, SessionUsage, SessionUsageChangedNotification,
     SetSessionTitleRequest,
 };
 use uniji_protocol::time::now_ms;
+use uniji_server::asks::Request;
 use uniji_server::backend::{Emitted, History, Reply, Withdraw, Withdrawal};
+use uniji_server::file_links::KeptLinks;
 use uniji_server::fold;
-use uniji_server::held::{Upload, fetch_answer};
+use uniji_server::list_feed::{ListFeed, Rows};
+use uniji_server::prompt_text::text_with_links;
 use uniji_server::snapshot::SnapshotHold;
-use uniji_server::state::bound_status;
 use uniji_server::submissions::Submissions;
 use uniji_server::upload::MAX_UPLOAD;
 
@@ -69,7 +71,9 @@ use crate::question;
 use crate::reader::Reader;
 use crate::usage;
 use crate::workers::{self, Kind, Worker};
-use uniji_protocol::elicitation::{RespondElicitationRequest, RespondElicitationResponse};
+use uniji_protocol::elicitation::{
+    ElicitationRequestedNotification, RespondElicitationRequest, RespondElicitationResponse,
+};
 use uniji_protocol::session_options::{SessionOptionsRequest, SessionOptionsResponse};
 
 mod closing;
@@ -78,6 +82,8 @@ mod directory;
 mod drafts;
 mod outcome;
 use outcome::Verdict;
+mod registry;
+use registry::OpenSessions;
 mod resume;
 pub(crate) mod signin;
 mod terminals;
@@ -95,21 +101,15 @@ pub struct Hub {
     /// Set once the host refuses a redial, which no retry will get past.
     refused: tokio::sync::watch::Sender<bool>,
     pub(crate) host: Option<(String, Option<String>)>,
-    rows: Mutex<HashMap<String, SessionSummary>>,
+    list: ListFeed<Rows<SessionSummary>>,
     /// Sessions made here, which the host may list only once their first turn runs.
     made: Mutex<HashMap<String, SessionSummary>>,
     /// The host's agents, in its order, which a session is made under.
     agents: Mutex<Vec<AgentInfo>>,
     pub(crate) default_cwd: Option<String>,
     reader: Reader,
-    list_seq: AtomicU64,
     minted: AtomicU64,
-    /// Open sessions, by session URI.
-    live: tokio::sync::Mutex<HashMap<String, Arc<Live>>>,
-    /// The session each open chat belongs to, by chat URI.
-    chats: Mutex<HashMap<String, Arc<Live>>>,
-    /// Open sessions again, for the pump, which must not wait on `live`.
-    sessions: Mutex<HashMap<String, Arc<Live>>>,
+    open: OpenSessions,
     /// The terminals a running call names, by terminal URI.
     terminals: terminals::Followings,
     /// The model chosen by a new session's starting values, until it is opened.
@@ -126,8 +126,6 @@ pub struct Hub {
     workers: Mutex<HashMap<String, Worker>>,
     /// Dispatches from here waiting on the host's echo.
     outcomes: Mutex<outcome::Outcomes>,
-    /// The listings waiting on their pages, and what the root said meanwhile.
-    root_log: Mutex<(usize, Vec<(String, RootHeard)>)>,
     /// Each start key's session, made once however many starts ask for it.
     starts: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<String>>>>,
 }
@@ -210,15 +208,12 @@ impl Hub {
             last_seq: AtomicU64::new(u64::try_from(initialized.server_seq).unwrap_or_default()),
             refused: tokio::sync::watch::channel(false).0,
             host,
-            rows: Mutex::default(),
+            list: ListFeed::new(Rows::default(), events.clone()),
             made: Mutex::default(),
             agents: Mutex::new(agents),
             default_cwd,
-            list_seq: AtomicU64::new(0),
             minted: AtomicU64::new(0),
-            live: tokio::sync::Mutex::default(),
-            chats: Mutex::default(),
-            sessions: Mutex::default(),
+            open: OpenSessions::default(),
             terminals: Arc::default(),
             starting: Mutex::default(),
             events,
@@ -229,7 +224,6 @@ impl Hub {
             backgrounds: Mutex::default(),
             workers: Mutex::default(),
             starts: tokio::sync::Mutex::default(),
-            root_log: Mutex::default(),
             outcomes: Mutex::default(),
         });
         hub.sign_in(None).await;
@@ -257,24 +251,18 @@ impl Hub {
     async fn heard(&self, event: ClientEvent) {
         match event.event {
             SubscriptionEvent::SessionAdded(added) => {
-                self.log_root(
-                    &added.summary.resource,
-                    RootHeard::Listed(Box::new(added.summary.clone())),
-                );
                 let resource = added.summary.resource.clone();
                 self.listed(added.summary);
                 locked(&self.made).remove(&resource);
             }
             SubscriptionEvent::SessionRemoved(removed) => {
-                self.log_root(&removed.session, RootHeard::Removed);
                 self.forget_session(&removed.session).await;
                 self.removed(&removed.session);
             }
             SubscriptionEvent::SessionSummaryChanged(changed) => {
                 if let Ok(changes) = serde_json::to_value(&changed.changes) {
-                    self.log_root(&changed.session, RootHeard::Changed(changes));
+                    self.summary_changed(&changed.session, changes);
                 }
-                self.summary_changed(&changed.session, &changed.changes);
             }
             SubscriptionEvent::Action(envelope) => {
                 self.last_seq
@@ -353,19 +341,18 @@ impl Hub {
             return;
         }
         if let StateAction::ChatUsage(reported) = &envelope.action
-            && let Some(live) = locked(&self.chats).get(channel).cloned()
+            && let Some(live) = self.open.chat(channel)
         {
             self.read_usage(&live.session_id, None, usage::cost(&reported.usage));
         }
-        let session = locked(&self.sessions).get(channel).cloned();
+        let session = self.open.session(channel);
         if let (Some(live), StateAction::SessionConfigChanged(changed)) =
             (session, &envelope.action)
         {
             self.config_changed(live, changed).await;
             return;
         }
-        let live = locked(&self.chats).get(channel).cloned();
-        if let Some(live) = live {
+        if let Some(live) = self.open.chat(channel) {
             live.heard_live(envelope, &self.events).await;
             self.followed(&live).await;
         }
@@ -374,9 +361,7 @@ impl Hub {
     /// A chat another client made on the open session `channel`, followed as the catalog read
     /// does; a session not open reads it with its catalog on open.
     async fn chat_added(&self, channel: &str, summary: &ChatSummary) {
-        let main = locked(&self.sessions)
-            .get(channel)
-            .map(|live| live.chat.clone());
+        let main = self.open.session(channel).map(|live| live.chat.clone());
         if let Some(main) = main {
             let fresh = self.adopted_chats(channel, &main, std::slice::from_ref(summary));
             self.open_chats(fresh).await;
@@ -407,41 +392,32 @@ impl Hub {
     }
 
     fn listed(&self, summary: SessionSummary) {
+        let mut listed = self.list.lock();
         let session = self.row(&summary);
-        locked(&self.rows).insert(summary.resource.clone(), summary);
-        self.emit_list(Event::SessionChanged(SessionChangedNotification {
-            session,
-        }));
+        let resource = summary.resource.clone();
+        listed.put(&resource, summary);
+        listed.send_changed(session);
     }
 
     /// `changes` laid over the held summary; a session not held yet waits for the next listing.
-    fn summary_changed(&self, resource: &str, changes: &impl serde::Serialize) {
-        let held = locked(&self.rows).get(resource).cloned();
-        let merged = held.and_then(|held| merged(&held, &serde_json::to_value(changes).ok()?));
-        if let Some(summary) = merged {
-            self.listed(summary);
-        }
-    }
-
-    /// Keeps what the root says while a listing waits on its pages, to lay over them.
-    fn log_root(&self, resource: &str, heard: RootHeard) {
-        let mut log = locked(&self.root_log);
-        if log.0 > 0 {
-            log.1.push((resource.to_string(), heard));
+    fn summary_changed(&self, resource: &str, changes: serde_json::Value) {
+        let mut listed = self.list.lock();
+        let altered = listed.alter(resource, move |held| {
+            if let Some(summary) = merged(held, &changes) {
+                *held = summary;
+            }
+        });
+        if let Some(session) = altered.map(|summary| self.row(summary)) {
+            listed.send_changed(session);
         }
     }
 
     fn removed(&self, resource: &str) {
-        locked(&self.rows).remove(resource);
+        self.uploads.forget_session(resource);
+        let mut listed = self.list.lock();
+        listed.remove(resource);
         locked(&self.made).remove(resource);
-        self.emit_list(Event::SessionDeleted(SessionDeletedNotification {
-            session_id: resource.to_string(),
-        }));
-    }
-
-    fn emit_list(&self, event: Event) {
-        let seq = self.list_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.events.send((event, Some(seq)));
+        listed.send_deleted(resource.to_string());
     }
 
     /// Serves `session/list` from the host's sessions and those made here it does not list yet.
@@ -452,69 +428,35 @@ impl Hub {
     /// listed.
     pub async fn list_sessions(&self, params: ListSessionsRequest) -> Reply {
         uniji_server::check_list_sessions(&params)?;
-        let seq = self.list_seq.load(Ordering::Acquire);
-        let since = {
-            let mut log = locked(&self.root_log);
-            log.0 += 1;
-            log.1.len()
-        };
-        let listed = self.every_session().await;
-        let heard = {
-            let mut log = locked(&self.root_log);
-            log.0 -= 1;
-            let heard = log.1[since..].to_vec();
-            if log.0 == 0 {
-                log.1.clear();
-            }
-            heard
-        };
-        let mut summaries = listed?;
-        for (resource, heard) in heard {
-            let at = summaries
-                .iter()
-                .position(|summary| summary.resource == resource);
-            match (heard, at) {
-                (RootHeard::Listed(summary), Some(at)) => summaries[at] = *summary,
-                (RootHeard::Listed(summary), None) => summaries.push(*summary),
-                (RootHeard::Removed, Some(at)) => {
-                    summaries.remove(at);
-                }
-                (RootHeard::Changed(changes), Some(at)) => {
-                    if let Some(summary) = merged(&summaries[at], &changes) {
-                        summaries[at] = summary;
-                    }
-                }
-                (RootHeard::Removed | RootHeard::Changed(_), None) => {}
-            }
-        }
-        {
-            let mut made = locked(&self.made);
-            made.retain(|resource, _| {
-                summaries
-                    .iter()
-                    .all(|summary| summary.resource != *resource)
-            });
-            summaries.extend(made.values().cloned());
-        }
+        let reading = self.list.read();
+        let seq = reading.seq();
+        let summaries = self.every_session().await?;
+        let page = self.with_made(summaries);
         let admits = params.admits();
-        let mut sessions: Vec<_> = summaries
+        let (mut listed, page) = reading.finish(page);
+        listed.replace(&page);
+        let mut sessions: Vec<_> = page
             .iter()
-            .map(|summary| self.row(summary))
-            .filter(|row| admits(row))
+            .map(|(_, summary)| self.row(summary))
+            .chain(self.listed_workers(&listed))
+            .filter(admits)
             .collect();
-        {
-            let mut rows = locked(&self.rows);
-            rows.clear();
-            rows.extend(
-                summaries
-                    .into_iter()
-                    .map(|summary| (summary.resource.clone(), summary)),
-            );
-        }
-        sessions.extend(self.listed_workers().into_iter().filter(|row| admits(row)));
+        drop(listed);
         uniji_server::most_recent_first(&mut sessions);
         serde_json::to_value(ListSessionsResponse::new(sessions, seq))
             .map_err(|error| RpcError::internal_error(error.to_string()))
+    }
+
+    /// The host's `summaries`, and those of the sessions made here it does not list yet.
+    fn with_made(&self, summaries: Vec<SessionSummary>) -> Vec<(String, SessionSummary)> {
+        let mut page: Vec<_> = summaries
+            .into_iter()
+            .map(|summary| (summary.resource.clone(), summary))
+            .collect();
+        let mut made = locked(&self.made);
+        made.retain(|resource, _| page.iter().all(|(listed, _)| listed != resource));
+        page.extend(made.clone());
+        page
     }
 
     async fn every_session(&self) -> Result<Vec<SessionSummary>, RpcError> {
@@ -553,20 +495,11 @@ impl Hub {
         let _settled = live.settled().await;
         let transcript = live.transcript.lock().await;
         hold.begin();
-        let page = uniji_server::page::newest(transcript.entries(), params.limit);
-        let opened = OpenSessionResponse {
-            cursors: Vec::new(),
-            session_id: params.session_id,
-            transcript: page.entries,
-            pending_permissions: live.pending(),
-            pending_elicitations: live.pending_questions(),
-            state: bound_status(live.waits(), transcript.running),
-            seq: transcript.seq(),
-            config_options: uniji_server::model_config::present(&transcript.config_options),
-            available_commands: transcript.commands.clone(),
-            prompt_suggestions: Vec::new(),
-            earlier: page.earlier,
+        let pending = uniji_server::questions::Pending {
+            permissions: live.pending(),
+            elicitations: live.pending_questions(),
         };
+        let opened = transcript.opened(params.session_id, params.limit, pending, live.waits());
         serde_json::to_value(opened).map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
@@ -581,15 +514,8 @@ impl Hub {
         let _settled = live.settled().await;
         let transcript = live.transcript.lock().await;
         hold.begin();
-        let page = uniji_server::page::before(transcript.entries(), params.before, params.limit);
-        serde_json::to_value(PageResponse {
-            cursors: Vec::new(),
-            session_id: params.session_id,
-            transcript: page.entries,
-            earlier: page.earlier,
-            seq: transcript.seq(),
-        })
-        .map_err(|error| RpcError::internal_error(error.to_string()))
+        serde_json::to_value(transcript.paged(params.session_id, params.before, params.limit))
+            .map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
     /// The session's turn state now, as a replayed `state_update`.
@@ -601,9 +527,9 @@ impl Hub {
         let live = self.live(session_id).await?;
         let _settled = live.settled().await;
         let transcript = live.transcript.lock().await;
-        let status = bound_status(live.waits(), transcript.running);
+        let usage = locked(&self.usages).get(session_id).cloned();
         Ok((
-            uniji_server::replay::state(&session_id.to_string(), &status, None),
+            transcript.current_state(session_id, live.waits(), usage.as_ref()),
             0,
         ))
     }
@@ -634,13 +560,13 @@ impl Hub {
         &self,
         session_id: &str,
     ) -> Result<(Arc<Live>, Option<Vec<String>>), RpcError> {
-        let mut held = self.live.lock().await;
-        if let Some(live) = held.get(session_id) {
-            return Ok((Arc::clone(live), None));
+        let open = self.open.lock().await;
+        if let Some(live) = open.get(session_id) {
+            return Ok((live, None));
         }
         let worker = locked(&self.workers).get(session_id).cloned();
         if let Some(worker) = worker {
-            let parent = held.get(&worker.parent).cloned().ok_or_else(|| {
+            let parent = open.get(&worker.parent).ok_or_else(|| {
                 RpcError::unreachable("the sub-agent's parent session is not open")
             })?;
             let provider = worker.provider.clone().or_else(|| parent.provider.clone());
@@ -652,15 +578,15 @@ impl Hub {
                 .read_chat(
                     session_id,
                     session_id,
-                    (provider, None, config, parent.linker()),
+                    (provider, None, config, parent.linker().for_another_chat()),
                 )
                 .await?;
             if worker.takes_input() {
                 let options = live.held().options(self.agent(&live).as_ref(), true);
                 live.transcript.lock().await.config_options = options;
             }
-            held.insert(session_id.to_string(), Arc::clone(&live));
-            self.registered(&live, early).await;
+            open.insert_followed(&live);
+            self.caught_up_opening(&live, early).await;
             return Ok((live, Some(Vec::new())));
         }
         let session = self.session_state(session_id).await?;
@@ -678,6 +604,7 @@ impl Hub {
                 .as_ref()
                 .and_then(|directories| directories.first())
                 .and_then(|uri| list::path(uri)),
+            kept: KeptLinks::default(),
         };
         let starting = locked(&self.starting).get(session_id).cloned();
         let (live, early) = self
@@ -690,9 +617,8 @@ impl Hub {
         locked(&self.starting).remove(session_id);
         let options = live.held().options(self.agent(&live).as_ref(), true);
         live.transcript.lock().await.config_options = options;
-        locked(&self.sessions).insert(session_id.to_string(), Arc::clone(&live));
-        held.insert(session_id.to_string(), Arc::clone(&live));
-        self.registered(&live, early).await;
+        open.insert_session(&live);
+        self.caught_up_opening(&live, early).await;
         let beside = self.adopted_chats(session_id, &chat, &session.chats);
         Ok((live, Some(beside)))
     }
@@ -735,11 +661,10 @@ impl Hub {
         Ok((live, early))
     }
 
-    /// Lets the pump reach `live`'s chat, applying first what it heard while the chat opened.
-    async fn registered(&self, live: &Arc<Live>, mut early: ahp::SessionSubscription) {
-        locked(&self.chats).insert(live.chat.clone(), Arc::clone(live));
-        // The pump drops what it hears for this chat until it is registered just above; the
-        // subscription, attached before the request went out, kept those actions.
+    /// Applies what was heard while `live`'s chat opened, then lets its live feed through.
+    async fn caught_up_opening(&self, live: &Arc<Live>, mut early: ahp::SessionSubscription) {
+        // The pump drops what it hears for a chat not held yet; the subscription, attached
+        // before the request went out, kept those actions.
         while let Ok(Some(event)) = tokio::time::timeout(Duration::ZERO, early.recv()).await {
             if let SubscriptionEvent::Action(envelope) = event {
                 self.last_seq
@@ -794,11 +719,10 @@ impl Hub {
             Some(Kind::Subagent) => {
                 self.publish_worker(chat, &uniji_protocol::session::SessionState::Idle);
             }
-            Some(Kind::Chat) => self.emit_list(Event::SessionDeleted(SessionDeletedNotification {
-                session_id: chat.to_string(),
-            })),
-            None => {}
+            Some(Kind::Chat) => self.list.lock().send_deleted(chat.to_string()),
+            None => return,
         }
+        self.uploads.forget_session(chat);
         locked(&self.workers).remove(chat);
     }
 
@@ -818,6 +742,7 @@ impl Hub {
                     read_only: true,
                     provider: None,
                     parent: parent.to_string(),
+                    origin: Some(SessionOrigin::subagent(parent)),
                     title: named.title,
                     created_at: at,
                     published: None,
@@ -843,17 +768,21 @@ impl Hub {
             {
                 continue;
             }
-            let from = match &chat.origin {
+            let source = match &chat.origin {
                 Some(
                     ChatOrigin::Fork { chat: from, .. } | ChatOrigin::SideChat { chat: from, .. },
-                ) if from != main
-                    && (chats.iter().any(|known| known.resource == *from)
-                        || workers.contains_key(from)) =>
-                {
-                    from.clone()
-                }
-                _ => session_id.to_string(),
+                ) if from == main => Some(session_id.to_string()),
+                Some(
+                    ChatOrigin::Fork { chat: from, .. } | ChatOrigin::SideChat { chat: from, .. },
+                ) => Some(from.clone()),
+                _ => None,
             };
+            let from = source
+                .clone()
+                .filter(|from| {
+                    chats.iter().any(|known| known.resource == *from) || workers.contains_key(from)
+                })
+                .unwrap_or_else(|| session_id.to_string());
             workers.insert(
                 chat.resource.clone(),
                 Worker {
@@ -861,6 +790,7 @@ impl Hub {
                     read_only: chat.interactivity == Some(ChatInteractivity::ReadOnly),
                     provider: chat.provider.clone(),
                     parent: from,
+                    origin: source.map(SessionOrigin::forked),
                     title: chat.title.clone(),
                     created_at: at,
                     published: None,
@@ -881,18 +811,17 @@ impl Hub {
     }
 
     fn announce(&self, session_id: &str) {
-        if let Some(session) = self.session_row(session_id) {
-            self.emit_list(Event::SessionChanged(SessionChangedNotification {
-                session,
-            }));
+        let mut listed = self.list.lock();
+        if let Some(session) = self.session_row(&listed, session_id) {
+            listed.send_changed(session);
         }
     }
 
     /// The row `session_id` reads as: a listed session's, or a followed sub-agent's.
-    fn session_row(&self, session_id: &str) -> Option<SessionInfo> {
+    fn session_row(&self, rows: &Rows<SessionSummary>, session_id: &str) -> Option<SessionInfo> {
         let worker = locked(&self.workers).get(session_id).cloned();
         if let Some(worker) = worker {
-            let parent = self.session_row(&worker.parent)?;
+            let parent = self.session_row(rows, &worker.parent)?;
             let state = worker.published.clone()?;
             let mut row = workers::row(session_id, &worker, &parent, state);
             if let Some(provider) = worker.provider.as_ref().filter(|_| worker.takes_input()) {
@@ -901,7 +830,7 @@ impl Hub {
             }
             return Some(row);
         }
-        let listed = locked(&self.rows).get(session_id).cloned();
+        let listed = rows.get(session_id).cloned();
         let summary = listed.or_else(|| locked(&self.made).get(session_id).cloned())?;
         Some(self.row(&summary))
     }
@@ -978,9 +907,13 @@ impl Hub {
     /// For an open session, when it cannot be opened. For a new one, `cwdUnavailable` for a
     /// relative `cwd`, and `INVALID_PARAMS` for an agent the host lacks, or when it has none.
     pub async fn session_options(&self, params: SessionOptionsRequest) -> Reply {
-        let options = if let Some(session_id) = &params.session_id {
+        let (options, commands) = if let Some(session_id) = &params.session_id {
             let live = self.live(session_id).await?;
-            live.transcript.lock().await.config_options.clone()
+            let transcript = live.transcript.lock().await;
+            (
+                transcript.config_options.clone(),
+                transcript.commands.clone(),
+            )
         } else {
             let meta = params.uniji();
             let cwd = params
@@ -996,11 +929,12 @@ impl Hub {
                 config: self.resolved(&agent, cwd.as_deref()).await,
             };
             held.start(Some(&agent), &meta.config_options);
-            held.options(Some(&agent), false)
+            (held.options(Some(&agent), false), Vec::new())
         };
         serde_json::to_value(
             SessionOptionsResponse::new()
-                .config_options(uniji_server::model_config::present(&options)),
+                .config_options(uniji_server::model_config::present(&options))
+                .available_commands(commands),
         )
         .map_err(|error| RpcError::internal_error(error.to_string()))
     }
@@ -1061,12 +995,9 @@ impl Hub {
         uniji_protocol::prompt::check_prompt(&params.prompt, &list::prompt_capabilities())?;
         let live = self.live(&params.session_id.0).await?;
         let selection = live.held().selection(self.agent(&live).as_ref());
-        let (attachments, uploads) = files::attachments(
-            &files::locked(&self.uploads),
-            &live.session_id,
-            &params.prompt,
-        )?;
-        let mut message = person(params.text_of(), selection);
+        let (attachments, uploads) =
+            files::attachments(&self.uploads, &live.session_id, &params.prompt)?;
+        let mut message = person(text_with_links(&params.prompt), selection);
         message.attachments = (!attachments.is_empty()).then_some(attachments);
         let key = self.mint_id();
         let kind = match (live.running_turn().await, delivery) {
@@ -1113,7 +1044,7 @@ impl Hub {
                 std::future::pending().await
             };
             tokio::pin!(refused);
-            files::locked(&self.uploads).sent(&uploads);
+            self.uploads.sent(&uploads);
             if kind.is_some()
                 && let Some(signal) = withdrawal.queued()
             {
@@ -1268,7 +1199,9 @@ impl Hub {
         if let Some(prompt) = &prompt {
             uniji_protocol::prompt::check_prompt(prompt, &list::prompt_capabilities())?;
         }
-        let source_cwd = self.session_row(&source).and_then(|row| row.cwd);
+        let source_cwd = self
+            .session_row(&self.list.lock(), &source)
+            .and_then(|row| row.cwd);
         if let Some(cwd) = params.cwd.as_deref()
             && source_cwd.as_deref() != Some(Path::new(cwd))
         {
@@ -1286,15 +1219,16 @@ impl Hub {
             .map(|prompt| {
                 let selection = started.selection(agent.as_ref());
                 let (attachments, uploads) =
-                    files::attachments(&files::locked(&self.uploads), &live.session_id, &prompt)?;
-                let request = uniji_protocol::prompt::PromptRequest::new(source.clone(), prompt);
-                let mut message = person(request.text_of(), selection);
+                    files::attachments(&self.uploads, &live.session_id, &prompt)?;
+                let mut message = person(text_with_links(&prompt), selection);
                 message.attachments = (!attachments.is_empty()).then_some(attachments);
                 Ok::<_, RpcError>((message, uploads))
             })
             .transpose()?;
         let chat = format!("ahp-chat:/{}", self.mint_id());
-        let title = self.session_row(&source).map(|row| row.title);
+        let title = self
+            .session_row(&self.list.lock(), &source)
+            .map(|row| row.title);
         self.create_chat(CreateChatParams {
             channel: self.owning_session(&source),
             meta: None,
@@ -1307,12 +1241,13 @@ impl Hub {
         })
         .await?;
         if let Some((_, uploads)) = &initial_message {
-            files::locked(&self.uploads).sent(uploads);
+            self.uploads.sent(uploads);
         }
         locked(&self.workers).entry(chat.clone()).or_insert(Worker {
             kind: Kind::Chat,
             read_only: false,
             provider: live.provider.clone(),
+            origin: Some(SessionOrigin::forked(source.clone())),
             parent: source,
             title: title.unwrap_or_default(),
             created_at: now_ms(),
@@ -1376,108 +1311,107 @@ impl Hub {
         owner
     }
 
-    /// Answers an open question with the form the person filled in.
+    /// The session that `knows` the request `id`, waiting or resolved.
+    async fn live_asking<Q: Request>(
+        &self,
+        id: &str,
+        knows: impl Fn(&Live) -> bool,
+    ) -> Result<Arc<Live>, RpcError> {
+        let open = self.open.lock().await.all();
+        let live = open.into_iter().find(|live| knows(live));
+        live.ok_or_else(|| Q::unknown(id, None))
+    }
+
+    /// Answers an open question with the form the person filled in, once the host accepts it.
     ///
     /// # Errors
     ///
-    /// `INVALID_PARAMS` when the elicitation is not pending, and `unreachable` when the answer
-    /// cannot be sent.
+    /// `UNKNOWN_ELICITATION` when the elicitation is not pending, `answerRefused` when the
+    /// answer does not fit the form, `INVALID_PARAMS` when the host rejects it, and
+    /// `unreachable` when it cannot be sent or is never confirmed.
     pub async fn respond_elicitation(&self, params: RespondElicitationRequest) -> Reply {
-        let elicitation_id = params.elicitation_id.to_string();
-        let lives: Vec<Arc<Live>> = self.live.lock().await.values().cloned().collect();
-        let Some((live, question)) = lives.into_iter().find_map(|live| {
-            live.question(&elicitation_id)
-                .map(|question| (live, question))
-        }) else {
-            return Err(RpcError::invalid_params(format!(
-                "elicitation {elicitation_id} is not pending"
-            )));
-        };
-        self.client()
-            .dispatch(
-                live.chat.clone(),
-                StateAction::ChatInputCompleted(question::completion(&question, &params.response)),
-            )
-            .await
-            .map_err(|error| RpcError::unreachable(error.to_string()))?;
+        let id = params.elicitation_id.to_string();
+        let live = self
+            .live_asking::<ElicitationRequestedNotification>(&id, |live| {
+                live.questioning.knows(&id)
+            })
+            .await?;
+        let (_turn, completion) = live
+            .questioning
+            .answerable(&id, &params.response, |(question, _)| {
+                question::completion(question, &params.response)
+            })
+            .await?;
+        self.dispatch_confirmed(
+            live.chat.clone(),
+            StateAction::ChatInputCompleted(completion),
+        )
+        .await?;
         serde_json::to_value(RespondElicitationResponse {})
             .map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
-    /// Answers an open permission with the option the person chose.
+    /// Answers an open permission with the option the person chose, once the host accepts it.
     ///
     /// # Errors
     ///
-    /// `INVALID_PARAMS` when the permission is not pending or has no such option, and
-    /// `unreachable` when the answer cannot be sent.
+    /// `UNKNOWN_PERMISSION` when the permission is not pending, `INVALID_PARAMS` when the
+    /// outcome is not known, names no option of it, or the host rejects it, and `unreachable`
+    /// when it cannot be sent or is never confirmed.
     pub async fn respond_permission(&self, params: RespondPermissionRequest) -> Reply {
-        let permission_id = params.permission_id.clone();
-        let lives: Vec<Arc<Live>> = self.live.lock().await.values().cloned().collect();
-        let Some((live, ask)) = lives
-            .into_iter()
-            .find_map(|live| live.ask(&permission_id).map(|ask| (live, ask)))
-        else {
-            return Err(RpcError::invalid_params(format!(
-                "permission {permission_id} is not pending"
-            )));
-        };
-        let picked = match &params.outcome {
-            v2::RequestPermissionOutcome::Selected(selected) => {
-                let id = selected.option_id.to_string();
-                Some(
-                    ask.options
-                        .iter()
-                        .find(|option| option.id == id)
-                        .cloned()
-                        .ok_or_else(|| {
-                            RpcError::invalid_params(format!(
-                                "permission {permission_id} has no option {id}"
-                            ))
-                        })?,
-                )
+        let answer = params.answer()?;
+        let id = params.permission_id.clone();
+        let live = self
+            .live_asking::<PermissionRequestedNotification>(&id, |live| live.asking.knows(&id))
+            .await?;
+        let outcome = uniji_server::permission::outcome(&answer);
+        let (_turn, ask) = live
+            .asking
+            .answerable(&id, &outcome, |(ask, _)| ask.clone())
+            .await?;
+        let picked = match answer {
+            PermissionAnswer::Selected(option_id) => {
+                let mut options = ask.options.iter();
+                options.find(|option| option.id == option_id).cloned()
             }
-            _ => None,
+            PermissionAnswer::Dismissed => None,
         };
         let approved = picked
             .as_ref()
             .is_some_and(|option| option.kind == ConfirmationOptionKind::Approve);
-        if let Some(option) = &picked {
-            live.answering(&permission_id, &option.id);
-        }
-        if ask.result {
-            self.client()
-                .dispatch(
-                    live.chat.clone(),
-                    StateAction::ChatToolCallResultConfirmed(ChatToolCallResultConfirmedAction {
-                        turn_id: ask.turn_id,
-                        tool_call_id: ask.tool_call_id,
-                        meta: None,
-                        approved,
-                    }),
-                )
-                .await
-                .map_err(|error| RpcError::unreachable(error.to_string()))?;
-            return Ok(json!({}));
-        }
-        let action = ChatToolCallConfirmedAction {
-            turn_id: ask.turn_id,
-            tool_call_id: ask.tool_call_id,
-            meta: None,
-            approved,
-            confirmed: approved.then_some(ToolCallConfirmationReason::UserAction),
-            reason: (!approved).then_some(ToolCallCancellationReason::Denied),
-            edited_tool_input: None,
-            user_suggestion: None,
-            reason_message: None,
-            selected_option_id: picked.map(|option| option.id),
+        let picked = picked.map(|option| option.id);
+        // A host may record the answer without its option, which is then read off this.
+        live.asking
+            .change(&id, |(ask, _)| ask.answered.clone_from(&picked));
+        let action = if ask.result {
+            StateAction::ChatToolCallResultConfirmed(ChatToolCallResultConfirmedAction {
+                turn_id: ask.turn_id,
+                tool_call_id: ask.tool_call_id,
+                meta: None,
+                approved,
+            })
+        } else {
+            StateAction::ChatToolCallConfirmed(ChatToolCallConfirmedAction {
+                turn_id: ask.turn_id,
+                tool_call_id: ask.tool_call_id,
+                meta: None,
+                approved,
+                confirmed: approved.then_some(ToolCallConfirmationReason::UserAction),
+                reason: (!approved).then_some(ToolCallCancellationReason::Denied),
+                edited_tool_input: None,
+                user_suggestion: None,
+                reason_message: None,
+                selected_option_id: picked,
+            })
         };
-        self.client()
-            .dispatch(
-                live.chat.clone(),
-                StateAction::ChatToolCallConfirmed(action),
-            )
-            .await
-            .map_err(|error| RpcError::unreachable(error.to_string()))?;
+        let sent = self.dispatch_confirmed(live.chat.clone(), action).await;
+        if sent
+            .as_ref()
+            .is_err_and(|error| error.code == error_code::INVALID_PARAMS)
+        {
+            live.asking.change(&id, |(ask, _)| ask.answered = None);
+        }
+        sent?;
         Ok(json!({}))
     }
 
@@ -1521,7 +1455,7 @@ impl Hub {
     /// confirm a starting value. A value the session does not take is left out.
     pub async fn resume(&self, params: ResumeSessionRequest) -> Reply {
         let id = params.session_id.clone();
-        let archived = locked(&self.rows).get(&id).is_some_and(|row| {
+        let archived = self.list.lock().get(&id).is_some_and(|row| {
             SessionStatus::from_bits(row.status).bits() & SessionStatus::IsArchived.bits() != 0
         });
         if archived {
@@ -1630,7 +1564,6 @@ impl Hub {
                     )
                     .await;
                 Self::gone(disposed)?;
-                self.log_root(&session_id, RootHeard::Removed);
                 self.forget_session(&session_id).await;
                 self.removed(&session_id);
             }
@@ -1660,14 +1593,14 @@ impl Hub {
     }
 
     pub(crate) fn lists(&self, session_id: &str) -> bool {
-        locked(&self.rows).contains_key(session_id)
+        self.list.lock().contains_key(session_id)
             || locked(&self.made).contains_key(session_id)
             || locked(&self.workers).contains_key(session_id)
     }
 
     /// The followed chats listed now: each sub-agent still working or waiting on a person, and
     /// every other chat.
-    fn listed_workers(&self) -> Vec<SessionInfo> {
+    fn listed_workers(&self, rows: &Rows<SessionSummary>) -> Vec<SessionInfo> {
         let held: Vec<(String, Worker)> = locked(&self.workers)
             .iter()
             .map(|(id, worker)| (id.clone(), worker.clone()))
@@ -1679,7 +1612,7 @@ impl Hub {
                     .as_ref()
                     .is_some_and(|state| workers::is_listed(worker, state))
             })
-            .filter_map(|(id, _)| self.session_row(id))
+            .filter_map(|(id, _)| self.session_row(rows, id))
             .collect()
     }
 
@@ -1766,7 +1699,7 @@ impl Hub {
     /// A session the host already lists, or that was made here, whose id is `id`, under any agent.
     fn known_under(&self, id: &str) -> Option<String> {
         let suffix = format!(":/{id}");
-        let rows = locked(&self.rows);
+        let rows = self.list.lock();
         let made = locked(&self.made);
         rows.keys()
             .chain(made.keys())
@@ -1834,18 +1767,7 @@ impl Hub {
     /// `INVALID_PARAMS` for a MIME type that is not `type/subtype` or data that is not base64,
     /// and `tooLarge` past the size an upload may be. The host is not asked.
     pub fn upload(&self, params: UploadFileRequest) -> Reply {
-        let bytes = uniji_server::upload::decode_upload(&params, MAX_UPLOAD)?;
-        let id = files::locked(&self.uploads).keep(Upload::new(
-            params.session_id.clone(),
-            params.mime_type.clone(),
-            params.data,
-        ));
-        Ok(uniji_server::upload::uploaded_link(
-            &params.name,
-            &params.mime_type,
-            bytes.len(),
-            &id,
-        ))
+        self.uploads.upload(params, MAX_UPLOAD)
     }
 
     /// Serves `_sh.uniji/file/fetch` of a file in the browsable root or one a transcript links.
@@ -1863,9 +1785,7 @@ impl Hub {
         if uniji_protocol::prompt::media_id(&params.uri).is_some() {
             return self.fetch_linked(params).await;
         }
-        let held = files::locked(&self.uploads).fetched(&params.uri)?;
-        let fetched = fetch_answer(&params.uri, held, params.preview, MAX_UPLOAD)?;
-        serde_json::to_value(fetched).map_err(|error| RpcError::internal_error(error.to_string()))
+        self.uploads.fetch(params, MAX_UPLOAD)
     }
 }
 
@@ -1877,14 +1797,6 @@ fn decoded_session(snapshot: Option<Snapshot>) -> Option<SessionState> {
         SnapshotState::Unknown(state) => serde_json::from_value(state).ok(),
         _ => None,
     }
-}
-
-/// A root notification about one session.
-#[derive(Clone)]
-enum RootHeard {
-    Listed(Box<SessionSummary>),
-    Removed,
-    Changed(serde_json::Value),
 }
 
 /// `changes` laid over `summary`, a null leaving its field as it was.

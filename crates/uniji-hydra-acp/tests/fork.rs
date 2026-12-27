@@ -7,7 +7,6 @@ use crate::common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{call, handshaken};
 use insta::assert_json_snapshot;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -21,11 +20,12 @@ use uniji_protocol::initialize::AgentCapabilitiesExt;
 use uniji_protocol::prompt::{PromptRequest, PromptRequestExt};
 use uniji_protocol::session::{
     ForkCapability, ForkHistory, ListSessionsRequest, ListSessionsResponse, OpenSessionRequest,
-    OpenSessionResponse,
+    OpenSessionResponse, SessionOrigin,
 };
 use uniji_server::backend::Emitted;
 use uniji_server::features::Advertises;
 use uniji_server::snapshot::SnapshotHold;
+use uniji_server::testing::ServedClient;
 
 const TOKEN: &str = "secret";
 const SESSION: &str = "hydra_session_1";
@@ -110,8 +110,8 @@ async fn prompts_held(hub: &Hub, id: &str) -> Vec<String> {
 }
 
 async fn fork(hub: &Arc<Hub>, params: Value) -> Value {
-    let mut client = handshaken(Arc::clone(hub)).await;
-    call(&mut client, 1, "session/fork", params).await
+    let mut client = ServedClient::greeted(Arc::clone(hub)).await;
+    client.call("session/fork", params).await
 }
 
 fn forked(reply: &Value) -> String {
@@ -455,20 +455,26 @@ async fn a_forks_prompt_is_its_first_turn() {
 }
 
 #[tokio::test]
-async fn an_unprompted_fork_is_listed() {
+async fn an_unprompted_fork_is_listed_under_its_source() {
     let hydra = started().await;
     let hub = connected_to(&hydra).await;
     prompted(&hub, &["one"]).await;
 
     let id = forked(&fork(&hub, json!({"sessionId": SESSION})).await);
 
-    assert!(
-        listed(&hub)
-            .await
-            .sessions
-            .iter()
-            .any(|session| session.id == id)
+    let rows = listed(&hub).await.sessions;
+    let place = |id: &str| {
+        let row = rows.iter().find(|row| row.id == id).expect("listed");
+        (row.uniji.parent.clone(), row.uniji.origin.clone())
+    };
+    assert_eq!(
+        place(&id),
+        (
+            Some(SESSION.to_string()),
+            Some(SessionOrigin::forked(SESSION))
+        )
     );
+    assert_eq!(place(SESSION), (None, None));
 }
 
 #[tokio::test]

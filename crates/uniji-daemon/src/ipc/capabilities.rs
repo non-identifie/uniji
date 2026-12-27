@@ -32,11 +32,12 @@ fn session_capabilities(
         .with(key::PAGE)
         .with(key::ARCHIVE_FORCE)
         .with(key::GENERATE_TITLE)
+        .with(key::PARENT)
         .with(key::ATTENTION)
         .with(key::PENDING_ARCHIVE)
         .with_marks(&[
             uniji_protocol::initialize::MarkKind::Pinned,
-            uniji_protocol::initialize::MarkKind::Parked,
+            uniji_protocol::initialize::MarkKind::SetAside,
         ])
 }
 

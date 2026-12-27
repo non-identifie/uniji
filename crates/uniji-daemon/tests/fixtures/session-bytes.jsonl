@@ -31,8 +31,10 @@
 {"kind":"unarchived"}
 {"kind":"marked","mark":"pinned"}
 {"kind":"marked","mark":"default"}
-{"kind":"marked","mark":"parked"}
+{"kind":"marked","mark":"set_aside"}
 {"kind":"marked","mark":"later"}
+{"kind":"moved","parent":"stub:1:above"}
+{"kind":"moved","parent":null}
 {"kind":"needs_user","reason":"Sign in"}
 {"kind":"needs_user","reason":null}
 {"kind":"needs_user","reason":"Merge","details":"Checks are green"}

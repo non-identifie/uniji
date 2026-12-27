@@ -14,7 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::watch;
 use uniji_protocol::entry::v2;
 use uniji_server::fold::{
-    TurnState, append_terminal_output, fold_terminal_update, open_call_terminal,
+    TurnState, append_capped_output, fold_terminal_update, open_call_terminal, output_can_grow,
 };
 use uniji_server::sink::TranscriptSink;
 
@@ -24,9 +24,6 @@ use crate::session_file::Transcript;
 use crate::state::SharedState;
 
 const POLL: Duration = Duration::from_millis(250);
-
-/// Past this the terminal stops growing; the file itself stays whole for the agent.
-const MAX_FOLLOWED: u64 = 1 << 20;
 
 const CHUNK: usize = 64 * 1024;
 
@@ -104,23 +101,15 @@ async fn read_new(
     if file.seek(SeekFrom::Start(offset)).await.is_err() {
         return offset;
     }
+    let terminal_id = follow.tool_call_id.as_str();
     let mut buffer = vec![0; CHUNK];
-    while offset < MAX_FOLLOWED {
-        let room = usize::try_from(MAX_FOLLOWED - offset)
-            .unwrap_or(CHUNK)
-            .min(CHUNK);
-        let read = match file.read(&mut buffer[..room]).await {
+    while output_can_grow(sink, terminal_id).await {
+        let read = match file.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
             Ok(read) => read,
         };
         offset += read as u64;
-        let data = data_encoding::BASE64.encode(&buffer[..read]);
-        append_terminal_output(
-            sink,
-            turn,
-            v2::TerminalOutputChunk::new(follow.tool_call_id.as_str(), data),
-        )
-        .await;
+        append_capped_output(sink, turn, terminal_id, &buffer[..read]).await;
     }
     offset
 }

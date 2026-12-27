@@ -194,8 +194,8 @@ pub enum Section {
     Unread,
     /// Nothing asked, nothing running.
     Idle,
-    /// What a person parked, until it is blocked on them.
-    Parked,
+    /// What a person set aside, until it is blocked on them.
+    SetAside,
     /// Closed and filed away, and listed only when asked for.
     Archived,
 }
@@ -208,7 +208,7 @@ impl Section {
         Self::Working,
         Self::Unread,
         Self::Idle,
-        Self::Parked,
+        Self::SetAside,
         Self::Archived,
     ];
 
@@ -220,7 +220,7 @@ impl Section {
             Self::Working => "Working",
             Self::Unread => "Unread",
             Self::Idle => "Idle",
-            Self::Parked => "Parked",
+            Self::SetAside => "Set Aside",
             Self::Archived => "Archived",
         }
     }
@@ -232,7 +232,7 @@ impl Section {
             Self::Working => "working",
             Self::Unread => "unread",
             Self::Idle => "idle",
-            Self::Parked => "parked",
+            Self::SetAside => "set aside",
             Self::Archived => "archived",
         }
     }
@@ -243,11 +243,11 @@ pub(crate) fn archived(info: &SessionInfo) -> bool {
 }
 
 /// What a session asks of its reader, whatever its mark: *Needs you*,
-/// *Working*, *Unread* or *Idle*, by the first rule that matches. A parked
-/// session awaiting a person asks nothing until a request blocks it.
+/// *Working*, *Unread* or *Idle*, by the first rule that matches. A session
+/// set aside awaiting a person asks nothing until a request blocks it.
 pub fn asks(info: &SessionInfo) -> Section {
     let meta = &info.uniji;
-    let awaited = meta.needs_user.is_some() && meta.mark != SessionMark::Parked;
+    let awaited = meta.needs_user.is_some() && meta.mark != SessionMark::SetAside;
     match info.status() {
         SessionState::RequiresAction => Section::NeedsYou,
         SessionState::Running => Section::Working,
@@ -266,7 +266,7 @@ pub fn section(info: &SessionInfo) -> Section {
     }
     match (&info.uniji.mark, asks(info)) {
         (SessionMark::Pinned, _) => Section::Pinned,
-        (SessionMark::Parked, asked) if asked != Section::NeedsYou => Section::Parked,
+        (SessionMark::SetAside, asked) if asked != Section::NeedsYou => Section::SetAside,
         (_, asked) => asked,
     }
 }
@@ -398,7 +398,7 @@ pub(crate) fn state_words(info: &SessionInfo, filed: Section) -> Vec<String> {
     if filed == Section::Archived {
         return said;
     }
-    if matches!(filed, Section::Pinned | Section::Parked) {
+    if matches!(filed, Section::Pinned | Section::SetAside) {
         said.push(asks(info).word().to_string());
     }
     match info.status() {
@@ -610,7 +610,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_session_is_filed_by_the_first_rule_that_matches() {
-        use Section::{Archived, Idle, NeedsYou, Parked, Pinned, Unread, Working};
+        use Section::{Archived, Idle, NeedsYou, Pinned, SetAside, Unread, Working};
         for (meta, asked, filed) in [
             (json!({"state": "requires_action"}), NeedsYou, NeedsYou),
             (
@@ -650,17 +650,17 @@ pub(crate) mod tests {
                 Pinned,
             ),
             (
-                json!({"mark": "parked", "state": "running"}),
+                json!({"mark": "set_aside", "state": "running"}),
                 Working,
-                Parked,
+                SetAside,
             ),
             (
-                json!({"mark": "parked", "needsUser": "review it"}),
+                json!({"mark": "set_aside", "needsUser": "review it"}),
                 Idle,
-                Parked,
+                SetAside,
             ),
             (
-                json!({"mark": "parked", "state": "requires_action"}),
+                json!({"mark": "set_aside", "state": "requires_action"}),
                 NeedsYou,
                 NeedsYou,
             ),
@@ -721,8 +721,8 @@ pub(crate) mod tests {
             ),
             row("awaited", &json!({"needsUser": "review it"})),
             row(
-                "parked-awaited",
-                &json!({"needsUser": "review it", "mark": "parked"}),
+                "set-aside-awaited",
+                &json!({"needsUser": "review it", "mark": "set_aside"}),
             ),
             row("waking", &json!({"background": 1})),
             row("unread", &json!({"unreadSince": NOW})),
@@ -840,11 +840,11 @@ pub(crate) mod tests {
             "needs you"
         );
         assert_eq!(
-            said(json!({"mark": "parked", "state": "_sh.uniji/asleep", "unreadSince": NOW})),
+            said(json!({"mark": "set_aside", "state": "_sh.uniji/asleep", "unreadSince": NOW})),
             "unread · asleep"
         );
         assert_eq!(
-            said(json!({"mark": "parked", "state": "running"})),
+            said(json!({"mark": "set_aside", "state": "running"})),
             "working"
         );
         assert_eq!(

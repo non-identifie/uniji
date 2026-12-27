@@ -1,12 +1,10 @@
 //! Starting a hydra session through the translator.
 
-use crate::common;
 use uniji_server::snapshot::SnapshotHold;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{call, handshaken};
 use serde_json::{Value, json};
 use uniji_hydra_acp::Hub;
 use uniji_hydra_acp::testing::FakeHydra;
@@ -15,6 +13,7 @@ use uniji_protocol::session::{
     ListSessionsRequest, ListSessionsResponse, NewSessionResponse, OpenSessionRequest,
 };
 use uniji_protocol::session_options::SessionConfigOption;
+use uniji_server::testing::ServedClient;
 
 const TOKEN: &str = "secret";
 
@@ -41,8 +40,8 @@ async fn connected() -> (FakeHydra, Arc<Hub>) {
 }
 
 async fn new_session(hub: &Arc<Hub>, params: Value) -> Value {
-    let mut client = handshaken(Arc::clone(hub)).await;
-    call(&mut client, 1, "session/new", params).await
+    let mut client = ServedClient::greeted(Arc::clone(hub)).await;
+    client.call("session/new", params).await
 }
 
 fn created(reply: &Value) -> NewSessionResponse {
@@ -141,16 +140,10 @@ async fn what_hydra_sends_right_behind_the_reply_is_held() {
         "sessionUpdate": "available_commands_update",
         "availableCommands": [{"name": "hello", "description": "Say hello"}],
     }));
-    let mut client = handshaken(Arc::clone(&hub)).await;
+    let mut client = ServedClient::greeted(Arc::clone(&hub)).await;
 
     for attempt in 0..50 {
-        let reply = call(
-            &mut client,
-            attempt + 1,
-            "session/new",
-            json!({"cwd": "/tmp/w"}),
-        )
-        .await;
+        let reply = client.call("session/new", json!({"cwd": "/tmp/w"})).await;
         let session = created(&reply);
         let held = tokio::time::timeout(Duration::from_secs(5), async {
             loop {

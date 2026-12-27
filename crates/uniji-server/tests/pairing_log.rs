@@ -7,7 +7,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use uniji_server::devices::{DEVICES_FILE, DeviceStore};
+use uniji_server::devices::{CODE_LIFETIME, DEVICES_FILE, DeviceStore};
 use uniji_server::pair::upgrade_device;
 
 const STRANGER: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
@@ -26,8 +26,8 @@ impl std::io::Write for Captured {
     }
 }
 
-async fn wrong_code_from(store: &DeviceStore, source: IpAddr) -> String {
-    let body = r#"{"code":"NOTACODE00","name":"phone"}"#;
+async fn trade_from(store: &DeviceStore, source: IpAddr, code: &str) -> String {
+    let body = format!(r#"{{"code":"{code}","name":"phone"}}"#);
     let request = format!(
         "POST /pair HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\n\r\n{body}",
@@ -46,7 +46,7 @@ async fn wrong_code_from(store: &DeviceStore, source: IpAddr) -> String {
 }
 
 #[tokio::test]
-async fn a_refused_or_throttled_trade_is_logged_with_its_source() {
+async fn a_refused_expired_or_throttled_trade_is_logged_with_its_source() {
     let captured = Captured::default();
     let writer = captured.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -59,9 +59,14 @@ async fn a_refused_or_throttled_trade_is_logged_with_its_source() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = DeviceStore::open(&dir.path().join(DEVICES_FILE)).expect("opens");
 
+    let expired = store.clone().with_clock(|| 1).mint_code().expect("mints");
+    let store = store.with_clock(|| 1 + CODE_LIFETIME.as_secs());
+    let answer = trade_from(&store, STRANGER, &expired).await;
+    assert!(answer.starts_with("HTTP/1.1 401 "), "{answer}");
+
     let mut refused = 0;
     loop {
-        let answer = wrong_code_from(&store, STRANGER).await;
+        let answer = trade_from(&store, STRANGER, "NOTACODE00").await;
         if answer.starts_with("HTTP/1.1 429 ") {
             break;
         }
@@ -76,7 +81,8 @@ async fn a_refused_or_throttled_trade_is_logged_with_its_source() {
             .count()
     };
     assert!(refused > 0);
-    assert_eq!(from_stranger("WARN"), refused, "{log}");
+    assert_eq!(from_stranger("WARN"), refused + 1, "{log}");
     assert_eq!(from_stranger("pairing code refused"), refused, "{log}");
+    assert_eq!(from_stranger("pairing code expired"), 1, "{log}");
     assert_eq!(from_stranger("pairing trade throttled"), 1, "{log}");
 }

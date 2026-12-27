@@ -94,12 +94,13 @@ any other key of `_meta`:
 | `background` | integer | absent: unknown | 0 or more | How much of the session's work is still live in the background ([Background and unread](#background-and-unread)) |
 | `backgroundPaused` | integer | absent: none is paused | at most `background` | How much of `background` is paused ([Background and unread](#background-and-unread)) |
 | `unreadSince` | integer | absent: read | epoch milliseconds | The earliest turn end no client has read ([Background and unread](#background-and-unread)) |
-| `mark` | string | absent: `default` | `pinned`, `parked` | Where a person keeps the session in the list ([Mark](#mark)) |
+| `mark` | string | absent: `default` | `pinned`, `set_aside` | Where a person keeps the session in the list ([Mark](#mark)) |
 | `needsUser` | string | absent: nobody is awaited | | What the agent says a person has to do before anything moves ([Background and unread](#background-and-unread)) |
 | `attention` | `{details?}` | absent: no agent raised a request | | What an agent asked beside `needsUser`, which a person can dismiss ([Background and unread](#background-and-unread)) |
 | `pendingArchive` | string | absent: none waits | `armed`, `checking` | The archive the running turn holds ([Pending archive](#pending-archive)) |
 | `unattended` | boolean | absent: `false` | | The session was started unattended ([Unattended](#unattended)) |
-| `parent` | string | absent: none | | The id of the session whose agent started this one ([Parent](#parent)) |
+| `parent` | string | absent: none | | The id of the session this one sits under ([Parent](#parent)) |
+| `origin` | `{sessionId, kind}` | absent: made from nothing | `kind`: `started`, `forked`, `subagent` | The session this one came from, and how ([Origin](#origin)) |
 | `subagent` | boolean | absent: `false` | | The session is an agent's own sub-agent ([Sub-agent](#sub-agent)) |
 
 Every timestamp Uniji defines is Unix epoch milliseconds. `updatedAt` is ACP's,
@@ -341,7 +342,7 @@ A client MUST read a value it does not know as none.
 ### Mark
 
 `mark` is where a person keeps a session in the list, set by
-`_sh.uniji/session/set_mark` ([session-setup.md](./session-setup.md#pinning-or-parking-a-session))
+`_sh.uniji/session/set_mark` ([session-setup.md](./session-setup.md#pinning-or-setting-aside-a-session))
 on a server that lists a mark in `capabilities.session._meta["sh.uniji/mark"]`. It
 is Uniji's: ACP has no notion of it.
 
@@ -349,9 +350,9 @@ is Uniji's: ACP has no notion of it.
 | --- | --- |
 | `pinned` | Kept above the rest of the list until unpinned |
 | `default` | Ordered with the rest; sent by omitting `mark` |
-| `parked` | Kept below the rest of the list until unparked. Still live and listed, unlike an archived session |
+| `set_aside` | Kept below the rest of the list until brought back. Still live and listed, unlike an archived session |
 
-One field holds both, so a session is never pinned and parked at once. The
+One field holds both, so a session is never pinned and set aside at once. The
 server holds it, so every client shows the same mark. An archived session is
 always `default`: archiving clears the mark.
 
@@ -379,17 +380,40 @@ once, at the start, and the server keeps it for as long as it keeps the session.
 
 ### Parent
 
-`parent` is the id of the session whose agent started this one, on the same
-server. It is set once, at the start, from `session/new`'s `parent`
-([session-setup.md](./session-setup.md#creating-a-session)) or by the server
-itself, and the server keeps it for as long as it keeps the session.
+`parent` is the id of the session this one sits under, on the same server. A
+new session starts under its [origin](#origin), a fork included: the server sets
+`parent` when it creates the session. On a server that lists `sh.uniji/parent` in
+`capabilities.session._meta`, `_sh.uniji/session/set_parent` moves it under another
+session or to the top level ([session-setup.md](./session-setup.md#moving-a-session)).
 
 - **It is information for a reader**, never a gate: it changes nothing either
   session may do. A client MAY draw a session under its parent.
-- **A fork has no parent.**
 - **A session outlives its parent.** A session whose parent is not in the list
   is drawn as a row of its own.
 - A server with nothing to say omits it, and its sessions are drawn flat.
+- **A server that serves no move leaves the wire unchanged for it**: a client MAY
+  keep a parent itself, keyed by the server and the session, and draw the list by
+  it. A parent on a server that serves the move is read from the server only.
+
+### Origin
+
+`origin` is the session this one came from, on the same server, and how:
+
+| `kind` | This session |
+| --- | --- |
+| `started` | was started by the other's agent, as `session/new`'s `parent` says ([session-setup.md](./session-setup.md#creating-a-session)) or as the server knows itself |
+| `forked` | is a fork of the other ([fork.md](./fork.md)) |
+| `subagent` | is a [sub-agent](#sub-agent) of the other's agent |
+
+- The server sets it when it creates the session, MUST NOT change it, and keeps
+  it for as long as it keeps the session. It is the history where `parent` is
+  the place.
+- A fork's origin is the session it was forked from, itself a fork or not.
+- **It outlives the session it names.** The `sessionId` MAY name a session no
+  longer listed.
+- A server omits it on a session made from nothing, and on one whose source it
+  does not know, which MAY still have a `parent`.
+- A client MUST tolerate a `kind` it does not know, and reads it as no origin.
 
 ### Sub-agent
 
@@ -397,8 +421,9 @@ itself, and the server keeps it for as long as it keeps the session.
 parent's work: ACP's subagent session
 (`subagent_update`,
 [#2939](https://github.com/agentclientprotocol/agent-client-protocol/pull/2939)),
-which a server lists as a session of its own. Its `parent` is the session whose
-agent delegated to it, and the `agent` call on the parent names it
+which a server lists as a session of its own. Its `parent` and its `origin`'s
+`sessionId` are the session whose agent delegated to it, and the `agent` call on
+the parent names it
 ([tool-calls.md](./tool-calls.md#what-each-kind-carries)).
 
 - **It is listed while it is live.** A server lists a sub-agent while its
@@ -414,10 +439,11 @@ agent delegated to it, and the `agent` call on the parent names it
 - **Its `state` is its own**: `running` while it works, `requires_action`
   while a permission or elicitation it asked for waits, and `idle` once it ended. It is never
   `_sh.uniji/asleep` or `_sh.uniji/lost`: a sub-agent is never bound anew.
-- **It takes no prompt, mark or archive.** Its `promptCapabilities` grant
+- **It takes no prompt, mark, move or archive.** Its `promptCapabilities` grant
   nothing, and a server MUST refuse `session/prompt`,
-  `_sh.uniji/session/set_mark` and `session/archive` on it. A client MUST NOT
-  offer a composer, pin, park or archive on its row.
+  `_sh.uniji/session/set_mark`, `_sh.uniji/session/set_parent` and
+  `session/archive` on it, and a move of another session under it. A client MUST NOT
+  offer a composer, pin, set aside, move or archive on its row.
 - **Its options are a reading.** `settings` and the session's `configOptions` say
   the model, effort and permission mode it runs on, as far as its agent reports
   them, and an option MAY list its current value alone. A server MUST refuse
@@ -679,8 +705,8 @@ to every client of the list, so a client never assembles a row from parts.
 It is an extension method, so an ACP client that does not know it ignores it.
 
 A server MUST publish an `_sh.uniji/session/changed` after every change to a
-session's `state`, `title`, `lastError`, `archivedAt`, `mark` or
-`capabilities`, and when a session is created. Concretely, after:
+session's `state`, `title`, `lastError`, `archivedAt`, `mark`,
+`parent` or `capabilities`, and when a session is created. Concretely, after:
 
 - `session/new` creates a session, before it answers;
 - a bind, which takes a session out of `_sh.uniji/asleep` or `_sh.uniji/lost`;
@@ -695,7 +721,8 @@ session's `state`, `title`, `lastError`, `archivedAt`, `mark` or
   back;
 - the connection to the session's agent ends;
 - `session/set_title`, or the adoption of a title the agent volunteered;
-- `_sh.uniji/session/set_mark` or `_sh.uniji/session/mark_read` changes the row.
+- `_sh.uniji/session/set_mark`, `_sh.uniji/session/set_parent` or
+  `_sh.uniji/session/mark_read` changes the row.
 
 A server MAY publish a row identical to the last one it published.
 

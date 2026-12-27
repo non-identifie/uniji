@@ -34,7 +34,7 @@ pub use crate::version::UnijiVersion;
 /// The Uniji protocol version this build speaks; while it is 0.1, a break moves only the patch.
 #[must_use]
 pub const fn protocol_version() -> UnijiVersion {
-    UnijiVersion::new(0, 1, 1)
+    UnijiVersion::new(0, 1, 2)
 }
 
 /// The ACP protocol version a server answers.
@@ -429,8 +429,8 @@ pub struct SessionOptionsSupport {
 pub enum MarkKind {
     /// `pinned`.
     Pinned,
-    /// `parked`.
-    Parked,
+    /// `set_aside`.
+    SetAside,
 }
 
 /// The marks a server holds, under [`key::MARK`].
@@ -713,6 +713,10 @@ pub trait SessionCapabilitiesExt {
     #[must_use]
     fn generate_title(&self) -> bool;
 
+    /// `_sh.uniji/session/set_parent` is served.
+    #[must_use]
+    fn set_parent(&self) -> bool;
+
     /// `_sh.uniji/session/dismiss_attention` is served.
     #[must_use]
     fn attention(&self) -> bool;
@@ -765,6 +769,10 @@ impl SessionCapabilitiesExt for SessionCapabilities {
         self.declares(key::GENERATE_TITLE)
     }
 
+    fn set_parent(&self) -> bool {
+        self.declares(key::PARENT)
+    }
+
     fn attention(&self) -> bool {
         self.declares(key::ATTENTION)
     }
@@ -810,7 +818,7 @@ mod tests {
             .with(key::ATTENTION)
             .with(key::PENDING_ARCHIVE)
             .with(key::GENERATE_TITLE)
-            .with_marks(&[MarkKind::Pinned, MarkKind::Parked]);
+            .with_marks(&[MarkKind::Pinned, MarkKind::SetAside]);
         let mut capabilities = AgentCapabilities::new().session(session);
         for (name, value) in [
             (
@@ -888,8 +896,8 @@ mod tests {
     }
 
     #[test]
-    fn the_protocol_version_is_the_0_1_1_draft() {
-        assert_eq!(protocol_version(), v(0, 1, 1));
+    fn the_protocol_version_is_the_0_1_2_draft() {
+        assert_eq!(protocol_version(), v(0, 1, 2));
         assert!(protocol_version().is_draft());
     }
 
@@ -1338,7 +1346,7 @@ mod tests {
             .with(key::PAGE)
             .with(key::ATTENTION)
             .with(key::PENDING_ARCHIVE)
-            .with_marks(&[MarkKind::Pinned, MarkKind::Parked]);
+            .with_marks(&[MarkKind::Pinned, MarkKind::SetAside]);
         let value = serde_json::to_value(&declared).unwrap_or_default();
         assert_eq!(
             value,
@@ -1354,7 +1362,7 @@ mod tests {
                     "sh.uniji/page": {},
                     "sh.uniji/attention": {},
                     "sh.uniji/pendingArchive": {},
-                    "sh.uniji/mark": {"marks": ["pinned", "parked"]},
+                    "sh.uniji/mark": {"marks": ["pinned", "set_aside"]},
                 },
             })
         );

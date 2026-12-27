@@ -305,7 +305,7 @@ async fn session_tail_reads_a_relayed_sessions_reply() {
     let socket = served(&host, home.path()).await;
 
     let (mut out, mut note) = (Vec::new(), Vec::new());
-    session::tail(&socket, SESSION, false, &mut out, &mut note)
+    session::tail(&socket, SESSION, None, false, &mut out, &mut note)
         .await
         .expect("the relayed session is reached");
 

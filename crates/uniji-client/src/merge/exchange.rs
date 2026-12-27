@@ -1,10 +1,12 @@
 //! One request sent on a backend's link, and its answer.
 
+use std::sync::Arc;
+
 use anyhow::{Result, bail};
 use serde_json::Value;
 use tokio::sync::oneshot;
 use uniji_protocol::active;
-use uniji_protocol::envelope::ResponsePayload;
+use uniji_protocol::envelope::{RequestId, ResponsePayload};
 use uniji_protocol::request::ClientRequest;
 
 use super::{BackendId, LinkState, Refusal, Settle, Shared, Writer, with_backend};
@@ -21,13 +23,10 @@ impl Link<'_> {
     /// Sends `request` and waits for its answer, noting what the answer did to the sessions
     /// active on the link.
     pub(super) async fn exchange(&self, request: ClientRequest) -> Result<Value> {
-        answer_from(self.backend, self.send(request).await?).await
+        self.send(request).await?.answer_from(self.backend).await
     }
 
-    pub(super) async fn send(
-        &self,
-        request: ClientRequest,
-    ) -> Result<oneshot::Receiver<ResponsePayload>> {
+    pub(super) async fn send(&self, request: ClientRequest) -> Result<Sent> {
         let Self {
             shared,
             at,
@@ -68,36 +67,49 @@ impl Link<'_> {
         if live != Some(true) {
             bail!("the link to {backend} is down");
         }
-        if let Err(error) = writer.send(request).await {
-            with_backend(shared, at, |held| {
-                held.waiting.remove(&id);
-                held.option_sets.remove(&id);
-                held.settles.remove(&id);
-            });
-            return Err(error);
-        }
-        Ok(answered)
+        let sent = Sent {
+            shared: Arc::clone(shared),
+            at,
+            id,
+            answered,
+        };
+        writer.send(request).await?;
+        Ok(sent)
     }
 }
 
-pub(super) async fn answer_from(
-    backend: &BackendId,
+/// A request waiting for its answer. Dropping it forgets the request.
+pub(super) struct Sent {
+    shared: Shared,
+    at: usize,
+    id: RequestId,
     answered: oneshot::Receiver<ResponsePayload>,
-) -> Result<Value> {
-    match answered.await {
-        Ok(ResponsePayload::Result(result)) => Ok(result),
-        Ok(ResponsePayload::Error(error)) => Err(Refusal {
-            code: error.code,
-            reason: error.reason().map(str::to_string),
-            confirm: error
-                .data
-                .as_ref()
-                .and_then(|data| data["confirm"].as_str())
-                .map(str::to_string),
-            message: error.message,
+}
+
+impl Drop for Sent {
+    fn drop(&mut self) {
+        self.answered.close();
+        with_backend(&self.shared, self.at, |held| held.forget_request(&self.id));
+    }
+}
+
+impl Sent {
+    pub(super) async fn answer_from(mut self, backend: &BackendId) -> Result<Value> {
+        match (&mut self.answered).await {
+            Ok(ResponsePayload::Result(result)) => Ok(result),
+            Ok(ResponsePayload::Error(error)) => Err(Refusal {
+                code: error.code,
+                reason: error.reason().map(str::to_string),
+                confirm: error
+                    .data
+                    .as_ref()
+                    .and_then(|data| data["confirm"].as_str())
+                    .map(str::to_string),
+                message: error.message,
+            }
+            .into()),
+            Ok(_) => bail!("{backend} sent an unknown answer"),
+            Err(_) => bail!("the link to {backend} closed before it answered"),
         }
-        .into()),
-        Ok(_) => bail!("{backend} sent an unknown answer"),
-        Err(_) => bail!("the link to {backend} closed before it answered"),
     }
 }

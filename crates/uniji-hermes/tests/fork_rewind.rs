@@ -10,7 +10,7 @@ use uniji_protocol::envelope::error_code;
 use uniji_protocol::event::Event;
 use uniji_protocol::file::UploadFileRequest;
 use uniji_protocol::prompt::{ContentBlock, PromptRequest, PromptRequestExt};
-use uniji_protocol::session::{ForkSessionRequest, RewindMode, RewindRequest};
+use uniji_protocol::session::{ForkSessionRequest, RewindMode, RewindRequest, SessionOrigin};
 use uniji_server::backend::{Backend, Withdrawal};
 
 use common::{answer_turn, connected, opened, prompt, sent, turn_event, user_messages};
@@ -309,12 +309,48 @@ async fn a_fork_branches_the_stored_session_and_is_listed() {
         vec![json!({"parent_session_id": common::session()})]
     );
     let listed = common::listed(&hub).await;
-    assert!(listed.iter().any(|session| session.id == FORK));
+    let row = listed
+        .iter()
+        .find(|session| session.id == FORK)
+        .expect("listed");
+    assert_eq!(row.uniji.parent, Some(common::session()));
+    assert_eq!(
+        row.uniji.origin,
+        Some(SessionOrigin::forked(common::session()))
+    );
     let fork = common::open(&hub, FORK).await.expect("opened");
     assert!(
         fork["transcript"]
             .as_array()
             .is_some_and(|transcript| !transcript.is_empty())
+    );
+}
+
+/// Only the dashboard's row names the source: `session.list` leaves `_branched_from` out.
+#[tokio::test]
+async fn a_fork_stays_under_its_source_once_hermes_lists_it() {
+    let (fake, hub, entries) = two_prompts().await;
+    answer_branch(&fake, &entries);
+    hub.fork(fork_of(None, None)).await.expect("forked");
+    let branch = json!({"id": FORK, "title": "Branched in Hermes", "message_count": 4});
+    let mut rows = common::taped_rows();
+    rows.push(branch.clone());
+    fake.answer_next("session.list", Ok(json!({"sessions": rows})));
+    let mut stored = branch;
+    stored["_branched_from"] = json!(common::session());
+    fake.list_rest(vec![stored]);
+
+    let listed = common::listed(&hub).await;
+
+    let row = listed
+        .iter()
+        .find(|session| session.id == FORK)
+        .expect("listed");
+    assert_eq!(row.title, "Branched in Hermes");
+    assert_eq!(row.uniji.parent, Some(common::session()));
+    assert_eq!(
+        row.uniji.origin,
+        Some(SessionOrigin::forked(common::session()))
     );
 }
 

@@ -78,9 +78,37 @@ const UPSTREAM_UP: &str = "upstream-up";
 /// A server whose one agent cannot run.
 const NO_AGENT: &str = "no-agent";
 
+/// A server that refuses to end a session's activity.
+const HOLDS_ON: &str = "holds-on";
+
+/// A server that refuses every `session/resume`.
+const NO_RESUME: &str = "no-resume";
+
+/// A server that never answers `session/list`.
+const SILENT_LIST: &str = "silent-list";
+
+/// A server that never answers `session/prompt`.
+const SILENT_PROMPT: &str = "silent-prompt";
+
+/// A server that refuses every `session/prompt`.
+const NO_PROMPT: &str = "no-prompt";
+
+/// A server that dismisses the requests it raises itself.
+const DISMISSES: &str = "dismisses";
+
+/// A session whose own server says a person is awaited.
+const AWAITING: &str = "awaiting";
+
+/// A server that knows no session it is asked to open.
+const HOLDS_NONE: &str = "holds-none";
+
+mod attention;
 mod daemons;
+mod lookup;
 mod partial;
+mod prompts;
 mod redial;
+mod shared;
 
 fn sent_to(received: &Received, method: &str) -> usize {
     let frames = received.lock().unwrap();
@@ -143,12 +171,24 @@ async fn hangs_up(
     frame["params"]["title"] == STOP
 }
 
+fn stays_silent(name: &str, method: &str) -> bool {
+    matches!(
+        (name, method),
+        (SILENT, method::INITIALIZE)
+            | (SILENT_LIST, method::LIST_SESSIONS)
+            | (SILENT_PROMPT, method::PROMPT)
+    )
+}
+
 fn refusal(name: &str, method: &str, frame: &Value) -> Option<(i64, &'static str)> {
     let of_accounts = frame["params"]["topic"] == "accounts";
     match (name, method) {
         (BROKEN, method::INITIALIZE | method::LIST_SESSIONS | method::LIST_AGENTS) => {
             Some((-32603, "broken"))
         }
+        (HOLDS_ON, method::CLOSE | method::ARCHIVE | method::DELETE) => Some((-32603, "busy")),
+        (HOLDS_NONE, method::OPEN_SESSION) => Some((-32002, "no such session")),
+        (NO_RESUME, method::RESUME) | (NO_PROMPT, method::PROMPT) => Some((-32603, "not now")),
         (BARE, method::LIST_ACCOUNTS) => Some((-32601, "no accounts")),
         (LEAN, method::LIST_AGENTS) => Some((-32601, "no agent list")),
         (BARE | LEAN, method::SUBSCRIBE) if of_accounts => Some((-32602, "no accounts topic")),
@@ -179,7 +219,7 @@ fn server(name: &'static str, sessions: &[&str], received: Received) -> ChannelL
             let (Some(id), Some(method)) = (frame.get("id"), frame["method"].as_str()) else {
                 continue;
             };
-            if method == method::INITIALIZE && name == SILENT {
+            if stays_silent(name, method) {
                 continue;
             }
             if method == method::LIST_SESSIONS && name == SLOW && !slowed {
@@ -267,7 +307,7 @@ fn rich() -> Value {
     json!({
         "loadSession": true,
         "session": {"delete": {}, "fork": {},
-            "_meta": {"sh.uniji/mark": {"marks": ["pinned", "parked"]}}},
+            "_meta": {"sh.uniji/mark": {"marks": ["pinned", "set_aside"]}}},
         "_meta": {
             "sh.uniji/home": "/rich",
             "sh.uniji/upload": {"maxSize": 100},
@@ -291,6 +331,9 @@ fn lean() -> Value {
 
 fn handshake_of(name: &str, agents: Value) -> Value {
     let mut capabilities = if name == LEAN { lean() } else { rich() };
+    if name == DISMISSES {
+        capabilities["session"]["_meta"]["sh.uniji/attention"] = json!({});
+    }
     capabilities["_meta"]["sh.uniji/agents"] = agents;
     capabilities["_meta"]["sh.uniji/backends"] = json!([own_backend(name)]);
     json!({"protocolVersion": 1, "capabilities": capabilities})
@@ -306,8 +349,12 @@ fn agents_of(name: &str) -> Value {
 }
 
 fn row(id: &str) -> Value {
-    json!({"sessionId": id, "cwd": "/tmp",
-        "_meta": {"sh.uniji/session": {"agent": "claude", "account": "acct"}}})
+    let mut row = json!({"sessionId": id, "cwd": "/tmp",
+        "_meta": {"sh.uniji/session": {"agent": "claude", "account": "acct"}}});
+    if id == AWAITING {
+        row["_meta"]["sh.uniji/session"]["needsUser"] = json!("The server asks");
+    }
+    row
 }
 
 fn account() -> Value {
@@ -318,6 +365,10 @@ struct Hubbed {
     sink: Box<dyn LineSink>,
     source: Box<dyn LineSource>,
     received: HashMap<&'static str, Received>,
+    /// The sessions whose person's prompt the hub told of.
+    /// The sessions whose person's prompt was taken.
+    prompted: Arc<Mutex<Vec<String>>>,
+    sent: Arc<Mutex<Vec<String>>>,
 }
 
 impl Hubbed {
@@ -384,15 +435,47 @@ impl Hubbed {
         relays: Relays,
         received: HashMap<&'static str, Received>,
     ) -> Self {
+        Self::marked(core, relays, received, Arc::default())
+    }
+
+    /// [`Self::redialling`], the daemon keeping `attentions`.
+    fn marked(
+        core: Box<dyn Link>,
+        relays: Relays,
+        received: HashMap<&'static str, Received>,
+        attentions: Arc<attention::Kept>,
+    ) -> Self {
         let (client, hub_side) = ChannelLink::pair();
+        let prompted = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&prompted);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let told_sent = Arc::clone(&sent);
+        let person_prompted = move |session: &str, prompt: PersonPrompt| {
+            let told = match prompt {
+                PersonPrompt::Sent => &told_sent,
+                PersonPrompt::Taken => &told,
+            };
+            told.lock().unwrap().push(session.to_string());
+        };
         tokio::spawn(async move {
-            serve(Box::new(hub_side), core, &relays, Box::new(|_, _| None)).await;
+            let person_prompted = Box::new(person_prompted);
+            serve(
+                Box::new(hub_side),
+                core,
+                &relays,
+                Box::new(|_, _| None),
+                person_prompted,
+                attentions,
+            )
+            .await;
         });
         let (sink, source) = Box::new(client).split();
         Self {
             sink,
             source,
             received,
+            prompted,
+            sent,
         }
     }
 
@@ -641,6 +724,43 @@ async fn an_unprefixed_or_unknown_agent_goes_to_the_core_as_sent() {
         [json!("claude"), json!("gamma/claude"), Value::Null]
     );
     assert_eq!(sent(&hub, "beta", method::NEW_SESSION), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn a_rewind_at_a_cursor_reaches_the_server_holding_the_session() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &["beta-1"])])
+        .greeted()
+        .await;
+    listed(&mut hub).await;
+
+    call(
+        &mut hub,
+        1,
+        method::SESSION_REWIND,
+        json!({"sessionId": "beta-1", "cursorId": "cursor-1"}),
+    )
+    .await;
+
+    assert_eq!(
+        sent(&hub, CORE, method::SESSION_REWIND),
+        Vec::<Value>::new()
+    );
+    assert_eq!(sent(&hub, "beta", method::SESSION_REWIND).len(), 1);
+}
+
+#[tokio::test]
+async fn a_verb_routed_to_every_server_reaches_a_relayed_one() {
+    let mut hub = Hubbed::serving(&[], &[("beta", &[])]).greeted().await;
+    assert_eq!(sent(&hub, "beta", method::INITIALIZE).len(), 1);
+
+    for (id, name) in (1..).zip(method::ALL.iter().copied()) {
+        if method::route(name) != Some(method::Route::Every) || name == method::INITIALIZE {
+            continue;
+        }
+        call(&mut hub, id, name, json!({"topic": "sessions"})).await;
+
+        assert_ne!(sent(&hub, "beta", name), Vec::<Value>::new(), "{name}");
+    }
 }
 
 #[tokio::test]
@@ -1230,138 +1350,6 @@ fn list_meta_is_made_an_object_whatever_a_server_sent() {
     );
 }
 
-/// Where one connection's lines go, and the sessions active on it.
-type Connection = (mpsc::UnboundedSender<String>, HashSet<String>);
-
-/// One relayed server, shared by every connection the hub opens to it, that holds which
-/// sessions are active on each and sends a prompted session's update to those alone.
-#[derive(Clone, Default)]
-struct Shared {
-    connections: Arc<Mutex<Vec<Connection>>>,
-}
-
-impl Shared {
-    fn connect(&self) -> ChannelLink {
-        let (hub_side, server_side) = ChannelLink::pair();
-        let (mut sink, mut source) = Box::new(server_side).split();
-        let (lines, mut outgoing) = mpsc::unbounded_channel::<String>();
-        let at = {
-            let mut connections = self.connections.lock().unwrap();
-            connections.push((lines, HashSet::new()));
-            connections.len() - 1
-        };
-        tokio::spawn(async move {
-            while let Some(line) = outgoing.recv().await {
-                if sink.send_line(&line).await.is_err() {
-                    return;
-                }
-            }
-        });
-        let connections = self.connections.clone();
-        tokio::spawn(async move {
-            while let Incoming::Line(line) = source.next_incoming().await {
-                let frame: Value = serde_json::from_str(&line).unwrap();
-                let session = frame["params"]["sessionId"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string();
-                let mut connections = connections.lock().unwrap();
-                match frame["method"].as_str().unwrap_or_default() {
-                    method::RESUME => {
-                        connections[at].1.insert(session.clone());
-                    }
-                    method::CLOSE => {
-                        connections[at].1.remove(&session);
-                    }
-                    method::PROMPT => {
-                        let update = json!({"jsonrpc": "2.0", "method": "session/update",
-                            "params": {"sessionId": session, "update": {"sessionUpdate": "notice"}}});
-                        for (lines, active) in connections.iter() {
-                            if active.contains(&session) {
-                                let _ = lines.send(update.to_string());
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                let rows = json!([row("shared-1")]);
-                let result = match frame["method"].as_str().unwrap_or_default() {
-                    method::LIST_SESSIONS => json!({"sessions": rows}),
-                    method::INITIALIZE => json!({"protocolVersion": 1, "capabilities": rich()}),
-                    _ => json!({}),
-                };
-                let answer = json!({"jsonrpc": "2.0", "id": frame["id"], "result": result});
-                let _ = connections[at].0.send(answer.to_string());
-            }
-        });
-        hub_side
-    }
-}
-
-async fn sharing(relay: &Shared) -> Hubbed {
-    let relay = relay.clone();
-    let connectors = Connectors::new().with(MEMORY, move |_: Declared| {
-        let link: Box<dyn Link> = Box::new(relay.connect());
-        async move { Ok(link) }
-    });
-    let mut received = HashMap::new();
-    let log = Received::default();
-    received.insert(CORE, log.clone());
-    let core = Box::new(server(CORE, &[], log));
-    let mut hub = Hubbed::through(core, connectors, &["beta"], received)
-        .greeted()
-        .await;
-    listed(&mut hub).await;
-    hub
-}
-
-/// Whether a `session/update` reaches `hub` within a moment.
-async fn hears(hub: &mut Hubbed) -> bool {
-    loop {
-        match tokio::time::timeout(Duration::from_millis(200), hub.source.next_incoming()).await {
-            Ok(Incoming::Line(line)) => {
-                let frame: Value = serde_json::from_str(&line).unwrap();
-                if frame["method"] == "session/update" {
-                    return true;
-                }
-            }
-            _ => return false,
-        }
-    }
-}
-
-#[tokio::test]
-async fn two_clients_each_close_a_relayed_sessions_activity_on_their_own() {
-    let relay = Shared::default();
-    let mut first = sharing(&relay).await;
-    let mut second = sharing(&relay).await;
-    let session = json!({"sessionId": "shared-1"});
-    call(&mut first, 1, method::RESUME, session.clone()).await;
-    call(&mut second, 1, method::RESUME, session.clone()).await;
-
-    let (closed, _) = call(&mut first, 2, method::CLOSE, session.clone()).await;
-    assert!(closed.get("result").is_some(), "{closed}");
-    let (_, before) = call(
-        &mut second,
-        2,
-        method::PROMPT,
-        json!({"sessionId": "shared-1", "prompt": []}),
-    )
-    .await;
-
-    let second_hears = before
-        .iter()
-        .any(|frame| frame["method"] == "session/update")
-        || hears(&mut second).await;
-    assert!(second_hears, "the second client keeps the session active");
-    assert!(!hears(&mut first).await, "the first client closed it");
-    let still = listed(&mut first).await;
-    assert!(
-        still.get("result").is_some(),
-        "the first client is still connected: {still}"
-    );
-}
-
 async fn handshake(hub: &mut Hubbed, profile: &str) {
     hub.send(
         &json!({"jsonrpc": "2.0", "id": 0, "method": method::INITIALIZE, "params": {
@@ -1415,7 +1403,9 @@ fn served_by(name: &str) -> Value {
     meta.as_object_mut()
         .unwrap()
         .remove("sh.uniji/subscriptions");
-    json!({"session": advertised["session"], "_meta": meta})
+    let mut session = advertised["session"].clone();
+    session["_meta"]["sh.uniji/attention"] = json!({});
+    json!({"session": session, "_meta": meta})
 }
 
 const BACKENDS: &str = "/result/capabilities/_meta/sh.uniji~1backends";

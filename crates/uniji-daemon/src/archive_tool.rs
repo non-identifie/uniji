@@ -90,7 +90,8 @@ async fn gate(
 
 /// `session/archive` as a person's client sends it. With a guard declared and the session's
 /// turn running, an allowed archive arms rather than cancelling the turn, since a check
-/// cannot run during a cancel. A `continue` answer is a turn on the session.
+/// cannot run during a cancel. A `continue` answer is a turn on the session, unless an archive
+/// already pends there: a second check would disarm it.
 pub(crate) async fn archive_asked(
     params: ArchiveSessionRequest,
     state: &Arc<SharedState>,
@@ -109,6 +110,9 @@ pub(crate) async fn archive_asked(
             ArchiveSelfOutcome::Armed => encode_result(&archive_checking()),
             _ => encode_result(&uniji_protocol::session::ArchiveSessionResponse::new()),
         },
+        Gate::Check(_) if has_pending_archive(state, &session_id).await => {
+            encode_result(&archive_checking())
+        }
         Gate::Check(text) => {
             let uploader = session_id.clone();
             let check = PromptRequest::text(uploader.clone(), framed_check(&text));
@@ -127,6 +131,13 @@ pub(crate) async fn archive_asked(
             encode_result(&archive_checking())
         }
     }
+}
+
+async fn has_pending_archive(state: &SharedState, session_id: &str) -> bool {
+    let sessions = state.sessions.lock().await;
+    sessions
+        .get(session_id)
+        .is_some_and(|entry| entry.pending_archive.is_some())
 }
 
 /// A guard's `continue` reason as the session's agent reads it after a swipe.

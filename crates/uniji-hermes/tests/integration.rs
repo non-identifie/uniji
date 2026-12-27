@@ -43,6 +43,7 @@ mod prompt;
 #[cfg(feature = "testing")]
 mod prompt_key;
 #[cfg(feature = "testing")]
+mod protocol;
 mod push;
 #[cfg(feature = "testing")]
 mod relayed_mutations;

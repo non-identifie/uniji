@@ -14,7 +14,7 @@ use uniji_protocol::file::UploadFileRequest;
 use uniji_protocol::prompt::{ContentBlock, PromptRequest, PromptRequestExt};
 use uniji_protocol::session::{
     ForkHistory, ForkSessionRequest, ListSessionsRequest, ListSessionsResponse,
-    OpenSessionResponse, RewindMode, RewindRequest,
+    OpenSessionResponse, RewindMode, RewindRequest, SessionOrigin,
 };
 
 use crate::common::{SESSION, connected, opened, streaming, until_running};
@@ -153,6 +153,24 @@ async fn a_fork_without_a_prompt_id_copies_everything() {
 }
 
 #[tokio::test]
+async fn a_fork_is_listed_under_its_source() {
+    let (_fake, hub, _) = held().await;
+
+    let reply = hub.fork(fork(None)).await.expect("forked");
+
+    let id = new_session_id(&reply);
+    let reply = hub
+        .list_sessions(ListSessionsRequest::default())
+        .await
+        .expect("listed");
+    let listed: ListSessionsResponse = serde_json::from_value(reply).expect("sessions");
+    let row = listed.sessions.iter().find(|row| row.id == id);
+    let forked = &row.expect("the fork").uniji;
+    assert_eq!(forked.parent.as_deref(), Some(SESSION));
+    assert_eq!(forked.origin, Some(SessionOrigin::forked(SESSION)));
+}
+
+#[tokio::test]
 async fn a_fork_leaves_its_source_unchanged() {
     let (_fake, hub, before) = held().await;
     let second = &prompts(&before)[1].0;
@@ -200,6 +218,30 @@ async fn a_fork_with_a_prompt_starts_its_first_turn_on_it() {
 
     let forked = new_session_id(&reply);
     assert_eq!(fake.prompts(), [(forked, json!({"text": "try a queue"}))]);
+}
+
+#[tokio::test]
+async fn a_fork_that_cannot_be_cleaned_up_is_named_in_the_refusal() {
+    let (fake, hub, _) = held().await;
+    fake.refuse_prompts(500);
+    fake.refuse_deletions(500);
+
+    let error = hub
+        .fork(fork(None).with_prompt(PromptRequest::text(SESSION, "try a queue").prompt))
+        .await
+        .expect_err("the first prompt is refused");
+
+    let listed = hub
+        .list_sessions(ListSessionsRequest::default())
+        .await
+        .expect("lists");
+    let listed: ListSessionsResponse = serde_json::from_value(listed).expect("a list");
+    let forked = listed
+        .sessions
+        .iter()
+        .map(|row| row.id.as_str())
+        .find(|id| *id != SESSION && error.message.contains(&format!("the fork {id} it made")));
+    assert!(forked.is_some(), "{}", error.message);
 }
 
 #[tokio::test]

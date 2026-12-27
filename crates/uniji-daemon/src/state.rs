@@ -261,8 +261,10 @@ pub struct SessionEntry {
     pub scripted: bool,
     /// Nobody watches it until it needs a person. Kept in the session's header.
     pub unattended: bool,
-    /// The session whose agent started this one. Kept in the session's header.
+    /// The session this one sits under. Kept in the session's header.
     pub parent: Option<SessionId>,
+    /// The session this one came from. Kept in the session's header.
+    pub origin: Option<uniji_protocol::session::SessionOrigin>,
     /// Live state, not persisted: a dead adapter cannot report its tasks' ends.
     pub async_tasks: crate::air_tasks::AsyncTasks,
     /// Live state, not persisted: an agent predicts for the session it is running.
@@ -1774,8 +1776,8 @@ pub enum DaemonCommand {
         /// Where the session comes from, as its hooks are told: a fork with nothing before
         /// its cut is opened as a new one.
         source: uniji_config::StartSource,
-        /// The session whose agent asked for this one, through `_sh.uniji/self/start`.
-        parent: Option<SessionId>,
+        /// The session this one comes from.
+        origin: Option<uniji_protocol::session::SessionOrigin>,
         /// Set as a person sets it, before the session is first published.
         title: Option<String>,
         /// `NewSessionRequest::config`, sent as `config_options` to an adapter

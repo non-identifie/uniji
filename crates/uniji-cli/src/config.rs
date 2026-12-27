@@ -258,6 +258,7 @@ pub fn check_layered(
             writeln!(out, "  {}", directory.display())?;
         }
     }
+    writeln!(out, "sessions.auto-title: {}", config.sessions.auto_title)?;
     list_plugins(&plugins, &found, out)?;
     writeln!(
         out,

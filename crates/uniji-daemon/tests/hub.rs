@@ -152,10 +152,20 @@ impl Client {
     }
 
     pub(crate) async fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.ask(method, params).await;
+        self.answer(id).await
+    }
+
+    /// Sends a request and answers its id, for [`Self::answer`].
+    pub(crate) async fn ask(&mut self, method: &str, params: Value) -> i64 {
         let id = self.next_id;
         self.next_id += 1;
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
             .await;
+        id
+    }
+
+    pub(crate) async fn answer(&mut self, id: i64) -> Value {
         loop {
             let line = tokio::time::timeout(SOON, self.lines.next_line())
                 .await
@@ -165,6 +175,21 @@ impl Client {
             let frame: Value = serde_json::from_str(&line).expect("json");
             if frame.get("id") == Some(&json!(id)) {
                 return frame;
+            }
+        }
+    }
+
+    /// The params of the next `method` notification.
+    pub(crate) async fn heard(&mut self, method: &str) -> Value {
+        loop {
+            let line = tokio::time::timeout(SOON, self.lines.next_line())
+                .await
+                .expect("the hub notifies")
+                .expect("reads")
+                .expect("the hub did not close");
+            let mut frame: Value = serde_json::from_str(&line).expect("json");
+            if frame["method"] == method {
+                return frame["params"].take();
             }
         }
     }
@@ -221,7 +246,8 @@ async fn one_client_lists_the_daemons_sessions_and_every_relayed_servers() {
     );
 }
 
-/// Every method a hub routes by the session its `sessionId` names.
+/// Every method a hub routes by the session its `sessionId` names, but for a dismissal, which it
+/// answers for a server that serves none.
 const SESSION_ROUTED: &[&str] = &[
     method::OPEN_SESSION,
     method::PAGE,
@@ -239,7 +265,7 @@ const SESSION_ROUTED: &[&str] = &[
     method::UNARCHIVE,
     method::MARK_READ,
     method::SET_MARK,
-    method::DISMISS_ATTENTION,
+    method::SET_PARENT,
     method::DISARM_ARCHIVE,
     method::SET_CONFIG_OPTION,
     method::FILE_FETCH,
@@ -384,6 +410,39 @@ impl Client {
         .await
         .unwrap_or_else(|_| panic!("{id} was never pushed {link}"))
     }
+}
+
+#[tokio::test]
+async fn the_daemons_session_moves_under_a_relayed_one() {
+    let (state, own) = daemon_with_a_session().await;
+    let peer = uniji_daemon::testing::WebSocketDaemon::admitting(DEVICE_TOKEN)
+        .await
+        .expect("the peer serves");
+    relay_daemon(&state, &peer);
+    let mut client = Client::to(&state).await;
+    let request = NewSessionRequest::default().with_adapter("desk/stub".to_string());
+    let created = client
+        .call(
+            method::NEW_SESSION,
+            serde_json::to_value(request).expect("encodes"),
+        )
+        .await;
+    let relayed = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the peer starts it; got {created}"));
+
+    let moved = client
+        .call(
+            method::SET_PARENT,
+            json!({"sessionId": own, "parent": relayed}),
+        )
+        .await;
+
+    assert_eq!(moved["result"], json!({}), "{moved}");
+    assert_eq!(
+        state.sessions.lock().await[&own].parent.as_deref(),
+        Some(relayed)
+    );
 }
 
 #[tokio::test]

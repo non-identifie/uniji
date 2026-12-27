@@ -24,6 +24,13 @@ pub(crate) async fn record_mark(state: &SharedState, session_id: &str, mark: &Se
     let _ = persist(state, session_id, record, None).await;
 }
 
+/// Persists where a person moved the session. The caller holds the session-list lock, for
+/// [`record_rename`](super::record_rename)'s reason.
+pub(crate) async fn record_moved(state: &SharedState, session_id: &str, parent: Option<&str>) {
+    let parent = parent.map(str::to_string);
+    let _ = persist_record(state, session_id, Record::Moved { parent }).await;
+}
+
 /// Persists what a person is awaited for, or what they put aside. Answers `false` when a session
 /// that keeps a file could not write it. The caller holds the session-list lock, for [`record_rename`](super::record_rename)'s reason.
 pub(crate) async fn record_needs_user(

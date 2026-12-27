@@ -10,7 +10,8 @@ use uniji_hermes::testing::FakeHermes;
 use uniji_protocol::prompt::{PromptRequest, PromptRequestExt};
 use uniji_server::backend::Withdrawal;
 
-use common::{PASSWORD, TAPE, USERNAME, call, connected_on, handshaken, until_turn_end};
+use common::{PASSWORD, TAPE, USERNAME, connected_on, until_turn_end};
+use uniji_server::testing::ServedClient;
 
 const TELEGRAM: &str = "20261110_080000_tg0001";
 const WHATSAPP: &str = "20261110_080100_wa0002";
@@ -59,9 +60,9 @@ async fn connected_with(extra: &[Value]) -> (FakeHermes, Arc<Hub>) {
 #[tokio::test]
 async fn telegram_and_whatsapp_sessions_are_listed_beside_a_cli_one_and_a_cron_run_is_not() {
     let (_fake, hub) = connected_with(&gateway_rows()).await;
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
 
-    let reply = call(&mut client, 1, "session/list", json!({})).await;
+    let reply = client.call("session/list", json!({})).await;
 
     let titled: Vec<(&str, &str)> = reply["result"]["sessions"]
         .as_array()

@@ -380,13 +380,13 @@ fn profile(tool: &str, input: &Value) -> Option<ToolProfile> {
     })
 }
 
-/// The files a `patch` call changes. A model fills the fields it does not use, so `patch` may be
-/// blank beside a find-and-replace, and `mode` picks one when both are there
-/// (Hermes' `tools/builtin/files/v4a.py`, `patch_shape`).
+/// The files a `patch` call changes; a model may leave `patch` blank beside a find-and-replace.
+/// With no `mode`, Hermes up to 0.23.5 replaces in `path`, and from 0.23.6 refuses the call.
+/// (Hermes' `tools/file_tools.py` up to 0.23.5, then `patch_shape`)
 fn patched(input: &Value) -> Vec<FileOperation> {
     let named = text(input, "patch").map_or_else(Vec::new, |patch| v4a(&patch));
     let replaced = text(input, "path")
-        .filter(|path| !path.is_empty() && (named.is_empty() || input["mode"] == "replace"));
+        .filter(|path| !path.is_empty() && (named.is_empty() || input["mode"] != "patch"));
     replaced.map_or(named, |path| vec![FileOperation::Edit { path }])
 }
 

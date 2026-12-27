@@ -27,6 +27,16 @@ pub(super) fn set_list_meta(answer: &mut Value, member: &str, value: Value) {
     answer["_meta"][key::SESSION_LIST][member] = value;
 }
 
+/// Whether a list answer says it may lack rows.
+pub(super) fn is_partial(answer: &Value) -> bool {
+    answer
+        .get("_meta")
+        .and_then(|meta| meta.get(key::SESSION_LIST))
+        .and_then(|list| list.get("partial"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 pub(super) fn unavailable(mut agents: Value) -> Value {
     for agent in agents.as_array_mut().into_iter().flatten() {
         if let Some(agent) = agent.as_object_mut() {
@@ -83,18 +93,6 @@ pub(super) fn declares_uniji(greeting: &Value) -> bool {
         .get("_meta")
         .and_then(|meta| meta.get(key::INITIALIZE))
         .is_some_and(|members| InitializeRequestMeta::deserialize(members).is_ok())
-}
-
-/// What resumes a session a request made or resumed, replaying nothing: the request's MCP
-/// servers, roots and instructions.
-pub(super) fn resuming(params: Option<&Value>) -> Value {
-    let mut resumes = json!({});
-    for member in ["mcpServers", "additionalDirectories", "systemPrompt"] {
-        if let Some(value) = params.and_then(|params| params.get(member)) {
-            resumes[member] = value.clone();
-        }
-    }
-    resumes
 }
 
 /// What the relayed servers are greeted with: the client's handshake, for the client profile

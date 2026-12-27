@@ -694,7 +694,7 @@ async fn a_turn_ending_with_background_work_open_is_silent_until_it_closes() {
 }
 
 #[tokio::test]
-async fn a_parked_session_sends_only_needs_you() {
+async fn a_set_aside_session_sends_only_needs_you() {
     let dir = temp();
     let service = PushService::start().await;
     let (state, _events, _wake) = plain(dir.path());
@@ -703,12 +703,12 @@ async fn a_parked_session_sends_only_needs_you() {
     handle_request(
         ClientRequest::SetMark(SetMarkRequest {
             session_id: session.clone(),
-            mark: SessionMark::Parked,
+            mark: SessionMark::SetAside,
         }),
         &state,
     )
     .await
-    .expect("parked");
+    .expect("set aside");
 
     prompt(&state, &session).await;
     tokio::time::sleep(NEVER).await;
@@ -774,13 +774,31 @@ async fn a_real_prompt_lets_the_same_reason_be_told_again() {
 
 #[tokio::test]
 async fn a_dismissed_request_repeated_pushes_nothing() {
+    // The dismissal must land inside the hold: a reason once told stays quiet without it.
+    const HELD: Duration = Duration::from_secs(2);
     let dir = temp();
     let service = PushService::start().await;
-    let (state, _events, _wake) = plain(dir.path());
+    let (state, _events) = harness_pushing(
+        dir.path(),
+        vec![(
+            "stub".to_string(),
+            waking_stub_runner(
+                "stub",
+                None,
+                CancelLog::new(),
+                Wake::new(),
+                PromptLog::new(),
+                None,
+            ),
+        )],
+        Timings {
+            hold: HELD,
+            ..QUICK
+        },
+    );
     register(&state, &service, &ALL).await;
     let session = new_session(&state).await;
     needs_user(&state, &session).await;
-    service.until_pushed(1).await;
 
     handle_request(
         ClientRequest::DismissAttention(DismissAttentionRequest {
@@ -793,8 +811,8 @@ async fn a_dismissed_request_repeated_pushes_nothing() {
     .expect("dismisses");
     needs_user(&state, &session).await;
 
-    tokio::time::sleep(NEVER).await;
-    assert_eq!(service.events(), ["needsUser"]);
+    tokio::time::sleep(HELD + NEVER).await;
+    assert_eq!(service.events(), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -866,7 +884,7 @@ async fn a_restart_seeding_a_session_already_bound_does_not_repeat_needs_you() {
 }
 
 #[tokio::test]
-async fn a_parked_session_needing_a_user_sends_nothing() {
+async fn a_set_aside_session_needing_a_user_sends_nothing() {
     let dir = temp();
     let service = PushService::start().await;
     let (state, _events, _wake) = plain(dir.path());
@@ -875,12 +893,12 @@ async fn a_parked_session_needing_a_user_sends_nothing() {
     handle_request(
         ClientRequest::SetMark(SetMarkRequest {
             session_id: session.clone(),
-            mark: SessionMark::Parked,
+            mark: SessionMark::SetAside,
         }),
         &state,
     )
     .await
-    .expect("parked");
+    .expect("set aside");
 
     needs_user(&state, &session).await;
 

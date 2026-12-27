@@ -1,13 +1,12 @@
 //! Opening a session: its main chat's turns as a transcript, kept current by the host's actions.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::TryRecvError;
 use uniji_protocol::event::Event;
-use uniji_protocol::initialize::{Implementation, InitializeRequest, InitializeRequestExt as _};
-use uniji_protocol::method;
-use uniji_server::pipe::{Delivery, Pipe};
+use uniji_server::testing::ServedClient;
 
 use crate::common::{
     CHAT, SESSION, chat_state, host_with_chat, hub, message, open, said, try_open,
@@ -130,50 +129,13 @@ fn long_history() -> Value {
     chat_state(&json!(turns), &Value::Null)
 }
 
-/// The reply to `method`, or a panic when the connection closes first.
-async fn call(pipe: &mut Pipe, id: u64, method: &str, params: Value) -> Value {
-    let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-    pipe.send(request.to_string()).expect("sends");
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            match pipe.next().await {
-                Delivery::Frame(text) => {
-                    let frame: Value = serde_json::from_str(&text).expect("json");
-                    if frame["id"] == id && frame.get("method").is_none() {
-                        assert!(frame.get("result").is_some(), "{method}: {frame}");
-                        return frame["result"].clone();
-                    }
-                }
-                Delivery::Closed(reason) => panic!("{method}: the pipe closed: {reason:?}"),
-            }
-        }
-    })
-    .await
-    .expect("answered in time")
-}
-
 #[tokio::test]
 async fn a_resumed_session_with_a_long_history_opens_whole() {
     let host = host_with_chat(long_history());
-    let mut pipe = uniji_server::pipe::serve(hub(&host).await);
-    let initialize = InitializeRequest::uniji_client(Implementation::new("ahp-test", "0.0.0"));
-    let initialize = serde_json::to_value(initialize).expect("params");
-    call(&mut pipe, 1, method::INITIALIZE, initialize).await;
+    let mut client = ServedClient::greeted(hub(&host).await).await;
 
-    call(
-        &mut pipe,
-        2,
-        method::RESUME,
-        json!({ "sessionId": SESSION }),
-    )
-    .await;
-    let opened = call(
-        &mut pipe,
-        3,
-        method::OPEN_SESSION,
-        json!({ "sessionId": SESSION }),
-    )
-    .await;
+    client.resume(SESSION).await;
+    let opened = client.open(SESSION).await;
 
     assert_eq!(said(&opened, "user_message").len(), 800);
     assert_eq!(said(&opened, "agent_message").len(), 800);
@@ -228,4 +190,30 @@ async fn opening_a_session_the_host_refuses_says_it_is_unknown() {
         uniji_protocol::envelope::RpcError::unknown_session(SESSION).code,
         "{error:?}"
     );
+}
+
+#[tokio::test]
+async fn a_session_opened_prompted_and_resumed_by_another_client_holds_its_turn() {
+    let host = host_with_chat(chat_state(&json!([]), &Value::Null)).confirming();
+    let hub = hub(&host).await;
+    let mut client = ServedClient::greeted(Arc::clone(&hub)).await;
+    client.resume(SESSION).await;
+    let opened = client.open(SESSION).await;
+    assert_eq!(opened["transcript"], json!([]));
+
+    let prompt = json!({"sessionId": SESSION, "prompt": [{"type": "text", "text": "Hello"}]});
+    let started = client.result("session/prompt", prompt).await;
+    assert!(started["messageId"].is_string(), "{started}");
+    client
+        .until(|frame| {
+            let update = &frame["params"]["update"];
+            update["sessionUpdate"] == "user_message" && update["messageId"] == started["messageId"]
+        })
+        .await;
+
+    let mut other = ServedClient::greeted(hub).await;
+    other.resume(SESSION).await;
+    let reopened = other.open(SESSION).await;
+    assert_eq!(said(&reopened, "user_message"), ["Hello"]);
+    assert_eq!(reopened["state"], "running");
 }

@@ -23,8 +23,8 @@ use uniji_daemon::sequence::SequencedEvent;
 use uniji_daemon::session_file;
 use uniji_daemon::testing::{
     CHUNKS, CancelLog, ElicitationLog, ElicitationShape, Gate, PermissionLog, agent_text,
-    asking_stub_runner, cancellable_stub_runner, eliciting_stub_runner, named_failing_runner, said,
-    stub_agent, writing_main,
+    asking_stub_runner, cancellable_stub_runner, eliciting_stub_runner, named_failing_runner,
+    relay_daemons, said, stub_agent, writing_main,
 };
 use uniji_protocol::event::Event;
 use uniji_protocol::prompt::StateUpdateNotification;
@@ -244,6 +244,36 @@ async fn a_named_session_is_continued_rather_than_replaced() {
         })
         .collect();
     assert_eq!(prompts, ["first", "second"]);
+}
+
+#[tokio::test]
+async fn a_named_session_on_a_relayed_server_is_continued() {
+    let remote = start_daemon(stub_runner()).await;
+    print(&remote, ask("first")).await.expect("the turn ends");
+    let [session_id] = remote.session_ids().await.try_into().expect("one session");
+    let runner = cancellable_stub_runner("local", None, CancelLog::new());
+    let hub = start_daemon(runner).await;
+    let tokens = tempfile::tempdir().expect("temp dir");
+    relay_daemons(
+        &hub.state,
+        &[("remote", None, Arc::clone(&remote.state))],
+        &tokens.path().join("tokens.json"),
+    );
+
+    let printed = print(
+        &hub,
+        PrintRequest {
+            prompt: "second".to_string(),
+            target: Target::Continue(session_id),
+            permissions: Permissions::Fail,
+            timeout: None,
+        },
+    )
+    .await
+    .expect("the relayed session answers");
+
+    assert_eq!(printed, format!("{}\n", CHUNKS.concat()));
+    assert_eq!(hub.session_ids().await, Vec::<String>::new());
 }
 
 #[tokio::test]

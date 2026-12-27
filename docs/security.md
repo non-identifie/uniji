@@ -21,7 +21,7 @@ Each guard below names the source that implements it and the test that proves it
 
 **There is one level of operator.** A paired device or a socket peer can do anything a
 person at the machine can do through Uniji: start sessions in any directory, approve any
-permission, read the text files under the browsing roots, and start any command as an MCP
+permission, read the text files and images under the browsing roots, and start any command as an MCP
 server of a new session (`mcpServers`, [session-setup](./protocol/session-setup.md)).
 A paired device is therefore a shell on the host. Device tokens have no scope and no expiry;
 revoking one is the only way to end it.
@@ -108,7 +108,7 @@ as the same user.
 
 | Secret | Where | Kept as | Test |
 | --- | --- | --- | --- |
-| Device tokens and pending pairing codes | `devices.json` | Tokens hashed, codes in clear for their five minutes | `open_creates_an_empty_0600_store`, `the_written_store_never_holds_a_token_in_clear` |
+| Device tokens and pending pairing codes | `devices.json` | Tokens hashed; a code in clear while it is good, and an expired one only as a hash once another code is minted or traded | `open_creates_an_empty_0600_store`, `the_written_store_never_holds_a_token_in_clear`, `an_expired_code_is_kept_only_as_a_hash` |
 | A translator's listener token | `<kind>/listener-token` | Clear, since the listener compares it | `ensure_mints_a_0600_file_of_64_hex_chars` |
 | The command line's credentials for its backends | `credentials.json` | Clear | `a_credential_is_kept_by_id_in_a_0600_file` |
 | Secrets for declared MCP servers | `secrets.json` | Clear | `the_file_is_0600_and_stays_so_across_a_rewrite` |
@@ -132,7 +132,7 @@ agent's own tools do is the agent's business, below.
 | Path | Who | Guard | Test |
 | --- | --- | --- | --- |
 | List a directory | Operator | Canonicalized, then inside a browsing root; every instance's data directory is hidden, symlinks included (`crates/uniji-daemon/src/browse.rs`) | `every_escape_is_refused_and_none_of_them_says_why`, `a_symlink_into_the_data_directory_is_refused` |
-| Fetch a file by `uniji://file/` | Operator | The same roots, a regular file, text only | `a_path_outside_every_root_is_not_read`, `a_symlink_in_a_root_pointing_out_is_not_read` |
+| Fetch a file by `uniji://file/` | Operator | The same roots, a regular file, only text or a PNG, JPEG, GIF or WebP image, told by its bytes | `a_path_outside_every_root_is_not_read`, `a_symlink_in_a_root_pointing_out_is_not_read`, `an_image_outside_every_root_or_linked_out_of_one_is_not_read`, `a_file_named_as_an_image_is_served_as_what_its_bytes_are` |
 | Fetch a file the agent linked, by `uniji://media/` | Operator | Only a path the agent linked as a resource in that session (`media.rs`) | `a_path_a_client_put_in_its_own_prompt_is_not_read`, `a_path_linked_only_by_another_session_is_not_found` |
 | Fetch an upload or a stored media blob by `uniji://upload/` or `uniji://media/` and its content hash | Operator | A hash name inside the data directory, so no other file is named; an upload only in the session that uploaded it or one whose prompt carried it | `an_unknown_upload_or_media_is_resource_not_found`, `an_upload_is_fetched_only_in_a_session_that_holds_it` |
 | Upload | Operator | A held session, a size and type check, and a quota whose check and write are serialized | `simultaneous_uploads_past_the_quota_admit_one`, `another_sessions_upload_is_refused_and_its_own_resolves` |
@@ -142,7 +142,7 @@ agent's own tools do is the agent's business, below.
 | Name a session's file | An adapter's session id | Path separators escaped | `path_separators_from_an_adapter_supplied_id_are_escaped` |
 
 **The browsing roots default to the daemon's working directory**, which is the home
-directory under `uniji-service`. A paired device can then read any text file in it,
+directory under `uniji-service`. A paired device can then read any text file or image in it,
 SSH keys and cloud credentials included. Set `[files].roots` to narrow it.
 
 Git runs in the directories it lists and in each session's worktree, so a repository's own

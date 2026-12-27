@@ -2,9 +2,10 @@
 
 use serde_json::Value;
 
+use uniji_protocol::active;
 use uniji_protocol::envelope::RpcError;
 use uniji_protocol::meta::key;
-use uniji_protocol::method;
+use uniji_protocol::method::{self, Route};
 
 use super::{CORE_INDEX, Hub, names};
 use crate::merge::BackendId;
@@ -13,70 +14,45 @@ use crate::merge::BackendId;
 /// client names it, or the server's id when it names none, and the server.
 pub type RefuseStart = Box<dyn Fn(&str, &BackendId) -> Option<RpcError> + Send + Sync>;
 
-/// Methods that go to the server whose list holds the session their `sessionId` names.
-const BY_SESSION: &[&str] = &[
-    method::OPEN_SESSION,
-    method::PAGE,
-    method::PROMPT,
-    method::FILE_UPLOAD,
-    method::SET_TITLE,
-    method::TOOL_CALL_CANCEL,
-    method::TERMINAL_CANCEL,
-    method::REWIND,
-    method::FORK,
-    method::CLOSE,
-    method::RESUME,
-    method::DELETE,
-    method::ARCHIVE,
-    method::UNARCHIVE,
-    method::MARK_READ,
-    method::SET_MARK,
-    method::DISMISS_ATTENTION,
-    method::DISARM_ARCHIVE,
-    method::SET_CONFIG_OPTION,
-    method::FILE_FETCH,
-    method::SESSION_OPTIONS,
-];
+/// The session a request is routed by.
+pub(super) fn session_of<'a>(method: &str, params: Option<&'a Value>) -> Option<&'a str> {
+    match method::route(method)? {
+        Route::Session | Route::SessionOrAgent(_) => active::named(params?),
+        _ => None,
+    }
+}
 
 impl Hub {
     /// The server holding the request's session or question, else the core.
     pub(super) fn route(&self, method: &str, params: Option<&Value>) -> usize {
-        let named = |field: &str| {
-            params
-                .and_then(|params| params.get(field))
-                .and_then(Value::as_str)
-        };
-        let held = if BY_SESSION.contains(&method) {
-            named("sessionId").and_then(|session| self.routes.get(session))
-        } else if method == method::PERMISSION_RESPOND {
-            named("permissionId").and_then(|asked| self.questions.get(asked))
-        } else if method == method::ELICITATION_RESPOND {
-            named("elicitationId").and_then(|asked| self.questions.get(asked))
-        } else {
-            None
+        let held = match method::route(method) {
+            Some(Route::Question(id)) => params
+                .and_then(|params| params.get(id)?.as_str())
+                .and_then(|asked| self.questions.get(asked)),
+            _ => session_of(method, params).and_then(|session| self.routes.get(session)),
         };
         held.copied().unwrap_or(CORE_INDEX)
     }
 
-    /// The relayed server whose agent a request naming no session asks for by its prefixed name,
-    /// which is cut back to the server's own. A session started or previewed on no agent asks for
-    /// the default, which may be a relayed server's; a listing or a fetch naming none is the
-    /// core's.
+    /// The relayed server whose agent a request routed by agent asks for by its prefixed name,
+    /// which is cut back to the server's own. One naming no agent may ask for the default, which
+    /// may be a relayed server's.
     pub(super) fn route_by_agent(&self, method: &str, params: &mut Option<Value>) -> Option<usize> {
         let names_a_session = params
             .as_ref()
             .and_then(|params| params.get("sessionId"))
             .is_some_and(|session| !session.is_null());
-        let (member, unnamed) = match method {
-            method::NEW_SESSION => (Some(key::SESSION_NEW), self.default_server),
-            method::SESSION_OPTIONS if !names_a_session => {
-                (Some(key::SESSION_OPTIONS), self.default_server)
-            }
-            method::LIST_DIRECTORY => (None, CORE_INDEX),
-            method::FILE_FETCH if !names_a_session => (None, CORE_INDEX),
+        let by = match method::route(method)? {
+            Route::Agent(by) => by,
+            Route::SessionOrAgent(by) if !names_a_session => by,
             _ => return None,
         };
-        let holder = match member {
+        let unnamed = if by.or_default {
+            self.default_server
+        } else {
+            CORE_INDEX
+        };
+        let holder = match by.under {
             Some(member) => params
                 .as_mut()
                 .and_then(|params| params.get_mut("_meta"))

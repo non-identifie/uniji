@@ -1,8 +1,6 @@
 //! A session the connection stops following: closed, removed or failed to be made, and a chat
 //! the host renames.
 
-use std::sync::Arc;
-
 use ahp_types::state::ErrorInfo;
 use uniji_protocol::entry::v2;
 use uniji_protocol::envelope::RpcError;
@@ -11,8 +9,8 @@ use uniji_protocol::prompt::{CancelSessionNotification, SessionNoticeNotificatio
 use uniji_protocol::session::{CloseSessionRequest, CloseSessionResponse};
 use uniji_server::backend::Reply;
 
-use super::{Hub, RootHeard, locked};
-use crate::live::Live;
+use super::registry::Forgotten;
+use super::{Hub, locked};
 use crate::workers::Kind;
 
 impl Hub {
@@ -47,7 +45,6 @@ impl Hub {
     /// Deletes the row of a session the host did not make, and what a start retried under its
     /// key would otherwise find of it.
     pub(super) async fn withdraw_made(&self, session_id: &str) {
-        self.log_root(session_id, RootHeard::Removed);
         locked(&self.starting).remove(session_id);
         if let Some((_, key)) = session_id.split_once(":/") {
             self.starts.lock().await.remove(key);
@@ -75,7 +72,7 @@ impl Hub {
 
     /// Cancels the running turn of a chat open here.
     pub(super) async fn stop_turn(&self, session_id: &str) {
-        if self.live.lock().await.contains_key(session_id) {
+        if self.open.lock().await.get(session_id).is_some() {
             let _ = self
                 .cancel(CancelSessionNotification::new(session_id.to_string()))
                 .await;
@@ -86,17 +83,19 @@ impl Hub {
     /// its chats' and its terminals' are unsubscribed. A chat another open session names stays
     /// followed, under that session.
     pub(super) async fn forget_session(&self, session_id: &str) {
-        let live = self.live.lock().await.remove(session_id);
-        let was_open = locked(&self.sessions).remove(session_id).is_some();
+        let forgotten = self.open.forget(session_id).await;
         locked(&self.backgrounds).remove(session_id);
-        if let Some(live) = live {
-            locked(&self.chats).remove(&live.chat);
+        if let Some(Forgotten {
+            live,
+            on_session_channel,
+        }) = forgotten
+        {
             self.unfollow_session(&live).await;
             live.leave();
             let _ = self.client().unsubscribe(live.chat.clone()).await;
-        }
-        if was_open {
-            let _ = self.client().unsubscribe(session_id.to_string()).await;
+            if on_session_channel {
+                let _ = self.client().unsubscribe(session_id.to_string()).await;
+            }
         }
         let orphans: Vec<String> = locked(&self.workers)
             .iter()
@@ -118,20 +117,16 @@ impl Hub {
 
     /// The open session other than `leaving` whose main chat names `chat` as a worker.
     async fn named_elsewhere(&self, chat: &str, leaving: &str) -> Option<String> {
-        let others: Vec<(String, Arc<Live>)> = locked(&self.sessions)
-            .iter()
-            .filter(|(id, _)| id.as_str() != leaving)
-            .map(|(id, live)| (id.clone(), Arc::clone(live)))
-            .collect();
-        for (id, live) in others {
-            if live
-                .workers()
-                .await
-                .1
-                .iter()
-                .any(|named| named.chat == chat)
+        for live in self.open.sessions() {
+            if live.session_id != leaving
+                && live
+                    .workers()
+                    .await
+                    .1
+                    .iter()
+                    .any(|named| named.chat == chat)
             {
-                return Some(id);
+                return Some(live.session_id.clone());
             }
         }
         None

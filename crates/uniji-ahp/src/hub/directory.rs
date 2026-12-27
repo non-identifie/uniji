@@ -13,7 +13,7 @@ use uniji_server::backend::Reply;
 use uniji_server::file_links::{self, sniff};
 use uniji_server::upload::MAX_UPLOAD;
 
-use super::{Hub, locked};
+use super::Hub;
 use crate::list;
 use crate::reader::Lookup;
 
@@ -121,13 +121,15 @@ impl Hub {
         }
         let path = resolved.path;
         let bytes = self.reader.read(&path).await?.ok_or_else(not_found)?;
-        uniji_server::fetch::within(
-            uri,
-            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-            MAX_UPLOAD,
-        )?;
+        if params.preview.is_none() {
+            uniji_server::fetch::within(
+                uri,
+                u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                MAX_UPLOAD,
+            )?;
+        }
         let mime_type = sniff::media_type(&bytes, &path);
-        if !sniff::is_text(&mime_type) {
+        if !sniff::is_served_by_path(&mime_type) {
             return Err(not_found());
         }
         let links = match (&params.preview, std::str::from_utf8(&bytes)) {
@@ -152,7 +154,7 @@ impl Hub {
         let live = params
             .session_id
             .as_deref()
-            .and_then(|id| locked(&self.sessions).get(id).cloned())
+            .and_then(|id| self.open.get(id))
             .ok_or_else(not_found)?;
         let linked = file_links::linked_host_file(live.transcript.lock().await.entries(), uri);
         let (path, mime_type) = linked.ok_or_else(not_found)?;

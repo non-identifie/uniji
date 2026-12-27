@@ -82,6 +82,12 @@ A session runs one turn at a time, and a server holds the prompts that wait.
   or passes the queue when it misses it.
 - A queued prompt is not inserted, so its `session/prompt` stays unanswered
   until it is handed over, and is then answered with its `messageId`.
+- Nothing announces that a given prompt is queued. A client that has to know
+  sends another request for the session behind it, such as `session/resume`:
+  [requests are served in order](./transports.md#ordering) and a queued prompt
+  holds none up, so that answer arriving while the prompt has none says the
+  prompt is queued. A `running` state does not, since another client's prompt
+  causes it too.
 - A prompt discarded before it is inserted is answered `REQUEST_CANCELLED`
   (-32800) and records nothing. A client withdraws one with
   [`$/cancel_request`](./cancellation.md#withdrawing-a-queued-prompt), and a

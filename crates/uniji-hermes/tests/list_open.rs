@@ -13,7 +13,8 @@ use uniji_protocol::session::{
 };
 use uniji_protocol::session_options::SessionConfigOptionCategory;
 
-use common::{call, connected, handshaken, sent, session, taped_rows, until};
+use common::{connected, sent, session, taped_rows, until};
+use uniji_server::testing::ServedClient;
 
 fn row_id(row: &Value) -> String {
     row["id"].as_str().expect("id").to_string()
@@ -47,9 +48,9 @@ fn listed(reply: &Value) -> Vec<(String, String)> {
 #[tokio::test]
 async fn the_list_carries_every_unscheduled_hermes_session_with_a_message_as_asleep() {
     let (_fake, hub) = connected().await;
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
 
-    let reply = call(&mut client, 1, "session/list", json!({})).await;
+    let reply = client.call("session/list", json!({})).await;
 
     let mut ids: Vec<String> = listed(&reply).into_iter().map(|(id, _)| id).collect();
     ids.sort();
@@ -67,7 +68,7 @@ async fn the_list_carries_every_unscheduled_hermes_session_with_a_message_as_asl
 #[tokio::test]
 async fn acps_archived_filter_answers_its_rows_and_another_value_is_refused() {
     let (_fake, hub) = connected().await;
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
     let mut taped = taped_session_ids();
     taped.sort();
     let ids = |reply: &Value| {
@@ -76,27 +77,31 @@ async fn acps_archived_filter_answers_its_rows_and_another_value_is_refused() {
         ids
     };
 
-    for (id, params) in [
-        (1, json!({})),
-        (2, json!({"archived": null})),
-        (3, json!({"archived": "exclude"})),
-        (4, json!({"archived": "include"})),
+    for params in [
+        json!({}),
+        json!({"archived": null}),
+        json!({"archived": "exclude"}),
+        json!({"archived": "include"}),
     ] {
-        let reply = call(&mut client, id, "session/list", params.clone()).await;
+        let reply = client.call("session/list", params.clone()).await;
         assert_eq!(ids(&reply), taped, "{params}");
     }
-    let only = call(&mut client, 5, "session/list", json!({"archived": "only"})).await;
+    let only = client
+        .call("session/list", json!({"archived": "only"}))
+        .await;
     assert_eq!(ids(&only), [] as [String; 0]);
-    let refused = call(&mut client, 6, "session/list", json!({"archived": "all"})).await;
+    let refused = client
+        .call("session/list", json!({"archived": "all"}))
+        .await;
     assert_eq!(refused["error"]["code"], json!(-32602), "{refused}");
 }
 
 #[tokio::test]
 async fn an_acp_session_is_listed_once_prompted_and_its_empty_probes_are_left_out() {
     let (_fake, hub) = connected().await;
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
 
-    let reply = call(&mut client, 1, "session/list", json!({})).await;
+    let reply = client.call("session/list", json!({})).await;
 
     let ids: Vec<String> = listed(&reply).into_iter().map(|(id, _)| id).collect();
     let rows = taped_rows();
@@ -112,9 +117,9 @@ async fn an_acp_session_is_listed_once_prompted_and_its_empty_probes_are_left_ou
 #[tokio::test]
 async fn a_listed_session_grants_images_only_once_bound() {
     let (_fake, hub) = connected().await;
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
 
-    let reply = call(&mut client, 1, "session/list", json!({})).await;
+    let reply = client.call("session/list", json!({})).await;
 
     let sessions = reply["result"]["sessions"].as_array().expect("sessions");
     assert_ne!(sessions.as_slice(), &[] as &[Value]);
@@ -134,15 +139,11 @@ async fn a_listed_session_grants_images_only_once_bound() {
 #[tokio::test]
 async fn opening_a_session_resumes_it_and_returns_its_history() {
     let (_fake, hub) = connected().await;
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
 
-    let reply = call(
-        &mut client,
-        1,
-        "_sh.uniji/session/open",
-        json!({"sessionId": session()}),
-    )
-    .await;
+    let reply = client
+        .call("_sh.uniji/session/open", json!({"sessionId": session()}))
+        .await;
 
     let opened: OpenSessionResponse =
         serde_json::from_value(reply["result"].clone()).expect("a session/open result");
@@ -169,14 +170,10 @@ fn kinds(opened: &OpenSessionResponse) -> Vec<&'static str> {
 }
 
 async fn opened(hub: std::sync::Arc<uniji_hermes::Hub>) -> OpenSessionResponse {
-    let mut client = handshaken(hub).await;
-    let reply = call(
-        &mut client,
-        1,
-        "_sh.uniji/session/open",
-        json!({"sessionId": session()}),
-    )
-    .await;
+    let mut client = ServedClient::greeted(hub).await;
+    let reply = client
+        .call("_sh.uniji/session/open", json!({"sessionId": session()}))
+        .await;
     serde_json::from_value(reply["result"].clone()).expect("a session/open result")
 }
 
@@ -234,16 +231,12 @@ async fn a_dashboard_refusing_the_display_projection_is_asked_again_without_it()
 #[tokio::test]
 async fn after_opening_the_row_is_idle() {
     let (_fake, hub) = connected().await;
-    let mut client = handshaken(hub).await;
-    call(
-        &mut client,
-        1,
-        "_sh.uniji/session/open",
-        json!({"sessionId": session()}),
-    )
-    .await;
+    let mut client = ServedClient::greeted(hub).await;
+    client
+        .call("_sh.uniji/session/open", json!({"sessionId": session()}))
+        .await;
 
-    let reply = call(&mut client, 2, "session/list", json!({})).await;
+    let reply = client.call("session/list", json!({})).await;
 
     let status = listed(&reply)
         .into_iter()
@@ -448,6 +441,45 @@ async fn a_rename_published_while_the_list_is_read_is_numbered_above_it() {
         "the rename is numbered {renamed}, at or below the list's {}",
         listed.seq()
     );
+    let row = listed.sessions.iter().find(|row| row.id == session());
+    assert_eq!(row.expect("listed").title, "Renamed while listing");
+}
+
+/// The list Hermes says to read again may have been read before a rename pushed since.
+#[tokio::test]
+async fn a_rename_pushed_while_a_changed_list_is_read_is_not_undone_by_it() {
+    let (fake, hub) = connected().await;
+    summaries(&hub, None).await;
+    let moved_to = Path::new("/Users/demo/Code/project");
+    fake.list_rest(vec![stored(&session(), "/Users/demo/Code/project")]);
+    let mut events = hub.events();
+    let asked = sent(&fake, "session.list").len();
+    fake.delay("session.list");
+    fake.push(common::event_frame("sessions.changed", &json!({}), 1));
+    common::seen(&fake, "session.list", asked + 1).await;
+
+    fake.push(common::event_frame(
+        "session.title",
+        &json!({"session_id": session(), "title": "Renamed while listing"}),
+        2,
+    ));
+    until(&mut events, |event| match event {
+        Event::SessionChanged(changed) if changed.session.title == "Renamed while listing" => {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    fake.release("session.list");
+
+    let moved = until(&mut events, |event| match event {
+        Event::SessionChanged(changed) if changed.session.cwd.as_deref() == Some(moved_to) => {
+            Some(changed.session.title.clone())
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(moved, "Renamed while listing");
 }
 
 const STORED: &str = "20261210_090000_stored";
@@ -478,19 +510,15 @@ async fn a_relayed_list_adds_the_stored_sessions_no_client_holds() {
             pin
         },
     ]);
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
 
-    let reply = call(&mut client, 1, "session/list", json!({})).await;
+    let reply = client.call("session/list", json!({})).await;
 
     assert_eq!(listed_ids(&reply), [STORED]);
     assert_eq!(listed(&reply)[0].1, "_sh.uniji/asleep");
-    let resumed = call(
-        &mut client,
-        2,
-        "_sh.uniji/session/open",
-        json!({"sessionId": STORED}),
-    )
-    .await;
+    let resumed = client
+        .call("_sh.uniji/session/open", json!({"sessionId": STORED}))
+        .await;
     assert!(resumed.get("result").is_some(), "{resumed}");
     assert_eq!(sent(&fake, "session.resume")[0]["session_id"], STORED);
 }
@@ -506,9 +534,9 @@ async fn a_relayed_list_keeps_a_live_row_over_its_stored_one() {
         }]})),
     );
     fake.list_rest(vec![rest_row(STORED, "tui", 3)]);
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
 
-    let reply = call(&mut client, 1, "session/list", json!({})).await;
+    let reply = client.call("session/list", json!({})).await;
 
     assert_eq!(listed_ids(&reply), [STORED]);
     assert_eq!(reply["result"]["sessions"][0]["title"], "live title");
@@ -518,9 +546,9 @@ async fn a_relayed_list_keeps_a_live_row_over_its_stored_one() {
 async fn an_in_process_list_takes_no_row_from_the_dashboard_alone() {
     let (fake, hub) = connected().await;
     fake.list_rest(vec![rest_row(STORED, "tui", 3)]);
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
 
-    let reply = call(&mut client, 1, "session/list", json!({})).await;
+    let reply = client.call("session/list", json!({})).await;
 
     assert!(!listed_ids(&reply).contains(&STORED.to_string()));
 }
@@ -532,12 +560,12 @@ async fn a_dashboard_page_with_no_sessions_array_is_unread_not_empty() {
     fake.answer_next("session.list", live_only());
     fake.answer_next("session.list", live_only());
     fake.list_rest(vec![rest_row(STORED, "tui", 3)]);
-    let mut client = handshaken(hub).await;
-    let first = call(&mut client, 1, "session/list", json!({})).await;
+    let mut client = ServedClient::greeted(hub).await;
+    let first = client.call("session/list", json!({})).await;
     assert_eq!(listed_ids(&first), [STORED]);
 
     fake.shapeless_list_rest(true);
-    let second = call(&mut client, 2, "session/list", json!({})).await;
+    let second = client.call("session/list", json!({})).await;
 
     assert_eq!(listed_ids(&second), [STORED]);
 }
@@ -549,12 +577,31 @@ async fn a_relayed_list_keeps_its_stored_sessions_when_the_dashboard_cannot_be_r
     fake.answer_next("session.list", live_only());
     fake.answer_next("session.list", live_only());
     fake.list_rest(vec![rest_row(STORED, "tui", 3)]);
-    let mut client = handshaken(hub).await;
-    let first = call(&mut client, 1, "session/list", json!({})).await;
+    let mut client = ServedClient::greeted(hub).await;
+    let first = client.call("session/list", json!({})).await;
     assert_eq!(listed_ids(&first), [STORED]);
 
     fake.refuse_list_rest(true);
-    let second = call(&mut client, 2, "session/list", json!({})).await;
+    let second = client.call("session/list", json!({})).await;
 
     assert_eq!(listed_ids(&second), [STORED]);
+}
+
+#[tokio::test]
+async fn a_resume_sends_the_reading_before_it_answers() {
+    let (fake, hub) = common::connected().await;
+    let mut events = hub.events();
+    opened(hub.clone()).await;
+    common::until_folded(&fake, &mut events, 1).await;
+    let mut client = uniji_server::testing::ServedClient::greeted(hub).await;
+
+    client.resume(&common::session()).await;
+
+    let before_the_answer = client.take_passed_over();
+    assert!(
+        before_the_answer
+            .iter()
+            .any(|frame| frame["params"]["update"]["sessionUpdate"] == "usage_update"),
+        "{before_the_answer:?}"
+    );
 }

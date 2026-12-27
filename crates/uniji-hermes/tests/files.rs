@@ -10,7 +10,7 @@ use uniji_hermes::testing::FakeHermes;
 use uniji_protocol::directory::{DirectoryListing, ListDirectoryRequest};
 use uniji_protocol::entry::{EntryBody, v2};
 use uniji_protocol::envelope::{RpcError, error_code};
-use uniji_protocol::file::FetchFileRequest;
+use uniji_protocol::file::{FetchFileRequest, PreviewSize};
 use uniji_protocol::file_link::{FileLink, blob_links, message_links};
 use uniji_protocol::meta::key;
 use uniji_protocol::prompt::{BlobResourceContents, PromptRequest, file_uri, media_uri};
@@ -28,7 +28,7 @@ async fn with_files() -> (FakeHermes, Arc<Hub>) {
     fake.put_file("/w/app/readme.txt", "hello\n");
     fake.put_directory("/w/plain");
     fake.put_file("/w/notes.md", "# Notes\n\nSee [the app](app/readme.txt).\n");
-    fake.put_binary("/w/shot.png");
+    fake.put_binary("/w/shot.png", PNG);
     fake.put_sized("/w/huge.log", "x", 17 * 1024 * 1024);
     fake.put_file("/elsewhere/secret.txt", "no");
     fake.put_directory("/elsewhere/private");
@@ -52,12 +52,20 @@ async fn listed(hub: &Hub, path: Option<&str>) -> Result<DirectoryListing, RpcEr
 }
 
 async fn fetched(hub: &Hub, path: &str) -> Result<BlobResourceContents, RpcError> {
+    fetched_as(hub, path, None).await
+}
+
+async fn fetched_as(
+    hub: &Hub,
+    path: &str,
+    preview: Option<PreviewSize>,
+) -> Result<BlobResourceContents, RpcError> {
     let reply = hub
         .fetch(FetchFileRequest {
             agent: None,
             uri: file_uri(Path::new(path)),
             session_id: None,
-            preview: None,
+            preview,
         })
         .await?;
     Ok(serde_json::from_value(reply).expect("a blob"))
@@ -180,9 +188,14 @@ async fn a_markdown_file_carries_its_links_to_text_files_beside_it() {
 #[tokio::test]
 async fn a_binary_file_or_one_outside_the_root_is_not_found() {
     let (fake, hub) = with_files().await;
+    fake.put_binary("/w/blob.png", b"\0PNG");
+    fake.put_binary("/elsewhere/logo.png", PNG);
+    fake.put_link("/w/leak.png", "/elsewhere/logo.png");
 
     for path in [
-        "/w/shot.png",
+        "/w/blob.png",
+        "/elsewhere/logo.png",
+        "/w/leak.png",
         "/elsewhere/secret.txt",
         "/w/gone.txt",
         "/w/leak.txt",
@@ -206,6 +219,49 @@ async fn a_file_over_what_hermes_returns_whole_is_refused_as_too_large() {
     let refused = fetched(&hub, "/w/huge.log").await.expect_err("too large");
 
     assert_eq!(reason(&refused), Some("tooLarge"));
+}
+
+#[tokio::test]
+async fn an_image_under_the_root_is_read_by_its_path_and_typed_by_its_bytes() {
+    const JPEG: &[u8] = b"\xff\xd8\xff\xe0\0\x10JFIF";
+    let (fake, hub) = with_files().await;
+    fake.put_binary("/w/photo.jpg", JPEG);
+    fake.put_file("/w/notes.png", "plain words");
+
+    for (path, bytes, mime_type) in [
+        ("/w/shot.png", PNG, "image/png"),
+        ("/w/photo.jpg", JPEG, "image/jpeg"),
+        ("/w/notes.png", b"plain words", "text/plain"),
+    ] {
+        let read = fetched(&hub, path).await.expect(path);
+        assert_eq!(read.blob, data_encoding::BASE64.encode(bytes), "{path}");
+        assert_eq!(
+            read.mime_type.as_ref().map(|mime| &*mime.0),
+            Some(mime_type)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_binary_file_too_large_to_read_is_typed_by_its_name() {
+    let (fake, hub) = with_files().await;
+    let huge = vec![0; 17 * 1024 * 1024];
+    fake.put_binary("/w/huge.png", &huge);
+    fake.put_binary("/w/huge.mov", &huge);
+
+    let image = fetched(&hub, "/w/huge.png").await.expect_err("too large");
+    let video = fetched(&hub, "/w/huge.mov").await.expect_err("not served");
+    let size = PreviewSize {
+        width: 64,
+        height: 64,
+    };
+    let still = fetched_as(&hub, "/w/huge.png", Some(size))
+        .await
+        .expect_err("no source to draw from");
+
+    assert_eq!(reason(&image), Some("tooLarge"));
+    assert_eq!(reason(&still), Some("noPreview"));
+    assert_eq!(video.code, error_code::RESOURCE_NOT_FOUND);
 }
 
 #[tokio::test]
@@ -281,6 +337,23 @@ async fn a_reply_cut_short_by_an_error_still_links_what_it_named() {
     let links = reply(&fake, &hub, REPLY, "error").await;
 
     assert_eq!(uris(&links), [file_uri(Path::new("/w/notes.md"))]);
+}
+
+#[tokio::test]
+async fn a_file_a_turn_names_twice_is_asked_for_once() {
+    let (fake, hub) = with_files().await;
+
+    let links = reply(
+        &fake,
+        &hub,
+        "`/w/notes.md`, `/w/notes.md:1` and `/w/./notes.md`",
+        "complete",
+    )
+    .await;
+
+    assert_eq!(links.len(), 3);
+    let reads = fake.file_reads();
+    assert_eq!(reads.len(), 1, "{reads:?}");
 }
 
 /// The tape's resume answer, its rows followed by `rows`.

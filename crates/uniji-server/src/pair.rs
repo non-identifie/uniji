@@ -32,6 +32,18 @@ struct TradedBody<'a> {
     token: &'a str,
 }
 
+#[derive(Serialize)]
+struct RefusedBody {
+    reason: RefusedReason,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RefusedReason {
+    Refused,
+    Expired,
+}
+
 /// `None` when the peer was answered over plain HTTP: a trade, a refusal, or a
 /// request that is not an upgrade. Refused trades are counted against `source`: the
 /// peer's address, or the visitor's address a tunnel reports for it.
@@ -175,12 +187,11 @@ async fn redeem(
         ),
         Redemption::Refused => {
             tracing::warn!(%source, "pairing code refused");
-            http::response(
-                401,
-                "Unauthorized",
-                "text/plain; charset=utf-8",
-                b"pairing code refused\n",
-            )
+            refused(RefusedReason::Refused)?
+        }
+        Redemption::Expired => {
+            tracing::warn!(%source, "pairing code expired");
+            refused(RefusedReason::Expired)?
         }
         Redemption::Throttled => {
             // A throttled source can send these without limit, so they stay out of the warn log.
@@ -193,6 +204,15 @@ async fn redeem(
             )
         }
     })
+}
+
+fn refused(reason: RefusedReason) -> Result<Vec<u8>> {
+    Ok(http::response(
+        401,
+        "Unauthorized",
+        "application/json",
+        &serde_json::to_vec(&RefusedBody { reason })?,
+    ))
 }
 
 /// A browser can send `text/plain` cross-origin without a preflight; `application/json`
@@ -318,6 +338,24 @@ mod tests {
         assert_eq!(token.len(), 64);
         let second = exchange(&store, &trade(&code_body(&code), None)).await;
         assert!(second.starts_with("HTTP/1.1 401 "), "{second}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_trade_says_whether_the_code_expired() {
+        let (_dir, store) = store();
+        let code = store.mint_code().expect("mints");
+        let later = store.clone().with_clock(|| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("after the epoch");
+            (now + crate::devices::CODE_LIFETIME).as_secs()
+        });
+        for (code, reason) in [(code.as_str(), "expired"), ("NOTACODE00", "refused")] {
+            let answer = exchange(&later, &trade(&code_body(code), None)).await;
+            assert!(answer.starts_with("HTTP/1.1 401 "), "{answer}");
+            let body = answer.split("\r\n\r\n").nth(1).expect("a body");
+            assert_eq!(body, format!(r#"{{"reason":"{reason}"}}"#));
+        }
     }
 
     #[tokio::test]

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `_sh.uniji/self/needs_user` from a session on a relayed server marks its row for every client
+  connected through the daemon, until a dismissal, a person's prompt, a new turn or an archive.
+- `[sessions] auto-title` has a title generated for a session nobody has named, once a turn ends.
+- `_sh.uniji/self/archive` from a session on a relayed server arms it, and archives it on its server
+  once its turn ends normally.
 - A start on a relayed server is refused with `hooksNotLoaded` while a `PreToolUse` hook is
   declared, from a session tool or a client.
 - A session's row says an archive is armed on its turn, or waits on a guard's check, and a person

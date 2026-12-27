@@ -116,7 +116,7 @@ mod tests {
             upkeep: false,
             background_open: false,
             failed: false,
-            parked: false,
+            set_aside: false,
             notify: true,
             unattended: false,
             needs_user: Some("PR #57 is green".to_string()),

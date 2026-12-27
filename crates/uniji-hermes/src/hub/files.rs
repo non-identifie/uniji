@@ -1,6 +1,5 @@
 //! The dashboard's `/api/fs` routes, with its default directory as the one browsable root:
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use futures::stream::{self, StreamExt};
@@ -13,12 +12,10 @@ use uniji_protocol::file::FetchFileRequest;
 use uniji_protocol::prompt::{BlobResourceContents, file_path, media_id};
 use uniji_server::backend::Reply;
 use uniji_server::file_links::{self, FileLookup, Found, host_media_name, sniff};
-use uniji_server::held::fetch_answer;
-use uniji_server::sink::TranscriptSink;
 use uniji_server::transcript::Sink;
-use uniji_server::upload::MAX_UPLOAD;
+use uniji_server::upload::{MAX_UPLOAD, mime_for};
 
-use super::{Hub, Live, gateway_failure, locked, query_escaped};
+use super::{Hub, gateway_failure, locked, query_escaped};
 use crate::bots;
 use crate::login::RouteAnswer;
 use crate::media;
@@ -305,7 +302,7 @@ impl Hub {
     }
 
     /// The protocol specification's *Files* page, § Fetching a file: a bot's avatar, an image a prompt carried,
-    /// a file a reply handed over, or a text file under the dashboard's default directory.
+    /// a file a reply handed over, or a file under the dashboard's default directory.
     ///
     /// # Errors
     ///
@@ -318,10 +315,7 @@ impl Hub {
             if let Some(path) = media_id(&params.uri).and_then(host_media_name) {
                 return self.fetch_handed_over(&params, Path::new(&path)).await;
             }
-            let held = locked(&self.uploads).fetched(&params.uri)?;
-            let fetched = fetch_answer(&params.uri, held, params.preview, MAX_UPLOAD)?;
-            return serde_json::to_value(fetched)
-                .map_err(|error| RpcError::internal_error(error.to_string()));
+            return self.uploads.fetch(&params, MAX_UPLOAD);
         };
         let gateway = self.gateway().await?;
         let asset = gateway
@@ -354,17 +348,31 @@ impl Hub {
         let file = self
             .read_text(&path)
             .await?
-            .filter(|file| self.inside(&file.path) && !file.binary)
+            .filter(|file| self.inside(&file.path))
             .ok_or_else(not_found)?;
-        uniji_server::fetch::within(uri, file.byte_size, READ_BYTES_MAX.min(MAX_UPLOAD))?;
+        let within =
+            uniji_server::fetch::within(uri, file.byte_size, READ_BYTES_MAX.min(MAX_UPLOAD));
+        // Hermes gives no bytes of a file this large, so a binary one is typed by its name.
+        if within.is_err() && file.binary && !sniff::is_served_by_path(mime_for(&file.path)) {
+            return Err(not_found());
+        }
+        if within.is_err() && params.preview.is_some() {
+            return Err(RpcError::no_preview(format!(
+                "{uri} is over the {READ_BYTES_MAX} bytes a preview is drawn from"
+            )));
+        }
+        within?;
         let bytes = self.read_bytes(&file.path, None, uri).await?;
         let mime_type = sniff::media_type(&bytes, &file.path);
-        if !sniff::is_text(&mime_type) {
+        if !sniff::is_served_by_path(&mime_type) {
             return Err(not_found());
         }
         let links = match (params.preview, std::str::from_utf8(&bytes)) {
             (None, Ok(text)) if mime_type == "text/markdown" => {
-                let mut lookup = Lookup::new(self, file.path.parent().map(Path::to_path_buf));
+                let mut lookup = Lookup {
+                    hub: self,
+                    cwd: file.path.parent().map(Path::to_path_buf),
+                };
                 file_links::markdown_file_links(text, &mut lookup, file_links::DEADLINE).await
             }
             _ => Vec::new(),
@@ -400,76 +408,45 @@ impl Hub {
     }
 
     /// Links the open turn before it ends. the protocol specification's *File links* page, § When links are written
-    pub(super) async fn link_open_turn(&self, live: &Live, sink: &Sink<'_, ()>) {
+    pub(super) async fn link_open_turn(&self, sink: &Sink<'_, ()>) {
         if self.root().is_none() {
             return;
         }
-        let entries = {
-            let held = live.transcript.lock().await;
-            if !held.turn_open() || !file_links::turn_names_files(held.entries()) {
-                return;
-            }
-            held.entries().to_vec()
-        };
-        let cwd = locked(&self.rows)
+        let cwd = self
+            .list
+            .lock()
             .get(sink.session_id)
             .and_then(|row| row["cwd"].as_str())
             .map(PathBuf::from);
-        let until = tokio::time::Instant::now() + file_links::DEADLINE;
-        let mut lookup = Lookup::new(self, cwd);
-        let found = file_links::link_turn(&entries, &mut lookup, until).await;
-        locked(&self.kept_links)
+        let lookup = Lookup { hub: self, cwd };
+        let kept = locked(&self.kept_links)
             .entry(sink.session_id.to_string())
             .or_default()
-            .extend(found.iter().cloned());
-        for linked in found {
-            let body = sink
-                .find_held(|entry| {
-                    (entry.id == linked.entry)
-                        .then(|| linked.applies_to(entry))
-                        .flatten()
-                })
-                .await;
-            if let Some(body) = body {
-                sink.update(linked.entry, body).await;
-            }
-        }
+            .clone();
+        kept.link(sink, std::future::ready(Some(lookup))).await;
     }
 
     /// Gives a transcript folded again from Hermes' rows the links its turns were given live.
     pub(super) async fn relink(&self, sink: &Sink<'_, ()>) {
-        let kept = locked(&self.kept_links)
-            .get(sink.session_id)
-            .cloned()
-            .unwrap_or_default();
-        if kept.is_empty() {
-            return;
-        }
-        let entries = sink.transcript.lock().await.entries().to_vec();
-        for (entry, body) in file_links::relinked(&entries, &kept) {
-            sink.update(entry, body).await;
+        let kept = locked(&self.kept_links).get(sink.session_id).cloned();
+        if let Some(kept) = kept {
+            kept.restore(sink).await;
         }
     }
 }
 
-/// Answers each path once per turn, since a message often names a file twice. Hermes names no
-/// home, so a path from `~/` resolves to nothing.
+/// Hermes names no home, so a path from `~/` resolves to nothing.
 struct Lookup<'h> {
     hub: &'h Hub,
     cwd: Option<PathBuf>,
-    known: HashMap<String, Option<Found>>,
 }
 
-impl<'h> Lookup<'h> {
-    fn new(hub: &'h Hub, cwd: Option<PathBuf>) -> Self {
-        Self {
-            hub,
-            cwd,
-            known: HashMap::new(),
-        }
+impl FileLookup for Lookup<'_> {
+    fn base(&self) -> Option<&Path> {
+        self.cwd.as_deref()
     }
 
-    async fn find(&self, path: &str) -> Option<Found> {
+    async fn file(&mut self, path: &str) -> Option<Found> {
         let absolute = file_links::absolute_path(path, self.cwd.as_deref(), None)?;
         if !self.hub.inside(&absolute) {
             return None;
@@ -480,16 +457,5 @@ impl<'h> Lookup<'h> {
         }
         let mime_type = file.text_type()?;
         Some(Found::at(file.path, mime_type))
-    }
-}
-
-impl FileLookup for Lookup<'_> {
-    async fn file(&mut self, path: &str) -> Option<Found> {
-        if let Some(known) = self.known.get(path) {
-            return known.clone();
-        }
-        let found = self.find(path).await;
-        self.known.insert(path.to_string(), found.clone());
-        found
     }
 }

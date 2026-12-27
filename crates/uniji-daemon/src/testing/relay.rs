@@ -3,12 +3,14 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 use uniji_client::backends::{Connectors, Declared};
+use uniji_client::hub::Relays;
 use uniji_client::{ChannelLink, Incoming, Link};
-use uniji_protocol::method::{LIST_SESSIONS, OPEN_SESSION};
+use uniji_protocol::method::{LIST_SESSIONS, OPEN_SESSION, PROMPT, RESUME};
 use uniji_protocol::session::{
     ListSessionsRequest, ListSessionsRequestExt as _, ListSessionsResponse,
 };
@@ -87,13 +89,30 @@ fn relay_linked(
             caller.map(|caller| (uniji_config::BackendKind::named(id), caller))
         })
         .collect();
-    let callers = crate::relay_callers::RelayCallers::keep(tokens_file, &declared, &tool_callers);
-    hub.relays.relay(uniji_client::hub::Relays::new(
-        Arc::new(connectors),
-        declared,
-    ));
+    relay_servers(
+        hub,
+        Relays::new(Arc::new(connectors), declared),
+        &tool_callers,
+        tokens_file,
+    );
+}
+
+/// Relays `relays` from `hub` as a daemon does, the kinds `tool_callers` names getting the
+/// session tools. What it keeps goes in `tokens_file` and beside it.
+pub fn relay_servers(
+    hub: &Arc<SharedState>,
+    relays: Relays,
+    tool_callers: &[(uniji_config::BackendKind, ToolCaller)],
+    tokens_file: &Path,
+) {
+    let callers =
+        crate::relay_callers::RelayCallers::keep(tokens_file, relays.declared(), tool_callers);
+    hub.relays.relay(relays);
     hub.relays
         .serve_tools(callers, hub.extensions.session_tokens());
+    hub.relays
+        .keep_attention(tokens_file.with_file_name("relayed-attention.json"));
+    crate::relayed_attention::follow(hub);
 }
 
 /// A client link to `server`'s protocol, carried in memory.
@@ -130,6 +149,9 @@ fn in_memory(server: Arc<SharedState>) -> ChannelLink {
     client_side
 }
 
+/// How long a late answer takes: past the ten seconds a call on a relayed server waits.
+pub const LATE: Duration = Duration::from_secs(15);
+
 /// What the link to a relayed daemon changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -140,8 +162,50 @@ pub enum Altered {
     OpensRefused,
     /// It never answers an `_sh.uniji/session/open`.
     OpensUnanswered,
+    /// It refuses every `session/prompt`.
+    PromptsRefused,
+    /// It answers `session/prompt` only once [`LATE`] has passed.
+    PromptsLate,
+    /// It refuses every `session/prompt`, once [`LATE`] has passed.
+    PromptsRefusedLate,
+    /// It never answers a `session/resume`.
+    ResumesUnanswered,
+    /// It answers `session/resume` only once [`LATE`] has passed.
+    ResumesLate,
     /// Its first list is partial and empty, and the whole one asked for next never comes.
     ListedInPart,
+    /// It does not serve `session/archive`.
+    NoArchive,
+    /// Its rows are bots' chats, whose archive it refuses.
+    BotRows,
+}
+
+impl Altered {
+    fn refusal(self, method: &Value) -> Option<&'static str> {
+        match self {
+            Self::OpensRefused if method == OPEN_SESSION => Some("the open is refused"),
+            Self::PromptsRefused | Self::PromptsRefusedLate if method == PROMPT => {
+                Some("the prompt is refused")
+            }
+            _ => None,
+        }
+    }
+
+    fn drops(self, method: &Value) -> bool {
+        match self {
+            Self::OpensUnanswered => method == OPEN_SESSION,
+            Self::ResumesUnanswered => method == RESUME,
+            _ => false,
+        }
+    }
+
+    fn is_late(self, method: &Value) -> bool {
+        match self {
+            Self::PromptsLate | Self::PromptsRefusedLate => method == PROMPT,
+            Self::ResumesLate => method == RESUME,
+            _ => false,
+        }
+    }
 }
 
 fn altered_link(server: Arc<SharedState>, altered: Altered) -> ChannelLink {
@@ -152,16 +216,18 @@ fn altered_link(server: Arc<SharedState>, altered: Altered) -> ChannelLink {
     tokio::spawn(async move {
         while let Incoming::Line(line) = from_client.next_incoming().await {
             let request: Value = serde_json::from_str(&line).unwrap_or_default();
+            if altered.is_late(&request["method"]) {
+                tokio::time::sleep(LATE).await;
+            }
             if altered == Altered::ListedInPart {
                 if !rereads(&request) && to_server.send_line(&line).await.is_err() {
                     return;
                 }
-            } else if altered != Altered::RowsWithoutSettings && request["method"] == OPEN_SESSION {
-                if altered == Altered::OpensRefused {
-                    let refusal = json!({"jsonrpc": "2.0", "id": request["id"],
-                        "error": {"code": -32603, "message": "the open is refused"}});
-                    let _ = answers.send(refusal.to_string());
-                }
+            } else if let Some(refusal) = altered.refusal(&request["method"]) {
+                let refused = json!({"jsonrpc": "2.0", "id": request["id"],
+                    "error": {"code": -32603, "message": refusal}});
+                let _ = answers.send(refused.to_string());
+            } else if altered.drops(&request["method"]) {
             } else if to_server.send_line(&line).await.is_err() {
                 return;
             }
@@ -178,6 +244,10 @@ fn altered_link(server: Arc<SharedState>, altered: Altered) -> ChannelLink {
                     Incoming::Line(line) if altered == Altered::ListedInPart => {
                         listed_in_part(&line)
                     }
+                    Incoming::Line(line) if altered == Altered::NoArchive => {
+                        without_archive(&line)
+                    }
+                    Incoming::Line(line) if altered == Altered::BotRows => as_bots(&line),
                     Incoming::Line(line) => line,
                     _ => return,
                 },
@@ -208,6 +278,39 @@ fn listed_in_part(line: &str) -> String {
     listed.sessions.clear();
     answer["result"] = serde_json::to_value(listed.with_partial(true)).unwrap_or_default();
     answer.to_string()
+}
+
+fn without_archive(line: &str) -> String {
+    let Ok(mut answer) = serde_json::from_str::<Value>(line) else {
+        return line.to_string();
+    };
+    let session = answer.pointer_mut("/result/capabilities/session");
+    if let Some(Value::Object(session)) = session {
+        session.remove("archive");
+    }
+    answer.to_string()
+}
+
+fn as_bots(line: &str) -> String {
+    fn mark(value: &mut Value) {
+        match value {
+            Value::Object(members) => {
+                if let Some(meta) = members.get_mut("_meta").and_then(Value::as_object_mut)
+                    && meta.contains_key("sh.uniji/session")
+                {
+                    meta.insert(uniji_server::bot::BOT_KEY.to_string(), json!({}));
+                }
+                members.values_mut().for_each(mark);
+            }
+            Value::Array(items) => items.iter_mut().for_each(mark),
+            _ => {}
+        }
+    }
+    let Ok(mut value) = serde_json::from_str(line) else {
+        return line.to_string();
+    };
+    mark(&mut value);
+    value.to_string()
 }
 
 fn without_settings(line: &str) -> String {

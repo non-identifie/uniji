@@ -2,23 +2,27 @@
 //! response as the `{answers, outcome}` Hermes takes back.
 //!
 //! Each question is a property keyed by its `qid`, in asking order. Hermes takes
-//! typed text on any question, so a question with choices also has a `<qid>_other`
-//! property marked as its "type your own" field.
+//! typed text on any question, so a question with choices also has a "type your own"
+//! field.
 
 use uniji_protocol::IndexMap;
 
 use serde_json::{Map, Value, json};
 use uniji_protocol::elicitation::{
-    CreateElicitationResponse, ElicitationAction, ElicitationContentValue, ElicitationSchema,
-    mark_order,
+    CreateElicitationResponse, ElicitationAction, ElicitationContentValue,
+    ElicitationPropertySchema, ElicitationSchema, StringPropertySchema,
 };
-
-const OTHER: &str = "_other";
+use uniji_server::form::{Form, choice};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Question {
     qid: String,
     multi_select: bool,
+    other: Option<String>,
+}
+
+fn qid_of(asked: &Value) -> Option<&str> {
+    asked["qid"].as_str().filter(|qid| !qid.is_empty())
 }
 
 /// The form a `clarify` request's `questions` ask, or `None` when it asks none
@@ -26,9 +30,10 @@ pub(crate) struct Question {
 #[must_use]
 pub(crate) fn form(params: &Value) -> Option<(Vec<Question>, ElicitationSchema)> {
     let mut questions = Vec::new();
-    let mut properties = Map::new();
-    for asked in params["questions"].as_array()? {
-        let qid = asked["qid"].as_str().filter(|qid| !qid.is_empty())?;
+    let every = params["questions"].as_array()?;
+    let qids: Vec<&str> = every.iter().map(qid_of).collect::<Option<_>>()?;
+    let mut form = Form::new(qids.iter().copied());
+    for (asked, qid) in every.iter().zip(qids) {
         let text = asked["question"].as_str().unwrap_or_default();
         let choices: Vec<&str> = asked["choices"]
             .as_array()
@@ -36,9 +41,9 @@ pub(crate) fn form(params: &Value) -> Option<(Vec<Question>, ElicitationSchema)>
             .flatten()
             .filter_map(Value::as_str)
             .collect();
-        let options: Vec<Value> = choices
+        let options: Vec<_> = choices
             .iter()
-            .map(|choice| json!({"const": choice, "title": choice}))
+            .map(|offered| choice(*offered, *offered, None))
             .collect();
         let multi_select = asked["multi_select"].as_bool() == Some(true) && !choices.is_empty();
         let property = if choices.is_empty() {
@@ -48,25 +53,21 @@ pub(crate) fn form(params: &Value) -> Option<(Vec<Question>, ElicitationSchema)>
         } else {
             json!({"type": "string", "title": text, "oneOf": options})
         };
-        properties.insert(qid.to_string(), property);
-        if !choices.is_empty() {
-            properties.insert(
-                format!("{qid}{OTHER}"),
-                json!({"type": "string", "title": "Other", "_meta": {"sh.uniji/property": {"freeTextFor": qid}}}),
-            );
-        }
+        let property: ElicitationPropertySchema = serde_json::from_value(property).ok()?;
+        form.ask(qid, property, false);
+        let other = (!choices.is_empty()).then(|| {
+            form.offer_free_text(qid, StringPropertySchema::new().title("Other".to_string()))
+        });
         questions.push(Question {
             qid: qid.to_string(),
             multi_select,
+            other,
         });
     }
     if questions.is_empty() {
         return None;
     }
-    let mut schema: ElicitationSchema =
-        serde_json::from_value(json!({"type": "object", "properties": properties})).ok()?;
-    mark_order(&mut schema, []);
-    Some((questions, schema))
+    Some((questions, form.finish()))
 }
 
 /// What Hermes is answered for `response`. A decline skips every question; a
@@ -81,7 +82,7 @@ pub(crate) fn answer(questions: &[Question], response: &CreateElicitationRespons
     let answers: Map<String, Value> = questions
         .iter()
         .map(|question| {
-            let typed = match content.get(&format!("{}{OTHER}", question.qid)) {
+            let typed = match question.other.as_ref().and_then(|other| content.get(other)) {
                 Some(ElicitationContentValue::String(text)) if !text.trim().is_empty() => {
                     Some(text.trim().to_string())
                 }

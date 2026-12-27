@@ -8,9 +8,11 @@ use serde_json::{Value, json};
 use uniji_ahp::Hub;
 use uniji_ahp::testing::FakeHost;
 use uniji_protocol::event::Event;
+use uniji_protocol::method;
 use uniji_protocol::session::{NewSessionRequest, NewSessionResponse};
 use uniji_protocol::session_options::{SessionOptionsRequest, SetSessionConfigOptionRequest};
 use uniji_server::backend::{Backend, Withdrawal};
+use uniji_server::testing::ServedClient;
 
 use crate::common::{CHAT, SESSION, chat_state, hub, message, open, session_state, summary};
 
@@ -75,6 +77,26 @@ fn ids(options: &Value) -> Vec<String> {
         .flatten()
         .filter_map(|option| option["configId"].as_str().map(String::from))
         .collect()
+}
+
+#[tokio::test]
+async fn a_served_client_reads_an_open_sessions_options_and_commands() {
+    let host = configured_host(&json!([]));
+    let mut client = ServedClient::greeted(hub(&host).await).await;
+    client.resume(SESSION).await;
+    let opened = client.open(SESSION).await;
+
+    let asked = client
+        .call(method::SESSION_OPTIONS, json!({"sessionId": SESSION}))
+        .await;
+
+    let result = &asked["result"];
+    assert!(
+        option(&result["configOptions"], "acp.fast").is_some(),
+        "{asked}"
+    );
+    assert_eq!(result["configOptions"], opened["configOptions"], "{asked}");
+    assert_eq!(result["availableCommands"], opened["availableCommands"]);
 }
 
 async fn set(hub: &Hub, session: &str, id: &str, value: &str) -> Value {

@@ -10,14 +10,17 @@ use std::sync::{Arc, OnceLock};
 use anyhow::Result;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinSet;
-use uniji_client::hub::Relays;
+use uniji_client::hub::{Attentions, PersonPrompt, Relays};
 use uniji_client::merge::{BackendId, Merge};
 use uniji_client::{Incoming, Link};
 use uniji_protocol::initialize::Implementation;
 use uniji_server::serve::{Lifetime, Origin};
 
 use crate::discover::Discoverer;
+use crate::message_hops::RelayedHops;
 use crate::relay_callers::{RelayCallers, ToolCallers};
+use crate::relayed_archive::RelayedArms;
+use crate::relayed_attention::RelayedAttention;
 use crate::session_token::SessionTokens;
 use crate::state::SharedState;
 use crate::transport::{LineSink, LineStream};
@@ -31,6 +34,9 @@ pub struct Relayed {
     callers: OnceLock<RelayCallers>,
     discoverer: OnceLock<Discoverer>,
     declared: OnceLock<BTreeSet<String>>,
+    hops: RelayedHops,
+    arms: RelayedArms,
+    attention: Arc<RelayedAttention>,
 }
 
 impl Relayed {
@@ -78,6 +84,26 @@ impl Relayed {
     /// The relayed servers whose agents reach the session tools.
     pub(crate) fn callers(&self) -> Option<&RelayCallers> {
         self.callers.get()
+    }
+
+    pub(crate) fn hops(&self) -> &RelayedHops {
+        &self.hops
+    }
+
+    pub(crate) fn arms(&self) -> &RelayedArms {
+        &self.arms
+    }
+
+    pub(crate) fn attention(&self) -> &RelayedAttention {
+        &self.attention
+    }
+
+    /// Keeps what the relayed servers' sessions ask of a person in `file`.
+    pub(crate) fn keep_attention(&self, file: std::path::PathBuf) {
+        let relayed = self.get();
+        let relayed = relayed.iter().flat_map(|relays| relays.declared());
+        self.attention
+            .open(file, &relayed.map(|server| &server.id).collect());
     }
 
     /// The watch link to every relayed server, opened on the first call announcing the daemon
@@ -130,6 +156,9 @@ pub(crate) fn relay(state: &SharedState, relaying: Relaying, instance: &uniji_co
     state
         .relays
         .serve_tools(callers, state.extensions.session_tokens());
+    state
+        .relays
+        .keep_attention(instance.relayed_attention_file());
 }
 
 /// Serves one connection from the core, through the hub when anything is relayed.
@@ -177,6 +206,18 @@ async fn serve<R, W, E>(
     let refuse_start = move |agent: &str, server: &BackendId| {
         crate::shim::relayed_refusal(&guarded, agent, &server.0)
     };
+    let counting = Arc::clone(&state);
+    let person_prompted = move |session: &str, prompt: PersonPrompt| {
+        let relayed = &counting.relays;
+        if prompt == PersonPrompt::Sent {
+            relayed.arms().disarm(session);
+            relayed.attention().prompt_sent(session);
+        } else {
+            relayed.hops().person_wrote(session);
+            relayed.attention().person_wrote(session);
+        }
+    };
+    let attentions: Arc<dyn Attentions> = Arc::clone(&state.relays.attention) as _;
     let mut tasks = JoinSet::new();
     let (cut, mut cut_off) = oneshot::channel();
     let ended = lifetime.ended;
@@ -216,8 +257,16 @@ async fn serve<R, W, E>(
         sink: Box::new(Feed(to_core)),
         source: Box::new(Queue(from_core)),
     };
+    let serving = uniji_client::hub::serve(
+        Box::new(client),
+        Box::new(core),
+        &relays,
+        Box::new(refuse_start),
+        Box::new(person_prompted),
+        attentions,
+    );
     tokio::select! {
-        () = uniji_client::hub::serve(Box::new(client), Box::new(core), &relays, Box::new(refuse_start)) => {}
+        () = serving => {}
         Ok(()) = &mut cut_off => {}
     }
     tasks.abort_all();

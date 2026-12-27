@@ -5,13 +5,14 @@ use crate::common;
 use insta::assert_json_snapshot;
 use serde_json::{Value, json};
 use uniji_hermes::Hub;
+use uniji_hermes::testing::FakeHermes;
 use uniji_protocol::envelope::{RpcError, error_code};
 use uniji_protocol::event::Event;
 use uniji_protocol::method;
 use uniji_protocol::session::{
     ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, NewSessionRequest,
-    NewSessionResponse, NewWorktree, OpenSessionResponse, SessionInfo, SetSessionTitleRequest,
-    UnarchiveSessionRequest,
+    NewSessionResponse, NewWorktree, OpenSessionResponse, ResumeSessionRequest, SessionInfo,
+    SetSessionTitleRequest, UnarchiveSessionRequest,
 };
 use uniji_server::backend::Backend;
 
@@ -120,6 +121,201 @@ async fn a_closed_session_leaves_the_list_and_a_refresh_does_not_bring_it_back()
     while let Ok((event, _)) = events.try_recv() {
         assert!(changed_row(&event, &session()).is_none(), "{event:?}");
     }
+}
+
+fn stored_row(archived: bool) -> Value {
+    json!({"id": session(), "archived": archived, "message_count": 2})
+}
+
+/// Every `session.list` from now on answers `rows`, a relist the tape itself prompts included.
+fn lists_from_now_on(fake: &FakeHermes, rows: &Value) {
+    let asked = json!({"dir": "out", "frame": {"id": "l", "method": "session.list"}});
+    let answered = json!({"dir": "in", "frame": {"jsonrpc": "2.0", "id": "l", "result": rows}});
+    fake.play(&format!("{{}}\n{asked}\n{answered}\n"));
+    fake.skip("session.list", usize::MAX);
+}
+
+/// Hermes lists every session but the recorded one, and says its list moved.
+fn leaves_hermes_list(fake: &FakeHermes) {
+    fake.answer_next("session.list", Ok(taped_rows_without(&session())));
+    fake.push(common::event_frame("sessions.changed", &json!({}), 1));
+}
+
+/// Relists `rows` until one relist is over, and answers every event the recorded session got.
+async fn told_by_the_next_relist(
+    fake: &FakeHermes,
+    events: &mut tokio::sync::broadcast::Receiver<uniji_server::backend::Emitted>,
+    rows: Value,
+) -> Vec<Event> {
+    let mut told = Vec::new();
+    // The second marker is published by a relist that waited for the whole of the first.
+    for marker in ["marker-1", "marker-2"] {
+        let mut rows = rows.clone();
+        let added = json!({"id": marker, "title": "Marker", "message_count": 2});
+        rows["sessions"].as_array_mut().expect("rows").push(added);
+        fake.answer_next("session.list", Ok(rows));
+        fake.push(common::event_frame("sessions.changed", &json!({}), 2));
+        until(events, |event| {
+            let deleted =
+                matches!(event, Event::SessionDeleted(gone) if gone.session_id == session());
+            if deleted || changed_row(event, &session()).is_some() {
+                told.push(event.clone());
+            }
+            changed_row(event, marker)
+        })
+        .await;
+    }
+    told
+}
+
+#[tokio::test]
+async fn a_session_archived_by_another_client_is_published_archived_once() {
+    let (fake, hub) = connected().await;
+    listed(&hub).await;
+    fake.session_row(stored_row(true));
+    let mut events = hub.events();
+
+    leaves_hermes_list(&fake);
+
+    let row = until(&mut events, |event| changed_row(event, &session())).await;
+    assert!(row.uniji.archived_at.is_some());
+    assert_eq!(row.archived, Some(true));
+    assert_eq!(
+        told_by_the_next_relist(&fake, &mut events, taped_rows_without(&session())).await,
+        Vec::<Event>::new()
+    );
+}
+
+#[tokio::test]
+async fn a_session_archived_by_another_client_is_published_by_a_list_read_before_the_relist() {
+    let (fake, hub) = connected().await;
+    listed(&hub).await;
+    fake.session_row(stored_row(true));
+    let mut events = hub.events();
+    fake.answer_next("session.list", Ok(taped_rows_without(&session())));
+
+    listed(&hub).await;
+
+    let row = until(&mut events, |event| changed_row(event, &session())).await;
+    assert!(row.uniji.archived_at.is_some());
+}
+
+#[tokio::test]
+async fn a_session_unarchived_while_hermes_is_asked_about_it_stays_listed() {
+    let (fake, hub) = connected().await;
+    listed(&hub).await;
+    fake.session_row(stored_row(true));
+    fake.hold_row_reads(true);
+    let mut events = hub.events();
+    leaves_hermes_list(&fake);
+    tokio::time::timeout(common::HANG_GUARD, async {
+        while !fake.row_reads().contains(&session()) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("Hermes is asked");
+    fake.answer_next("session.archive", Ok(json!({"archived": false})));
+    hub.unarchive(UnarchiveSessionRequest::new(session()))
+        .await
+        .expect("unarchived");
+
+    fake.hold_row_reads(false);
+
+    let told = told_by_the_next_relist(&fake, &mut events, taped_rows_without("none")).await;
+    assert!(
+        told.iter().all(|event| changed_row(event, &session())
+            .is_some_and(|row| row.uniji.archived_at.is_none())),
+        "{told:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_held_session_archived_by_another_client_is_unarchived_by_a_resume() {
+    let (fake, hub) = connected().await;
+    listed(&hub).await;
+    opened(&hub).await;
+    fake.session_row(stored_row(true));
+    let mut events = hub.events();
+    lists_from_now_on(&fake, &taped_rows_without(&session()));
+    fake.push(common::event_frame("sessions.changed", &json!({}), 1));
+    until(&mut events, |event| {
+        changed_row(event, &session()).filter(|row| row.uniji.archived_at.is_some())
+    })
+    .await;
+    fake.answer_next("session.archive", Ok(json!({"archived": false})));
+
+    hub.resume(ResumeSessionRequest::of(session()))
+        .await
+        .expect("resumes");
+
+    assert_eq!(sent(&fake, "session.archive")[0]["archived"], false);
+}
+
+#[tokio::test]
+async fn a_session_deleted_by_another_client_is_published_deleted() {
+    let (fake, hub) = connected().await;
+    listed(&hub).await;
+    let mut events = hub.events();
+
+    leaves_hermes_list(&fake);
+
+    let gone = until(&mut events, |event| match event {
+        Event::SessionDeleted(gone) => Some(gone.session_id.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(gone, session());
+}
+
+#[tokio::test]
+async fn a_session_hermes_leaves_out_but_still_has_is_not_published_gone() {
+    let (fake, hub) = connected().await;
+    listed(&hub).await;
+    fake.session_row(stored_row(false));
+    let mut events = hub.events();
+
+    leaves_hermes_list(&fake);
+
+    assert_eq!(
+        told_by_the_next_relist(&fake, &mut events, taped_rows_without(&session())).await,
+        Vec::<Event>::new()
+    );
+}
+
+#[tokio::test]
+async fn a_list_the_dashboard_did_not_complete_publishes_no_session_gone() {
+    let (fake, hub) = connected().await;
+    listed(&hub).await;
+    fake.session_row(stored_row(true));
+    fake.refuse_list_rest(true);
+    let mut events = hub.events();
+
+    leaves_hermes_list(&fake);
+
+    assert_eq!(
+        told_by_the_next_relist(&fake, &mut events, taped_rows_without(&session())).await,
+        Vec::<Event>::new()
+    );
+}
+
+#[tokio::test]
+async fn a_session_older_than_the_rows_the_dashboard_answers_is_not_asked_about() {
+    let (fake, hub) = connected().await;
+    fake.list_rest(vec![json!({"id": session(), "last_active": 1e9})]);
+    listed(&hub).await;
+    fake.session_row(stored_row(true));
+    let newer =
+        |nth: u32| json!({"id": format!("newer-{nth}"), "last_active": 4e9 + f64::from(nth)});
+    fake.list_rest((0..200).map(newer).collect());
+    let mut events = hub.events();
+
+    leaves_hermes_list(&fake);
+
+    assert_eq!(
+        told_by_the_next_relist(&fake, &mut events, taped_rows_without(&session())).await,
+        Vec::<Event>::new()
+    );
 }
 
 #[tokio::test]

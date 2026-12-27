@@ -239,6 +239,8 @@ list on a link of its own, held whether or not a client is connected. It MUST NO
 push for a relayed server whose `initialize` answer advertises `sh.uniji/push`,
 since that server pushes to the clients registered with it: another Uniji daemon,
 or a server whose push companion answers. It posts for a relayed session as for one
-of its own with `notify` true and not unattended, parked as the relayed server
+of its own with `notify` true and not unattended, set aside as the relayed server
 lists it, and leaves out a session it does not list itself. What a relayed session already
-waits on when the hub first reads that server's list is not news, and is not posted.
+waits on when the hub first reads that server's list is not news, and is not posted. What a
+relayed session's agent asks of a person through the hub's own tools is posted as the row's
+`needsUser` is, and under the same exception.

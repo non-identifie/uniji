@@ -132,6 +132,21 @@ impl Wire {
         }
     }
 
+    async fn next_idle(&mut self, session_id: &str) -> Value {
+        loop {
+            let line = tokio::time::timeout(SOON, self.lines.next_line())
+                .await
+                .expect("the session rests in time")
+                .expect("reads")
+                .expect("the connection stays open");
+            let mut frame: Value = serde_json::from_str(&line).expect("json");
+            let params = &mut frame["params"];
+            if params["sessionId"] == session_id && params["update"]["state"] == "idle" {
+                return params["update"].take();
+            }
+        }
+    }
+
     async fn answered(&mut self, method: &str, params: Value) -> Value {
         let answer = self.asked(method, params).await;
         assert!(answer.get("result").is_some(), "{method}: {answer}");
@@ -265,4 +280,26 @@ async fn a_resume_leaves_an_unbound_session_asleep_and_the_next_prompt_binds_it(
     assert_eq!(wire.state(&session).await, SessionState::Asleep);
     assert_served(&wire.prompt(&session).await);
     assert!(wire.state(&session).await.is_bound(), "the prompt binds it");
+}
+
+/// docs/protocol/session-setup.md § Closing a session: the turn ends the ordinary way before the
+/// session rests.
+#[tokio::test]
+async fn a_turn_another_connection_releases_ends_cancelled_before_its_session_rests() {
+    for method in ["session/close", "session/archive", "session/delete"] {
+        let runner = cancellable_stub_runner("acp", Some(Gate::closed()), CancelLog::new());
+        let daemon = Daemon::running(runner).await;
+        let mut prompting = daemon.connect().await;
+        let session = prompting.new_session().await;
+        assert_served(&prompting.prompt(&session).await);
+        let mut releasing = daemon.connect().await;
+        releasing.resume(&session).await;
+
+        releasing
+            .answered(method, json!({"sessionId": session}))
+            .await;
+
+        let idle = prompting.next_idle(&session).await;
+        assert_eq!(idle["stopReason"], "cancelled", "{method}: {idle}");
+    }
 }

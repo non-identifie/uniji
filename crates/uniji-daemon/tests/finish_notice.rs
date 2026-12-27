@@ -23,7 +23,7 @@ use uniji_protocol::prompt::{CancelSessionNotification, PromptRequest, PromptReq
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{
     ArchiveSessionRequest, CloseSessionRequest, NewSessionRequest, NewSessionResponse, SessionId,
-    SetSessionTitleRequest,
+    SetParentRequest, SetSessionTitleRequest,
 };
 
 const SOON: Duration = Duration::from_secs(5);
@@ -336,6 +336,56 @@ async fn a_child_its_parent_closes_sends_no_notice() {
     let (state, _events) = harness(adapters(&gate));
     let (parent, token) = parent(&state).await;
     let child = start(&state, asking(&token)).await;
+
+    handle_daemon_request(
+        DaemonRequest::CloseSelf(CloseSelfRequest {
+            token,
+            session_id: child,
+        }),
+        &state,
+    )
+    .await
+    .expect("closes");
+    gate.open();
+
+    never_told(&state, &parent).await;
+}
+
+async fn move_to(state: &Arc<SharedState>, child: &str, parent: &str) {
+    handle_request(
+        ClientRequest::SetParent(SetParentRequest {
+            session_id: child.to_string(),
+            parent: Some(parent.to_string()),
+        }),
+        state,
+    )
+    .await
+    .expect("moves");
+}
+
+#[tokio::test]
+async fn a_child_a_person_moved_tells_the_session_that_started_it() {
+    let gate = Gate::closed();
+    let (state, _events) = harness(adapters(&gate));
+    let (parent, token) = parent(&state).await;
+    let other = started_on(&state, "parent").await;
+    let child = start(&state, asking(&token)).await;
+    move_to(&state, &child, &other).await;
+
+    gate.open();
+
+    assert_eq!(told(&state, &parent).await.0, child);
+    never_told(&state, &other).await;
+}
+
+#[tokio::test]
+async fn a_moved_child_the_session_that_started_it_closes_sends_no_notice() {
+    let gate = Gate::closed();
+    let (state, _events) = harness(adapters(&gate));
+    let (parent, token) = parent(&state).await;
+    let other = started_on(&state, "parent").await;
+    let child = start(&state, asking(&token)).await;
+    move_to(&state, &child, &other).await;
 
     handle_daemon_request(
         DaemonRequest::CloseSelf(CloseSelfRequest {

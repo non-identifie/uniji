@@ -13,7 +13,9 @@ use uniji_protocol::session_options::{
 use uniji_protocol::{
     RpcError,
     prompt::{PromptCapabilities, PromptRequest, check_prompt},
-    session::{ForkHistory, ForkSessionRequest, NewSessionRequest, SessionId, forked},
+    session::{
+        ForkHistory, ForkSessionRequest, NewSessionRequest, SessionId, SessionOrigin, forked,
+    },
     session_options::InitialSessionConfigOption,
 };
 use uniji_server::air::AirName;
@@ -175,7 +177,7 @@ pub(crate) async fn serve(
 
     let source_id = params.session_id.clone();
     let Opened { session_id, place } = match cut {
-        Cut::BeforeAnyPrompt => empty_fork(&source, cwd, title, state).await?,
+        Cut::BeforeAnyPrompt => empty_fork(&source_id, &source, cwd, title, state).await?,
         Cut::AfterAgentMessage { message_id, kept } => {
             let first_dropped = source
                 .transcript
@@ -316,6 +318,7 @@ async fn record_source_worktree(state: &SharedState, source_id: &str, fork_id: &
 }
 
 async fn empty_fork(
+    source_id: &str,
     source: &Source,
     cwd: Option<PathBuf>,
     title: Option<String>,
@@ -334,7 +337,13 @@ async fn empty_fork(
         title,
     );
     let uniji = request.uniji();
-    let opening = crate::ipc::create_session(request, uniji, None, state, StartSource::Fork);
+    let opening = crate::ipc::create_session(
+        request,
+        uniji,
+        Some(SessionOrigin::forked(source_id)),
+        state,
+        StartSource::Fork,
+    );
     Box::pin(opening).await.map(|(_, opened)| opened)
 }
 

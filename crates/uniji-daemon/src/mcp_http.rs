@@ -298,7 +298,7 @@ async fn caller_token(
         }
         None => return Ok(token),
     };
-    let holder = relay_callers::server_of(state, &caller).await?;
+    let holder = crate::session_home::server_of(state, &caller).await?;
     if holder.as_ref() != Some(&server.id) {
         return Err(RpcError::invalid_params(format!(
             "{caller} is not a session of {}",

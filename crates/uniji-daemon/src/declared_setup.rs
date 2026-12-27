@@ -1,5 +1,6 @@
 //! The MCP servers `[tools.<name>]` declares and the roots `[sessions] directories`
-//! lists, handed to every session's agent after the daemon's own and before a client's.
+//! lists, handed to every session's agent after the daemon's own and before a client's, and
+//! whether `[sessions] auto-title` has the daemon title them.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,6 +19,7 @@ pub struct DeclaredSetup {
     /// Every declared server left on, or why it is left out, for the daemon's own connections.
     reachable: BTreeMap<String, Result<Reachable, String>>,
     directories: Vec<PathBuf>,
+    auto_title: bool,
     /// The agents already warned about, since every bind asks again.
     warned: Mutex<BTreeSet<String>>,
 }
@@ -89,8 +91,13 @@ impl DeclaredSetup {
                 .collect(),
             reachable,
             directories: config.sessions.directories.clone(),
+            auto_title: config.sessions.auto_title,
             warned: Mutex::default(),
         }
+    }
+
+    pub(crate) fn auto_title(&self) -> bool {
+        self.auto_title
     }
 
     pub(crate) fn directories(&self) -> &[PathBuf] {

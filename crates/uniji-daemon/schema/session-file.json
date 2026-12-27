@@ -1771,7 +1771,7 @@
       "type": "object"
     },
     "FinishNotice": {
-      "description": "The word a session owes its parent of how its first prompt's turn ends.",
+      "description": "The word a session owes the one that started it, its origin, of how its first prompt's turn ends.",
       "properties": {
         "hops": {
           "description": "The start's count in the message budget.",
@@ -2505,6 +2505,30 @@
         }
       },
       "type": "object"
+    },
+    "OriginKind": {
+      "anyOf": [
+        {
+          "const": "started",
+          "description": "The other session's agent started it.",
+          "type": "string"
+        },
+        {
+          "const": "forked",
+          "description": "It is a fork of the other session.",
+          "type": "string"
+        },
+        {
+          "const": "subagent",
+          "description": "It is a sub-agent of the other session's agent.",
+          "type": "string"
+        },
+        {
+          "description": "A kind this version does not know, kept as received.",
+          "type": "string"
+        }
+      ],
+      "description": "How a session came from another."
     },
     "PermissionOption": {
       "description": "An option presented to the user when requesting permission.",
@@ -3763,6 +3787,26 @@
           "type": "object"
         },
         {
+          "description": "A person moved the session under another one, or to the top level. Replay keeps the last,\nover the header's `parent`.",
+          "properties": {
+            "kind": {
+              "const": "moved",
+              "type": "string"
+            },
+            "parent": {
+              "description": "The session it sits under now, or `None` at the top level.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
           "description": "What a person is awaited for, or `None` once that is over. Replay keeps\nthe last, and a later `archived` clears its request but not its dismissal.",
           "properties": {
             "details": {
@@ -4744,8 +4788,19 @@
           "description": "Whether this session may reach a phone. Written only when false, and a\ntranscript from before the field reads true.",
           "type": "boolean"
         },
+        "origin": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionOrigin"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The session this one came from. Written only when there is one, and never for a\nsub-agent, whose `parent` is its origin."
+        },
         "parent": {
-          "description": "The session whose agent started this one. Written only when there is one.",
+          "description": "The session this one sits under. Written only when there is one.",
           "type": [
             "string",
             "null"
@@ -4838,6 +4893,24 @@
         "start",
         "end",
         "sessionId"
+      ],
+      "type": "object"
+    },
+    "SessionOrigin": {
+      "description": "The session another one came from.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/OriginKind",
+          "description": "How the session came from it."
+        },
+        "sessionId": {
+          "description": "Its id, which the server may no longer list.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "kind"
       ],
       "type": "object"
     },
@@ -5296,11 +5369,11 @@
         },
         {
           "const": "default",
-          "description": "Neither pinned nor parked.",
+          "description": "Neither pinned nor set aside.",
           "type": "string"
         },
         {
-          "const": "parked",
+          "const": "set_aside",
           "description": "Kept out of the way, below the rest.",
           "type": "string"
         },
@@ -6531,5 +6604,5 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "One line of a session file, as the daemon reads it. The protocol specification's \"The session file\" page states what each record means.",
   "title": "A record of a Uniji session file",
-  "x-format-version": 1
+  "x-format-version": 2
 }

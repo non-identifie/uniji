@@ -9,8 +9,15 @@ This is the source for the wire's changes. The `uniji-protocol` crate's
 changelog, `crates/uniji-protocol/CHANGELOG.md`, lists its Rust API under the
 same versions, since the crate's version is the wire's.
 
-## Unreleased
+## 0.1.2
 
+- The mark `parked` is renamed `set_aside`, on a session's row, in
+  `_sh.uniji/session/set_mark` and in the marks `sh.uniji/mark` lists
+  ([session-setup.md](./session-setup.md#pinning-or-setting-aside-a-session)). A 0.1.1 peer
+  reads `set_aside` as no mark, and its `parked` is refused.
+- `_sh.uniji/file/upload` naming a session the server does not list is refused with
+  `RESOURCE_NOT_FOUND` ([files.md](./files.md#uploading-a-file)). A client that names its own
+  session is unaffected.
 - Entry ids and turn numbers rise but need not be contiguous, nor turns start at 0, so a server
   can read a stored transcript from its newest page back
   ([transcript.md](./transcript.md#turns)). A client that only compares them is unaffected.
@@ -20,6 +27,10 @@ same versions, since the crate's version is the wire's.
   ([session-setup.md](./session-setup.md#keeping-an-armed-session)), both under
   `capabilities.session._meta["sh.uniji/pendingArchive"]`. A client that reads neither shows
   the row as running, as before.
+- `_sh.uniji/session/set_parent` moves a session under another one, or to the top level, under
+  `capabilities.session._meta["sh.uniji/parent"]`
+  ([session-setup.md](./session-setup.md#moving-a-session)). A client that never sends it reads
+  the row's `parent` as before.
 - `_sh.uniji/session/dismiss_attention` puts aside what an agent asked of a person, under
   `capabilities.session._meta["sh.uniji/attention"]`
   ([session-setup.md](./session-setup.md#dismissing-a-request)), and a row carries
@@ -88,6 +99,14 @@ same versions, since the crate's version is the wire's.
   resets, absent when the agent gives none
   ([transcript.md](./transcript.md#typed-failures)). A client that does not read
   it draws the failure as before.
+- `_sh.uniji/file/fetch` of a `uniji://file/` path serves a PNG, JPEG, GIF or WebP image, told
+  by its bytes, where it answered `-32002`
+  ([files.md](./files.md#reading-a-file-in-a-browsable-root)). A client that reads only text
+  checks `mimeType`.
+- A row says where its session came from, as `origin: {sessionId, kind}` with `kind` one of
+  `started`, `forked` and `subagent` ([session-state.md](./session-state.md#origin)), and a
+  fork carries its source as `parent`, where it carried none. A client that does not read
+  `origin` draws a fork under its source, as it draws a started session.
 
 ## 0.1.1
 

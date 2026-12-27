@@ -7,13 +7,18 @@ listed by version in the
 [protocol changelog](https://github.com/non-identifie/uniji/blob/main/docs/protocol/CHANGELOG.md),
 which is their source; an entry here lists what changed in the Rust API.
 
-## Unreleased
+## 0.1.2
 
+- `session::SessionMark::Parked` and `initialize::MarkKind::Parked` are renamed `SetAside`
+  (**breaking**), written `set_aside`.
 - `credential::CleartextCredential` is `Clone`.
 - `ClientRequest::DisarmArchive` carries `session::DisarmArchiveRequest` under
   `key::PENDING_ARCHIVE` and `SessionCapabilitiesExt::pending_archive` (**breaking**: a match on
   `ClientRequest` names the variant). `SessionInfoMeta` gains `pending_archive`, a
   `session::PendingArchive` (**breaking**: a literal names it).
+- `ClientRequest::SetParent` carries `session::SetParentRequest` under `key::PARENT` and
+  `SessionCapabilitiesExt::set_parent` (**breaking**: a match on `ClientRequest` names the
+  variant).
 - `ClientRequest::DismissAttention` carries `session::DismissAttentionRequest` under
   `key::ATTENTION` and `SessionCapabilitiesExt::attention` (**breaking**: a match on
   `ClientRequest` names the variant). `SessionInfoMeta` gains `attention`, an
@@ -64,6 +69,8 @@ which is their source; an entry here lists what changed in the Rust API.
   (**breaking**: a struct literal names the field).
 - `SessionFailure::resets_at` is when the limit that refused a turn resets
   (**breaking**: a struct literal names the field).
+- `SessionInfoMeta` gains `origin`, a `session::SessionOrigin` with an `OriginKind`
+  (**breaking**: a literal names it).
 
 ## 0.1.1
 

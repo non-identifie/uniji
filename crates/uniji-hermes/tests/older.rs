@@ -11,7 +11,8 @@ use uniji_protocol::entry::{EntryBody, TranscriptEntry};
 use uniji_protocol::method;
 use uniji_protocol::session::{OpenSessionResponse, PageResponse};
 
-use common::{Client, call, connected, handshaken, session};
+use common::{connected, session};
+use uniji_server::testing::ServedClient;
 
 const RUNTIME: &str = "rt-long";
 const TURNS: u64 = 6;
@@ -89,14 +90,14 @@ fn named(range: std::ops::Range<u64>) -> Vec<String> {
     range.map(|at| format!("prompt {at}")).collect()
 }
 
-async fn open(client: &mut Client, id: u64, limit: Option<u32>) -> OpenSessionResponse {
+async fn open(client: &mut ServedClient, limit: Option<u32>) -> OpenSessionResponse {
     let params = json!({"sessionId": session(), "limit": limit});
-    result(&call(client, id, method::OPEN_SESSION, params).await)
+    result(&client.call(method::OPEN_SESSION, params).await)
 }
 
-async fn page_before(client: &mut Client, id: u64, before: u64) -> PageResponse {
+async fn page_before(client: &mut ServedClient, before: u64) -> PageResponse {
     let params = json!({"sessionId": session(), "before": before, "limit": 200});
-    result(&call(client, id, method::PAGE, params).await)
+    result(&client.call(method::PAGE, params).await)
 }
 
 fn asked(fake: &FakeHermes, method: &str) -> Vec<Value> {
@@ -110,9 +111,9 @@ fn asked(fake: &FakeHermes, method: &str) -> Vec<Value> {
 #[tokio::test]
 async fn an_open_reads_the_newest_page_alone_from_a_turns_start() {
     let (fake, hub) = paging().await;
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
 
-    let opened = open(&mut client, 1, Some(200)).await;
+    let opened = open(&mut client, Some(200)).await;
 
     assert_eq!(prompts(&opened.transcript), named(4..TURNS));
     assert_eq!(opened.earlier, Some(opened.transcript[0].id));
@@ -126,16 +127,16 @@ async fn an_open_reads_the_newest_page_alone_from_a_turns_start() {
 async fn pages_read_on_to_the_head_and_join_a_turn_cut_across_two() {
     let (fake, hub) = paging().await;
     answer_older(&fake);
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
 
-    let opened = open(&mut client, 1, Some(200)).await;
-    let middle = page_before(&mut client, 2, opened.earlier.expect("older")).await;
-    let head = page_before(&mut client, 3, middle.earlier.expect("older")).await;
+    let opened = open(&mut client, Some(200)).await;
+    let middle = page_before(&mut client, opened.earlier.expect("older")).await;
+    let head = page_before(&mut client, middle.earlier.expect("older")).await;
 
     assert_eq!(prompts(&middle.transcript), named(1..4));
     assert_eq!(prompts(&head.transcript), named(0..1));
     assert_eq!(head.earlier, None);
-    let whole = open(&mut client, 4, None).await;
+    let whole = open(&mut client, None).await;
     let read = [head.transcript, middle.transcript, opened.transcript].concat();
     assert_eq!(read, whole.transcript);
     assert!(read.is_sorted_by(|a, b| a.id < b.id && a.turn <= b.turn));
@@ -151,9 +152,9 @@ async fn pages_read_on_to_the_head_and_join_a_turn_cut_across_two() {
 async fn an_open_without_a_limit_reads_every_page() {
     let (fake, hub) = paging().await;
     answer_older(&fake);
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
 
-    let whole = open(&mut client, 1, None).await;
+    let whole = open(&mut client, None).await;
 
     assert_eq!(prompts(&whole.transcript), named(0..TURNS));
     assert_eq!(whole.earlier, None);
@@ -163,13 +164,13 @@ async fn an_open_without_a_limit_reads_every_page() {
 async fn a_paged_history_reads_as_the_whole_resume_does() {
     let (fake, hub) = paging().await;
     answer_older(&fake);
-    let mut paged = handshaken(hub).await;
+    let mut paged = ServedClient::greeted(hub).await;
     let (whole_fake, hub) = connected().await;
     whole_fake.answer_next(
         "session.resume",
         Ok(json!({"session_id": RUNTIME, "messages": turns(0..TURNS), "running": false})),
     );
-    let mut whole = handshaken(hub).await;
+    let mut whole = ServedClient::greeted(hub).await;
 
     let bodies = |opened: OpenSessionResponse| -> Vec<(u64, String)> {
         opened
@@ -180,8 +181,8 @@ async fn a_paged_history_reads_as_the_whole_resume_does() {
     };
 
     assert_eq!(
-        bodies(open(&mut paged, 1, None).await),
-        bodies(open(&mut whole, 1, None).await)
+        bodies(open(&mut paged, None).await),
+        bodies(open(&mut whole, None).await)
     );
 }
 
@@ -202,9 +203,9 @@ async fn a_row_stored_while_the_page_was_read_resumes_the_whole_history() {
     whole["messages_omitted"] = json!(false);
     whole["last_sequence"] = json!(6);
     fake.answer_next("session.resume", Ok(whole));
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
 
-    let opened = open(&mut client, 1, Some(200)).await;
+    let opened = open(&mut client, Some(200)).await;
 
     assert_eq!(prompts(&opened.transcript), named(0..TURNS));
     let replies = opened
@@ -225,9 +226,9 @@ async fn a_page_hermes_cannot_answer_resumes_the_whole_history() {
         "session.resume",
         Ok(json!({"session_id": RUNTIME, "messages": turns(0..TURNS), "running": false})),
     );
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
 
-    let opened = open(&mut client, 1, Some(200)).await;
+    let opened = open(&mut client, Some(200)).await;
 
     assert_eq!(prompts(&opened.transcript), named(0..TURNS));
     assert_eq!(opened.earlier, None);
@@ -237,9 +238,9 @@ async fn a_page_hermes_cannot_answer_resumes_the_whole_history() {
 async fn a_hermes_without_the_method_is_asked_for_it_once_and_resumes_whole() {
     let (fake, hub) = connected().await;
     fake.answer_next("session.transcript", Err((-32601, "unknown method")));
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
 
-    open(&mut client, 1, Some(200)).await;
+    open(&mut client, Some(200)).await;
 
     assert_eq!(asked(&fake, "session.transcript").len(), 1);
     let resumes = asked(&fake, "session.resume");
@@ -256,17 +257,17 @@ async fn a_cursor_hermes_started_again_replaces_the_transcript() {
     );
     fake.answer_next("session.transcript", Ok(page(&turns(5..6), None)));
     let mut events = hub.events();
-    let mut client = handshaken(hub).await;
-    let opened = open(&mut client, 1, Some(200)).await;
+    let mut client = ServedClient::greeted(hub).await;
+    let opened = open(&mut client, Some(200)).await;
 
-    let head = page_before(&mut client, 2, opened.earlier.expect("older")).await;
+    let head = page_before(&mut client, opened.earlier.expect("older")).await;
 
     assert_eq!(head.transcript.len(), 0);
     common::until(&mut events, |event| {
         matches!(event, uniji_protocol::event::Event::TranscriptReplaced(_)).then_some(())
     })
     .await;
-    let again = open(&mut client, 3, Some(200)).await;
+    let again = open(&mut client, Some(200)).await;
     assert_eq!(prompts(&again.transcript), named(5..6));
     assert_eq!(again.earlier, None);
 }
@@ -275,8 +276,8 @@ async fn a_cursor_hermes_started_again_replaces_the_transcript() {
 async fn a_rewind_to_a_prompt_not_read_yet_reads_back_to_it() {
     let (fake, hub) = paging().await;
     answer_older(&fake);
-    let mut client = handshaken(Arc::clone(&hub)).await;
-    let whole = open(&mut client, 1, None).await;
+    let mut client = ServedClient::greeted(Arc::clone(&hub)).await;
+    let whole = open(&mut client, None).await;
     let target = whole
         .transcript
         .iter()
@@ -290,18 +291,17 @@ async fn a_rewind_to_a_prompt_not_read_yet_reads_back_to_it() {
 
     let (fake, hub) = paging().await;
     answer_older(&fake);
-    let mut client = handshaken(hub).await;
-    common::resumed(&mut client, 1, &session()).await;
-    let rewound = call(
-        &mut client,
-        2,
-        method::REWIND,
-        json!({"sessionId": session(), "messageId": target, "mode": "conversation"}),
-    )
-    .await;
+    let mut client = ServedClient::greeted(hub).await;
+    client.resume(&session()).await;
+    let rewound = client
+        .call(
+            method::REWIND,
+            json!({"sessionId": session(), "messageId": target, "mode": "conversation"}),
+        )
+        .await;
 
     assert!(rewound.get("result").is_some(), "{rewound}");
-    let left = open(&mut client, 3, Some(200)).await;
+    let left = open(&mut client, Some(200)).await;
     assert_eq!(prompts(&left.transcript), named(1..2));
     assert!(left.earlier.is_some());
 }

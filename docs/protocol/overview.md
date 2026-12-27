@@ -54,7 +54,7 @@ session back to an earlier message ([rewind.md](./rewind.md)).
 The whole session row is pushed to every client of the list when it changes
 ([session-state.md](./session-state.md)). The row says what a person scanning
 the list needs: background work still live, what is unread, what the agent
-waits on a person for, and a pin or a park shared by every client.
+waits on a person for, and a pin or a set-aside mark shared by every client.
 
 ### A stream that resumes
 

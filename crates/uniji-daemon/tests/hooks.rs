@@ -502,6 +502,31 @@ async fn a_held_archive_names_the_hook_that_holds_it() {
     assert!(said.contains("The archive it guarded is held."), "{said}");
 }
 
+#[tokio::test]
+async fn a_held_archive_is_shown_after_an_earlier_failure_in_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Gate::closed();
+    gate.open();
+    let mut failing = hook("exit 1");
+    failing.on_failure = Some(OnFailure::Deny);
+    let (state, mut events) = daemon(dir.path(), &gate, vec![failing]);
+    let (session_id, token) = started(&state).await;
+    prompt(&state, &session_id).await;
+    let first = notice(&mut events).await.description.unwrap_or_default();
+    assert!(!first.contains("held"), "{first}");
+    gate.close();
+    prompt(&state, &session_id).await;
+    arm(&state, &token).await;
+
+    gate.open();
+
+    let second = notice(&mut events).await.description.unwrap_or_default();
+    assert!(
+        second.contains("The archive it guarded is held."),
+        "{second}"
+    );
+}
+
 async fn archive_after_a_failing_hook(on_failure: Option<OnFailure>) -> bool {
     let dir = tempfile::tempdir().unwrap();
     let gate = Gate::closed();

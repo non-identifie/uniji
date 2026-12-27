@@ -1,21 +1,18 @@
 //! Closing, resuming and deleting hydra sessions through the translator,
 //! against a scripted hydra: a cold session is a closed one.
 
-use crate::common;
 use uniji_protocol::initialize::AgentCapabilitiesExt;
-use uniji_protocol::initialize::InitializeRequestExt;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{call, served};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use uniji_hydra_acp::testing::FakeHydra;
 use uniji_hydra_acp::{Archived, Hub, Liveness};
 use uniji_protocol::envelope::{RpcError, error_code};
 use uniji_protocol::event::Event;
-use uniji_protocol::initialize::{Implementation, InitializeRequest, InitializeResponse};
+use uniji_protocol::initialize::InitializeResponse;
 use uniji_protocol::prompt::{PromptRequest, PromptRequestExt};
 use uniji_protocol::session::{
     ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, ListSessionsRequest,
@@ -23,6 +20,7 @@ use uniji_protocol::session::{
 };
 use uniji_server::backend::Emitted;
 use uniji_server::snapshot::SnapshotHold;
+use uniji_server::testing::ServedClient;
 
 const TOKEN: &str = "secret";
 const SESSION: &str = "hydra_session_1";
@@ -97,23 +95,13 @@ async fn deleted(events: &mut broadcast::Receiver<Emitted>) -> String {
 #[tokio::test]
 async fn a_close_is_sent_to_hydra_and_delete_is_advertised() {
     let (hydra, hub) = connected("warm").await;
-    let mut client = served(hub).await;
-    let initialize = serde_json::to_value(InitializeRequest::uniji_client(Implementation::new(
-        "uniji-test",
-        "0.0.0",
-    )))
-    .expect("serialises");
-    let initialized = call(&mut client, 1, "initialize", initialize).await;
+    let mut client = ServedClient::greeted(hub).await;
     let initialized: InitializeResponse =
-        serde_json::from_value(initialized["result"].clone()).expect("an initialize result");
+        serde_json::from_value(client.greeting().clone()).expect("an initialize result");
 
-    let closed = call(
-        &mut client,
-        2,
-        "session/close",
-        json!({"sessionId": SESSION}),
-    )
-    .await;
+    let closed = client
+        .call("session/close", json!({"sessionId": SESSION}))
+        .await;
 
     assert_eq!(closed["result"], json!({}), "{closed}");
     assert_eq!(hydra.closes(), vec![json!({"sessionId": SESSION})]);

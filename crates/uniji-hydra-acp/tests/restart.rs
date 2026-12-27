@@ -2,54 +2,33 @@
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use uniji_protocol::initialize::InitializeRequestExt;
 
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use uniji_hydra_acp::testing::FakeHydra;
-use uniji_hydra_acp::{Delivery, Hub, Liveness, Pipe, open_pipe};
+use uniji_hydra_acp::{Hub, Liveness, open_pipe};
 use uniji_protocol::backend::BackendLink;
 use uniji_protocol::envelope::error_code;
 use uniji_protocol::event::Event;
-use uniji_protocol::initialize::{Implementation, InitializeRequest};
 use uniji_protocol::prompt::{PromptRequest, PromptRequestExt, STOP_ERROR};
 use uniji_protocol::session::{
     ListSessionsRequest, ListSessionsResponse, OpenSessionRequest, OpenSessionResponse,
 };
 use uniji_server::backend::{Backend, Emitted};
 use uniji_server::snapshot::SnapshotHold;
+use uniji_server::testing::ServedClient;
 use uniji_server::upstream_link::UpstreamLink;
 
 const TOKEN: &str = "secret";
 const SESSION: &str = "hydra_session_1";
 
-async fn call(pipe: &mut Pipe, id: u64, method: &str, params: Value) -> (Value, Vec<Value>) {
-    let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-    pipe.send(request.to_string()).expect("open");
-    let mut heard = Vec::new();
-    loop {
-        let frame = next_frame(pipe).await;
-        if frame["id"] == id {
-            return (frame, heard);
-        }
-        heard.push(frame);
-    }
-}
-
-/// Makes the session active on the pipe, as a client must before prompting it.
-async fn resumed(pipe: &mut Pipe, id: u64) {
-    let (resumed, _) = call(pipe, id, "session/resume", json!({"sessionId": SESSION})).await;
-    assert!(resumed.get("result").is_some(), "{resumed}");
-}
-
-async fn next_frame(pipe: &mut Pipe) -> Value {
-    let delivery = tokio::time::timeout(Duration::from_secs(5), pipe.next())
-        .await
-        .expect("a frame");
-    let Delivery::Frame(text) = delivery else {
-        panic!("the pipe closed: {delivery:?}")
-    };
-    serde_json::from_str(&text).expect("json")
+/// A client over the embedded pipe with the session open and active.
+async fn following(hydra: &FakeHydra) -> ServedClient {
+    let pipe = open_pipe(&hydra.url, TOKEN).await.expect("opens");
+    let mut client = ServedClient::over(pipe.into_served()).await;
+    client.open(SESSION).await;
+    client.resume(SESSION).await;
+    client
 }
 
 fn is_whole_entry(frame: &Value) -> bool {
@@ -98,38 +77,22 @@ async fn a_restart_mid_turn_ends_the_turn_on_the_pipe_saying_the_connection_was_
     let hydra = FakeHydra::start(TOKEN).await;
     hydra.add_session(SESSION);
     hydra.stall_turns(SESSION);
-    let mut pipe = open_pipe(&hydra.url, TOKEN).await.expect("opens");
-    let initialize = serde_json::to_value(InitializeRequest::uniji_client(Implementation::new(
-        "uniji-test",
-        "0.0.0",
-    )))
-    .expect("serialises");
-    call(&mut pipe, 1, "initialize", initialize).await;
-    call(
-        &mut pipe,
-        2,
-        "_sh.uniji/session/open",
-        json!({"sessionId": SESSION}),
-    )
-    .await;
-    resumed(&mut pipe, 20).await;
+    let mut client = following(&hydra).await;
     let prompt = serde_json::to_value(PromptRequest::text(SESSION, "hello")).expect("serialises");
-    let (accepted, _) = call(&mut pipe, 3, "session/prompt", prompt).await;
-    assert!(accepted["result"].is_object(), "{accepted}");
+    client.result("session/prompt", prompt).await;
+    client.take_passed_over();
 
     hydra.go_down();
     hydra.come_back();
-    let mut heard = Vec::new();
-    let ended = loop {
-        let frame = next_frame(&mut pipe).await;
-        if frame["method"] == "session/update"
-            && frame["params"]["update"]["sessionUpdate"] == "state_update"
-            && frame["params"]["update"]["state"] == "idle"
-        {
-            break frame;
-        }
-        heard.push(frame);
-    };
+    let ended = client
+        .until(|frame| {
+            let update = &frame["params"]["update"];
+            frame["method"] == "session/update"
+                && update["sessionUpdate"] == "state_update"
+                && update["state"] == "idle"
+        })
+        .await;
+    let heard = client.take_passed_over();
 
     assert_eq!(ended["params"]["sessionId"], SESSION, "{ended}");
     assert_eq!(
@@ -444,48 +407,19 @@ async fn a_prompt_queued_through_a_drop_is_answered_when_it_starts_and_recorded_
 async fn a_prompt_dropped_before_hydra_names_it_fails_at_once_and_records_nothing() {
     let hydra = FakeHydra::start(TOKEN).await;
     hydra.add_session(SESSION);
-    let mut pipe = open_pipe(&hydra.url, TOKEN).await.expect("opens");
-    let initialize = serde_json::to_value(InitializeRequest::uniji_client(Implementation::new(
-        "uniji-test",
-        "0.0.0",
-    )))
-    .expect("serialises");
-    call(&mut pipe, 1, "initialize", initialize).await;
-    call(
-        &mut pipe,
-        2,
-        "_sh.uniji/session/open",
-        json!({"sessionId": SESSION}),
-    )
-    .await;
-    resumed(&mut pipe, 20).await;
+    let mut client = following(&hydra).await;
     hydra.lose_prompts(SESSION);
     let prompt = serde_json::to_value(PromptRequest::text(SESSION, "lost")).expect("serialises");
-    let request = json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": prompt});
-    pipe.send(request.to_string()).expect("open");
+    client.take_passed_over();
+    let lost = client.send("session/prompt", prompt);
     eventually(|| async { hydra.lost_prompts() == 1 }).await;
 
     hydra.drop_connections();
-    let mut heard = Vec::new();
-    let answered = tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            let frame = next_frame(&mut pipe).await;
-            if frame["id"] == 3 {
-                return frame;
-            }
-            heard.push(frame);
-        }
-    })
-    .await
-    .expect("answered at once");
-    let (reopened, after) = call(
-        &mut pipe,
-        4,
-        "_sh.uniji/session/open",
-        json!({"sessionId": SESSION}),
-    )
-    .await;
-    heard.extend(after);
+    let answered = tokio::time::timeout(Duration::from_secs(1), client.answer(lost))
+        .await
+        .expect("answered at once");
+    let reopened = client.open(SESSION).await;
+    let heard = client.take_passed_over();
 
     let message = answered
         .pointer("/error/message")
@@ -500,8 +434,8 @@ async fn a_prompt_dropped_before_hydra_names_it_fails_at_once_and_records_nothin
         .filter(|frame| is_whole_entry(frame))
         .collect::<Vec<_>>();
     assert!(entries.is_empty(), "{entries:?}");
-    assert_eq!(reopened["result"]["transcript"], json!([]), "{reopened}");
-    assert_eq!(reopened["result"]["state"], "idle", "{reopened}");
+    assert_eq!(reopened["transcript"], json!([]), "{reopened}");
+    assert_eq!(reopened["state"], "idle", "{reopened}");
 }
 
 #[tokio::test]

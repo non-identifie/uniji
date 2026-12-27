@@ -227,6 +227,7 @@ fn a_patch_call_names_the_files_hermes_would_change() {
         (replace(json!({"patch": ""})), edits("a")),
         (replace(json!({"patch": " \n"})), edits("a")),
         (replace(json!({"patch": null})), edits("a")),
+        (replace(json!({"patch": whole})), edits("a")),
         (
             replace(json!({"patch": whole, "mode": "replace"})),
             edits("a"),

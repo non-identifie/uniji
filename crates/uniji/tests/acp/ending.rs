@@ -111,7 +111,7 @@ impl Wiretap {
         bridge(fixture.home.path(), &self.data)
     }
 
-    fn add(&self, line: impl std::fmt::Display) {
+    pub(super) fn add(&self, line: impl std::fmt::Display) {
         self.adds.send(line.to_string()).expect("relaying");
     }
 }

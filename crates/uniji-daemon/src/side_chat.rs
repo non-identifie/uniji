@@ -213,7 +213,7 @@ async fn fresh(
             unattended: false,
             side_chat: true,
             source: uniji_config::StartSource::New,
-            parent: None,
+            origin: None,
             title: None,
             config: Vec::new(),
             system_prompt: None,
@@ -399,9 +399,9 @@ fn mode_at(ids: &[String], mode: &SideChatMode) -> Option<String> {
     };
     ids.iter()
         .rev()
-        .map(|id| (ModeRisk::of(id), id))
+        .map(|id| (ModeRisk::of_target(id), id))
         .filter(|(risk, _)| *risk <= wanted)
-        .max_by_key(|(risk, _)| *risk)
+        .max_by_key(|(risk, id)| (*risk, ModeRisk::listed(id).is_some()))
         .map(|(_, id)| id.clone())
 }
 
@@ -553,5 +553,23 @@ mod tests {
             Some("acceptEdits")
         );
         assert_eq!(at(&asks_only, preset("plan")), None);
+    }
+
+    #[test]
+    fn a_preset_of_unknown_risk_is_never_taken_for_a_word_below_full() {
+        let ids = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let beside_default = ids(&["custom-mode", "default"]);
+        let beside_plan = ids(&["plan", "custom-mode"]);
+        let beside_bypass = ids(&["custom-mode", "bypassPermissions"]);
+
+        for word in [SideChatMode::AskFirst, SideChatMode::Edit] {
+            assert_eq!(mode_at(&beside_default, &word).as_deref(), Some("default"));
+            assert_eq!(mode_at(&beside_plan, &word).as_deref(), Some("plan"));
+            assert_eq!(mode_at(&beside_bypass, &word), None);
+        }
+        assert_eq!(
+            mode_at(&beside_bypass, &SideChatMode::Full).as_deref(),
+            Some("bypassPermissions")
+        );
     }
 }

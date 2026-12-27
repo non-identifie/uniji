@@ -13,9 +13,11 @@ use uniji_protocol::{RpcError, request::ClientRequest, session::ListSessionsRequ
 
 use super::agent_tools::{
     Caller, caller, close_self, fork_self, own_session, send_self, set_self_title, start_self,
+    unnamed,
 };
 use super::list::list_sessions;
 use crate::backend::{DaemonBackend, DaemonClient};
+use crate::session_home;
 use crate::state::SharedState;
 
 /// Serves one verb through the connection's table ([`uniji_server::serve::dispatch`]), as a
@@ -77,27 +79,34 @@ pub async fn handle_daemon_request(
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {
     match request {
-        DaemonRequest::ArchiveSelf(params) => {
-            own_session(state, &params.token, "archive_session").await?;
-            crate::archive_tool::arm(params, state).await
-        }
-        DaemonRequest::NeedsUser(params) => {
-            own_session(state, &params.token, "request_attention").await?;
-            crate::needs_user_tool::declare(params, state).await
-        }
+        DaemonRequest::ArchiveSelf(params) => match caller(state, &params.token).await? {
+            Caller::Core(_) => crate::archive_tool::arm(params, state).await,
+            Caller::Relayed(session, backend) => {
+                crate::relayed_archive::arm(params, session, backend, state).await
+            }
+            Caller::Unnamed => Err(unnamed("archive_session")),
+        },
+        DaemonRequest::NeedsUser(params) => match caller(state, &params.token).await? {
+            Caller::Core(_) => crate::needs_user_tool::declare(params, state).await,
+            Caller::Relayed(session, backend) => {
+                crate::relayed_attention::declare(params, session, backend, state).await
+            }
+            Caller::Unnamed => Err(unnamed("request_attention")),
+        },
         DaemonRequest::SetSelfTitle(params) => set_self_title(params, state).await,
         DaemonRequest::ForkSelf(params) => fork_self(params, state).await,
         DaemonRequest::StartSelf(params) => start_self(params, state).await,
         DaemonRequest::ListSelf(params) => {
             let caller = caller(state, &params.token).await?;
-            let request = if params.archived == Some(true) {
+            let with_archived = params.archived == Some(true);
+            let request = if with_archived {
                 ListSessionsRequest::default()
                     .archived(uniji_protocol::session::SessionArchiveFilter::Include)
             } else {
                 ListSessionsRequest::default()
             };
             let mut listed = list_sessions(request, state).await?;
-            with_relayed_rows(&mut listed, state);
+            with_relayed_rows(&mut listed, with_archived, state);
             if let Value::Object(members) = &mut listed
                 && let Caller::Core(caller) | Caller::Relayed(caller, _) = caller
             {
@@ -135,11 +144,14 @@ pub async fn handle_daemon_request(
 }
 
 /// Adds each live relayed server's rows to a `session/list` answer, after the core's.
-fn with_relayed_rows(listed: &mut Value, state: &SharedState) {
+fn with_relayed_rows(listed: &mut Value, with_archived: bool, state: &SharedState) {
     let Some(Value::Array(rows)) = listed.get_mut("sessions") else {
         return;
     };
-    for row in crate::relay_callers::listed(state) {
+    for row in session_home::listed(state) {
+        if session_home::is_archived(&row) && !with_archived {
+            continue;
+        }
         let held = rows
             .iter()
             .any(|held| held.get("sessionId").and_then(Value::as_str) == Some(row.id.as_str()));

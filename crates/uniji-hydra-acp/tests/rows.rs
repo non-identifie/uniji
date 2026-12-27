@@ -1,12 +1,9 @@
 //! What the translator writes to a hydra session's row: its title and its
 //! read state, through hydra's REST surface.
 
-use crate::common;
-
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{call, handshaken};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use uniji_hydra_acp::Hub;
@@ -17,6 +14,7 @@ use uniji_protocol::method;
 use uniji_protocol::session::{ListSessionsRequest, ListSessionsResponse, SessionInfo};
 use uniji_server::backend::Emitted;
 use uniji_server::snapshot::SnapshotHold;
+use uniji_server::testing::ServedClient;
 
 const TOKEN: &str = "secret";
 const SESSION: &str = "hydra_session_1";
@@ -76,14 +74,13 @@ async fn changed(events: &mut broadcast::Receiver<Emitted>) -> SessionInfo {
 async fn rename_patches_the_title_and_the_row_changes() {
     let (hydra, hub) = connected(json!({})).await;
     let mut events = hub.events();
-    let mut client = handshaken(Arc::clone(&hub)).await;
-    let reply = call(
-        &mut client,
-        1,
-        "session/set_title",
-        json!({"sessionId": SESSION, "title": "two"}),
-    )
-    .await;
+    let mut client = ServedClient::greeted(Arc::clone(&hub)).await;
+    let reply = client
+        .call(
+            "session/set_title",
+            json!({"sessionId": SESSION, "title": "two"}),
+        )
+        .await;
     assert_eq!(reply["result"], json!({"title": "two"}), "{reply}");
     assert_eq!(
         hydra.patches(),
@@ -95,22 +92,20 @@ async fn rename_patches_the_title_and_the_row_changes() {
 #[tokio::test]
 async fn a_generated_title_leaves_a_persons_title() {
     let (hydra, hub) = connected(json!({})).await;
-    let mut client = handshaken(hub).await;
-    call(
-        &mut client,
-        1,
-        "session/set_title",
-        json!({"sessionId": SESSION, "title": "mine"}),
-    )
-    .await;
-    let reply = call(
-        &mut client,
-        2,
-        "session/set_title",
-        json!({"sessionId": SESSION, "title": "generated",
+    let mut client = ServedClient::greeted(hub).await;
+    client
+        .call(
+            "session/set_title",
+            json!({"sessionId": SESSION, "title": "mine"}),
+        )
+        .await;
+    let reply = client
+        .call(
+            "session/set_title",
+            json!({"sessionId": SESSION, "title": "generated",
                "_meta": {"sh.uniji/sessionSetTitle": {"generated": true}}}),
-    )
-    .await;
+        )
+        .await;
     assert_eq!(reply["result"], json!({"title": "mine"}), "{reply}");
     assert_eq!(
         hydra.patches(),
@@ -121,14 +116,13 @@ async fn a_generated_title_leaves_a_persons_title() {
 #[tokio::test]
 async fn an_empty_title_is_refused_before_hydra_hears_it() {
     let (hydra, hub) = connected(json!({})).await;
-    let mut client = handshaken(hub).await;
-    let reply = call(
-        &mut client,
-        1,
-        "session/set_title",
-        json!({"sessionId": SESSION, "title": "  "}),
-    )
-    .await;
+    let mut client = ServedClient::greeted(hub).await;
+    let reply = client
+        .call(
+            "session/set_title",
+            json!({"sessionId": SESSION, "title": "  "}),
+        )
+        .await;
     assert_eq!(
         reply["error"]["code"],
         error_code::INVALID_PARAMS,
@@ -153,14 +147,10 @@ async fn a_read_row_carries_no_unread() {
 async fn mark_read_patches_read_and_clears_unread() {
     let (hydra, hub) = connected(json!({"unread": true, "lastTurnEndedAt": TURN_ENDED})).await;
     let mut events = hub.events();
-    let mut client = handshaken(Arc::clone(&hub)).await;
-    let reply = call(
-        &mut client,
-        1,
-        "_sh.uniji/session/mark_read",
-        json!({"sessionId": SESSION}),
-    )
-    .await;
+    let mut client = ServedClient::greeted(Arc::clone(&hub)).await;
+    let reply = client
+        .call("_sh.uniji/session/mark_read", json!({"sessionId": SESSION}))
+        .await;
     assert_eq!(reply["result"], json!({}), "{reply}");
     assert_eq!(hydra.patches()[0].1, json!({"read": true}));
     assert_eq!(changed(&mut events).await.uniji.unread_since, None);
@@ -169,23 +159,18 @@ async fn mark_read_patches_read_and_clears_unread() {
 #[tokio::test]
 async fn rename_or_mark_read_of_an_unknown_session_is_unknown_session() {
     let (_hydra, hub) = connected(json!({})).await;
-    let mut client = handshaken(hub).await;
-    let renamed = call(
-        &mut client,
-        1,
-        "session/set_title",
-        json!({"sessionId": "nope", "title": "two"}),
-    )
-    .await;
+    let mut client = ServedClient::greeted(hub).await;
+    let renamed = client
+        .call(
+            "session/set_title",
+            json!({"sessionId": "nope", "title": "two"}),
+        )
+        .await;
     let unknown = json!(RpcError::unknown_session("nope"));
     assert_eq!(renamed["error"], unknown, "{renamed}");
-    let read = call(
-        &mut client,
-        2,
-        "_sh.uniji/session/mark_read",
-        json!({"sessionId": "nope"}),
-    )
-    .await;
+    let read = client
+        .call("_sh.uniji/session/mark_read", json!({"sessionId": "nope"}))
+        .await;
     assert_eq!(read["error"], unknown, "{read}");
 }
 
@@ -235,14 +220,13 @@ async fn a_session_made_since_the_last_poll_is_not_unknown() {
 #[tokio::test]
 async fn a_mark_is_refused_as_an_unserved_verb() {
     let (_hydra, hub) = connected(json!({})).await;
-    let mut client = handshaken(hub).await;
-    let reply = call(
-        &mut client,
-        1,
-        "_sh.uniji/session/set_mark",
-        json!({"sessionId": SESSION, "mark": "pinned"}),
-    )
-    .await;
+    let mut client = ServedClient::greeted(hub).await;
+    let reply = client
+        .call(
+            "_sh.uniji/session/set_mark",
+            json!({"sessionId": SESSION, "mark": "pinned"}),
+        )
+        .await;
     assert_eq!(
         reply["error"]["code"],
         error_code::METHOD_NOT_FOUND,

@@ -19,9 +19,10 @@ session each time the daemon starts or resumes its agent.
 | `fork_session` | Starts a session from its own history |
 | `start_session` | Starts a session: agent, directory, worktree, model, effort, mode, first prompt, whether to be told when it finishes, and experimentally a later time |
 | `list_sessions` | Lists the daemon's sessions |
+| `get_session` | Reads one session's details, its own included: state, last error, model and other settings, context usage, git checkout, parent, background work |
 | `send_message` | Sends another session its next prompt, naming the sender |
 | `wait_session` | Waits for another session's turn to end, or for it to need you |
-| `read_reply` | Reads another session's last reply |
+| `read_reply` | Reads another session's last reply, or its last turns: prompts, replies and tool calls |
 | `close_session` | Stops another session's agent; the session stays listed |
 
 Their descriptions tell the agent to archive or fork only when you asked for it. The same
@@ -76,7 +77,7 @@ still working.
 ## What they can reach
 
 **These tools act on every session the daemon holds, not only the ones the agent started.**
-An agent can read another session's last reply, send it a prompt, stop it or archive it. A
+An agent can read another session's turns, send it a prompt, stop it or archive it. A
 message runs under the receiving session's own settings, so it can ask an agent with wider
 permissions to act. The daemon refuses a long exchange between agents in which no person
 writes. Whether an agent asks you before calling a tool is that agent's own permission
@@ -88,22 +89,23 @@ Tool definitions take up context. What the `uniji` server adds to a request:
 
 | Agent | Tokens |
 | --- | --- |
-| Codex | 65 |
-| Claude Code, with tool search | 255 |
-| Claude Code, with tool search off | 2,105 |
+| Codex | 61 |
+| Claude Code, with tool search | 267 |
+| Claude Code, with tool search off | 2,575 |
 
 Codex and Claude Code's tool search load a tool's full definition only when the agent
 reaches for it, which adds that tool's share then. An agent that loads every definition up
 front pays something near the last row on each request, mostly at the
 cached-input price.
 
-*Measured 2026-12-15 on macOS, as the difference in reported input tokens with and without
-the server on a one-line prompt: Claude Code 2.1.347 with Claude Opus 5.5, and Codex CLI
-0.177.4 with its default model. Other models count tokens differently.*
+*Measured 2026-12-27 on macOS, as the difference in reported input tokens with and without
+the server on a one-line prompt: Claude Code 2.1.358 with Claude Opus 5.5, and Codex CLI
+0.180.0 with its default model. Other models count tokens differently.*
 
 A result costs tokens too. `list_sessions` answers at most 100 sessions, about 200 characters
 each, and says how many it left out. An agent reaches those by naming a directory, or with
-`uniji session list`, which takes `--archived --limit <N>` for archived ones.
+`uniji session list`, which takes `--archived --limit <N>` for archived ones. `read_reply`
+answers at most 50,000 characters, the newest, and says how many it cut.
 
 ## Turning them off
 

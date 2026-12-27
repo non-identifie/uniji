@@ -1,7 +1,6 @@
 //! The translator as what `uniji-server` serves.
 
 use std::future::{Future, ready};
-use std::path::PathBuf;
 
 use serde_json::json;
 use uniji_protocol::account::AccountListResponse;
@@ -17,7 +16,7 @@ use uniji_protocol::initialize::{
 };
 use uniji_protocol::meta::key;
 use uniji_protocol::prompt::{PromptDelivery, PromptRequest};
-use uniji_protocol::session::{ForkCapability, SessionId};
+use uniji_protocol::session::ForkCapability;
 use uniji_server::backend::{Backend, LiveEvents, Replayed, Reply, Withdraw, Withdrawal};
 use uniji_server::snapshot::SnapshotHold;
 use uniji_server::submissions::Submissions;
@@ -157,10 +156,6 @@ impl Backend for Hub {
             Some(PromptDelivery::Steer) => Hub::steer(self, params).await,
             _ => Hub::prompt(self, params).await,
         }
-    }
-
-    async fn current_options(&self, session_id: SessionId, _roots: Vec<PathBuf>) -> Reply {
-        Hub::current_options(self, &session_id).await
     }
 
     async fn pending_questions(&self, session_id: &str) -> uniji_server::questions::Pending {

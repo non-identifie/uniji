@@ -29,6 +29,7 @@ mod permission;
 mod pipe;
 #[cfg(feature = "testing")]
 mod prompt;
+mod protocol;
 mod restart;
 mod rewind;
 #[cfg(feature = "testing")]

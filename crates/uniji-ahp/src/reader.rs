@@ -213,6 +213,10 @@ pub(crate) struct Lookup<'a> {
 }
 
 impl FileLookup for Lookup<'_> {
+    fn base(&self) -> Option<&Path> {
+        self.base.as_deref()
+    }
+
     async fn file(&mut self, path: &str) -> Option<Found> {
         let joined = file_links::joined_path(path, self.base.as_deref(), None)?;
         self.reader.found(&joined).await

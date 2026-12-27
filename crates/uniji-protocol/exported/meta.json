@@ -310,6 +310,17 @@
     },
     {
       "at": "capabilities.session._meta",
+      "name": "sh.uniji/parent",
+      "on": [
+        "acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "maxProperties": 0,
+        "type": "object"
+      }
+    },
+    {
+      "at": "capabilities.session._meta",
       "name": "sh.uniji/pendingArchive",
       "on": [
         "acp.json#/$defs/InitializeResponse"
@@ -669,6 +680,10 @@
       "params": "#/$defs/SetMarkRequest",
       "result": "#/$defs/SetMarkResponse"
     },
+    "_sh.uniji/session/set_parent": {
+      "params": "#/$defs/SetParentRequest",
+      "result": "#/$defs/SetParentResponse"
+    },
     "_sh.uniji/subscribe": {
       "params": "#/$defs/SubscribeRequest",
       "result": "#/$defs/SubscribeResponse"
@@ -799,5 +814,5 @@
       "params": "#/$defs/SessionUpdateNotification"
     }
   },
-  "protocol_version": "0.1.1"
+  "protocol_version": "0.1.2"
 }

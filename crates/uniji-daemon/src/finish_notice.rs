@@ -19,7 +19,7 @@ use crate::session_file::record_finish_notice;
 use crate::state::{SessionEntry, SharedState, TurnControl};
 use crate::turn_end::CLEAN_STOP;
 
-/// The word a session owes its parent of how its first prompt's turn ends.
+/// The word a session owes the one that started it, its origin, of how its first prompt's turn ends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -87,17 +87,25 @@ pub(crate) async fn disarm(state: &SharedState, child: &str) {
     }
 }
 
-/// Disarms `child` when `caller` is its parent, which needs no telling of what it does itself.
+/// Disarms `child` when `caller` started it, which needs no telling of what it does itself.
 pub(crate) async fn disarm_for(state: &SharedState, child: &str, caller: &str) {
-    let by_its_parent = state
+    let by_its_starter = state
         .sessions
         .lock()
         .await
         .get(child)
-        .is_some_and(|entry| entry.parent.as_deref() == Some(caller) && awaits_its_turn(entry));
-    if by_its_parent {
+        .is_some_and(|entry| started_by(entry) == Some(caller) && awaits_its_turn(entry));
+    if by_its_starter {
         disarm(state, child).await;
     }
+}
+
+/// The session owed the notice, wherever a person has since moved this one.
+fn started_by(entry: &SessionEntry) -> Option<&str> {
+    entry
+        .origin
+        .as_ref()
+        .map(|origin| origin.session_id.as_str())
 }
 
 fn awaits_its_turn(entry: &SessionEntry) -> bool {
@@ -177,24 +185,30 @@ async fn tell(state: &Arc<SharedState>, child: &str, how: impl FnOnce(&SessionEn
     send(state, child).await;
 }
 
-/// Sends the notices a previous daemon owed, and those of the children whose turn ended on a
-/// host this daemon could not attach to.
+/// Sends the notices a previous daemon owed.
 pub async fn deliver_owed(state: &Arc<SharedState>) {
-    let owed: Vec<SessionId> = state
-        .sessions
-        .lock()
-        .await
-        .iter()
-        .filter(|(id, entry)| {
-            entry.finish_notice.is_some()
-                && !entry.turn.as_ref().is_some_and(TurnControl::is_running)
-                && !state.drains.holds(id)
-        })
-        .map(|(id, _)| id.clone())
-        .collect();
+    let children: Vec<SessionId> = state.sessions.lock().await.keys().cloned().collect();
+    deliver_owed_by(state, &children).await;
+}
+
+/// Sends the notices owed by those of `children` with no running turn, which must leave out one
+/// just started: its notice is armed before its turn counts as running.
+pub(crate) async fn deliver_owed_by(state: &Arc<SharedState>, children: &[SessionId]) {
+    let owed: Vec<&SessionId> = {
+        let sessions = state.sessions.lock().await;
+        children
+            .iter()
+            .filter(|child| {
+                sessions.get(*child).is_some_and(|entry| {
+                    entry.finish_notice.is_some()
+                        && !entry.turn.as_ref().is_some_and(TurnControl::is_running)
+                }) && !state.drains.holds(child)
+            })
+            .collect()
+    };
     for child in owed {
-        tell_ending(state, &child, true).await;
-        send(state, &child).await;
+        tell_ending(state, child, true).await;
+        send(state, child).await;
     }
 }
 
@@ -212,8 +226,10 @@ async fn send(state: &Arc<SharedState>, child: &str) {
         let Some(entry) = sessions.get_mut(child) else {
             return;
         };
-        let (Some(parent), Some(notice)) = (entry.parent.clone(), entry.finish_notice.as_mut())
-        else {
+        let (Some(parent), Some(notice)) = (
+            started_by(entry).map(str::to_string),
+            entry.finish_notice.as_mut(),
+        ) else {
             return;
         };
         let Some(how) = notice.how.clone() else {

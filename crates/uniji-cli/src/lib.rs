@@ -63,6 +63,7 @@ pub mod print;
 pub mod reference;
 mod relaying;
 mod secret_prompt;
+mod server_arg;
 pub mod server_kind;
 pub mod session;
 pub(crate) mod session_mcp;
@@ -81,6 +82,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use crate::instance_args::InstanceArgs;
+use crate::server_arg::{BackendArg, Server};
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use uniji_config::DeclaredAdapter;
@@ -357,7 +359,7 @@ enum Command {
     Run(RunArgs),
 
     /// Print the link and QR code a device pairs with the daemon's listener from,
-    /// carrying a one-time code.
+    /// carrying a one-time code, then the address and the code to type instead.
     ///
     /// The device will be able to run agents and read files as you, with no expiry:
     /// `uniji device list` shows it and `uniji device revoke` takes it back.
@@ -507,9 +509,13 @@ enum SessionAction {
         #[command(flatten)]
         output: JsonArg,
     },
-    /// (experimental) Print a session's last agent reply.
+    /// (experimental) Print a session's last agent reply, or its last turns.
     Tail {
         id: String,
+        /// Print the last N turns, a running one included: each prompt, each reply and a
+        /// line per tool call. Without it, the last reply alone.
+        #[arg(long, value_name = "N")]
+        turns: Option<std::num::NonZeroU32>,
         #[command(flatten)]
         backend: BackendArg,
         #[command(flatten)]
@@ -892,94 +898,6 @@ fn session_dir(
 }
 
 #[derive(Args)]
-struct BackendArg {
-    /// The server to connect to, by its id in the configuration file; wins
-    /// over `sessions.server`. With neither, this instance's own daemon.
-    /// `run` and `session list` reach a declared `ssh` server; the other
-    /// verbs reach only this instance's daemon.
-    #[arg(long = "server", value_name = "ID")]
-    backend: Option<String>,
-}
-
-impl BackendArg {
-    /// Refuses a remote backend: only the terminal client reaches the declared backends so far.
-    fn require_local(&self, instance: &uniji_config::Instance) -> Result<()> {
-        match self.server(instance)? {
-            Server::Local => Ok(()),
-            Server::Ssh(remote) => Err(not_built(&remote.id.0)),
-        }
-    }
-
-    /// This instance's daemon, or a declared `ssh` backend; a remote backend of
-    /// another kind is refused.
-    fn server(&self, instance: &uniji_config::Instance) -> Result<Server> {
-        let config = uniji_config::layers::Layered::load(&[])?.config;
-        match backend::select(&config, self.backend.as_deref(), &instance.credentials())? {
-            backend::Selection::Local => Ok(Server::Local),
-            backend::Selection::Remote(remote)
-                if remote.backend.kind == uniji_config::BackendKind::SSH =>
-            {
-                Ok(Server::Ssh(Box::new(uniji_client::backends::Declared {
-                    id: uniji_client::merge::BackendId(remote.id),
-                    backend: remote.backend,
-                    credential: remote.credential,
-                })))
-            }
-            backend::Selection::Remote(remote) => Err(not_built(&remote.id)),
-        }
-    }
-}
-
-fn not_built(id: &str) -> anyhow::Error {
-    anyhow::anyhow!(
-        "connecting to server {id} is not built for this command yet: it reaches only this instance's daemon"
-    )
-}
-
-/// The server `run` and `session list` reach.
-enum Server {
-    Local,
-    Ssh(Box<uniji_client::backends::Declared>),
-}
-
-impl Server {
-    /// A connection to it; this instance's daemon is started when nothing listens.
-    fn connect<'a>(
-        &self,
-        instance: &'a uniji_config::Instance,
-        wanted: &'a uniji_client::daemon::Wanted,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<uniji_client::daemon::Connection>> + 'a>>
-    {
-        match self {
-            Self::Local => Box::pin(print::connect(instance, wanted)),
-            Self::Ssh(declared) => {
-                let translator = tui::Translator {
-                    program: translator::program(),
-                    data_dir: instance.data_dir().to_path_buf(),
-                    open_within: None,
-                };
-                let dial = tui::connectors(&translator, &[server_kind::ServerKind::ssh()])
-                    .dial((**declared).clone(), client_implementation());
-                Box::pin(async move {
-                    dial.await
-                        .map_err(|error| exit::classify(exit::ExitKind::NoDaemon, error))
-                })
-            }
-        }
-    }
-
-    fn refusing_ephemeral(&self) -> Result<()> {
-        match self {
-            Self::Local => Ok(()),
-            Self::Ssh(declared) => anyhow::bail!(
-                "--ephemeral runs the daemon's core in this process, so it reaches no server: drop --server {}",
-                declared.id.0
-            ),
-        }
-    }
-}
-
-#[derive(Args)]
 struct ConnectArgs {
     #[command(flatten)]
     backend: BackendArg,
@@ -1251,11 +1169,15 @@ fn read_prompt_from_stdin() -> Result<String> {
 }
 
 /// `uniji run`. A daemon it has to spawn declares the configured adapters.
-async fn send_prompt(args: RunArgs, instance: &uniji_config::Instance) -> Result<()> {
+async fn send_prompt(
+    args: RunArgs,
+    instance: &uniji_config::Instance,
+    kinds: &[server_kind::ServerKind],
+) -> Result<()> {
     if args.json {
-        return send_prompt_json(args, instance).await;
+        return send_prompt_json(args, instance, kinds).await;
     }
-    let server = args.backend.server(instance)?;
+    let server = args.backend.server(instance, kinds)?;
     let request = args.resolve(read_prompt_from_stdin, || {
         std::env::current_dir().context("reading the current directory")
     })?;
@@ -1318,12 +1240,16 @@ async fn print_on_core(
 
 /// A waiting run prints its document on a failure too, and still exits with the failure's
 /// code; a detached run that fails prints none.
-async fn send_prompt_json(args: RunArgs, instance: &uniji_config::Instance) -> Result<()> {
+async fn send_prompt_json(
+    args: RunArgs,
+    instance: &uniji_config::Instance,
+    kinds: &[server_kind::ServerKind],
+) -> Result<()> {
     let detached = args.detach;
     let mut reply = Vec::new();
     let mut seen = print::Seen::default();
     let ran = async {
-        let server = args.backend.server(instance)?;
+        let server = args.backend.server(instance, kinds)?;
         let request = args.resolve(read_prompt_from_stdin, || {
             std::env::current_dir().context("reading the current directory")
         })?;
@@ -1437,6 +1363,7 @@ where
     run_session_with(
         action,
         context,
+        &server_kind::every(&[]),
         || anyhow::bail!("no standard input here"),
         out,
     )
@@ -1444,7 +1371,11 @@ where
 }
 
 /// `uniji session`. Only `start` starts a daemon.
-async fn run_session(action: SessionAction, instance: &uniji_config::Instance) -> Result<()> {
+async fn run_session(
+    action: SessionAction,
+    instance: &uniji_config::Instance,
+    kinds: &[server_kind::ServerKind],
+) -> Result<()> {
     let cwd = match &action {
         SessionAction::Start(args) if args.cwd.as_deref().is_none_or(Path::is_relative) => {
             std::env::current_dir().context("reading the current directory")?
@@ -1460,6 +1391,7 @@ async fn run_session(action: SessionAction, instance: &uniji_config::Instance) -
     run_session_with(
         action,
         &context,
+        kinds,
         read_prompt_from_stdin,
         &mut tokio::io::stdout(),
     )
@@ -1469,13 +1401,14 @@ async fn run_session(action: SessionAction, instance: &uniji_config::Instance) -
 async fn run_session_with(
     action: SessionAction,
     context: &SessionContext<'_>,
+    kinds: &[server_kind::ServerKind],
     read_stdin: impl FnOnce() -> Result<String>,
     out: &mut (impl tokio::io::AsyncWrite + Unpin),
 ) -> Result<()> {
     let instance = context.instance;
     let env = context.env;
     if !matches!(action, SessionAction::List { .. }) {
-        action.backend().require_local(instance)?;
+        action.backend().require_local(instance, kinds)?;
     }
     let socket = &instance.socket();
     match action {
@@ -1494,7 +1427,7 @@ async fn run_session_with(
                 archived: archived.archived,
                 limit: Some(archived.limit as usize),
             };
-            match backend.server(instance)? {
+            match backend.server(instance, kinds)? {
                 Server::Local => session::list(socket, &filters, output.json, out).await,
                 server @ Server::Ssh(_) => {
                     let wanted = uniji_client::daemon::Wanted::configured(client_implementation())?;
@@ -1541,8 +1474,11 @@ async fn run_session_with(
             let timeout = timeout.map(std::time::Duration::from_secs);
             session::wait(socket, &id, until.into(), timeout, output.json, out).await
         }
-        SessionAction::Tail { id, output, .. } => {
-            session::tail(socket, &id, output.json, out, &mut tokio::io::stderr()).await
+        SessionAction::Tail {
+            id, turns, output, ..
+        } => {
+            let err = &mut tokio::io::stderr();
+            session::tail(socket, &id, turns, output.json, out, err).await
         }
         SessionAction::Rename { mut words, .. } => {
             let title = words.pop().unwrap_or_default();
@@ -1652,7 +1588,7 @@ where
             Box::pin(run_daemon(args, instance()?, daemon, &kinds)).await
         }
         Some(Command::Pair(args)) => pair_route::run(args, &instance()?),
-        Some(Command::Session(action)) => run_session(action, &instance()?).await,
+        Some(Command::Session(action)) => run_session(action, &instance()?, &kinds).await,
         Some(Command::Connect) => {
             connect::splice(&instance()?, connect::detached_stdin(), tokio::io::stdout()).await
         }
@@ -1714,7 +1650,7 @@ where
                 list::stop(&hosts_dir, name.as_deref(), &mut tokio::io::stdout()).await
             }
         },
-        Some(Command::Run(args)) => Box::pin(send_prompt(args, &instance()?)).await,
+        Some(Command::Run(args)) => Box::pin(send_prompt(args, &instance()?, &kinds)).await,
         None => run_client(cli.client, instance()?, &kinds).await,
     }
 }
@@ -1834,6 +1770,14 @@ mod tests {
         let mut full = vec!["uniji"];
         full.extend_from_slice(argv);
         Cli::try_parse_argv(full).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    #[test]
+    fn tail_refuses_no_turns() {
+        let asked =
+            |count| Cli::try_parse_argv(["uniji", "session", "tail", "s", "--turns", count]);
+        assert!(asked("3").is_ok());
+        assert!(asked("0").is_err());
     }
 
     #[test]

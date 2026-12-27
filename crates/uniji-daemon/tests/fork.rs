@@ -25,7 +25,8 @@ use uniji_protocol::{
     session::{
         DeleteSessionRequest, ForkHistory, ForkSessionRequest, ForkSessionResponse,
         ListSessionsRequest, ListSessionsResponse, NewSessionRequest, NewSessionResponse,
-        NewWorktree, OpenSessionRequest, OpenSessionResponse, SessionId, SessionInfo, fork_history,
+        NewWorktree, OpenSessionRequest, OpenSessionResponse, SessionId, SessionInfo,
+        SessionOrigin, fork_history,
     },
 };
 
@@ -316,6 +317,69 @@ async fn a_fork_before_the_first_prompt_is_an_empty_session_where_the_source_run
         async move { summary(&state, &id).await.expect("listed").cwd }
     };
     assert_eq!(cwd(forked).await, cwd(source).await);
+}
+
+async fn placed_under(state: &Arc<SharedState>, fork: &str, source: &str) {
+    let row = summary(state, fork).await.expect("listed").uniji;
+    assert_eq!(row.parent.as_deref(), Some(source));
+    assert_eq!(row.origin, Some(SessionOrigin::forked(source)));
+}
+
+#[tokio::test]
+async fn a_fork_starts_under_its_source() {
+    let (state, _events, _log) = daemon(cut_reader(0));
+    let source = new_session(&state).await;
+    let ids = prompted(&state, &source, &["one", "two"]).await;
+
+    for before in [None, Some(&ids[1]), Some(&ids[0])] {
+        let forked = fork(&state, &source, before.map(String::as_str), None)
+            .await
+            .expect("forks");
+
+        placed_under(&state, &forked, &source).await;
+    }
+    let row = summary(&state, &source).await.expect("listed").uniji;
+    assert_eq!((row.parent, row.origin), (None, None), "made from nothing");
+}
+
+#[tokio::test]
+async fn a_fork_of_a_fork_starts_under_the_fork() {
+    let (state, _events, _log) = daemon(cut_reader(0));
+    let source = new_session(&state).await;
+    prompted(&state, &source, &["one"]).await;
+    let first = fork(&state, &source, None, None).await.expect("forks");
+
+    let second = fork(&state, &first, None, None).await.expect("forks");
+
+    placed_under(&state, &second, &first).await;
+}
+
+#[tokio::test]
+async fn a_fork_keeps_its_place_across_a_restart_and_its_sources_deletion() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (state, log) = persisting_daemon(dir.path());
+    let source = new_session(&state).await;
+    prompted(&state, &source, &["one"]).await;
+    let forked = fork(&state, &source, None, None).await.expect("forks");
+    handle_request(
+        ClientRequest::Delete(DeleteSessionRequest::new(source.clone())),
+        &state,
+    )
+    .await
+    .expect("deletes");
+    placed_under(&state, &forked, &source).await;
+    drop(state);
+
+    let (state, _unsettled) = boot_restored(
+        dir.path(),
+        vec![(
+            "agent".to_string(),
+            forking_stub_runner("acp", cut_reader(1), log),
+        )],
+    )
+    .await;
+
+    placed_under(&state, &forked, &source).await;
 }
 
 async fn refused(state: &Arc<SharedState>, log: &ForkLog, source: &str, before: &str) {
@@ -687,6 +751,7 @@ async fn a_session_forking_itself_mid_turn_carries_its_finished_turns() {
         .expect("decodes")
         .session_id
         .to_string();
+    placed_under(&state, &fork, &source).await;
     let copied: Vec<_> = transcript(&state, &fork)
         .await
         .iter()

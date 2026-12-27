@@ -172,7 +172,13 @@ fn pair_prints_a_link_then_a_qr() {
         lines.next(),
         Some(pair::pairing_link("ws://127.0.0.1:8420", Secret::Token(&token), None).as_str())
     );
-    assert!(lines.count() > 10, "a QR code follows the link");
+    let qr: Vec<&str> = lines.collect();
+    assert!(qr.len() > 10, "a QR code follows the link");
+    assert!(
+        qr.iter()
+            .all(|line| line.chars().all(|c| " █▀▄".contains(c))),
+        "{printed}"
+    );
     let mode = std::fs::metadata(&path)
         .expect("exists")
         .permissions()
@@ -235,7 +241,7 @@ fn pair_says_on_standard_error_what_the_device_will_hold() {
 }
 
 #[test]
-fn pair_prints_the_link_the_qr_and_the_lifetime_alone_on_standard_output() {
+fn pair_prints_the_link_the_qr_the_two_values_and_the_lifetime_alone_on_standard_output() {
     let printed = printed_for("ws://192.168.1.20:8420", false);
     let mut lines = printed.out.lines();
     assert!(
@@ -244,6 +250,16 @@ fn pair_prints_the_link_the_qr_and_the_lifetime_alone_on_standard_output() {
             .is_some_and(|link| link.starts_with("uniji://"))
     );
     assert_eq!(lines.next_back(), Some("good once, for 5 minutes"));
+    assert!(
+        lines
+            .next_back()
+            .is_some_and(|line| line.starts_with("Code"))
+    );
+    assert!(
+        lines
+            .next_back()
+            .is_some_and(|line| line.starts_with("Address"))
+    );
     let qr: Vec<&str> = lines.collect();
     assert!(qr.len() > 10, "{}", printed.out);
     assert!(
@@ -252,6 +268,26 @@ fn pair_prints_the_link_the_qr_and_the_lifetime_alone_on_standard_output() {
         "{}",
         printed.out
     );
+}
+
+#[test]
+fn pair_prints_the_address_and_the_code_the_form_asks_for() {
+    for address in ["ws://[::1]:8420", "wss://desk.tail.ts.net"] {
+        let out = printed_for(address, false).out;
+        let code = out
+            .lines()
+            .next()
+            .and_then(|link| link.split_once("&code="))
+            .map(|(_, code)| code)
+            .expect("a code in the link");
+        let value = |label: &str| {
+            out.lines()
+                .find_map(|line| line.strip_prefix(label))
+                .map(str::trim)
+        };
+        assert_eq!(value("Address "), Some(address), "{out}");
+        assert_eq!(value("Code "), Some(code), "{out}");
+    }
 }
 
 #[test]
@@ -309,22 +345,4 @@ fn devices_as_json_lists_each_device_without_its_token() {
     assert_eq!(device["lastSeen"], serde_json::Value::Null);
     assert!(device["pairedAt"].is_u64(), "{printed}");
     assert!(!String::from_utf8_lossy(&out).contains("t-phone"));
-}
-
-#[test]
-fn the_tunnels_address_is_read_without_its_line_ending() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let file = dir.path().join("address");
-    std::fs::write(&file, "wss://abc.opentunnel.xyz\n").expect("writes");
-    assert_eq!(
-        pair::tunnel_address(&file).expect("reads"),
-        "wss://abc.opentunnel.xyz"
-    );
-}
-
-#[test]
-fn pair_with_no_address_before_the_tunnel_is_up_says_so() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let err = pair::tunnel_address(&dir.path().join("address")).expect_err("no tunnel yet");
-    assert!(err.to_string().contains("tunnel up yet"), "{err}");
 }

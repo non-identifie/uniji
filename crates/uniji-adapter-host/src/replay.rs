@@ -187,6 +187,7 @@ fn line_of(frame: serde_json::Map<String, Value>) -> Vec<u8> {
     line
 }
 
+/// A holder `stamp` would skip leaves a kept frame the daemon can never acknowledge.
 pub(crate) fn stampable(holder: &Value) -> bool {
     holder
         .as_object()

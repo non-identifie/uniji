@@ -13,6 +13,8 @@ pub(crate) struct AgentSnapshot {
     #[serde(default)]
     pub workspace_id: Option<String>,
     #[serde(default)]
+    pub labels: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub features: Vec<AgentFeature>,

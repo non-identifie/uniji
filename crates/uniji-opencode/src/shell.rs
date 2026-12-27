@@ -5,15 +5,13 @@
 use serde_json::Value;
 use uniji_protocol::entry::v2;
 use uniji_server::fold::{
-    TurnState, amend_held_call, append_terminal_output, cancellable, fold_terminal_update,
-    holds_terminal, open_call_terminal, show_terminal,
+    TurnState, amend_held_call, append_capped_output, cancellable, fold_terminal_update,
+    holds_terminal, open_call_terminal, output_can_grow, show_terminal,
 };
 use uniji_server::transcript::Sink;
 
 use crate::client::{Client, Error};
 use crate::hub::encode;
-
-const MAX_FOLLOWED: u64 = 1 << 20;
 
 const PAGE: u64 = 64 * 1024;
 
@@ -120,7 +118,8 @@ pub(crate) async fn finish(
     call_id: &str,
     followed: &Followed,
 ) -> v2::ToolCallStatus {
-    if holds_terminal(sink, call_id).await {
+    let held = holds_terminal(sink, call_id).await;
+    if held {
         fold_terminal_update(
             sink,
             &mut TurnState::default(),
@@ -135,19 +134,13 @@ pub(crate) async fn finish(
     } else {
         v2::ToolCallStatus::Completed
     };
-    restore(sink, call_id, status.clone()).await;
-    status
-}
-
-/// Puts an ended shell's call back as it finished: a history read folds the stored part over it,
-/// dropping the terminal from its content and reading `completed`.
-pub(crate) async fn restore(sink: &Sink<'_, ()>, call_id: &str, status: v2::ToolCallStatus) {
-    if holds_terminal(sink, call_id).await {
+    if held {
         amend_held_call(sink, call_id, |call| {
-            cancellable(show_terminal(call.status(status), call_id), false)
+            cancellable(show_terminal(call.status(status.clone()), call_id), false)
         })
         .await;
     }
+    status
 }
 
 /// Follows the answer's byte cursor until it reaches the output's size. A page that fails ends
@@ -161,7 +154,8 @@ async fn read_output(
     mut cursor: u64,
 ) -> (u64, Tail) {
     let mut turn = TurnState::default();
-    while cursor < MAX_FOLLOWED {
+    // Not a cursor compare: OpenCode redacts a page to fewer bytes than its cursor moves.
+    while output_can_grow(sink, call_id).await {
         let page = match read_page(client, directory, shell_id, cursor).await {
             Ok(page) => page,
             Err(Error::Unexpected { status: 404, .. }) => return (cursor, Tail::Gone),
@@ -178,13 +172,7 @@ async fn read_output(
             return (cursor, Tail::Failed);
         };
         if !data.is_empty() {
-            let chunk = data_encoding::BASE64.encode(data.as_bytes());
-            append_terminal_output(
-                sink,
-                &mut turn,
-                v2::TerminalOutputChunk::new(call_id, chunk),
-            )
-            .await;
+            append_capped_output(sink, &mut turn, call_id, data.as_bytes()).await;
         }
         if next <= cursor {
             break;
@@ -203,7 +191,6 @@ async fn read_page(
     shell_id: &str,
     cursor: u64,
 ) -> Result<Value, Error> {
-    let limit = PAGE.min(MAX_FOLLOWED - cursor);
     let location = location(directory);
     let located = if location.is_empty() {
         String::new()
@@ -212,7 +199,7 @@ async fn read_page(
     };
     client
         .get(&format!(
-            "/api/shell/{}/output?cursor={cursor}&limit={limit}{located}",
+            "/api/shell/{}/output?cursor={cursor}&limit={PAGE}{located}",
             encode(shell_id)
         ))
         .await

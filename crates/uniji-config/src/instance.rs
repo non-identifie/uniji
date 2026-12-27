@@ -233,6 +233,12 @@ impl Instance {
         self.data_dir.join("relay-tokens.json")
     }
 
+    /// What the relayed servers' sessions ask of a person.
+    #[must_use]
+    pub fn relayed_attention_file(&self) -> PathBuf {
+        self.data_dir.join("relayed-attention.json")
+    }
+
     /// The push registration.
     #[must_use]
     pub fn push_file(&self) -> PathBuf {

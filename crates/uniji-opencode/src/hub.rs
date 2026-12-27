@@ -34,21 +34,21 @@ use uniji_protocol::session::{
     ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, ForkHistory,
     ForkSessionRequest, ForkSessionResponse, ListSessionsRequest, ListSessionsRequestExt,
     ListSessionsResponse, MarkReadRequest, MarkReadResponse, NewSessionRequest, NewSessionResponse,
-    OpenSessionRequest, OpenSessionResponse, ResumeSessionRequest, ResumeSessionResponse,
-    RewindMode, RewindRequest, SessionChangedNotification, SessionDeletedNotification, SessionInfo,
-    SessionState, SetSessionTitleRequest,
+    OpenSessionRequest, ResumeSessionRequest, ResumeSessionResponse, RewindMode, RewindRequest,
+    SessionInfo, SessionState, SetSessionTitleRequest,
 };
 use uniji_protocol::session_options::{
     InitialSessionConfigOption, SessionOptionsRequest, SessionOptionsResponse,
     SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
 };
-use uniji_server::asks::AskScope;
-use uniji_server::asks::Asks;
+use uniji_server::asks::{AskScope, Asks, Raised, Request as _};
 use uniji_server::backend::{Emitted, Reply, Withdraw, Withdrawal};
-use uniji_server::file_links::{self, sniff};
+use uniji_server::file_links::{self, KeptLinks, sniff};
 use uniji_server::hand_over::{HandOver, HandOvers};
-use uniji_server::held::{Upload, fetch_answer};
+use uniji_server::held::Uploads;
+use uniji_server::list_feed::{ListFeed, Reading, Rows};
 use uniji_server::questions::Pending;
+use uniji_server::sender;
 use uniji_server::sender::Sender;
 use uniji_server::sink::{SessionChange, TranscriptSink};
 use uniji_server::snapshot::SnapshotHold;
@@ -57,7 +57,6 @@ use uniji_server::submissions::Submissions;
 use uniji_server::transcript::{Origin, Sink, Transcript, config_changed};
 use uniji_server::upstream_link::UpstreamLinkGauge;
 use uniji_server::{elicitation, fold, permission, question_id};
-use uniji_server::{sender, upload};
 
 mod events;
 
@@ -68,7 +67,7 @@ use crate::directory::{self, Project};
 use crate::file_links::{Lookup, read_target};
 use crate::inbox::{Expecting, Inbox, Settled};
 use crate::list;
-use crate::media::{self, Held, Outgoing};
+use crate::media::{self, Outgoing};
 use crate::options::{Catalogue, Settings};
 use crate::shell::{self, Followed, Tail};
 use crate::turns::{self, Own};
@@ -119,7 +118,7 @@ pub struct Hub {
     /// specification's *Subscriptions* page, § Sequence numbers.
     released: StdMutex<HashMap<String, Transcript<()>>>,
     worktrees: StdMutex<list::Managed>,
-    uploads: Held,
+    uploads: Arc<Uploads>,
     asks: Asks<PermissionRequestedNotification, v2::RequestPermissionOutcome>,
     questions: Asks<Questioning, CreateElicitationResponse>,
     /// Permission and elicitation ids already folded into a transcript: a request bookkept while
@@ -142,11 +141,8 @@ pub struct Hub {
     ask_events: AtomicU64,
     /// The rows the last complete `session/list` read, replaced whole by the next one so a session
     /// gone from the server leaves with it: an unheld session's turn start and end are pushed
-    /// from its row here, with no read per event.
-    listed: StdMutex<HashMap<String, SessionInfo>>,
-    /// The push sequence each `session.created` row went out at, so a listing that read its pages
-    /// before the session existed keeps the row rather than replacing it away.
-    created: StdMutex<HashMap<String, u64>>,
+    /// from its row here, with no read per event. A row pushed since is kept beside them.
+    list: ListFeed<Rows<SessionInfo>>,
     /// The last catalogue read for each location, so a pushed row reads its settings with no
     /// request; each listing re-reads those of the locations it lists.
     catalogues: StdMutex<list::Catalogues>,
@@ -162,7 +158,6 @@ pub struct Hub {
     recommanding: Mutex<()>,
     opening: Mutex<()>,
     following: AtomicBool,
-    list_seq: AtomicU64,
     lifecycle: Mutex<()>,
     pub(crate) upstream_link: UpstreamLinkGauge,
     reconnect_delay: StdMutex<Duration>,
@@ -182,6 +177,14 @@ struct Cut {
 struct Questioning {
     asked: ElicitationRequestedNotification,
     fields: Vec<Field>,
+}
+
+impl Raised for Questioning {
+    type Request = ElicitationRequestedNotification;
+
+    fn request(&self) -> &Self::Request {
+        &self.asked
+    }
 }
 
 /// How a request reached the hub: its own event, ordered with the turn's, or a listing.
@@ -204,13 +207,12 @@ struct Live {
     job_poll: StdMutex<Option<AbortHandle>>,
     jobs_read: Mutex<()>,
     shells: StdMutex<HashMap<String, Followed>>,
-    /// The status each ended shell's call finished at, restored after every history read.
-    ended: StdMutex<HashMap<String, v2::ToolCallStatus>>,
     directory: Option<String>,
+    links: KeptLinks,
 }
 
 impl Live {
-    fn new(held: Held, directory: Option<String>) -> Self {
+    fn new(held: Arc<Uploads>, directory: Option<String>) -> Self {
         Self {
             transcript: Mutex::default(),
             own: Mutex::new(Own::new(held)),
@@ -222,8 +224,8 @@ impl Live {
             job_poll: StdMutex::new(None),
             jobs_read: Mutex::new(()),
             shells: StdMutex::new(HashMap::new()),
-            ended: StdMutex::new(HashMap::new()),
             directory,
+            links: KeptLinks::default(),
         }
     }
 }
@@ -290,6 +292,7 @@ impl Hub {
             Pin::Off => {}
         }
         let default_cwd = server_directory(&client).await;
+        let events = broadcast::channel(uniji_server::serve::EVENT_BACKLOG).0;
         let hub = Arc::new_cyclic(|me| Self {
             person_titles: uniji_server::title::PersonTitles::default(),
             client,
@@ -299,21 +302,20 @@ impl Hub {
                 hostname: info.hostname,
             },
             default_cwd,
-            events: broadcast::channel(uniji_server::serve::EVENT_BACKLOG).0,
+            list: ListFeed::new(Rows::default(), events.clone()),
+            events,
             sessions: StdMutex::new(HashMap::new()),
             hand_overs: HandOvers::default(),
             submissions: Submissions::remembering(),
             released: StdMutex::new(HashMap::new()),
             worktrees: StdMutex::new(list::Managed::new()),
-            uploads: Held::default(),
+            uploads: Arc::default(),
             asks: Asks::default(),
             questions: Asks::default(),
             folded: StdMutex::new(HashSet::new()),
             running: StdMutex::new(HashSet::new()),
             seeded: StdMutex::new(HashSet::new()),
             ask_events: AtomicU64::new(0),
-            listed: StdMutex::new(HashMap::new()),
-            created: StdMutex::new(HashMap::new()),
             catalogues: StdMutex::new(list::Catalogues::new()),
             gone_locations: StdMutex::new(GoneLocations::default()),
             catalogue_events: watch::Sender::new(0),
@@ -322,7 +324,6 @@ impl Hub {
             recommanding: Mutex::new(()),
             opening: Mutex::new(()),
             following: AtomicBool::new(false),
-            list_seq: AtomicU64::new(0),
             lifecycle: Mutex::new(()),
             upstream_link: UpstreamLinkGauge::default(),
             reconnect_delay: StdMutex::new(RECONNECT_DELAY),
@@ -359,7 +360,7 @@ impl Hub {
     /// Fails with the RPC error the request answers.
     pub async fn list_sessions(&self, params: ListSessionsRequest) -> Reply {
         uniji_server::check_list_sessions(&params)?;
-        let seq = self.list_seq.load(Ordering::Acquire);
+        let reading = self.list.read();
         let managed = locked(&self.worktrees).clone();
         let mut rows = Vec::new();
         let mut cursor: Option<String> = None;
@@ -379,7 +380,7 @@ impl Hub {
             );
             let Some(next) = page["cursor"]["next"].as_str() else {
                 return self
-                    .finish_listing(&rows, &managed, &params, false, seq)
+                    .finish_listing(&rows, &managed, &params, false, reading)
                     .await;
             };
             cursor = Some(next.to_string());
@@ -388,7 +389,7 @@ impl Hub {
             url = self.client.url(),
             "stopped listing sessions at {MAX_PAGES} pages"
         );
-        self.finish_listing(&rows, &managed, &params, true, seq)
+        self.finish_listing(&rows, &managed, &params, true, reading)
             .await
     }
 
@@ -398,8 +399,9 @@ impl Hub {
         managed: &list::Managed,
         params: &ListSessionsRequest,
         partial: bool,
-        seq: u64,
+        reading: Reading<'_, SessionInfo>,
     ) -> Reply {
+        let seq = reading.seq();
         let repos = self.repos().await;
         let admits = params.admits();
         let returned: Vec<&Value> = rows
@@ -410,33 +412,28 @@ impl Hub {
             })
             .collect();
         let catalogues = self.read_catalogues(&returned).await;
-        let all: Vec<SessionInfo> = rows
+        let page = rows
             .iter()
             .filter_map(|row| list::summary(row, managed, &repos, &catalogues))
+            .map(|session| (session.id.clone(), session))
             .collect();
-        self.keep_listed(&all, partial, seq);
-        let sessions: Vec<SessionInfo> = all.into_iter().filter(admits).collect();
+        let sessions: Vec<SessionInfo> = {
+            let (mut listed, all) = reading.finish(page);
+            if partial {
+                listed.extend(&all);
+            } else {
+                listed.replace(&all);
+            }
+            all.into_iter()
+                .map(|(_, session)| session)
+                .filter(admits)
+                .collect()
+        };
         if !partial {
             self.forget_unlisted(rows);
         }
         self.seed_pending(&sessions).await;
         result(self.with_live_status(sessions).await, partial, seq)
-    }
-
-    /// A row pushed on `session.created` after this listing's `seq` was read survives it: the
-    /// listing's pages may predate the session.
-    fn keep_listed(&self, sessions: &[SessionInfo], partial: bool, seq: u64) {
-        let mut kept = locked(&self.listed);
-        let mut created = locked(&self.created);
-        created.retain(|_, pushed| *pushed > seq);
-        if !partial {
-            kept.retain(|id, _| created.contains_key(id));
-        }
-        kept.extend(
-            sessions
-                .iter()
-                .map(|session| (session.id.clone(), session.clone())),
-        );
     }
 
     fn forget_unlisted(&self, rows: &[Value]) {
@@ -654,7 +651,7 @@ impl Hub {
         &self,
         id: &str,
     ) -> Result<uniji_server::backend::History, RpcError> {
-        let kept = locked(&self.listed).get(id).cloned();
+        let kept = self.list.lock().get(id).cloned();
         let summary = match kept {
             Some(summary) => summary,
             None => self
@@ -946,13 +943,6 @@ impl Hub {
                 None => break,
             }
         }
-        let ended: Vec<(String, v2::ToolCallStatus)> = locked(&live.ended)
-            .iter()
-            .map(|(call_id, status)| (call_id.clone(), status.clone()))
-            .collect();
-        for (call_id, status) in ended {
-            shell::restore(&sink, &call_id, status).await;
-        }
         let mut held = live.transcript.lock().await;
         held.running = held.turn_open();
         Ok(own.lost_stored_prompt())
@@ -1078,8 +1068,10 @@ impl Hub {
                 locked(&live.shells).insert(call_id, followed);
                 continue;
             }
+            // Held across both, so no history read folds the call between its end and the note of it.
+            let mut own = live.own.lock().await;
             let status = shell::finish(&sink, &call_id, &followed).await;
-            locked(&live.ended).insert(call_id, status);
+            own.shell_ended(call_id, status);
         }
     }
 
@@ -1403,7 +1395,7 @@ impl Hub {
     /// and its row. A session nobody holds has only its row, pushed once a listing has shown it.
     async fn selected(&self, id: &str, live: Option<&Live>, kind: &str, data: &Value) {
         let Some(live) = live else {
-            if locked(&self.listed).contains_key(id) {
+            if self.list.lock().contains_key(id) {
                 self.publish_row(id).await;
             }
             return;
@@ -1429,21 +1421,12 @@ impl Hub {
         let live = self.live(&id).await?;
         let transcript = live.transcript.lock().await;
         hold.begin();
-        let pending_elicitations = self.pending_elicitations(&id);
-        let status = bound_status(self.holds(&id, AskScope::Turn), transcript.running);
-        let opened = OpenSessionResponse {
-            cursors: Vec::new(),
-            pending_permissions: self.pending_permissions(&id),
-            session_id: id,
-            transcript: transcript.entries().to_vec(),
-            pending_elicitations,
-            state: status,
-            seq: transcript.seq(),
-            config_options: uniji_server::model_config::present(&transcript.config_options),
-            available_commands: transcript.commands.clone(),
-            prompt_suggestions: Vec::new(),
-            earlier: None,
+        let pending = Pending {
+            permissions: self.asks.pending(&id),
+            elicitations: self.questions.pending(&id),
         };
+        let blocked = self.holds(&id, AskScope::Turn);
+        let opened = transcript.opened(id, None, pending, blocked);
         serde_json::to_value(opened).map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
@@ -1630,6 +1613,7 @@ impl Hub {
     /// # Errors
     /// Fails with the RPC error the request answers.
     pub async fn session_options(&self, params: SessionOptionsRequest) -> Reply {
+        uniji_server::backend::refuse_named_session(self, &params).await?;
         if let Some(cwd) = &params.cwd {
             uniji_server::check_cwd(cwd)?;
         }
@@ -1781,6 +1765,7 @@ impl Hub {
         live.transcript.lock().await.forget_history();
         self.submissions.forget_answered(id);
         let read = self.read_history_into(id, live, own, false).await;
+        live.links.restore(&self.sink(id, live)).await;
         if let Some(to) = to {
             own.replaced_to(to);
         }
@@ -1892,10 +1877,9 @@ impl Hub {
                 .map_err(|error| RpcError::internal_error(error.to_string())),
             Err(error) => {
                 let path = format!("/api/session/{}", encode(id));
-                if let Err(deleted) = self.client.delete(&path).await {
-                    tracing::warn!(session_id = id, error = %deleted, "could not delete a fork whose first prompt was refused");
-                }
-                Err(error)
+                let deleted = self.client.delete(&path).await;
+                let deleted = deleted.map_err(|left| session_failure(id, left));
+                Err(uniji_server::fork::discarded(error, id, deleted))
             }
         }
     }
@@ -1947,6 +1931,7 @@ impl Hub {
             .invoked(&text)
             .map(|(name, args)| (name.to_string(), args.to_string()));
         if let Some((name, args)) = invoked {
+            let args = media::command_arguments(&args, &params.prompt);
             return self
                 .run_command(&id.0, &live, (&name, &args), text, outgoing, hand_over)
                 .await;
@@ -1958,7 +1943,6 @@ impl Hub {
         let message_id = self
             .post(
                 &id.0,
-                &text,
                 &outgoing,
                 queueing.then_some("queue"),
                 sender.as_ref(),
@@ -2058,7 +2042,7 @@ impl Hub {
         let (text, outgoing) = self.outgoing(&params)?;
         let expecting = live.inbox.await_settlement();
         let message_id = self
-            .post(&id, &text, &outgoing, Some("steer"), sender.as_ref())
+            .post(&id, &outgoing, Some("steer"), sender.as_ref())
             .await
             .map_err(unanswered_if_lost)?;
         if let Some(accepted) = withdrawal.queued() {
@@ -2122,7 +2106,7 @@ impl Hub {
     /// A fork's first prompt: the fork is new, so nothing runs that it could queue behind.
     async fn deliver(&self, id: &str, text: String, outgoing: Outgoing) -> Result<(), RpcError> {
         let live = self.live(id).await?;
-        let message_id = self.post(id, &text, &outgoing, None, None).await?;
+        let message_id = self.post(id, &outgoing, None, None).await?;
         self.record(id, &live, &message_id, text, outgoing, None)
             .await;
         let mut held = live.transcript.lock().await;
@@ -2140,12 +2124,11 @@ impl Hub {
     async fn post(
         &self,
         id: &str,
-        text: &str,
         outgoing: &Outgoing,
         delivery: Option<&str>,
         sender: Option<&Sender>,
     ) -> Result<String, RpcError> {
-        let mut body = json!({"text": text});
+        let mut body = json!({"text": outgoing.text});
         if !outgoing.files.is_empty() {
             body["files"] = Value::Array(outgoing.files.clone());
         }
@@ -2186,7 +2169,7 @@ impl Hub {
     /// A sender not in the last listing is read from the server, as a listing may not have run yet.
     async fn vouch(&self, named: Option<String>) -> Result<Option<Sender>, RpcError> {
         let Some(id) = named else { return Ok(None) };
-        let listed = locked(&self.listed).get(&id).map(|row| row.title.clone());
+        let listed = self.list.lock().get(&id).map(|row| row.title.clone());
         let listed = match listed {
             Some(title) => Some(title),
             None => self.read_row(&id).await.map(|row| row.title),
@@ -2199,18 +2182,7 @@ impl Hub {
     /// # Errors
     /// Fails with the RPC error the request answers.
     pub fn upload(&self, params: UploadFileRequest) -> Reply {
-        let bytes = upload::decode_upload(&params, media::MAX_FILE)?;
-        let id = self.uploads.lock().keep(Upload::new(
-            params.session_id.clone(),
-            params.mime_type.clone(),
-            params.data,
-        ));
-        Ok(upload::uploaded_link(
-            &params.name,
-            &params.mime_type,
-            bytes.len(),
-            &id,
-        ))
+        self.uploads.upload(params, media::MAX_FILE)
     }
 
     /// The `OpenCode` backend page § Media
@@ -2224,9 +2196,7 @@ impl Hub {
         if media_id(&params.uri).is_some() {
             return self.fetch_linked(params).await;
         }
-        let held = self.uploads.lock().fetched(&params.uri)?;
-        let fetched = fetch_answer(&params.uri, held, params.preview, media::MAX_FILE)?;
-        serde_json::to_value(fetched).map_err(|error| RpcError::internal_error(error.to_string()))
+        self.uploads.fetch(params, media::MAX_FILE)
     }
 
     /// The protocol specification's *Files* page § Reading a file in a browsable root, the roots being the
@@ -2236,10 +2206,10 @@ impl Hub {
         let path = file_links::lexical(path).ok_or_else(|| RpcError::resource_not_found(uri))?;
         let projects = self.projects().await.map_err(failure)?;
         let bytes = self
-            .read_whole(&projects, uri, &path, params.preview, Wanted::Text)
+            .read_whole(&projects, uri, &path, params.preview, Wanted::ServedByPath)
             .await?;
         let mime_type = sniff::media_type(&bytes, &path);
-        if !sniff::is_text(&mime_type) {
+        if !sniff::is_served_by_path(&mime_type) {
             return Err(RpcError::resource_not_found(uri));
         }
         let links = match (&params.preview, std::str::from_utf8(&bytes)) {
@@ -2278,8 +2248,8 @@ impl Hub {
         Ok(directory::projects(&self.client.get("/api/project").await?))
     }
 
-    /// A file over [`media::MAX_FILE`] is refused `tooLarge` whole, and has no preview. When only
-    /// text is wanted, one that is not text is not found, whatever its size.
+    /// A file over [`media::MAX_FILE`] is refused `tooLarge` whole, and has no preview. One read
+    /// by its path that no path serves is not found, whatever its size.
     async fn read_whole(
         &self,
         projects: &[Project],
@@ -2293,7 +2263,8 @@ impl Hub {
         match self.client.read(&target, None, media::MAX_FILE).await {
             Ok(Read::Bytes(bytes)) => Ok(bytes),
             Ok(Read::TooLarge(_))
-                if wanted == Wanted::Text && !self.starts_as_text(&target, path).await =>
+                if wanted == Wanted::ServedByPath
+                    && !self.starts_as_served(&target, path).await =>
             {
                 Err(RpcError::resource_not_found(uri))
             }
@@ -2314,55 +2285,31 @@ impl Hub {
         }
     }
 
-    async fn starts_as_text(&self, target: &str, path: &Path) -> bool {
+    async fn starts_as_served(&self, target: &str, path: &Path) -> bool {
         match self
             .client
             .read(target, Some(sniff::SNIFF_BYTES), sniff::SNIFF_BYTES)
             .await
         {
-            Ok(Read::Bytes(head)) => sniff::is_text(&sniff::media_type(&head, path)),
+            Ok(Read::Bytes(head)) => sniff::is_served_by_path(&sniff::media_type(&head, path)),
             _ => false,
         }
     }
 
     /// Links the open turn before it ends. The protocol specification's *File links* page § When links are written
     async fn link_open_turn(&self, live: &Live, sink: &Sink<'_, ()>) {
-        let entries = {
-            let held = live.transcript.lock().await;
-            if !held.turn_open() || !file_links::turn_names_files(held.entries()) {
-                return;
-            }
-            held.entries().to_vec()
-        };
-        let until = tokio::time::Instant::now() + file_links::DEADLINE;
-        let projects = match tokio::time::timeout_at(until, self.projects()).await {
-            Ok(Ok(projects)) => projects,
-            Ok(Err(error)) => {
-                tracing::warn!(session_id = sink.session_id, %error, "no project list to link files under");
-                return;
-            }
-            Err(_) => {
-                tracing::warn!(
-                    session_id = sink.session_id,
-                    "no project list in time to link files under"
-                );
-                return;
-            }
-        };
-        let cwd = live.directory.as_deref().map(PathBuf::from);
-        let mut lookup = Lookup::new(&self.client, cwd, projects);
-        for linked in file_links::link_turn(&entries, &mut lookup, until).await {
-            let body = sink
-                .find_held(|entry| {
-                    (entry.id == linked.entry)
-                        .then(|| linked.applies_to(entry))
-                        .flatten()
+        let lookup = async {
+            let projects = self
+                .projects()
+                .await
+                .inspect_err(|error| {
+                    tracing::warn!(session_id = sink.session_id, %error, "no project list to link files under");
                 })
-                .await;
-            if let Some(body) = body {
-                sink.update(linked.entry, body).await;
-            }
-        }
+                .ok()?;
+            let cwd = live.directory.as_deref().map(PathBuf::from);
+            Some(Lookup::new(&self.client, cwd, projects))
+        };
+        live.links.link(sink, lookup).await;
     }
 
     /// Interrupts a session's turn.
@@ -2397,23 +2344,12 @@ impl Hub {
         locked(&self.sessions).get(session_id).cloned()
     }
 
-    fn pending_permissions(&self, session_id: &str) -> Vec<PermissionRequestedNotification> {
-        self.asks
-            .waiting(|asked| (asked.session_id == session_id).then(|| asked.clone()))
-    }
-
     /// What `session_id` holds pending, read without asking the upstream server anything.
     pub(crate) fn pending_questions(&self, session_id: &str) -> Pending {
         Pending {
-            permissions: self.pending_permissions(session_id),
-            elicitations: self.pending_elicitations(session_id),
+            permissions: self.asks.pending(session_id),
+            elicitations: self.questions.pending(session_id),
         }
-    }
-
-    fn pending_elicitations(&self, session_id: &str) -> Vec<ElicitationRequestedNotification> {
-        self.questions.waiting(|questioning| {
-            (questioning.asked.session_id == session_id).then(|| questioning.asked.clone())
-        })
     }
 
     /// A request is bookkept once, whether its event, a listing or both bring it, for a session
@@ -2511,7 +2447,7 @@ impl Hub {
         let settled = self.asks.settle(request, |asked| {
             raised = locked(&self.folded).remove(request);
             if raised {
-                permission::announce(&self.events, asked, &outcome);
+                asked.announce(&self.events, &outcome);
             }
             Ok::<_, Infallible>(outcome)
         });
@@ -2519,7 +2455,7 @@ impl Hub {
             return;
         };
         let sink = self.sink(&asked.session_id, live);
-        permission::decide(&sink, &asked, &outcome).await;
+        asked.decide(&sink, &outcome).await;
     }
 
     async fn settle_form(
@@ -2533,7 +2469,7 @@ impl Hub {
             let response = response(&questioning.fields);
             raised = locked(&self.folded).remove(form);
             if raised {
-                elicitation::announce(&self.events, &questioning.asked, &response);
+                questioning.asked.announce(&self.events, &response);
             }
             Ok::<_, Infallible>(response)
         });
@@ -2541,7 +2477,7 @@ impl Hub {
             return;
         };
         let sink = self.sink(&questioning.asked.session_id, live);
-        elicitation::decide(&sink, &questioning.asked, &response).await;
+        questioning.asked.decide(&sink, &response).await;
     }
 
     /// Raises what the server lists as waiting, and settles what this hub holds that it no longer
@@ -2566,7 +2502,8 @@ impl Hub {
             self.raise_form(id, live, info, Seen::Listed).await;
         }
         let gone: Vec<String> = self
-            .pending_permissions(id)
+            .asks
+            .pending(id)
             .into_iter()
             .map(|asked| asked.permission_id)
             .filter(|request| !listed.contains(request))
@@ -2576,7 +2513,8 @@ impl Hub {
                 .await;
         }
         let gone: Vec<String> = self
-            .pending_elicitations(id)
+            .questions
+            .pending(id)
             .into_iter()
             .map(|asked| asked.elicitation_id.0.to_string())
             .filter(|form| !listed.contains(form))
@@ -2588,14 +2526,6 @@ impl Hub {
         Ok(())
     }
 
-    fn unknown_permission(&self, id: &str) -> RpcError {
-        RpcError::unknown_permission(id, self.asks.resolution(id).as_ref())
-    }
-
-    fn unknown_elicitation(&self, id: &str) -> RpcError {
-        RpcError::unknown_elicitation(id, self.questions.resolution(id).as_ref())
-    }
-
     /// Answers a waiting permission.
     ///
     /// # Errors
@@ -2603,38 +2533,28 @@ impl Hub {
     pub async fn respond_permission(&self, params: RespondPermissionRequest) -> Reply {
         let option = params.selected_option()?;
         let id = params.permission_id.clone();
-        let turn = self.asks.answering(&id).await;
-        let asked = self.asks.read(&id, Clone::clone);
-        let (Some(_turn), Some(asked)) = (turn, asked) else {
-            return Err(self.unknown_permission(&id));
-        };
-        if !asked
-            .options
-            .iter()
-            .any(|offered| offered.option_id.to_string() == option)
-        {
-            return Err(RpcError::invalid_params(format!(
-                "option {option} was not offered"
-            )));
-        }
+        let outcome = permission::selected(&option);
+        let (_turn, session_id) = self
+            .asks
+            .answerable(&id, &outcome, |asked| asked.session_id.clone())
+            .await?;
         let path = format!(
             "/api/session/{}/permission/{}/reply",
-            encode(&asked.session_id),
-            encode(upstream(&asked.session_id, &id))
+            encode(&session_id),
+            encode(upstream(&session_id, &id))
         );
-        let live = self.held(&asked.session_id);
+        let live = self.held(&session_id);
         match self.client.post(&path, &json!({"decision": option})).await {
             Ok(_) => {}
             Err(Error::Unexpected { status: 404, .. }) => {
                 let _ = tokio::time::timeout(ANSWERED_ELSEWHERE, self.asks.gone(&id)).await;
                 self.settle_permission(live.as_deref(), &id, permission::cancelled())
                     .await;
-                return Err(self.unknown_permission(&id));
+                return Err(self.asks.unknown(&id));
             }
             Err(error) => return Err(unanswered_if_lost(failure(error))),
         }
-        self.settle_permission(live.as_deref(), &id, permission::selected(&option))
-            .await;
+        self.settle_permission(live.as_deref(), &id, outcome).await;
         Ok(json!({}))
     }
 
@@ -2644,27 +2564,21 @@ impl Hub {
     /// Fails with the RPC error the request answers.
     pub async fn respond_elicitation(&self, params: RespondElicitationRequest) -> Reply {
         let id = params.elicitation_id.0.to_string();
-        let turn = self.questions.answering(&id).await;
-        let read = self.questions.read(&id, |questioning| {
-            uniji_protocol::elicitation::validate(
-                &questioning.asked.requested_schema,
-                &params.response,
-            )
-            .map_err(|unfit| unfit.refusal(&id))?;
-            Ok::<_, RpcError>((
-                questioning.asked.clone(),
+        let read = |questioning: &Questioning| {
+            (
+                questioning.asked.session_id.clone(),
                 ask::answer(&questioning.fields, &params.response),
-            ))
-        });
-        let (Some(_turn), Some(read)) = (turn, read) else {
-            return Err(self.unknown_elicitation(&id));
+            )
         };
-        let (asked, answer) = read?;
-        let live = self.held(&asked.session_id);
+        let (_turn, (session_id, answer)) = self
+            .questions
+            .answerable(&id, &params.response, read)
+            .await?;
+        let live = self.held(&session_id);
         let path = format!(
             "/api/session/{}/form/{}",
-            encode(&asked.session_id),
-            encode(upstream(&asked.session_id, &id))
+            encode(&session_id),
+            encode(upstream(&session_id, &id))
         );
         let sent = match answer {
             Some(answer) => {
@@ -2682,7 +2596,7 @@ impl Hub {
                 let _ = tokio::time::timeout(ANSWERED_ELSEWHERE, self.questions.gone(&id)).await;
                 self.settle_form(live.as_deref(), &id, |_| elicitation::cancelled())
                     .await;
-                return Err(self.unknown_elicitation(&id));
+                return Err(self.questions.unknown(&id));
             }
             Err(error @ Error::Unexpected { status: 400, .. }) => {
                 return Err(RpcError::answer_refused(error.to_string(), None));
@@ -2789,7 +2703,7 @@ impl Hub {
             }
         };
         let Some(directory) = directory else { return };
-        let shared = locked(&self.listed).values().any(|other| {
+        let shared = self.list.lock().values().any(|other| {
             other.id != id
                 && other.cwd.as_deref() == Some(directory.as_path())
                 && other.archived != Some(true)
@@ -2861,11 +2775,12 @@ impl Hub {
         }
         self.release(&id.0).await;
         locked(&self.released).remove(&*id.0);
-        locked(&self.listed).remove(&*id.0);
-        locked(&self.created).remove(&*id.0);
-        self.publish(Event::SessionDeleted(SessionDeletedNotification {
-            session_id: id.to_string(),
-        }));
+        self.uploads.forget_session(&id.0);
+        {
+            let mut listed = self.list.lock();
+            listed.remove(&id.0);
+            listed.send_deleted(id.to_string());
+        }
         Ok(json!({}))
     }
 
@@ -2883,7 +2798,7 @@ impl Hub {
     async fn release(&self, id: &str) {
         let live = self.held(id);
         let tracked_running = locked(&self.running).remove(id);
-        for asked in self.pending_permissions(id) {
+        for asked in self.asks.pending(id) {
             self.settle_permission(
                 live.as_deref(),
                 &asked.permission_id,
@@ -2891,7 +2806,7 @@ impl Hub {
             )
             .await;
         }
-        for asked in self.pending_elicitations(id) {
+        for asked in self.questions.pending(id) {
             let form = asked.elicitation_id.0.to_string();
             self.settle_form(live.as_deref(), &form, |_| elicitation::cancelled())
                 .await;
@@ -2930,12 +2845,7 @@ impl Hub {
         let Some(session) = self.read_row(id).await else {
             return false;
         };
-        if let Some(kept) = locked(&self.listed).get_mut(id) {
-            kept.clone_from(&session);
-        }
-        self.publish(Event::SessionChanged(SessionChangedNotification {
-            session,
-        }));
+        self.push_row(id, session);
         true
     }
 
@@ -2946,12 +2856,13 @@ impl Hub {
         let Some(session) = self.read_row(id).await else {
             return;
         };
-        let mut kept = locked(&self.listed);
-        kept.insert(id.to_string(), session.clone());
-        let pushed = self.publish(Event::SessionChanged(SessionChangedNotification {
-            session,
-        }));
-        locked(&self.created).insert(id.to_string(), pushed);
+        self.push_row(id, session);
+    }
+
+    fn push_row(&self, id: &str, session: SessionInfo) {
+        let mut listed = self.list.lock();
+        listed.put(id, session.clone());
+        listed.send_changed(session);
     }
 
     async fn read_row(&self, id: &str) -> Option<SessionInfo> {
@@ -2994,19 +2905,16 @@ impl Hub {
             self.publish_row(id).await;
             return;
         }
-        let kept = locked(&self.listed).get_mut(id).map(|kept| {
-            kept.title = title.to_string();
-            kept.clone()
-        });
-        let Some(mut session) = kept else {
+        let mut listed = self.list.lock();
+        let title = title.to_string();
+        let renamed = listed.alter(id, move |kept| kept.title.clone_from(&title));
+        let Some(mut session) = renamed.cloned() else {
             return;
         };
         if let Some(status) = self.unheld_standing(id) {
             self.stand(&mut session, status);
         }
-        self.publish(Event::SessionChanged(SessionChangedNotification {
-            session,
-        }));
+        listed.send_changed(session);
     }
 
     /// Pushes a listed session's turn start or end from the row the listing kept, so a client
@@ -3027,14 +2935,13 @@ impl Hub {
     }
 
     fn publish_unheld_standing(&self, id: &str) {
-        let Some(mut session) = locked(&self.listed).get(id).cloned() else {
+        let mut listed = self.list.lock();
+        let Some(mut session) = listed.get(id).cloned() else {
             return;
         };
         let status = self.unheld_standing(id).unwrap_or(SessionState::Idle);
         self.stand(&mut session, status);
-        self.publish(Event::SessionChanged(SessionChangedNotification {
-            session,
-        }));
+        listed.send_changed(session);
     }
 
     async fn standing(&self, id: &str, live: &Live) -> SessionState {
@@ -3045,10 +2952,7 @@ impl Hub {
     }
 
     fn holds(&self, id: &str, scope: AskScope) -> bool {
-        self.asks.holds(scope, |asked| asked.session_id == id)
-            || self
-                .questions
-                .holds(scope, |questioning| questioning.asked.session_id == id)
+        self.asks.holds_in(id, scope) || self.questions.holds_in(id, scope)
     }
 
     fn stand(&self, session: &mut SessionInfo, status: SessionState) {
@@ -3065,12 +2969,6 @@ impl Hub {
         let running = locked(&self.running).contains(id);
         let known = blocking || running || self.holds(id, AskScope::Background);
         known.then(|| bound_status(blocking, running))
-    }
-
-    fn publish(&self, event: Event) -> u64 {
-        let seq = self.list_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.events.send((event, Some(seq)));
-        seq
     }
 }
 
@@ -3208,7 +3106,7 @@ async fn inbox_event(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Wanted {
-    Text,
+    ServedByPath,
     Any,
 }
 
@@ -3285,5 +3183,34 @@ mod tests {
     fn a_cursor_is_percent_encoded_for_a_query() {
         assert_eq!(encode("a b/c=d"), "a%20b%2Fc%3Dd");
         assert_eq!(encode("abc-1_2.3~"), "abc-1_2.3~");
+    }
+
+    #[tokio::test]
+    async fn changes_published_from_many_threads_are_sent_in_the_order_they_are_numbered() {
+        let fake = crate::testing::FakeOpenCode::start("token").await;
+        fake.set_pages(vec![vec![json!({
+            "id": "ses_1", "title": "One", "time": {"created": 1}, "location": {"directory": "/a"},
+        })]]);
+        let login = Login {
+            url: fake.url(),
+            token: "token".to_string(),
+        };
+        let hub = Hub::connect(login).await.expect("connects");
+        hub.list_sessions(ListSessionsRequest::default())
+            .await
+            .expect("lists");
+        let mut events = hub.events();
+
+        for _ in 0..50 {
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| (0..25).for_each(|_| hub.publish_unheld_standing("ses_1")));
+                }
+            });
+            let heard: Vec<_> =
+                std::iter::from_fn(|| events.try_recv().ok().and_then(|(_, seq)| seq)).collect();
+            assert_eq!(heard.len(), 200);
+            assert!(heard.is_sorted(), "{heard:?}");
+        }
     }
 }

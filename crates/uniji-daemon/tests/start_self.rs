@@ -221,6 +221,10 @@ async fn a_started_session_keeps_its_parent_across_a_restart() {
         .clone();
     assert_eq!(sent["sh.uniji/session"]["parent"], parent.as_str());
     assert_eq!(
+        sent["sh.uniji/session"]["origin"],
+        serde_json::json!({"sessionId": parent, "kind": "started"})
+    );
+    assert_eq!(
         sent["sh.uniji/daemon"],
         serde_json::json!({"scripted": true}),
         "the summary's member, never a copy under the daemon's key"

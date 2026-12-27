@@ -22,7 +22,7 @@ mod v0;
 use shapes::{CHUNK, Shape, Shaped};
 
 /// The format version a new session file's header carries.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 const TAG: &str = "sessionUpdate";
 
@@ -692,11 +692,11 @@ pub struct StoredConfig {
 pub enum StoredMark {
     /// Kept at the top of the list.
     Pinned,
-    /// Neither pinned nor parked.
+    /// Neither pinned nor set aside.
     #[serde(rename = "default")]
     Unmarked,
     /// Kept out of the way, below the rest.
-    Parked,
+    SetAside,
     /// A value this build does not know, kept as written.
     #[serde(untagged)]
     Other(String),
@@ -710,7 +710,7 @@ impl StoredMark {
         Ok(match mark {
             SessionMark::Pinned => Self::Pinned,
             SessionMark::Unmarked => Self::Unmarked,
-            SessionMark::Parked => Self::Parked,
+            SessionMark::SetAside => Self::SetAside,
             SessionMark::Other(other) => Self::Other(other.clone()),
             other => {
                 return Err(serde::ser::Error::custom(format!(
@@ -724,7 +724,7 @@ impl StoredMark {
         match self {
             Self::Pinned => SessionMark::Pinned,
             Self::Unmarked => SessionMark::Unmarked,
-            Self::Parked => SessionMark::Parked,
+            Self::SetAside => SessionMark::SetAside,
             Self::Other(other) => SessionMark::Other(other),
         }
     }

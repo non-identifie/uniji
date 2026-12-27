@@ -1,18 +1,13 @@
 //! hydra's agents, advertised as Uniji adapters, against a scripted hydra.
 
-use crate::common;
 use uniji_protocol::initialize::AgentCapabilitiesExt;
-use uniji_protocol::initialize::InitializeRequestExt;
 
 use serde_json::{Value, json};
 use uniji_hydra_acp::Hub;
 use uniji_hydra_acp::testing::FakeHydra;
-use uniji_protocol::initialize::{
-    AdvertisedAgent, Implementation, InitializeRequest, InitializeResponse,
-};
+use uniji_protocol::initialize::{AdvertisedAgent, InitializeResponse};
 use uniji_protocol::session::AgentList;
-
-use common::{call, served};
+use uniji_server::testing::ServedClient;
 
 const TOKEN: &str = "secret";
 
@@ -44,15 +39,9 @@ fn served_adapter(id: &str) -> AdvertisedAgent {
 
 async fn advertised(hydra: &FakeHydra) -> Vec<AdvertisedAgent> {
     let hub = Hub::connect(&hydra.url, TOKEN).await.expect("connects");
-    let mut client = served(hub).await;
-    let params = serde_json::to_value(InitializeRequest::uniji_client(Implementation::new(
-        "uniji-test",
-        "0.0.0",
-    )))
-    .expect("serialises");
-    let initialized = call(&mut client, 1, "initialize", params).await;
+    let client = ServedClient::greeted(hub).await;
     let result: InitializeResponse =
-        serde_json::from_value(initialized["result"].clone()).expect("an initialize result");
+        serde_json::from_value(client.greeting().clone()).expect("an initialize result");
     result.capabilities.adapters()
 }
 
@@ -175,19 +164,13 @@ async fn adapter_list_reads_the_agents_again_on_an_open_connection() {
     let hydra = FakeHydra::start(TOKEN).await;
     hydra.put_agents(vec![agent("claude-acp", "yes")]);
     let hub = Hub::connect(&hydra.url, TOKEN).await.expect("connects");
-    let mut client = served(hub).await;
-    let params = serde_json::to_value(InitializeRequest::uniji_client(Implementation::new(
-        "uniji-test",
-        "0.0.0",
-    )))
-    .expect("serialises");
-    let initialized = call(&mut client, 1, "initialize", params).await;
+    let mut client = ServedClient::greeted(hub).await;
     let result: InitializeResponse =
-        serde_json::from_value(initialized["result"].clone()).expect("an initialize result");
+        serde_json::from_value(client.greeting().clone()).expect("an initialize result");
     assert!(result.capabilities.adapter_list());
 
     hydra.put_agents(vec![agent("claude-acp", "yes"), agent("codex-acp", "yes")]);
-    let listed = call(&mut client, 2, "_sh.uniji/agent/list", Value::Null).await;
+    let listed = client.call("_sh.uniji/agent/list", Value::Null).await;
     let listed: AgentList =
         serde_json::from_value(listed["result"].clone()).expect("an adapter list");
 

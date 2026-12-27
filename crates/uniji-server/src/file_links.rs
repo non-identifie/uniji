@@ -8,8 +8,10 @@
 //! The protocol specification's *File links* page states the rules.
 
 mod file_url;
+mod once;
 mod scan;
 pub mod sniff;
+mod step;
 mod turn;
 mod url_span;
 mod vault_link;
@@ -20,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use data_encoding::BASE64URL_NOPAD;
+use once::Once;
 use uniji_protocol::{
     entry::{EntryBody, TranscriptEntry, v2},
     file_link::{FileLink, message_links},
@@ -27,7 +30,8 @@ use uniji_protocol::{
 };
 
 pub use scan::{Candidate, Form, candidates};
-pub use turn::{Linked, link_turn, relinked, turn_names_files};
+pub use step::{Gains, KeptLinks, Named, link_ending, write_links};
+pub use turn::{Linked, link_turn, open_turn, relinked, turn_names_files};
 
 /// How long a server waits for its filesystem before it ends a turn with the links resolved so far.
 pub const DEADLINE: Duration = Duration::from_secs(3);
@@ -153,6 +157,12 @@ pub fn linked_host_file(entries: &[TranscriptEntry], uri: &str) -> Option<(PathB
 ///
 /// Every answer is `None` when the backend holds no such file, or one it does not link.
 pub trait FileLookup {
+    /// The directory [`Self::file`] resolves a relative path from, so that a file named both
+    /// from it and by its whole path is asked for once.
+    fn base(&self) -> Option<&Path> {
+        None
+    }
+
     /// `path` as the text spells it: absolute, from `~/`, or relative to the directory the
     /// lookup resolves from.
     fn file(&mut self, path: &str) -> impl Future<Output = Option<Found>> + Send;
@@ -208,7 +218,9 @@ pub async fn markdown_file_links<L: FileLookup + Send>(
         .into_iter()
         .filter(|candidate| candidate.form != Form::CodeSpan)
         .collect();
-    if let Ok(links) = tokio::time::timeout(deadline, links_among(found, lookup)).await {
+    if let Ok(links) =
+        tokio::time::timeout(deadline, links_among(found, &mut Once::new(lookup))).await
+    {
         return links
             .into_iter()
             .filter(|link| link.mime_type.is_none())

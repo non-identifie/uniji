@@ -1,5 +1,5 @@
 //! The host's default directory as the one browsable root: its folders listed, and its text files
-//! read by path.
+//! and images read by path.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,6 +11,7 @@ use uniji_protocol::directory::ListDirectoryRequest;
 use uniji_protocol::envelope::{RpcError, error_code};
 use uniji_protocol::file::FetchFileRequest;
 use uniji_server::backend::Backend;
+use uniji_server::upload::MAX_UPLOAD;
 
 use crate::common::hub;
 
@@ -118,6 +119,46 @@ async fn a_text_file_in_the_root_is_read_by_its_path() {
 
     assert_eq!(fetched["blob"], "aGVsbG8=");
     assert_eq!(fetched["mimeType"], "text/plain");
+}
+
+#[tokio::test]
+async fn an_image_in_the_root_is_read_by_its_path_and_typed_by_its_bytes() {
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+    const JPEG: &[u8] = b"\xff\xd8\xff\xe0\0\x10JFIF";
+    let base64 = |bytes: &[u8]| data_encoding::BASE64.encode(bytes);
+    let mut huge = PNG.to_vec();
+    huge.resize(usize::try_from(MAX_UPLOAD + 1).expect("fits"), 0);
+    let host = FakeHost::speaking("1.1.0")
+        .with_default_directory("file:///home/u")
+        .with_binary_file("file:///home/u/shot.png", &base64(PNG))
+        .with_binary_file("file:///home/u/photo.jpg", &base64(JPEG))
+        .with_file("file:///home/u/notes.png", "plain words")
+        .with_binary_file(
+            "file:///home/u/paper.png",
+            &base64(b"%PDF-1.7\n\xe2\xe3\xcf\xd3"),
+        )
+        .with_binary_file("file:///home/u/huge.png", &base64(&huge))
+        .with_binary_file("file:///etc/logo.png", &base64(PNG))
+        .with_symlink("file:///home/u/out.png", "file:///etc/logo.png");
+    let hub = hub(&host).await;
+
+    for (name, bytes, mime_type) in [
+        ("shot.png", PNG, "image/png"),
+        ("photo.jpg", JPEG, "image/jpeg"),
+        ("notes.png", b"plain words", "text/plain"),
+    ] {
+        let read = fetch(&hub, &format!("/home/u/{name}")).await.expect(name);
+        assert_eq!(read["blob"], base64(bytes), "{name}");
+        assert_eq!(read["mimeType"], mime_type, "{name}");
+    }
+    for path in ["/home/u/paper.png", "/home/u/out.png", "/etc/logo.png"] {
+        let refused = fetch(&hub, path).await.expect_err(path);
+        assert_eq!(refused.code, error_code::RESOURCE_NOT_FOUND, "{path}");
+    }
+    let refused = fetch(&hub, "/home/u/huge.png")
+        .await
+        .expect_err("too large");
+    assert_eq!(refused.reason(), Some("tooLarge"));
 }
 
 #[tokio::test]

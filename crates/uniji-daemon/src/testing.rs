@@ -56,7 +56,7 @@ pub use crate::withheld_fixture::Withheld;
 pub use forking::{ForkLog, Forked, forking_stub_runner};
 pub use hook_servers::harness_hooked_calling;
 pub use hooked::{boot_restored_shimmed, harness_running, harness_shimmed};
-pub use relay::{Altered, relay_daemons, relay_daemons_altered};
+pub use relay::{Altered, LATE, relay_daemons, relay_daemons_altered, relay_servers};
 pub use session_failure::{FailureDelivery, session_failure_stub_runner};
 pub use setup_log::{SentSetup, SetupLog};
 pub use silent_server::relay_silent;
@@ -273,9 +273,14 @@ impl Gate {
         }
     }
 
-    /// Releases every waiter, present and future.
+    /// Releases every waiter, present and future, until [`Self::close`].
     pub fn open(&self) {
         let _ = self.tx.send(true);
+    }
+
+    /// Holds every later waiter until [`Self::open`].
+    pub fn close(&self) {
+        let _ = self.tx.send(false);
     }
 
     /// Resolves once the gate is open (immediately, if it already is).
@@ -1177,6 +1182,7 @@ pub struct CancelLog {
     /// question nobody asked, in the one place a test would trust it.
     gates: Arc<std::sync::Mutex<HashMap<String, Gate>>>,
     changed: Arc<tokio::sync::Notify>,
+    unheeded: bool,
 }
 
 impl CancelLog {
@@ -1184,6 +1190,15 @@ impl CancelLog {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The log of a stub that takes each cancel and goes on with its turn.
+    #[must_use]
+    pub fn unheeded() -> Self {
+        Self {
+            unheeded: true,
+            ..Self::default()
+        }
     }
 
     /// The ACP session ids the stub was asked to cancel, in arrival order.
@@ -2272,9 +2287,11 @@ fn build_stub_agent(id_prefix: &'static str, kit: StubKit) -> impl ConnectTo<Cli
                     // A real agent stops the work; this one only has to end the
                     // turn the way a stopped one does.
                     cancel_log.record(notification.session_id.to_string());
-                    cancels
-                        .gate_for(&notification.session_id.to_string())
-                        .open();
+                    if !cancels.unheeded {
+                        cancels
+                            .gate_for(&notification.session_id.to_string())
+                            .open();
+                    }
                     Ok(())
                 })
                 .await

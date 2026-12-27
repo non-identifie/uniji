@@ -6,6 +6,7 @@
 //! The `OpenCode` backend page § Turns
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use agent_client_protocol::v1::schema::{
     ContentBlock, ContentChunk, MessageId, SessionId, SessionNotification, SessionUpdate,
@@ -17,11 +18,12 @@ use uniji_protocol::entry::{EntryBody, v2};
 use uniji_protocol::envelope::RpcError;
 use uniji_protocol::tool_call::{AskedOption, AskedQuestion, ToolCallRole};
 use uniji_server::fold::{self, TurnState};
+use uniji_server::held::Uploads;
 use uniji_server::sender::Sender;
 use uniji_server::sink::TranscriptSink;
 use uniji_server::transcript::{END_TURN, Sink, end_turn, fail_turn};
 
-use crate::media::{Held, Linked};
+use crate::media::Linked;
 
 const CANCELLED: &str = "cancelled";
 
@@ -46,6 +48,8 @@ pub(crate) struct Own {
     replaced_to: Option<String>,
     /// The call that started each shell, by the `shellID` its tool reports in `metadata`.
     shells: HashMap<String, String>,
+    /// The status each ended shell's call finished at, which `OpenCode` stores as `completed`.
+    ended_shells: HashMap<String, v2::ToolCallStatus>,
     /// The typed prompts of commands run here, oldest first: each is the next user item `OpenCode`
     /// admits, in the order the commands were posted.
     command_echoes: VecDeque<EntryId>,
@@ -72,7 +76,7 @@ impl Own {
         &mut self.turn
     }
 
-    pub(crate) fn new(held: Held) -> Self {
+    pub(crate) fn new(held: Arc<Uploads>) -> Self {
         Self {
             linked: Linked::new(held),
             users: HashMap::new(),
@@ -86,6 +90,7 @@ impl Own {
             idles_read: 0,
             replaced_to: None,
             shells: HashMap::new(),
+            ended_shells: HashMap::new(),
             command_echoes: VecDeque::new(),
         }
     }
@@ -107,6 +112,10 @@ impl Own {
     /// The call that started the shell `shell_id`, as its tool reported it.
     pub(crate) fn shell_call(&self, shell_id: &str) -> Option<&str> {
         self.shells.get(shell_id).map(String::as_str)
+    }
+
+    pub(crate) fn shell_ended(&mut self, call_id: String, status: v2::ToolCallStatus) {
+        self.ended_shells.insert(call_id, status);
     }
 
     fn note_shell(&mut self, call_id: &str, metadata: &Value) {
@@ -605,6 +614,21 @@ pub(crate) async fn tool_failed(sink: &Sink<'_, ()>, own: &mut Own, data: &Value
     tool(sink, own, id, fields).await;
 }
 
+/// An ended shell's stored part: a held call keeps its content, whose terminal the store lacks.
+async fn ended_shell(
+    sink: &Sink<'_, ()>,
+    own: &mut Own,
+    id: &str,
+    mut stored: ToolCallUpdateFields,
+    status: v2::ToolCallStatus,
+) {
+    if !fold::holds_call(sink, id).await {
+        stored.status = None;
+        tool(sink, own, id, stored).await;
+    }
+    fold::amend_held_call(sink, id, |call| call.status(status)).await;
+}
+
 /// A tool part of a stored assistant message, in whichever state it was left.
 async fn stored_tool(sink: &Sink<'_, ()>, own: &mut Own, part: &Value) {
     let (Some(id), Some(name)) = (part["id"].as_str(), part["name"].as_str()) else {
@@ -640,7 +664,11 @@ async fn stored_tool(sink: &Sink<'_, ()>, own: &mut Own, part: &Value) {
             .raw_input(Some(state["input"].clone())),
         _ => fields.status(ToolCallStatus::Pending),
     };
-    tool(sink, own, id, fields).await;
+    if let Some(status) = own.ended_shells.get(id).cloned() {
+        ended_shell(sink, own, id, fields, status).await;
+    } else {
+        tool(sink, own, id, fields).await;
+    }
     if name == QUESTION_TOOL {
         let input = &state["input"];
         own.questions.insert(id.to_string(), input.clone());

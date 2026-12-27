@@ -66,7 +66,7 @@ impl Hub {
                 ));
             }
         }
-        self.lock_uploads().sent(&uploads);
+        self.uploads.sent(&uploads);
         let started = tokio::select! {
             started = &mut started => started,
             () = withdrawal.requested() => {

@@ -67,6 +67,7 @@ pub(crate) fn row(summary: &SessionSummary) -> SessionInfo {
             pending_archive: None,
             unattended: false,
             parent: None,
+            origin: None,
             subagent: false,
         },
         extensions: serde_json::Map::new(),

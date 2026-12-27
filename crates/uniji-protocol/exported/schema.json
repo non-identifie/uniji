@@ -2125,6 +2125,30 @@
       },
       "type": "object"
     },
+    "OriginKind": {
+      "anyOf": [
+        {
+          "const": "started",
+          "description": "The other session's agent started it.",
+          "type": "string"
+        },
+        {
+          "const": "forked",
+          "description": "It is a fork of the other session.",
+          "type": "string"
+        },
+        {
+          "const": "subagent",
+          "description": "It is a sub-agent of the other session's agent.",
+          "type": "string"
+        },
+        {
+          "description": "A kind this version does not know, kept as received.",
+          "type": "string"
+        }
+      ],
+      "description": "How a session came from another."
+    },
     "OtherTagged": {
       "additionalProperties": true,
       "description": "A variant this version does not know, or whose members it cannot read, whole.",
@@ -3318,8 +3342,19 @@
             "null"
           ]
         },
+        "origin": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionOrigin"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The session this one came from, and how. Set once, at its creation; absent for a session\nmade from nothing."
+        },
         "parent": {
-          "description": "The session whose agent started this one; absent when none did, as for a fork.",
+          "description": "The session this one sits under in the list: it starts as `origin`'s, and\n`_sh.uniji/session/set_parent` moves it. Absent at the top level.",
           "type": [
             "string",
             "null"
@@ -3473,11 +3508,11 @@
         },
         {
           "const": "default",
-          "description": "Neither pinned nor parked, sent as an absent `mark`.",
+          "description": "Neither pinned nor set aside, sent as an absent `mark`.",
           "type": "string"
         },
         {
-          "const": "parked",
+          "const": "set_aside",
           "description": "Kept out of the way, below the rest.",
           "type": "string"
         },
@@ -3624,6 +3659,24 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "SessionOrigin": {
+      "description": "The session another one came from.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/OriginKind",
+          "description": "How the session came from it."
+        },
+        "sessionId": {
+          "description": "Its id, which the server may no longer list.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "kind"
+      ],
       "type": "object"
     },
     "SessionRewindMeta": {
@@ -3844,6 +3897,31 @@
     },
     "SetMarkResponse": {
       "description": "The answer to `_sh.uniji/session/set_mark`.",
+      "type": "object"
+    },
+    "SetParentRequest": {
+      "description": "`_sh.uniji/session/set_parent`'s params: the session a person puts another one under in the\nlist.",
+      "properties": {
+        "parent": {
+          "description": "The session to put it under, or `null` for the top level. Required, so a request that\nleaves it out moves nothing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sessionId": {
+          "description": "The session to move, with every session under it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "parent"
+      ],
+      "type": "object"
+    },
+    "SetParentResponse": {
+      "description": "The answer to `_sh.uniji/session/set_parent`.",
       "type": "object"
     },
     "SettingReading": {

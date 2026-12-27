@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `uniji session tail --turns <N>` prints the last N turns, a running one marked, with a line per
+  tool call. The session server's `read_reply` takes `turns` too, and answers at most 50,000
+  characters, saying what it cut. `session::tail` takes the turns asked for (**breaking**).
+- The session server's `get_session` reads one session's details, the caller's without an `id`:
+  state, last error, settings, usage, checkout, parent and background work.
+- The session server's tools refuse an argument they do not take, naming it and those they take, and
+  their schemas say `additionalProperties: false` (**breaking**).
 - The session server's `list_sessions` answers `{sessions, left_out}` rather than an array
   (**breaking**): at most 100 sessions, those not asleep first, then the most recently active. Its
   `cwd` keeps only the sessions in that directory.

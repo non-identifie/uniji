@@ -29,12 +29,13 @@
           "sh.uniji/worktree": {},
           "sh.uniji/startKey": {},
           "sh.uniji/page": {},
+          "sh.uniji/parent": {},
           "sh.uniji/attention": {},
           "sh.uniji/pendingArchive": {},
           "sh.uniji/mark": {
             "marks": [
               "pinned",
-              "parked"
+              "set_aside"
             ]
           }
         }
@@ -141,7 +142,7 @@
     },
     "_meta": {
       "sh.uniji/initialize": {
-        "version": "0.1.1"
+        "version": "0.1.2"
       }
     }
   }

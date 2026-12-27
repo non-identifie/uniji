@@ -519,26 +519,15 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), root.join("d")).unwrap();
         std::fs::write(root.join(".gitignore"), "/d\n").unwrap();
 
-        eprintln!(
-            "before {:?} {:?}",
-            std::fs::read_to_string(&victim),
-            std::fs::read_dir(root)
-                .unwrap()
-                .map(|e| e.unwrap().file_name())
-                .collect::<Vec<_>>()
-        );
         restore(root, scratch, &checkpoint).await.unwrap();
-        eprintln!(
-            "after {:?} {:?} {:?}",
-            std::fs::read_to_string(&victim),
-            std::fs::symlink_metadata(root.join("d")).map(|m| m.file_type()),
-            std::fs::read_dir(outside.path())
-                .unwrap()
-                .map(|e| e.unwrap().file_name())
-                .collect::<Vec<_>>()
-        );
 
+        let left: Vec<_> = std::fs::read_dir(outside.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["f"]);
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "kept");
+        assert!(std::fs::symlink_metadata(root.join("d")).unwrap().is_dir());
         assert_eq!(std::fs::read_to_string(root.join("d/g")).unwrap(), "g");
     }
 

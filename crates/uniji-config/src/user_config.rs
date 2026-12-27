@@ -770,6 +770,7 @@ impl UserConfig {
             && self.adapters.is_empty()
             && self.files.roots.is_empty()
             && self.sessions.directories.is_empty()
+            && !self.sessions.auto_title
             && self.listener.address.is_none()
             && self.opentunnel == OpenTunnel::default()
             && self.redaction.adapter_stderr
@@ -1020,6 +1021,15 @@ mod tests {
         ] {
             assert!(!parse(source).unwrap().is_empty(), "{source}");
         }
+    }
+
+    #[test]
+    fn sessions_are_titled_automatically_only_when_the_file_says_so() {
+        assert!(!parse("").unwrap().sessions.auto_title);
+        let set = parse("[sessions]\nauto-title = true").unwrap();
+        assert!(set.sessions.auto_title);
+        assert!(!set.is_empty());
+        assert_eq!(set.unknown_keys(), Vec::<String>::new());
     }
 
     #[test]

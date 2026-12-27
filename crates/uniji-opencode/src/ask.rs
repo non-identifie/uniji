@@ -2,19 +2,18 @@
 //! elicitations.
 //! The `OpenCode` backend page § Permissions and questions
 
-use std::collections::HashSet;
-
 use uniji_protocol::IndexMap;
 
 use serde_json::{Map, Value, json};
 use uniji_protocol::elicitation::{
     CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction, ElicitationContentValue,
-    ElicitationId, ElicitationRequestedNotification, ElicitationSchema, RaisedMode, mark_order,
+    ElicitationId, ElicitationPropertySchema, ElicitationRequestedNotification, EnumOption,
+    RaisedMode, StringPropertySchema,
 };
 use uniji_protocol::entry::v2;
 use uniji_protocol::permission::PermissionRequestedNotification;
+use uniji_server::form::{Form, choice};
 
-const OTHER: &str = "_other";
 const HIDDEN: &str = "hidden";
 const REPLIES: [&str; 3] = ["once", "always", "reject"];
 
@@ -99,7 +98,7 @@ impl Field {
     }
 }
 
-fn choices(field: &Value) -> Vec<Value> {
+fn choices(field: &Value) -> Vec<EnumOption> {
     field["options"]
         .as_array()
         .into_iter()
@@ -107,14 +106,10 @@ fn choices(field: &Value) -> Vec<Value> {
         .filter_map(|option| {
             let value = option["value"].as_str()?;
             let title = option["label"].as_str().unwrap_or(value);
-            let mut choice = json!({"const": value, "title": title});
-            if let Some(description) = option["description"]
+            let description = option["description"]
                 .as_str()
-                .filter(|description| !description.is_empty())
-            {
-                choice["description"] = json!(description);
-            }
-            Some(choice)
+                .filter(|description| !description.is_empty());
+            Some(choice(value, title, description))
         })
         .collect()
 }
@@ -139,7 +134,7 @@ fn property(kind: Kind, field: &Value) -> Value {
         Kind::String => {
             property.insert("type".into(), json!("string"));
             if !options.is_empty() {
-                property.insert("oneOf".into(), Value::Array(options));
+                property.insert("oneOf".into(), json!(options));
             }
             carry(
                 &mut property,
@@ -179,15 +174,6 @@ fn kind_of(field: &Value) -> Option<Kind> {
     })
 }
 
-/// A key beside `key` that no field of the form already uses.
-fn companion(key: &str, taken: &HashSet<&str>) -> String {
-    let mut other = format!("{key}{OTHER}");
-    while taken.contains(other.as_str()) {
-        other.push('_');
-    }
-    other
-}
-
 /// `None` for a form with an `external` field or a `when` condition.
 #[must_use]
 pub(crate) fn form(
@@ -195,14 +181,13 @@ pub(crate) fn form(
     info: &Value,
 ) -> Option<(Vec<Field>, ElicitationRequestedNotification)> {
     let id = info["id"].as_str()?;
-    let taken: HashSet<&str> = info["fields"]
-        .as_array()?
-        .iter()
-        .filter_map(|asked| asked["key"].as_str())
-        .collect();
+    let mut form = Form::new(
+        info["fields"]
+            .as_array()?
+            .iter()
+            .filter_map(|asked| asked["key"].as_str()),
+    );
     let mut fields = Vec::new();
-    let mut properties = Map::new();
-    let mut required = Vec::new();
     for asked in info["fields"].as_array()? {
         let key = asked["key"].as_str().filter(|key| !key.is_empty())?;
         let kind = kind_of(asked)?;
@@ -216,40 +201,37 @@ pub(crate) fn form(
         let custom = asked["custom"].as_bool() == Some(true)
             && matches!(kind, Kind::String | Kind::Multiselect)
             && !hidden;
-        let field = Field {
+        let mut field = Field {
             key: key.to_string(),
             kind,
-            other: custom.then(|| companion(key, &taken)),
+            other: None,
             hidden_default: (!asked["default"].is_null()).then(|| asked["default"].clone()),
             hidden,
             options: choices(asked)
                 .iter()
-                .filter_map(|option| option["const"].as_str().map(ToString::to_string))
+                .map(|option| option.value.clone())
                 .collect(),
         };
         if hidden {
             fields.push(field);
             continue;
         }
-        properties.insert(key.to_string(), property(kind, asked));
-        if let Some(other) = &field.other {
-            properties.insert(
-                other.clone(),
-                json!({"type": "string", "title": "Other", "_meta": {"sh.uniji/property": {"freeTextFor": key}}}),
-            );
-        } else if asked["required"].as_bool() == Some(true) {
-            required.push(key.to_string());
-        }
+        let property: ElicitationPropertySchema =
+            serde_json::from_value(property(kind, asked)).ok()?;
+        form.ask(
+            key,
+            property,
+            !custom && asked["required"].as_bool() == Some(true),
+        );
+        field.other = custom.then(|| {
+            form.offer_free_text(key, StringPropertySchema::new().title("Other".to_string()))
+        });
         fields.push(field);
     }
-    if properties.is_empty() {
+    let schema = form.finish();
+    if schema.properties.is_empty() {
         return None;
     }
-    let mut schema: ElicitationSchema = serde_json::from_value(
-        json!({"type": "object", "properties": properties, "required": required}),
-    )
-    .ok()?;
-    mark_order(&mut schema, []);
     let asked = ElicitationRequestedNotification {
         session_id: session_id.to_string(),
         elicitation_id: ElicitationId::new(uniji_server::question_id::of(session_id, id)),

@@ -177,3 +177,23 @@ async fn an_attachment_sent_from_elsewhere_shows_as_a_link_that_fetches() {
     assert_eq!(fetched["blob"], "aGVsbG8=");
     assert_eq!(fetched["mimeType"], "text/plain");
 }
+
+#[tokio::test]
+async fn a_foreign_link_joins_the_message_and_an_upload_does_not() {
+    let host = host_with_chat(chat_state(&json!([]), &Value::Null));
+    let hub = opened(&host).await;
+    let link = upload(&hub).await;
+
+    let message = prompted(
+        &hub,
+        &host,
+        json!([
+            { "type": "text", "text": "Look" },
+            { "type": "resource_link", "name": "spec", "uri": "https://example.com/spec" },
+            link,
+        ]),
+    )
+    .await;
+
+    assert_eq!(message["text"], "Look\n\nspec: https://example.com/spec");
+}

@@ -18,6 +18,7 @@ use uniji_protocol::session_options::{
 use uniji_server::backend::Emitted;
 use uniji_server::config::MODE_CONFIG_ID;
 use uniji_server::snapshot::SnapshotHold;
+use uniji_server::testing::ServedClient;
 
 const TOKEN: &str = "secret";
 const SESSION: &str = "hydra_session_1";
@@ -223,16 +224,15 @@ async fn setting_an_option_reaches_hydra_and_changes_the_transcripts_options() {
     let (hydra, hub) = connected(json!({"configOptions": [model("opus")]})).await;
     open(&hub).await;
     let mut events = hub.events();
-    let mut client = common::handshaken(Arc::clone(&hub)).await;
-    common::resumed(&mut client, 100, SESSION).await;
+    let mut client = ServedClient::greeted(Arc::clone(&hub)).await;
+    client.resume(SESSION).await;
 
-    let reply = common::call(
-        &mut client,
-        1,
-        "session/set_config_option",
-        json!({"sessionId": SESSION, "configId": "model", "type": "id", "value": "sonnet"}),
-    )
-    .await;
+    let reply = client
+        .call(
+            "session/set_config_option",
+            json!({"sessionId": SESSION, "configId": "model", "type": "id", "value": "sonnet"}),
+        )
+        .await;
 
     let options: Vec<SessionConfigOption> =
         serde_json::from_value(reply["result"]["configOptions"].clone())
@@ -251,8 +251,8 @@ async fn setting_an_option_reaches_hydra_and_changes_the_transcripts_options() {
 async fn an_update_behind_a_set_reply_is_not_overwritten_by_it() {
     let (hydra, hub) = connected(json!({"configOptions": [model("opus")]})).await;
     open(&hub).await;
-    let mut client = common::handshaken(Arc::clone(&hub)).await;
-    common::resumed(&mut client, 100, SESSION).await;
+    let mut client = ServedClient::greeted(Arc::clone(&hub)).await;
+    client.resume(SESSION).await;
 
     for (attempt, (set, newer)) in [("sonnet", "opus"), ("opus", "sonnet")]
         .into_iter()
@@ -263,13 +263,12 @@ async fn an_update_behind_a_set_reply_is_not_overwritten_by_it() {
         hydra.record_after_config_reply(
             json!({"sessionUpdate": "config_option_update", "configOptions": [model(newer)]}),
         );
-        common::call(
-            &mut client,
-            u64::try_from(attempt).expect("small") + 1,
-            "session/set_config_option",
-            json!({"sessionId": SESSION, "configId": "model", "type": "id", "value": set}),
-        )
-        .await;
+        client
+            .call(
+                "session/set_config_option",
+                json!({"sessionId": SESSION, "configId": "model", "type": "id", "value": set}),
+            )
+            .await;
         tokio::time::timeout(Duration::from_secs(5), async {
             while current(&open(&hub).await.config_options, "model") != newer {
                 tokio::time::sleep(Duration::from_millis(10)).await;

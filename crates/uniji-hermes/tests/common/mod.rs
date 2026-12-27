@@ -1,4 +1,4 @@
-//! A hub against a fake dashboard playing the recorded tape, served as a real one is.
+//! A hub against a fake dashboard playing the recorded tape.
 
 #![allow(
     dead_code,
@@ -9,15 +9,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use uniji_protocol::initialize::InitializeRequestExt;
 
-use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use uniji_hermes::testing::FakeHermes;
 use uniji_hermes::{Hub, Login};
 use uniji_protocol::entry::{EntryBody, TranscriptEntry};
@@ -38,8 +33,6 @@ pub(crate) const RELAY_TAPE: &str = include_str!("../fixtures/recorded-relay.tap
 pub(crate) const USERNAME: &str = "operator";
 pub(crate) const PASSWORD: &str = "secret";
 pub(crate) const HANG_GUARD: Duration = Duration::from_secs(120);
-
-pub(crate) type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub(crate) fn snapshots() -> insta::Settings {
     let mut settings = insta::Settings::clone_current();
@@ -84,66 +77,6 @@ pub(crate) async fn connected_on(fake: FakeHermes, tape: &str) -> (FakeHermes, A
         .await
         .expect("connects");
     (fake, hub)
-}
-
-pub(crate) async fn served(hub: Arc<Hub>) -> Client {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("a loopback port");
-    let port = listener.local_addr().expect("bound").port();
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            tokio::spawn(uniji_server::serve::connection(
-                stream,
-                Arc::clone(&hub),
-                None,
-            ));
-        }
-    });
-    let (client, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
-        .await
-        .expect("connects");
-    client
-}
-
-/// A served client past `initialize`, as a client.
-pub(crate) async fn handshaken(hub: Arc<Hub>) -> Client {
-    let mut client = served(hub).await;
-    let initialize =
-        serde_json::to_value(uniji_protocol::initialize::InitializeRequest::uniji_client(
-            uniji_protocol::initialize::Implementation::new("uniji-test", "0.0.0"),
-        ))
-        .expect("serialises");
-    let initialized = call(&mut client, 0, "initialize", initialize).await;
-    assert!(initialized.get("result").is_some(), "{initialized}");
-    client
-}
-
-/// Makes `session` active on the client's connection, as a client must before prompting it.
-pub(crate) async fn resumed(client: &mut Client, id: u64, session: &str) {
-    let resumed = call(client, id, "session/resume", json!({"sessionId": session})).await;
-    assert!(resumed.get("result").is_some(), "{resumed}");
-}
-
-/// The reply to the request, skipping the notifications ahead of it.
-pub(crate) async fn call(client: &mut Client, id: u64, method: &str, params: Value) -> Value {
-    let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-    client
-        .send(Message::text(request.to_string()))
-        .await
-        .expect("sent");
-    loop {
-        let frame = tokio::time::timeout(HANG_GUARD, client.next())
-            .await
-            .expect("an answer")
-            .expect("open")
-            .expect("read");
-        let Message::Text(text) = frame else { continue };
-        let reply: Value = serde_json::from_str(&text).expect("json");
-        if reply["id"] == id {
-            return reply;
-        }
-    }
 }
 
 /// Every event up to and including the turn's end.

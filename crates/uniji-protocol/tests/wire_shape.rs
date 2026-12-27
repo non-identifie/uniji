@@ -204,9 +204,10 @@ fn handshake_specimens(snap: &mut Snapshot) {
             .with(uniji_protocol::meta::key::START_KEY)
             .with(uniji_protocol::meta::key::PAGE)
             .with(uniji_protocol::meta::key::SESSION_OPTIONS)
+            .with(uniji_protocol::meta::key::PARENT)
             .with(uniji_protocol::meta::key::ATTENTION)
             .with(uniji_protocol::meta::key::PENDING_ARCHIVE)
-            .with_marks(&[MarkKind::Pinned, MarkKind::Parked]),
+            .with_marks(&[MarkKind::Pinned, MarkKind::SetAside]),
     );
     snap.shape("SessionOptionsRequest", &preview_params());
     snap.shape("InitializeRequest", &initialize_params());
@@ -235,6 +236,7 @@ fn handshake_specimens(snap: &mut Snapshot) {
     snap.literal("capability_key::upload", &uniji_protocol::meta::key::UPLOAD);
     snap.literal("capability_key::push", &uniji_protocol::meta::key::PUSH);
     snap.literal("capability_key::mark", &uniji_protocol::meta::key::MARK);
+    snap.literal("capability_key::parent", &uniji_protocol::meta::key::PARENT);
     snap.literal(
         "capability_key::attention",
         &uniji_protocol::meta::key::ATTENTION,
@@ -497,10 +499,18 @@ fn mark_specimens(snap: &mut Snapshot) {
         "SetMarkRequest",
         &SetMarkRequest {
             session_id: sid(),
-            mark: SessionMark::Parked,
+            mark: SessionMark::SetAside,
         },
     );
     snap.shape("SetMarkResponse", &SetMarkResponse {});
+    snap.shape(
+        "SetParentRequest",
+        &SetParentRequest {
+            session_id: "sess_1".into(),
+            parent: Some("sess_0".into()),
+        },
+    );
+    snap.shape("SetParentResponse", &SetParentResponse {});
     snap.shape(
         "DismissAttentionRequest",
         &DismissAttentionRequest {
@@ -548,7 +558,7 @@ fn mark_specimens(snap: &mut Snapshot) {
     );
     snap.literal("SessionMark::Pinned", &SessionMark::Pinned);
     snap.literal("SessionMark::Unmarked", &SessionMark::Unmarked);
-    snap.literal("SessionMark::Parked", &SessionMark::Parked);
+    snap.literal("SessionMark::SetAside", &SessionMark::SetAside);
 }
 
 fn verb_specimens(snap: &mut Snapshot) {
@@ -823,6 +833,7 @@ fn name_specimens(snap: &mut Snapshot) {
         ("delete", method::DELETE),
         ("mark_read", method::MARK_READ),
         ("set_mark", method::SET_MARK),
+        ("set_parent", method::SET_PARENT),
         ("dismiss_attention", method::DISMISS_ATTENTION),
         ("disarm_archive", method::DISARM_ARCHIVE),
         ("_sh.uniji/push/register", method::PUSH_REGISTER),
@@ -1037,6 +1048,7 @@ fn session_summary() -> SessionInfo {
             pending_archive: Some(PendingArchive::Armed),
             unattended: true,
             parent: Some("s0".to_string()),
+            origin: Some(SessionOrigin::subagent("s0")),
             subagent: true,
         },
         extensions: serde_json::Map::new(),
@@ -1809,6 +1821,7 @@ fn slice_four_methods_take_the_extension_form() {
         (method::SET_TITLE, "session/set_title"),
         (method::MARK_READ, "_sh.uniji/session/mark_read"),
         (method::SET_MARK, "_sh.uniji/session/set_mark"),
+        (method::SET_PARENT, "_sh.uniji/session/set_parent"),
         (
             method::DISMISS_ATTENTION,
             "_sh.uniji/session/dismiss_attention",

@@ -359,6 +359,73 @@ fn a_kept_shells_output_goes_on_from_where_the_restart_left_it() {
     });
 }
 
+#[test]
+fn a_kept_shells_cut_output_is_unchanged_by_a_restart() {
+    let restart = Restart::gated();
+    restart.open_gate();
+    let output = restart.sessions_dir.with_file_name("task.output");
+    let kept = "x".repeat(1 << 20);
+    std::fs::write(&output, format!("{kept}{}", "left out|".repeat(1024)))
+        .expect("the shell's output");
+    let cut = format!("{kept}\n[output cut at 1 MiB]\n");
+    let (id, acp) = restart.first_daemon(async |state| {
+        let id = new_session(&state).await;
+        let acp = acp_session_id(&state, &id).await;
+        let wake = restart.wake();
+        wake.say(
+            &acp,
+            SessionUpdate::ToolCall(agent_client_protocol::v1::schema::ToolCall::new(
+                BACKGROUND_CALL,
+                "make watch &",
+            )),
+        )
+        .expect("says");
+        wake.raw(
+            &acp,
+            &serde_json::json!({
+                "sessionUpdate": "async_task_spawned", "asyncTaskId": BACKGROUND_TASK,
+                "name": "watch", "taskType": "shell", "description": "",
+                "showInTranscript": false, "canStop": true, "toolCallId": BACKGROUND_CALL,
+                "outputFilePath": output,
+            }),
+        )
+        .expect("spawns");
+        wake.end(&acp).expect("ends");
+        until("the turn ends with the output cut", async || {
+            turn_ends(&state, &id).await == 1 && terminal_text(&state, &id).await == cut
+        })
+        .await;
+        (id, acp)
+    });
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&output)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, b"while down|"))
+        .expect("output while no daemon listens");
+
+    restart.second_daemon(async |state, report| {
+        assert_eq!(report.bound, vec![id.clone()]);
+        restart
+            .wake()
+            .raw(&acp, &background_task_state("completed"))
+            .expect("completes");
+        until("the call ends", async || {
+            shell_call_status(&state, &id).await.as_deref() == Some("completed")
+        })
+        .await;
+        until("the terminal exits", async || {
+            entries_json(&state, &id)
+                .await
+                .contains(r#""exitStatus":{}"#)
+        })
+        .await;
+        assert!(
+            terminal_text(&state, &id).await == cut,
+            "the resumed read appends nothing to a marked output"
+        );
+    });
+}
+
 async fn call_shows_its_terminal(state: &Arc<SharedState>, session_id: &str) -> bool {
     let transcript = state
         .sessions

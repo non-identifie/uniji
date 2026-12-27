@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- `list_feed::ListFeed` holds a session list and its count, and sends each change before the next is
+  numbered. Its `read` lays the changes made while a backend's own list is read over the page read.
+- `Transcript::opened`, `Transcript::paged` and `Transcript::current_state` build what a session's
+  open, page and resume answer, given what is pending.
+- `asks::Request` states what a permission or a form shows and how its answer is checked, refused
+  once late, announced and recorded. `Asks` of anything `Raised` raises, lists, answers and
+  resolves by it. `permission::announce`, `permission::decide`, `permission::decide_with_own_call`,
+  `elicitation::announce` and `elicitation::decide` are no longer public (**breaking**: call
+  `Request::announce` and `Request::decide`).
+- `testing::ServedClient`, behind the `testing` feature, is a greeted client of a `Backend` over an
+  in-process pipe, and `shared_cases!` runs one set of protocol cases against a `cases::Subject`.
 - `pipe::OpenError::Cleartext` is an open that `credential::refuse_cleartext` refused, which read
   as `Failed` before, or as `Unreachable` from a backend that wrapped it so (**breaking**: a match
   on `OpenError` names the variant).

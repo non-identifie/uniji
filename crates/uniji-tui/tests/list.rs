@@ -39,8 +39,8 @@ async fn sections_order_the_rows() {
     let unread = daemon.session(PLAIN, "unread").await;
     daemon.prompt(&unread).await;
     let idle = daemon.session(PLAIN, "idle").await;
-    let parked = daemon.session(PLAIN, "parked").await;
-    daemon.mark(&parked, SessionMark::Parked).await;
+    let set_aside = daemon.session(PLAIN, "set aside").await;
+    daemon.mark(&set_aside, SessionMark::SetAside).await;
 
     let mut client = daemon.served.connect().await;
     let drawn = vec![
@@ -49,7 +49,7 @@ async fn sections_order_the_rows() {
         under(Section::Working, &[&working]),
         under(Section::Unread, &[&unread]),
         under(Section::Idle, &[&idle]),
-        under(Section::Parked, &[&parked]),
+        under(Section::SetAside, &[&set_aside]),
     ];
     settle(&mut client, |shell| filed(shell) == drawn).await;
     assert_eq!(client.shell().reading().waiting(), 1);
@@ -73,13 +73,13 @@ async fn sections_order_the_rows() {
     })
     .await;
 
-    daemon.mark(&idle, SessionMark::Parked).await;
-    daemon.mark(&parked, SessionMark::Unmarked).await;
+    daemon.mark(&idle, SessionMark::SetAside).await;
+    daemon.mark(&set_aside, SessionMark::Unmarked).await;
     settle(&mut client, |shell| {
         filed(shell)[3..]
             == [
-                under(Section::Idle, &[&parked]),
-                under(Section::Parked, &[&idle]),
+                under(Section::Idle, &[&set_aside]),
+                under(Section::SetAside, &[&idle]),
             ]
     })
     .await;

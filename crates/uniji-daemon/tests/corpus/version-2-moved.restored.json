@@ -1,0 +1,32 @@
+{
+  "session": {
+    "title": "Session 1",
+    "cwd": "/w",
+    "archived": false,
+    "archivedAt": null,
+    "agent": "stub",
+    "createdAt": 5,
+    "updatedAt": null,
+    "agentSessionId": "moved",
+    "checkout": {
+      "isGit": true,
+      "repo": "r"
+    },
+    "unreadSince": null,
+    "mark": null,
+    "needsUser": null,
+    "parent": "stub:1:above",
+    "origin": {
+      "sessionId": "stub:1:starter",
+      "kind": "started"
+    },
+    "scripted": null
+  },
+  "notify": true,
+  "archiveArmed": false,
+  "sourceWorktree": null,
+  "background": null,
+  "seq": 3,
+  "configOptions": null,
+  "transcript": []
+}

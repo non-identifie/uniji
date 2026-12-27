@@ -7,7 +7,7 @@ use uniji_config::StopInput;
 use uniji_protocol::RpcError;
 use uniji_protocol::entry::{self, BodyPatch, EntryBody, TranscriptEntry, TurnEndBody};
 use uniji_protocol::event::Event;
-use uniji_protocol::prompt::{STOP_ERROR, StateUpdateNotification};
+use uniji_protocol::prompt::{STOP_CANCELLED, STOP_ERROR, StateUpdateNotification};
 use uniji_protocol::session::SessionId;
 
 use crate::archive_tool;
@@ -83,6 +83,7 @@ pub(crate) async fn end(
     let closing = record(state, session_id, transcript, &ending).await;
     recorded();
     let normal = ending.is_normal();
+    let names_the_session = ending.runs_stop_hooks() && !turns.is_upkeep();
     // Under one lock with the count's drop: no row reads idle without its stamp, or running after
     // the turn's `idle`, and an arm checking the turn under it lands before or after. A normal
     // end leaves the arm for the `Stop` hooks to read and for whatever changes the session
@@ -141,6 +142,9 @@ pub(crate) async fn end(
     if followed.prompted {
         rerecord_arm(state, session_id).await;
         return;
+    }
+    if names_the_session {
+        crate::ipc::title_automatically(state, session_id).await;
     }
     crate::finish_notice::turn_ended(state, session_id).await;
     if !normal {
@@ -215,6 +219,28 @@ pub(crate) async fn finish(
     );
     crate::worktree::observe_branch(state, session_id).await;
     crate::finish_notice::agent_exited(state, session_id).await;
+}
+
+/// Ends `cancelled` a turn whose agent did not stop it, for a session about to be released.
+pub(crate) async fn cut(
+    state: &Arc<SharedState>,
+    session_id: &SessionId,
+    transcript: &Arc<Transcript>,
+    turn: &TurnControl,
+) {
+    let handed = turn.abandoned();
+    turn.withdraw_queued();
+    if !handed {
+        return;
+    }
+    cancel_open_calls(state, session_id, transcript).await;
+    let closing = close_turn(state, session_id, transcript, STOP_CANCELLED, None).await;
+    announce(
+        state,
+        session_id,
+        state.sessions.lock().await.get(session_id),
+        closing,
+    );
 }
 
 async fn record(

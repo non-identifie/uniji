@@ -290,6 +290,7 @@ mod tests {
                 "servers.<id>.ssh.instance",
                 "sessions",
                 "sessions.agent",
+                "sessions.auto-title",
                 "sessions.directories",
                 "sessions.server",
                 "terminal",

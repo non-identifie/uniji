@@ -2,31 +2,13 @@
 
 use std::sync::Arc;
 use std::time::Duration;
-use uniji_protocol::initialize::InitializeRequestExt;
 
-use serde_json::{Value, json};
+use serde_json::json;
 use uniji_hydra_acp::testing::FakeHydra;
-use uniji_hydra_acp::{Delivery, Hub, OpenError, Pipe, open_pipe};
-use uniji_protocol::initialize::{Implementation, InitializeRequest};
+use uniji_hydra_acp::{Hub, OpenError, open_pipe};
+use uniji_server::testing::ServedClient;
 
 const TOKEN: &str = "secret";
-
-async fn call(pipe: &mut Pipe, id: u64, method: &str, params: Value) -> Value {
-    let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-    pipe.send(request.to_string()).expect("open");
-    loop {
-        let delivery = tokio::time::timeout(Duration::from_secs(5), pipe.next())
-            .await
-            .expect("an answer");
-        let Delivery::Frame(text) = delivery else {
-            panic!("closed before answering: {delivery:?}")
-        };
-        let reply: Value = serde_json::from_str(&text).expect("json");
-        if reply["id"] == id {
-            return reply;
-        }
-    }
-}
 
 #[tokio::test]
 async fn a_pipe_lists_hydras_sessions() {
@@ -42,21 +24,10 @@ async fn a_pipe_lists_hydras_sessions() {
         "attachedClients": 0,
         "updatedAt": "2026-10-16T18:01:23.000Z",
     }));
-    let mut pipe = open_pipe(&hydra.url, TOKEN).await.expect("opens");
-    let initialized = call(
-        &mut pipe,
-        1,
-        "initialize",
-        serde_json::to_value(InitializeRequest::uniji_client(Implementation::new(
-            "uniji-test",
-            "0.0.0",
-        )))
-        .expect("serialises"),
-    )
-    .await;
-    assert!(initialized["result"].is_object(), "{initialized}");
-    let listed = call(&mut pipe, 2, "session/list", json!({})).await;
-    let sessions = listed["result"]["sessions"].as_array().expect("sessions");
+    let pipe = open_pipe(&hydra.url, TOKEN).await.expect("opens");
+    let mut client = ServedClient::over(pipe.into_served()).await;
+    let listed = client.result("session/list", json!({})).await;
+    let sessions = listed["sessions"].as_array().expect("sessions");
     assert_eq!(sessions.len(), 1, "{listed}");
     assert_eq!(sessions[0]["sessionId"], "s1");
 }

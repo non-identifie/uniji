@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use tokio::sync::broadcast;
 use uniji_daemon::ipc::{handle_daemon_request, handle_request};
-use uniji_daemon::relay_callers;
 use uniji_daemon::sequence::SequencedEvent;
+use uniji_daemon::session_home;
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{
     Altered, ConfigOptionsStub, harness, relay_daemons, relay_daemons_altered,
@@ -163,6 +163,27 @@ async fn asked_then(
     (result, before)
 }
 
+/// The card `request` raises, refused once read.
+async fn refused_card(
+    state: &Arc<SharedState>,
+    events: &mut broadcast::Receiver<SequencedEvent>,
+    request: DaemonRequest,
+) -> PermissionRequestedNotification {
+    let call = tokio::spawn({
+        let state = Arc::clone(state);
+        async move { handle_daemon_request(request, &state).await }
+    });
+    let ask = asked(events).await;
+    answer(state, &ask.permission_id, "reject").await;
+    let refused = tokio::time::timeout(SOON, call)
+        .await
+        .expect("answers")
+        .expect("runs")
+        .expect_err("refused");
+    assert_eq!(refused.code, error_code::INVALID_REQUEST, "{refused:?}");
+    ask
+}
+
 #[tokio::test]
 async fn a_start_in_a_looser_mode_waits_for_the_person_and_starts_once_allowed() {
     let (state, mut events) = daemon();
@@ -294,18 +315,12 @@ async fn a_message_into_a_session_in_a_mode_the_daemon_does_not_know_waits_for_t
     let unknown = session_in(&state, "house-rules").await;
     let token = bound(&state, &caller);
 
-    let (refused, _) = asked_then(
-        &state,
-        &mut events,
-        &caller,
-        message(token, &unknown),
-        "reject",
-    )
-    .await;
+    let card = refused_card(&state, &mut events, message(token, &unknown)).await;
 
+    assert_eq!(card.session_id, caller, "asked on the caller's card");
     assert_eq!(
-        refused.expect_err("refused").code,
-        error_code::INVALID_REQUEST
+        card.description.as_deref(),
+        Some("The daemon does not know what a session in house-rules mode asks approval for.")
     );
 }
 
@@ -315,18 +330,14 @@ async fn a_message_into_a_looser_session_waits_for_the_person() {
     let caller = session_in(&state, "default").await;
     let loose = session_in(&state, "bypassPermissions").await;
     let token = bound(&state, &caller);
-    let message = || {
-        DaemonRequest::SendSelf(SendSelfRequest {
-            token: token.clone(),
-            session_id: loose.clone(),
-            message: "run it".to_string(),
-        })
-    };
+    let message = || message(token.clone(), &loose);
 
-    let (refused, _) = asked_then(&state, &mut events, &caller, message(), "reject").await;
+    let card = refused_card(&state, &mut events, message()).await;
+    assert_eq!(card.session_id, caller, "asked on the caller's card");
+    assert_eq!(card.title, "Message a session in bypassPermissions mode");
     assert_eq!(
-        refused.expect_err("refused").code,
-        error_code::INVALID_REQUEST
+        card.description.as_deref(),
+        Some("A session in bypassPermissions mode asks for approval less than this session does.")
     );
 
     let (delivered, _) = asked_then(&state, &mut events, &caller, message(), "allow").await;
@@ -456,22 +467,13 @@ async fn a_message_into_a_session_declaring_no_mode_asks_a_strict_caller() {
         .to_string();
     let token = bound(&state, &caller);
 
-    let (refused, _) = asked_then(
-        &state,
-        &mut events,
-        &caller,
-        DaemonRequest::SendSelf(SendSelfRequest {
-            token,
-            session_id: modeless,
-            message: "run it".to_string(),
-        }),
-        "reject",
-    )
-    .await;
+    let card = refused_card(&state, &mut events, message(token, &modeless)).await;
 
+    assert_eq!(card.session_id, caller, "asked on the caller's card");
+    assert_eq!(card.title, "Message a session in its default mode");
     assert_eq!(
-        refused.expect_err("refused").code,
-        error_code::INVALID_REQUEST
+        card.description.as_deref(),
+        Some("A session in its default mode asks for approval less than this session does.")
     );
 }
 
@@ -527,7 +529,7 @@ async fn a_message_into_a_looser_relayed_session_reaches_its_server_only_once_al
     let caller = session_in(&hub.state, "default").await;
     let loose = session_in(&hub.relayed, "bypassPermissions").await;
     let token = bound(&hub.state, &caller);
-    let row = relay_callers::row(&hub.state, &loose)
+    let row = session_home::row(&hub.state, &loose)
         .await
         .expect("listed in time")
         .expect("listed");
@@ -648,7 +650,7 @@ async fn an_allowed_message_goes_to_the_server_whose_mode_was_asked_about() {
     let namesake = session_in(&first, "bypassPermissions").await;
     assert_eq!(namesake, loose, "two servers hold the id");
     tokio::time::timeout(SOON, async {
-        while relay_callers::server_of(&state, &loose)
+        while session_home::server_of(&state, &loose)
             .await
             .expect("listed in time")
             != Some("first".into())

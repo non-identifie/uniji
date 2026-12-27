@@ -55,6 +55,7 @@ const VERBS: &[&str] = &[
     uniji_protocol::daemon::method::SELF_CLOSE,
     method::MARK_READ,
     method::SET_MARK,
+    method::SET_PARENT,
     method::DISMISS_ATTENTION,
     method::DISARM_ARCHIVE,
     method::PUSH_REGISTER,

@@ -82,6 +82,10 @@
             "pendingArchive": "armed",
             "unattended": true,
             "parent": "s0",
+            "origin": {
+              "sessionId": "s0",
+              "kind": "subagent"
+            },
             "subagent": true
           }
         }

@@ -108,6 +108,7 @@ does instead. ACP's own, in `capabilities.session`, are in
 | `sh.uniji/sessionOptions` | `capabilities.session._meta` | A preview takes no agent and no starting values ([session-config-options.md](./session-config-options.md#before-a-session-exists)) |
 | `sh.uniji/worktree` | `capabilities.session._meta` | A `session/new` asking for a worktree is refused `INVALID_PARAMS`, never run in `cwd` |
 | `sh.uniji/mark` | `capabilities.session._meta` | Every session reads `default` |
+| `sh.uniji/parent` | `capabilities.session._meta` | A session stays under the `parent` its server gave it, unless a client keeps another itself |
 | `sh.uniji/attention` | `capabilities.session._meta` | A row's `attention` can be read, and a client offers no way to dismiss it |
 | `sh.uniji/startKey` | `capabilities.session._meta` | A `startKey` is ignored, and a client never repeats a start on its own ([session-setup.md](./session-setup.md#reclaiming-a-start)) |
 | `sh.uniji/page` | `capabilities.session._meta` | An open answers the whole transcript, with no `earlier` |
@@ -142,7 +143,8 @@ A persisting server MUST keep, for every session it restores:
 | Its row: title, agent, `cwd` and `updatedAt` | [session-setup.md](./session-setup.md#setting-a-sessions-title), [session-state.md](./session-state.md#the-row) |
 | A title a person or a generated title set, as outranking what an agent volunteers | [session-setup.md](./session-setup.md#titles-an-agent-volunteers) |
 | `archivedAt`, persisted before an archive or a resume answers | [session-setup.md](./session-setup.md#archiving-a-session) |
-| Its mark | [session-setup.md](./session-setup.md#pinning-or-parking-a-session) |
+| Its mark | [session-setup.md](./session-setup.md#pinning-or-setting-aside-a-session) |
+| Its `parent`, as last moved, and its `origin` | [session-setup.md](./session-setup.md#moving-a-session), [session-state.md](./session-state.md#origin) |
 | A dismissed request, until a person next writes | [session-setup.md](./session-setup.md#dismissing-a-request) |
 | Its transcript, with a turn the restart cut off settled `cancelled` | [prompt-turn.md](./prompt-turn.md#a-turn-a-restart-cut-off) |
 | The last option set it recorded, with its values | [session-config-options.md](./session-config-options.md#across-close-and-restart) |

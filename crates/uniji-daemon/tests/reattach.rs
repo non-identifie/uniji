@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use agent_client_protocol::v1::schema::{ContentChunk, SessionUpdate, UsageUpdate};
 use uniji_daemon::adapter::AdapterRunner;
+use uniji_daemon::finish_notice::FinishNotice;
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::reattach::{Reattached, resume_last_run};
 use uniji_daemon::state::SharedState;
@@ -1450,9 +1451,9 @@ fn a_foreign_host_is_waited_out_then_stopped() {
     });
 }
 
-#[test]
-fn a_parent_is_told_once_its_childs_foreign_host_is_waited_out() {
-    let restart = Restart::gated();
+/// A first daemon leaves a child's turn running for the parent that asked to be told of its end,
+/// then the child's host is replaced by one on host wire version 2.
+fn foreign_under_a_child(restart: &Restart) -> (String, String, String, ForeignHost) {
     let (parent, child, acp) = restart.first_daemon(async |state| {
         let parent = new_session(&state).await;
         let tokens = state.extensions.session_tokens();
@@ -1473,21 +1474,68 @@ fn a_parent_is_told_once_its_childs_foreign_host_is_waited_out() {
     });
     restart.lose_hosts();
     let host = ForeignHost::start(&restart.hosts_dir, "stub", 1, 2, vec![acp.clone()], vec![]);
+    (parent, child, acp, host)
+}
+
+async fn told_of(state: &Arc<SharedState>, parent: &str, child: &str) -> bool {
+    let transcript = Arc::clone(&state.sessions.lock().await[parent].transcript);
+    let entries = transcript.lock().await;
+    entries.iter().any(|entry| {
+        entry.body.is_prompt() && entry.body.text().is_some_and(|text| text.contains(child))
+    })
+}
+
+#[test]
+fn a_parent_is_told_once_its_childs_foreign_host_is_waited_out() {
+    let restart = Restart::gated();
+    let (parent, child, acp, host) = foreign_under_a_child(&restart);
     restart.second_daemon(async |state, _| {
-        let transcript = Arc::clone(&state.sessions.lock().await[&parent].transcript);
-        let told = async || {
-            transcript.lock().await.iter().any(|entry| {
-                entry.body.is_prompt()
-                    && entry.body.text().is_some_and(|text| text.contains(&child))
-            })
-        };
         uniji_daemon::finish_notice::deliver_owed(&state).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!told().await, "told while the child's turn runs");
+        assert!(
+            !told_of(&state, &parent, &child).await,
+            "told while the child's turn runs"
+        );
 
         host.end_turn(&acp);
 
-        until("the parent is told", told).await;
+        until("the parent is told", async || {
+            told_of(&state, &parent, &child).await
+        })
+        .await;
+    });
+}
+
+#[test]
+fn a_waited_out_host_leaves_the_notice_of_a_child_elsewhere_armed() {
+    let restart = Restart::gated();
+    let (drained_parent, drained_child, acp, host) = foreign_under_a_child(&restart);
+    restart.second_daemon(async |state, _| {
+        let parent = new_session(&state).await;
+        let child = new_session(&state).await;
+        let armed = FinishNotice {
+            title: None,
+            hops: 1,
+            how: None,
+            sending: false,
+        };
+        {
+            let mut sessions = state.sessions.lock().await;
+            let entry = sessions.get_mut(&child).expect("listed");
+            entry.parent = Some(parent.clone());
+            entry.finish_notice = Some(armed.clone());
+        }
+
+        host.end_turn(&acp);
+        until("the drained host's child is reported", async || {
+            told_of(&state, &drained_parent, &drained_child).await
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert!(!told_of(&state, &parent, &child).await);
+        let kept = state.sessions.lock().await[&child].finish_notice.clone();
+        assert_eq!(kept, Some(armed));
     });
 }
 

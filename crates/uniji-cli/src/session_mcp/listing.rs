@@ -1,5 +1,6 @@
 //! What the session tools answer from the session list.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use uniji_protocol::session::{SessionInfo, SessionState};
@@ -31,11 +32,52 @@ pub(super) fn listing(
                 "title": session.title,
                 "cwd": session.cwd,
                 "parent": session.uniji.parent,
+                "origin": session.uniji.origin,
             })
         })
         .collect();
     serde_json::to_string(&serde_json::json!({"sessions": rows, "left_out": left_out}))
         .map_err(|error| error.to_string())
+}
+
+/// The details of the session `id` names, or of `caller` without one.
+pub(super) fn details(
+    sessions: &[SessionInfo],
+    id: Option<&str>,
+    caller: Option<&str>,
+) -> Result<String, String> {
+    let id = id
+        .or(caller)
+        .ok_or("this call names no session of its own: give an id from list_sessions")?;
+    let session = sessions
+        .iter()
+        .find(|session| session.id == id)
+        .ok_or_else(|| format!("no session {id}: list_sessions shows the ids there are"))?;
+    let uniji = &session.uniji;
+    let settings: Option<BTreeMap<_, _>> = uniji.settings.as_ref().map(|settings| {
+        settings
+            .iter()
+            .map(|setting| (setting.config_id.to_string(), &setting.value))
+            .collect()
+    });
+    serde_json::to_string(&serde_json::json!({
+        "id": session.id,
+        "agent": uniji.adapter,
+        "title": session.title,
+        "state": crate::session::state_of(session),
+        "last_error": uniji.last_error,
+        "needs_user": uniji.needs_user,
+        "archived": crate::session::is_archived(session),
+        "cwd": session.cwd,
+        "settings": settings,
+        "usage": uniji.usage,
+        "checkout": uniji.checkout,
+        "parent": uniji.parent,
+        "origin": uniji.origin,
+        "background": uniji.background,
+        "background_paused": uniji.background_paused,
+    }))
+    .map_err(|error| error.to_string())
 }
 
 /// What a started session reads as. A failed listing only loses its directory: the session
@@ -54,6 +96,8 @@ pub(super) fn started_in(id: &str, listed: Result<Vec<SessionInfo>, String>) -> 
 
 #[cfg(test)]
 mod tests {
+    use uniji_protocol::session::SessionOrigin;
+
     use super::*;
 
     fn ids(answer: &serde_json::Value) -> Vec<&str> {
@@ -123,6 +167,7 @@ mod tests {
                 session.title = "t".repeat(80);
                 session.cwd = Some(format!("/{}", "d".repeat(119)).into());
                 session.uniji.parent = Some(session.id.clone());
+                session.uniji.origin = Some(SessionOrigin::subagent(session.id.clone()));
                 session
             })
             .collect();
@@ -157,6 +202,66 @@ mod tests {
     fn a_relative_cwd_is_refused() {
         let refused = listing(asleep(1), Some(Path::new("src/uniji"))).expect_err("refused");
         assert!(refused.contains("absolute"), "{refused}");
+    }
+
+    fn details_of(session: SessionInfo) -> serde_json::Value {
+        let id = session.id.clone();
+        serde_json::from_str(&details(&[session], Some(&id), None).expect("answers"))
+            .expect("a JSON object")
+    }
+
+    #[test]
+    fn details_answer_what_the_row_holds() {
+        let session: SessionInfo = serde_json::from_value(serde_json::json!({
+            "sessionId": "s", "title": "Review the parser", "cwd": "/src/uniji",
+            "_meta": {"sh.uniji/session": {
+                "agent": "claude-acp", "createdAt": 0, "state": "idle",
+                "capabilities": {}, "promptCapabilities": {},
+                "lastError": "out of quota", "needsUser": "Ready to merge",
+                "settings": [
+                    {"configId": "model", "name": "Model", "category": "model", "value": "Opus"},
+                    {"configId": "ultracode", "name": "Ultracode", "value": false},
+                ],
+                "usage": {"used": 10, "size": 200, "measuredAt": 5},
+                "checkout": {"isGit": true, "repo": "uniji", "branch": "main"},
+                "parent": "p", "origin": {"sessionId": "o", "kind": "started"},
+                "background": 2, "backgroundPaused": 1,
+            }},
+        }))
+        .expect("a row");
+
+        assert_eq!(
+            details_of(session),
+            serde_json::json!({
+                "id": "s", "agent": "claude-acp", "title": "Review the parser", "state": "idle",
+                "last_error": "out of quota", "needs_user": "Ready to merge", "archived": false,
+                "cwd": "/src/uniji",
+                "settings": {"model": "Opus", "ultracode": false},
+                "usage": {"used": 10, "size": 200, "measuredAt": 5},
+                "checkout": {"isGit": true, "repo": "uniji", "branch": "main"},
+                "parent": "p", "origin": {"sessionId": "o", "kind": "started"},
+                "background": 2, "background_paused": 1,
+            })
+        );
+    }
+
+    #[test]
+    fn details_a_server_does_not_know_are_null() {
+        let answer = details_of(info("s", "idle", 0));
+
+        for unknown in ["last_error", "settings", "usage", "checkout", "background"] {
+            assert_eq!(
+                answer.get(unknown),
+                Some(&serde_json::Value::Null),
+                "{unknown}"
+            );
+        }
+    }
+
+    #[test]
+    fn details_without_an_id_or_a_caller_ask_for_one() {
+        let refused = details(&asleep(1), None, None).expect_err("refused");
+        assert!(refused.contains("list_sessions"), "{refused}");
     }
 
     #[test]

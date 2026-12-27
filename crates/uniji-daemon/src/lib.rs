@@ -98,6 +98,8 @@ pub mod push;
 pub mod reattach;
 mod redact;
 pub mod relay_callers;
+mod relayed_archive;
+mod relayed_attention;
 pub mod restart;
 pub mod restore;
 pub(crate) mod resume_replay;
@@ -107,6 +109,7 @@ pub(crate) mod rewind;
 pub(crate) mod rewind_fixture;
 pub mod sequence;
 pub mod session_file;
+pub mod session_home;
 pub(crate) mod session_mentions;
 pub mod session_meta;
 pub mod session_token;
@@ -344,7 +347,7 @@ pub async fn run(
 
     state.extensions.started(&socket_path).await;
     // After the listeners: binding a parent hands its agent their addresses.
-    finish_notice::deliver_owed(&state).await;
+    deliver_owed(&state).await;
 
     let served = opentunnel::serve_all(
         Listeners {
@@ -362,6 +365,12 @@ pub async fn run(
     served
 }
 
+/// Sends what the previous daemon stopped before sending.
+async fn deliver_owed(state: &Arc<SharedState>) {
+    finish_notice::deliver_owed(state).await;
+    extension::deliver_owed(state).await;
+}
+
 fn follow_devices(state: &SharedState, file: &std::path::Path) {
     match uniji_server::devices::DeviceStore::open(file) {
         Ok(devices) => state.push.follow_devices(devices),
@@ -374,6 +383,7 @@ fn start_watchers(state: &Arc<SharedState>) {
     session_file::held::watch(state);
     state.push.start();
     push::follow_relays(state);
+    relayed_attention::follow(state);
     restart::guard(state);
     worktree_removal::watch(state);
     tokio::spawn(shim::warn_of_unhooked(state.clone()));

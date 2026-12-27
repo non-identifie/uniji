@@ -808,6 +808,7 @@ mod tests {
             protocol::REWIND,
             protocol::SESSION_REWIND,
             protocol::SET_MARK,
+            protocol::SET_PARENT,
             protocol::TERMINAL_CANCEL,
             protocol::TOOL_CALL_CANCEL,
             protocol::UNARCHIVE,

@@ -156,6 +156,37 @@ pub(crate) async fn generate_title(
         .map_err(|error| RpcError::internal_error(error.to_string()))?
 }
 
+/// `[sessions] auto-title`: has a title generated for a session that has only its first prompt
+/// line or its agent's own title, one at a time. A failure is logged, and the next turn's end
+/// tries again.
+pub(crate) async fn title_automatically(state: &Arc<SharedState>, session_id: &SessionId) {
+    if !state.extensions.auto_titles() || state.is_side_chat(session_id) {
+        return;
+    }
+    {
+        let mut sessions = state.sessions.lock().await;
+        let starts = sessions.get_mut(session_id).is_some_and(|entry| {
+            !matches!(
+                entry.label_origin,
+                LabelOrigin::Generated | LabelOrigin::Renamed
+            ) && entry.title_requests.start_automatic()
+        });
+        if !starts {
+            return;
+        }
+    }
+    let (state, session_id) = (Arc::clone(state), session_id.clone());
+    tokio::spawn(async move {
+        let request = GenerateTitleRequest::new(session_id.clone()).generated();
+        if let Err(error) = generate_title(request, &state).await {
+            tracing::warn!(%session_id, ?error, "the session was not titled automatically");
+        }
+        if let Some(entry) = state.sessions.lock().await.get_mut(&session_id) {
+            entry.title_requests.automatic_ended();
+        }
+    });
+}
+
 async fn from_own_agent(
     state: &Arc<SharedState>,
     session_id: &SessionId,

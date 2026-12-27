@@ -363,8 +363,8 @@ pub(crate) fn sessions() -> Vec<MergedSession> {
             &json!({"mark": "pinned", "updatedAt": ago(5)}),
         ),
         session(
-            "Parked idea",
-            &json!({"mark": "parked", "updatedAt": ago(15 * 24 * 60)}),
+            "Set aside idea",
+            &json!({"mark": "set_aside", "updatedAt": ago(15 * 24 * 60)}),
         ),
         session(
             "Old spike",
@@ -428,7 +428,7 @@ fn listed(width: u16, selected: usize) -> Vec<String> {
             "3h",
         ),
         ("○ Site screenshots", "uniji · asleep", "1d"),
-        ("● Parked idea", "uniji · idle", "2w"),
+        ("● Set aside idea", "uniji · idle", "2w"),
     ];
     let drawn = |at: usize| {
         let (left, words, age) = rows[at];
@@ -442,7 +442,7 @@ fn listed(width: u16, selected: usize) -> Vec<String> {
         (" Working 1", vec![2]),
         (" Unread 1", vec![3]),
         (" Idle 2", vec![4, 5]),
-        (" Parked 1", vec![6]),
+        (" Set Aside 1", vec![6]),
     ] {
         lines.push(header.to_string());
         for at in at {

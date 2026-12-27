@@ -16,6 +16,7 @@ mod list;
 mod media;
 mod new_session;
 mod prompt_key;
+mod protocol;
 mod read_state;
 mod session_config;
 mod turns;

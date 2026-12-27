@@ -189,7 +189,7 @@ async fn three_conflicts_fail_and_keep_the_mark() {
 }
 
 #[tokio::test]
-async fn parking_is_refused() {
+async fn setting_aside_is_refused() {
     let (fake, hub) = connected().await;
     listed(&hub).await;
     fake.session_row(seeded());
@@ -197,10 +197,10 @@ async fn parking_is_refused() {
     let refused = hub
         .set_mark(SetMarkRequest {
             session_id: session(),
-            mark: SessionMark::Parked,
+            mark: SessionMark::SetAside,
         })
         .await
-        .expect_err("Hermes holds no parked state");
+        .expect_err("Hermes holds no set-aside state");
 
     assert_eq!(
         refused.code,

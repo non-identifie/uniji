@@ -167,11 +167,68 @@ fn met(ours: &mut Value, theirs: &Value) -> bool {
 mod tests {
     use super::*;
 
+    /// Answered by the hub from every server: left off a relayed server's entry, and met.
+    const THE_HUBS: &[&str] = &[key::AGENT_LIST, key::SUBSCRIPTIONS];
+
+    /// The keys that are no member of `capabilities._meta`.
+    const NO_CAPABILITY: &[&str] = &[
+        key::INITIALIZE,
+        key::SEQ,
+        key::ENTRY,
+        key::USAGE,
+        key::WORKTREE,
+        key::START_KEY,
+        key::PAGE,
+        key::MARK,
+        key::PARENT,
+        key::ATTENTION,
+        key::PENDING_ARCHIVE,
+        key::SESSION_OPTIONS,
+        key::SESSION,
+        key::SESSION_NEW,
+        key::SESSION_FORK,
+        key::SESSION_REWIND,
+        key::SESSION_LIST,
+        key::SESSION_SET_TITLE,
+        key::SESSION_SET_CONFIG_OPTION,
+        key::SESSION_ARCHIVE,
+        key::ARCHIVE_FORCE,
+        key::GENERATE_TITLE,
+        key::TOOL_CALL,
+        key::PROMPT,
+        key::MESSAGE,
+        key::RESOURCE,
+        key::LOCATION,
+        key::DIFF_CHANGE,
+        key::FORM,
+        key::PROPERTY,
+        key::ENUM_OPTION,
+        key::CHOICE,
+        key::OPTION,
+        key::MEDIA,
+        key::PERMISSION,
+        key::ELICITATION,
+    ];
+
+    #[test]
+    fn every_capability_key_is_routed_the_cores_or_the_hubs() {
+        for name in key::ALL {
+            let sorted = [ROUTED, THE_CORES, THE_HUBS]
+                .iter()
+                .any(|sort| sort.contains(name));
+            assert_ne!(
+                sorted,
+                NO_CAPABILITY.contains(name),
+                "{name}: a capability is routed, the core's or the hub's, and nothing else is"
+            );
+        }
+    }
+
     fn core() -> Value {
         json!({
             "loadSession": true,
             "session": {"delete": {}, "fork": {},
-                "_meta": {"sh.uniji/mark": {"marks": ["pinned", "parked"]}}},
+                "_meta": {"sh.uniji/mark": {"marks": ["pinned", "set_aside"]}}},
             "_meta": {
                 "sh.uniji/agents": [{"name": "claude", "command": "c"}],
                 "sh.uniji/home": "/core",

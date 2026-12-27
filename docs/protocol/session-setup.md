@@ -29,7 +29,8 @@ archived session back; deleting removes it for good. An archived session has
 | `session/resume` | [Resuming a session](#resuming-a-session) | [`session/resume`](https://agentclientprotocol.com/protocol/v2/session-setup#resuming-sessions) |
 | `session/delete` | [Deleting a session](#deleting-a-session) | [`session/delete`](https://agentclientprotocol.com/protocol/v2/session-delete) |
 | `_sh.uniji/session/mark_read` | [Marking a session read](#marking-a-session-read) | none |
-| `_sh.uniji/session/set_mark` | [Pinning or parking a session](#pinning-or-parking-a-session) | none |
+| `_sh.uniji/session/set_mark` | [Pinning or setting aside a session](#pinning-or-setting-aside-a-session) | none |
+| `_sh.uniji/session/set_parent` | [Moving a session](#moving-a-session) | none |
 | `_sh.uniji/session/dismiss_attention` | [Dismissing a request](#dismissing-a-request) | none |
 | `_sh.uniji/session/disarm_archive` | [Keeping an armed session](#keeping-an-armed-session) | none |
 
@@ -46,7 +47,7 @@ on `session/resume` ([departure D1](./departures.md#d1)). `mcpServers` and
 `additionalDirectories` are passed to the agents that take them, or refused
 ([MCP servers and directories](#mcp-servers-and-directories)). `_sh.uniji/session/open`,
 `_sh.uniji/session/page`, `_sh.uniji/session/mark_read`, `_sh.uniji/session/set_mark`,
-`_sh.uniji/session/dismiss_attention` and `_sh.uniji/session/disarm_archive` are Uniji's own.
+`_sh.uniji/session/set_parent`, `_sh.uniji/session/dismiss_attention` and `_sh.uniji/session/disarm_archive` are Uniji's own.
 
 An acknowledgement result is the empty object `{}`, never `null`, so that it can
 gain fields without changing its JSON type.
@@ -244,7 +245,8 @@ ACP's members sit at the root of `params`. Uniji's sit in one object under
 - **`startKey`** names this start, so that asking again cannot make a second
   session ([Reclaiming a start](#reclaiming-a-start)).
 - **`parent`** is the id of the session whose agent asks for this one, and
-  becomes the row's `parent` ([session-state.md](./session-state.md#parent)).
+  becomes the row's `parent` and its `origin`, of kind `started`
+  ([session-state.md](./session-state.md#origin)).
   A server that keeps parents MUST refuse an id it does not hold with
   `INVALID_PARAMS`, and create no session. A server that does not keep them
   ignores it.
@@ -281,7 +283,7 @@ The result carries:
 - **`sessionId`**: the new session's id.
 - **`configOptions`**: the options the agent declared for this session, in
   the agent's own vocabulary ([session-config-options.md](./session-config-options.md)).
-  Omitted when the agent declared none, which is an ordinary session. A client
+  Absent when the agent declared none, which is an ordinary session. A client
   MUST read an absent `configOptions` as empty.
 - **`availableCommands`**: the agent's slash commands, ACP's
   `AvailableCommand`s, omitted when it declared none. Each is tagged
@@ -848,8 +850,10 @@ is cut to 80 with an ellipsis as the last. A volunteered title replaces it, and
 a title set through `session/set_title` replaces either and is never replaced
 by it. A prompt with no text, or one a hook sent, leaves the minted title in place. Beyond this
 line, a server MUST NOT derive a title from a session's prompts, transcript or
-directory unless [asked to](#asking-for-a-title). Any other automatic titling is a
-caller's, through `session/set_title`.
+directory unless [asked to](#asking-for-a-title), by a request or by the configuration of the
+person it serves. A title the configuration asks for is
+[a generated one](#a-generated-title). Any other automatic titling is a caller's, through
+`session/set_title`.
 
 ## Closing a session
 
@@ -994,7 +998,9 @@ archive waits for the running turn to end.
   offers to retry with `force`.
 - **`continue`** sends the guard's `reason` to the session's agent as a turn, framed as the
   person's archive waiting on a check, and answers `checking: true`: the session is not
-  archived, and the agent archives it once it has checked.
+  archived, and the agent archives it once it has checked. While the session's
+  [`pendingArchive`](./session-state.md#pending-archive) is `checking` or `armed`, a repeated
+  request answers the same, and MUST NOT send a second turn or disarm the session.
 - **`force: true`** skips every guard. It never skips what removing the session's
   worktree protects.
 - With a guard declared and a turn running, an allowed archive arms rather than
@@ -1184,7 +1190,7 @@ set, and when `unreadSince` appears on a transcript already visible while the
 app is in front. It SHOULD NOT send it from a list row or a preview: neither
 shows the turn end.
 
-## Pinning or parking a session
+## Pinning or setting aside a session
 
 ```json
 {"jsonrpc": "2.0", "id": 11, "method": "_sh.uniji/session/set_mark",
@@ -1198,11 +1204,11 @@ shows the turn end.
 | `_sh.uniji/session/set_mark` | In | Type | Default | Limit |
 | --- | --- | --- | --- | --- |
 | `sessionId` | params | string | required | |
-| `mark` | params | `"pinned"`, `"parked"`, `"default"` | required | a mark `sh.uniji/mark` lists, or `default` |
+| `mark` | params | `"pinned"`, `"set_aside"`, `"default"` | required | a mark `sh.uniji/mark` lists, or `default` |
 | (none) | result | `{}` | | |
 
 `_sh.uniji/session/set_mark` sets where a person keeps a session in the list:
-`pinned`, `parked`, or `default` to clear either. It sets the row's
+`pinned`, `set_aside`, or `default` to clear either. It sets the row's
 `mark` ([session-state.md](./session-state.md#mark)) for every client,
 since the mark is held by the server rather than by any one client.
 
@@ -1210,7 +1216,7 @@ A server serves it when `capabilities.session._meta["sh.uniji/mark"]` lists a
 mark ([initialization.md](./initialization.md#capabilities)). One that lists
 none MUST refuse it with `METHOD_NOT_FOUND`. One that lists only one MUST
 refuse the other's mark with `INVALID_PARAMS`, and `default` is served
-whenever it lists any. A client MUST NOT offer a pin or a park on a server
+whenever it lists any. A client MUST NOT offer to pin or to set aside on a server
 that does not list it.
 
 A server that serves it:
@@ -1225,6 +1231,51 @@ A server that serves it:
 - MUST refuse a `mark` it does not know with `INVALID_PARAMS`, rather than
   read it as `default`.
 - MUST refuse an unknown `sessionId` with `RESOURCE_NOT_FOUND`.
+
+## Moving a session
+
+```json
+{"jsonrpc": "2.0", "id": 12, "method": "_sh.uniji/session/set_parent",
+ "params": {"sessionId": "sess_123", "parent": "sess_456"}}
+```
+
+```json
+{"jsonrpc": "2.0", "id": 12, "result": {}}
+```
+
+| `_sh.uniji/session/set_parent` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | |
+| `parent` | params | string or null | required | a session the server lists, or `null` for the top level |
+| (none) | result | `{}` | | |
+
+`_sh.uniji/session/set_parent` puts a session under another one in the list, or at the top
+level. It sets the row's `parent` ([session-state.md](./session-state.md#parent)) for every
+client. The sessions under the one moved keep their own `parent`, so they move with it. Its
+`origin` does not change.
+
+A server serves it when `capabilities.session._meta` carries `sh.uniji/parent`
+([initialization.md](./initialization.md#capabilities)), and MUST otherwise refuse it with
+`METHOD_NOT_FOUND`.
+
+A server that serves it:
+
+- MUST keep the `parent` across a restart, when it keeps sessions across one.
+- MUST publish an `_sh.uniji/session/changed` carrying the new `parent`, and MUST NOT
+  publish one when the session already has it.
+- MUST refuse with `INVALID_PARAMS`, changing nothing:
+  - a `parent` that is the session itself, or any session under it, at any depth and
+    through an archived one;
+  - a `parent` that is a [sub-agent](./session-state.md#sub-agent), and a `sessionId`
+    that is one;
+  - a `parent` it does not list;
+  - an archived session as either, with the reason `sessionArchived`;
+  - params with no `parent`, which are not read as `null`.
+- MUST refuse an unknown `sessionId` with `RESOURCE_NOT_FOUND`.
+
+A server that relays others lists their sessions, so a session of its own MAY sit under
+one of theirs. The request goes to the server that holds `sessionId`, which refuses a
+`parent` it does not list itself.
 
 ## Dismissing a request
 

@@ -16,7 +16,7 @@ mod call_output;
 mod input;
 mod v1;
 
-pub use call_output::console_block;
+pub use call_output::{append_capped_output, console_block, output_can_grow};
 pub use input::{Chunk, FoldUpdate, ToolCallPatch};
 pub use v1::update_variant;
 
@@ -955,6 +955,30 @@ mod tests {
             handle_update(sink, update.into(), turn).await;
         }
         sink.entries.lock().await.clone()
+    }
+
+    #[tokio::test]
+    async fn an_output_can_grow_while_its_terminal_is_held_and_uncut() {
+        let sink = HeldSink::default();
+        let mut turn = TurnState::default();
+        assert!(!output_can_grow(&sink, "t").await, "no terminal is held");
+
+        open_call_terminal(&sink, "t").await;
+        assert!(output_can_grow(&sink, "t").await);
+        append_capped_output(&sink, &mut turn, "t", &vec![b'x'; 1 << 20]).await;
+        assert!(output_can_grow(&sink, "t").await, "full, with nothing cut");
+        append_capped_output(&sink, &mut turn, "t", b"x").await;
+        assert!(!output_can_grow(&sink, "t").await, "cut");
+
+        let emptied = v2::TerminalUpdate::new("t").output(v2::TerminalOutput::new(String::new()));
+        fold_terminal_update(&sink, &mut turn, emptied).await;
+        assert!(
+            output_can_grow(&sink, "t").await,
+            "emptied to be read again"
+        );
+
+        sink.entries.lock().await.clear();
+        assert!(!output_can_grow(&sink, "t").await, "dropped by a rewind");
     }
 
     async fn folded(updates: Vec<SessionUpdate>) -> Vec<TranscriptEntry> {

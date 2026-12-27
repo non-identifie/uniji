@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use uniji_client::merge::BackendId;
 use uniji_protocol::RpcError;
 use uniji_protocol::daemon::{AskModeRequest, AskModeResponse};
 use uniji_protocol::mode_risk::{ModeRisk, current_mode};
@@ -16,7 +15,7 @@ use uniji_protocol::session_options::{
 
 use super::dispatch::encode_result;
 use crate::archive_tool::token_session;
-use crate::relay_callers;
+use crate::session_home::{self, Home};
 use crate::state::SharedState;
 
 /// The ids backends give the option holding the mode.
@@ -85,36 +84,20 @@ async fn held_mode(
     Some(ranked(&sessions.get(session_id)?.config.presented(), rank))
 }
 
-/// Where a message goes, and the mode it finds there.
-pub(super) struct Recipient {
-    /// `None` for a session of the daemon's own, or one nobody lists.
-    pub(super) server: Option<BackendId>,
-    /// `None` for a session nobody lists.
-    pub(super) mode: Option<(ModeRisk, String)>,
-}
-
-/// Two servers can list one id, so the message goes to the server named here, never to one
-/// looked up again once the mode is allowed.
-pub(super) async fn recipient(
+/// The mode a message to `session_id` finds at `home`, `None` for a session nobody lists.
+pub(super) async fn recipient_mode(
     state: &SharedState,
     session_id: &SessionId,
-) -> Result<Recipient, RpcError> {
-    let held = held_mode(state, session_id, ModeRisk::of_target).await;
-    if held.is_some() {
-        return Ok(Recipient {
-            server: None,
-            mode: held,
-        });
-    }
-    let server = relay_callers::server_of(state, session_id).await?;
-    let mode = match &server {
-        Some(server) => Some(ranked(
-            &relay_callers::config_options(state, server, session_id).await?,
+    home: &Home,
+) -> Result<Option<(ModeRisk, String)>, RpcError> {
+    Ok(match home {
+        Home::Own { .. } => held_mode(state, session_id, ModeRisk::of_target).await,
+        Home::Relayed(server, _) => Some(ranked(
+            &session_home::config_options(state, server, session_id).await?,
             ModeRisk::of_target,
         )),
-        None => None,
-    };
-    Ok(Recipient { server, mode })
+        Home::Unlisted => None,
+    })
 }
 
 /// A mode asking less than the caller's, or one the daemon does not know, is put to the person
@@ -134,9 +117,9 @@ pub(super) async fn allow_mode(
     }
     let title = what(&mode);
     let description = if risk > ModeRisk::Asks && ModeRisk::listed(&mode).is_none() {
-        format!("The daemon does not know what the {mode} mode asks approval for.")
+        format!("The daemon does not know what a session in {mode} mode asks approval for.")
     } else {
-        format!("The {mode} mode asks for approval less than this session's own mode does.")
+        format!("A session in {mode} mode asks for approval less than this session does.")
     };
     if crate::acp::ask_person(state, caller.clone(), title.clone(), description).await {
         Ok(())

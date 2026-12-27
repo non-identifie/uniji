@@ -153,6 +153,18 @@ impl Restart {
         command
     }
 
+    /// Where the job's daemon logs, as the Homebrew formula and `uniji-service` set it.
+    fn log(&self) -> String {
+        if self.program == Path::new("brew") {
+            return "$(brew --prefix)/var/log/uniji.log".to_owned();
+        }
+        let slug = self.instance.as_ref().map(|slug| format!("-{slug}"));
+        format!(
+            "~/.local/state/uniji{}/daemon.log",
+            slug.unwrap_or_default()
+        )
+    }
+
     fn shown(&self) -> String {
         let program = self.program.file_name().unwrap_or_default();
         let command = format!("{} {}", program.to_string_lossy(), self.args.join(" "));
@@ -296,6 +308,8 @@ struct Request<'a> {
     config_file: &'a Path,
     config: &'a UserConfig,
     address_file: &'a Path,
+    /// The log of a daemon that no job supervises.
+    daemon_log: &'a Path,
 }
 
 /// The address to print a code for, or `None` when the person declined the tunnel.
@@ -324,6 +338,7 @@ fn find(
         config_file: &config_file,
         config: &config,
         address_file: &instance.opentunnel_address_file(),
+        daemon_log: &instance.daemon_log(),
     };
     route(request, &ThisMachine { instance }, err)
 }
@@ -344,7 +359,10 @@ fn route(
         .map_or(DEFAULT_PORT, |address| address.port());
     let on = request.config.opentunnel.on && request.has_client;
     if on && !request.tunnel {
-        let address = crate::pair::tunnel_address(request.address_file)?;
+        let address = match crate::pair::written_tunnel_address(request.address_file)? {
+            Some(address) => address,
+            None => wait_for_tunnel(machine, request.daemon_log, err)?,
+        };
         if let Some(Served::Tailnet(private)) =
             machine.serve_status().map(|status| served(&status, port))
         {
@@ -390,7 +408,15 @@ fn route(
             return Ok(None);
         }
     }
-    turn_on(on, request.config_file, request.address_file, machine, err).map(Some)
+    turn_on(
+        on,
+        request.config_file,
+        request.address_file,
+        request.daemon_log,
+        machine,
+        err,
+    )
+    .map(Some)
 }
 
 fn agreed(answers: &mut dyn BufRead, err: &mut impl Write) -> Result<bool> {
@@ -408,6 +434,7 @@ fn turn_on(
     already: bool,
     config_file: &Path,
     address_file: &Path,
+    daemon_log: &Path,
     machine: &impl Machine,
     err: &mut impl Write,
 ) -> Result<String> {
@@ -423,15 +450,28 @@ fn turn_on(
         forget(address_file)?;
         machine.restart(&restart)?;
     }
+    wait_for_tunnel(machine, daemon_log, err)
+}
+
+fn wait_for_tunnel(
+    machine: &impl Machine,
+    daemon_log: &Path,
+    err: &mut impl Write,
+) -> Result<String> {
     writeln!(
         err,
         "waiting for the tunnel; the first time takes about 20 seconds"
     )?;
     machine.await_tunnel()?.ok_or_else(|| {
+        let log = machine
+            .supervisor()
+            .map_or_else(|| daemon_log.display().to_string(), |job| job.log());
         Failure::error(
             ExitKind::TimedOut,
-            "the tunnel is not up after 60 seconds. A running daemon keeps trying, and its log \
-             says why; run `uniji pair` again later",
+            format!(
+                "the tunnel is not up after 60 seconds. A running daemon keeps trying, and its \
+                 log, {log}, says why; run `uniji pair` again later"
+            ),
         )
     })
 }
@@ -578,6 +618,26 @@ mod tests {
     }
 
     #[test]
+    fn each_supervisor_logs_where_its_job_says() {
+        let brew = "$(brew --prefix)/var/log/uniji.log";
+        for (job, log) in [
+            ("sh.brew.uniji.plist", brew),
+            ("homebrew.uniji.service", brew),
+            ("sh.uniji.daemon.plist", "~/.local/state/uniji/daemon.log"),
+            (
+                "sh.uniji.lab.daemon.service",
+                "~/.local/state/uniji-lab/daemon.log",
+            ),
+        ] {
+            assert_eq!(
+                Restart::of(Path::new(job), PathBuf::new).log(),
+                log,
+                "{job}"
+            );
+        }
+    }
+
+    #[test]
     fn each_supervisor_is_restarted_its_own_way() {
         let service = || PathBuf::from("/opt/bin/uniji-service");
         for (job, shown) in [
@@ -643,6 +703,7 @@ mod tests {
             false,
             &config_file,
             &stale,
+            &dir.path().join("daemon.log"),
             &Leftover(&stale),
             &mut Vec::new(),
         )
@@ -765,6 +826,7 @@ mod tests {
                 config_file: &config_file,
                 config: &config,
                 address_file: &address_file,
+                daemon_log: &dir.path().join("daemon.log"),
             },
             machine,
             &mut err,
@@ -827,6 +889,56 @@ mod tests {
             ran.err.contains("uniji pair wss://desk.tail.ts.net"),
             "{}",
             ran.err
+        );
+    }
+
+    #[test]
+    fn a_tunnel_that_is_on_and_not_up_yet_is_waited_for() {
+        let machine = Fake {
+            tunnel: Some("wss://abc.opentunnel.xyz".into()),
+            ..Fake::default()
+        };
+        let case = Case {
+            config: "[opentunnel]\non = true\n",
+            ..UNASKED
+        };
+        let ran = run(&case, &machine);
+        assert_eq!(
+            ran.result.expect("finds").as_deref(),
+            Some("wss://abc.opentunnel.xyz")
+        );
+        assert!(machine.restarts.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_tunnel_that_is_on_and_stays_down_names_the_daemons_log() {
+        let case = Case {
+            config: "[opentunnel]\non = true\n",
+            ..UNASKED
+        };
+        let ran = run(&case, &Fake::default());
+        assert_eq!(code(&ran), 8);
+        let refused = ran.result.expect_err("timed out").to_string();
+        assert!(refused.contains("daemon.log"), "{refused}");
+        assert!(!refused.contains("opentunnel.on"), "{refused}");
+    }
+
+    #[test]
+    fn a_supervised_tunnel_that_stays_down_names_the_supervisors_log() {
+        let machine = Fake {
+            supervised: true,
+            ..Fake::default()
+        };
+        let case = Case {
+            config: "[opentunnel]\non = true\n",
+            ..UNASKED
+        };
+        let refused = run(&case, &machine).result.expect_err("timed out");
+        assert!(
+            refused
+                .to_string()
+                .contains("$(brew --prefix)/var/log/uniji.log"),
+            "{refused}"
         );
     }
 
@@ -951,6 +1063,19 @@ mod tests {
             ..UNASKED
         };
         assert_eq!(code(&run(&case, &machine)), 8);
+    }
+
+    #[test]
+    fn the_tunnels_address_is_read_without_its_line_ending() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("address");
+        std::fs::write(&file, "wss://abc.opentunnel.xyz\n").expect("writes");
+        assert_eq!(
+            crate::pair::written_tunnel_address(&file)
+                .expect("reads")
+                .as_deref(),
+            Some("wss://abc.opentunnel.xyz")
+        );
     }
 
     #[test]

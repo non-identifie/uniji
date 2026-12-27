@@ -2,7 +2,9 @@
 //! tools that act on the session itself, speaking MCP to the agent on stdio and
 //! uniji-protocol to the daemon.
 
+mod args;
 mod listing;
+mod reply;
 mod wording;
 
 use std::path::{Path, PathBuf};
@@ -13,8 +15,7 @@ use anyhow::{Context, Result};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig};
-use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
-use serde::Deserialize;
+use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use uniji_protocol::daemon::{
     ArchiveSelfOutcome, ArchiveSelfRequest, ArchiveSelfResponse, AskModeRequest, AttachSelfRequest,
     AttachSelfResponse, CloseSelfRequest, DaemonRequest, ForkSelfRequest, ListSelfRequest,
@@ -34,10 +35,15 @@ use crate::daemon_link::{Link, Refusal, SOCKET_ENV, answered};
 use crate::exit::{ExitKind, exit_kind};
 use crate::session::{Preview, Until};
 use crate::tool_schema::slimmed;
-use listing::{listing, started_in};
+use args::{
+    ArchiveArgs, AttachArgs, CloseArgs, ForkArgs, GetArgs, ListArgs, ReadReplyArgs, RenameArgs,
+    RequestAttentionArgs, SendArgs, StartArgs, UntilArg, WaitArgs,
+};
+use listing::{details, listing, started_in};
+use reply::{last_reply, turns_answer};
 use wording::{
-    ARCHIVE, ATTACH, ATTENTION_REQUESTED, CLOSE, FORK, LIST, NOTICE_COMING, READ_REPLY, RENAME,
-    REQUEST_ATTENTION, SEND, SESSION_INSTRUCTIONS, START, WAIT,
+    ARCHIVE, ATTACH, ATTENTION_REQUESTED, CLOSE, FORK, GET, LIST, NOTICE_COMING, READ_REPLY,
+    RENAME, REQUEST_ATTENTION, SEND, SESSION_INSTRUCTIONS, START, WAIT,
 };
 
 /// Below the tool-call limit of the clients that set one shortest.
@@ -75,124 +81,6 @@ pub(crate) async fn run(environment: Environment) -> Result<()> {
         .waiting()
         .await?;
     Ok(())
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub(crate) struct RenameArgs {
-    /// At most 200 characters.
-    pub(crate) title: Option<String>,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub(crate) struct ForkArgs {
-    /// A few words naming the fork's thread, at most 200 characters.
-    pub(crate) title: Option<String>,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub(crate) struct ArchiveArgs {
-    /// Another session's, from `list_sessions`: archived at once, its running turn stopped.
-    pub(crate) id: Option<String>,
-    /// What you checked.
-    pub(crate) note: Option<String>,
-    /// Skips the checks, only when the person dismissed them.
-    pub(crate) force: Option<bool>,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub(crate) struct ListArgs {
-    /// Include archived sessions.
-    pub(crate) archived: Option<bool>,
-    /// Absolute; only sessions there.
-    pub(crate) cwd: Option<PathBuf>,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub(crate) struct CloseArgs {
-    /// From `list_sessions`.
-    pub(crate) id: String,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub(crate) struct AttachArgs {
-    /// Absolute, ~/, or relative to this session's directory, inside a directory the daemon
-    /// reads; at most 32 MiB.
-    pub(crate) path: String,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub(crate) struct SendArgs {
-    /// From `list_sessions`.
-    pub(crate) id: String,
-    pub(crate) message: String,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub(crate) struct StartArgs {
-    /// A name `list_sessions` shows; absent is the default.
-    pub(crate) agent: Option<String>,
-    /// Absolute; absent is this session's.
-    pub(crate) cwd: Option<String>,
-    /// Run in a new worktree of that repository.
-    pub(crate) worktree: Option<bool>,
-    /// A few words.
-    pub(crate) title: Option<String>,
-    /// Its first message, sent without waiting for the turn.
-    pub(crate) prompt: Option<String>,
-    /// A value or name the agent offers, as for effort and mode.
-    pub(crate) model: Option<String>,
-    pub(crate) effort: Option<String>,
-    /// The approval and sandboxing preset, such as read-only.
-    pub(crate) mode: Option<String>,
-    /// For automation nobody watches: listed apart, and reaches the person only when it needs
-    /// them.
-    pub(crate) unattended: Option<bool>,
-    /// Message this session when that turn ends: no need to wait.
-    pub(crate) notify_on_finish: Option<bool>,
-    /// Experimental: start it then, with no parent: `+2h`, `tomorrow 07:00` or RFC 3339.
-    /// Needs a prompt.
-    pub(crate) at: Option<String>,
-}
-
-impl StartArgs {
-    fn asked(&self) -> crate::session::Asked<'_> {
-        crate::session::Asked {
-            model: self.model.as_deref(),
-            effort: self.effort.as_deref(),
-            mode: self.mode.as_deref(),
-        }
-    }
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-#[schemars(inline)]
-pub(crate) enum UntilArg {
-    Idle,
-    #[serde(rename = "requires_action")]
-    RequiresAction,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub(crate) struct WaitArgs {
-    /// From `list_sessions`.
-    pub(crate) id: String,
-    /// Default idle, the turn's end; `requires_action` also stops once it needs the person.
-    pub(crate) until: Option<UntilArg>,
-    /// Seconds, default 50; clients cut off a longer tool call at their own limit.
-    pub(crate) timeout: Option<u64>,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub(crate) struct ReadReplyArgs {
-    /// From `list_sessions`.
-    pub(crate) id: String,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub(crate) struct RequestAttentionArgs {
-    /// One line, at most 200 characters, leading with what the person would act on.
-    pub(crate) reason: String,
 }
 
 /// Reads one variable of the process's environment.
@@ -578,16 +466,13 @@ impl SessionServer {
         if let Err(refused) = self.other_session(&args.id).await {
             return answered(Err(refused));
         }
-        let (mut out, mut note) = (Vec::new(), Vec::new());
-        let read = crate::session::tail(&self.socket, &args.id, false, &mut out, &mut note).await;
-        answered(read.map_err(|error| format!("{error:#}")).map(|()| {
-            let reply = String::from_utf8_lossy(&out).trim_end().to_string();
-            let note = String::from_utf8_lossy(&note);
-            match note.trim() {
-                "" => reply,
-                note => format!("({note})\n\n{reply}"),
-            }
-        }))
+        let read = match args.turns {
+            Some(count) => crate::session::last_turns(&self.socket, &args.id, count)
+                .await
+                .map(|turns| turns_answer(&turns, &args.id)),
+            None => last_reply(&self.socket, &args.id).await,
+        };
+        answered(read.map_err(|error| format!("{error:#}")))
     }
 
     #[tool(description = CLOSE)]
@@ -653,6 +538,17 @@ impl SessionServer {
         )
     }
 
+    #[tool(description = GET)]
+    async fn get_session(&self, Parameters(args): Parameters<GetArgs>) -> CallToolResult {
+        answered(
+            self.listing_as_caller(true)
+                .await
+                .and_then(|(caller, sessions)| {
+                    details(&sessions, args.id.as_deref(), caller.as_deref())
+                }),
+        )
+    }
+
     #[tool(description = REQUEST_ATTENTION)]
     async fn request_attention(
         &self,
@@ -683,6 +579,12 @@ impl ServerHandler for SessionServer {
 }
 
 #[cfg(test)]
+mod get_session_tests;
+
+#[cfg(test)]
+mod read_reply_tests;
+
+#[cfg(test)]
 mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -705,7 +607,7 @@ mod tests {
     use crate::session::later::tests::StubCroniji;
 
     #[derive(Debug, Clone, Default)]
-    struct Agent;
+    pub(super) struct Agent;
 
     impl ClientHandler for Agent {
         fn get_info(&self) -> ClientConfig {
@@ -713,15 +615,15 @@ mod tests {
         }
     }
 
-    struct Daemon {
+    pub(super) struct Daemon {
         _dir: tempfile::TempDir,
         socket: PathBuf,
-        state: Arc<SharedState>,
-        session_id: SessionId,
-        gate: Gate,
+        pub(super) state: Arc<SharedState>,
+        pub(super) session_id: SessionId,
+        pub(super) gate: Gate,
     }
 
-    async fn daemon() -> Daemon {
+    pub(super) async fn daemon() -> Daemon {
         let gate = Gate::closed();
         let runner = uniji_daemon::testing::stub_runner(
             "stub-session",
@@ -781,13 +683,18 @@ mod tests {
         Agent.serve(agent_side).await.expect("the agent connects")
     }
 
-    fn text(result: &CallToolResult) -> String {
+    pub(super) fn text(result: &CallToolResult) -> String {
         result
             .content
             .iter()
             .filter_map(|content| content.as_text())
             .map(|text| text.text.clone())
             .collect()
+    }
+
+    pub(super) fn refusal(result: &CallToolResult) -> String {
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        text(result)
     }
 
     fn request_attention(reason: &str) -> CallToolRequestParams {
@@ -1099,7 +1006,7 @@ mod tests {
         token
     }
 
-    async fn bound_agent(daemon: &Daemon) -> RunningService<RoleClient, Agent> {
+    pub(super) async fn bound_agent(daemon: &Daemon) -> RunningService<RoleClient, Agent> {
         agent(&daemon.socket, &bound_token(daemon)).await
     }
 
@@ -1131,6 +1038,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_sessions_still_lists_a_started_session_moved_elsewhere() {
+        let daemon = daemon().await;
+        let agent = bound_agent(&daemon).await;
+        let result = agent
+            .call_tool(CallToolRequestParams::new("start_session"))
+            .await
+            .expect("answered");
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let origin = serde_json::json!({"sessionId": daemon.session_id, "kind": "started"});
+        let started = |rows: Vec<serde_json::Value>| {
+            rows.into_iter()
+                .find(|row| row["origin"] == origin)
+                .expect("listed by its origin")
+        };
+        let row = started(listed(&agent).await);
+        assert_eq!(row["parent"], daemon.session_id.as_str());
+
+        uniji_daemon::ipc::handle_request(
+            ClientRequest::SetParent(uniji_protocol::session::SetParentRequest {
+                session_id: row["id"].as_str().expect("an id").to_string(),
+                parent: None,
+            }),
+            &daemon.state,
+        )
+        .await
+        .expect("moves");
+
+        let moved = started(listed(&agent).await);
+        assert_eq!(moved["id"], row["id"]);
+        assert_eq!(moved["parent"], serde_json::Value::Null);
+        daemon.gate.open();
+    }
+
+    #[tokio::test]
     async fn start_session_answers_an_id_the_list_shows_with_this_session_as_parent() {
         let daemon = daemon().await;
         let agent = bound_agent(&daemon).await;
@@ -1158,12 +1099,16 @@ mod tests {
             .find(|row| row["id"] == started.as_str())
             .expect("listed");
         assert_eq!(row["parent"], daemon.session_id.as_str());
+        assert_eq!(
+            row["origin"],
+            serde_json::json!({"sessionId": daemon.session_id, "kind": "started"})
+        );
         assert_eq!(row["title"], "Review the parser");
         assert_eq!(row["agent"], "stub");
         daemon.gate.open();
     }
 
-    fn call(name: &'static str, arguments: &serde_json::Value) -> CallToolRequestParams {
+    pub(super) fn call(name: &'static str, arguments: &serde_json::Value) -> CallToolRequestParams {
         CallToolRequestParams::new(name)
             .with_arguments(arguments.as_object().expect("an object").clone())
     }
@@ -1598,6 +1543,7 @@ mod tests {
             .find(|row| row["id"] == other.as_str())
             .expect("listed");
         assert_eq!(row["parent"], serde_json::Value::Null);
+        assert_eq!(row["origin"], serde_json::Value::Null);
         assert_eq!(row["state"], "idle");
         assert!(
             rows.iter()
@@ -1606,7 +1552,7 @@ mod tests {
         daemon.gate.open();
     }
 
-    async fn other_session(daemon: &Daemon) -> SessionId {
+    pub(super) async fn other_session(daemon: &Daemon) -> SessionId {
         let created = uniji_daemon::ipc::handle_request(
             ClientRequest::NewSession(NewSessionRequest::default()),
             &daemon.state,
@@ -1619,7 +1565,7 @@ mod tests {
             .to_string()
     }
 
-    fn with_id(tool: &'static str, id: &str) -> CallToolRequestParams {
+    pub(super) fn with_id(tool: &'static str, id: &str) -> CallToolRequestParams {
         CallToolRequestParams::new(tool).with_arguments(
             serde_json::json!({"id": id})
                 .as_object()
@@ -1792,6 +1738,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn archive_session_refuses_an_argument_it_does_not_know_and_keeps_its_caller() {
+        let daemon = daemon().await;
+        let tokens = daemon.state.extensions.session_tokens();
+        let token = tokens.mint().expect("mints");
+        tokens.bind(&token, daemon.session_id.clone());
+        let agent = agent(&daemon.socket, &token).await;
+        let misnamed = CallToolRequestParams::new("archive_session").with_arguments(
+            serde_json::json!({"sessionId": "stub:1:other"})
+                .as_object()
+                .expect("an object")
+                .clone(),
+        );
+
+        let refused = refusal(&agent.call_tool(misnamed).await.expect("answered"));
+
+        assert!(refused.contains("`sessionId`"), "{refused}");
+        assert!(refused.contains("`id`"), "{refused}");
+        let sessions = daemon.state.sessions.lock().await;
+        let caller = &sessions[&daemon.session_id];
+        assert!(caller.archived_at.is_none());
+        assert!(!caller.is_archive_armed());
+    }
+
+    #[tokio::test]
+    async fn every_tool_refuses_an_argument_it_does_not_know() {
+        let daemon = daemon().await;
+        let agent = agent(&daemon.socket, "unused").await;
+
+        for tool in agent.list_all_tools().await.expect("lists") {
+            let schema = &tool.input_schema;
+            assert_eq!(
+                schema.get("additionalProperties"),
+                Some(&serde_json::json!(false)),
+                "{}",
+                tool.name
+            );
+            let mut arguments = serde_json::Map::new();
+            for name in schema
+                .get("required")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+            {
+                arguments.insert(name.to_string(), "given".into());
+            }
+            arguments.insert("unheardOf".to_string(), "given".into());
+            let call = CallToolRequestParams::new(tool.name.clone()).with_arguments(arguments);
+
+            let refused = refusal(&agent.call_tool(call).await.expect("answered"));
+
+            assert!(
+                refused.contains("unknown field `unheardOf`"),
+                "{}: {refused}",
+                tool.name
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn list_sessions_shows_archived_sessions_only_when_asked() {
         let daemon = daemon().await;
         let other = other_session(&daemon).await;
@@ -1860,7 +1866,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_revoked_token_neither_lists_nor_closes() {
+    async fn a_revoked_token_neither_lists_nor_reads_nor_closes() {
         let daemon = daemon().await;
         let other = other_session(&daemon).await;
         let agent = bound_agent(&daemon).await;
@@ -1874,12 +1880,16 @@ mod tests {
             .call_tool(CallToolRequestParams::new("list_sessions"))
             .await
             .expect("answered");
+        let reading = agent
+            .call_tool(with_id("get_session", &other))
+            .await
+            .expect("answered");
         let closing = agent
             .call_tool(with_id("close_session", &other))
             .await
             .expect("answered");
 
-        for refused in [listing, closing] {
+        for refused in [listing, reading, closing] {
             assert_eq!(refused.is_error, Some(true), "{refused:?}");
             assert!(
                 text(&refused).contains("this session is gone"),
@@ -1911,6 +1921,7 @@ mod tests {
                 "attach_file",
                 "close_session",
                 "fork_session",
+                "get_session",
                 "list_sessions",
                 "read_reply",
                 "rename_session",
@@ -1927,6 +1938,7 @@ mod tests {
         assert_eq!(described("archive_session").as_deref(), Some(ARCHIVE));
         assert_eq!(described("start_session").as_deref(), Some(START));
         assert_eq!(described("list_sessions").as_deref(), Some(LIST));
+        assert_eq!(described("get_session").as_deref(), Some(GET));
         assert_eq!(described("close_session").as_deref(), Some(CLOSE));
         assert_eq!(described("rename_session").as_deref(), Some(RENAME));
         assert_eq!(described("fork_session").as_deref(), Some(FORK));
@@ -1959,9 +1971,9 @@ mod tests {
     #[test]
     fn the_tool_definitions_fit_their_budget() {
         let tools = super::slimmed(SessionServer::tool_router()).list_all();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
         let definitions = serde_json::to_string(&tools).expect("encodes");
-        assert!(definitions.len() < 6_000, "{} bytes", definitions.len());
+        assert!(definitions.len() < 6_500, "{} bytes", definitions.len());
         assert!(!definitions.contains("$schema"), "{definitions}");
         assert!(!definitions.contains("null"), "{definitions}");
     }

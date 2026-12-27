@@ -1,16 +1,12 @@
 //! Where a hydra session runs: the default directory advertised, and a
 //! directory hydra cannot start in refused in words the picker shows.
 
-use crate::common;
-use uniji_protocol::initialize::InitializeRequestExt;
-
 use std::sync::Arc;
 
-use common::{call, handshaken, served};
 use serde_json::{Value, json};
 use uniji_hydra_acp::Hub;
 use uniji_hydra_acp::testing::FakeHydra;
-use uniji_protocol::initialize::{Implementation, InitializeRequest};
+use uniji_server::testing::ServedClient;
 
 const TOKEN: &str = "secret";
 
@@ -26,18 +22,13 @@ async fn connected(default_cwd: &str) -> (FakeHydra, Arc<Hub>) {
 }
 
 async fn capabilities(hub: &Arc<Hub>) -> Value {
-    let mut client = served(Arc::clone(hub)).await;
-    let params = serde_json::to_value(InitializeRequest::uniji_client(Implementation::new(
-        "uniji-test",
-        "0.0.0",
-    )))
-    .expect("serialises");
-    call(&mut client, 1, "initialize", params).await["result"]["capabilities"].clone()
+    let client = ServedClient::greeted(Arc::clone(hub)).await;
+    client.greeting()["capabilities"].clone()
 }
 
 async fn ask(hub: &Arc<Hub>, method: &str, params: Value) -> Value {
-    let mut client = handshaken(Arc::clone(hub)).await;
-    call(&mut client, 1, method, params).await
+    let mut client = ServedClient::greeted(Arc::clone(hub)).await;
+    client.call(method, params).await
 }
 
 #[tokio::test]
@@ -116,10 +107,10 @@ async fn a_session_in_a_directory_hydra_cannot_start_in_says_so() {
 #[tokio::test]
 async fn a_session_with_no_agent_on_an_unreachable_hydra_says_unreachable() {
     let (hydra, hub) = connected("/srv/home").await;
-    let mut client = handshaken(Arc::clone(&hub)).await;
+    let mut client = ServedClient::greeted(Arc::clone(&hub)).await;
     hydra.go_down();
 
-    let reply = call(&mut client, 1, "session/new", json!({})).await;
+    let reply = client.call("session/new", json!({})).await;
 
     assert_eq!(reply["error"]["data"]["reason"], "unreachable", "{reply}");
 }

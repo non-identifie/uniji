@@ -41,7 +41,7 @@ pub(crate) struct Observation {
     pub(crate) upkeep: bool,
     pub(crate) background_open: bool,
     pub(crate) failed: bool,
-    pub(crate) parked: bool,
+    pub(crate) set_aside: bool,
     pub(crate) notify: bool,
     /// Owes a phone what needs a person, never a turn that only finished.
     pub(crate) unattended: bool,
@@ -188,7 +188,7 @@ impl Tracker {
                 tracked.tell_held_ask_as(observation.needs_user.as_ref());
                 tracked.working = false;
                 tracked.settled_at = None;
-                if observation.parked {
+                if observation.set_aside {
                     tracked.needs_you_at = None;
                     tracked.told_needs_user.clone_from(&observation.needs_user);
                 } else if tracked.told_needs_user != observation.needs_user
@@ -260,7 +260,7 @@ impl Tracker {
                     ));
                 }
             }
-            let audible = latest.notify && !latest.parked;
+            let audible = latest.notify && !latest.set_aside;
             if take_if_due(&mut tracked.settled_at, now) && audible {
                 let event = if latest.failed && !tracked.failure_told {
                     tracked.failure_told = true;
@@ -302,7 +302,7 @@ mod tests {
             upkeep: false,
             background_open: false,
             failed: false,
-            parked: false,
+            set_aside: false,
             notify: true,
             unattended: false,
             needs_user: None,
@@ -472,10 +472,10 @@ mod tests {
     }
 
     #[test]
-    fn silent_while_parked_and_on_unparking() {
+    fn silent_while_set_aside_and_on_bringing_back() {
         let mut run = Run::new();
         run.see(Observation {
-            parked: true,
+            set_aside: true,
             ..needs_user(SessionState::Idle, "merge")
         });
         assert_eq!(run.elapse(), []);
@@ -484,11 +484,11 @@ mod tests {
     }
 
     #[test]
-    fn parking_inside_the_hold_cancels_it() {
+    fn setting_aside_inside_the_hold_cancels_it() {
         let mut run = Run::new();
         run.see(needs_user(SessionState::Idle, "merge"));
         run.see(Observation {
-            parked: true,
+            set_aside: true,
             ..needs_user(SessionState::Idle, "merge")
         });
         assert_eq!(run.elapse(), []);
@@ -728,17 +728,17 @@ mod tests {
     }
 
     #[test]
-    fn parked_sends_only_needs_you() {
-        let parked = |status| Observation {
-            parked: true,
+    fn set_aside_sends_only_needs_you() {
+        let set_aside = |status| Observation {
+            set_aside: true,
             ..observed(status)
         };
         let mut run = Run::new();
-        run.see(parked(SessionState::RequiresAction));
+        run.see(set_aside(SessionState::RequiresAction));
         assert_eq!(run.elapse(), [PushEvent::NeedsUser]);
-        run.see(parked(SessionState::Idle));
+        run.see(set_aside(SessionState::Idle));
         assert_eq!(run.elapse(), []);
-        run.see(parked(SessionState::Lost));
+        run.see(set_aside(SessionState::Lost));
         assert_eq!(run.elapse(), []);
     }
 

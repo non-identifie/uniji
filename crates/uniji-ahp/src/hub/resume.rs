@@ -75,8 +75,7 @@ impl Hub {
     async fn caught_up(&self, client: Client) -> Caught {
         self.forget_sign_ins();
         let last = self.last_seq.load(Ordering::Acquire);
-        let chats: Vec<String> = locked(&self.chats).keys().cloned().collect();
-        let sessions: Vec<String> = locked(&self.sessions).keys().cloned().collect();
+        let (sessions, chats) = self.open.channels();
         let subscriptions = std::iter::once(ROOT_RESOURCE_URI.to_string())
             .chain(sessions.iter().cloned())
             .chain(chats.iter().cloned())
@@ -121,7 +120,7 @@ impl Hub {
                         locked(&self.agents).clone_from(&root.agents);
                         continue;
                     }
-                    if locked(&self.sessions).contains_key(&snapshot.resource) {
+                    if self.open.session(&snapshot.resource).is_some() {
                         let resource = snapshot.resource.clone();
                         if let Some(session) = decoded_session(Some(snapshot)) {
                             stale.remove(&resource);
@@ -129,8 +128,7 @@ impl Hub {
                         }
                         continue;
                     }
-                    let held = locked(&self.chats).get(&snapshot.resource).cloned();
-                    if let Some(held) = held
+                    if let Some(held) = self.open.chat(&snapshot.resource)
                         && let Ok((chat, from_seq)) = live::chat_of(Some(snapshot))
                         && chat.turns_next_cursor.is_none()
                     {
@@ -172,7 +170,7 @@ impl Hub {
 
     /// `chat` read afresh from a new subscription, or forgotten when the host no longer has it.
     async fn resubscribe(&self, chat: &str) {
-        if locked(&self.sessions).contains_key(chat) {
+        if self.open.session(chat).is_some() {
             let subscribed = self.client().subscribe(chat.to_string()).await;
             if let Ok((subscribed, _)) = subscribed
                 && let Some(session) = decoded_session(subscribed.snapshot)
@@ -181,7 +179,7 @@ impl Hub {
             }
             return;
         }
-        let Some(held) = locked(&self.chats).get(chat).cloned() else {
+        let Some(held) = self.open.chat(chat) else {
             return;
         };
         let read = async {
@@ -203,7 +201,7 @@ impl Hub {
 
     /// An open session's config and context reading, from the host's state of it now.
     async fn refreshed(&self, session_id: &str, state: SessionState) {
-        let Some(live) = locked(&self.sessions).get(session_id).cloned() else {
+        let Some(live) = self.open.session(session_id) else {
             return;
         };
         let beside = self.chats_sharing_config(session_id);
@@ -216,9 +214,7 @@ impl Hub {
 
     /// Drops an open session so the next open subscribes again, and tells clients to reopen it.
     async fn forget(&self, held: &Arc<Live>) {
-        locked(&self.chats).remove(&held.chat);
-        locked(&self.sessions).remove(&held.session_id);
-        self.live.lock().await.remove(&held.session_id);
+        self.open.forget(&held.session_id).await;
         self.unfollow_session(held).await;
         held.leave();
         self.drop_worker(&held.session_id);
@@ -232,6 +228,7 @@ impl Hub {
 
     /// The list read again: `reconnect` replays actions, not the root's added and removed rows.
     async fn relist(&self) {
+        let reading = self.list.read();
         let summaries = match self.every_session().await {
             Ok(summaries) => summaries,
             Err(error) => {
@@ -239,25 +236,23 @@ impl Hub {
                 return;
             }
         };
-        let now: HashSet<String> = summaries
-            .iter()
-            .map(|summary| summary.resource.clone())
-            .collect();
-        let unlisted: HashSet<String> = {
-            let mut made = locked(&self.made);
-            made.retain(|resource, _| !now.contains(resource));
-            made.keys().cloned().collect()
-        };
-        let gone: Vec<String> = locked(&self.rows)
+        let page = self.with_made(summaries);
+        let order = reading.order();
+        let (mut listed, page) = reading.finish(page);
+        let now: HashSet<&String> = page.iter().map(|(resource, _)| resource).collect();
+        let gone: Vec<String> = listed
             .keys()
-            .filter(|resource| !now.contains(*resource) && !unlisted.contains(*resource))
+            .filter(|resource| !now.contains(resource))
             .cloned()
             .collect();
         for resource in gone {
-            self.removed(&resource);
+            listed.remove_read(order, &resource);
+            listed.send_deleted(resource);
         }
-        for summary in summaries {
-            self.listed(summary);
+        for (resource, summary) in page {
+            let session = self.row(&summary);
+            listed.put_read(order, &resource, summary);
+            listed.send_changed(session);
         }
     }
 }

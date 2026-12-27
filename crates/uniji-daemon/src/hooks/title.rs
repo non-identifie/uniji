@@ -90,7 +90,7 @@ impl Hooks {
                         hook: spelled,
                         detail: failure.to_string(),
                     };
-                    self.show_once(state, &ask.envelope.session_id, &failed, 1, false);
+                    self.show_failure(state, &ask.envelope.session_id, &failed, 1, false);
                 }
             }
         }

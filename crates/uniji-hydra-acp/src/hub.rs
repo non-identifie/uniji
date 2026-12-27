@@ -18,29 +18,25 @@ use uniji_protocol::envelope::{RpcError, error_code};
 use uniji_protocol::event::Event;
 use uniji_protocol::file::{FetchFileRequest, UploadFileRequest};
 use uniji_protocol::initialize::{AdvertisedAgent, UpstreamCapability};
-use uniji_protocol::permission::{
-    PermissionAnswer, PermissionRequestedNotification, RespondPermissionRequest,
-};
+use uniji_protocol::permission::{PermissionRequestedNotification, RespondPermissionRequest};
 use uniji_protocol::prompt::{CancelSessionNotification, PromptRequest, PromptResponse, upload_id};
 use uniji_protocol::session::{
     ArchiveSessionRequest, CloseSessionRequest, CloseSessionResponse, DeleteSessionRequest,
     DeleteSessionResponse, ForkCapability, ForkSessionRequest, ListSessionsRequest,
     ListSessionsRequestExt, MarkReadRequest, NewSessionRequest, NewSessionResponse,
-    OpenSessionRequest, OpenSessionResponse, ResumeSessionRequest, ResumeSessionResponse,
-    RewindRequest, SessionState, SetSessionTitleRequest,
+    OpenSessionRequest, ResumeSessionRequest, ResumeSessionResponse, RewindRequest, SessionState,
+    SetSessionTitleRequest,
 };
 use uniji_protocol::session_options::SessionConfigOption;
 use uniji_protocol::session_options::{
     InitialSessionConfigOption, SessionOptionsRequest, SessionOptionsResponse,
     SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
 };
-use uniji_server::asks::AskScope;
-use uniji_server::asks::Asks;
+use uniji_server::asks::{AskScope, Asks, Raised, Request as _};
 use uniji_server::config::Declaration;
 use uniji_server::fold::{self, TurnState};
 use uniji_server::questions;
 use uniji_server::sink::{SessionChange, TranscriptSink};
-use uniji_server::state::bound_status;
 
 use uniji_server::backend::{Emitted, Reply, Withdraw, Withdrawal};
 use uniji_server::hand_over::HandOvers;
@@ -62,7 +58,7 @@ use uniji_server::transcript::{END_TURN, config_changed};
 use crate::transcript::{Attachment, Origin, Rewind, Sink, Transcript, end_turn, fail_turn};
 use crate::upstream::{Closed, Failure, Frame, Frames, Hello, Liveness, Pending, Upstream};
 use uniji_protocol::backend::BackendLink;
-use uniji_server::held::{Upload, Uploads, fetch_answer};
+use uniji_server::held::Uploads;
 use uniji_server::snapshot::SnapshotHold;
 use uniji_server::upstream_link::UpstreamLinkGauge;
 
@@ -133,7 +129,7 @@ pub struct Hub {
     previewing: Mutex<()>,
     /// `GET /v1/config`'s `defaultCwd`, when absolute.
     default_cwd: std::sync::Mutex<Option<String>>,
-    uploads: std::sync::Mutex<Uploads>,
+    uploads: Uploads,
 }
 
 enum Awaiting {
@@ -156,6 +152,14 @@ struct Asking {
     request: Value,
     tool_call_id: Option<String>,
     asked: PermissionRequestedNotification,
+}
+
+impl Raised for Asking {
+    type Request = PermissionRequestedNotification;
+
+    fn request(&self) -> &Self::Request {
+        &self.asked
+    }
 }
 
 /// The prompts this translator sent, from `session/prompt` to their turn's end.
@@ -374,7 +378,7 @@ impl Hub {
             made_in: std::sync::Mutex::new(HashMap::new()),
             previewing: Mutex::new(()),
             default_cwd: std::sync::Mutex::default(),
-            uploads: std::sync::Mutex::new(Uploads::default()),
+            uploads: Uploads::default(),
         });
         tokio::spawn(pump(Arc::downgrade(&hub), frames));
         if let Err(error) = hub.reread_sessions().await {
@@ -524,14 +528,8 @@ impl Hub {
         let held = self.sessions.lock().await.get(id).cloned();
         let transcript = held.ok_or_else(|| RpcError::unknown_session(id))?;
         let transcript = transcript.lock().await;
-        let blocking = self
-            .permissions
-            .holds(AskScope::Turn, |asking| asking.asked.session_id == id);
-        let status = bound_status(blocking, transcript.running);
-        Ok((
-            uniji_server::replay::state(&id.to_string(), &status, None),
-            0,
-        ))
+        let blocking = self.permissions.holds_in(id, AskScope::Turn);
+        Ok((transcript.current_state(id, blocking, None), 0))
     }
 
     /// Whether `id` names a session hydra lists or Uniji closed, polling hydra once
@@ -694,18 +692,14 @@ impl Hub {
         if uniji_server::permission::subject_call(asked.subject.as_ref()).is_some() {
             fold.prompt = None;
         }
-        uniji_server::permission::raise(&sink, &self.events, &asked, &mut fold.turn, || {
-            self.permissions.hold(
-                &asked.permission_id,
-                Asking {
-                    request,
-                    tool_call_id,
-                    asked: asked.clone(),
-                },
-                scope,
-            );
-        })
-        .await;
+        let asking = Asking {
+            request,
+            tool_call_id,
+            asked,
+        };
+        self.permissions
+            .raise(&sink, &self.events, &mut fold.turn, asking, scope)
+            .await;
     }
 
     /// Answers the hydra permission request a client responds to.
@@ -714,31 +708,16 @@ impl Hub {
     ///
     /// The `RpcError` the client is answered with.
     pub async fn respond_permission(&self, params: RespondPermissionRequest) -> Reply {
-        let outcome = match params.answer()? {
-            PermissionAnswer::Selected(option_id) => uniji_server::permission::selected(&option_id),
-            PermissionAnswer::Dismissed => uniji_server::permission::cancelled(),
-        };
+        let outcome = uniji_server::permission::outcome(&params.answer()?);
+        let reply = json!({"outcome": outcome});
         let id = &params.permission_id;
-        let settled = self.permissions.settle(id, |asking| {
-            if let v2::RequestPermissionOutcome::Selected(picked) = &outcome {
-                let mut offered = asking.asked.options.iter();
-                if !offered.any(|option| option.option_id == picked.option_id) {
-                    return Err(RpcError::invalid_params(format!(
-                        "option {} was not offered",
-                        picked.option_id
-                    )));
-                }
-            }
-            self.upstream()
-                .answer(asking.request.clone(), json!({"outcome": outcome}))
-                .map_err(|error| RpcError::unreachable(format!("{error:#}")))?;
-            uniji_server::permission::announce(&self.events, &asking.asked, &outcome);
-            Ok(outcome)
-        })?;
-        let Some((asking, outcome)) = settled else {
-            let resolution = self.permissions.resolution(id);
-            return Err(RpcError::unknown_permission(id, resolution.as_ref()));
-        };
+        let (asking, outcome) = self
+            .permissions
+            .answer(id, &self.events, outcome, |asking| {
+                self.upstream()
+                    .answer(asking.request.clone(), reply)
+                    .map_err(|error| RpcError::unreachable(format!("{error:#}")))
+            })?;
         self.permission_decided(&asking.asked, &outcome).await;
         Ok(json!({}))
     }
@@ -762,11 +741,8 @@ impl Hub {
                 ),
             _ => uniji_server::permission::cancelled(),
         };
-        let settled = self.permissions.settle(&id, |asking| {
-            uniji_server::permission::announce(&self.events, &asking.asked, &outcome);
-            Ok::<_, std::convert::Infallible>(outcome.clone())
-        });
-        if let Ok(Some((asking, outcome))) = settled {
+        let settled = self.permissions.resolve(&id, &self.events, |_| outcome);
+        if let Some((asking, outcome)) = settled {
             self.permission_decided(&asking.asked, &outcome).await;
         }
     }
@@ -785,7 +761,7 @@ impl Hub {
             events: &self.events,
             origin: Origin::default(),
         };
-        uniji_server::permission::decide(&sink, asked, outcome).await;
+        asked.decide(&sink, outcome).await;
     }
 
     /// Opens a session for a connection, attaching to it on hydra; `hold` keeps the
@@ -800,27 +776,15 @@ impl Hub {
         let cold = self.list.lock().await.cold(&id);
         let transcript = transcript.lock().await;
         hold.begin();
-        let pending_permissions = self.pending_permissions(&id);
-        let blocking = self.permissions.holds(AskScope::Turn, |asking| {
-            asking.asked.session_id == id.as_str()
-        });
-        let status = match bound_status(blocking, transcript.running) {
-            SessionState::Idle if cold => SessionState::Asleep,
-            status => status,
+        let pending = uniji_server::questions::Pending {
+            permissions: self.pending_permissions(&id),
+            elicitations: Vec::new(),
         };
-        let opened = OpenSessionResponse {
-            cursors: Vec::new(),
-            session_id: id,
-            transcript: transcript.entries().to_vec(),
-            pending_permissions,
-            pending_elicitations: Vec::new(),
-            state: status,
-            seq: transcript.seq(),
-            config_options: uniji_server::model_config::present(&transcript.config_options),
-            available_commands: transcript.commands.clone(),
-            prompt_suggestions: Vec::new(),
-            earlier: None,
-        };
+        let blocked = self.permissions.holds_in(&id, AskScope::Turn);
+        let mut opened = transcript.opened(id, None, pending, blocked);
+        if cold && opened.state == SessionState::Idle {
+            opened.state = SessionState::Asleep;
+        }
         serde_json::to_value(opened).map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
@@ -962,7 +926,7 @@ impl Hub {
             }
             self.with_list(|list| list.close(&id.0, now_ms())).await;
         }
-        self.lock_uploads().forget_session(&id.0);
+        self.uploads.forget_session(&id.0);
         serde_json::to_value(CloseSessionResponse::new())
             .map_err(|error| RpcError::internal_error(error.to_string()))
     }
@@ -1067,15 +1031,14 @@ impl Hub {
         .map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
-    /// The configuration options a new session's agent offers. `uniji-server` answers the form
-    /// naming a session through [`current_options`] instead.
-    ///
-    /// [`current_options`]: uniji_server::backend::Backend::current_options
+    /// The configuration options a new session's agent offers. A request naming a session is
+    /// refused.
     ///
     /// # Errors
     ///
     /// The `RpcError` the client is answered with.
     pub async fn session_options(&self, params: SessionOptionsRequest) -> Reply {
+        uniji_server::backend::refuse_named_session(self, &params).await?;
         let uniji = params.uniji();
         let (agent_id, cwd) = self
             .target(uniji.adapter.as_deref(), params.cwd.as_deref())
@@ -1244,7 +1207,7 @@ impl Hub {
         }
         self.sessions.lock().await.remove(&*id.0);
         self.lock_made_in().remove(&*id.0);
-        self.lock_uploads().forget_session(&id.0);
+        self.uploads.forget_session(&id.0);
         self.with_list(|list| list.remove(&id.0).into_iter().collect())
             .await;
         serde_json::to_value(DeleteSessionResponse::new())
@@ -1424,7 +1387,7 @@ impl Hub {
         if let Some((prompt, uploads)) = first {
             self.prompt(PromptRequest::new(forked.to_string(), prompt))
                 .await?;
-            self.lock_uploads().sent(&uploads);
+            self.uploads.sent(&uploads);
         }
         let held = transcript.lock().await;
         Ok((held.config_options.clone(), held.commands.clone()))
@@ -1672,7 +1635,8 @@ impl Hub {
     /// hydra settles no permission on a cancel, and Uniji's cancel resolves the
     /// stopped turn's as cancelled.
     async fn withdraw_permissions(&self, session_id: &str) {
-        let withdrawn = self.permissions.settle_each(
+        let withdrawn = self.permissions.resolve_each(
+            &self.events,
             |asking, scope| asking.asked.session_id == session_id && scope == AskScope::Turn,
             |asking| {
                 if let Err(error) = self.upstream().answer(
@@ -1681,7 +1645,7 @@ impl Hub {
                 ) {
                     tracing::warn!(%session_id, "answering hydra's permission request: {error:#}");
                 }
-                self.announce_cancelled(asking)
+                uniji_server::permission::cancelled()
             },
         );
         for (asking, outcome) in withdrawn {
@@ -1689,17 +1653,13 @@ impl Hub {
         }
     }
 
-    fn announce_cancelled(&self, asking: &Asking) -> v2::RequestPermissionOutcome {
-        let outcome = uniji_server::permission::cancelled();
-        uniji_server::permission::announce(&self.events, &asking.asked, &outcome);
-        outcome
-    }
-
     /// hydra sends what still waits again, as a new request, once the link is back.
     async fn forget_permissions(&self) {
-        let dropped = self
-            .permissions
-            .settle_each(|_, _| true, |asking| self.announce_cancelled(asking));
+        let dropped = self.permissions.resolve_each(
+            &self.events,
+            |_, _| true,
+            |_| uniji_server::permission::cancelled(),
+        );
         for (asking, outcome) in dropped {
             self.permission_decided(&asking.asked, &outcome).await;
         }
@@ -1872,7 +1832,7 @@ impl Hub {
         let message_id = started.map_err(|_| {
             RpcError::unreachable("the hydra connection closed before the prompt started")
         })??;
-        self.lock_uploads().sent(&uploads);
+        self.uploads.sent(&uploads);
         serde_json::to_value(PromptResponse::new(message_id))
             .map_err(|error| RpcError::internal_error(error.to_string()))
     }
@@ -1915,7 +1875,6 @@ impl Hub {
         session_id: &str,
         prompt: Vec<v2::ContentBlock>,
     ) -> Vec<v2::ContentBlock> {
-        let mut uploads = self.lock_uploads();
         let mut images = 0;
         prompt
             .into_iter()
@@ -1936,7 +1895,7 @@ impl Hub {
                 } else {
                     media.name
                 };
-                serde_json::from_value(uploads.keep_sent(
+                serde_json::from_value(self.uploads.keep_sent(
                     session_id,
                     &name,
                     &media.mime_type,
@@ -1979,30 +1938,25 @@ impl Hub {
         session_id: &str,
         prompt: &[v2::ContentBlock],
     ) -> Result<(Vec<v2::ContentBlock>, Vec<String>), RpcError> {
-        let uploads = self.lock_uploads();
-        let mut used: Vec<String> = Vec::new();
+        let files = self.uploads.prompt_files(session_id, prompt)?;
         let mut blocks = Vec::with_capacity(prompt.len());
         for block in prompt {
             let id = match block {
-                v2::ContentBlock::ResourceLink(link) => upload_id(&link.uri).map(|id| (id, link)),
+                v2::ContentBlock::ResourceLink(link) => upload_id(&link.uri),
                 _ => None,
             };
-            let Some((id, link)) = id else {
+            let Some(id) = id else {
                 blocks.push(block.clone());
                 continue;
             };
-            let held = uploads
-                .unsent(session_id, id)
-                .ok_or_else(|| RpcError::upload_gone(&link.name))?;
-            if !used.iter().any(|seen| seen == id) {
-                used.push(id.to_string());
+            if let Some(file) = files.get(id) {
+                blocks.push(v2::ContentBlock::Image(v2::ImageContent::new(
+                    file.base64.clone(),
+                    file.mime_type.clone(),
+                )));
             }
-            blocks.push(v2::ContentBlock::Image(v2::ImageContent::new(
-                held.base64.clone(),
-                held.mime_type.clone(),
-            )));
         }
-        Ok((blocks, used))
+        Ok((blocks, files.ids()))
     }
 
     ///
@@ -2011,18 +1965,7 @@ impl Hub {
     /// The `RpcError` the client is answered with.
     pub fn upload(&self, params: UploadFileRequest) -> Reply {
         upload::check_image_type(&params.name, &params.mime_type)?;
-        let bytes = upload::decode_upload(&params, upload::MAX_UPLOAD)?;
-        let id = self.lock_uploads().keep(Upload::new(
-            params.session_id.clone(),
-            params.mime_type.clone(),
-            params.data,
-        ));
-        Ok(upload::uploaded_link(
-            &params.name,
-            &params.mime_type,
-            bytes.len(),
-            &id,
-        ))
+        self.uploads.upload(params, upload::MAX_UPLOAD)
     }
 
     ///
@@ -2030,15 +1973,7 @@ impl Hub {
     ///
     /// The `RpcError` the client is answered with.
     pub fn fetch(&self, params: &FetchFileRequest) -> Reply {
-        let held = self.lock_uploads().fetched(&params.uri)?;
-        let fetched = fetch_answer(&params.uri, held, params.preview, upload::MAX_UPLOAD)?;
-        serde_json::to_value(fetched).map_err(|error| RpcError::internal_error(error.to_string()))
-    }
-
-    fn lock_uploads(&self) -> std::sync::MutexGuard<'_, Uploads> {
-        self.uploads
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.uploads.fetch(params, upload::MAX_UPLOAD)
     }
 
     fn lock_prompts(&self) -> std::sync::MutexGuard<'_, Prompts> {
@@ -2389,9 +2324,10 @@ impl Hub {
         if held.is_empty() {
             return params;
         }
-        let mut uploads = self.lock_uploads();
         for (block, media) in held {
-            *block = uploads.keep_sent(session_id, &media.name, &media.mime_type, media.data);
+            *block = self
+                .uploads
+                .keep_sent(session_id, &media.name, &media.mime_type, media.data);
         }
         params
     }

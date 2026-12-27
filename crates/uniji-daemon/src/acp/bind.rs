@@ -15,7 +15,9 @@ use uniji_protocol::entry::TranscriptEntry;
 use uniji_protocol::{
     RpcError,
     event::Event,
-    session::{SessionChangedNotification, SessionId, SystemPrompt, check_system_prompt},
+    session::{
+        SessionChangedNotification, SessionId, SessionOrigin, SystemPrompt, check_system_prompt,
+    },
     session_options::{InitialSessionConfigOption, SessionConfigChangedNotification},
 };
 
@@ -76,10 +78,11 @@ pub(super) enum Origin {
         scripted: bool,
         unattended: bool,
         source: StartSource,
-        parent: Option<SessionId>,
+        from: Option<SessionOrigin>,
         config: Vec<InitialSessionConfigOption>,
     },
     Fork {
+        source: SessionId,
         acp_session_id: String,
         cut: String,
         seed: Vec<TranscriptEntry>,
@@ -114,10 +117,11 @@ async fn spawn_session(
             ..
         }
     );
-    let parent = match &origin {
-        Origin::New { parent, .. } => parent.clone(),
-        Origin::Fork { .. } => None,
+    let from = match &origin {
+        Origin::New { from, .. } => from.clone(),
+        Origin::Fork { source, .. } => Some(SessionOrigin::forked(source.clone())),
     };
+    let parent = from.as_ref().map(|from| from.session_id.clone());
     let source = match &origin {
         Origin::New { source, .. } => *source,
         Origin::Fork { .. } => StartSource::Fork,
@@ -188,6 +192,7 @@ async fn spawn_session(
             scripted,
             unattended,
             parent: parent.clone(),
+            origin: from.clone(),
             subagent: false,
         },
     )
@@ -291,6 +296,7 @@ async fn spawn_session(
                 scripted,
                 unattended,
                 parent,
+                origin: from,
             });
         let summary = summary_of(&state, &session_id, entry.get()).await;
         state.publish(Event::SessionChanged(SessionChangedNotification {

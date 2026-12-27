@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `Merge::is_whole` tells whether a backend's last list was whole.
+- `hub::serve` takes a `hub::Attentions`, which holds what relayed sessions' agents ask of a person.
+  The hub writes it on their rows, answers its dismissal, and declares `sh.uniji/attention` on every
+  relayed server's entry (**breaking**).
+- `hub::serve` takes a `hub::PersonPrompted`, told the session of each prompt a person sends a
+  relayed server, as it is sent and as the server takes it (**breaking**).
+- `hub::relayed_row` gives a relayed server's row as a client of the hub reads it.
 - `hub::serve` takes a `hub::RefuseStart`, asked before a `session/new` goes to a relayed server
   (**breaking**).
 - `WebSocketLink::connect` fails with `Refused` for a device token `ws://` would carry in

@@ -19,13 +19,13 @@ use uniji_server::transcript::{Origin, Sink, Transcript};
 use crate::files;
 use crate::links::Linker;
 use crate::options::Held;
-use crate::question::Question;
 use crate::terminal;
-use crate::translate::{self, Applied, Ask, Asking, Questioning, Said};
+use crate::translate::{self, Applied, Asking, Questioning, Said};
 use crate::workers;
 use uniji_protocol::elicitation::ElicitationRequestedNotification;
 use uniji_protocol::permission::PermissionRequestedNotification;
 use uniji_protocol::session::SessionState;
+use uniji_server::asks::AskScope;
 use uniji_server::state::bound_status;
 
 pub(crate) struct Live {
@@ -33,8 +33,8 @@ pub(crate) struct Live {
     pub chat: String,
     /// Each person's message once recorded, by the turn or steering message it came with.
     inserted: broadcast::Sender<(String, EntryId)>,
-    asking: Asking,
-    questioning: Questioning,
+    pub asking: Asking,
+    pub questioning: Questioning,
     /// The prompts queued on the host from here, oldest first, each with what discards it.
     queued: std::sync::Mutex<VecDeque<(String, oneshot::Sender<()>)>>,
     mirror: Mutex<Mirror>,
@@ -107,40 +107,19 @@ impl Live {
 
     /// The requests a client is shown for the asks still open, oldest first.
     pub(crate) fn pending(&self) -> Vec<PermissionRequestedNotification> {
-        translate::held(&self.asking)
-            .iter()
-            .map(|(_, request)| request.clone())
-            .collect()
+        self.asking.waiting(|(_, request)| Some(request.clone()))
     }
 
     /// The forms a client is shown for the questions still open, oldest first.
     pub(crate) fn pending_questions(&self) -> Vec<ElicitationRequestedNotification> {
-        translate::questions(&self.questioning)
-            .iter()
-            .map(|(_, request)| request.clone())
-            .collect()
+        self.questioning
+            .waiting(|(_, request)| Some(request.clone()))
     }
 
     /// Whether the session waits on the person: an ask or a form is open.
     pub(crate) fn waits(&self) -> bool {
-        !translate::held(&self.asking).is_empty()
-            || !translate::questions(&self.questioning).is_empty()
-    }
-
-    /// The question `elicitation_id` names, while it is open.
-    pub(crate) fn question(&self, elicitation_id: &str) -> Option<Question> {
-        translate::questions(&self.questioning)
-            .iter()
-            .find(|(question, _)| question.elicitation_id == elicitation_id)
-            .map(|(question, _)| question.clone())
-    }
-
-    /// The ask `permission_id` names, while it is open.
-    pub(crate) fn ask(&self, permission_id: &str) -> Option<Ask> {
-        translate::held(&self.asking)
-            .iter()
-            .find(|(ask, _)| ask.permission_id == permission_id)
-            .map(|(ask, _)| ask.clone())
+        self.asking.holds(AskScope::Turn, |_| true)
+            || self.questioning.holds(AskScope::Turn, |_| true)
     }
 
     pub(crate) fn held(&self) -> std::sync::MutexGuard<'_, Held> {
@@ -173,16 +152,6 @@ impl Live {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Notes that `option` was answered from here, for a host that records it without naming it.
-    pub(crate) fn answering(&self, permission_id: &str, option: &str) {
-        if let Some((ask, _)) = translate::held(&self.asking)
-            .iter_mut()
-            .find(|(ask, _)| ask.permission_id == permission_id)
-        {
-            ask.answered = Some(option.to_string());
-        }
-    }
-
     pub(crate) fn leave(&self) {
         self.gone.send_replace(true);
     }
@@ -195,8 +164,8 @@ impl Live {
         }
     }
 
-    pub(crate) fn linker(&self) -> Linker {
-        self.linker.clone()
+    pub(crate) fn linker(&self) -> &Linker {
+        &self.linker
     }
 
     pub(crate) fn inserted(&self) -> broadcast::Receiver<(String, EntryId)> {
@@ -244,8 +213,8 @@ impl Live {
             mirror.turn = TurnState::default();
             mirror.steered.clear();
         }
-        translate::held(&self.asking).clear();
-        translate::questions(&self.questioning).clear();
+        self.asking.forget_waiting();
+        self.questioning.forget_waiting();
         self.prompt_keys().clear();
         let read = self.read_terminals().await;
         self.transcript.lock().await.forget_history();
@@ -254,6 +223,7 @@ impl Live {
         for terminal in read {
             self.keep_terminal(terminal, &quiet).await;
         }
+        self.linker.kept.restore(&self.sink(&quiet)).await;
         let _ = events.send((
             Event::TranscriptReplaced(TranscriptReplacedNotification {
                 session_id: self.session_id.clone(),
@@ -387,13 +357,17 @@ impl Live {
             .collect()
     }
 
-    async fn keep_terminal(&self, read: v2::TerminalUpdate, events: &broadcast::Sender<Emitted>) {
-        let sink = Sink {
+    fn sink<'a>(&'a self, events: &'a broadcast::Sender<Emitted>) -> Sink<'a, ()> {
+        Sink {
             session_id: &self.session_id,
             transcript: &self.transcript,
             events,
             origin: Origin::default(),
-        };
+        }
+    }
+
+    async fn keep_terminal(&self, read: v2::TerminalUpdate, events: &broadcast::Sender<Emitted>) {
+        let sink = self.sink(events);
         let id = read.terminal_id.to_string();
         if uniji_server::fold::holds_terminal(&sink, &id).await {
             let kept = v2::TerminalUpdate::new(id)
@@ -415,12 +389,7 @@ impl Live {
     }
 
     async fn record_terminal(&self, change: terminal::Change, events: &broadcast::Sender<Emitted>) {
-        let sink = Sink {
-            session_id: &self.session_id,
-            transcript: &self.transcript,
-            events,
-            origin: Origin::default(),
-        };
+        let sink = self.sink(events);
         let mut turn = TurnState::default();
         match change {
             terminal::Change::Patch(update) => {

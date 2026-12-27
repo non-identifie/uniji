@@ -231,6 +231,7 @@ always present:
 | `sh.uniji/sessionOptions` | `{}`, under `_meta` | absent: not taken | | `session/options` takes an agent and starting values ([session-config-options.md](./session-config-options.md#before-a-session-exists)) |
 | `sh.uniji/worktree` | `{}`, under `_meta` | absent: not taken | | `session/new` takes a worktree ([session-setup.md](./session-setup.md#creating-a-session)) |
 | `sh.uniji/mark` | `{marks}`, under `_meta` | absent: not served | | The marks `_sh.uniji/session/set_mark` takes, each held as a session's [`mark`](./session-state.md#mark) |
+| `sh.uniji/parent` | `{}`, under `_meta` | absent: not served | | `_sh.uniji/session/set_parent` [moves a session](./session-setup.md#moving-a-session) under another one |
 | `sh.uniji/attention` | `{}`, under `_meta` | absent: not served | | `_sh.uniji/session/dismiss_attention` [puts a request aside](./session-setup.md#dismissing-a-request) |
 | `sh.uniji/startKey` | `{}`, under `_meta` | absent: a `startKey` is ignored | | `session/new` [reclaims a start](./session-setup.md#reclaiming-a-start) |
 | `sh.uniji/page` | `{}`, under `_meta` | absent: not served | | The server [pages a transcript](./session-setup.md#paging-a-transcript) |
@@ -247,7 +248,7 @@ other.
 
 | `sh.uniji/mark` | Type | Default | Limit | |
 | --- | --- | --- | --- | --- |
-| `marks` | array of strings | required | `pinned`, `parked` | Each mark `_sh.uniji/session/set_mark` takes; a server serves only the ones it lists |
+| `marks` | array of strings | required | `pinned`, `set_aside` | Each mark `_sh.uniji/session/set_mark` takes; a server serves only the ones it lists |
 
 A client MUST NOT offer a mark that is not listed, and MUST ignore one it does
 not know, offering the rest.

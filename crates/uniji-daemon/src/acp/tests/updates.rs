@@ -204,17 +204,73 @@ async fn an_unnamed_calls_closing_text_and_each_keys_terminal_are_kept_apart() {
     );
 }
 
-#[tokio::test]
-async fn a_commands_terminal_stops_growing_at_a_mebibyte() {
-    let grow = json!({"sessionUpdate": "tool_call_update", "toolCallId": "exec-1",
-        "_meta": {"terminal_output": {"terminal_id": "exec-1", "data": "x".repeat(700 * 1024)}}});
-    let updates = (0..3)
-        .map(|_| serde_json::from_value(grow.clone()).expect("an ACP update"))
+const CAP: usize = 1 << 20;
+const CUT_MARK: &str = "[output cut at 1 MiB]\n";
+
+/// The bytes `exec-1`'s terminal holds after `chunks`, then after `whole` sent at its exit.
+async fn command_output(chunks: &[&str], whole: Option<&str>) -> Vec<u8> {
+    let mut updates = vec![json!({"sessionUpdate": "tool_call", "toolCallId": "exec-1",
+        "title": "build", "name": "exec_command"})];
+    updates.extend(chunks.iter().map(|data| {
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": "exec-1",
+            "_meta": {"terminal_output": {"terminal_id": "exec-1", "data": data}}})
+    }));
+    updates.extend(whole.map(|text| {
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": "exec-1",
+            "content": [{"type": "content", "content": {"type": "text", "text": text}}],
+            "_meta": {"terminal_exit": {"terminal_id": "exec-1", "exit_code": 1}}})
+    }));
+    let updates = updates
+        .into_iter()
+        .map(|update| serde_json::from_value(update).expect("an ACP update"))
         .collect();
-    let held = wire(&folded(updates).await[0]);
-    let data = held["output"]["data"].as_str().expect("output is held");
-    let bytes = data_encoding::BASE64.decode(data.as_bytes());
-    assert_eq!(bytes.expect("base64").len(), 1 << 20);
+    let entries = folded(updates).await;
+    let terminal = entries
+        .iter()
+        .map(wire)
+        .find(|body| body["sessionUpdate"] == "terminal_update")
+        .expect("a terminal is held");
+    let data = terminal["output"]["data"].as_str().expect("output is held");
+    data_encoding::BASE64
+        .decode(data.as_bytes())
+        .expect("base64")
+}
+
+fn cut(kept: &str) -> Vec<u8> {
+    format!("{kept}{CUT_MARK}").into_bytes()
+}
+
+#[tokio::test]
+async fn a_commands_output_cut_at_a_mebibyte_ends_with_one_line_saying_so() {
+    let chunk = "x".repeat(700 * 1024);
+    let held = command_output(&[&chunk, &chunk, &chunk, "exit 1\n"], None).await;
+    assert!(held == cut(&format!("{}\n", "x".repeat(CAP))));
+}
+
+#[tokio::test]
+async fn a_commands_output_is_marked_only_once_something_is_left_out_of_it() {
+    let full = "x".repeat(CAP);
+    assert!(command_output(&[&full], None).await == full.as_bytes());
+    assert!(command_output(&[&full, "more", "more"], None).await == cut(&format!("{full}\n")));
+
+    let lines = "x\n".repeat(CAP / 2);
+    assert!(command_output(&[&lines, "more"], None).await == cut(&lines));
+}
+
+#[tokio::test]
+async fn a_whole_output_sent_at_a_commands_end_is_marked_where_it_is_cut() {
+    let whole = "y".repeat(CAP + 1);
+    let marked = cut(&format!("{}\n", "y".repeat(CAP)));
+    assert!(command_output(&["y\n"], Some(&whole)).await == marked);
+    assert!(command_output(&[&whole, "late"], Some(&whole)).await == marked);
+}
+
+#[tokio::test]
+async fn a_cut_inside_a_character_leaves_the_mark_on_its_own_line() {
+    let accented = format!("x{}", "é".repeat(CAP / 2));
+    let held = command_output(&[&accented], None).await;
+    let shown = String::from_utf8_lossy(&held);
+    assert!(shown.ends_with(&format!("é\u{fffd}\n{CUT_MARK}")));
 }
 
 /// Every entry the translation produces must survive a round trip through

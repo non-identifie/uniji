@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 use uniji_protocol::prompt::{PromptCapabilities, PromptImageCapabilities};
 use uniji_protocol::session::{
     Checkout, ForkCapability, ForkHistory, RewindCapability, RewindMode, SessionInfo,
-    SessionInfoCapabilities, SessionInfoMeta, SessionMark, SessionState, SettingReading,
+    SessionInfoCapabilities, SessionInfoMeta, SessionMark, SessionOrigin, SessionState,
+    SettingReading,
 };
 use uniji_server::state::{bound_status, needs_user};
 
@@ -51,12 +52,16 @@ pub(crate) fn live_only(listed: &Value) -> bool {
 /// would have listed it: the dashboard backfills archived pins, which that socket never listed.
 pub(crate) fn shown_unheld(row: &Value) -> bool {
     let source = row["source"].as_str().unwrap_or_default();
-    let archived = match &row["archived"] {
+    shown(row) && !INTERNAL_SOURCES.contains(&source) && !is_archived(row)
+}
+
+/// `GET /api/sessions` answers the flag as a boolean, `GET /api/sessions/{id}` as 0 or 1.
+pub(crate) fn is_archived(row: &Value) -> bool {
+    match &row["archived"] {
         Value::Bool(archived) => *archived,
         Value::Number(archived) => archived.as_u64().is_some_and(|archived| archived > 0),
         _ => false,
-    };
-    shown(row) && !INTERNAL_SOURCES.contains(&source) && !archived
+    }
 }
 
 /// Hermes branches every stored session whole and fork
@@ -86,6 +91,7 @@ pub(crate) const PLACED: &[&str] = &[
     "pinned",
     "last_read_at",
     "last_activity_at",
+    BRANCHED_FROM,
 ];
 
 /// Copies onto `row` where `stored` says its session works, and when it last did.
@@ -159,6 +165,9 @@ fn model_settings(model: &Value) -> Option<Vec<SettingReading>> {
     Some(uniji_server::model_config::readings(&settings.options()))
 }
 
+/// The row member naming the session a branch was copied from.
+pub(crate) const BRANCHED_FROM: &str = "_branched_from";
+
 pub(crate) fn summary(row: &Value, standing: Option<Standing>) -> Option<SessionInfo> {
     let background_ask = standing
         .as_ref()
@@ -223,6 +232,7 @@ pub(crate) fn summary(row: &Value, standing: Option<Standing>) -> Option<Session
             pending_archive: None,
             unattended: false,
             parent: None,
+            origin: None,
             subagent: false,
         },
         extensions: serde_json::Map::new(),
@@ -230,7 +240,8 @@ pub(crate) fn summary(row: &Value, standing: Option<Standing>) -> Option<Session
     if let Some(bot) = crate::bots::bot(row) {
         uniji_server::bot::mark(&mut summary, &bot);
     }
-    Some(summary)
+    let source = text(BRANCHED_FROM).map(SessionOrigin::forked);
+    Some(uniji_server::origin::starts_under(summary, source))
 }
 
 fn status(standing: Option<&Standing>) -> SessionState {

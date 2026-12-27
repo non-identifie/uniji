@@ -42,6 +42,8 @@ use uniji_protocol::session::{NewSessionRequest, NewSessionResponse};
 
 #[path = "acp/ending.rs"]
 mod ending;
+#[path = "acp/lost.rs"]
+mod lost;
 #[path = "acp/reload.rs"]
 mod reload;
 #[path = "acp/subagents.rs"]
@@ -1820,9 +1822,9 @@ async fn a_prompt_running_when_its_session_is_closed_or_deleted_is_answered() {
             answers.insert(message["id"].as_str().expect("an id").to_owned(), message);
         }
         assert_eq!(answers[&released]["result"], json!({}), "{method}");
-        assert!(
-            answers[&held].get("result").is_some(),
-            "{method}: the prompt is answered: {:?}",
+        assert_eq!(
+            answers[&held]["result"]["stopReason"], "cancelled",
+            "{method}: {:?}",
             answers[&held]
         );
     }
@@ -1830,4 +1832,36 @@ async fn a_prompt_running_when_its_session_is_closed_or_deleted_is_answered() {
 
 fn load(fixture: &Fixture, session: &str) -> Value {
     json!({"sessionId": session, "cwd": fixture.cwd, "mcpServers": []})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_the_editor_listed_is_titled_without_a_second_list() {
+    let fixture = Fixture::new().await;
+    let mut child = fixture.bridge();
+    let mut editor = Editor::on(&mut child);
+    editor.initialize().await;
+    let session = new_session(&fixture, &mut editor).await;
+
+    let lists = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&lists);
+    let tap = ending::Wiretap::on(&fixture, move |message| {
+        if message["result"]["sessions"].is_array() {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+        false
+    });
+    let mut child = tap.bridge(&fixture);
+    let mut editor = Editor::on(&mut child);
+    editor.initialize().await;
+    editor.call("session/list", json!({})).await;
+    for title in ["First", "Second"] {
+        editor
+            .call(
+                "session/set_title",
+                json!({"sessionId": session, "title": title}),
+            )
+            .await;
+    }
+
+    assert_eq!(lists.load(Ordering::SeqCst), 1);
 }

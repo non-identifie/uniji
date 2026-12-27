@@ -8,22 +8,23 @@
 mod lifecycle;
 mod lower;
 mod media;
+mod prompts;
 mod questions;
 mod subagents;
 mod terminals;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use agent_client_protocol::v1::schema::{
-    CancelNotification, CloseSessionRequest, CloseSessionResponse, CompleteElicitationNotification,
-    DeleteSessionRequest, DeleteSessionResponse, ForkSessionRequest, ForkSessionResponse,
-    InitializeRequest, InitializeResponse, ListSessionsRequest, ListSessionsResponse,
-    LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse, PromptRequest,
-    PromptResponse, ResumeSessionRequest, ResumeSessionResponse, SessionNotification,
-    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
-    SetSessionTitleRequest, SetSessionTitleResponse, StopReason,
+    CancelNotification, CloseSessionRequest, CloseSessionResponse, DeleteSessionRequest,
+    DeleteSessionResponse, ForkSessionRequest, ForkSessionResponse, InitializeRequest,
+    InitializeResponse, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
+    LoadSessionResponse, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
+    ResumeSessionRequest, ResumeSessionResponse, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionTitleRequest,
+    SetSessionTitleResponse, StopReason,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{Agent, Client, ConnectTo as _, Lines};
@@ -33,15 +34,14 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 use tokio::sync::{mpsc, oneshot};
-use uniji_client::questions::{Heard, Questions};
 use uniji_client::{DaemonWriter, Incoming, LineReader, UnixLink};
 use uniji_protocol::envelope::{Envelope, RequestId, ResponsePayload, RpcError};
+use uniji_protocol::event::Event;
 use uniji_protocol::initialize::{
     InitializeRequest as DaemonInitialize, InitializeRequestExt as _,
 };
 use uniji_protocol::method::{FILE_FETCH, OPEN_SESSION, PAGE};
 use uniji_protocol::notification::{SERVER_STOPPING, SESSION_CHANGED};
-use uniji_protocol::question::{CANCEL_REQUEST, COMPLETE_ELICITATION};
 use uniji_protocol::sequence::Seq;
 use uniji_protocol::session::OpenSessionResponse;
 use uniji_protocol::update::{EntryMeta, SESSION_UPDATE, SessionUpdateNotification};
@@ -49,7 +49,8 @@ use uniji_protocol::update::{EntryMeta, SESSION_UPDATE, SessionUpdateNotificatio
 use crate::exit::{ExitKind, Failure};
 
 use lower::Lowering;
-use questions::{Asked, Lowered, Shows};
+use prompts::{End, Ended, Prompts};
+use questions::{Questions, Shows};
 use subagents::Place;
 
 /// The ACP versions the editor side speaks.
@@ -210,20 +211,12 @@ struct Bridge {
     writer: tokio::sync::Mutex<DaemonWriter>,
     waiting: Mutex<HashMap<RequestId, Waiter>>,
     sessions: Mutex<HashMap<String, Session>>,
-    /// The sessions a list or a creation on this connection named, which the daemon's hub
-    /// routes to the server holding them; any other goes to its core.
-    named: Mutex<HashSet<String>>,
+    /// The sessions a list showed to be no sub-agent's.
+    roots: Mutex<HashSet<String>>,
     shows: Mutex<Shows>,
-    questions: Mutex<Questions>,
-    /// The editor's request for each question asked of it, withdrawn by a send. The sender sent is
-    /// answered once the withdrawal is on its way to the editor.
-    withdrawals: Mutex<HashMap<RequestId, oneshot::Sender<oneshot::Sender<()>>>>,
+    questions: Questions,
     /// Held while a session is loaded or resumed: a second load starts once the first settled.
     loads: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// The questions of a session the editor is loading, asked once its load is answered.
-    opening: Mutex<HashMap<String, Vec<Asked>>>,
-    /// The URL elicitations the editor was asked, until the daemon completes them.
-    pages: Mutex<HashSet<String>>,
     turn_ids: AtomicU64,
     /// The daemon's lines are no longer read, so no fetch is answered.
     read_closed: AtomicBool,
@@ -258,12 +251,7 @@ struct Session {
     /// The editor's load of the session, or of the one above it, is not answered.
     loading: bool,
     lowering: Lowering,
-    /// The editor's prompts not yet answered, each answered on its turn's `idle`.
-    turns: HashMap<u64, Turn>,
-    /// The prompts of `turns` the daemon inserted, in the order it did: the first one's turn
-    /// is the one a turn's `idle` ends.
-    inserted: VecDeque<Inserted>,
-    replayed: Replayed,
+    prompts: Prompts<oneshot::Sender<End>>,
     held: Vec<SessionUpdate>,
     own: HashSet<String>,
     /// The session's updates while its transcript is read, less the entry updates raised
@@ -275,154 +263,15 @@ struct Session {
     title: Option<String>,
 }
 
-#[derive(Debug)]
-struct Turn {
-    ended: oneshot::Sender<Value>,
-    /// The editor shows the prompt, as it does not once it loads the session over it.
-    shown: bool,
-}
-
-#[derive(Debug)]
-struct Inserted {
-    turn: u64,
-    /// The `user_message` it was recorded as.
-    message: Option<String>,
-    /// Inserted before the load now running, whose transcript therefore holds it.
-    before_load: bool,
-}
-
-/// What a load reads of the turns its session's prompts wait on. A turn's `idle` alone does not
-/// say which turn it ends here, since the daemon leaves out one its replay covers.
-#[derive(Debug, Default)]
-struct Replayed {
-    open: Vec<String>,
-    /// What ended each `user_message`'s turn, shaped as the `idle` that would have.
-    ends: HashMap<String, Value>,
-    error: Option<Value>,
-    states: Vec<Value>,
-}
-
-impl Replayed {
-    fn read(&mut self, entry: &Value) {
-        match entry["sessionUpdate"].as_str() {
-            // One raised just before the replay is read again in its place there.
-            Some("user_message") => {
-                if let Some(message) = entry["messageId"].as_str() {
-                    self.ends.remove(message);
-                    self.open.retain(|open| open != message);
-                    self.open.push(message.to_owned());
-                }
-            }
-            Some("_sh.uniji/error") => self.error = Some(turn_error(entry)),
-            Some("_sh.uniji/turn_end") => {
-                let mut end = json!({"stopReason": entry["stopReason"]});
-                if let Some(error) = self.error.take() {
-                    end["error"] = error;
-                }
-                let closed = self.open.drain(..).map(|message| (message, end.clone()));
-                self.ends.extend(closed);
-            }
-            _ => {}
-        }
-    }
-}
-
-/// A turn's error as its `idle` carries it, from the entry that recorded it.
-fn turn_error(entry: &Value) -> Value {
-    if entry["failure"].is_object() {
-        return json!({"code": INTERNAL_ERROR, "message": entry["message"],
-            "data": {"sessionFailure": entry["failure"]}});
-    }
-    let code = entry["code"].as_str();
-    match code.and_then(|code| code.parse::<i32>().ok()) {
-        Some(code) => json!({"code": code, "message": entry["message"]}),
-        None => json!({"code": INTERNAL_ERROR, "message": entry["message"],
-            "data": {"code": code}}),
-    }
-}
-
 impl Session {
     /// The editor starts over on the session, whose prompts still wait on their turns.
     fn reloading(held: Option<Self>) -> Self {
-        let mut held = held.unwrap_or_default();
-        for turn in held.turns.values_mut() {
-            turn.shown = false;
-        }
-        for prompt in &mut held.inserted {
-            prompt.before_load = true;
-        }
+        let mut prompts = held.map(|held| held.prompts).unwrap_or_default();
+        prompts.load();
         Self {
             loading: true,
-            turns: held.turns,
-            inserted: held.inserted,
+            prompts,
             ..Self::default()
-        }
-    }
-
-    fn end_next(&mut self, idle: &Value) {
-        if let Some(prompt) = self.inserted.pop_front() {
-            self.end(&prompt, idle);
-        }
-    }
-
-    fn end(&mut self, prompt: &Inserted, idle: &Value) {
-        if let Some(turn) = self.turns.remove(&prompt.turn) {
-            let _ = turn.ended.send(idle.clone());
-        }
-    }
-
-    /// The load is over: answers each prompt whose turn ended during it, from the transcript
-    /// when it was `read`, else from each `idle` in turn.
-    fn answer_replayed(&mut self, read: bool) {
-        let Replayed {
-            open,
-            mut ends,
-            states,
-            ..
-        } = std::mem::take(&mut self.replayed);
-        let ended = |state: &&Value| state["state"] == "idle" && !state["stopReason"].is_null();
-        if !read {
-            for idle in states.iter().filter(ended) {
-                self.end_next(idle);
-            }
-            return;
-        }
-        // A prompt a rewind took off the transcript has no other end than the session's `idle`.
-        let resting = states.last().filter(|state| state["state"] == "idle");
-        let gone = resting.map(|last| states.iter().rfind(ended).unwrap_or(last));
-        for prompt in std::mem::take(&mut self.inserted) {
-            let message = prompt.message.as_ref();
-            let end = message.and_then(|id| ends.remove(id)).or_else(|| {
-                let missing = prompt.before_load && message.is_none_or(|id| !open.contains(id));
-                gone.filter(|_| missing).cloned()
-            });
-            match end {
-                Some(end) => self.end(&prompt, &end),
-                None => self.inserted.push_back(prompt),
-            }
-        }
-        if self.turns.len() > self.inserted.len() {
-            self.replayed.ends = ends;
-        }
-    }
-
-    /// The daemon inserted the prompt of `turn`, whose turn a load may have read the end of
-    /// before this was heard.
-    fn insert(&mut self, turn: u64, message: Option<&str>) {
-        if !self.turns.contains_key(&turn) {
-            return;
-        }
-        let prompt = Inserted {
-            turn,
-            message: message.map(str::to_owned),
-            before_load: false,
-        };
-        let ended = message
-            .filter(|_| !self.loading)
-            .and_then(|id| self.replayed.ends.remove(id));
-        match ended {
-            Some(end) => self.end(&prompt, &end),
-            None => self.inserted.push_back(prompt),
         }
     }
 
@@ -433,13 +282,6 @@ impl Session {
             ..Self::default()
         }
     }
-
-    /// A prompt the editor shows is not yet inserted, so a user message may be its own.
-    fn inserting(&self) -> bool {
-        self.turns
-            .iter()
-            .any(|(id, turn)| turn.shown && self.inserted.iter().all(|prompt| prompt.turn != *id))
-    }
 }
 
 impl Bridge {
@@ -448,35 +290,18 @@ impl Bridge {
             writer: tokio::sync::Mutex::new(writer),
             waiting: Mutex::default(),
             sessions: Mutex::default(),
-            named: Mutex::default(),
+            roots: Mutex::default(),
             shows: Mutex::default(),
-            questions: Mutex::default(),
-            withdrawals: Mutex::default(),
+            questions: Questions::default(),
             loads: Mutex::default(),
-            opening: Mutex::default(),
-            pages: Mutex::default(),
             turn_ids: AtomicU64::new(0),
             read_closed: AtomicBool::new(false),
             agent,
         }
     }
 
-    fn questions(&self) -> std::sync::MutexGuard<'_, Questions> {
-        self.questions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
     fn waiting(&self) -> std::sync::MutexGuard<'_, HashMap<RequestId, Waiter>> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn withdrawals(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<RequestId, oneshot::Sender<oneshot::Sender<()>>>> {
-        self.withdrawals
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
     }
 
     async fn load_alone(&self, session: &str) -> tokio::sync::OwnedMutexGuard<()> {
@@ -487,14 +312,6 @@ impl Bridge {
         load.lock_owned().await
     }
 
-    fn opening(&self) -> std::sync::MutexGuard<'_, HashMap<String, Vec<Asked>>> {
-        self.opening.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn pages(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
-        self.pages.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     async fn reply(&self, reply: &Envelope) {
         let _ = self.writer.lock().await.reply(reply).await;
     }
@@ -503,37 +320,44 @@ impl Bridge {
         *self.shows.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn named(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
-        self.named.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     async fn list(&self, params: Value) -> Result<Value, agent_client_protocol::Error> {
         let (answered, answer) = oneshot::channel();
         self.send("session/list", params, Waiter::List(answered))
             .await?;
         let listed = settled(answer.await)?;
-        self.named().extend(
-            listed["sessions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|row| !is_subagent(row))
+        let rows = listed["sessions"].as_array().into_iter().flatten();
+        self.roots().extend(
+            rows.filter(|row| !is_subagent(row))
                 .filter_map(|row| row["sessionId"].as_str().map(str::to_owned)),
         );
         Ok(listed)
     }
 
-    /// Lists until `session` is named, archived or not, so the hub routes it to a relayed
-    /// server holding it even when the editor opens it without listing first.
-    async fn name(&self, session: &str) -> Result<(), agent_client_protocol::Error> {
-        self.refuse_subagent(session)?;
-        let mut params = json!({"archived": "include"});
-        while !self.named().contains(session) {
+    fn roots(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.roots.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reads the whole list, placing the sub-agents in it.
+    async fn list_all(&self) -> Result<(), agent_client_protocol::Error> {
+        let mut params = json!({});
+        loop {
             let listed = self.list(params).await?;
             let Some(cursor) = listed["nextCursor"].as_str() else {
-                break;
+                return Ok(());
             };
-            params = json!({"archived": "include", "cursor": cursor});
+            params = json!({"cursor": cursor});
+        }
+    }
+
+    /// Refuses a sub-agent's session, reading the list for one the bridge knows nothing of: only
+    /// its row says it is a sub-agent's.
+    async fn refuse_listed_subagent(
+        &self,
+        session: &str,
+    ) -> Result<(), agent_client_protocol::Error> {
+        let is_known = self.sessions().contains_key(session) || self.roots().contains(session);
+        if !is_known {
+            self.list_all().await?;
         }
         self.refuse_subagent(session)
     }
@@ -552,26 +376,15 @@ impl Bridge {
     /// Reads the list for the sub-agents running now, whose rows are placed as they are read,
     /// then for the ended ones above them, which no list holds.
     async fn list_subagents(&self, editor: &ConnectionTo<Client>) {
-        let mut params = json!({});
-        loop {
-            let listed = match self.list(params).await {
-                Ok(listed) => listed,
-                Err(error) => {
-                    dropped("the sub-agents the session list holds", &error);
-                    break;
-                }
-            };
-            let Some(cursor) = listed["nextCursor"].as_str() else {
-                break;
-            };
-            params = json!({"cursor": cursor});
+        if let Err(error) = self.list_all().await {
+            dropped("the sub-agents the session list holds", &error);
         }
         let mut read = HashSet::new();
         loop {
             let missing = subagents::missing_parents(&self.sessions());
             let Some(id) = missing
                 .into_iter()
-                .find(|id| !self.named().contains(id) && !read.contains(id))
+                .find(|id| !self.roots().contains(id) && !read.contains(id))
             else {
                 break;
             };
@@ -700,15 +513,13 @@ impl Bridge {
     }
 
     /// The editor no longer holds `session`: a prompt still waiting on its turn is answered
-    /// cancelled, since the daemon may drop the `idle` that would end it.
+    /// cancelled.
     fn release(&self, session: &str) {
-        self.opening().remove(session);
+        self.questions.forget(session);
         let mut sessions = self.sessions();
         subagents::forget(&mut sessions, session);
         if let Some(held) = sessions.remove(session) {
-            for (_, turn) in held.turns {
-                let _ = turn.ended.send(json!({"stopReason": "cancelled"}));
-            }
+            held.prompts.released().for_each(answer_prompt);
         }
     }
 
@@ -789,7 +600,7 @@ impl Bridge {
             self.read_parents(&body).await;
             let mut sessions = self.sessions();
             if let Some(held) = sessions.get_mut(session) {
-                held.replayed.read(&body);
+                held.prompts.read(&body);
             }
             let meta = EntryMeta::add(entry);
             for update in lowered(
@@ -1072,9 +883,6 @@ async fn new_session(
         params["_meta"] = json!({"sh.uniji/sessionNew": {"agent": agent}});
     }
     let created = bridge.request("session/new", params).await?;
-    if let Some(session) = created["sessionId"].as_str() {
-        bridge.named().insert(session.to_owned());
-    }
     Ok(Opened {
         response: read(json!({
             "sessionId": created["sessionId"],
@@ -1132,9 +940,9 @@ async fn load_session(
     request: &LoadSessionRequest,
 ) -> Result<Opened<LoadSessionResponse>, agent_client_protocol::Error> {
     let session = request.session_id.to_string();
-    bridge.name(&session).await?;
+    bridge.refuse_listed_subagent(&session).await?;
     bridge.open(&session);
-    bridge.opening().insert(session.clone(), Vec::new());
+    bridge.questions.hold(&session);
     let replayed = bridge
         .request(
             "session/resume",
@@ -1220,8 +1028,8 @@ async fn run_prompt(
         .sessions()
         .entry(session.clone())
         .or_default()
-        .turns
-        .insert(turn, Turn { ended, shown: true });
+        .prompts
+        .sent(turn, ended);
     let (answered, answer) = oneshot::channel();
     let params = json!({"sessionId": session, "prompt": request.prompt});
     let waiter = Waiter::Prompt {
@@ -1235,24 +1043,18 @@ async fn run_prompt(
     };
     if let Err(error) = inserted {
         if let Some(held) = bridge.sessions().get_mut(&session) {
-            held.turns.remove(&turn);
+            held.prompts.refused(turn);
         }
         if i32::from(error.code) == REQUEST_CANCELLED {
             return Ok(PromptResponse::new(StopReason::Cancelled));
         }
         return Err(error);
     }
-    let idle = end.await.map_err(|_| {
+    let end = end.await.map_err(|_| {
         agent_client_protocol::Error::internal_error()
             .data("the Uniji daemon closed the connection")
     })?;
-    if idle["stopReason"] == "error" {
-        return Err(read(idle["error"].clone())
-            .unwrap_or_else(|_| agent_client_protocol::Error::internal_error()));
-    }
-    let stop_reason =
-        serde_json::from_value(idle["stopReason"].clone()).unwrap_or(StopReason::EndTurn);
-    Ok(PromptResponse::new(stop_reason))
+    end.answer()
 }
 
 /// Carries the daemon's lines to the editor until the daemon closes. One task reads them,
@@ -1300,7 +1102,7 @@ async fn pump(
     };
     let (reason, ()) = tokio::join!(reading, handle(bridge, &editor, queue));
     bridge.waiting().clear();
-    bridge.withdrawals().clear();
+    bridge.questions.close();
     let said = reason.map_or_else(String::new, |reason| format!(": {reason}"));
     Err(Failure::error(
         ExitKind::NoDaemon,
@@ -1361,124 +1163,9 @@ async fn handle(
                     retitled(bridge, editor, row);
                 }
             }
-            envelope => heard(bridge, editor, envelope).await,
+            envelope => questions::heard(bridge, editor, envelope).await,
         }
     }
-}
-
-/// A question the daemon asks, or its withdrawal, which also withdraws the editor's request
-/// and leaves the editor's answer to it unsent.
-async fn heard(bridge: &Arc<Bridge>, editor: &ConnectionTo<Client>, envelope: Envelope) {
-    // Before the wait on the editor's request: an answer read during it finds nothing to answer.
-    let heard = bridge.questions().heard(&envelope);
-    if let Envelope::Notification {
-        method,
-        params: Some(params),
-    } = &envelope
-        && method == CANCEL_REQUEST
-        && let Ok(id) = serde_json::from_value::<RequestId>(params["requestId"].clone())
-    {
-        withdraw(bridge, &id).await;
-    }
-    if let Envelope::Notification {
-        method,
-        params: Some(params),
-    } = &envelope
-        && method == COMPLETE_ELICITATION
-        && let Some(page) = params["elicitationId"].as_str()
-        && bridge.pages().remove(page)
-    {
-        let _ = editor.send_notification(CompleteElicitationNotification::new(page.to_owned()));
-    }
-    match (heard, envelope) {
-        (Heard::Reply(reply), _) => bridge.reply(&reply).await,
-        (Heard::Held, Envelope::Request { id, method, params }) => ask(
-            bridge,
-            editor,
-            Asked {
-                id,
-                method,
-                params: params.unwrap_or_default(),
-            },
-        ),
-        _ => {}
-    }
-}
-
-/// Returns once the withdrawal is sent, so what the daemon says next, such as the turn's end,
-/// reaches the editor after it.
-async fn withdraw(bridge: &Bridge, id: &RequestId) {
-    let Some(withdraw) = bridge.withdrawals().remove(id) else {
-        return;
-    };
-    let (sent, withdrawn) = oneshot::channel();
-    if withdraw.send(sent).is_ok() {
-        let _ = withdrawn.await;
-    }
-}
-
-/// Asks the editor `asked`, unless its session is loading or the editor cannot show it.
-fn ask(bridge: &Arc<Bridge>, editor: &ConnectionTo<Client>, mut asked: Asked) {
-    if let Some(session) = asked.session()
-        && let Some(held) = bridge.opening().get_mut(session)
-    {
-        held.push(asked);
-        return;
-    }
-    let child = asked
-        .session()
-        .zip(asked.tool_call())
-        .and_then(|(root, call)| subagents::asker(&bridge.sessions(), root, call));
-    if let Some(child) = child {
-        asked.params["sessionId"] = child.into();
-    }
-    let lowered = match Lowered::of(&asked, bridge.shows()) {
-        Ok(Some(lowered)) => lowered,
-        Ok(None) => return,
-        Err(error) => {
-            let what = format!("a {} that does not read as ACP v1", asked.method);
-            return dropped(&what, &error);
-        }
-    };
-    let (withdraw, withdrawn) = oneshot::channel();
-    bridge.withdrawals().insert(asked.id.clone(), withdraw);
-    // Read once a withdrawal can find the request, since a load asks from a task of its own.
-    if !bridge.questions().holds(&asked.id) {
-        bridge.withdrawals().remove(&asked.id);
-        return;
-    }
-    if let Some(page) = asked.page() {
-        bridge.pages().insert(page.to_owned());
-    }
-    let (bridge, editor) = (Arc::clone(bridge), editor.clone());
-    let Asked { id, method, .. } = asked;
-    tokio::spawn(async move {
-        let answer = tokio::select! {
-            answer = lowered.ask(&editor) => answer,
-            sent = withdrawn => {
-                if let Ok(sent) = sent {
-                    let _ = sent.send(());
-                }
-                return;
-            }
-        };
-        bridge.withdrawals().remove(&id);
-        match answer {
-            Ok(result) => {
-                if bridge.questions().answered(&id) {
-                    bridge.reply(&Envelope::result(id, result)).await;
-                }
-            }
-            Err(error) if left(&error) => {}
-            Err(error) => dropped(&format!("the editor's error to a {method}"), &error),
-        }
-    });
-}
-
-/// The editor closed before answering, so `error` is none of its own.
-fn left(error: &agent_client_protocol::Error) -> bool {
-    agent_client_protocol::is_incoming_transport_closed(error)
-        || agent_client_protocol::is_connection_terminated(error)
 }
 
 /// A session's questions, and its sub-agents' state, reach the editor after the answer to its
@@ -1488,13 +1175,14 @@ fn loaded(bridge: &Arc<Bridge>, editor: &ConnectionTo<Client>, session: &str, re
     let mut sessions = bridge.sessions();
     subagents::settle(&mut sessions, editor, session, bridge.shows());
     if let Some(opened) = sessions.get_mut(session) {
-        opened.answer_replayed(read);
+        opened
+            .prompts
+            .loaded(read)
+            .into_iter()
+            .for_each(answer_prompt);
     }
     drop(sessions);
-    let held = bridge.opening().remove(session).unwrap_or_default();
-    for asked in held {
-        ask(bridge, editor, asked);
-    }
+    questions::ask_held(bridge, editor, session);
 }
 
 fn answer(
@@ -1532,7 +1220,12 @@ fn answer(
         Waiter::Snapshot { session, answered } => {
             let mut sessions = bridge.sessions();
             if let ResponsePayload::Result(snapshot) = &payload {
-                subagents::moved(&mut sessions, editor, &session, &ended_as(snapshot));
+                subagents::moved(
+                    &mut sessions,
+                    editor,
+                    &session,
+                    &prompts::ended_as(snapshot),
+                );
                 if let Some(raised) = sessions
                     .get_mut(&session)
                     .and_then(|held| held.reading.as_mut())
@@ -1560,8 +1253,10 @@ fn inserted(
     let Some(held) = sessions.get_mut(session) else {
         return;
     };
-    let shown = held.turns.get(&turn).is_none_or(|turn| turn.shown);
-    held.insert(turn, message);
+    let shown = held.prompts.is_shown(turn);
+    if let Some(ended) = held.prompts.inserted(turn, message) {
+        answer_prompt(ended);
+    }
     if let Some(message) = message
         && shown
     {
@@ -1597,16 +1292,8 @@ fn retitled(bridge: &Bridge, editor: &ConnectionTo<Client>, row: &Value) {
     }
 }
 
-/// A session's state as its snapshot has it, with the stop reason its transcript ends on.
-fn ended_as(snapshot: &Value) -> Value {
-    let last = snapshot["transcript"].as_array().and_then(|all| all.last());
-    let mut state = json!({"state": snapshot["state"]});
-    if let Some(entry) = last.filter(|_| snapshot["state"] == "idle")
-        && entry["body"]["sessionUpdate"] == "_sh.uniji/turn_end"
-    {
-        state["stopReason"] = entry["body"]["stopReason"].clone();
-    }
-    state
+fn answer_prompt(ended: Ended<oneshot::Sender<End>>) {
+    let _ = ended.answer.send(ended.end);
 }
 
 async fn session_update(
@@ -1669,18 +1356,15 @@ fn show(
         if subagents::moved(sessions, editor, session, &notification.update) {
             return;
         }
-        if let Some(held) = sessions.get_mut(session) {
-            if held.loading {
-                held.replayed.states.push(notification.update.clone());
-            } else if notification.update["state"] == "idle" {
-                held.end_next(&notification.update);
-            }
+        if let Some(held) = sessions.get_mut(session)
+            && let Some(event) = state_event(notification)
+            && let Some(ended) = held.prompts.moved(&event)
+        {
+            answer_prompt(ended);
         }
         return;
     }
-    if held.loading {
-        held.replayed.read(&notification.update);
-    }
+    held.prompts.read(&notification.update);
     let updates = lowered(
         sessions,
         editor,
@@ -1696,12 +1380,21 @@ fn show(
         if is_own(&held.own, &update) {
             continue;
         }
-        if held.inserting() && matches!(update, SessionUpdate::UserMessageChunk(_)) {
+        if held.prompts.inserting() && matches!(update, SessionUpdate::UserMessageChunk(_)) {
             held.held.push(update);
         } else {
             send(editor, session, update);
         }
     }
+}
+
+fn state_event(notification: &SessionUpdateNotification) -> Option<Event> {
+    let event = serde_json::to_value(notification)
+        .and_then(|params| Event::from_notification(SESSION_UPDATE, params).transpose());
+    event
+        .inspect_err(|error| dropped("a state_update", error))
+        .ok()
+        .flatten()
 }
 
 fn is_own(own: &HashSet<String>, update: &SessionUpdate) -> bool {
@@ -1732,112 +1425,6 @@ mod tests {
         };
         assert_eq!(update.available_commands[0].name, "review");
         assert!(commands_of(&json!({"sessionId": "s"})).is_none());
-    }
-
-    /// Two prompts sent before a load, `m1` inserted before it and `m2` during it.
-    fn loading() -> (Session, oneshot::Receiver<Value>, oneshot::Receiver<Value>) {
-        let mut held = Session::default();
-        let ((first, one), (second, two)) = (oneshot::channel(), oneshot::channel());
-        for (id, ended) in [(1, first), (2, second)] {
-            held.turns.insert(id, Turn { ended, shown: true });
-        }
-        let prompt = |turn, message: &str| Inserted {
-            turn,
-            message: Some(message.to_owned()),
-            before_load: false,
-        };
-        held.inserted.push_back(prompt(1, "m1"));
-        let mut held = Session::reloading(Some(held));
-        held.inserted.push_back(prompt(2, "m2"));
-        (held, one, two)
-    }
-
-    fn asked(message: &str) -> Value {
-        json!({"sessionUpdate": "user_message", "messageId": message})
-    }
-
-    fn turn_end(reason: &str) -> Value {
-        json!({"sessionUpdate": "_sh.uniji/turn_end", "stopReason": reason})
-    }
-
-    fn idle(reason: &str) -> Value {
-        json!({"state": "idle", "stopReason": reason})
-    }
-
-    #[test]
-    fn a_loads_transcript_says_which_turn_ended_whatever_idle_arrives() {
-        let (mut held, mut one, mut two) = loading();
-        held.replayed.states.push(idle("end_turn"));
-        let raised = asked("m2");
-        for entry in [&raised, &asked("m1"), &turn_end("cancelled"), &raised] {
-            held.replayed.read(entry);
-        }
-        held.answer_replayed(true);
-        assert_eq!(one.try_recv().expect("ended")["stopReason"], "cancelled");
-        assert!(two.try_recv().is_err(), "its turn runs on");
-        held.end_next(&idle("end_turn"));
-        assert_eq!(two.try_recv().expect("ended")["stopReason"], "end_turn");
-    }
-
-    #[test]
-    fn a_prompt_whose_insertion_is_heard_after_the_load_ends_as_the_transcript_said() {
-        let (mut held, _one, mut two) = loading();
-        held.inserted.pop_back();
-        for entry in [asked("m2"), turn_end("cancelled")] {
-            held.replayed.read(&entry);
-        }
-        held.answer_replayed(true);
-        held.loading = false;
-        assert!(two.try_recv().is_err(), "not yet known by its message");
-        held.insert(2, Some("m2"));
-        assert_eq!(two.try_recv().expect("ended")["stopReason"], "cancelled");
-    }
-
-    #[test]
-    fn a_failed_load_ends_its_prompts_by_each_idle_in_turn() {
-        let (mut held, mut one, mut two) = loading();
-        held.replayed.states = vec![idle("cancelled"), json!({"state": "running"})];
-        held.answer_replayed(false);
-        assert_eq!(one.try_recv().expect("ended")["stopReason"], "cancelled");
-        assert!(two.try_recv().is_err(), "its turn runs on");
-    }
-
-    #[test]
-    fn a_prompt_rewound_off_the_transcript_ends_with_the_session_at_rest() {
-        let (mut held, mut one, mut two) = loading();
-        held.replayed.states = vec![idle("cancelled"), json!({"state": "idle"})];
-        held.answer_replayed(true);
-        assert_eq!(one.try_recv().expect("ended")["stopReason"], "cancelled");
-        assert!(two.try_recv().is_err(), "inserted since, it may yet run");
-    }
-
-    #[test]
-    fn a_turn_that_failed_during_a_load_keeps_its_error() {
-        let failure = json!({"category": "limit"});
-        for (recorded, error) in [
-            (
-                json!({"code": "-32004"}),
-                json!({"code": -32004, "message": "busy"}),
-            ),
-            (
-                json!({"code": "rate_limit"}),
-                json!({"code": -32603, "message": "busy", "data": {"code": "rate_limit"}}),
-            ),
-            (
-                json!({"code": "session_failure", "failure": failure}),
-                json!({"code": -32603, "message": "busy", "data": {"sessionFailure": failure}}),
-            ),
-        ] {
-            let mut entry = recorded;
-            entry["sessionUpdate"] = "_sh.uniji/error".into();
-            entry["message"] = "busy".into();
-            let (mut held, mut one, _two) = loading();
-            held.replayed.read(&asked("m1"));
-            held.replayed.read(&entry);
-            held.replayed.read(&turn_end("error"));
-            held.answer_replayed(true);
-            assert_eq!(one.try_recv().expect("ended")["error"], error);
-        }
     }
 
     #[test]

@@ -3,24 +3,29 @@
 
 use crate::common;
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use serde_json::{Value, json};
+use tokio::sync::broadcast;
 use uniji_hermes::Hub;
 use uniji_hermes::testing::FakeHermes;
-use uniji_protocol::envelope::RpcError;
+use uniji_protocol::envelope::{RpcError, error_code};
 use uniji_protocol::event::Event;
 use uniji_protocol::prompt::{PromptRequest, PromptRequestExt};
 use uniji_protocol::session::{
     ArchiveSessionRequest, DeleteSessionRequest, ForkSessionRequest, RewindMode, RewindRequest,
-    SetSessionTitleRequest, UnarchiveSessionRequest,
+    SessionState, SetSessionTitleRequest, UnarchiveSessionRequest,
 };
 use uniji_protocol::session_options::{
     SessionConfigKind, SessionConfigOption, SessionConfigOptionValue,
     SetSessionConfigOptionRequest, SetSessionConfigOptionRequestExt,
 };
-use uniji_server::backend::Withdrawal;
+use uniji_server::backend::{Emitted, Withdrawal};
 
 use common::{
-    TAPE, answer_turn, connected_to, methods, opened, prompt, runtime, sent, session, user_messages,
+    TAPE, answer_turn, cancel_params, connected_to, event_frame, methods, opened, prompt, runtime,
+    seen, sent, session, spawn_prompt, until, user_messages,
 };
 
 const GENERATION: u64 = 7;
@@ -94,7 +99,7 @@ fn deleted_receipt(ids: &[String]) -> Value {
            "deleted_ids": ids})
 }
 
-async fn relayed() -> (FakeHermes, std::sync::Arc<Hub>) {
+async fn relayed() -> (FakeHermes, Arc<Hub>) {
     let (fake, hub) = connected_to(&relayed_tape()).await;
     opened(&hub).await;
     (fake, hub)
@@ -206,6 +211,155 @@ async fn a_relayed_rewind_hermes_refuses_fails_the_prompt_and_sends_nothing_more
             .iter()
             .all(|submit| submit["text"] != "again")
     );
+}
+
+fn session_busy() -> Value {
+    json!({"code": 4001, "message": "session_busy", "data": {"reason": "session_busy"}})
+}
+
+fn submitted_again(fake: &FakeHermes) -> bool {
+    sent(fake, "prompt.submit")
+        .iter()
+        .any(|submit| submit["text"] == "again")
+}
+
+/// Waits until every frame pushed so far is folded; a repeated usage reading is not announced, so
+/// each call names a `seq` of its own.
+async fn heard(fake: &FakeHermes, events: &mut broadcast::Receiver<Emitted>, seq: u64) {
+    let usage = json!({"usage": {"context_used": 10 + seq, "context_max": 1000}});
+    fake.push(event_frame("session.usage", &usage, seq));
+    until(events, |event| {
+        matches!(event, Event::SessionUsageChanged(_)).then_some(())
+    })
+    .await;
+}
+
+/// A prompt "again" whose rewind Hermes takes and never answers, failed at the translator's deadline.
+async fn prompt_whose_rewind_reply_is_lost(fake: &FakeHermes, hub: &Arc<Hub>) -> RpcError {
+    let mut events = hub.events();
+    fake.answer_next("session.mutate", Ok(rewound(REVISION + 1, GENERATION + 1)));
+    fake.delay("session.mutate");
+    let prompting = spawn_prompt(hub, "again", Withdrawal::never());
+    seen(fake, "session.mutate", 1).await;
+    for step in 0..7 {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::time::resume();
+        // A frame heard at each step keeps the socket from being given up as silent.
+        heard(fake, &mut events, step).await;
+    }
+    let error = prompting.await.expect("joined").expect_err("no reply");
+    fake.release("session.mutate");
+    error
+}
+
+#[tokio::test]
+async fn a_cancel_while_the_rewind_is_unanswered_withdraws_the_prompt() {
+    let (fake, hub) = relayed().await;
+    rewound_to_the_first_prompt(&hub).await;
+    fake.answer_next("session.mutate", Ok(rewound(REVISION + 1, GENERATION + 1)));
+    fake.delay("session.mutate");
+    let prompting = spawn_prompt(&hub, "again", Withdrawal::never());
+    seen(&fake, "session.mutate", 1).await;
+
+    let cancelled = hub.cancel(cancel_params()).await;
+    fake.release("session.mutate");
+    let answered = prompting.await.expect("joined");
+
+    cancelled.expect("the cancel finds the prompt");
+    assert_eq!(
+        answered.expect_err("withdrawn").code,
+        error_code::REQUEST_CANCELLED
+    );
+    assert!(!submitted_again(&fake));
+    assert_eq!(sent(&fake, "session.interrupt").len(), 0);
+    assert_ne!(opened(&hub).await.state, SessionState::Running);
+}
+
+#[tokio::test]
+async fn a_rewind_whose_reply_was_lost_is_sent_again_under_its_request_id() {
+    let (fake, hub) = relayed().await;
+    rewound_to_the_first_prompt(&hub).await;
+    prompt_whose_rewind_reply_is_lost(&fake, &hub).await;
+    let mut events = hub.events();
+    fake.push(event_frame(
+        "session.info",
+        &json!({"revision": REVISION + 1, "execution_generation": GENERATION + 1}),
+        100,
+    ));
+    heard(&fake, &mut events, 101).await;
+    fake.answer_next("session.mutate", Ok(rewound(REVISION + 1, GENERATION + 1)));
+    answer_turn(&fake, json!({"status": "streaming"}));
+
+    prompt(&hub, "again").await;
+
+    let mutations = sent(&fake, "session.mutate");
+    assert_eq!(mutations.len(), 2);
+    assert_eq!(mutations[0], mutations[1]);
+    assert!(submitted_again(&fake));
+}
+
+#[tokio::test]
+async fn a_rewind_refused_by_name_is_sent_again_under_a_fresh_request_id() {
+    let (fake, hub) = relayed().await;
+    rewound_to_the_first_prompt(&hub).await;
+    prompt_whose_rewind_reply_is_lost(&fake, &hub).await;
+    fake.answer_next_error("session.mutate", session_busy());
+    hub.prompt(PromptRequest::text(session(), "again"), Withdrawal::never())
+        .await
+        .expect_err("refused");
+    fake.answer_next("session.mutate", Ok(rewound(REVISION + 1, GENERATION + 1)));
+    answer_turn(&fake, json!({"status": "streaming"}));
+
+    prompt(&hub, "again").await;
+
+    let ids: Vec<Value> = sent(&fake, "session.mutate")
+        .into_iter()
+        .map(|mutation| mutation["request_id"].clone())
+        .collect();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids[0], ids[1]);
+    assert_ne!(ids[1], ids[2]);
+}
+
+#[tokio::test]
+async fn a_rewind_that_fails_leaves_the_session_not_running() {
+    let (fake, hub) = relayed().await;
+    rewound_to_the_first_prompt(&hub).await;
+    fake.answer_next_error("session.mutate", session_busy());
+
+    hub.prompt(PromptRequest::text(session(), "again"), Withdrawal::never())
+        .await
+        .expect_err("refused");
+
+    assert_ne!(opened(&hub).await.state, SessionState::Running);
+    let refused = hub.cancel(cancel_params()).await.expect_err("no turn");
+    assert_eq!(refused.code, error_code::NO_TURN_RUNNING);
+}
+
+#[tokio::test]
+async fn a_rewind_refused_for_another_clients_turn_leaves_that_turn_running() {
+    let theirs = json!({"id": 9000, "role": "user", "content": "theirs"});
+    for (case, stored) in [
+        ("prompt read", vec![theirs]),
+        ("prompt not read", Vec::new()),
+    ] {
+        let (fake, hub) = relayed().await;
+        rewound_to_the_first_prompt(&hub).await;
+        fake.store(stored);
+        fake.answer_next_error("session.mutate", session_busy());
+        fake.delay("session.mutate");
+        let prompting = spawn_prompt(&hub, "again", Withdrawal::never());
+        seen(&fake, "session.mutate", 1).await;
+        let mut events = hub.events();
+        fake.push(event_frame("message.start", &json!({}), 100));
+        heard(&fake, &mut events, 101).await;
+
+        fake.release("session.mutate");
+        prompting.await.expect("joined").expect_err("refused");
+
+        assert_eq!(opened(&hub).await.state, SessionState::Running, "{case}");
+    }
 }
 
 #[tokio::test]

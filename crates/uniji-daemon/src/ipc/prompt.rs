@@ -43,7 +43,7 @@ pub(super) async fn named_sender(
         .map(|entry| entry.label.clone());
     let title = match held {
         Some(title) => title,
-        None => crate::relay_callers::row(state, &session_id)
+        None => crate::session_home::row(state, &session_id)
             .await?
             .map(|row| row.title)
             .ok_or_else(|| {
@@ -147,7 +147,7 @@ pub(crate) async fn served_prompt(
     answering.await
 }
 
-async fn recorded(
+pub(crate) async fn recorded(
     session_id: &str,
     key: &IdempotencyKey,
     state: &SharedState,

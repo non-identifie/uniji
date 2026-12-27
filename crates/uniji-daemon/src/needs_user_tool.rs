@@ -48,25 +48,26 @@ fn check_details(details: &str) -> Result<(), RpcError> {
     Ok(())
 }
 
+/// A request within the protocol's limits.
+pub(crate) fn checked(reason: String, details: Option<String>) -> Result<Request, RpcError> {
+    check_reason(&reason)?;
+    if let Some(details) = &details {
+        check_details(details)?;
+    }
+    Ok(Request::new(reason, details))
+}
+
 pub(crate) async fn declare(
     params: NeedsUserRequest,
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {
-    check_reason(&params.reason)?;
-    if let Some(details) = &params.details {
-        check_details(details)?;
-    }
+    let request = checked(params.reason, params.details)?;
     let session_id = state
         .extensions
         .session_tokens()
         .session(&params.token)
         .ok_or_else(session_gone)?;
-    let shown = set(
-        state,
-        &session_id,
-        Request::new(params.reason, params.details),
-    )
-    .await?;
+    let shown = set(state, &session_id, request).await?;
     encode_result(&NeedsUserResponse { dismissed: !shown })
 }
 

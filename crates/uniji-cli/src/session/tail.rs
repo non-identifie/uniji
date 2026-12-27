@@ -1,5 +1,6 @@
-//! `uniji session tail`: the session's last agent reply.
+//! `uniji session tail`: the session's last agent reply, or its last turns.
 
+use std::num::NonZeroU32;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -7,8 +8,11 @@ use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 
 use uniji_protocol::entry::{EntryBody, TranscriptEntry};
 use uniji_protocol::request::ClientRequest;
-use uniji_protocol::session::{OpenSessionRequest, OpenSessionResponse, PageRequest, PageResponse};
+use uniji_protocol::session::{
+    OpenSessionRequest, OpenSessionResponse, PageRequest, PageResponse, SessionState,
+};
 
+use super::turns::{Turns, start_of};
 use super::{call, connect, write};
 use crate::document;
 
@@ -50,23 +54,22 @@ fn running_note(printed_is_running: bool) -> &'static str {
     }
 }
 
-/// Prints the agent's last reply, or with `json` `{"sessionId", "running",
-/// "transcript"}` holding that turn's entries as the wire has them, `running`
-/// saying whether that turn is still in flight. While a turn runs, the human
-/// output says so on `err`. Reads the transcript from its end, a page at a time.
-///
-/// # Errors
-///
-/// When no daemon runs, the session is not listed, or it holds no agent reply.
-pub async fn tail(
+/// What a session's transcript holds from its end, back to where a search stopped.
+struct Read {
+    transcript: Vec<TranscriptEntry>,
+    state: SessionState,
+    /// Whether the session holds entries before `transcript`.
+    earlier: bool,
+}
+
+/// Reads the transcript from its end, a page at a time, until `found` answers for what is
+/// held; its second argument says that is all there is.
+async fn read_back<T>(
     socket: &Path,
     id: &str,
-    json: bool,
-    out: &mut (impl AsyncWrite + Unpin),
-    err: &mut (impl AsyncWrite + Unpin),
-) -> Result<()> {
+    found: impl Fn(&[TranscriptEntry], bool) -> Option<T>,
+) -> Result<(Read, Option<T>)> {
     let mut connection = connect(socket).await?;
-    super::learn_routes(&mut connection).await?;
     let opened = OpenSessionRequest {
         session_id: id.to_string(),
         limit: Some(PAGE),
@@ -75,15 +78,15 @@ pub async fn tail(
         call(&mut connection, "tail", ClientRequest::OpenSession(opened)).await?,
     )
     .context("reading the session's transcript")?;
-    let newest = opened.transcript.last().map(|entry| entry.turn);
     let mut transcript = opened.transcript;
     let mut earlier = opened.earlier;
-    let turn = loop {
-        if let Some(turn) = last_reply(&transcript, earlier.is_none()) {
-            break turn.to_vec();
+    let answer = loop {
+        let answer = found(&transcript, earlier.is_none());
+        if answer.is_some() {
+            break answer;
         }
         let Some(before) = earlier.take() else {
-            anyhow::bail!("session {id} holds no agent reply yet");
+            break None;
         };
         let page = PageRequest {
             session_id: id.to_string(),
@@ -96,8 +99,79 @@ pub async fn tail(
         earlier = page.earlier;
         transcript.splice(0..0, page.transcript);
     };
+    let read = Read {
+        transcript,
+        state: opened.state,
+        earlier: earlier.is_some(),
+    };
+    Ok((read, answer))
+}
+
+/// The session's last `count` turns, or every turn when it holds fewer.
+///
+/// # Errors
+///
+/// When no daemon runs, the session is not listed, or it holds no turn.
+pub(crate) async fn last_turns(socket: &Path, id: &str, count: NonZeroU32) -> Result<Turns> {
+    let (mut read, start) = read_back(socket, id, |transcript, whole| {
+        start_of(transcript, count.get(), whole)
+    })
+    .await?;
+    if read.transcript.is_empty() {
+        anyhow::bail!("session {id} holds no turn yet");
+    }
+    let start = start.unwrap_or_default();
+    let turns = read.transcript.split_off(start);
+    Ok(Turns::new(turns, &read.state, read.earlier || start > 0))
+}
+
+/// Prints the agent's last reply, or with `turns` the session's last turns: each prompt and
+/// reply, and a line per tool call. With `json`, `{"sessionId", "running", "transcript"}`
+/// holding those turns' entries as the wire has them, `running` saying whether the last of
+/// them is still in flight. A reply printed alone while a turn runs has `err` say whose it is.
+///
+/// # Errors
+///
+/// When no daemon runs, the session is not listed, or it holds no agent reply, or no turn.
+pub async fn tail(
+    socket: &Path,
+    id: &str,
+    turns: Option<NonZeroU32>,
+    json: bool,
+    out: &mut (impl AsyncWrite + Unpin),
+    err: &mut (impl AsyncWrite + Unpin),
+) -> Result<()> {
+    let Some(count) = turns else {
+        return tail_reply(socket, id, json, out, err).await;
+    };
+    let turns = last_turns(socket, id, count).await?;
+    let text = if json {
+        document::render(&document::Tail {
+            session_id: id,
+            running: turns.running,
+            transcript: &turns.entries,
+        })?
+    } else {
+        format!("{}\n", turns.text())
+    };
+    write(out, &text).await
+}
+
+async fn tail_reply(
+    socket: &Path,
+    id: &str,
+    json: bool,
+    out: &mut (impl AsyncWrite + Unpin),
+    err: &mut (impl AsyncWrite + Unpin),
+) -> Result<()> {
+    let (read, turn) = read_back(socket, id, |transcript, whole| {
+        last_reply(transcript, whole).map(<[TranscriptEntry]>::to_vec)
+    })
+    .await?;
+    let turn = turn.with_context(|| format!("session {id} holds no agent reply yet"))?;
+    let newest = read.transcript.last().map(|entry| entry.turn);
     let printed_is_running =
-        opened.state.has_turn() && turn.first().map(|entry| entry.turn) == newest;
+        read.state.has_turn() && turn.first().map(|entry| entry.turn) == newest;
     let text = if json {
         document::render(&document::Tail {
             session_id: id,
@@ -105,7 +179,7 @@ pub async fn tail(
             transcript: &turn,
         })?
     } else {
-        if opened.state.has_turn() {
+        if read.state.has_turn() {
             let note = format!("{}\n", running_note(printed_is_running));
             err.write_all(note.as_bytes()).await?;
             err.flush().await?;

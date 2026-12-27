@@ -8,7 +8,8 @@ use std::time::Duration;
 use crate::support::command_hook;
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
-use uniji_config::{Hook, HookEvent, OnFailure};
+use uniji_config::{Hook, HookEvent, OnFailure, SecretStore, TitleSource, UserConfig};
+use uniji_daemon::declared_setup::DeclaredSetup;
 use uniji_daemon::ipc::{handle_daemon_request, handle_request};
 use uniji_daemon::state::{LabelOrigin, SharedState};
 use uniji_daemon::testing::{
@@ -164,7 +165,7 @@ impl Daemon {
         .await;
     }
 
-    fn let_the_first_run_go(&self) {
+    fn let_it_go(&self) {
         std::fs::write(self.dir.path().join("go"), "").expect("written");
     }
 
@@ -343,7 +344,7 @@ async fn a_proposal_drops_no_title_being_generated() {
         .ask(daemon.persons().proposed())
         .await
         .expect("answered");
-    daemon.let_the_first_run_go();
+    daemon.let_it_go();
 
     first.await.unwrap().expect("titled");
     assert_eq!(daemon.title().await.0, "First");
@@ -443,7 +444,7 @@ async fn a_title_given_while_a_hook_generated_one_drops_it_and_tells_the_caller(
     daemon.first_run_began().await;
 
     daemon.give("Typed meanwhile").await;
-    daemon.let_the_first_run_go();
+    daemon.let_it_go();
 
     let refused = asked.await.unwrap().expect_err("dropped");
     assert_eq!(refused.reason(), Some("titleSuperseded"));
@@ -628,7 +629,7 @@ async fn a_title_an_agent_gives_drops_another_agents_request_and_not_a_persons()
         daemon.first_run_began().await;
 
         agent_titles(&daemon, &wake, "The agent's").await;
-        daemon.let_the_first_run_go();
+        daemon.let_it_go();
 
         let answer = asked.await.unwrap();
         assert_eq!(daemon.title().await.0, kept);
@@ -659,7 +660,7 @@ async fn a_title_a_hook_gives_leaves_a_persons_request_to_land() {
         .await
         .expect("set meanwhile");
     assert_eq!(daemon.title().await.0, "The hook's");
-    daemon.let_the_first_run_go();
+    daemon.let_it_go();
 
     asked.await.unwrap().expect("the person's lands");
     let kept = ("Asked for".to_string(), LabelOrigin::Renamed);
@@ -667,15 +668,24 @@ async fn a_title_a_hook_gives_leaves_a_persons_request_to_land() {
 }
 
 async fn woken(dir: tempfile::TempDir, hooks: Vec<Hook>) -> (Daemon, Wake) {
+    woken_with(dir, hooks, None, &PromptLog::new()).await
+}
+
+async fn woken_with(
+    dir: tempfile::TempDir,
+    hooks: Vec<Hook>,
+    gate: Option<Gate>,
+    prompts: &PromptLog,
+) -> (Daemon, Wake) {
     let sessions = dir.path().join("sessions");
     std::fs::create_dir_all(&sessions).expect("the sessions directory");
     let wake = Wake::new();
     let runner = waking_stub_runner(
         "acp",
-        None,
+        gate,
         CancelLog::new(),
         wake.clone(),
-        PromptLog::new(),
+        prompts.clone(),
         None,
     );
     let (state, _events) = harness_hooked(sessions, vec![("claude".to_string(), runner)], hooks);
@@ -741,4 +751,247 @@ async fn person_over_generated_over_agent_over_prompt_survives_a_restart() {
     let persons = ("The person's".to_string(), LabelOrigin::Renamed);
     assert_eq!(daemon.title().await, persons);
     assert_eq!(restored(&daemon).await, persons);
+}
+
+const ASK: &str = "Name this session with rename_session.";
+
+/// A person's `Stop` hook: it logs what it read, and once `dir/go` exists asks for a name
+/// unless the session has one of the person's or a generated one.
+fn asking_for_a_name(dir: &Path) -> Hook {
+    let at = |name: &str| shell_words::quote(dir.join(name).to_str().unwrap()).into_owned();
+    let (log, go) = (at("stops.jsonl"), at("go"));
+    command_hook(
+        HookEvent::Stop,
+        &format!(
+            "input=$(cat); while [ ! -e {go} ]; do sleep 0.02; done; \
+             case \"$input\" in \
+             *'\"title_source\":\"person\"'*|*'\"title_source\":\"generated\"'*) ;; \
+             *) echo '{{\"decision\":\"continue\",\"reason\":\"{ASK}\"}}' ;; esac; \
+             printf '%s\\n' \"$input\" >> {log}"
+        ),
+    )
+}
+
+fn handed(prompts: &PromptLog) -> Vec<String> {
+    let blocks = prompts.prompts().into_iter().flatten();
+    blocks
+        .map(|block| serde_json::to_value(block).expect("encodes")["text"].clone())
+        .map(|text| text.as_str().expect("a text block").to_string())
+        .collect()
+}
+
+impl Daemon {
+    fn sources_read(&self) -> Vec<TitleSource> {
+        let log = std::fs::read_to_string(self.dir.path().join("stops.jsonl")).unwrap_or_default();
+        log.lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("one input a line"))
+            .map(|input| serde_json::from_value(input["title_source"].clone()).expect("a source"))
+            .collect()
+    }
+
+    async fn until_stops(&self, count: usize) {
+        until("the hook read each turn's end", async || {
+            self.sources_read().len() >= count && self.turns().await >= count
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_turn_end_hook_asks_until_the_agent_names_the_session() {
+    use TitleSource::{Person, Prompt};
+    let dir = tempfile::tempdir().unwrap();
+    let hook = asking_for_a_name(dir.path());
+    let (gate, prompts) = (Gate::closed(), PromptLog::new());
+    gate.open();
+    let (daemon, _wake) = woken_with(dir, vec![hook], Some(gate.clone()), &prompts).await;
+
+    daemon.let_it_go();
+    daemon.prompt("work").await;
+    daemon.until_stops(2).await;
+    assert_eq!(handed(&prompts), ["work", ASK], "asked once a chain");
+
+    std::fs::remove_file(daemon.dir.path().join("go")).expect("removed");
+    daemon.prompt("more").await;
+    gate.close();
+    daemon.let_it_go();
+    until("the agent is asked again", async || {
+        handed(&prompts).len() == 4
+    })
+    .await;
+    daemon
+        .rename_self(Some("🏷️ Named by the agent"))
+        .await
+        .expect("renames");
+    gate.open();
+    daemon.until_stops(4).await;
+
+    daemon.prompt("later").await;
+    daemon.until_stops(5).await;
+    daemon.prompt("last").await;
+    daemon.until_stops(6).await;
+    assert_eq!(
+        handed(&prompts),
+        ["work", ASK, "more", ASK, "later", "last"]
+    );
+    assert_eq!(
+        daemon.sources_read(),
+        [Prompt, Prompt, Prompt, Person, Person, Person]
+    );
+    let named = ("🏷️ Named by the agent".to_string(), LabelOrigin::Renamed);
+    assert_eq!(daemon.title().await, named);
+}
+
+#[tokio::test]
+async fn a_turn_end_hook_asks_over_an_agents_own_title_and_not_over_a_generated_one() {
+    use TitleSource::{Agent, Generated};
+    let dir = tempfile::tempdir().unwrap();
+    let hooks = vec![asking_for_a_name(dir.path()), answering("Generated")];
+    let prompts = PromptLog::new();
+    let (daemon, wake) = woken_with(dir, hooks, None, &prompts).await;
+    daemon.let_it_go();
+
+    agent_titles(&daemon, &wake, "The agent's").await;
+    daemon.prompt("work").await;
+    daemon.until_stops(2).await;
+    daemon.rename_self(None).await.expect("titled");
+    daemon.prompt("later").await;
+    daemon.until_stops(3).await;
+    daemon.prompt("last").await;
+    daemon.until_stops(4).await;
+
+    assert_eq!(handed(&prompts), ["work", ASK, "later", "last"]);
+    assert_eq!(daemon.sources_read(), [Agent, Agent, Generated, Generated]);
+}
+
+/// Counts each run in `dir/runs`, and fails while `dir/broken` exists.
+fn counted(dir: &Path, title: &str) -> Hook {
+    let at = |name: &str| shell_words::quote(dir.join(name).to_str().unwrap()).into_owned();
+    let (runs, broken) = (at("runs"), at("broken"));
+    titling(&format!(
+        "echo run >> {runs}; if [ -e {broken} ]; then exit 1; fi; \
+         echo '{{\"title\": \"{title}\"}}'"
+    ))
+}
+
+impl Daemon {
+    /// Turns `[sessions] auto-title` on.
+    fn titling_by_itself(self) -> Self {
+        let config = UserConfig::parse("[sessions]\nauto-title = true", Path::new("config.toml"))
+            .expect("parses");
+        let secrets = SecretStore::at(self.dir.path().join("secrets.json"));
+        let setup = DeclaredSetup::from_config(&config, &secrets);
+        self.state.extensions.declare(setup);
+        self
+    }
+
+    fn runs(&self) -> usize {
+        std::fs::read_to_string(self.dir.path().join("runs")).map_or(0, |runs| runs.lines().count())
+    }
+
+    async fn until_titled(&self, title: &str) {
+        until("the session is titled", async || {
+            self.title().await == (title.to_string(), LabelOrigin::Generated)
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn auto_title_names_a_session_once_with_no_turn_spent() {
+    let dir = tempfile::tempdir().unwrap();
+    let hook = counted(dir.path(), "Parser");
+    let stub = ConfigOptionsStub::new().declaring_a_mode();
+    let daemon = daemon_in(dir, stub.clone(), vec![hook])
+        .await
+        .titling_by_itself();
+
+    daemon.prompt("Fix the parser").await;
+    daemon.until_titled("Parser").await;
+    daemon.prompt("Now the lexer").await;
+    daemon.prompt("And the docs").await;
+
+    assert_eq!(daemon.runs(), 1);
+    assert_eq!(stub.turns().len(), 3, "the person's own turns alone");
+}
+
+#[tokio::test]
+async fn auto_title_asks_the_sessions_own_agent_where_no_hook_answers() {
+    let daemon = daemon(Vec::new()).await.titling_by_itself();
+    daemon.prompt("Fix the parser").await;
+    daemon.until_titled(SAID).await;
+}
+
+#[tokio::test]
+async fn auto_title_is_off_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let hook = counted(dir.path(), "Parser");
+    let stub = ConfigOptionsStub::new().declaring_a_mode();
+    let daemon = daemon_in(dir, stub, vec![hook]).await;
+
+    daemon.prompt("Fix the parser").await;
+    daemon.prompt("Now the lexer").await;
+
+    let prompts = ("Fix the parser".to_string(), LabelOrigin::Prompt);
+    assert_eq!(daemon.title().await, prompts);
+    assert_eq!(daemon.runs(), 0);
+}
+
+#[tokio::test]
+async fn auto_title_replaces_an_agents_title_and_never_a_persons() {
+    let dir = tempfile::tempdir().unwrap();
+    let hook = counted(dir.path(), "Parser");
+    let (daemon, wake) = woken(dir, vec![hook]).await;
+    let daemon = daemon.titling_by_itself();
+    agent_titles(&daemon, &wake, "The agent's").await;
+    daemon.prompt("Fix the parser").await;
+    daemon.until_titled("Parser").await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hook = counted(dir.path(), "Parser");
+    let stub = ConfigOptionsStub::new().declaring_a_mode();
+    let daemon = daemon_in(dir, stub, vec![hook]).await.titling_by_itself();
+    daemon.give("Typed").await;
+    daemon.prompt("Fix the parser").await;
+    daemon.prompt("Now the lexer").await;
+    let persons = ("Typed".to_string(), LabelOrigin::Renamed);
+    assert_eq!(daemon.title().await, persons);
+    assert_eq!(daemon.runs(), 0);
+}
+
+#[tokio::test]
+async fn auto_title_tries_again_at_the_next_turn_end_after_a_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let hook = counted(dir.path(), "Parser");
+    let stub = ConfigOptionsStub::new().declaring_a_mode();
+    let daemon = daemon_in(dir, stub, vec![hook]).await.titling_by_itself();
+    let broken = daemon.dir.path().join("broken");
+    std::fs::write(&broken, "").unwrap();
+    daemon.prompt("Fix the parser").await;
+    until("the hook failed", async || daemon.runs() == 1).await;
+    assert_eq!(daemon.title().await.1, LabelOrigin::Prompt);
+    std::fs::remove_file(broken).unwrap();
+
+    until("a later turn's end titles it", async || {
+        daemon.prompt("Again").await;
+        daemon.title().await == ("Parser".to_string(), LabelOrigin::Generated)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn auto_title_generates_one_title_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let hook = held_then(dir.path(), "First", "Second");
+    let stub = ConfigOptionsStub::new().declaring_a_mode();
+    let daemon = daemon_in(dir, stub, vec![hook]).await.titling_by_itself();
+    daemon.prompt("Fix the parser").await;
+    daemon.first_run_began().await;
+
+    daemon.prompt("Now the lexer").await;
+    daemon.prompt("And the docs").await;
+    assert_eq!(daemon.title().await.1, LabelOrigin::Prompt);
+    daemon.let_it_go();
+
+    daemon.until_titled("First").await;
 }

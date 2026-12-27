@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use uniji_config::SERVER_NAME_SEPARATOR;
 use uniji_protocol::meta::key;
+use uniji_protocol::session::SessionInfo;
 
 use crate::merge::BackendId;
 
@@ -83,6 +84,15 @@ pub(super) fn prefix_row(server: &BackendId, row: &mut Value) {
     prefix_string(server, meta.get_mut("account"));
 }
 
+/// `row`, listed by the relayed `server`, with its agent and account as a client of the hub
+/// reads them.
+#[must_use]
+pub fn relayed_row(server: &BackendId, mut row: SessionInfo) -> SessionInfo {
+    row.uniji.adapter = prefixed(server, &row.uniji.adapter);
+    row.uniji.account = row.uniji.account.map(|account| prefixed(server, &account));
+    row
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -113,6 +123,19 @@ mod tests {
         prefix_row(&beta(), &mut row);
         assert_eq!(row["_meta"]["sh.uniji/session"]["agent"], "beta/claude");
         assert_eq!(row["_meta"]["sh.uniji/session"]["account"], Value::Null);
+    }
+
+    #[test]
+    fn a_typed_row_reads_as_the_hub_sends_it() {
+        for account in [json!("a1"), Value::Null] {
+            let mut sent = json!({"sessionId": "s", "title": "s", "cwd": null, "_meta": {
+                "sh.uniji/session": {"agent": "claude", "createdAt": 1, "capabilities": {},
+                    "promptCapabilities": {}, "lastError": null, "account": account}}});
+            let row = serde_json::from_value::<SessionInfo>(sent.clone()).expect("a row");
+            prefix_row(&beta(), &mut sent);
+            let sent = serde_json::from_value::<SessionInfo>(sent).expect("a row");
+            assert_eq!(relayed_row(&beta(), row), sent);
+        }
     }
 
     #[test]

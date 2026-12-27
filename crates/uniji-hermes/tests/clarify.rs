@@ -12,7 +12,9 @@ use tokio::sync::broadcast;
 use uniji_hermes::testing::FakeHermes;
 use uniji_protocol::elicitation::{ElicitationRequestedNotification, RespondElicitationRequest};
 use uniji_protocol::event::Event;
+use uniji_protocol::method;
 use uniji_server::backend::Emitted;
+use uniji_server::testing::ServedClient;
 
 use common::{TAPE, connected, event_frame, opened, push_turn_end, runtime, session, until};
 
@@ -293,4 +295,38 @@ async fn a_clarify_with_no_question_is_refused_unraised() {
     let answer = fake.ask("srq-1", "clarify", clarify(&json!([]))).await;
 
     assert_eq!(answer["error"]["code"], -32602);
+}
+
+#[tokio::test]
+async fn a_question_named_like_a_free_text_field_keeps_its_answer() {
+    let (fake, hub) = connected().await;
+    let fake = Arc::new(fake);
+    opened(&hub).await;
+    let mut events = hub.events();
+    let mut client = ServedClient::greeted(Arc::clone(&hub)).await;
+    client.resume(&session()).await;
+    let answer = asked_by(
+        &fake,
+        "srq-1",
+        clarify(&json!([
+            {"qid": "q0", "question": "Which colour?", "choices": ["red", "blue"]},
+            {"qid": "q0_other", "question": "And the other one?", "choices": null}
+        ])),
+    );
+    let asked = requested(&mut events).await;
+
+    client
+        .result(
+            method::ELICITATION_RESPOND,
+            json!({
+                "elicitationId": asked.elicitation_id,
+                "response": {"action": "accept", "content": {"q0": "red", "q0_other": "teal"}},
+            }),
+        )
+        .await;
+
+    assert_eq!(
+        answer.await.expect("joined")["result"]["answers"],
+        json!({"q0": "red", "q0_other": "teal"})
+    );
 }

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use uniji_protocol::envelope::RpcError;
 use uniji_protocol::session::DeleteSessionRequest;
 
@@ -32,18 +32,19 @@ impl Hub {
             .await;
         match moved {
             Ok(moved) => {
-                for rows in [&self.rows, &self.drafts] {
-                    if let Some(row) = locked(rows).get_mut(id) {
-                        row["cwd"] = moved["cwd"].clone();
-                    }
+                let cwd = moved["cwd"].clone();
+                if let Some(draft) = locked(&self.drafts).get_mut(id) {
+                    draft["cwd"] = cwd.clone();
                 }
+                let place = move |row: &mut Value| row["cwd"] = cwd.clone();
+                self.list.lock().alter(id, place);
                 Ok(())
             }
             Err(error) => {
                 self.release(gateway, id, &live).await;
                 let deleted = self.mutated_away(gateway, id, &live).await;
                 locked(&self.drafts).remove(id);
-                locked(&self.rows).remove(id);
+                self.list.lock().remove(id);
                 let refused = match error {
                     GatewayError::Rpc {
                         reason: Some(reason),

@@ -68,6 +68,9 @@ ACP stabilise either, ACP's logic wins.
 - The fork is a session like any other. Creating it publishes what a
   `session/new` publishes, `_sh.uniji/session/changed` on the `sessions` topic,
   and it appears in `session/list`.
+- The fork's `origin` is its source, of kind `forked`, and it starts under it, as
+  its `parent` ([session-state.md](./session-state.md#origin)). A server whose
+  agent keeps no source omits both.
 - The source session's transcript and row are unchanged by the fork.
 - A fork starts with no background work, as ACP has it: calls and terminals
   copied into its history are not live.

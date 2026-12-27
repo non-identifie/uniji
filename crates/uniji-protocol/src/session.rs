@@ -43,11 +43,13 @@ use crate::session_options::{InitialSessionConfigOption, SessionConfigOption};
 mod attention;
 mod cursor;
 mod pending_archive;
+mod placement;
 mod title;
 
 pub use attention::*;
 pub use cursor::*;
 pub use pending_archive::*;
+pub use placement::*;
 pub use title::*;
 
 /// A session's id, minted by the server and opaque to a client.
@@ -140,12 +142,12 @@ impl SessionInfo {
 pub enum SessionMark {
     /// Kept at the top of the list.
     Pinned,
-    /// Neither pinned nor parked, sent as an absent `mark`.
+    /// Neither pinned nor set aside, sent as an absent `mark`.
     #[default]
     #[serde(rename = "default")]
     Unmarked,
     /// Kept out of the way, below the rest.
-    Parked,
+    SetAside,
     /// A value this build does not know, kept as received. Read as [`Self::Unmarked`], and refused
     /// by `_sh.uniji/session/set_mark`.
     #[serde(untagged)]
@@ -281,13 +283,68 @@ pub struct SessionInfoMeta {
     /// Started unattended: nobody watches it until it needs a person. Absent when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unattended: bool,
-    /// The session whose agent started this one; absent when none did, as for a fork.
+    /// The session this one sits under in the list: it starts as `origin`'s, and
+    /// `_sh.uniji/session/set_parent` moves it. Absent at the top level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<SessionId>,
+    /// The session this one came from, and how. Set once, at its creation; absent for a session
+    /// made from nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<SessionOrigin>,
     /// An agent's own sub-agent: listed while it runs or needs its reader, and taking no prompt,
     /// mark or archive. Absent when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub subagent: bool,
+}
+
+/// The session another one came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionOrigin {
+    /// Its id, which the server may no longer list.
+    pub session_id: SessionId,
+    /// How the session came from it.
+    pub kind: OriginKind,
+}
+
+impl SessionOrigin {
+    /// The origin of a session `session_id`'s agent started.
+    pub fn started(session_id: impl Into<SessionId>) -> Self {
+        Self::of(session_id, OriginKind::Started)
+    }
+
+    /// The origin of a fork of `session_id`.
+    pub fn forked(session_id: impl Into<SessionId>) -> Self {
+        Self::of(session_id, OriginKind::Forked)
+    }
+
+    /// The origin of a sub-agent of `session_id`'s agent.
+    pub fn subagent(session_id: impl Into<SessionId>) -> Self {
+        Self::of(session_id, OriginKind::Subagent)
+    }
+
+    fn of(session_id: impl Into<SessionId>, kind: OriginKind) -> Self {
+        Self {
+            session_id: session_id.into(),
+            kind,
+        }
+    }
+}
+
+/// How a session came from another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum OriginKind {
+    /// The other session's agent started it.
+    Started,
+    /// It is a fork of the other session.
+    Forked,
+    /// It is a sub-agent of the other session's agent.
+    Subagent,
+    /// A kind this version does not know, kept as received.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// The schema of a member that is always sent, as `null` when it has no value.

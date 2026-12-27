@@ -7,7 +7,9 @@ use tokio::sync::broadcast;
 use uniji_protocol::entry::EntryId;
 use uniji_protocol::entry::{EntryBody, PermissionBody, TranscriptEntry, v2};
 use uniji_protocol::event::Event;
-use uniji_protocol::permission::{PermissionRequestedNotification, PermissionResolvedNotification};
+use uniji_protocol::permission::{
+    PermissionAnswer, PermissionRequestedNotification, PermissionResolvedNotification,
+};
 
 use crate::backend::Emitted;
 use crate::fold::TurnState;
@@ -24,6 +26,15 @@ pub fn selected(option: &str) -> v2::RequestPermissionOutcome {
 #[must_use]
 pub fn cancelled() -> v2::RequestPermissionOutcome {
     v2::RequestPermissionOutcome::Cancelled(v2::CancelledPermissionOutcome::new())
+}
+
+/// What a client's answer resolves its ask with.
+#[must_use]
+pub fn outcome(answer: &PermissionAnswer) -> v2::RequestPermissionOutcome {
+    match answer {
+        PermissionAnswer::Selected(option) => selected(option),
+        PermissionAnswer::Dismissed => cancelled(),
+    }
 }
 
 /// Whether an agent's request can be raised: ACP requires at least one option.
@@ -139,7 +150,7 @@ pub async fn raise<S: TranscriptSink>(
 
 /// Tells subscribers the ask resolved, whoever answered it. Called once the agent has accepted
 /// the answer, and before [`decide`].
-pub fn announce(
+pub(crate) fn announce(
     events: &broadcast::Sender<Emitted>,
     request: &PermissionRequestedNotification,
     outcome: &v2::RequestPermissionOutcome,
@@ -155,7 +166,7 @@ pub fn announce(
 }
 
 /// Decides the entry of an ask [`announce`] resolved.
-pub async fn decide<S: TranscriptSink>(
+async fn decide<S: TranscriptSink>(
     sink: &S,
     request: &PermissionRequestedNotification,
     outcome: &v2::RequestPermissionOutcome,
@@ -180,7 +191,7 @@ pub fn own_call<'a>(
 }
 
 /// [`decide`], ending the subject's call too when the server minted it ([`own_call`]).
-pub async fn decide_with_own_call<S: TranscriptSink>(
+pub(crate) async fn decide_with_own_call<S: TranscriptSink>(
     sink: &S,
     request: &PermissionRequestedNotification,
     outcome: &v2::RequestPermissionOutcome,

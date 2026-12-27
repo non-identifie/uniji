@@ -2,102 +2,28 @@
 //! <https://agentclientprotocol.com/protocol/v2/prompt-lifecycle#retrying-a-prompt>
 
 use std::sync::Arc;
-use std::time::Duration;
 
-use serde_json::{Value, json};
-use tokio::io::{
-    AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
-};
+use serde_json::json;
 use uniji_opencode::Hub;
 use uniji_protocol::entry::EntryBody;
-use uniji_protocol::initialize::{InitializeRequest, InitializeRequestExt as _};
 use uniji_protocol::session::{ArchiveSessionRequest, ResumeSessionRequest};
-use uniji_server::transport::{ByteLines, ByteSink};
+use uniji_server::testing::ServedClient;
 
 use crate::common::{SESSION, followed, opened};
 
 const KEY: &str = "0c4ab1f2-the-key";
-const SOON: Duration = Duration::from_secs(10);
 
-struct Peer {
-    lines: Lines<BufReader<ReadHalf<DuplexStream>>>,
-    write: WriteHalf<DuplexStream>,
-    next_id: u64,
-}
-
-impl Peer {
-    async fn served(hub: Arc<Hub>) -> Self {
-        let (client, server) = tokio::io::duplex(1 << 20);
-        let (read, write) = tokio::io::split(server);
-        tokio::spawn(uniji_server::serve::session(
-            ByteLines::new(read),
-            ByteSink(write),
-            hub,
-        ));
-        let (read, write) = tokio::io::split(client);
-        let mut peer = Self {
-            lines: BufReader::new(read).lines(),
-            write,
-            next_id: 0,
-        };
-        let initialize = InitializeRequest::uniji_client(
-            uniji_protocol::initialize::Implementation::new("key-test", "0.0.0"),
-        );
-        let initialized = peer
-            .call(
-                "initialize",
-                serde_json::to_value(initialize).expect("encodes"),
-            )
-            .await;
-        assert!(initialized.get("result").is_some(), "{initialized}");
-        peer
-    }
-
-    async fn call(&mut self, method: &str, params: Value) -> Value {
-        self.next_id += 1;
-        let id = self.next_id;
-        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        self.write
-            .write_all(format!("{request}\n").as_bytes())
-            .await
-            .expect("writes");
-        loop {
-            let line = tokio::time::timeout(SOON, self.lines.next_line())
-                .await
-                .unwrap_or_else(|_| panic!("no answer to {method}"))
-                .expect("reads")
-                .expect("open");
-            let frame: Value = serde_json::from_str(&line).expect("json");
-            if frame["id"] == id && frame.get("method").is_none() {
-                return frame;
-            }
-        }
-    }
-
-    /// Makes the session active on the peer's connection, as a client must before prompting it.
-    async fn resumed(&mut self) {
-        let resumed = self
-            .call("session/resume", json!({"sessionId": SESSION}))
-            .await;
-        assert!(resumed.get("result").is_some(), "{resumed}");
-    }
-
-    async fn prompted(&mut self, key: &str) -> String {
-        let answer = self
-            .call(
-                "session/prompt",
-                json!({
-                    "sessionId": SESSION,
-                    "prompt": [{"type": "text", "text": "go"}],
-                    "idempotencyKey": key,
-                }),
-            )
-            .await;
-        answer["result"]["messageId"]
-            .as_str()
-            .unwrap_or_else(|| panic!("inserted: {answer}"))
-            .to_string()
-    }
+async fn prompted(client: &mut ServedClient, key: &str) -> String {
+    let params = json!({
+        "sessionId": SESSION,
+        "prompt": [{"type": "text", "text": "go"}],
+        "idempotencyKey": key,
+    });
+    let answer = client.result("session/prompt", params).await;
+    answer["messageId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("inserted: {answer}"))
+        .to_string()
 }
 
 async fn message_ids(hub: &Hub) -> Vec<String> {
@@ -115,9 +41,9 @@ async fn message_ids(hub: &Hub) -> Vec<String> {
 #[tokio::test]
 async fn a_retry_after_the_session_is_read_again_names_a_message_of_its_transcript() {
     let (fake, hub) = followed().await;
-    let mut peer = Peer::served(Arc::clone(&hub)).await;
-    peer.resumed().await;
-    peer.prompted(KEY).await;
+    let mut client = ServedClient::greeted(Arc::clone(&hub)).await;
+    client.resume(SESSION).await;
+    prompted(&mut client, KEY).await;
     for stored in [
         json!({"id": "msg_sent_1", "type": "user", "text": "go", "time": {"created": 1}}),
         json!({"id": "msg_done_1", "type": "idle", "outcome": "succeeded", "time": {"created": 2}}),
@@ -138,7 +64,7 @@ async fn a_retry_after_the_session_is_read_again_names_a_message_of_its_transcri
     .await
     .expect("reopened");
 
-    let retried = peer.prompted(KEY).await;
+    let retried = prompted(&mut client, KEY).await;
 
     let reopened = message_ids(&hub).await;
     assert!(

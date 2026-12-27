@@ -4,11 +4,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use uniji_client::hub::Attentions as _;
 use uniji_client::merge::{BackendId, ListState, Merge};
 use uniji_protocol::initialize::AgentCapabilitiesExt as _;
 use uniji_protocol::session::{SessionId, SessionInfo, SessionMark, SessionState};
 
 use super::{Observation, Said, Waiting};
+use crate::relayed_attention::RelayedAttention;
 use crate::state::SharedState;
 
 /// Opens the watch links once the daemon relays a server, and pushes for their sessions for the
@@ -23,13 +25,19 @@ pub fn follow_relays(state: &Arc<SharedState>) {
 async fn follow(merge: Arc<Merge>, state: Arc<SharedState>) {
     let mut observed = Observed::default();
     let mut changes = merge.changes();
+    let mut asked = state.relays.attention().changes();
     loop {
         tokio::select! {
             () = changes.changed() => {}
+            Some(_) = asked.recv() => {}
             () = state.shutdown.wait() => return,
         }
         let core: HashSet<SessionId> = state.sessions.lock().await.keys().cloned().collect();
-        observed.sync(&read(&merge, &core), &core, &state);
+        observed.sync(
+            &read(&merge, &core, state.relays.attention()),
+            &core,
+            &state,
+        );
     }
 }
 
@@ -37,12 +45,21 @@ async fn follow(merge: Arc<Merge>, state: Arc<SharedState>) {
 struct Listed {
     backend: BackendId,
     pushes_itself: bool,
-    rows: Vec<SessionInfo>,
+    rows: Vec<Row>,
+}
+
+/// A session's row as the hub's clients read it, with what the daemon alone knows of it.
+#[derive(Clone, PartialEq)]
+struct Row {
+    info: SessionInfo,
+    silenced: bool,
+    /// Whether what it asks still stands is being read, so what it reads is no news yet.
+    unsettled: bool,
 }
 
 /// The hub lists a live server before a down one, and leaves out a row whose id the core or an
 /// earlier server holds, so its phone never hears of it.
-fn read(merge: &Merge, core: &HashSet<SessionId>) -> Vec<Listed> {
+fn read(merge: &Merge, core: &HashSet<SessionId>, attention: &RelayedAttention) -> Vec<Listed> {
     let mut claimed = HashSet::new();
     merge
         .backends()
@@ -61,6 +78,7 @@ fn read(merge: &Merge, core: &HashSet<SessionId>) -> Vec<Listed> {
                 .into_iter()
                 .map(|row| row.info)
                 .filter(|info| !core.contains(&info.id) && claimed.insert(info.id.clone()))
+                .map(|info| asked_on(attention, &backend, info))
                 .collect();
             Some(Listed {
                 backend,
@@ -71,9 +89,21 @@ fn read(merge: &Merge, core: &HashSet<SessionId>) -> Vec<Listed> {
         .collect()
 }
 
+fn asked_on(attention: &RelayedAttention, server: &BackendId, mut info: SessionInfo) -> Row {
+    attention.mark(server, &mut info);
+    // Several servers' rows carry no prompt time, by which a reason said again is told again.
+    let prompted_at = attention.prompted_at(server, &info.id);
+    info.uniji.last_prompt_at = info.uniji.last_prompt_at.max(prompted_at);
+    Row {
+        silenced: attention.is_silenced(server, &info.id),
+        unsettled: attention.is_unsettled(server, &info),
+        info,
+    }
+}
+
 /// The row each relayed session was last observed with, by server.
 #[derive(Default)]
-struct Observed(HashMap<BackendId, HashMap<SessionId, SessionInfo>>);
+struct Observed(HashMap<BackendId, HashMap<SessionId, Row>>);
 
 impl Observed {
     /// Forgets before it observes: a session another server or the core now holds keeps the
@@ -82,7 +112,7 @@ impl Observed {
         let owned: HashSet<&SessionId> = listed
             .iter()
             .filter(|server| !server.pushes_itself)
-            .flat_map(|server| server.rows.iter().map(|row| &row.id))
+            .flat_map(|server| server.rows.iter().map(|row| &row.info.id))
             .collect();
         for server in listed {
             let Some(seen) = self.0.get_mut(&server.backend) else {
@@ -91,7 +121,7 @@ impl Observed {
             let kept: HashSet<&SessionId> = if server.pushes_itself {
                 HashSet::new()
             } else {
-                server.rows.iter().map(|row| &row.id).collect()
+                server.rows.iter().map(|row| &row.info.id).collect()
             };
             seen.retain(|id, _| {
                 let keep = kept.contains(id);
@@ -108,11 +138,11 @@ impl Observed {
             let baseline = !self.0.contains_key(&server.backend);
             let seen = self.0.entry(server.backend.clone()).or_default();
             for row in &server.rows {
-                if seen.get(&row.id) == Some(row) {
+                if row.unsettled || seen.get(&row.info.id) == Some(row) {
                     continue;
                 }
                 if baseline {
-                    state.push.restored(row.id.clone(), waiting(row));
+                    state.push.restored(row.info.id.clone(), waiting(&row.info));
                     state.push.observe(Observation {
                         notify: false,
                         ..relayed(row)
@@ -120,7 +150,7 @@ impl Observed {
                 } else {
                     state.push.observe(relayed(row));
                 }
-                seen.insert(row.id.clone(), row.clone());
+                seen.insert(row.info.id.clone(), row.clone());
             }
         }
     }
@@ -135,19 +165,24 @@ fn waiting(row: &SessionInfo) -> Waiting {
     }
 }
 
-/// A relayed session pushes with the defaults, and is parked as its server says.
-fn relayed(row: &SessionInfo) -> Observation {
+/// A relayed session pushes with the defaults, and is set aside as its server says.
+fn relayed(row: &Row) -> Observation {
+    let Row {
+        info: row,
+        silenced,
+        ..
+    } = row;
     Observation {
         session_id: row.id.clone(),
         status: row.status().clone(),
         upkeep: false,
         background_open: row.uniji.background.is_some_and(|live| live > 0),
         failed: row.uniji.last_error.is_some(),
-        parked: row.uniji.mark == SessionMark::Parked,
+        set_aside: row.uniji.mark == SessionMark::SetAside,
         notify: true,
         unattended: false,
         needs_user: row.uniji.needs_user.clone(),
-        silenced: false,
+        silenced: *silenced,
         last_prompt_at: row.uniji.last_prompt_at,
         said: Said {
             title: row.title.clone(),

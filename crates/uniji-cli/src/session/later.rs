@@ -54,7 +54,10 @@ pub(crate) async fn schedule(
         data_dir: instance.unresolved_data_dir(),
         settings: uniji_config::layers::command_line(),
         config_home: env("XDG_CONFIG_HOME"),
-        program: stable_program(&path)?,
+        program: stable_program(
+            &path,
+            &uniji_daemon::restart::running_binary().context("locating the uniji binary")?,
+        )?,
     };
     let adding = tokio::process::Command::new(croniji)
         .args(job.arguments())
@@ -149,11 +152,27 @@ fn flag(name: &str, value: impl AsRef<std::ffi::OsStr>) -> OsString {
 }
 
 /// This build as `path` names it, which a package upgrade keeps, unlike the file's own path.
-fn stable_program(path: &str) -> Result<PathBuf> {
-    let running = std::env::current_exe().context("locating the uniji binary")?;
-    Ok(named_on(path, &running)
-        .or_else(uniji_daemon::restart::running_binary)
-        .unwrap_or(running))
+/// Any other build, a development one too, yields to the first `uniji` on `path`.
+fn stable_program(path: &str, running: &Path) -> Result<PathBuf> {
+    named_on(path, running)
+        .or_else(|| first_on(path))
+        .or_else(|| running.is_file().then(|| running.to_path_buf()))
+        .ok_or_else(|| {
+            Failure::error(
+                ExitKind::Failed,
+                format!(
+                    "{} is gone, as an upgrade leaves it, and no uniji is on PATH: start this \
+                     session again",
+                    running.display()
+                ),
+            )
+        })
+}
+
+fn first_on(path: &str) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .find_map(|dir| uniji_daemon::preflight::resolve_program_on("uniji", dir.as_os_str()))
 }
 
 fn named_on(path: &str, build: &Path) -> Option<PathBuf> {
@@ -376,6 +395,48 @@ pub(crate) mod tests {
         let path = format!("{}:{}", other.display(), bin.display());
         assert_eq!(named_on(&path, &build), Some(bin.join("uniji")));
         assert_eq!(named_on(&other.display().to_string(), &build), None);
+    }
+
+    /// An executable file at `name` under `dir`.
+    fn installed(dir: &Path, name: &str) -> PathBuf {
+        let program = dir.join(name);
+        std::fs::create_dir_all(program.parent().expect("a parent")).expect("made");
+        std::fs::write(&program, "a build").expect("writes");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+        program
+    }
+
+    #[test]
+    fn a_program_an_upgrade_replaced_is_named_by_the_link_on_path() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let removed = dir.path().join("Cellar/1.2/uniji");
+        let new = installed(dir.path(), "Cellar/1.3/uniji");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).expect("made");
+        std::os::unix::fs::symlink(new, bin.join("uniji")).expect("links");
+        let program = stable_program(&bin.display().to_string(), &removed).expect("named");
+        assert_eq!(program, bin.join("uniji"));
+    }
+
+    #[test]
+    fn a_program_an_upgrade_removed_with_no_uniji_on_path_is_refused_with_the_reason() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let removed = dir.path().join("Cellar/1.2/uniji");
+        let error =
+            stable_program(&dir.path().display().to_string(), &removed).expect_err("refused");
+        assert_eq!(exit_kind(&error), ExitKind::Failed);
+        let reason = format!("{error:#}");
+        assert!(reason.contains(&removed.display().to_string()), "{reason}");
+        assert!(reason.contains("start this session again"), "{reason}");
+    }
+
+    #[test]
+    fn a_development_build_with_no_uniji_on_path_is_named_by_its_own_path() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let build = installed(dir.path(), "target/debug/uniji");
+        let program = stable_program(&dir.path().display().to_string(), &build).expect("named");
+        assert_eq!(program, build);
     }
 
     #[tokio::test]

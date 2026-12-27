@@ -3,22 +3,16 @@
 //! its own session.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use serde_json::Value;
-use tokio::sync::oneshot;
 use uniji_client::backends::Declared;
-use uniji_client::merge::{BackendId, LinkState, ListState, Merge, Refusal};
+use uniji_client::merge::BackendId;
 use uniji_config::BackendKind;
-use uniji_protocol::RpcError;
-use uniji_protocol::request::ClientRequest;
-use uniji_protocol::session::{OpenSessionRequest, OpenSessionResponse, SessionId, SessionInfo};
-use uniji_protocol::session_options::SessionConfigOption;
+use uniji_protocol::session::SessionId;
 
 use crate::session_token::{SessionTokens, random_hex, write_private};
-use crate::state::SharedState;
 
 /// How a relayed server's agents call the session tools, as its kind registers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,9 +29,6 @@ pub enum ToolCaller {
 
 /// The kinds whose agents get the session tools, each with how its calls name their caller.
 pub type ToolCallers = Vec<(BackendKind, ToolCaller)>;
-
-/// How long a relayed server has to be reached, and to list a session, before a call on it fails.
-const WITHIN: Duration = Duration::from_secs(10);
 
 /// A relayed server whose agents reach the session tools with one token.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,256 +153,6 @@ fn kept_tokens(file: &Path) -> std::io::Result<BTreeMap<String, String>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
         Err(error) => Err(error),
     }
-}
-
-fn watched(state: &SharedState) -> Option<Arc<Merge>> {
-    state.relays.watched(&state.product_version.to_string())
-}
-
-/// Waits up to [`WITHIN`] for `holds` to read true off the watch link.
-async fn once<T>(merge: &Merge, mut holds: impl FnMut(&Merge) -> Option<T>) -> Option<T> {
-    let mut changes = merge.changes();
-    tokio::time::timeout(WITHIN, async {
-        loop {
-            if let Some(held) = holds(merge) {
-                return held;
-            }
-            changes.changed().await;
-        }
-    })
-    .await
-    .ok()
-}
-
-/// The relayed server whose list holds `session`, once its list is loaded; `None` for a session
-/// no relayed server lists.
-///
-/// # Errors
-///
-/// When a server that may list it has not listed in time.
-pub async fn server_of(
-    state: &SharedState,
-    session: &SessionId,
-) -> Result<Option<BackendId>, RpcError> {
-    let Some(merge) = watched(state) else {
-        return Ok(None);
-    };
-    let loading = |merge: &Merge| {
-        let mut backends = merge.backends();
-        backends.retain(|backend| matches!(merge.list_on(backend), ListState::Loading));
-        backends
-    };
-    once(&merge, |merge| {
-        if let Some(key) = merge.lookup(session) {
-            return Some(Some(key.backend));
-        }
-        loading(merge).is_empty().then_some(None)
-    })
-    .await
-    .ok_or_else(|| {
-        let silent: Vec<String> = loading(&merge).iter().map(ToString::to_string).collect();
-        RpcError::internal_error(format!(
-            "the relayed server {} did not answer in time",
-            silent.join(" and ")
-        ))
-    })
-}
-
-/// `session`'s row on the relayed server listing it.
-///
-/// # Errors
-///
-/// As [`server_of`].
-pub async fn row(
-    state: &SharedState,
-    session: &SessionId,
-) -> Result<Option<SessionInfo>, RpcError> {
-    Ok(server_of(state, session)
-        .await?
-        .and_then(|backend| row_on(state, &backend, session)))
-}
-
-/// `session`'s row on the relayed server `backend`, as last listed.
-pub(crate) fn row_on(
-    state: &SharedState,
-    backend: &BackendId,
-    session: &SessionId,
-) -> Option<SessionInfo> {
-    match watched(state)?.list_on(backend) {
-        ListState::Loaded(rows) => rows
-            .into_iter()
-            .find(|row| row.key.backend == *backend && row.key.id == *session)
-            .map(|row| row.info),
-        _ => None,
-    }
-}
-
-/// Whether `id` names a server this daemon relays.
-#[must_use]
-pub fn relays(state: &SharedState, id: &str) -> bool {
-    state
-        .relays
-        .get()
-        .is_some_and(|relays| relays.declared().iter().any(|server| server.id.0 == id))
-}
-
-async fn reached(state: &SharedState, backend: &BackendId) -> Result<Arc<Merge>, RpcError> {
-    let merge = watched(state)
-        .ok_or_else(|| RpcError::invalid_params(format!("no server is relayed as {backend}")))?;
-    once(&merge, |merge| {
-        matches!(merge.link(backend), Some(LinkState::Live)).then_some(())
-    })
-    .await
-    .ok_or_else(|| {
-        RpcError::internal_error(format!("the relayed server {backend} is not reached"))
-    })?;
-    Ok(merge)
-}
-
-fn refused(backend: &BackendId, error: anyhow::Error) -> RpcError {
-    match error.downcast::<Refusal>() {
-        Ok(refusal) => RpcError::new(refusal.code, refusal.message),
-        Err(error) => RpcError::internal_error(format!("{backend}: {error:#}")),
-    }
-}
-
-/// Sends `request` to the relayed server `backend` and answers its result, once its link is live.
-///
-/// # Errors
-///
-/// When the server is not reached in time, or refuses the request.
-pub async fn request(
-    state: &SharedState,
-    backend: &BackendId,
-    request: ClientRequest,
-) -> Result<Value, RpcError> {
-    let merge = reached(state, backend).await?;
-    merge
-        .request(backend, request)
-        .await
-        .map_err(|error| refused(backend, error))
-}
-
-/// How long a sent request's caller waits for the server's answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Wait {
-    No,
-    Bounded,
-}
-
-/// Sends `request` as [`request`] does, answering no sooner than it is written: `None` when no
-/// answer is waited for or none came in time, a later refusal being logged.
-pub(crate) async fn send(
-    state: &SharedState,
-    backend: &BackendId,
-    request: ClientRequest,
-    wait: Wait,
-) -> Result<Option<Value>, RpcError> {
-    let merge = reached(state, backend).await?;
-    let sent = merge
-        .send(backend, request)
-        .await
-        .map_err(|error| refused(backend, error))?;
-    let (answer, mut waiting) = oneshot::channel();
-    if wait == Wait::No {
-        waiting.close();
-    }
-    let server = backend.clone();
-    tokio::spawn(async move {
-        if let Err(Err(error)) = answer.send(sent.await) {
-            tracing::warn!(%server, %error, "a relayed server refused a request sent to it");
-        }
-    });
-    if wait == Wait::No {
-        return Ok(None);
-    }
-    match tokio::time::timeout(WITHIN, waiting).await {
-        Ok(Ok(answer)) => answer.map(Some).map_err(|error| refused(backend, error)),
-        Ok(Err(_)) => Err(RpcError::internal_error(format!(
-            "the request to {backend} was abandoned"
-        ))),
-        Err(_) => Ok(None),
-    }
-}
-
-/// The options `session` stands at on the relayed server `backend`, read by opening it there:
-/// some servers' rows leave them out.
-///
-/// # Errors
-///
-/// When the server is not reached or does not answer in time, or refuses the open.
-pub(crate) async fn config_options(
-    state: &SharedState,
-    backend: &BackendId,
-    session: &SessionId,
-) -> Result<Vec<SessionConfigOption>, RpcError> {
-    let open = ClientRequest::OpenSession(OpenSessionRequest {
-        session_id: session.clone(),
-        limit: Some(1),
-    });
-    let opened = send(state, backend, open, Wait::Bounded)
-        .await?
-        .ok_or_else(|| {
-            RpcError::internal_error(format!(
-                "the relayed server {backend} did not open {session} in time"
-            ))
-        })?;
-    serde_json::from_value::<OpenSessionResponse>(opened)
-        .map(|opened| opened.config_options)
-        .map_err(|error| RpcError::internal_error(format!("{backend}: {error}")))
-}
-
-/// The rows of every relayed server whose link is live, as last listed.
-pub fn listed(state: &SharedState) -> Vec<SessionInfo> {
-    match watched(state).map(|merge| merge.list()) {
-        Some(ListState::Loaded(rows)) => rows
-            .into_iter()
-            .filter(|row| !row.last_known)
-            .map(|row| row.info)
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// What a relayed server has, or may have, open in a directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Holder {
-    /// The server named lists an unarchived session there, or last did.
-    Session(BackendId),
-    /// The server named has not listed all its sessions, so what it runs there is unknown.
-    Unlisted(BackendId),
-}
-
-/// What keeps a directory from being deleted under a relayed server's session. `names` are the
-/// directory's paths, since a server may name one with its links resolved.
-pub(crate) fn holder_of(state: &SharedState, names: &[PathBuf]) -> Option<Holder> {
-    let merge = watched(state)?;
-    let is_inside = |row: &SessionInfo| {
-        row.cwd
-            .as_deref()
-            .is_some_and(|cwd| names.iter().any(|name| cwd.starts_with(name)))
-    };
-    let is_open = |row: &SessionInfo| row.archived != Some(true) && row.uniji.archived_at.is_none();
-    let mut unlisted = None;
-    for backend in merge.backends() {
-        match merge.list_on(&backend) {
-            ListState::Loaded(rows) => {
-                if rows
-                    .iter()
-                    .any(|row| is_open(&row.info) && is_inside(&row.info))
-                {
-                    return Some(Holder::Session(backend));
-                }
-                if merge.is_rereading(&backend) {
-                    unlisted.get_or_insert(backend);
-                }
-            }
-            _ => {
-                unlisted.get_or_insert(backend);
-            }
-        }
-    }
-    unlisted.map(Holder::Unlisted)
 }
 
 #[cfg(test)]

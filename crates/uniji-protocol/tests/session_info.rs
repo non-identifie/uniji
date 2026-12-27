@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde_json::json;
+use uniji_protocol::initialize::MarkKind;
 use uniji_protocol::session::*;
 use uniji_protocol::session_options::{SessionConfigId, SessionConfigOptionCategory};
 
@@ -44,6 +45,7 @@ fn summary_at(activity: Option<u64>) -> SessionInfo {
             pending_archive: None,
             unattended: false,
             parent: None,
+            origin: None,
             subagent: false,
         },
         extensions: serde_json::Map::new(),
@@ -364,7 +366,7 @@ fn no_extension_replaces_the_session_summary() {
 fn a_mark_round_trips_by_its_wire_name() {
     for (mark, wire) in [
         (SessionMark::Pinned, "pinned"),
-        (SessionMark::Parked, "parked"),
+        (SessionMark::SetAside, "set_aside"),
     ] {
         let summary = SessionInfo {
             uniji: SessionInfoMeta {
@@ -380,6 +382,17 @@ fn a_mark_round_trips_by_its_wire_name() {
     }
     let explicit = summary_with(&[("mark", json!("default"))]);
     assert_eq!(explicit.uniji.mark, SessionMark::Unmarked);
+}
+
+#[test]
+fn a_set_aside_mark_is_known_and_parked_is_not() {
+    let mark = |wire: &str| summary_with(&[("mark", json!(wire))]).uniji.mark;
+    assert!(!matches!(mark("set_aside"), SessionMark::Other(_)));
+    assert_eq!(mark("parked"), SessionMark::Other("parked".to_string()));
+
+    let listed = |wire: &str| serde_json::from_value::<MarkKind>(json!(wire));
+    assert!(listed("set_aside").is_ok());
+    assert!(listed("parked").is_err());
 }
 
 #[test]
@@ -719,4 +732,17 @@ fn a_list_result_names_its_partial_backends_in_camel_case() {
         serde_json::from_value::<SessionListResponseMeta>(wire).expect("decodes"),
         meta
     );
+}
+
+#[test]
+fn an_origin_travels_with_a_kind_this_build_does_not_know() {
+    let mut value = serde_json::to_value(summary_at(None)).expect("serializes");
+    assert!(value["_meta"]["sh.uniji/session"].get("origin").is_none());
+    let origin = json!({"sessionId": "abc", "kind": "imported"});
+    value["_meta"]["sh.uniji/session"]["origin"] = origin.clone();
+
+    let row: SessionInfo = serde_json::from_value(value).expect("decodes");
+
+    let back = serde_json::to_value(row).expect("serializes");
+    assert_eq!(back["_meta"]["sh.uniji/session"]["origin"], origin);
 }

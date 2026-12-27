@@ -699,7 +699,15 @@ async fn every_verb_naming_a_session_the_daemon_lacks_exits_ten() {
         ),
         (
             "tail",
-            session::tail(&socket, ghost, false, &mut Vec::new(), &mut Vec::new()).await,
+            session::tail(
+                &socket,
+                ghost,
+                None,
+                false,
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )
+            .await,
         ),
         (
             "wait",
@@ -1203,6 +1211,7 @@ async fn tail_prints_the_last_agent_reply() {
     session::tail(
         &daemon.instance.socket(),
         &id,
+        None,
         false,
         &mut out,
         &mut Vec::new(),
@@ -1218,6 +1227,7 @@ async fn tail_prints_the_last_agent_reply() {
     session::tail(
         &daemon.instance.socket(),
         &id,
+        None,
         true,
         &mut out,
         &mut Vec::new(),
@@ -1250,12 +1260,12 @@ fn waking(gate: Option<Gate>, wake: &Wake) -> uniji_daemon::adapter::AdapterRunn
 async fn tailed(daemon: &TestDaemon, id: &str) -> (serde_json::Value, String, String) {
     let socket = daemon.instance.socket();
     let mut out = Vec::new();
-    session::tail(&socket, id, true, &mut out, &mut Vec::new())
+    session::tail(&socket, id, None, true, &mut out, &mut Vec::new())
         .await
         .expect("a reply");
     let printed = serde_json::from_slice(&out).expect("json");
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    session::tail(&socket, id, false, &mut out, &mut err)
+    session::tail(&socket, id, None, false, &mut out, &mut err)
         .await
         .expect("a reply");
     let text = |bytes| String::from_utf8(bytes).expect("utf-8");
@@ -1323,6 +1333,151 @@ async fn tail_flags_a_running_turn_with_no_reply_yet() {
         "a turn is running with no reply yet; this is the previous turn's reply\n"
     );
     gate.open();
+}
+
+async fn turns_of(daemon: &TestDaemon, id: &str, count: u32) -> (serde_json::Value, String) {
+    let socket = daemon.instance.socket();
+    let count = std::num::NonZeroU32::new(count);
+    let (mut json, mut text, mut err) = (Vec::new(), Vec::new(), Vec::new());
+    session::tail(&socket, id, count, true, &mut json, &mut err)
+        .await
+        .expect("turns");
+    session::tail(&socket, id, count, false, &mut text, &mut err)
+        .await
+        .expect("turns");
+    assert!(err.is_empty(), "the turns say what runs themselves");
+    (
+        serde_json::from_slice(&json).expect("json"),
+        String::from_utf8(text).expect("utf-8"),
+    )
+}
+
+const STUB_TURN: &str = "\
+Reply:
+hello from the stub
+
+- Read src/lib.rs (completed)
+";
+
+#[tokio::test]
+async fn tail_turns_prints_every_turn_of_a_session_holding_fewer() {
+    let daemon = common::start_daemon(plain(None)).await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let id = start_in(&daemon, dir.path(), Some("first")).await;
+    wait_idle(&daemon, &id).await;
+    session::send(&daemon.instance.socket(), &id, "second", false, &outside)
+        .await
+        .expect("sent");
+    wait_idle(&daemon, &id).await;
+
+    let (_, last) = turns_of(&daemon, &id, 1).await;
+    assert!(!last.contains("first"), "{last}");
+    assert!(
+        last.contains(&format!("Prompt:\nsecond\n\n{STUB_TURN}")),
+        "{last}"
+    );
+
+    let (printed, every) = turns_of(&daemon, &id, 9).await;
+    let first = every.find(&format!("Prompt:\nfirst\n\n{STUB_TURN}"));
+    let second = every.find(&format!("Prompt:\nsecond\n\n{STUB_TURN}"));
+    assert!(first.is_some() && first < second, "{every}");
+    assert_eq!(printed["running"], false);
+    let held = daemon.state.sessions.lock().await[&id]
+        .transcript
+        .lock()
+        .await
+        .to_vec();
+    assert_eq!(
+        printed["transcript"],
+        serde_json::to_value(held).expect("the wire's entries")
+    );
+}
+
+#[tokio::test]
+async fn tail_turns_reads_turns_a_page_does_not_hold() {
+    let daemon = common::start_daemon(plain(None)).await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let id = start_in(&daemon, dir.path(), Some("before")).await;
+    wait_idle(&daemon, &id).await;
+    {
+        let sessions = daemon.state.sessions.lock().await;
+        let mut held = sessions[&id].transcript.lock().await;
+        let last = held.last().expect("a turn").clone();
+        for at in 1..=750_u64 {
+            let turn = last.turn + at.div_ceil(250);
+            let text = format!("entry {at} of turn {turn}");
+            held.push(entry::TranscriptEntry {
+                id: last.id + at,
+                turn,
+                body: EntryBody::AgentMessage(
+                    entry::v2::AgentMessage::new(format!("m{at}")).content(vec![text.into()]),
+                ),
+                ..last.clone()
+            });
+        }
+    }
+
+    let (printed, text) = turns_of(&daemon, &id, 2).await;
+
+    assert_eq!(printed["transcript"].as_array().map(Vec::len), Some(500));
+    assert_eq!(text.matches("=== Turn ").count(), 2, "{text}");
+    assert!(!text.contains("entry 250 of"), "{text}");
+    assert!(text.contains("entry 251 of") && text.contains("entry 750 of"));
+}
+
+#[tokio::test]
+async fn tail_turns_marks_the_running_turn_and_lists_its_calls() {
+    let gate = Gate::closed();
+    let daemon = common::start_daemon(plain(Some(gate.clone()))).await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let id = start_in(&daemon, dir.path(), Some("take a while")).await;
+    until_running(&daemon, &id).await;
+    {
+        let sessions = daemon.state.sessions.lock().await;
+        let mut held = sessions[&id].transcript.lock().await;
+        let last = held.last().expect("the prompt").clone();
+        let call = entry::v2::ToolCallUpdate::new("call")
+            .title("cargo test".to_string())
+            .status(entry::v2::ToolCallStatus::InProgress);
+        held.push(entry::TranscriptEntry {
+            id: last.id + 1,
+            body: EntryBody::ToolCallUpdate(call),
+            ..last
+        });
+    }
+
+    let (printed, text) = turns_of(&daemon, &id, 3).await;
+
+    assert_eq!(printed["running"], true, "{printed}");
+    assert!(
+        text.contains(", running ===\n\nPrompt:\ntake a while\n\n"),
+        "{text}"
+    );
+    assert!(text.ends_with("- cargo test (in_progress)\n"), "{text}");
+    gate.open();
+}
+
+#[tokio::test]
+async fn tail_turns_says_a_session_holds_none() {
+    let daemon = common::start_daemon(plain(None)).await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let id = start_in(&daemon, dir.path(), None).await;
+
+    let refused = session::tail(
+        &daemon.instance.socket(),
+        &id,
+        std::num::NonZeroU32::new(2),
+        false,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .await
+    .expect_err("nothing to print");
+
+    assert!(
+        refused.to_string().contains("holds no turn yet"),
+        "{refused:#}"
+    );
 }
 
 const LITE_FIRST: [(&str, &str); 2] = [("lite", "Lite"), ("standard", "Standard")];

@@ -77,8 +77,9 @@ pub const RECIPES: &[Recipe] = &[
         title: "Send to a session and wait for its turn",
         prose: "`send` queues behind a running turn and returns once the prompt is accepted. \
             `wait` exits 0 when the turn ends, and with `--until requires_action` exits 6 as soon as \
-            the session needs the person. `tail` prints the last reply. An agent holding the \
-            session tools calls `send_message`, `wait_session` and `read_reply` instead.",
+            the session needs the person. `tail` prints the last reply, and with `--turns <N>` the \
+            last N turns, the running one included. An agent holding the session tools calls \
+            `send_message`, `wait_session` and `read_reply` instead.",
         steps: &[
             Step {
                 command: "uniji session send \"$ID\" \"Run the whole test suite\"",
@@ -140,8 +141,8 @@ fn documents(verb: &str, offered: &[BackendKind]) -> Vec<(Option<&'static str>, 
             None,
             Document::Wire(
                 "`{\"sessionId\", \"running\", \"transcript\": [...]}`: the last reply's \
-                 turn, as the protocol's `TranscriptEntry` values, and whether that turn is \
-                 still in flight.",
+                 turn, or with `--turns` the last N, as the protocol's `TranscriptEntry` \
+                 values, and whether the last turn printed is still in flight.",
             ),
         )],
         "session start" => vec![

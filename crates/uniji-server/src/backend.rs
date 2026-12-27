@@ -30,8 +30,8 @@ use uniji_protocol::session::{
     ArchiveSessionRequest, CloseSessionRequest, CloseSessionResponse, DeleteSessionRequest,
     DisarmArchiveRequest, DismissAttentionRequest, ForkCapability, ForkSessionRequest,
     GenerateTitleRequest, ListSessionsRequest, MarkReadRequest, NewSessionRequest,
-    OpenSessionRequest, PageRequest, ResumeSessionRequest, RewindRequest, SessionId,
-    SetMarkRequest, SetSessionTitleRequest, UnarchiveSessionRequest, UnarchiveSessionResponse,
+    OpenSessionRequest, PageRequest, ResumeSessionRequest, RewindRequest, SetMarkRequest,
+    SetParentRequest, SetSessionTitleRequest, UnarchiveSessionRequest, UnarchiveSessionResponse,
 };
 use uniji_protocol::session_options::{SessionOptionsRequest, SetSessionConfigOptionRequest};
 
@@ -599,23 +599,9 @@ pub trait Backend: Send + Sync + 'static {
     ) -> impl Future<Output = Reply> + Send;
     /// Answers `session/new`.
     fn new_session(&self, params: NewSessionRequest) -> impl Future<Output = Reply> + Send;
-    /// A preview of a new session: `session/options` naming no `sessionId`.
+    /// Answers `session/options`: a preview of a new session, or, naming a `sessionId`, that
+    /// session's current set and commands, read with the request's `additionalDirectories`.
     fn session_options(&self, params: SessionOptionsRequest) -> impl Future<Output = Reply> + Send;
-    /// `session/options` naming `session_id`: that session's current set and commands, with
-    /// `roots` the request's `additionalDirectories`. The default refuses.
-    fn current_options(
-        &self,
-        session_id: SessionId,
-        roots: Vec<std::path::PathBuf>,
-    ) -> impl Future<Output = Reply> + Send {
-        let _ = roots;
-        async move {
-            self.known_session(&session_id).await?;
-            Err(RpcError::invalid_params(format!(
-                "session/options for session {session_id} is not served here"
-            )))
-        }
-    }
     /// Answers `_sh.uniji/directory/list`.
     fn list_directory(&self, params: ListDirectoryRequest) -> impl Future<Output = Reply> + Send;
     /// Answers `session/close`. ACP's close stops the running turn and leaves the session
@@ -638,9 +624,15 @@ pub trait Backend: Send + Sync + 'static {
     /// Answers `_sh.uniji/session/mark_read`.
     fn mark_read(&self, params: MarkReadRequest) -> impl Future<Output = Reply> + Send;
 
-    /// Answers `_sh.uniji/session/set_mark`, which pins or parks a session; not served by default.
+    /// Answers `_sh.uniji/session/set_mark`, which pins a session or sets it aside; not served by default.
     fn set_mark(&self, _params: SetMarkRequest) -> impl Future<Output = Reply> + Send {
         not_served(uniji_protocol::method::SET_MARK)
+    }
+
+    /// Answers `_sh.uniji/session/set_parent`, checked with
+    /// [`placement::check_move`](crate::placement::check_move); not served by default.
+    fn set_parent(&self, _params: SetParentRequest) -> impl Future<Output = Reply> + Send {
+        not_served(uniji_protocol::method::SET_PARENT)
     }
 
     /// Answers `_sh.uniji/session/dismiss_attention`; not served by default.
@@ -682,6 +674,25 @@ pub trait Backend: Send + Sync + 'static {
     fn unarchive(&self, params: UnarchiveSessionRequest) -> impl Future<Output = Reply> + Send {
         unarchive_by_resume(self, params)
     }
+}
+
+/// Refuses a `session/options` naming a session, for a backend that cannot read a session's set
+/// without binding it. One naming none passes.
+///
+/// # Errors
+///
+/// [`Backend::known_session`]'s for a session not held, else `INVALID_PARAMS`.
+pub async fn refuse_named_session<B: Backend + ?Sized>(
+    backend: &B,
+    params: &SessionOptionsRequest,
+) -> Result<(), RpcError> {
+    let Some(session_id) = &params.session_id else {
+        return Ok(());
+    };
+    backend.known_session(session_id).await?;
+    Err(RpcError::invalid_params(format!(
+        "session/options for session {session_id} is not served here"
+    )))
 }
 
 /// [`Backend::unarchive`]'s default, for a backend that refuses some sessions before it.

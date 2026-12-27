@@ -116,7 +116,6 @@ pub async fn archive(
 /// turn running is not refused.
 pub async fn cancel(socket: &Path, id: &str) -> Result<()> {
     let mut connection = connect(socket).await?;
-    super::learn_routes(&mut connection).await?;
     resume(&mut connection, id, "cancel").await?;
     let cancel = CancelSessionNotification::new(id.to_string());
     connection.writer.send_cancel(cancel).await?;
@@ -151,7 +150,6 @@ pub async fn fork(
     out: &mut (impl AsyncWrite + Unpin),
 ) -> Result<()> {
     let mut connection = connect(socket).await?;
-    super::learn_routes(&mut connection).await?;
     let request = ForkSessionRequest::new(id.to_string());
     let forked = call(&mut connection, "fork", ClientRequest::Fork(request)).await?;
     let session_id = serde_json::from_value::<ForkSessionResponse>(forked)

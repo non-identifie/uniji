@@ -15,7 +15,7 @@ use uniji_protocol::prompt::{STOP_ERROR, StateUpdateNotification};
 use uniji_protocol::session::{
     CancelCapability, Checkout, OpenSessionRequest, OpenSessionResponse,
     SessionChangedNotification, SessionId, SessionInfo, SessionInfoCapabilities, SessionInfoMeta,
-    SessionMark, SessionState,
+    SessionMark, SessionOrigin, SessionState,
 };
 use uniji_server::fold::{
     TurnState, amend_held_call, apply_call, handle_update, minted_message_id,
@@ -111,6 +111,10 @@ impl Subagents {
 
     pub(crate) fn holds(&self, id: &str) -> bool {
         self.held().contains_key(id)
+    }
+
+    pub(crate) fn parent_of(&self, id: &str) -> Option<SessionId> {
+        self.held().get(id).map(|child| child.parent.clone())
     }
 
     fn of_root(&self, root: &str) -> Vec<(SessionId, Child)> {
@@ -250,6 +254,7 @@ pub(crate) async fn spawn(
             scripted: false,
             unattended: false,
             parent: Some(parent.to_string()),
+            origin: None,
             subagent: true,
         },
     )
@@ -488,6 +493,7 @@ async fn summary_of(
             pending_archive: None,
             unattended: false,
             parent: Some(child.parent.clone()),
+            origin: Some(SessionOrigin::subagent(child.parent.clone())),
             subagent: true,
         },
         extensions: serde_json::Map::new(),

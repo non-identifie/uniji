@@ -698,18 +698,18 @@ async fn resolve_in_roots(
     let Ok(path) = state.roots.file(path).await else {
         return Err(RpcError::resource_not_found(uri));
     };
-    let mime_type = text_type_of(&path)
+    let mime_type = served_type_of(&path)
         .await
         .ok_or_else(|| RpcError::resource_not_found(uri))?;
     Ok((path, mime_type))
 }
 
-/// `None` for a file that is not text, read from its bytes.
-pub(crate) async fn text_type_of(path: &Path) -> Option<String> {
+/// `None` for a file no path serves, read from its bytes.
+async fn served_type_of(path: &Path) -> Option<String> {
     media_type_of(path)
         .await
         .ok()
-        .filter(|mime_type| sniff::is_text(mime_type))
+        .filter(|mime_type| sniff::is_served_by_path(mime_type))
 }
 
 /// A file the daemon stored is named by its hash alone, so its type is its

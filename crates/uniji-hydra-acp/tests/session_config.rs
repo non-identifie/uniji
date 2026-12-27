@@ -1,22 +1,18 @@
 //! Previewing a new hydra session's options through the translator.
 
-use crate::common;
 use uniji_protocol::initialize::AgentCapabilitiesExt;
-use uniji_protocol::initialize::InitializeRequestExt;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{call, handshaken};
-use futures::SinkExt;
 use serde_json::{Value, json};
-use tokio_tungstenite::tungstenite::Message;
 use uniji_hydra_acp::Hub;
 use uniji_hydra_acp::testing::FakeHydra;
 use uniji_protocol::envelope::error_code;
 use uniji_protocol::session::{ListSessionsRequest, ListSessionsRequestExt, ListSessionsResponse};
 use uniji_protocol::session_options::SessionOptionsResponse;
 use uniji_protocol::session_options::{SessionConfigKind, SessionConfigOption};
+use uniji_server::testing::ServedClient;
 
 const TOKEN: &str = "secret";
 
@@ -44,8 +40,8 @@ async fn connected() -> (FakeHydra, Arc<Hub>) {
 }
 
 async fn preview(hub: &Arc<Hub>, params: Value) -> Value {
-    let mut client = handshaken(Arc::clone(hub)).await;
-    call(&mut client, 1, "session/options", params).await
+    let mut client = ServedClient::greeted(Arc::clone(hub)).await;
+    client.call("session/options", params).await
 }
 
 fn previewed(reply: &Value) -> Vec<SessionConfigOption> {
@@ -88,17 +84,12 @@ async fn listed_ids(hub: &Arc<Hub>) -> Vec<String> {
 #[tokio::test]
 async fn initialize_advertises_session_options() {
     let (_hydra, hub) = connected().await;
-    let mut client = common::served(Arc::clone(&hub)).await;
-    let initialize =
-        serde_json::to_value(uniji_protocol::initialize::InitializeRequest::uniji_client(
-            uniji_protocol::initialize::Implementation::new("uniji-test", "0.0.0"),
-        ))
-        .expect("serialises");
+    let client = ServedClient::greeted(Arc::clone(&hub)).await;
 
-    let reply = call(&mut client, 0, "initialize", initialize).await;
+    let reply = client.greeting().clone();
 
     let capabilities: uniji_protocol::initialize::AgentCapabilities =
-        serde_json::from_value(reply["result"]["capabilities"].clone())
+        serde_json::from_value(reply["capabilities"].clone())
             .unwrap_or_else(|error| panic!("{error}: {reply}"));
     assert_eq!(
         capabilities.session_options(),
@@ -149,12 +140,8 @@ async fn the_throwaway_session_is_deleted_and_never_listed() {
 async fn the_throwaway_is_deleted_when_the_client_leaves_mid_preview() {
     let (hydra, hub) = connected().await;
     hydra.hold_news();
-    let mut client = handshaken(Arc::clone(&hub)).await;
-    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "session/options", "params": {"cwd": "/tmp/w"}});
-    client
-        .send(Message::text(request.to_string()))
-        .await
-        .expect("sent");
+    let mut client = ServedClient::greeted(Arc::clone(&hub)).await;
+    client.send("session/options", json!({"cwd": "/tmp/w"}));
     within(|| hydra.held_news() == 1).await;
 
     drop(client);
@@ -209,11 +196,13 @@ async fn a_repeated_preview_answers_from_the_record() {
 #[tokio::test]
 async fn a_new_sessions_declaration_answers_the_next_preview() {
     let (hydra, hub) = connected().await;
-    let mut client = handshaken(Arc::clone(&hub)).await;
-    let created = call(&mut client, 1, "session/new", json!({"cwd": "/tmp/w"})).await;
+    let mut client = ServedClient::greeted(Arc::clone(&hub)).await;
+    let created = client.call("session/new", json!({"cwd": "/tmp/w"})).await;
     assert!(created.get("result").is_some(), "{created}");
 
-    let reply = call(&mut client, 2, "session/options", json!({"cwd": "/tmp/w"})).await;
+    let reply = client
+        .call("session/options", json!({"cwd": "/tmp/w"}))
+        .await;
 
     assert_eq!(current(&previewed(&reply), "model"), "opus");
     assert_eq!(hydra.news().len(), 1);

@@ -12,6 +12,8 @@
     "unreadSince": null,
     "mark": null,
     "needsUser": null,
+    "parent": null,
+    "origin": null,
     "scripted": null
   },
   "notify": true,

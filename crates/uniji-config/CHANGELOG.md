@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `Instance::relayed_attention_file`: where the daemon keeps what relayed sessions ask of a person.
+- `Sessions::auto_title`: whether the daemon titles a session nobody has named.
 - `HookEvent::SessionTitle` and `SessionTitleInput`: a hook that answers a session's title, as a
   `command` or a `side-chat`.
 - `HookEnvelope`: what every hook input carries, flattened into `StopInput`, `PreArchiveInput` and

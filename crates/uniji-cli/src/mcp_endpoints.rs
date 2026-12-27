@@ -236,6 +236,7 @@ mod tests {
         token: String,
         own: String,
         others: String,
+        state: Arc<uniji_daemon::state::SharedState>,
         relayed: Arc<uniji_daemon::state::SharedState>,
         _dir: tempfile::TempDir,
     }
@@ -258,7 +259,7 @@ mod tests {
         for (id, prefix) in [("oc", "o"), ("other", "p")] {
             let runner = uniji_daemon::testing::stub_runner(
                 prefix,
-                None,
+                Some(uniji_daemon::testing::Gate::closed()),
                 uniji_daemon::proxy::TraceLog::new(),
                 Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             );
@@ -291,8 +292,9 @@ mod tests {
             .await
             .expect("binds");
         let addr = tcp.local_addr().expect("bound");
-        tokio::spawn(uniji_daemon::mcp_http::serve_on(tcp, state));
+        tokio::spawn(uniji_daemon::mcp_http::serve_on(tcp, state.clone()));
         Relaying {
+            state,
             addr,
             token: tokens["oc"].clone(),
             own: sessions[0].clone(),
@@ -327,6 +329,7 @@ mod tests {
             "fork_session",
             "send_message",
             "list_sessions",
+            "get_session",
             "close_session",
             "request_attention",
             "archive_session",
@@ -399,6 +402,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_relayed_call_asks_for_a_person_on_the_row_of_its_own_session_alone() {
+        use uniji_protocol::prompt::{PromptRequest, PromptRequestExt as _};
+
+        let relaying = serve_relaying(ToolCaller::Named(CALLER_KEY)).await;
+        let ask = |caller: &str| {
+            let arguments = serde_json::json!({"reason": "Ready to merge"});
+            let call = tools_call("request_attention", &arguments, Some(caller));
+            let (addr, token) = (relaying.addr, relaying.token.clone());
+            async move { post_to_the_end(addr, &token, None, &call).await }
+        };
+
+        let prompt = PromptRequest::text(relaying.own.clone(), "work".to_string());
+        uniji_daemon::ipc::handle_request(
+            uniji_protocol::request::ClientRequest::Prompt(prompt),
+            &relaying.relayed,
+        )
+        .await
+        .expect("accepted");
+
+        let refused = tokio::time::timeout(WITHIN, ask(&relaying.others))
+            .await
+            .expect("answered");
+        assert!(refused.contains("is not a session of oc"), "{refused}");
+        assert_eq!(asking(&relaying), Vec::<String>::new());
+
+        let answer = tokio::time::timeout(WITHIN, ask(&relaying.own))
+            .await
+            .expect("answered");
+        assert!(!answer.contains(r#""isError":true"#), "{answer}");
+        assert_eq!(asking(&relaying), std::slice::from_ref(&relaying.own));
+    }
+
+    /// The sessions whose agent asks for a person, as the relaying daemon's tools list them.
+    fn asking(relaying: &Relaying) -> Vec<String> {
+        uniji_daemon::session_home::listed(&relaying.state)
+            .into_iter()
+            .filter(|row| row.uniji.needs_user.is_some())
+            .map(|row| row.id)
+            .collect()
+    }
+
+    #[tokio::test]
     async fn a_call_naming_its_session_runs_as_it_and_one_naming_none_as_its_server() {
         let relaying = serve_relaying(ToolCaller::Optional(CALLER_KEY)).await;
         let (addr, token) = (relaying.addr, relaying.token.clone());
@@ -448,6 +493,42 @@ mod tests {
         assert!(
             answer.contains(&relaying.own) && !answer.contains(r#""isError":true"#),
             "the tools that need no caller answer without one: {answer}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_session_answers_a_relayed_session_to_itself_and_to_one_on_another_server() {
+        let relaying = serve_relaying(ToolCaller::Optional(CALLER_KEY)).await;
+        let read = |id: Option<&str>, caller: Option<&str>| {
+            let arguments = id.map_or(serde_json::json!({}), |id| serde_json::json!({"id": id}));
+            let call = tools_call("get_session", &arguments, caller);
+            let (addr, token) = (relaying.addr, relaying.token.clone());
+            async move {
+                tokio::time::timeout(WITHIN, post_to_the_end(addr, &token, None, &call))
+                    .await
+                    .expect("answered")
+            }
+        };
+        let own = relaying.own.as_str();
+        let others = relaying.others.as_str();
+
+        for (id, caller, answers) in [
+            (None, Some(own), own),
+            (Some(others), Some(own), others),
+            (Some(others), None, others),
+        ] {
+            let answer = read(id, caller).await;
+            assert!(!answer.contains(r#""isError":true"#), "{answer}");
+            assert!(
+                answer.contains(&format!(r#"\"id\":\"{answers}\""#)),
+                "{id:?} asked by {caller:?}: {answer}"
+            );
+        }
+
+        let answer = read(None, None).await;
+        assert!(
+            answer.contains(r#""isError":true"#) && answer.contains("give an id"),
+            "a call naming no session has none to read: {answer}"
         );
     }
 

@@ -103,7 +103,8 @@ server MUST serve is in [conformance.md](./conformance.md#methods-a-server-serve
 | `_sh.uniji/session/page` | `sh.uniji/page` | `METHOD_NOT_FOUND`; `limit` on an open is ignored | [session-setup.md](./session-setup.md#paging-a-transcript) |
 | `session/archive`'s `force` | `sh.uniji/archiveForce` | `force` is ignored | [session-setup.md](./session-setup.md#a-guarded-archive) |
 | `session/set_title` with no `title` | `sh.uniji/generateTitle` | `INVALID_PARAMS` | [session-setup.md](./session-setup.md#asking-for-a-title) |
-| `_sh.uniji/session/set_mark` | `sh.uniji/mark` | `METHOD_NOT_FOUND`; a mark not listed, `INVALID_PARAMS` | [session-setup.md](./session-setup.md#pinning-or-parking-a-session) |
+| `_sh.uniji/session/set_mark` | `sh.uniji/mark` | `METHOD_NOT_FOUND`; a mark not listed, `INVALID_PARAMS` | [session-setup.md](./session-setup.md#pinning-or-setting-aside-a-session) |
+| `_sh.uniji/session/set_parent` | `sh.uniji/parent` | `METHOD_NOT_FOUND` | [session-setup.md](./session-setup.md#moving-a-session) |
 | `_sh.uniji/session/dismiss_attention` | `sh.uniji/attention` | `METHOD_NOT_FOUND` | [session-setup.md](./session-setup.md#dismissing-a-request) |
 | `_sh.uniji/session/disarm_archive` | `sh.uniji/pendingArchive` | `METHOD_NOT_FOUND` | [session-setup.md](./session-setup.md#keeping-an-armed-session) |
 | `_sh.uniji/session/rewind` | The session's `capabilities.rewind` | `INVALID_PARAMS`, reason `rewindUnsupported` | [rewind.md](./rewind.md) |
@@ -130,7 +131,8 @@ each one:
 | --- | --- | --- | --- |
 | `_sh.uniji/session/open` | Reads a session's snapshot without binding an agent | none | [session-setup.md](./session-setup.md#opening-a-session) |
 | `_sh.uniji/session/mark_read` | Clears the row's `unreadSince` for every client | none | [session-setup.md](./session-setup.md#marking-a-session-read) |
-| `_sh.uniji/session/set_mark`, the row's `mark` | Pins or parks a session for every client | `sh.uniji/mark` | [session-setup.md](./session-setup.md#pinning-or-parking-a-session) |
+| `_sh.uniji/session/set_mark`, the row's `mark` | Pins a session or sets it aside for every client | `sh.uniji/mark` | [session-setup.md](./session-setup.md#pinning-or-setting-aside-a-session) |
+| `_sh.uniji/session/set_parent`, the row's `parent` and `origin` | Moves a session under another one for every client, and says where it came from | `sh.uniji/parent` for the move; none for the row | [session-setup.md](./session-setup.md#moving-a-session) |
 | The row's `background`, `backgroundPaused` and `unreadSince` | Background work still live, how much of it is paused, and the earliest unread turn end | none; absent where unobserved | [session-state.md](./session-state.md#background-and-unread) |
 | `session/prompt`'s `_meta["sh.uniji/prompt"].delivery` | Puts the prompt into the running turn | `capabilities.steer` on the row | [steering.md](./steering.md) |
 | `session/update`'s `_meta["sh.uniji/entry"]` | The transcript's envelope: one integer id per entry, the operation on it and a turn counter | none | [transcript.md](./transcript.md#notifications) |

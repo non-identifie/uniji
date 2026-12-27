@@ -2,7 +2,6 @@
 //! answered by the daemon's handlers in [`crate::ipc`].
 
 use std::future::{Future, ready};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -29,7 +28,7 @@ use uniji_protocol::session::{
     ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, DisarmArchiveRequest,
     DismissAttentionRequest, ForkCapability, ForkSessionRequest, GenerateTitleRequest,
     ListSessionsRequest, MarkReadRequest, NewSessionRequest, OpenSessionRequest, PageRequest,
-    ResumeSessionRequest, RewindRequest, SessionId, SetMarkRequest, SetSessionTitleRequest,
+    ResumeSessionRequest, RewindRequest, SetMarkRequest, SetParentRequest, SetSessionTitleRequest,
     UnarchiveSessionRequest,
 };
 use uniji_protocol::session_options::{SessionOptionsRequest, SetSessionConfigOptionRequest};
@@ -464,19 +463,6 @@ impl Backend for DaemonBackend {
         ipc::session_options(params, &self.state)
     }
 
-    fn current_options(
-        &self,
-        session_id: SessionId,
-        roots: Vec<PathBuf>,
-    ) -> impl Future<Output = Reply> + Send {
-        let params = SessionOptionsRequest {
-            session_id: Some(session_id),
-            additional_directories: roots,
-            ..SessionOptionsRequest::default()
-        };
-        ipc::session_options(params, &self.state)
-    }
-
     fn list_directory(&self, params: ListDirectoryRequest) -> impl Future<Output = Reply> + Send {
         ipc::list_directory(params, &self.state)
     }
@@ -499,6 +485,10 @@ impl Backend for DaemonBackend {
 
     fn set_mark(&self, params: SetMarkRequest) -> impl Future<Output = Reply> + Send {
         ipc::set_mark(params, &self.state)
+    }
+
+    fn set_parent(&self, params: SetParentRequest) -> impl Future<Output = Reply> + Send {
+        ipc::set_parent(params, &self.state)
     }
 
     fn dismiss_attention(

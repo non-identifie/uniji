@@ -269,6 +269,7 @@ impl ReplayedFile {
             scripted: header.scripted,
             unattended: header.unattended,
             parent: header.parent,
+            origin: header.origin,
             generation: RESTORED_GENERATION,
             created_at: header.created_at,
             acp_session_id: header.acp_session_id,
@@ -488,6 +489,7 @@ fn replay(contents: &str, path: &str) -> Option<Replay> {
                     acp_session_id,
                     from,
                 } => backing.rewound(&mut entries, acp_session_id, from),
+                Record::Moved { parent } => move_under(&mut header, parent),
                 record @ (Record::Configured(_)
                 | Record::Archived { .. }
                 | Record::Unarchived
@@ -538,6 +540,12 @@ fn adopt_header(held: &mut Option<SessionHeader>, found: SessionHeader, path: &s
         tracing::info!(%path, version = found.version, "reading a newer daemon's file");
     }
     *held = Some(found);
+}
+
+fn move_under(header: &mut Option<SessionHeader>, parent: Option<SessionId>) {
+    if let Some(header) = header {
+        header.parent = parent;
+    }
 }
 
 fn last_prompt_at(transcript: &[TranscriptEntry]) -> Option<u64> {
@@ -851,6 +859,7 @@ mod daemon_tests {
                 scripted: false,
                 unattended: false,
                 parent: None,
+                origin: None,
                 subagent: false,
             })),
             line(
@@ -1008,6 +1017,7 @@ mod daemon_tests {
                     scripted: false,
                     unattended: false,
                     parent: None,
+                    origin: None,
                     subagent: false,
                 })),
                 line(
@@ -2330,6 +2340,7 @@ mod daemon_tests {
                     scripted: false,
                     unattended: false,
                     parent: None,
+                    origin: None,
                     subagent: false,
                 }))
             ),
@@ -2523,6 +2534,7 @@ mod daemon_tests {
                     scripted: false,
                     unattended: false,
                     parent: None,
+                    origin: None,
                     subagent: false,
                 })),
                 line(
@@ -2600,6 +2612,7 @@ mod daemon_tests {
                     scripted: false,
                     unattended: false,
                     parent: None,
+                    origin: None,
                     subagent: false,
                 })),
                 serde_json::json!({

@@ -54,6 +54,8 @@ pub mod key {
     pub const PAGE: &str = "sh.uniji/page";
     /// In `capabilities.session._meta`: the marks `_sh.uniji/session/set_mark` takes.
     pub const MARK: &str = "sh.uniji/mark";
+    /// In `capabilities.session._meta`: the server serves `_sh.uniji/session/set_parent`.
+    pub const PARENT: &str = "sh.uniji/parent";
     /// In `capabilities.session._meta`: the server serves `_sh.uniji/session/dismiss_attention`.
     pub const ATTENTION: &str = "sh.uniji/attention";
     /// In `capabilities.session._meta`: a row carries `pendingArchive`, and the server serves
@@ -135,6 +137,9 @@ pub mod key {
         START_KEY,
         PAGE,
         MARK,
+        PARENT,
+        ATTENTION,
+        PENDING_ARCHIVE,
         SESSION_OPTIONS,
         SESSION,
         SESSION_NEW,
@@ -391,8 +396,18 @@ mod tests {
     }
 
     #[test]
+    fn all_lists_every_key_declared() {
+        let declared = include_str!("meta.rs")
+            .lines()
+            .filter(|line| line.starts_with("    pub const ") && line.contains(": &str = \"sh."))
+            .count();
+        let listed: std::collections::BTreeSet<_> = key::ALL.iter().collect();
+        assert_eq!(listed.len(), declared);
+        assert_eq!(key::ALL.len(), declared);
+    }
+
+    #[test]
     fn every_key_is_uniji_and_one_camel_case_name() {
-        assert_eq!(key::ALL.len(), 46);
         for name in key::ALL {
             let rest = name.strip_prefix("sh.uniji/").unwrap_or_default();
             assert!(

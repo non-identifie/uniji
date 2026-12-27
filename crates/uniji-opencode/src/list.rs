@@ -8,7 +8,8 @@ use serde_json::Value;
 use uniji_protocol::prompt::{PromptCapabilities, PromptImageCapabilities};
 use uniji_protocol::session::{
     Checkout, ForkCapability, ForkHistory, RewindCapability, RewindMode, SessionInfo,
-    SessionInfoCapabilities, SessionInfoMeta, SessionMark, SessionState, WorktreeKind,
+    SessionInfoCapabilities, SessionInfoMeta, SessionMark, SessionOrigin, SessionState,
+    WorktreeKind,
 };
 
 use crate::options::{Catalogue, Settings};
@@ -135,7 +136,7 @@ pub(crate) fn summary(
     let cwd = directory(row);
     let archived_at = row["time"]["archived"].as_u64();
     let checkout = checkout(cwd.as_deref(), managed, archived_at.is_some());
-    Some(uniji_server::grants::bound_only(SessionInfo {
+    let summary = uniji_server::grants::bound_only(SessionInfo {
         id,
         title: row["title"].as_str().unwrap_or_default().to_string(),
         cwd,
@@ -177,10 +178,13 @@ pub(crate) fn summary(
             pending_archive: None,
             unattended: false,
             parent: None,
+            origin: None,
             subagent: false,
         },
         extensions: serde_json::Map::new(),
-    }))
+    });
+    let source = row["fork"]["sessionID"].as_str().map(SessionOrigin::forked);
+    Some(uniji_server::origin::starts_under(summary, source))
 }
 
 #[cfg(test)]

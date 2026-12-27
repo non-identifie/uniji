@@ -109,7 +109,7 @@ impl Hub {
             .drain()
             .map(|(uri, followed)| (uri, followed.live))
             .collect();
-        let sessions: Vec<Arc<Live>> = locked(&self.sessions).values().cloned().collect();
+        let sessions = self.open.sessions();
         for live in &sessions {
             self.follow_terminals(live).await;
         }

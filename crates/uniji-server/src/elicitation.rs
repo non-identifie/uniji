@@ -122,7 +122,7 @@ pub async fn raise<S: TranscriptSink>(
 
 /// Tells subscribers the ask resolved, whoever answered it. Called once the agent has accepted
 /// the answer, and before [`decide`].
-pub fn announce(
+pub(crate) fn announce(
     events: &broadcast::Sender<Emitted>,
     request: &ElicitationRequestedNotification,
     response: &CreateElicitationResponse,
@@ -138,7 +138,7 @@ pub fn announce(
 }
 
 /// Answers the entry of an ask [`announce`] resolved.
-pub async fn decide<S: TranscriptSink>(
+pub(crate) async fn decide<S: TranscriptSink>(
     sink: &S,
     request: &ElicitationRequestedNotification,
     response: &CreateElicitationResponse,

@@ -645,7 +645,7 @@ fn seq_holder(reply: &mut serde_json::Map<String, Value>) -> Option<&mut Value> 
     Some(data)
 }
 
-/// A holder `stamp` would skip leaves a kept frame the daemon can never acknowledge.
+/// `frame` as one line of the stream, its newline included.
 fn encode(frame: serde_json::Map<String, Value>) -> Vec<u8> {
     let mut line = Value::Object(frame).to_string().into_bytes();
     line.push(b'\n');

@@ -7,6 +7,7 @@ use tokio::sync::broadcast::Receiver;
 use uniji_protocol::event::Event;
 use uniji_protocol::session::ListSessionsRequest;
 use uniji_server::backend::{Backend, Emitted};
+use uniji_server::testing::ServedClient;
 
 use crate::common::{CHAT, SESSION, chat_state, host_with_chat, hub, open, session_state};
 
@@ -92,4 +93,22 @@ async fn a_turns_reported_cost_rides_on_the_reading() {
     assert_eq!(announced["used"], 1_200);
     assert_eq!(announced["cost"]["amount"], 0.25);
     assert_eq!(announced["cost"]["currency"], "USD");
+}
+
+#[tokio::test]
+async fn a_resume_sends_the_reading_before_it_answers() {
+    let host = metered_host();
+    let hub = hub(&host).await;
+    open(&hub).await;
+    let mut client = ServedClient::greeted(hub).await;
+
+    client.resume(SESSION).await;
+
+    let before_the_answer = client.take_passed_over();
+    assert!(
+        before_the_answer
+            .iter()
+            .any(|frame| frame["params"]["update"]["sessionUpdate"] == "usage_update"),
+        "{before_the_answer:?}"
+    );
 }

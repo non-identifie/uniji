@@ -3,13 +3,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::SinkExt;
 use serde_json::{Value, json};
-use tokio_tungstenite::tungstenite::Message;
 use uniji_hermes::Hub;
 use uniji_hermes::testing::FakeHermes;
 
-use crate::common::{self, Client, call, handshaken, sent};
+use crate::common::{self, sent};
+use uniji_server::testing::ServedClient;
 
 const SETTLE: Duration = Duration::from_secs(5);
 
@@ -19,16 +18,10 @@ async fn with_companion(version: Option<&str>) -> (FakeHermes, Arc<Hub>) {
     common::connected_on(fake, common::TAPE).await
 }
 
-async fn declared_push(hub: Arc<Hub>) -> (Client, Option<Value>) {
-    let mut client = common::served(hub).await;
-    let initialize = serde_json::to_value(
-        <uniji_protocol::initialize::InitializeRequest as uniji_protocol::initialize::InitializeRequestExt>::uniji_client(
-            uniji_protocol::initialize::Implementation::new("uniji-test", "0.0.0"),
-        ),
-    )
-    .expect("serialises");
-    let greeting = call(&mut client, 0, "initialize", initialize).await;
-    let declared = &greeting["result"]["capabilities"]["_meta"];
+async fn declared_push(hub: Arc<Hub>) -> (ServedClient, Option<Value>) {
+    let client = ServedClient::greeted(hub).await;
+    let greeting = client.greeting().clone();
+    let declared = &greeting["capabilities"]["_meta"];
     assert!(declared.is_object(), "{greeting}");
     (client, declared.get("sh.uniji/push").cloned())
 }
@@ -46,16 +39,11 @@ fn register() -> Value {
     })
 }
 
-async fn presence(client: &mut Client, visible: bool, since_activity: u64) {
-    let notification = json!({
-        "jsonrpc": "2.0",
-        "method": "_sh.uniji/client/presence",
-        "params": {"visible": visible, "sinceActivity": since_activity},
-    });
-    client
-        .send(Message::text(notification.to_string()))
-        .await
-        .expect("sent");
+fn presence(client: &ServedClient, visible: bool, since_activity: u64) {
+    client.notify(
+        "_sh.uniji/client/presence",
+        json!({"visible": visible, "sinceActivity": since_activity}),
+    );
 }
 
 async fn calls_to(fake: &FakeHermes, route: &str, count: usize) -> Vec<Value> {
@@ -91,9 +79,9 @@ async fn push_is_advertised_with_the_plugin_version_only_when_the_plugin_answers
 #[tokio::test]
 async fn register_reaches_the_plugin_with_its_params_unchanged() {
     let (fake, hub) = with_companion(Some("0.3.1")).await;
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
 
-    let registered = call(&mut client, 1, "_sh.uniji/push/register", register()).await;
+    let registered = client.call("_sh.uniji/push/register", register()).await;
     assert_eq!(registered["result"], bound(), "{registered}");
 
     assert_eq!(calls_to(&fake, "push/register", 1).await, vec![register()]);
@@ -102,17 +90,17 @@ async fn register_reaches_the_plugin_with_its_params_unchanged() {
 #[tokio::test]
 async fn a_push_url_that_would_expose_the_token_is_refused_before_the_plugin() {
     let (fake, hub) = with_companion(Some("0.3.1")).await;
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
 
     let mut params = register();
     params["pushUrl"] = json!("http://push.example/send");
-    let refused = call(&mut client, 1, "_sh.uniji/push/register", params).await;
+    let refused = client.call("_sh.uniji/push/register", params).await;
     assert_eq!(
         refused["error"]["code"],
         uniji_protocol::envelope::error_code::INVALID_PARAMS,
         "{refused}"
     );
-    call(&mut client, 2, "session/list", json!({})).await;
+    client.call("session/list", json!({})).await;
     assert!(
         fake.companion_calls()
             .iter()
@@ -125,16 +113,16 @@ async fn a_push_url_that_would_expose_the_token_is_refused_before_the_plugin() {
 #[tokio::test]
 async fn without_the_plugin_the_verbs_answer_method_not_found_and_nothing_is_sent() {
     let (fake, hub) = with_companion(None).await;
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
 
-    let refused = call(&mut client, 1, "_sh.uniji/push/register", register()).await;
+    let refused = client.call("_sh.uniji/push/register", register()).await;
     assert_eq!(
         refused["error"]["code"],
         uniji_protocol::envelope::error_code::METHOD_NOT_FOUND,
         "{refused}"
     );
-    presence(&mut client, true, 1).await;
-    call(&mut client, 3, "session/list", json!({})).await;
+    presence(&client, true, 1);
+    client.call("session/list", json!({})).await;
     assert!(
         fake.companion_calls()
             .iter()
@@ -184,11 +172,11 @@ async fn the_plugins_refusal_reaches_the_app_with_its_reason() {
 #[tokio::test]
 async fn presence_reaches_the_plugin_on_each_change_and_each_report_while_active() {
     let (fake, hub) = with_companion(Some("0.3.1")).await;
-    let mut client = handshaken(hub).await;
+    let client = ServedClient::greeted(hub).await;
 
-    presence(&mut client, true, 0).await;
-    presence(&mut client, true, 30_000).await;
-    presence(&mut client, false, 30_000).await;
+    presence(&client, true, 0);
+    presence(&client, true, 30_000);
+    presence(&client, false, 30_000);
 
     assert_eq!(
         calls_to(&fake, "presence", 3).await,
@@ -221,9 +209,9 @@ async fn the_plugin_is_read_again_after_a_reconnect() {
 #[tokio::test]
 async fn an_install_whose_params_are_not_an_object_changes_nothing_on_the_host() {
     let (fake, hub) = with_companion(None).await;
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
 
-    let refused = call(&mut client, 1, "_sh.uniji/push/install", json!(["x"])).await;
+    let refused = client.call("_sh.uniji/push/install", json!(["x"])).await;
     assert_eq!(
         refused["error"]["code"],
         uniji_protocol::envelope::error_code::INVALID_PARAMS,
@@ -238,16 +226,10 @@ const SOURCE: &str = "non-identifie/uniji-hermes/plugin";
 async fn the_install_is_advertised_with_its_source_whether_or_not_the_plugin_answers() {
     for version in [None, Some("0.3.1")] {
         let (_fake, hub) = with_companion(version).await;
-        let mut client = common::served(hub).await;
-        let initialize = serde_json::to_value(
-            <uniji_protocol::initialize::InitializeRequest as uniji_protocol::initialize::InitializeRequestExt>::uniji_client(
-                uniji_protocol::initialize::Implementation::new("uniji-test", "0.0.0"),
-            ),
-        )
-        .expect("serialises");
-        let greeting = call(&mut client, 0, "initialize", initialize).await;
+        let client = ServedClient::greeted(hub).await;
+        let greeting = client.greeting().clone();
         assert_eq!(
-            greeting["result"]["capabilities"]["_meta"]["sh.uniji/pushInstall"],
+            greeting["capabilities"]["_meta"]["sh.uniji/pushInstall"],
             json!({"source": SOURCE}),
             "{greeting}"
         );
@@ -257,14 +239,14 @@ async fn the_install_is_advertised_with_its_source_whether_or_not_the_plugin_ans
 #[tokio::test]
 async fn an_install_asks_hermes_for_the_plugin_and_answers_its_version() {
     let (fake, hub) = with_companion(None).await;
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
     fake.answer_next(
         "plugins.manage",
         Ok(json!({"ok": true, "enabled": true, "restart_required": false})),
     );
     fake.set_companion(Some("0.3.1"));
 
-    let installed = call(&mut client, 1, "_sh.uniji/push/install", json!({})).await;
+    let installed = client.call("_sh.uniji/push/install", json!({})).await;
     assert_eq!(
         installed["result"],
         json!({"version": "0.3.1"}),
@@ -275,14 +257,14 @@ async fn an_install_asks_hermes_for_the_plugin_and_answers_its_version() {
         vec![json!({"action": "install", "repo": SOURCE, "enable": true})]
     );
 
-    let registered = call(&mut client, 2, "_sh.uniji/push/register", register()).await;
+    let registered = client.call("_sh.uniji/push/register", register()).await;
     assert_eq!(registered["result"], bound(), "{registered}");
 }
 
 #[tokio::test]
 async fn a_plugin_already_on_the_host_is_enabled_instead() {
     let (fake, hub) = with_companion(None).await;
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
     fake.answer_next_error(
         "plugins.manage",
         json!({"code": 5026, "message": "Plugin 'uniji' already exists.", "data": {"reason": "exists"}}),
@@ -293,7 +275,7 @@ async fn a_plugin_already_on_the_host_is_enabled_instead() {
     );
     fake.set_companion(Some("0.3.1"));
 
-    let installed = call(&mut client, 1, "_sh.uniji/push/install", json!({})).await;
+    let installed = client.call("_sh.uniji/push/install", json!({})).await;
     assert_eq!(
         installed["result"],
         json!({"version": "0.3.1"}),
@@ -308,13 +290,13 @@ async fn a_plugin_already_on_the_host_is_enabled_instead() {
 #[tokio::test]
 async fn a_refused_install_reaches_the_client_with_hermes_reason() {
     let (fake, hub) = with_companion(None).await;
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
     fake.answer_next(
         "plugins.manage",
         Err((5026, "git clone failed: Authentication failed for 'https://github.com/non-identifie/uniji-hermes'")),
     );
 
-    let refused = call(&mut client, 1, "_sh.uniji/push/install", json!({})).await;
+    let refused = client.call("_sh.uniji/push/install", json!({})).await;
     assert_eq!(
         refused["error"]["data"]["reason"], "agentFailed",
         "{refused}"
@@ -328,12 +310,12 @@ async fn a_refused_install_reaches_the_client_with_hermes_reason() {
 #[tokio::test]
 async fn an_install_hermes_cannot_load_yet_is_not_a_success() {
     let (fake, hub) = with_companion(None).await;
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
     fake.answer_next(
         "plugins.manage",
         Ok(json!({"ok": true, "enabled": true, "restart_required": true})),
     );
-    let restart = call(&mut client, 1, "_sh.uniji/push/install", json!({})).await;
+    let restart = client.call("_sh.uniji/push/install", json!({})).await;
     let detail = restart["error"]["data"]["detail"]
         .as_str()
         .unwrap_or_default();
@@ -343,7 +325,7 @@ async fn an_install_hermes_cannot_load_yet_is_not_a_success() {
         "plugins.manage",
         Ok(json!({"ok": true, "enabled": true, "restart_required": false})),
     );
-    let silent = call(&mut client, 2, "_sh.uniji/push/install", json!({})).await;
+    let silent = client.call("_sh.uniji/push/install", json!({})).await;
     assert_eq!(silent["error"]["data"]["reason"], "agentFailed", "{silent}");
 }
 
@@ -359,7 +341,7 @@ async fn an_install_registration_and_presence_reach_every_profile() {
     let (fake, hub) = with_companion(None).await;
     fake.answer_next("profiles.list", Ok(roster()));
     fake.answer_next("profiles.list", Ok(roster()));
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
     for _ in 0..2 {
         fake.answer_next(
             "plugins.manage",
@@ -369,7 +351,7 @@ async fn an_install_registration_and_presence_reach_every_profile() {
     fake.set_companion(Some("0.3.1"));
     fake.set_companion_in("marcel", "0.3.1");
 
-    let installed = call(&mut client, 1, "_sh.uniji/push/install", json!({})).await;
+    let installed = client.call("_sh.uniji/push/install", json!({})).await;
     assert_eq!(
         installed["result"],
         json!({"version": "0.3.1"}),
@@ -383,7 +365,7 @@ async fn an_install_registration_and_presence_reach_every_profile() {
         ]
     );
 
-    let registered = call(&mut client, 2, "_sh.uniji/push/register", register()).await;
+    let registered = client.call("_sh.uniji/push/register", register()).await;
     assert_eq!(registered["result"], bound(), "{registered}");
     assert_eq!(calls_to(&fake, "push/register", 1).await, vec![register()]);
     assert_eq!(
@@ -391,7 +373,7 @@ async fn an_install_registration_and_presence_reach_every_profile() {
         vec![register()]
     );
 
-    presence(&mut client, false, 7).await;
+    presence(&client, false, 7);
     calls_to(&fake, "presence", 1).await;
     calls_to(&fake, "presence?profile=marcel", 1).await;
 }
@@ -400,9 +382,9 @@ async fn an_install_registration_and_presence_reach_every_profile() {
 async fn a_profile_without_the_plugin_is_passed_over() {
     let (fake, hub) = with_companion(Some("0.3.1")).await;
     fake.answer_next("profiles.list", Ok(roster()));
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
 
-    let registered = call(&mut client, 1, "_sh.uniji/push/register", register()).await;
+    let registered = client.call("_sh.uniji/push/register", register()).await;
     assert_eq!(registered["result"], bound(), "{registered}");
     assert_eq!(calls_to(&fake, "push/register", 1).await, vec![register()]);
 }

@@ -348,7 +348,7 @@ pub(crate) struct Forked {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Tail<'a> {
     pub(crate) session_id: &'a str,
-    /// Whether the printed turn is still in flight.
+    /// Whether the last printed turn is still in flight.
     pub(crate) running: bool,
     pub(crate) transcript: &'a [uniji_protocol::entry::TranscriptEntry],
 }

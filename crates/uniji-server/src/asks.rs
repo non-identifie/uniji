@@ -6,6 +6,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::{Mutex as TurnMutex, OwnedMutexGuard, watch};
 use uniji_protocol::IndexMap;
 
+pub use request::{Raised, Request, ResolutionOf};
+
+mod request;
+
 const RESOLUTIONS_KEPT: usize = 256;
 
 /// What the latest requests resolved with, so a late answer can be told.
@@ -180,6 +184,12 @@ impl<T, R: Clone> Asks<T, R> {
         settled
     }
 
+    /// Drops every waiting request with no resolution, for a caller about to hold afresh what
+    /// still waits. The resolutions stay.
+    pub fn forget_waiting(&self) {
+        self.held().waiting.clear();
+    }
+
     /// [`Resolutions::of`], of the requests held here.
     #[must_use]
     pub fn resolution(&self, id: &str) -> Option<R> {
@@ -206,6 +216,12 @@ impl<T, R> Asks<T, R> {
             .waiting
             .get_mut(id)
             .map(|waiting| change(&mut waiting.asked))
+    }
+
+    /// Whether `id` is waiting, or its resolution still kept.
+    pub fn knows(&self, id: &str) -> bool {
+        let held = self.held();
+        held.waiting.contains_key(id) || held.resolutions.of(id).is_some()
     }
 
     /// `None` once `id` settled.
@@ -359,6 +375,16 @@ mod tests {
         assert_eq!(settled, [(1, "cancelled"), (1, "cancelled")]);
         assert_eq!(asks.waiting(|asked| Some(*asked)), [2]);
         assert_eq!(asks.resolution("c"), Some("cancelled"));
+        assert_eq!(asks.resolution("b"), None);
+    }
+
+    #[test]
+    fn a_forgotten_request_resolves_nothing() {
+        let asks = held(&["a", "b"]);
+        assert!(asks.settle::<()>("a", |_| Ok(1)).is_ok());
+        asks.forget_waiting();
+        assert_eq!(asks.waiting(|asked| Some(*asked)), Vec::<&str>::new());
+        assert_eq!(asks.resolution("a"), Some(1));
         assert_eq!(asks.resolution("b"), None);
     }
 

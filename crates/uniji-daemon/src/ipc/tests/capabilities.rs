@@ -39,11 +39,12 @@ async fn initialize_declares_a_baseline_prompt_delete_archive_titles_system_prom
             .with(key::PAGE)
             .with(key::ARCHIVE_FORCE)
             .with(key::GENERATE_TITLE)
+            .with(key::PARENT)
             .with(key::ATTENTION)
             .with(key::PENDING_ARCHIVE)
             .with_marks(&[
                 uniji_protocol::initialize::MarkKind::Pinned,
-                uniji_protocol::initialize::MarkKind::Parked
+                uniji_protocol::initialize::MarkKind::SetAside
             ])
     );
     assert_eq!(
@@ -55,9 +56,10 @@ async fn initialize_declares_a_baseline_prompt_delete_archive_titles_system_prom
             "sh.uniji/page": {},
             "sh.uniji/archiveForce": {},
             "sh.uniji/generateTitle": {},
+            "sh.uniji/parent": {},
             "sh.uniji/attention": {},
             "sh.uniji/pendingArchive": {},
-            "sh.uniji/mark": {"marks": ["pinned", "parked"]},
+            "sh.uniji/mark": {"marks": ["pinned", "set_aside"]},
         }})
     );
 }

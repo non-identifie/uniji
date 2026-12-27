@@ -342,6 +342,7 @@ pub(super) fn entry_for(session_id: &str, transcript: Arc<Transcript>) -> Sessio
         scripted: false,
         unattended: false,
         parent: None,
+        origin: None,
     }
 }
 
@@ -383,6 +384,7 @@ pub(super) fn session_list_event() -> Event {
                 pending_archive: None,
                 unattended: false,
                 parent: None,
+                origin: None,
                 subagent: false,
             },
             extensions: serde_json::Map::new(),

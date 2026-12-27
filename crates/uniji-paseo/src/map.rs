@@ -8,9 +8,8 @@ use serde_json::{Map, Value, json};
 use uniji_protocol::directory::{DirectoryEntry, DirectoryListing};
 use uniji_protocol::elicitation::{
     CreateElicitationResponse, ElicitationAcceptAction, ElicitationAction, ElicitationContentValue,
-    ElicitationPropertySchema, ElicitationSchema, EnumOption, MultiSelectItems,
-    MultiSelectPropertySchema, StringPropertySchema, free_text_for, mark_free_text_for,
-    mark_option_preview, mark_order,
+    ElicitationPropertySchema, ElicitationSchema, MultiSelectItems, MultiSelectPropertySchema,
+    StringPropertySchema, free_text_for, mark_option_preview,
 };
 use uniji_protocol::entry::v2;
 use uniji_protocol::envelope::RpcError;
@@ -20,8 +19,8 @@ use uniji_protocol::prompt::{
     ContentBlock, PromptCapabilities, PromptImageCapabilities, upload_id,
 };
 use uniji_protocol::session::{
-    Checkout, ForkCapability, ForkHistory, SessionInfo, SessionInfoMeta, SessionState,
-    SessionUsage, Tracking, WorktreeKind,
+    Checkout, ForkCapability, ForkHistory, SessionInfo, SessionInfoMeta, SessionOrigin,
+    SessionState, SessionUsage, Tracking, WorktreeKind,
 };
 use uniji_protocol::session_options::{
     InitialSessionConfigOption, SessionConfigOption, SessionConfigOptionCategory,
@@ -29,6 +28,7 @@ use uniji_protocol::session_options::{
     marked_default,
 };
 use uniji_server::diff::{text_diff, unified_diff};
+use uniji_server::form::{Form, choice as enum_choice};
 use uniji_server::levels::name_levels;
 use uniji_server::models::{family_and_version, tiered};
 use uniji_server::prompt_text::link_line;
@@ -224,6 +224,10 @@ pub(crate) fn fork_launch(source: &AgentSnapshot) -> ProfileLaunch {
     }
 }
 
+/// Paseo records no source for a fork, so its agent carries one. Never Paseo's own
+/// `paseo.parent-agent-id`, which makes an agent a sub-agent.
+const FORKED_FROM_LABEL: &str = "uniji.forked-from";
+
 /// A `cwd` other than the source's leaves its workspace to Paseo.
 pub(crate) fn create_fork(
     source: &AgentSnapshot,
@@ -240,6 +244,7 @@ pub(crate) fn create_fork(
     {
         create["workspaceId"] = Value::from(workspace.as_str());
     }
+    create["labels"] = json!({FORKED_FROM_LABEL: source.id});
     create["initialPrompt"] = Value::from(prompt.text.as_str());
     create["clientMessageId"] = Value::from(message_id);
     if !prompt.images.is_empty() {
@@ -262,7 +267,7 @@ pub(crate) fn summary(
     usage: Option<SessionUsage>,
     config: &[SessionConfigOption],
 ) -> SessionInfo {
-    uniji_server::grants::bound_only(SessionInfo {
+    let row = uniji_server::grants::bound_only(SessionInfo {
         id: agent.id.clone(),
         title: agent.title.clone().unwrap_or_default(),
         cwd: Some(PathBuf::from(&agent.cwd)),
@@ -301,10 +306,13 @@ pub(crate) fn summary(
             pending_archive: None,
             unattended: false,
             parent: None,
+            origin: None,
             subagent: false,
         },
         extensions: serde_json::Map::new(),
-    })
+    });
+    let source = agent.labels.get(FORKED_FROM_LABEL);
+    uniji_server::origin::starts_under(row, source.cloned().map(SessionOrigin::forked))
 }
 
 fn choice(option: &SelectOption) -> SessionConfigSelectOption {
@@ -1223,7 +1231,6 @@ const ASK_USER_QUESTION: &str = "AskUserQuestion";
 const DISMISSED: &str = "Dismissed by user";
 const CANCELLED_BY_USER: &str = "Cancelled by user";
 const PICK_SEPARATOR: &str = ", ";
-const OTHER_SUFFIX: &str = "_other";
 
 fn paseo_questions(request: &PermissionRequest) -> Option<&Vec<Value>> {
     request.input.as_ref()?.get("questions")?.as_array()
@@ -1239,13 +1246,13 @@ fn flag(item: &Value, key: &str) -> bool {
     item.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
-/// Paseo's question `n` as the form property `q<n>`, plus a companion
-/// `q<n>_other` when typed text is accepted beside its options.
-fn add_question(
-    schema: ElicitationSchema,
-    index: usize,
-    item: &Value,
-) -> Option<ElicitationSchema> {
+fn question_key(index: usize) -> String {
+    format!("q{}", index + 1)
+}
+
+/// Paseo's question `n` as the form property `q<n>`, plus a "type your own" field when typed
+/// text is accepted beside its options.
+fn add_question(form: &mut Form, index: usize, item: &Value) -> Option<()> {
     let asked = text(item, "question")?.to_string();
     let options = match item.get("options") {
         None | Some(Value::Null) => Vec::new(),
@@ -1254,15 +1261,14 @@ fn add_question(
             .iter()
             .map(|option| {
                 let label = option.get("label")?.as_str()?;
-                let mut choice = EnumOption::new(label, label)
-                    .description(text(option, "description").map(str::to_string));
+                let mut offered = enum_choice(label, label, text(option, "description"));
                 text(option, "preview")
-                    .inspect(|preview| mark_option_preview(&mut choice, preview));
-                Some(choice)
+                    .inspect(|preview| mark_option_preview(&mut offered, preview));
+                Some(offered)
             })
             .collect::<Option<Vec<_>>>()?,
     };
-    let key = format!("q{}", index + 1);
+    let key = question_key(index);
     let header = text(item, "header").map(str::to_string);
     let typed = !options.is_empty() && (flag(item, "allowOther") || flag(item, "isOther"));
     let property: ElicitationPropertySchema = if options.is_empty() {
@@ -1282,13 +1288,11 @@ fn add_question(
             .one_of(options)
             .into()
     };
-    let schema = schema.property(key.clone(), property, !flag(item, "allowEmpty"));
-    if !typed {
-        return Some(schema);
+    form.ask(&key, property, !flag(item, "allowEmpty"));
+    if typed {
+        form.offer_free_text(&key, StringPropertySchema::new());
     }
-    let mut other = StringPropertySchema::new();
-    mark_free_text_for(&mut other, &key);
-    Some(schema.property(format!("{key}{OTHER_SUFFIX}"), other, false))
+    Some(())
 }
 
 /// The form for a Paseo question, and the tool call it belongs to. `None` for
@@ -1301,14 +1305,11 @@ pub(crate) fn question(request: &PermissionRequest) -> Option<(ElicitationSchema
     if items.is_empty() {
         return None;
     }
-    let mut schema = items
-        .iter()
-        .enumerate()
-        .try_fold(ElicitationSchema::new(), |schema, (index, item)| {
-            add_question(schema, index, item)
-        })?;
-    mark_order(&mut schema, []);
-    Some((schema, operation_call(request)))
+    let mut form = Form::new((0..items.len()).map(question_key));
+    for (index, item) in items.iter().enumerate() {
+        add_question(&mut form, index, item)?;
+    }
+    Some((form.finish(), operation_call(request)))
 }
 
 /// Claude's `toolUseId`, or Codex's `itemId`: the `callId` of the timeline row the request
@@ -2050,6 +2051,18 @@ mod tests {
         assert_eq!(summary.uniji.last_prompt_at, Some(1_791_540_000_000));
         assert_eq!(summary.uniji.turn_started_at, Some(1_791_540_060_000));
         assert_eq!(summary.uniji.agent_session_id.as_deref(), Some("s-1"));
+    }
+
+    #[test]
+    fn a_fork_is_placed_under_the_agent_its_label_names() {
+        let fork = agent(json!({"labels": {"uniji.forked-from": "a0", "surface": "app"}}));
+        let row = summary_of(&fork, &[]).uniji;
+        assert_eq!(row.parent.as_deref(), Some("a0"));
+        assert_eq!(row.origin, Some(SessionOrigin::forked("a0")));
+
+        let started = agent(json!({"labels": {"paseo.parent-agent-id": "a0"}}));
+        let row = summary_of(&started, &[]).uniji;
+        assert_eq!((row.parent, row.origin), (None, None));
     }
 
     #[test]

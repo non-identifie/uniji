@@ -40,7 +40,7 @@ protocol it speaks, which makes it a Uniji client
     },
     "_meta": {
       "sh.uniji/initialize": {
-        "version": "0.1.1"
+        "version": "0.1.2"
       }
     }
   }
@@ -86,7 +86,7 @@ session list's events from here on
     },
     "_meta": {
       "sh.uniji/initialize": {
-        "version": "0.1.1"
+        "version": "0.1.2"
       }
     }
   }

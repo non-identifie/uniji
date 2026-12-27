@@ -51,6 +51,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+uniji-server = { workspace = true, features = ["testing"] }
 insta = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png"] }
 tempfile = { workspace = true }

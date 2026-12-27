@@ -66,15 +66,19 @@ struct Shared {
     inbox_cancel_refusal: Mutex<Option<u16>>,
     updates: Mutex<Vec<(String, Value)>>,
     deletions: Mutex<Vec<String>>,
+    prompt_refusal: Mutex<Option<u16>>,
+    deletion_refusal: Mutex<Option<u16>>,
     views: Mutex<Vec<(String, Value)>>,
     permissions: Mutex<HashMap<String, Vec<Value>>>,
     forms: Mutex<HashMap<String, Vec<Value>>>,
     jobs: Mutex<HashMap<String, Vec<Value>>>,
     shell_output: Mutex<HashMap<String, String>>,
     shell_page: AtomicUsize,
+    shell_secret: Mutex<Option<String>>,
     shell_removals: Mutex<Vec<String>>,
     failing_shell_reads: Mutex<usize>,
     failing_session_reads: Mutex<usize>,
+    failing_later_message_pages: Mutex<usize>,
     permission_replies: Mutex<Vec<(String, String, Value)>>,
     reply_status: Mutex<Option<u16>>,
     form_replies: Mutex<Vec<(String, String, Value)>>,
@@ -440,6 +444,16 @@ impl FakeOpenCode {
         *locked(&self.shared.inbox_cancel_refusal) = Some(status);
     }
 
+    /// Makes every later prompt answer `status`.
+    pub fn refuse_prompts(&self, status: u16) {
+        *locked(&self.shared.prompt_refusal) = Some(status);
+    }
+
+    /// Makes every later session delete answer `status`.
+    pub fn refuse_deletions(&self, status: u16) {
+        *locked(&self.shared.deletion_refusal) = Some(status);
+    }
+
     /// The session of each `DELETE /api/session/{id}` the server took.
     pub fn deletions(&self) -> Vec<String> {
         locked(&self.shared.deletions).clone()
@@ -476,6 +490,12 @@ impl FakeOpenCode {
         self.shared.shell_page.store(bytes, Ordering::Release);
     }
 
+    /// Leaves `secret` out of every output page, whose cursor still moves past it, as a redacted
+    /// value shorter than its secret does.
+    pub fn redact_shell_output(&self, secret: &str) {
+        *locked(&self.shared.shell_secret) = Some(secret.to_string());
+    }
+
     /// Makes the next `count` shell output reads answer `500`.
     pub fn fail_shell_reads(&self, count: usize) {
         *locked(&self.shared.failing_shell_reads) = count;
@@ -484,6 +504,11 @@ impl FakeOpenCode {
     /// Each shell `DELETE /api/shell/{id}` removed, with its query.
     pub fn shell_removals(&self) -> Vec<String> {
         locked(&self.shared.shell_removals).clone()
+    }
+
+    /// Makes the next `count` reads of a message page past a history's first answer `500`.
+    pub fn fail_later_message_pages(&self, count: usize) {
+        *locked(&self.shared.failing_later_message_pages) = count;
     }
 
     /// Makes the next `count` reads of a session's row answer `500`.
@@ -852,11 +877,15 @@ impl Shared {
             .unwrap_or(64 * 1024)
             .min(self.shell_page.load(Ordering::Acquire));
         let end = (start + limit).min(size);
+        let page = match locked(&self.shell_secret).as_deref() {
+            Some(secret) => output[start..end].replace(secret, ""),
+            None => output[start..end].to_string(),
+        };
         json_response(
             200,
             "OK",
             &json!({"location": {"directory": "/"}, "data": {
-                "output": &output[start..end], "cursor": end, "size": size, "truncated": false,
+                "output": page, "cursor": end, "size": size, "truncated": false,
             }}),
         )
     }
@@ -946,6 +975,9 @@ impl Shared {
                 &json!({"_tag": "InvalidCursorError", "message": "Cursor cannot be combined with order"}),
             );
         }
+        if cursor.is_some() && take_failure(&self.failing_later_message_pages) {
+            return json_response(500, "Internal Server Error", &json!({}));
+        }
         let start = cursor.and_then(|at| at.parse::<usize>().ok()).unwrap_or(0);
         let size = self.message_page_size.load(Ordering::Relaxed);
         let all = locked(&self.messages).get(id).cloned().unwrap_or_default();
@@ -1013,6 +1045,9 @@ impl Shared {
                 locked(&self.views).push((id.to_string(), sent));
                 no_content()
             }
+            ("DELETE", "") if let Some(status) = *locked(&self.deletion_refusal) => {
+                json_response(status, "Refused", &json!({}))
+            }
             ("DELETE", "") => {
                 for page in locked(&self.pages).iter_mut() {
                     page.retain(|row| row["id"] != id);
@@ -1022,6 +1057,9 @@ impl Shared {
                 no_content()
             }
             ("GET", "message") => self.messages_page(id, query),
+            ("POST", "prompt") if let Some(status) = *locked(&self.prompt_refusal) => {
+                json_response(status, "Refused", &json!({}))
+            }
             ("POST", "prompt") => {
                 let mut prompts = locked(&self.prompts);
                 let sent: Value = serde_json::from_str(body).unwrap_or_default();
@@ -1163,6 +1201,10 @@ impl Shared {
         drop(messages);
         let mut info = json!({"id": id, "title": "Fork", "time": {"created": 1, "updated": 1}});
         info["location"] = json!({"directory": "/Users/demo"});
+        info["fork"] = json!({"sessionID": parent, "boundary": sent["before"].as_str().map_or_else(
+            || json!({"type": "through", "messageID": "msg_last"}),
+            |before| json!({"type": "before", "messageID": before}),
+        )});
         let mut pages = locked(&self.pages);
         match pages.last_mut() {
             Some(last) => last.push(info.clone()),

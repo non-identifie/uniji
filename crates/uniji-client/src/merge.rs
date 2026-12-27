@@ -69,7 +69,7 @@ mod exchange;
 mod relayed;
 
 pub use changes::Changes;
-use exchange::{Link, answer_from};
+use exchange::Link;
 pub use relayed::Missing;
 pub(crate) use relayed::Reaching;
 use relayed::relayed_by;
@@ -386,6 +386,8 @@ struct Backend {
     stale: bool,
     /// `rows` came from a partial list, and the whole one is asked for.
     rereading: bool,
+    /// `rows` came from a whole list.
+    whole: bool,
     accounts: Vec<Heard>,
     waiting: HashMap<RequestId, oneshot::Sender<ResponsePayload>>,
     /// The `session/set_config_option` requests waiting, by the session each names.
@@ -470,6 +472,7 @@ impl Backend {
         self.rows = rows.to_vec();
         self.listing = Listing::Loaded;
         self.stale = false;
+        self.whole = true;
     }
 
     fn offers(&self, row: &SessionInfo, capability: Capability) -> bool {
@@ -659,6 +662,20 @@ impl Backend {
         Some(open.session.clone())
     }
 
+    /// Forgets the request `id` once its caller stopped waiting. A request on the next link may
+    /// hold the same id, and its caller still waits.
+    fn forget_request(&mut self, id: &RequestId) {
+        if !self.waiting.get(id).is_some_and(oneshot::Sender::is_closed) {
+            return;
+        }
+        self.waiting.remove(id);
+        self.option_sets.remove(id);
+        // Its effect on the session is never read, so the next request resumes it again.
+        if let Some(named) = self.settles.remove(id).and_then(|settle| settle.named) {
+            self.active.end(&named);
+        }
+    }
+
     /// Leaves the link down, as `to`.
     fn close_link(&mut self, reason: Option<&str>, to: LinkState) {
         self.stale |= to.is_down();
@@ -774,8 +791,11 @@ pub struct Merge {
 
 impl fmt::Debug for Merge {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let held = self.lock();
+        let waiting: usize = held.iter().map(|backend| backend.waiting.len()).sum();
         f.debug_struct("Merge")
-            .field("backends", &self.lock().len())
+            .field("backends", &held.len())
+            .field("waiting", &waiting)
             .finish_non_exhaustive()
     }
 }
@@ -845,6 +865,7 @@ impl Merge {
                     rows: Vec::new(),
                     stale: false,
                     rereading: false,
+                    whole: false,
                     accounts: Vec::new(),
                     waiting: HashMap::new(),
                     option_sets: HashMap::new(),
@@ -903,13 +924,6 @@ impl Merge {
                 .filter(|held| held.id == *backend)
                 .collect::<Vec<_>>(),
         )
-    }
-
-    /// Whether `backend`'s rows are a partial list's, while the whole one is asked for once.
-    pub fn is_rereading(&self, backend: &BackendId) -> bool {
-        self.lock()
-            .iter()
-            .any(|held| held.id == *backend && held.rereading)
     }
 
     /// The session holding `id`, the first declared backend's where two hold it.
@@ -1000,7 +1014,8 @@ impl Merge {
     /// Sends `request` on `backend`'s link, and returns a future of its result.
     ///
     /// The future holds no borrow of the merge, so it can be spawned. It
-    /// resolves once the answer arrives, however long that takes.
+    /// resolves once the answer arrives, however long that takes. Dropping it forgets the
+    /// request, which the backend may still have been sent.
     ///
     /// # Errors
     ///
@@ -1052,7 +1067,7 @@ impl Merge {
                 link.exchange(ClientRequest::Resume(resume)).await?;
             }
             let answered = link.send(request).await?;
-            Ok(async move { answer_from(&backend, answered).await })
+            Ok(async move { answered.answer_from(&backend).await })
         }
     }
 
@@ -2507,6 +2522,7 @@ mod tests {
             rows: Vec::new(),
             stale: false,
             rereading: false,
+            whole: false,
             accounts: Vec::new(),
             waiting: HashMap::new(),
             option_sets: HashMap::new(),

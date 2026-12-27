@@ -39,6 +39,7 @@ fn header(session_id: &str, label_n: u64) -> SessionHeader {
         scripted: false,
         unattended: false,
         parent: None,
+        origin: None,
         subagent: false,
     }
 }
@@ -197,6 +198,7 @@ async fn a_scripted_session_comes_back_scripted_with_its_parent() {
         scripted: true,
         unattended: false,
         parent: Some("codex:1:acp-0".to_string()),
+        origin: None,
         subagent: false,
     }));
     let plain = format!("{}\n", header_line("claude:1:acp-2", 2));
@@ -1190,6 +1192,7 @@ async fn an_agent_message_interleaved_with_a_tool_call_keeps_its_continuation() 
             scripted: false,
             unattended: false,
             parent: None,
+            origin: None,
             subagent: false,
         })),
         format!("{}\n", entry_line(1, Speaker::Agent, "Reading ")),
@@ -1244,6 +1247,7 @@ async fn a_restored_entry_carries_when_it_last_grew() {
             scripted: false,
             unattended: false,
             parent: None,
+            origin: None,
             subagent: false,
         })),
         line(
@@ -1298,6 +1302,7 @@ async fn a_dropped_continuation_moves_no_stamp() {
             scripted: false,
             unattended: false,
             parent: None,
+            origin: None,
             subagent: false,
         })),
         line(
@@ -1365,6 +1370,7 @@ async fn a_tool_calls_updates_replay_in_order() {
             scripted: false,
             unattended: false,
             parent: None,
+            origin: None,
             subagent: false,
         })),
         line(
@@ -1540,6 +1546,7 @@ async fn an_unrecognised_record_between_two_entries_leaves_them_untouched() {
             scripted: false,
             unattended: false,
             parent: None,
+            origin: None,
             subagent: false,
         })),
         format!("{}\n", entry_line(1, Speaker::User, "before")),

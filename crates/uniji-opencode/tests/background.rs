@@ -1,5 +1,6 @@
 //! A held session's background jobs on its row, against the fake server's `/api/experimental/job`.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -11,7 +12,7 @@ use uniji_protocol::prompt::{CancelTerminalRequest, CancelToolCallRequest};
 use uniji_protocol::session::ArchiveSessionRequest;
 use uniji_server::backend::Emitted;
 
-use crate::common::{connected, list_all, open, opened};
+use crate::common::{connected, list_all, open, opened, streaming};
 
 const SESSION: &str = "ses_01JCAAAAAAAAAAAAAAAAAAAAAA";
 const POLL: Duration = Duration::from_millis(20);
@@ -195,7 +196,7 @@ async fn call_and_terminal(hub: &Hub) -> (Value, Value) {
 }
 
 async fn until(hub: &Hub, what: &str, holds: impl Fn(&Value, &Value) -> bool) -> (Value, Value) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         let (call, terminal) = call_and_terminal(hub).await;
         if holds(&call, &terminal) {
@@ -203,7 +204,8 @@ async fn until(hub: &Hub, what: &str, holds: impl Fn(&Value, &Value) -> bool) ->
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "{what} within 5s: call {call}, terminal {terminal}"
+            "{what} within 20s: call {call}, terminal {:.2000}",
+            terminal.to_string()
         );
         tokio::time::sleep(POLL).await;
     }
@@ -283,6 +285,75 @@ async fn a_background_shell_streams_its_output_into_its_call_by_cursor() {
     assert_eq!(call["capabilities"], Value::Null);
     assert_eq!(terminal["exitStatus"], json!({}));
     assert_eq!(terminal["capabilities"], Value::Null);
+}
+
+const CAP: usize = 1 << 20;
+const CUT_MARK: &str = "[output cut at 1 MiB]\n";
+
+#[tokio::test]
+async fn a_background_shells_output_past_a_mebibyte_ends_with_one_line_saying_so() {
+    let (fake, hub) = connected().await;
+    hub.set_job_poll(POLL);
+    backgrounded(&fake);
+    let first = "x".repeat(700 * 1024);
+    fake.set_shell_output(SHELL, &first);
+    fake.set_jobs(SESSION, vec![job("1", "shell", "running")]);
+    until(&hub, "the first output", |_, terminal| {
+        shown(terminal) == first
+    })
+    .await;
+
+    fake.set_shell_output(SHELL, &first.repeat(2));
+    let cut = format!("{}\n{CUT_MARK}", "x".repeat(CAP));
+    until(&hub, "the cut output", |_, terminal| shown(terminal) == cut).await;
+
+    fake.set_shell_output(SHELL, &format!("{}\ndone\n", first.repeat(2)));
+    fake.set_jobs(SESSION, vec![job("1", "shell", "completed")]);
+    let (_, terminal) = until(&hub, "the call's end", |call, _| {
+        call["status"] == "completed"
+    })
+    .await;
+    assert!(
+        shown(&terminal) == cut,
+        "nothing follows the mark, and it is there once"
+    );
+}
+
+#[tokio::test]
+async fn a_background_shells_output_of_exactly_a_mebibyte_is_marked_once_more_follows() {
+    let (fake, hub) = connected().await;
+    hub.set_job_poll(POLL);
+    backgrounded(&fake);
+    let full = "x\n".repeat(CAP / 2);
+    fake.set_shell_output(SHELL, &full);
+    fake.set_jobs(SESSION, vec![job("1", "shell", "running")]);
+    until(&hub, "the whole output, unmarked", |_, terminal| {
+        shown(terminal) == full
+    })
+    .await;
+
+    fake.set_shell_output(SHELL, &format!("{full}more\n"));
+    let cut = format!("{full}{CUT_MARK}");
+    until(&hub, "the mark", |_, terminal| shown(terminal) == cut).await;
+}
+
+#[tokio::test]
+async fn a_redacted_output_is_marked_though_its_cursor_passed_the_cap_first() {
+    let (fake, hub) = connected().await;
+    hub.set_job_poll(POLL);
+    backgrounded(&fake);
+    fake.redact_shell_output("s");
+    let first = format!("{}{}", "s".repeat(CAP / 2), "x".repeat(CAP * 3 / 4));
+    fake.set_shell_output(SHELL, &first);
+    fake.set_jobs(SESSION, vec![job("1", "shell", "running")]);
+    until(&hub, "the whole output, unmarked", |_, terminal| {
+        shown(terminal) == "x".repeat(CAP * 3 / 4)
+    })
+    .await;
+
+    fake.set_shell_output(SHELL, &format!("{first}{}", "x".repeat(CAP)));
+    let cut = format!("{}\n{CUT_MARK}", "x".repeat(CAP));
+    until(&hub, "the cut output", |_, terminal| shown(terminal) == cut).await;
 }
 
 #[tokio::test]
@@ -380,8 +451,8 @@ async fn an_ended_shells_tail_is_read_again_after_a_failed_read() {
     assert_eq!(call["capabilities"], Value::Null);
 }
 
-#[tokio::test]
-async fn a_stopped_shell_keeps_its_end_and_terminal_across_a_history_read() {
+/// A followed shell the person stopped, its call read back as `cancelled`.
+async fn stopped() -> (FakeOpenCode, Arc<Hub>) {
     let (fake, hub) = connected().await;
     hub.set_job_poll(POLL);
     hub.set_reconnect_delay(Duration::from_millis(10));
@@ -389,6 +460,7 @@ async fn a_stopped_shell_keeps_its_end_and_terminal_across_a_history_read() {
     fake.set_shell_output(SHELL, "serving on :8080\n");
     fake.set_jobs(SESSION, vec![job("1", "shell", "running")]);
     open(&hub, SESSION).await;
+    streaming(&fake).await;
     until(&hub, "the shell followed", |call, _| {
         call["capabilities"] == json!({"cancel": {}})
     })
@@ -396,21 +468,28 @@ async fn a_stopped_shell_keeps_its_end_and_terminal_across_a_history_read() {
     hub.cancel_tool_call(CancelToolCallRequest::new(SESSION, CALL))
         .await
         .expect("the stop is accepted");
-    let streams = fake.event_streams();
-
-    fake.drop_event_streams();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while fake.event_streams() <= streams {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "a reconnect within 5s"
-        );
-        tokio::time::sleep(POLL).await;
-    }
-    tokio::time::sleep(POLL * 5).await;
-
     let (call, _) = call_and_terminal(&hub).await;
     assert_eq!(call["status"], "cancelled");
+    (fake, hub)
+}
+
+/// Drops the event stream and waits for the history read the reconnect makes: the session's
+/// waiting forms are read next, whether or not that read succeeds.
+async fn reread(fake: &FakeOpenCode) {
+    let form_reads = || {
+        let path = format!("/api/session/{SESSION}/form");
+        fake.targets()
+            .iter()
+            .filter(|target| **target == path)
+            .count()
+    };
+    let (forms, pages) = (form_reads(), fake.message_reads());
+    fake.drop_event_streams();
+    crate::common::until("the history read again", || form_reads() > forms).await;
+    assert!(fake.message_reads() > pages, "no message page was read");
+}
+
+fn assert_shows_its_terminal(call: &Value) {
     assert!(
         call["content"]
             .as_array()
@@ -419,6 +498,68 @@ async fn a_stopped_shell_keeps_its_end_and_terminal_across_a_history_read() {
             .any(|item| item["type"] == "terminal" && item["terminalId"] == CALL),
         "the call still shows its terminal: {call}"
     );
+}
+
+#[tokio::test]
+async fn a_stopped_shell_keeps_its_end_and_terminal_across_a_history_read() {
+    let (fake, hub) = stopped().await;
+
+    reread(&fake).await;
+
+    let (call, _) = call_and_terminal(&hub).await;
+    assert_eq!(call["status"], "cancelled");
+    assert_shows_its_terminal(&call);
+}
+
+#[tokio::test]
+async fn a_stopped_shell_is_never_sent_as_completed_across_a_reconnect() {
+    let (fake, hub) = stopped().await;
+    let mut events = hub.events();
+
+    reread(&fake).await;
+
+    let mut sent = Vec::new();
+    while let Ok((event, _)) = events.try_recv() {
+        if let Event::TranscriptUpdate(update) = event {
+            sent.extend(update.body.0.get("status").cloned());
+        }
+    }
+    assert!(
+        !sent.contains(&json!("completed")),
+        "the stopped shell's call was sent as {sent:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_stopped_shell_keeps_its_end_when_a_later_history_page_fails() {
+    let (fake, hub) = stopped().await;
+    fake.set_message_page_size(2);
+    fake.fail_later_message_pages(1);
+
+    reread(&fake).await;
+
+    let (call, _) = call_and_terminal(&hub).await;
+    assert_eq!(call["status"], "cancelled");
+    assert_shows_its_terminal(&call);
+}
+
+#[tokio::test]
+async fn a_stopped_shell_keeps_its_end_when_its_transcript_is_replaced() {
+    let (fake, hub) = stopped().await;
+    let mut events = hub.events();
+
+    fake.emit(
+        "session.revert.committed",
+        json!({"sessionID": SESSION, "to": "msg_4"}),
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !matches!(events.recv().await, Ok((Event::TranscriptReplaced(_), _))) {}
+    })
+    .await
+    .expect("a replaced notice");
+
+    let (call, _) = call_and_terminal(&hub).await;
+    assert_eq!(call["status"], "cancelled");
 }
 
 #[tokio::test]

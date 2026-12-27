@@ -89,6 +89,12 @@ pub trait DaemonExtension: Send + Sync + 'static {
         Box::pin(std::future::ready(()))
     }
 
+    /// The restored sessions can be prompted: what a previous daemon accepted and never
+    /// handed over is sent now. Startup waits on it, so what may wait goes in a task.
+    fn deliver_owed(&self, _host: Host) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
     /// A connection ended, however it ended. Runs as it is dropped, so it must
     /// not block.
     fn disconnected(&self, _connection: ConnectionId, _host: &Host) {}
@@ -349,6 +355,11 @@ impl Extensions {
         let _ = self.declared.set(setup);
     }
 
+    /// Whether the daemon titles a session nobody has named.
+    pub(crate) fn auto_titles(&self) -> bool {
+        self.declared.get().is_some_and(DeclaredSetup::auto_title)
+    }
+
     /// Every declared server, those an agent cannot take included.
     pub(crate) fn declared_servers(&self) -> &[McpServer] {
         self.declared.get().map_or(&[], DeclaredSetup::servers)
@@ -603,6 +614,15 @@ pub(crate) fn disconnected(state: &Arc<SharedState>, connection: ConnectionId) {
     }
 }
 
+/// Has each linked extension send what a previous daemon owed.
+pub async fn deliver_owed(state: &Arc<SharedState>) {
+    for extension in state.extensions.all() {
+        extension
+            .deliver_owed(Host::of(extension, state, None))
+            .await;
+    }
+}
+
 /// Hands a request to the extension that owns it. `peer` is the connection that
 /// asked, when one did.
 ///
@@ -763,6 +783,48 @@ impl Host {
             &self.state,
         ))
         .await
+    }
+
+    /// Sends again a keyed prompt a previous daemon accepted, once the session's old turn is
+    /// off a draining host. `None` when the transcript already has it.
+    ///
+    /// # Errors
+    ///
+    /// The refusals of [`Self::prompt`], and one for an archived session.
+    pub async fn resend(
+        &self,
+        params: PromptRequest,
+        sender: Sender,
+        extension_meta: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Option<Insertion>, RpcError> {
+        let session_id = params.session_id.0.to_string();
+        while self.state.drains.holds(&session_id) {
+            tokio::time::sleep(crate::drain::DRAIN_POLL).await;
+        }
+        if let Some(key) = &params.idempotency_key
+            && crate::ipc::recorded(&session_id, key, &self.state)
+                .await
+                .is_some()
+        {
+            return Ok(None);
+        }
+        Box::pin(crate::ipc::accept_uploaded_prompt(
+            params,
+            &session_id,
+            Some(sender),
+            extension_meta,
+            crate::ipc::Revive::No,
+            crate::ipc::Origin::Caller,
+            &self.state,
+        ))
+        .await
+        .map(Some)
+    }
+
+    /// Whether the daemon is stopping, so a prompt discarded now is still owed.
+    #[must_use]
+    pub fn is_leaving(&self) -> bool {
+        self.state.shutdown.is_draining() || self.state.shutdown.is_triggered()
     }
 }
 

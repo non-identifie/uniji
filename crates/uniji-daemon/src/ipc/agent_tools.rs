@@ -9,7 +9,7 @@ use serde_json::Value;
 use uniji_client::merge::BackendId;
 use uniji_protocol::daemon::{self};
 use uniji_protocol::mode_risk::ModeRisk;
-use uniji_protocol::session::{CloseSessionRequest, SessionId};
+use uniji_protocol::session::{CloseSessionRequest, SessionId, SessionOrigin};
 use uniji_protocol::{
     RpcError,
     prompt::{PromptRequest, PromptRequestExt as _},
@@ -19,18 +19,20 @@ use uniji_protocol::{
         SetSessionTitleRequest,
     },
 };
+use uniji_server::sender::Sender;
 
 use super::close::close;
 use super::create::make_session;
 use super::dispatch::{encode_result, handle_request};
 use super::history::fork;
-use super::mode_gate::{allow_mode, asked_mode, recipient, start_in};
+use super::mode_gate::{allow_mode, asked_mode, recipient_mode, start_in};
 use super::options::untaken;
-use super::prompt::{Origin, Revive, accept_uploaded_prompt, named_sender};
+use super::prompt::{Origin, Revive, accept_uploaded_prompt, archived, named_sender};
 use super::title::{checked_title, generate_title, rename};
 use crate::archive_tool::token_session;
-use crate::message_hops::framed;
-use crate::relay_callers::{self, ToolCaller, Wait};
+use crate::message_hops::{framed, next_hops};
+use crate::relay_callers::ToolCaller;
+use crate::session_home::{self, Home, Wait, home_of, relayed_agent};
 use crate::state::SharedState;
 
 /// Who a token calls for.
@@ -67,12 +69,10 @@ pub(super) async fn caller(state: &SharedState, token: &str) -> Result<Caller, R
         };
     }
     let session_id = token_session(state, token)?;
-    if state.sessions.lock().await.contains_key(&session_id) {
-        return Ok(Caller::Core(session_id));
-    }
-    match relay_callers::server_of(state, &session_id).await? {
-        Some(backend) => Ok(Caller::Relayed(session_id, backend)),
-        None => Err(crate::archive_tool::session_gone()),
+    match home_of(state, &session_id).await? {
+        Home::Own { .. } => Ok(Caller::Core(session_id)),
+        Home::Relayed(backend, _) => Ok(Caller::Relayed(session_id, backend)),
+        Home::Unlisted => Err(crate::archive_tool::session_gone()),
     }
 }
 
@@ -91,27 +91,10 @@ pub(super) async fn own_session(
     }
 }
 
-fn unnamed(what: &str) -> RpcError {
+pub(super) fn unnamed(what: &str) -> RpcError {
     RpcError::invalid_request(format!(
         "{what} needs the calling session, and this server's calls name none"
     ))
-}
-
-/// The relayed server running `session`, when no session of the daemon's own is `session`.
-async fn relayed_target(
-    state: &SharedState,
-    session: &SessionId,
-) -> Result<Option<BackendId>, RpcError> {
-    if state.sessions.lock().await.contains_key(session) {
-        return Ok(None);
-    }
-    relay_callers::server_of(state, session).await
-}
-
-/// The relayed server and the agent name it knows, for an agent named `<server>/<agent>`.
-fn relayed_agent(state: &SharedState, agent: Option<&str>) -> Option<(BackendId, String)> {
-    let (server, agent) = agent?.split_once(uniji_config::SERVER_NAME_SEPARATOR)?;
-    relay_callers::relays(state, server).then(|| (BackendId(server.to_string()), agent.to_string()))
 }
 
 /// The session a token is bound to naming itself. The agent acts for the person, who has no
@@ -138,7 +121,7 @@ pub(super) async fn set_self_title(
                     ClientRequest::GenerateTitle(GenerateTitleRequest::new(session_id).generated())
                 }
             };
-            relay_callers::request(state, &backend, request).await
+            session_home::request(state, &backend, request).await
         }
         (Caller::Unnamed, _) => Err(unnamed("rename_session")),
     }
@@ -179,7 +162,7 @@ async fn fork_relayed(
     session_id: SessionId,
     title: Option<String>,
 ) -> Result<Value, RpcError> {
-    let forked = relay_callers::request(
+    let forked = session_home::request(
         state,
         backend,
         ClientRequest::Fork(ForkSessionRequest::new(session_id)),
@@ -189,7 +172,7 @@ async fn fork_relayed(
         && let Some(fork) = forked.get("sessionId").and_then(Value::as_str)
     {
         let request = SetSessionTitleRequest::new(fork.to_string(), title);
-        relay_callers::request(state, backend, ClientRequest::SetTitle(request)).await?;
+        session_home::request(state, backend, ClientRequest::SetTitle(request)).await?;
     }
     Ok(forked)
 }
@@ -261,7 +244,7 @@ pub(super) async fn start_self(
             .cwd
             .clone(),
         (None, Caller::Relayed(parent, _)) => {
-            relay_callers::row(state, parent)
+            session_home::row(state, parent)
                 .await?
                 .ok_or_else(crate::archive_tool::session_gone)?
                 .cwd
@@ -295,13 +278,13 @@ pub(super) async fn start_self(
     }
     let parent = caller.session().cloned();
     let started = if let Some((backend, _)) = &relayed {
-        relay_callers::request(state, backend, ClientRequest::NewSession(request)).await?
+        session_home::request(state, backend, ClientRequest::NewSession(request)).await?
     } else {
         let uniji = request.uniji();
         Box::pin(make_session(
             request,
             uniji,
-            parent.clone(),
+            parent.clone().map(SessionOrigin::started),
             Arc::clone(state),
         ))
         .await?
@@ -338,8 +321,9 @@ pub(super) async fn close_self(
         return Err(unnamed("close_session"));
     };
     let request = CloseSessionRequest::new(params.session_id);
-    if let Some(backend) = relayed_target(state, &request.session_id.to_string()).await? {
-        return relay_callers::request(state, &backend, ClientRequest::Close(request)).await;
+    let home = home_of(state, &request.session_id.to_string()).await?;
+    if let Home::Relayed(backend, _) = home {
+        return session_home::request(state, &backend, ClientRequest::Close(request)).await;
     }
     crate::finish_notice::disarm_for(state, &request.session_id.0, caller).await;
     close(request, state).await
@@ -354,12 +338,14 @@ async fn prompt_started(
     prompt: String,
 ) -> Result<(), RpcError> {
     if let Some(backend) = backend {
-        let prompt = match named_sender(parent, state).await? {
-            Some(sender) => framed(&sender, &prompt),
-            None => prompt,
-        };
-        let request = PromptRequest::text(session_id, prompt);
-        relay_callers::request(state, &backend, ClientRequest::Prompt(request)).await?;
+        let request = |text| ClientRequest::Prompt(PromptRequest::text(session_id.clone(), text));
+        if let Some(sender) = named_sender(parent, state).await? {
+            let framed = request(framed(&sender, &prompt));
+            let sending = session_home::request(state, &backend, framed);
+            counted(state, &session_id, &sender, false, sending).await?;
+        } else {
+            session_home::request(state, &backend, request(prompt)).await?;
+        }
         return Ok(());
     }
     let mut request = PromptRequest::text(session_id, prompt);
@@ -368,6 +354,27 @@ async fn prompt_started(
     }
     Box::pin(handle_request(ClientRequest::Prompt(request), state)).await?;
     Ok(())
+}
+
+/// Runs `sending`, a message from `sender` to the relayed `session`, counted against the message
+/// budget here since the relayed server keeps no count. It keeps an armed `session`, disarmed
+/// before the message is written so that none reaches a session already archived.
+async fn counted<T>(
+    state: &SharedState,
+    session: &SessionId,
+    sender: &Sender,
+    waits: bool,
+    sending: impl Future<Output = Result<T, RpcError>>,
+) -> Result<T, RpcError> {
+    let hops = next_hops(state, Some(sender)).await?;
+    state.relays.arms().disarm(session);
+    let counts = state.relays.hops();
+    let counted = counts.count(session, hops, waits);
+    let sent = sending.await;
+    if sent.is_err() {
+        counts.undo(counted);
+    }
+    sent
 }
 
 /// Answers once the message is accepted, without waiting for the turn it queues behind. A
@@ -386,23 +393,32 @@ pub(super) async fn send_self(
     if params.session_id == caller_id {
         return Err(RpcError::invalid_params("a session cannot message itself"));
     }
-    let recipient = recipient(state, &params.session_id).await?;
+    let home = home_of(state, &params.session_id).await?;
+    if home.is_archived() {
+        return Err(archived(&params.session_id));
+    }
+    let mode = recipient_mode(state, &params.session_id, &home).await?;
     let what = |mode: &str| format!("Message a session in {mode} mode");
     if let Caller::Relayed(..) = caller {
-        asks_no_less(recipient.mode, what)?;
+        asks_no_less(mode, what)?;
     } else {
-        allow_mode(state, &caller_id, recipient.mode, what).await?;
+        allow_mode(state, &caller_id, mode, what).await?;
     }
     let sender = named_sender(Some(caller_id), state)
         .await?
         .ok_or_else(crate::archive_tool::session_gone)?;
-    if let Some(backend) = recipient.server {
-        let busy = relay_callers::row_on(state, &backend, &params.session_id)
-            .is_some_and(|row| row.status().has_turn());
-        let wait = if busy { Wait::No } else { Wait::Bounded };
-        let prompt = PromptRequest::text(params.session_id, framed(&sender, &params.message));
-        let prompt = ClientRequest::Prompt(prompt);
-        let answered = relay_callers::send(state, &backend, prompt, wait).await?;
+    // Two servers can list one id, so the message goes to the server whose mode was allowed.
+    if let Home::Relayed(backend, _) = home {
+        let session_id = params.session_id;
+        let row = session_home::row_on(state, &backend, &session_id);
+        if row.as_ref().is_some_and(session_home::is_archived) {
+            return Err(archived(&session_id));
+        }
+        let busy = row.is_some_and(|row| row.status().has_turn());
+        let wait = if busy { Wait::Written } else { Wait::Answered };
+        let prompt = PromptRequest::text(session_id.clone(), framed(&sender, &params.message));
+        let sending = session_home::prompt(state, &backend, prompt, wait);
+        let answered = counted(state, &session_id, &sender, busy, sending).await?;
         return encode_result(&daemon::SendSelfResponse {
             queued: answered.is_none(),
         });

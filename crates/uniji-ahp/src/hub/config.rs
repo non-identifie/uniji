@@ -10,7 +10,7 @@ use uniji_protocol::session_options::{
 };
 use uniji_server::backend::Reply;
 
-use super::{Hub, locked};
+use super::Hub;
 use crate::live::Live;
 use crate::options::{self, Target};
 
@@ -36,8 +36,9 @@ impl Hub {
 
     /// The open chats beside `session_id`'s main one that hold a copy of its config.
     pub(super) fn chats_sharing_config(&self, session_id: &str) -> Vec<Arc<Live>> {
-        let open: Vec<Arc<Live>> = locked(&self.chats).values().cloned().collect();
-        open.into_iter()
+        self.open
+            .all()
+            .into_iter()
             .filter(|live| {
                 live.session_id != session_id
                     && self.owning_session(&live.session_id) == session_id

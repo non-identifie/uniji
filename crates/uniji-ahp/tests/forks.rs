@@ -8,7 +8,8 @@ use uniji_ahp::Hub;
 use uniji_ahp::testing::FakeHost;
 use uniji_protocol::envelope::RpcError;
 use uniji_protocol::event::Event;
-use uniji_protocol::prompt::ContentBlock;
+use uniji_protocol::file::UploadFileRequest;
+use uniji_protocol::prompt::{ContentBlock, ResourceLink};
 use uniji_protocol::session::{
     ForkCapability, ForkHistory, ForkSessionRequest, ForkSessionResponse,
 };
@@ -72,6 +73,14 @@ fn parent(rows: &[Value], id: &str) -> Value {
     row(rows, id)["_meta"]["sh.uniji/session"]["parent"].clone()
 }
 
+fn origin(rows: &[Value], id: &str) -> Value {
+    row(rows, id)["_meta"]["sh.uniji/session"]["origin"].clone()
+}
+
+fn forked_from(id: &str) -> Value {
+    json!({ "sessionId": id, "kind": "forked" })
+}
+
 async fn nested_chats(reversed: bool) {
     let side = json!({ "kind": "sideChat", "chat": CHAT, "turnId": "t0" });
     let branch = json!({ "kind": "fork", "chat": SIDE, "turnId": "t0" });
@@ -88,6 +97,8 @@ async fn nested_chats(reversed: bool) {
     let rows = rows(&hub).await;
     assert_eq!(parent(&rows, SIDE), SESSION, "{rows:#?}");
     assert_eq!(parent(&rows, BRANCH), SIDE, "{rows:#?}");
+    assert_eq!(origin(&rows, SIDE), forked_from(SESSION), "{rows:#?}");
+    assert_eq!(origin(&rows, BRANCH), forked_from(SIDE), "{rows:#?}");
     assert_eq!(row(&rows, SIDE)["title"], "Aside");
     assert_ne!(
         row(&rows, SIDE)["_meta"]["sh.uniji/session"]["subagent"],
@@ -159,6 +170,12 @@ async fn a_hidden_chat_added_to_an_open_session_is_not_followed() {
     host.push("action", chat_added(&visible)).await;
 
     let rows = listed_with(&hub, BRANCH, true).await;
+    assert_eq!(parent(&rows, BRANCH), SESSION, "{rows:#?}");
+    assert_eq!(
+        origin(&rows, BRANCH),
+        Value::Null,
+        "the host names no source"
+    );
     assert!(rows.iter().all(|row| row["sessionId"] != SIDE));
     assert!(
         host.requests("subscribe")
@@ -189,6 +206,7 @@ async fn a_forks_chat_survives_the_removal_of_its_source_chat() {
 
     let rows = listed_with(&hub, SIDE, false).await;
     assert_eq!(parent(&rows, BRANCH), SESSION, "{rows:#?}");
+    assert_eq!(origin(&rows, BRANCH), forked_from(SIDE), "{rows:#?}");
 }
 
 #[tokio::test]
@@ -303,7 +321,9 @@ async fn a_verbatim_fork_is_a_chat_forked_after_the_turn_before_its_prompt() {
         Some(ForkHistory::Verbatim)
     );
     let rows = rows(&hub).await;
-    assert_eq!(parent(&rows, &forked.session_id.to_string()), SESSION);
+    let id = forked.session_id.to_string();
+    assert_eq!(parent(&rows, &id), SESSION);
+    assert_eq!(origin(&rows, &id), forked_from(SESSION));
     let fork = open_id(&hub, &forked.session_id.to_string()).await;
     assert_eq!(said(&fork, "user_message"), ["First"]);
 }
@@ -687,4 +707,77 @@ async fn resuming_a_side_chat_sends_its_config_to_the_session_that_owns_it() {
         .await
         .expect("a config change");
     assert_eq!(dispatched["channel"], SESSION);
+}
+
+async fn uploaded(hub: &Hub, session_id: &str) -> String {
+    let upload = UploadFileRequest {
+        session_id: session_id.to_string(),
+        name: "dot.png".to_string(),
+        mime_type: "image/png".to_string(),
+        data: "iVBORw==".to_string(),
+    };
+    let link = Backend::upload(hub, upload).await.expect("uploaded");
+    link["uri"].as_str().expect("a uri").to_string()
+}
+
+async fn assert_gone(hub: &Hub, uri: &str) {
+    let fetch = serde_json::from_value(json!({ "uri": uri })).expect("a fetch");
+    let refused = Backend::fetch(hub, fetch).await.expect_err("released");
+    assert_eq!(refused, RpcError::resource_not_found(uri));
+}
+
+async fn delete_session(hub: &Hub) {
+    let delete = serde_json::from_value(json!({ "sessionId": SESSION })).expect("a delete");
+    Backend::delete(hub, delete).await.expect("deleted");
+}
+
+#[tokio::test]
+async fn deleting_a_session_drops_the_uploads_of_a_fork_of_its_side_chat() {
+    let side = json!({ "kind": "sideChat", "chat": CHAT, "turnId": "t0" });
+    let branch = json!({ "kind": "fork", "chat": SIDE, "turnId": "t0" });
+    let catalog = vec![catalog_entry(SIDE, &side), catalog_entry(BRANCH, &branch)];
+    let host = host(agents(&json!({})), catalog)
+        .with_snapshot(SIDE, side_chat_state(SIDE, &side))
+        .with_snapshot(BRANCH, side_chat_state(BRANCH, &branch));
+    let hub = listed_and_opened(&host).await;
+    let uri = uploaded(&hub, BRANCH).await;
+
+    delete_session(&hub).await;
+
+    assert_gone(&hub, &uri).await;
+}
+
+#[tokio::test]
+async fn deleting_a_closed_session_drops_its_side_chats_uploads() {
+    let side = json!({ "kind": "sideChat", "chat": CHAT, "turnId": "t0" });
+    let host = host(agents(&json!({})), vec![catalog_entry(SIDE, &side)])
+        .with_snapshot(SIDE, side_chat_state(SIDE, &side));
+    let hub = listed_and_opened(&host).await;
+    let uri = uploaded(&hub, SIDE).await;
+    let close = serde_json::from_value(json!({ "sessionId": SESSION })).expect("a close");
+    Backend::close(hub.as_ref(), close).await.expect("closed");
+
+    delete_session(&hub).await;
+
+    assert_gone(&hub, &uri).await;
+}
+
+#[tokio::test]
+async fn a_forks_first_prompt_carries_its_links() {
+    let host = host(
+        agents(&json!({ "fork": true, "sideChat": true })),
+        Vec::new(),
+    );
+    let hub = listed_and_opened(&host).await;
+    let request = fork_of(Some(ForkHistory::Context), None).with_prompt(vec![
+        ContentBlock::from("What changed?"),
+        ContentBlock::ResourceLink(ResourceLink::new("spec", "https://example.com/spec")),
+    ]);
+
+    forked(&hub, request).await.expect("forked");
+
+    assert_eq!(
+        host.requests("createChat")[0]["initialMessage"]["text"],
+        "What changed?\n\nspec: https://example.com/spec"
+    );
 }

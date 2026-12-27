@@ -1,4 +1,4 @@
-//! A session's mark, such as pinned or parked.
+//! A session's mark, such as pinned or set aside.
 
 use std::sync::Arc;
 

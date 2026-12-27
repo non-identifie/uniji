@@ -11,6 +11,7 @@ use uniji_protocol::file_link::{
 };
 use uniji_protocol::prompt::file_uri;
 
+use super::once::Once;
 use super::{FileLookup, candidates, links_into};
 
 /// What an entry of the open turn gains, and what of it was read to find that.
@@ -108,7 +109,7 @@ impl Linked {
 }
 
 /// The open turn's agent messages with their links, and its tool calls with the address of each
-/// location naming a text file. Resolving stops at `until`, keeping what resolved by then, so a
+/// location naming a text file, `lookup` asked once for each file. Resolving stops at `until`, keeping what resolved by then, so a
 /// caller that spent part of its deadline setting up a lookup passes what is left of it.
 pub async fn link_turn<L: FileLookup + Send>(
     entries: &[TranscriptEntry],
@@ -116,7 +117,8 @@ pub async fn link_turn<L: FileLookup + Send>(
     until: Instant,
 ) -> Vec<Linked> {
     let mut linked = Vec::new();
-    let resolving = link_into(open_turn(entries), lookup, &mut linked);
+    let mut lookup = Once::new(lookup);
+    let resolving = link_into(open_turn(entries), &mut lookup, &mut linked);
     if tokio::time::timeout_at(until, resolving).await.is_err() {
         tracing::warn!("file links not resolved in time");
     }
@@ -178,7 +180,9 @@ pub fn turn_names_files(entries: &[TranscriptEntry]) -> bool {
     })
 }
 
-fn open_turn(entries: &[TranscriptEntry]) -> &[TranscriptEntry] {
+/// The entries after the last turn that ended.
+#[must_use]
+pub fn open_turn(entries: &[TranscriptEntry]) -> &[TranscriptEntry] {
     let first = entries
         .iter()
         .rposition(|entry| matches!(entry.body, EntryBody::TurnEnd(_)))

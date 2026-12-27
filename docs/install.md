@@ -189,7 +189,8 @@ daemon answers, `uniji` starts one itself, but that one is not supervised.
 Pairing is for another device. The daemon also listens on `127.0.0.1:8450`, and pairing
 gives a device, such as a phone or another computer, a token
 for that listener. A paired device can run agents and read files on this
-machine as you. `uniji pair` prints the link and QR code a device pairs from:
+machine as you. `uniji pair` prints the link and QR code a device pairs from,
+and the address and code to type instead:
 [its reference](https://uniji.sh/docs/cli#uniji-pair) has the arguments.
 
 That listener stays on loopback, so the device needs a route to it. There are two, and

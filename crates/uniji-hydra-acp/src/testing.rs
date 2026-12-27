@@ -523,6 +523,7 @@ impl State {
         if let Some((row, _)) = self.rows.get(&source) {
             let mut row = row.clone();
             row["sessionId"] = json!(forked);
+            row["forkedFromSessionId"] = json!(source);
             row["status"] = json!("warm");
             row["interactive"] = json!(false);
             self.tick += 1;

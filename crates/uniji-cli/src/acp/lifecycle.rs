@@ -21,9 +21,9 @@ pub(super) async fn resume_session(
     request: &ResumeSessionRequest,
 ) -> Result<Opened<ResumeSessionResponse>, Failure> {
     let session = request.session_id.to_string();
-    bridge.name(&session).await?;
+    bridge.refuse_listed_subagent(&session).await?;
     bridge.hold(editor, &session);
-    bridge.opening().insert(session.clone(), Vec::new());
+    bridge.questions.hold(&session);
     let resumed = bridge
         .request("session/resume", json!({"sessionId": session}))
         .await?;
@@ -44,7 +44,7 @@ pub(super) async fn fork_session(
     request: &ForkSessionRequest,
 ) -> Result<Opened<ForkSessionResponse>, Failure> {
     let source = request.session_id.to_string();
-    bridge.name(&source).await?;
+    bridge.refuse_listed_subagent(&source).await?;
     let forked = bridge
         .request(
             "session/fork",
@@ -52,7 +52,6 @@ pub(super) async fn fork_session(
         )
         .await?;
     let session = forked["sessionId"].as_str().unwrap_or_default().to_owned();
-    bridge.named().insert(session.clone());
     Ok(Opened {
         response: read(json!({
             "sessionId": session,
@@ -68,7 +67,7 @@ pub(super) async fn close_session(
     request: &CloseSessionRequest,
 ) -> Result<CloseSessionResponse, Failure> {
     let session = request.session_id.to_string();
-    bridge.name(&session).await?;
+    bridge.refuse_listed_subagent(&session).await?;
     bridge
         .request("session/close", json!({"sessionId": session}))
         .await?;
@@ -81,12 +80,11 @@ pub(super) async fn delete_session(
     request: &DeleteSessionRequest,
 ) -> Result<DeleteSessionResponse, Failure> {
     let session = request.session_id.to_string();
-    bridge.name(&session).await?;
+    bridge.refuse_listed_subagent(&session).await?;
     bridge
         .request("session/delete", json!({"sessionId": session}))
         .await?;
     bridge.release(&session);
-    bridge.named().remove(&session);
     Ok(DeleteSessionResponse::new())
 }
 
@@ -95,7 +93,7 @@ pub(super) async fn set_title(
     request: &SetSessionTitleRequest,
 ) -> Result<SetSessionTitleResponse, Failure> {
     let session = request.session_id.to_string();
-    bridge.name(&session).await?;
+    bridge.refuse_listed_subagent(&session).await?;
     let set = bridge
         .request(
             "session/set_title",

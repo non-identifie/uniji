@@ -672,6 +672,93 @@ async fn a_binary_file_in_a_root_answers_as_an_absent_one() {
     );
 }
 
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+#[tokio::test]
+async fn an_image_in_a_root_is_fetched_whole_with_the_type_its_bytes_name() {
+    let daemon = Daemon::rooted();
+    for (name, bytes, mime_type) in [
+        ("shot.png", PNG_SIGNATURE, "image/png"),
+        ("photo.jpg", b"\xff\xd8\xff\xe0\0\x10JFIF", "image/jpeg"),
+        ("loop.gif", b"GIF89a\x01\0\x01\0", "image/gif"),
+        ("still.webp", b"RIFF\x04\0\0\0WEBPVP8 ", "image/webp"),
+        ("unnamed", PNG_SIGNATURE, "image/png"),
+    ] {
+        let path = daemon.root().join(name);
+        std::fs::write(&path, bytes).expect("written");
+
+        let fetched = daemon
+            .fetch(&file_uri(&canonical(&path)))
+            .await
+            .unwrap_or_else(|refused| panic!("{name}: {refused:?}"));
+
+        assert_eq!(bytes_of(&fetched), bytes, "{name}");
+        assert_eq!(
+            fetched.mime_type.as_ref().map(|mime| &*mime.0),
+            Some(mime_type),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_file_named_as_an_image_is_served_as_what_its_bytes_are() {
+    let daemon = Daemon::rooted();
+    let text = daemon.root().join("notes.png");
+    std::fs::write(&text, b"plain words").expect("written");
+    let pdf = daemon.root().join("paper.png");
+    std::fs::write(&pdf, b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n").expect("written");
+
+    let fetched = daemon
+        .fetch(&file_uri(&canonical(&text)))
+        .await
+        .expect("fetched");
+    let refused = daemon
+        .fetch(&file_uri(&canonical(&pdf)))
+        .await
+        .expect_err("neither text nor an image");
+
+    assert_eq!(
+        fetched.mime_type.as_ref().map(|mime| &*mime.0),
+        Some("text/plain")
+    );
+    assert_eq!(refused.code, error_code::RESOURCE_NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_image_outside_every_root_or_linked_out_of_one_is_not_read() {
+    let daemon = Daemon::rooted();
+    let outside = daemon.dir.path().join("outside.png");
+    std::fs::write(&outside, PNG_SIGNATURE).expect("written");
+    let link = daemon.root().join("inside.png");
+    std::os::unix::fs::symlink(&outside, &link).expect("linked");
+
+    for path in [
+        canonical(&outside),
+        canonical(&daemon.root()).join("inside.png"),
+    ] {
+        let refused = daemon.fetch(&file_uri(&path)).await.expect_err("outside");
+        assert_eq!(refused.code, error_code::RESOURCE_NOT_FOUND, "{path:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_image_in_a_root_over_the_limit_is_too_large() {
+    let daemon = Daemon::rooted();
+    let huge = daemon.root().join("huge.png");
+    let limit = usize::try_from(uniji_daemon::media::MAX_FETCH).expect("fits");
+    let mut bytes = PNG_SIGNATURE.to_vec();
+    bytes.resize(limit + 1, 0);
+    std::fs::write(&huge, bytes).expect("written");
+
+    let refused = daemon
+        .fetch(&file_uri(&canonical(&huge)))
+        .await
+        .expect_err("over the limit");
+
+    assert_eq!(refused.reason(), Some("tooLarge"));
+}
+
 #[tokio::test]
 async fn a_text_file_in_a_root_over_the_limit_is_refused_unread() {
     let daemon = Daemon::rooted();

@@ -1,0 +1,141 @@
+name: Backend check
+
+# The schedule does nothing until the repository variable BACKEND_CHECK_SCHEDULE is `on`; a run by hand always checks.
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+    inputs:
+      backend:
+        description: The one backend to check, if its newest release is not recorded; every backend when empty
+        required: false
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    name: find the releases that moved
+    if: github.event_name != 'schedule' || vars.BACKEND_CHECK_SCHEDULE == 'on'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read # the records still open, whose releases are already checked
+    outputs:
+      due: ${{ steps.plan.outputs.due }}
+      settle: ${{ steps.plan.outputs.settle }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+        with:
+          version: 2026.12.19
+          cache: false
+          install_args: bun
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BACKEND: ${{ inputs.backend }}
+        run: bun scripts/check-releases.ts plan "$BACKEND"
+
+  # Upstream's code runs here, so this job holds no secret, no write permission and no cache another job restores.
+  check:
+    name: check ${{ matrix.due.backend }} ${{ matrix.due.to }}
+    needs: plan
+    if: needs.plan.outputs.due != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        due: ${{ fromJSON(needs.plan.outputs.due) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      BACKEND: ${{ matrix.due.backend }}
+      FROM: ${{ matrix.due.from }}
+      TO: ${{ matrix.due.to }}
+      BESIDE: ${{ matrix.due.beside }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+        with:
+          version: 2026.12.19
+          cache: false
+          install_args: bun
+      - run: rustup toolchain install
+      - name: Install the tape player that stands in for an agent
+        run: cargo install --locked acp-cassette@0.1.0
+      - name: Allow user namespaces, which codex-acp's command sandbox needs and Ubuntu may restrict
+        run: |
+          key=kernel.apparmor_restrict_unprivileged_userns
+          if sysctl -n "$key" > /dev/null 2>&1; then sudo sysctl -w "$key=0"; fi
+      - name: Build what the check runs, before its time is counted
+        run: cargo test --locked -p uniji-probe --test integration --examples --no-run
+      # A red check still ends green here: the settle job reads the report, and a missing one is no pass.
+      - name: Check the release
+        run: |
+          export UNIJI_UPSTREAM_CLONES="$RUNNER_TEMP/upstreams"
+          options=(--from "$FROM")
+          if [ -n "$BESIDE" ]; then options+=(--beside "$BESIDE"); fi
+          case "$BACKEND" in claude-agent-acp | codex-acp) options+=(--live) ;; esac
+          bun scripts/backend-check.ts "$BACKEND" "$TO" "${options[@]}" || echo "::notice::the check exited $?"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: report-${{ matrix.due.backend }}
+          path: target/backend-check/${{ matrix.due.backend }}-${{ matrix.due.to }}.md
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 30
+
+  # The reports are untrusted data: this job runs this repository's script over them and nothing they carry.
+  settle:
+    name: record the greens, file the reds
+    needs: [plan, check]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.settle == 'true' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    environment: niji
+    permissions:
+      contents: read
+      actions: read # whether a record's CI passed
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+        with:
+          version: 2026.12.19
+          cache: false
+          install_args: bun
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: report-*
+          path: ${{ runner.temp }}/reports
+      - id: niji
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.NIJI_CLIENT_ID }}
+          private-key: ${{ secrets.NIJI_PRIVATE_KEY }}
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+      - name: Write each verdict to GitHub, then merge the records whose CI passed
+        env:
+          APP_TOKEN: ${{ steps.niji.outputs.token }}
+          APP_SLUG: ${{ steps.niji.outputs.app-slug }}
+          GH_TOKEN: ${{ github.token }}
+          DUE: ${{ needs.plan.outputs.due }}
+          REPORTS: ${{ runner.temp }}/reports
+        run: bun scripts/check-releases.ts settle "$REPORTS"

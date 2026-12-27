@@ -8,7 +8,7 @@ use serde_json::Value;
 use uniji_config::StartSource;
 use uniji_protocol::{
     RpcError,
-    session::{NewSessionRequest, NewSessionResponse, SessionId, SessionNewMeta},
+    session::{NewSessionRequest, NewSessionResponse, SessionNewMeta, SessionOrigin},
 };
 
 use super::dispatch::encode_result;
@@ -56,11 +56,11 @@ pub(crate) async fn validated_cwd(cwd: Option<PathBuf>) -> Result<Option<PathBuf
 pub(crate) async fn make_session(
     params: NewSessionRequest,
     uniji: SessionNewMeta,
-    parent: Option<SessionId>,
+    origin: Option<SessionOrigin>,
     state: Arc<SharedState>,
 ) -> Result<Value, RpcError> {
     let source = StartSource::New;
-    let (answer, opened) = create_session(params, uniji, parent, &state, source).await?;
+    let (answer, opened) = create_session(params, uniji, origin, &state, source).await?;
     state
         .hooks
         .session_started(&state, &opened.session_id, source, opened.place)
@@ -73,7 +73,7 @@ pub(crate) async fn make_session(
 pub(crate) async fn create_session(
     params: NewSessionRequest,
     uniji: SessionNewMeta,
-    parent: Option<SessionId>,
+    origin: Option<SessionOrigin>,
     state: &Arc<SharedState>,
     source: StartSource,
 ) -> Result<(Value, Opened), RpcError> {
@@ -87,7 +87,7 @@ pub(crate) async fn create_session(
     // session it was started for, leaves a process running for nothing.
     let cwd = validated_cwd(params.cwd.clone()).await?;
     if uniji.worktree.is_none() {
-        return start_session(params, &uniji, parent, cwd, None, state, source).await;
+        return start_session(params, &uniji, origin, cwd, None, state, source).await;
     }
     let checkout = match cwd.clone() {
         Some(cwd) => cwd,
@@ -123,7 +123,7 @@ pub(crate) async fn create_session(
             }
         })?;
     let made = worktree.clone();
-    let started = start_session(params, &uniji, parent, cwd, Some(worktree), state, source).await;
+    let started = start_session(params, &uniji, origin, cwd, Some(worktree), state, source).await;
     if started.is_err() {
         crate::worktree::remove(&made).await;
     }
@@ -134,7 +134,7 @@ pub(crate) async fn create_session(
 async fn start_session(
     params: NewSessionRequest,
     uniji: &SessionNewMeta,
-    parent: Option<SessionId>,
+    origin: Option<SessionOrigin>,
     cwd: Option<PathBuf>,
     worktree: Option<crate::worktree::ManagedWorktree>,
     state: &Arc<SharedState>,
@@ -171,7 +171,7 @@ async fn start_session(
             unattended: uniji.is_unattended(),
             side_chat: false,
             source,
-            parent,
+            origin,
             title: uniji_protocol::daemon::asked_title(&params).ok().flatten(),
             config: params.config_options.clone(),
             system_prompt: params.system_prompt.clone(),

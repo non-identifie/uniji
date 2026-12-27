@@ -8,7 +8,7 @@ use uniji_opencode::Hub;
 use uniji_protocol::entry::EntryBody;
 use uniji_protocol::envelope::error_code;
 use uniji_protocol::file::{FetchFileRequest, UploadFileRequest};
-use uniji_protocol::prompt::{ContentBlock, ImageContent, PromptRequest};
+use uniji_protocol::prompt::{ContentBlock, ImageContent, PromptRequest, ResourceLink};
 use uniji_server::backend::Withdrawal;
 
 use crate::common::{SESSION, connected, followed, opened, snapshots, streaming, until};
@@ -257,4 +257,40 @@ async fn files_another_client_sent_show_as_links() {
 
     let shown = until_links(&hub, 1).await;
     assert_eq!(shown[0]["name"], "t.png");
+}
+
+#[tokio::test]
+async fn a_foreign_link_reaches_opencode_as_a_line_and_an_upload_does_not() {
+    let (fake, hub) = followed().await;
+    let upload = hub
+        .upload(UploadFileRequest {
+            session_id: SESSION.into(),
+            name: "notes.txt".into(),
+            mime_type: "text/plain".into(),
+            data: "aGkh".into(),
+        })
+        .expect("held");
+
+    hub.prompt(
+        prompt_with(vec![
+            ContentBlock::from("look".to_string()),
+            ContentBlock::ResourceLink(ResourceLink::new("spec", "https://example.com/spec")),
+            serde_json::from_value(upload).expect("a block"),
+        ]),
+        Withdrawal::never(),
+    )
+    .await
+    .expect("accepted");
+
+    assert_eq!(
+        fake.prompts()[0].1["text"],
+        "look\n\nspec: https://example.com/spec"
+    );
+    let shown: Vec<String> = opened(&hub, SESSION)
+        .await
+        .transcript
+        .iter()
+        .filter_map(|entry| entry.body.text())
+        .collect();
+    assert_eq!(shown, ["look"]);
 }

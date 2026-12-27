@@ -10,21 +10,19 @@ pub(super) const ARCHIVE: &str = "Archive this session when the current turn end
     the session. A refusal or a check comes back as the result: act on it, then call again \
     with a `note`.";
 
-pub(super) const CLOSE: &str = "Stop another session's agent and any running turn. The session \
-    stays listed, and its next prompt starts the agent again. Call it when the person asks, or \
-    when a session this one started has finished its work.";
+pub(super) const CLOSE: &str = "Stop another session's agent and any running turn. The \
+    session stays listed, and its next prompt starts the agent again. Call it when the \
+    person asks, or when one this session started has finished its work.";
 
 pub(super) const REQUEST_ATTENTION: &str = "Tell the person this session is waiting on them. \
-    Call it as the last tool call of a turn that ends on something only they can do (a review, \
-    a merge, a command, an open question), once checks have settled, then end with the message \
-    saying what they need to do. Do not call it in a live back-and-forth, for a choice the \
-    question tool asks, or for a question their newest message answered. A later tool call in \
-    the turn clears it, though a running watcher may continue. The next turn clears it too, so \
-    call it again if it still holds.";
+    Call it as the last tool call of a turn that ends on something only they can do (a \
+    review, a merge, a command, an open question), once checks have settled. Do not call it \
+    in a live back-and-forth, for a choice the question tool asks, or for a question their \
+    newest message answered. A later tool call or the next turn clears it, though a running \
+    watcher may continue: call it again if it still holds.";
 
 pub(super) const RENAME: &str = "Title this session in a few words saying what it is about, \
-    replacing any title. With no title, one is generated, which leaves a person's in place. \
-    Answers the title kept.";
+    replacing any title. With no title, one is generated, which leaves a person's in place.";
 
 pub(super) const FORK: &str = "Start a new session from this session's history and answer its \
     id. Call it only when the person asked for a fork.";
@@ -33,21 +31,24 @@ pub(super) const START: &str = "Start a new session, with this one as its parent
     its id. Call it when the person asks for work in another session or on another agent. It \
     runs under its agent's own settings, not this session's.";
 
-pub(super) const WAIT: &str = "Wait for another session's turn to end, and answer how it ended. \
-    Call it again if the timeout passed.";
+pub(super) const WAIT: &str = "Wait for another session's turn to end, and answer how it \
+    ended.";
 
-pub(super) const READ_REPLY: &str = "Read another session's last reply. While a turn runs, it \
-    says whether this is the reply so far or the previous turn's.";
+pub(super) const READ_REPLY: &str = "Read another session's last reply, or its last turns. It \
+    says when a turn is still running, and when the answer is cut.";
 
-pub(super) const LIST: &str = "List the daemon's sessions: id, agent, state, title, cwd, and \
-    parent, the session that started it. Call it to find a session's id. At most 100, not \
-    asleep first, then latest; `left_out` counts the rest: pass `cwd`, or run `uniji session \
-    list` (`--archived --limit N`).";
+pub(super) const LIST: &str = "List the daemon's sessions: id, agent, state, title, cwd, \
+    parent it sits under, origin it came from. At most 100, not asleep first, then latest; \
+    `left_out` counts the rest: pass `cwd`, or run `uniji session list` (`--archived --limit \
+    N`).";
+
+pub(super) const GET: &str = "Read one session's details: state, last error, settings such as \
+    model and effort, context usage, git checkout, parent, and how much background work is seen \
+    running.";
 
 pub(super) const SEND: &str = "Send another session its next prompt, without waiting for its \
     reply. Call it when the person asks, or to answer a message from another session, which \
-    names its id. It runs under that session's own settings, and a long exchange with no person \
-    writing is refused.";
+    names its id. It runs under that session's own settings.";
 
 pub(super) const ATTACH: &str = "Hand the person a file you made or found, such as a video, a \
     screenshot or a PDF: it joins this turn's media and stays with the session. Call it when \

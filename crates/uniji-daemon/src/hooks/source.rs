@@ -419,7 +419,7 @@ impl Hooks {
                 hook: &first.hook,
                 detail: first.detail.clone(),
             };
-            self.show_once(state, session_id, &first, ran.failures.len(), false);
+            self.show_failure(state, session_id, &first, ran.failures.len(), false);
         }
     }
 }

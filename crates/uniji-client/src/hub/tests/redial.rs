@@ -214,3 +214,68 @@ async fn a_redialled_server_is_sent_nothing_until_it_greets_again() {
     tokio::time::sleep(LATE_BY).await;
     assert_eq!(backend_changed(&mut hub).await["link"], "live");
 }
+
+/// Stops the relayed server through `session` and waits until it is dialled and live again.
+async fn drop_and_redial(hub: &mut Hubbed, session: &str) {
+    hub.send(
+        &json!({"jsonrpc": "2.0", "id": 9, "method": method::SET_TITLE,
+        "params": {"sessionId": session, "title": STOP}}),
+    )
+    .await;
+    backend_changed(hub).await;
+    assert_eq!(backend_changed(hub).await["link"], "live");
+    tokio::time::sleep(Duration::from_millis(10)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_its_server_refused_to_end_is_resumed_on_a_redialled_link() {
+    for verb in [method::CLOSE, method::ARCHIVE, method::DELETE] {
+        let mut hub = redialled(HOLDS_ON, &["holds-on-1"], Duration::from_secs(1));
+        greet(&mut hub).await;
+        listed(&mut hub).await;
+        let session = json!({"sessionId": "holds-on-1"});
+        call(&mut hub, 1, method::RESUME, session.clone()).await;
+        let (refused, _) = call(&mut hub, 2, verb, session.clone()).await;
+        assert!(refused.get("error").is_some(), "{verb}: {refused}");
+
+        drop_and_redial(&mut hub, "holds-on-1").await;
+
+        let resumes = sent(&hub, HOLDS_ON, method::RESUME);
+        assert_eq!(resumes.len(), 2, "{verb}: {resumes:?}");
+        assert_eq!(resumes[1]["params"], session, "{verb}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_resume_is_not_made_again_on_a_redialled_link() {
+    let mut hub = redialled(NO_RESUME, &["no-resume-1"], Duration::from_secs(1));
+    greet(&mut hub).await;
+    listed(&mut hub).await;
+    let session = json!({"sessionId": "no-resume-1"});
+    let (refused, _) = call(&mut hub, 1, method::RESUME, session).await;
+    assert!(refused.get("error").is_some(), "{refused}");
+
+    drop_and_redial(&mut hub, "no-resume-1").await;
+
+    let resumes = sent(&hub, NO_RESUME, method::RESUME);
+    assert_eq!(resumes.len(), 1, "{resumes:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_made_on_a_relayed_server_is_resumed_on_a_redialled_link() {
+    let mut hub = redialled("beta", &["beta-1"], Duration::from_secs(1));
+    greet(&mut hub).await;
+    listed(&mut hub).await;
+    let mut made = new_session("beta/claude");
+    made["mcpServers"] = json!([]);
+    call(&mut hub, 1, method::NEW_SESSION, made).await;
+
+    drop_and_redial(&mut hub, "beta-1").await;
+
+    let resumes = sent(&hub, "beta", method::RESUME);
+    assert_eq!(resumes.len(), 1, "{resumes:?}");
+    assert_eq!(
+        resumes[0]["params"],
+        json!({"sessionId": "beta-new", "mcpServers": []})
+    );
+}

@@ -1,12 +1,9 @@
 //! Rewinding a hydra session through the translator: hydra keeps through the
 //! prompt before the target, and clients re-read on `transcript_replaced`.
 
-use crate::common;
-
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{call, handshaken};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use uniji_hydra_acp::Hub;
@@ -21,6 +18,7 @@ use uniji_protocol::session::{
 };
 use uniji_server::backend::Emitted;
 use uniji_server::snapshot::SnapshotHold;
+use uniji_server::testing::ServedClient;
 
 const TOKEN: &str = "secret";
 const SESSION: &str = "hydra_session_1";
@@ -98,14 +96,13 @@ async fn prompts_held(hub: &Hub) -> Vec<String> {
 }
 
 async fn rewind(hub: &Arc<Hub>, message_id: &str, mode: &str) -> Value {
-    let mut client = handshaken(Arc::clone(hub)).await;
-    call(
-        &mut client,
-        1,
-        "_sh.uniji/session/rewind",
-        json!({"sessionId": SESSION, "messageId": message_id, "mode": mode}),
-    )
-    .await
+    let mut client = ServedClient::greeted(Arc::clone(hub)).await;
+    client
+        .call(
+            "_sh.uniji/session/rewind",
+            json!({"sessionId": SESSION, "messageId": message_id, "mode": mode}),
+        )
+        .await
 }
 
 fn replaced(events: &mut broadcast::Receiver<Emitted>) -> bool {

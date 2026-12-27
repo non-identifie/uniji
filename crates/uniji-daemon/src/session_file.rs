@@ -40,8 +40,8 @@ pub(crate) use lost_write::{keeping_writes, take_lost_write};
 pub(crate) use open_turn::{HeldEntries, hold_open_turn};
 pub(crate) use standing::{
     record_archive_armed, record_background, record_child_report, record_closed,
-    record_finish_notice, record_mark, record_needs_user, record_unread, record_worktree_branch,
-    record_worktree_kept, record_worktree_released, record_worktree_source,
+    record_finish_notice, record_mark, record_moved, record_needs_user, record_unread,
+    record_worktree_branch, record_worktree_kept, record_worktree_released, record_worktree_source,
 };
 
 use crate::config::SessionConfig;
@@ -127,9 +127,13 @@ pub struct SessionHeader {
     /// Started unattended. Written only when true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unattended: bool,
-    /// The session whose agent started this one. Written only when there is one.
+    /// The session this one sits under. Written only when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// The session this one came from. Written only when there is one, and never for a
+    /// sub-agent, whose `parent` is its origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<uniji_protocol::session::SessionOrigin>,
     /// An agent's own sub-agent, whose `parent` delegated to it: restored beside the session
     /// list, never into it. Written only when true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -344,6 +348,12 @@ pub enum Record {
         /// The mark set.
         mark: StoredMark,
     },
+    /// A person moved the session under another one, or to the top level. Replay keeps the last,
+    /// over the header's `parent`.
+    Moved {
+        /// The session it sits under now, or `None` at the top level.
+        parent: Option<String>,
+    },
     /// What a person is awaited for, or `None` once that is over. Replay keeps
     /// the last, and a later `archived` clears its request but not its dismissal.
     NeedsUser {
@@ -385,7 +395,7 @@ pub enum Record {
     /// the last, and a later `archived` clears it.
     Background {
         /// The tasks still live.
-        #[serde(deserialize_with = "readable_tasks")]
+        #[serde(deserialize_with = "read::readable_tasks")]
         tasks: Vec<crate::air_tasks::KeptTask>,
     },
     /// A chunk of a live sub-agent's last message, which replay adds to the report of
@@ -414,15 +424,6 @@ pub enum Record {
     #[serde(untagged)]
     #[cfg_attr(test, schemars(skip))]
     Unrecognized(serde_json::Value),
-}
-
-fn readable_tasks<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<crate::air_tasks::KeptTask>, D::Error> {
-    Ok(Vec::<Value>::deserialize(deserializer)?
-        .into_iter()
-        .filter_map(|task| serde_json::from_value(task).ok())
-        .collect())
 }
 
 impl Record {
@@ -500,6 +501,7 @@ impl Record {
         "archived",
         "unarchived",
         "marked",
+        "moved",
         "needs_user",
         "unread",
         "worktree_released",
@@ -694,6 +696,7 @@ pub fn replay_file(session_id: &str, contents: &str) -> Vec<Replayed> {
                 | Record::Archived { .. }
                 | Record::Unarchived
                 | Record::Marked { .. }
+                | Record::Moved { .. }
                 | Record::NeedsUser { .. }
                 | Record::Unread { .. }
                 | Record::WorktreeReleased
@@ -1255,6 +1258,7 @@ mod tests {
             scripted: false,
             unattended: false,
             parent: None,
+            origin: None,
             subagent: false,
         }
     }
@@ -1646,6 +1650,7 @@ mod tests {
                 Record::Generated { .. } => 20,
                 Record::ChildReport(_) => 21,
                 Record::FinishNotice { .. } => 22,
+                Record::Moved { .. } => 23,
                 Record::Unrecognized(_) => unreachable!("not a tagged variant"),
             }
         }
@@ -1700,6 +1705,7 @@ mod tests {
             },
             Record::ChildReport(crate::air_tasks::ReportChunk::default()),
             Record::FinishNotice { owed: None },
+            Record::Moved { parent: None },
         ];
 
         let mut kinds: Vec<String> = samples
@@ -2050,6 +2056,7 @@ mod tests {
                 scripted: false,
                 unattended: false,
                 parent: None,
+                origin: None,
                 subagent: false,
             }))
             .expect("serializes"),
@@ -2224,6 +2231,7 @@ mod tests {
             scripted: false,
             unattended: false,
             parent: None,
+            origin: None,
             subagent: false,
         };
 

@@ -20,6 +20,7 @@ use uniji_protocol::envelope::{RpcError, error_code};
 use uniji_protocol::permission::PermissionRequestedNotification;
 use uniji_protocol::prompt::STOP_CANCELLED;
 use uniji_protocol::time::millis;
+use uniji_server::asks::{AskScope, Asks, Request as _};
 use uniji_server::fold::{self, TurnState as FoldTurn};
 use uniji_server::{elicitation, permission, question_id};
 
@@ -28,7 +29,7 @@ use crate::links::Linker;
 use crate::list;
 use crate::question::{self, Question};
 use crate::reader::{NoContent, Reader};
-use uniji_server::file_links::DEADLINE;
+use uniji_server::file_links::{DEADLINE, Named};
 use uniji_server::sink::TranscriptSink;
 use uniji_server::transcript::{END_TURN, Origin, Sink, end_turn, fail_turn};
 use uniji_server::upload::{MAX_UPLOAD, decoded_size, extension_for};
@@ -944,27 +945,12 @@ fn request(session_id: &str, ask: &Ask) -> PermissionRequestedNotification {
     }
 }
 
-pub(crate) fn held(
-    asking: &Asking,
-) -> std::sync::MutexGuard<'_, Vec<(Ask, PermissionRequestedNotification)>> {
-    asking
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
+/// The asks a session holds open, each with the request a client is shown.
+pub(crate) type Asking = Asks<(Ask, PermissionRequestedNotification), v2::RequestPermissionOutcome>;
 
-/// The asks a session holds open, oldest first, each with the request a client is shown.
-pub(crate) type Asking = std::sync::Mutex<Vec<(Ask, PermissionRequestedNotification)>>;
-
-/// The questions a session holds open, oldest first, each with the form a client is shown.
-pub(crate) type Questioning = std::sync::Mutex<Vec<(Question, ElicitationRequestedNotification)>>;
-
-pub(crate) fn questions(
-    questioning: &Questioning,
-) -> std::sync::MutexGuard<'_, Vec<(Question, ElicitationRequestedNotification)>> {
-    questioning
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
+/// The questions a session holds open, each with the form a client is shown.
+pub(crate) type Questioning =
+    Asks<(Question, ElicitationRequestedNotification), CreateElicitationResponse>;
 
 async fn raise_question<X: Send>(
     sink: &Sink<'_, X>,
@@ -973,10 +959,11 @@ async fn raise_question<X: Send>(
     request: &ChatInputRequest,
 ) {
     if let Some((question, notification)) = question::raised(sink.session_id, chat, request) {
-        elicitation::raise(sink, sink.events, &notification, || {
-            questions(questioning).push((question, notification.clone()));
-        })
-        .await;
+        let asked = (question, notification);
+        // AHP raises a request only among a turn's response parts.
+        questioning
+            .raise(sink, sink.events, asked, AskScope::Turn)
+            .await;
     }
 }
 
@@ -988,16 +975,13 @@ async fn settle<X: Send>(
     settled: impl Fn(&Question) -> bool,
     response: impl Fn(&Question) -> CreateElicitationResponse,
 ) {
-    let taken: Vec<_> = {
-        let mut held = questions(questioning);
-        let (taken, kept) = held.drain(..).partition(|(question, _)| settled(question));
-        *held = kept;
-        taken
-    };
-    for (question, request) in taken {
-        let response = response(&question);
-        elicitation::announce(sink.events, &request, &response);
-        elicitation::decide(sink, &request, &response).await;
+    let taken = questioning.resolve_each(
+        sink.events,
+        |(question, _), _| settled(question),
+        |(question, _)| response(question),
+    );
+    for ((_, request), response) in taken {
+        request.decide(sink, &response).await;
     }
 }
 
@@ -1010,11 +994,7 @@ async fn record_person<X: Send>(
     attachments: &[MessageAttachment],
 ) -> EntryId {
     let mut content = vec![v2::ContentBlock::Text(v2::TextContent::new(text))];
-    content.extend(files::links(
-        &mut files::locked(uploads),
-        sink.session_id,
-        attachments,
-    ));
+    content.extend(files::links(uploads, sink.session_id, attachments));
     sink.record(move |id| {
         EntryBody::UserMessage(v2::UserMessage::new(fold::minted_message_id(id)).content(content))
     })
@@ -1022,7 +1002,7 @@ async fn record_person<X: Send>(
 }
 
 /// What a turn's end settles before it is recorded: its open questions, then its links.
-async fn closing<X: Send>(
+async fn closing<X: Named + Send>(
     sink: &Sink<'_, X>,
     questioning: &Questioning,
     linker: &Linker,
@@ -1042,20 +1022,14 @@ async fn resolve<X: Send>(
     option: Option<String>,
     approved: Option<bool>,
 ) {
-    let settled = {
-        let mut asks = held(asking);
-        let at = asks
-            .iter()
-            .position(|(ask, _)| ask.permission_id == permission_id);
-        at.map(|at| asks.remove(at))
-    };
-    if let Some((ask, request)) = settled {
-        let option = option.or_else(|| approved.and_then(|approved| read_option(&ask, approved)));
-        let outcome = option
+    let settled = asking.resolve(permission_id, sink.events, |(ask, _)| {
+        let option = option.or_else(|| approved.and_then(|approved| read_option(ask, approved)));
+        option
             .as_deref()
-            .map_or_else(permission::cancelled, permission::selected);
-        permission::announce(sink.events, &request, &outcome);
-        permission::decide_with_own_call(sink, &request, &outcome).await;
+            .map_or_else(permission::cancelled, permission::selected)
+    });
+    if let Some(((_, request), outcome)) = settled {
+        request.decide(sink, &outcome).await;
     }
 }
 
@@ -1185,7 +1159,7 @@ fn upload_link(
     }
     data_encoding::BASE64.decode(data.as_bytes()).ok()?;
     let name = format!("result.{}", extension_for(content_type));
-    let link = files::locked(uploads).keep_sent(session_id, &name, content_type, data);
+    let link = uploads.keep_sent(session_id, &name, content_type, data);
     let link: ContentBlock = serde_json::from_value(link).ok()?;
     Some(ToolCallContent::from(link))
 }
@@ -1313,7 +1287,7 @@ async fn cancelled<X: Send>(sink: &Sink<'_, X>, tool_call_id: &str) {
 
 /// Records `item`, answering a person's message as its key and entry, or an item whose read
 /// failed and is to be applied again.
-pub(crate) async fn apply<X: Send>(
+pub(crate) async fn apply<X: Named + Send>(
     sink: &Sink<'_, X>,
     turn: &mut FoldTurn,
     (asking, questioning, uploads, linker): (&Asking, &Questioning, &files::Store, &Linker),
@@ -1333,17 +1307,16 @@ pub(crate) async fn apply<X: Send>(
                 sink,
                 questioning,
                 |question| question.request_id == request_id,
-                |_| question::response(response.as_ref(), answers.as_ref()),
+                |question| question::response(question, response.as_ref(), answers.as_ref()),
             )
             .await;
         }
         Translated::Asked(mut ask) => {
             ask.permission_id = question_id::of(sink.session_id, &ask.permission_id);
             let request = request(sink.session_id, &ask);
-            permission::raise(sink, sink.events, &request, turn, || {
-                held(asking).push((ask, request.clone()));
-            })
-            .await;
+            asking
+                .raise(sink, sink.events, turn, (ask, request), AskScope::Turn)
+                .await;
         }
         Translated::Resolved {
             permission_id,
@@ -1410,6 +1383,7 @@ mod tests {
     use insta::assert_json_snapshot;
     use serde_json::{Value, json};
     use tokio::sync::{Mutex, broadcast};
+    use uniji_server::file_links::KeptLinks;
     use uniji_server::transcript::{Origin, Sink, Transcript};
 
     use super::*;
@@ -1448,6 +1422,7 @@ mod tests {
         Linker {
             reader: Reader::new(Arc::new(std::sync::Mutex::new(client)), None),
             cwd: None,
+            kept: KeptLinks::default(),
         }
     }
 

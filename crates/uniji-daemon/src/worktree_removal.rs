@@ -11,7 +11,7 @@ use std::time::Duration;
 use regex::Regex;
 use uniji_client::merge::BackendId;
 
-use crate::relay_callers::Holder;
+use crate::session_home::Holder;
 use crate::state::SharedState;
 use crate::worktree::{Hold, KeptTree, ManagedWorktree, git_lines};
 
@@ -273,7 +273,7 @@ fn an_open_session_runs_in(
 }
 
 fn free_of_relayed_sessions(state: &SharedState, names: &[PathBuf]) -> Result<(), Kept> {
-    match crate::relay_callers::holder_of(state, names) {
+    match crate::session_home::holder_of(state, names) {
         None => Ok(()),
         Some(Holder::Session(server)) => Err(Kept::RelayedSession(server)),
         Some(Holder::Unlisted(server)) => Err(Kept::RelayedUnlisted(server)),

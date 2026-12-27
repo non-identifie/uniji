@@ -19,6 +19,7 @@ mod open;
 mod options;
 mod prompt;
 mod push_seed;
+mod set_parent;
 mod title;
 
 pub(crate) use answers::{respond_elicitation, respond_permission};
@@ -40,11 +41,12 @@ pub(crate) use open::{open_session, page_session};
 pub(crate) use options::{session_options, set_config_option, take_starting_values};
 pub use prompt::Insertion;
 pub(crate) use prompt::{
-    Origin, Revive, accept_prompt, accept_uploaded_prompt, prompt_fork, refuse_unservable,
-    send_hook_prompt, served_prompt, steer_failure,
+    Origin, Revive, accept_prompt, accept_uploaded_prompt, prompt_fork, recorded,
+    refuse_unservable, send_hook_prompt, served_prompt, steer_failure,
 };
 pub use push_seed::seed_push_with_restored;
-pub(crate) use title::{checked_title, generate_title, rename};
+pub(crate) use set_parent::set_parent;
+pub(crate) use title::{checked_title, generate_title, rename, title_automatically};
 
 #[cfg(test)]
 mod tests;

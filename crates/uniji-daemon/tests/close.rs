@@ -28,7 +28,7 @@ use uniji_daemon::testing::{
 use uniji_protocol::{
     RpcError,
     event::Event,
-    prompt::{PromptRequest, PromptRequestExt},
+    prompt::{PromptRequest, PromptRequestExt, TurnState},
     request::ClientRequest,
     session::{
         ArchiveSessionRequest, CloseSessionRequest, ListSessionsResponse, NewSessionRequest,
@@ -582,6 +582,40 @@ async fn closing_a_session_mid_turn_stops_the_turn() {
         1,
         "the agent was actually told, rather than the daemon merely forgetting the session"
     );
+    assert!(!is_bound(&state, &session_id).await);
+}
+
+/// An agent that never answers its cancel does not hold the close, and its turn still ends.
+#[tokio::test(start_paused = true)]
+async fn closing_a_session_whose_agent_ignores_the_cancel_ends_the_turn_cancelled() {
+    let cancels = CancelLog::unheeded();
+    let (state, mut events) = harness(vec![(
+        "claude".to_string(),
+        cancellable_stub_runner("acp", Some(Gate::closed()), cancels.clone()),
+    )]);
+    let session_id = new_session(&state).await;
+    prompt(&state, &session_id, "take a while")
+        .await
+        .expect("accepted");
+    turn_running(&state, &session_id).await;
+
+    close(&state, &session_id).await.expect("closes");
+    settle().await;
+    assert_eq!(cancels.sessions().len(), 1, "the agent was asked to stop");
+
+    let mut follower = uniji_server::state::StateFollower::default();
+    let mut rests = Vec::new();
+    while let Ok(SequencedEvent { event, .. }) = events.try_recv() {
+        let implied = follower.follow(&event);
+        for event in [Some(event), implied].into_iter().flatten() {
+            if let Event::StateUpdate(update) = event
+                && update.state == TurnState::Idle
+            {
+                rests.push(update.stop_reason);
+            }
+        }
+    }
+    assert_eq!(rests, [Some("cancelled".to_string())]);
     assert!(!is_bound(&state, &session_id).await);
 }
 

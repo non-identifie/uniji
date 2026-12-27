@@ -1,15 +1,25 @@
-//! The daemon's questions, a permission or an elicitation, asked of the editor in turn: the
-//! editor's answer goes back to the daemon, and the daemon's withdrawal withdraws it from the
-//! editor. A question the editor cannot show stays with the other clients.
+//! The daemon's questions, a permission or an elicitation, from their arrival to their end: held
+//! while their session loads, asked of the editor, then answered to the daemon or withdrawn from
+//! the editor. A question the editor cannot show stays with the other clients.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use agent_client_protocol::v1::schema::{
-    ClientCapabilities, CreateElicitationRequest, RequestPermissionRequest,
+    ClientCapabilities, CompleteElicitationNotification, CreateElicitationRequest,
+    RequestPermissionRequest,
 };
 use agent_client_protocol::{Client, v1::ConnectionTo};
 use serde::de::Error as _;
 use serde_json::{Value, json};
-use uniji_protocol::envelope::RequestId;
-use uniji_protocol::question::{CREATE_ELICITATION, REQUEST_PERMISSION};
+use tokio::sync::oneshot;
+use uniji_client::questions::{Heard, Questions as Unanswered};
+use uniji_protocol::envelope::{Envelope, RequestId};
+use uniji_protocol::question::{
+    CANCEL_REQUEST, COMPLETE_ELICITATION, CREATE_ELICITATION, REQUEST_PERMISSION,
+};
+
+use super::{Bridge, dropped, subagents};
 
 const OPTION_KINDS: [&str; 4] = ["allow_once", "allow_always", "reject_once", "reject_always"];
 
@@ -67,21 +77,198 @@ impl Shows {
     }
 }
 
+/// Every question the daemon asks on this connection, until it is answered or withdrawn.
+#[derive(Debug, Default)]
+pub(super) struct Questions(Mutex<Open>);
+
+#[derive(Debug, Default)]
+struct Open {
+    /// Each one the daemon still waits on, whether or not the editor is asked it.
+    unanswered: Unanswered,
+    /// Those of each session the editor is loading, asked once its load is answered.
+    held: HashMap<String, Vec<Asked>>,
+    /// The withdrawal of each one the editor is asked.
+    asked: HashMap<RequestId, Withdrawal>,
+    /// The URL elicitations the editor was asked, until the daemon completes them.
+    pages: HashSet<String>,
+}
+
+/// Withdraws the editor's request by a send. The sender sent is answered once the withdrawal is
+/// on its way to the editor.
+type Withdrawal = oneshot::Sender<oneshot::Sender<()>>;
+
+impl Questions {
+    /// Holds what `session` asks until [`ask_held`].
+    pub(super) fn hold(&self, session: &str) {
+        self.open().held.insert(session.to_owned(), Vec::new());
+    }
+
+    /// Drops what [`Self::hold`] kept of `session`.
+    pub(super) fn forget(&self, session: &str) {
+        self.open().held.remove(session);
+    }
+
+    /// The daemon is gone: withdraws every question, and asks none held.
+    pub(super) fn close(&self) {
+        *self.open() = Open::default();
+    }
+
+    fn open(&self) -> MutexGuard<'_, Open> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Open {
+    /// `asked`, unless its session is held, which keeps it.
+    fn unless_held(&mut self, asked: Asked) -> Option<Asked> {
+        match asked.session().and_then(|id| self.held.get_mut(id)) {
+            Some(held) => {
+                held.push(asked);
+                None
+            }
+            None => Some(asked),
+        }
+    }
+
+    /// Marks `asked` as asked of the editor and answers its withdrawal, or `None` when the daemon
+    /// no longer waits on it.
+    fn start(&mut self, asked: &Asked) -> Option<oneshot::Receiver<oneshot::Sender<()>>> {
+        if !self.unanswered.holds(&asked.id) {
+            return None;
+        }
+        let (withdraw, withdrawn) = oneshot::channel();
+        self.asked.insert(asked.id.clone(), withdraw);
+        if let Some(page) = asked.page() {
+            self.pages.insert(page.to_owned());
+        }
+        Some(withdrawn)
+    }
+}
+
+/// Takes a question the daemon asks, its withdrawal or its page's completion. Returns once a
+/// withdrawal is sent, so what the daemon says next, such as the turn's end, reaches the editor
+/// after it.
+pub(super) async fn heard(bridge: &Arc<Bridge>, editor: &ConnectionTo<Client>, envelope: Envelope) {
+    // Before the wait on the editor's request: an answer read during it finds nothing to answer.
+    let heard = bridge.questions.open().unanswered.heard(&envelope);
+    match envelope {
+        Envelope::Request { id, method, params } if heard == Heard::Held => {
+            let params = params.unwrap_or_default();
+            ask(bridge, editor, Asked { id, method, params });
+        }
+        Envelope::Notification {
+            method,
+            params: Some(params),
+        } if method == CANCEL_REQUEST => {
+            if let Ok(id) = serde_json::from_value(params["requestId"].clone()) {
+                withdraw(bridge, &id).await;
+            }
+        }
+        Envelope::Notification {
+            method,
+            params: Some(params),
+        } if method == COMPLETE_ELICITATION => {
+            if let Some(page) = params["elicitationId"].as_str()
+                && bridge.questions.open().pages.remove(page)
+            {
+                let completed = CompleteElicitationNotification::new(page.to_owned());
+                let _ = editor.send_notification(completed);
+            }
+        }
+        _ => {}
+    }
+    if let Heard::Reply(reply) = heard {
+        bridge.reply(&reply).await;
+    }
+}
+
+/// Asks what `session` asked while it was held, less what was withdrawn meanwhile.
+pub(super) fn ask_held(bridge: &Arc<Bridge>, editor: &ConnectionTo<Client>, session: &str) {
+    let held = bridge.questions.open().held.remove(session);
+    for asked in held.unwrap_or_default() {
+        ask(bridge, editor, asked);
+    }
+}
+
+async fn withdraw(bridge: &Bridge, id: &RequestId) {
+    let Some(withdraw) = bridge.questions.open().asked.remove(id) else {
+        return;
+    };
+    let (sent, withdrawn) = oneshot::channel();
+    if withdraw.send(sent).is_ok() {
+        let _ = withdrawn.await;
+    }
+}
+
+/// Asks the editor `asked`, unless its session is held or the editor cannot show it.
+fn ask(bridge: &Arc<Bridge>, editor: &ConnectionTo<Client>, asked: Asked) {
+    let Some(mut asked) = bridge.questions.open().unless_held(asked) else {
+        return;
+    };
+    let child = asked
+        .session()
+        .zip(asked.tool_call())
+        .and_then(|(root, call)| subagents::asker(&bridge.sessions(), root, call));
+    if let Some(child) = child {
+        asked.params["sessionId"] = child.into();
+    }
+    let lowered = match Lowered::of(&asked, bridge.shows()) {
+        Ok(Some(lowered)) => lowered,
+        Ok(None) => return,
+        Err(error) => {
+            let what = format!("a {} that does not read as ACP v1", asked.method);
+            return dropped(&what, &error);
+        }
+    };
+    let Some(withdrawn) = bridge.questions.open().start(&asked) else {
+        return;
+    };
+    let (bridge, editor) = (Arc::clone(bridge), editor.clone());
+    let Asked { id, method, .. } = asked;
+    tokio::spawn(async move {
+        let answer = tokio::select! {
+            answer = lowered.ask(&editor) => answer,
+            sent = withdrawn => {
+                if let Ok(sent) = sent {
+                    let _ = sent.send(());
+                }
+                return;
+            }
+        };
+        bridge.questions.open().asked.remove(&id);
+        match answer {
+            Ok(result) => {
+                if bridge.questions.open().unanswered.answered(&id) {
+                    bridge.reply(&Envelope::result(id, result)).await;
+                }
+            }
+            Err(error) if left(&error) => {}
+            Err(error) => dropped(&format!("the editor's error to a {method}"), &error),
+        }
+    });
+}
+
+/// The editor closed before answering, so `error` is none of its own.
+fn left(error: &agent_client_protocol::Error) -> bool {
+    agent_client_protocol::is_incoming_transport_closed(error)
+        || agent_client_protocol::is_connection_terminated(error)
+}
+
 /// A question as the daemon asked it.
 #[derive(Debug)]
-pub(super) struct Asked {
-    pub(super) id: RequestId,
-    pub(super) method: String,
-    pub(super) params: Value,
+struct Asked {
+    id: RequestId,
+    method: String,
+    params: Value,
 }
 
 impl Asked {
-    pub(super) fn session(&self) -> Option<&str> {
+    fn session(&self) -> Option<&str> {
         self.params["sessionId"].as_str()
     }
 
     /// The tool call it is about, by the id the agent gave it.
-    pub(super) fn tool_call(&self) -> Option<&str> {
+    fn tool_call(&self) -> Option<&str> {
         let subject = &self.params["subject"];
         [
             &subject["toolCall"]["toolCallId"],
@@ -93,7 +280,7 @@ impl Asked {
     }
 
     /// The `elicitationId` of a URL elicitation, which the daemon completes under it.
-    pub(super) fn page(&self) -> Option<&str> {
+    fn page(&self) -> Option<&str> {
         (self.method == CREATE_ELICITATION && self.params["mode"] == "url")
             .then(|| self.params["elicitationId"].as_str())
             .flatten()
@@ -101,7 +288,7 @@ impl Asked {
 }
 
 /// A question as the editor is asked it.
-pub(super) enum Lowered {
+enum Lowered {
     Permission(RequestPermissionRequest),
     Elicitation(CreateElicitationRequest),
 }
@@ -112,7 +299,7 @@ impl Lowered {
     /// # Errors
     ///
     /// When the question does not decode as v1's.
-    pub(super) fn of(asked: &Asked, shows: Shows) -> serde_json::Result<Option<Self>> {
+    fn of(asked: &Asked, shows: Shows) -> serde_json::Result<Option<Self>> {
         match asked.method.as_str() {
             REQUEST_PERMISSION => Ok(permission(&asked.params)?.map(Self::Permission)),
             CREATE_ELICITATION => {
@@ -131,7 +318,7 @@ impl Lowered {
         }
     }
 
-    pub(super) async fn ask(
+    async fn ask(
         self,
         editor: &ConnectionTo<Client>,
     ) -> Result<Value, agent_client_protocol::Error> {
@@ -193,7 +380,46 @@ fn permission(params: &Value) -> serde_json::Result<Option<RequestPermissionRequ
 
 #[cfg(test)]
 mod tests {
+    use agent_client_protocol::{ConnectTo as _, Lines};
+    use futures::StreamExt as _;
+    use tokio::sync::mpsc;
+    use uniji_client::{ChannelLink, DaemonWriter, Link as _};
+
     use super::*;
+
+    /// One thread runs the question's task only once `heard` waits on it, so a withdrawal that is
+    /// not waited on always comes after what is sent next.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_withdrawal_reaches_the_editor_before_what_is_sent_next() {
+        let (daemon, _daemon) = ChannelLink::pair();
+        let (sink, _source) = Box::new(daemon).split();
+        let bridge = Arc::new(Bridge::new(DaemonWriter::new(sink), None));
+        let (lines, mut written) = mpsc::unbounded_channel::<String>();
+        let outgoing = futures::sink::unfold(lines, async |lines, line: String| {
+            lines.send(line).map_err(std::io::Error::other)?;
+            Ok::<_, std::io::Error>(lines)
+        });
+        let transport = Lines::new(Box::pin(outgoing), futures::stream::pending().boxed());
+        let (connected, editor) = oneshot::channel();
+        tokio::spawn(super::super::agent(&bridge, connected).connect_to(transport));
+        let editor = editor.await.expect("connected");
+        let mut sent = async || -> Value {
+            serde_json::from_str(&written.recv().await.expect("a line")).expect("json")
+        };
+
+        let question = permission_asked(&Value::Null);
+        let asked = Envelope::request(question.id.clone(), question.method, question.params);
+        heard(&bridge, &editor, asked).await;
+        assert_eq!(sent().await["method"], "session/request_permission");
+
+        let withdrawal = json!({"requestId": question.id});
+        let withdrawal = Envelope::notification(CANCEL_REQUEST, withdrawal);
+        heard(&bridge, &editor, withdrawal).await;
+        let next = CompleteElicitationNotification::new("next");
+        editor.send_notification(next).expect("sent");
+        assert_eq!(sent().await["method"], CANCEL_REQUEST);
+        assert_eq!(sent().await["method"], COMPLETE_ELICITATION);
+    }
 
     fn asked(method: &str, params: Value) -> Asked {
         Asked {

@@ -1,7 +1,6 @@
 //! Which paths an agent's message names under `OpenCode`'s projects.
 //! The `OpenCode` backend page § File links
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use uniji_server::file_links::sniff::{SNIFF_BYTES, media_type};
@@ -11,12 +10,10 @@ use crate::client::{Client, Read};
 use crate::directory::{self, Project};
 use crate::hub::encode;
 
-/// Answers each path once per turn, since a message often names a file twice.
 pub(crate) struct Lookup<'c> {
     client: &'c Client,
     cwd: Option<PathBuf>,
     projects: Vec<Project>,
-    known: HashMap<String, Option<Found>>,
 }
 
 impl<'c> Lookup<'c> {
@@ -26,12 +23,17 @@ impl<'c> Lookup<'c> {
             client,
             cwd,
             projects,
-            known: HashMap::new(),
         }
+    }
+}
+
+impl FileLookup for Lookup<'_> {
+    fn base(&self) -> Option<&Path> {
+        self.cwd.as_deref()
     }
 
     /// `OpenCode` names no home, so a path from `~/` resolves to nothing.
-    async fn find(&self, path: &str) -> Option<Found> {
+    async fn file(&mut self, path: &str) -> Option<Found> {
         let absolute = absolute_path(path, self.cwd.as_deref(), None)?;
         let target = read_target(&self.projects, &absolute)?;
         match self
@@ -43,17 +45,6 @@ impl<'c> Lookup<'c> {
             Read::Bytes(head) => Some(Found::at(&absolute, media_type(&head, &absolute))),
             Read::TooLarge(_) => None,
         }
-    }
-}
-
-impl FileLookup for Lookup<'_> {
-    async fn file(&mut self, path: &str) -> Option<Found> {
-        if let Some(known) = self.known.get(path) {
-            return known.clone();
-        }
-        let found = self.find(path).await;
-        self.known.insert(path.to_string(), found.clone());
-        found
     }
 }
 

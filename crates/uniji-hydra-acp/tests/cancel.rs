@@ -1,12 +1,9 @@
 //! Cancelling a hydra turn through the translator: the turn ends with the
 //! stop reason hydra gives it.
 
-use crate::common;
-
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{call, handshaken, resumed};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use uniji_hydra_acp::Hub;
@@ -18,6 +15,7 @@ use uniji_protocol::prompt::{CancelSessionNotification, PromptRequest, PromptReq
 use uniji_protocol::session::{OpenSessionRequest, OpenSessionResponse};
 use uniji_server::backend::Emitted;
 use uniji_server::snapshot::SnapshotHold;
+use uniji_server::testing::ServedClient;
 
 const TOKEN: &str = "secret";
 const SESSION: &str = "hydra_session_1";
@@ -239,57 +237,20 @@ async fn a_call_still_running_when_the_turn_ends_is_cancelled() {
     );
 }
 
-async fn send(client: &mut common::Client, frame: Value) {
-    use futures::SinkExt;
-    use tokio_tungstenite::tungstenite::Message;
-
-    client
-        .send(Message::text(frame.to_string()))
-        .await
-        .expect("sent");
+fn prompt(client: &mut ServedClient, text: &str) -> u64 {
+    let params = json!({"sessionId": SESSION, "prompt": [{"type": "text", "text": text}]});
+    client.send("session/prompt", params)
 }
 
-async fn notify(client: &mut common::Client, method: &str, params: Value) {
-    send(
-        client,
-        json!({"jsonrpc": "2.0", "method": method, "params": params}),
-    )
-    .await;
+fn withdraw(client: &ServedClient, request: u64) {
+    client.notify("$/cancel_request", json!({"requestId": request}));
 }
 
-/// Every response up to and including the one to `id`.
-async fn answers_through(client: &mut common::Client, id: u64) -> Vec<Value> {
-    use futures::StreamExt;
-    use tokio_tungstenite::tungstenite::Message;
-
-    let mut answers = Vec::new();
-    loop {
-        let frame = tokio::time::timeout(Duration::from_secs(5), client.next())
-            .await
-            .expect("an answer")
-            .expect("open")
-            .expect("read");
-        let Message::Text(text) = frame else { continue };
-        let frame: Value = serde_json::from_str(&text).expect("json");
-        if frame.get("method").is_some() {
-            continue;
-        }
-        let last = frame["id"] == id;
-        answers.push(frame);
-        if last {
-            return answers;
-        }
-    }
-}
-
-fn prompt(id: u64, text: &str) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": {
-        "sessionId": SESSION, "prompt": [{"type": "text", "text": text}],
-    }})
-}
-
-fn open_request(id: u64) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "method": "_sh.uniji/session/open", "params": {"sessionId": SESSION}})
+/// The responses heard since the last look that no wait asked for.
+fn answers_passed_over(client: &mut ServedClient) -> Vec<Value> {
+    let mut heard = client.take_passed_over();
+    heard.retain(|frame| frame.get("id").is_some());
+    heard
 }
 
 async fn prompts_heard(hydra: &FakeHydra, count: usize) {
@@ -302,17 +263,23 @@ async fn prompts_heard(hydra: &FakeHydra, count: usize) {
     .expect("hydra heard the prompts");
 }
 
+/// The request ids of two prompts.
+struct Prompts {
+    running: u64,
+    queued: u64,
+}
+
 /// A client whose first prompt is running and whose second is queued in hydra.
-async fn queued_behind_a_turn() -> (FakeHydra, Arc<Hub>, common::Client) {
+async fn queued_behind_a_turn() -> (FakeHydra, ServedClient, Prompts) {
     let (hydra, hub) = connected().await;
-    let mut client = handshaken(Arc::clone(&hub)).await;
-    resumed(&mut client, 100, SESSION).await;
-    send(&mut client, prompt(1, "go")).await;
-    let started = answers_through(&mut client, 1).await;
-    assert!(started[0]["result"]["messageId"].is_string(), "{started:?}");
-    send(&mut client, prompt(2, "next")).await;
+    let mut client = ServedClient::greeted(Arc::clone(&hub)).await;
+    client.resume(SESSION).await;
+    let running = prompt(&mut client, "go");
+    let started = client.answer(running).await;
+    assert!(started["result"]["messageId"].is_string(), "{started}");
+    let queued = prompt(&mut client, "next");
     prompts_heard(&hydra, 2).await;
-    (hydra, hub, client)
+    (hydra, client, Prompts { running, queued })
 }
 
 #[tokio::test]
@@ -322,14 +289,13 @@ async fn a_cancel_notification_ends_our_turn_unanswered() {
         .await
         .expect("started");
     let mut events = hub.events();
-    let mut client = handshaken(Arc::clone(&hub)).await;
-    resumed(&mut client, 100, SESSION).await;
+    let mut client = ServedClient::greeted(Arc::clone(&hub)).await;
+    client.resume(SESSION).await;
 
-    notify(&mut client, "session/cancel", json!({"sessionId": SESSION})).await;
-    send(&mut client, open_request(2)).await;
+    client.notify("session/cancel", json!({"sessionId": SESSION}));
+    client.open(SESSION).await;
 
-    let answers = answers_through(&mut client, 2).await;
-    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(answers_passed_over(&mut client), Vec::<Value>::new());
     assert_eq!(hydra.cancels().len(), 1);
     assert_eq!(turn_end(&mut events).await, "cancelled");
 }
@@ -338,80 +304,75 @@ async fn a_cancel_notification_ends_our_turn_unanswered() {
 async fn a_refused_cancel_notification_sends_nothing() {
     let (hydra, hub) = connected().await;
     open(&hub).await;
-    let mut client = handshaken(Arc::clone(&hub)).await;
-    resumed(&mut client, 100, SESSION).await;
+    let mut client = ServedClient::greeted(Arc::clone(&hub)).await;
+    client.resume(SESSION).await;
 
-    notify(&mut client, "session/cancel", json!({"sessionId": SESSION})).await;
-    send(&mut client, open_request(2)).await;
+    client.notify("session/cancel", json!({"sessionId": SESSION}));
+    client.open(SESSION).await;
 
-    let answers = answers_through(&mut client, 2).await;
-    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(answers_passed_over(&mut client), Vec::<Value>::new());
     assert_eq!(hydra.cancels(), Vec::<Value>::new());
 }
 
 #[tokio::test]
 async fn a_cancel_request_withdraws_a_queued_prompt() {
-    let (hydra, _hub, mut client) = queued_behind_a_turn().await;
+    let (hydra, mut client, prompts) = queued_behind_a_turn().await;
 
-    notify(&mut client, "$/cancel_request", json!({"requestId": 1})).await;
-    notify(&mut client, "$/cancel_request", json!({"requestId": 2})).await;
+    withdraw(&client, prompts.running);
+    withdraw(&client, prompts.queued);
 
-    let answers = answers_through(&mut client, 2).await;
+    let answer = client.answer(prompts.queued).await;
     assert_eq!(
-        answers.last().expect("answered")["error"]["code"],
+        answer["error"]["code"],
         error_code::REQUEST_CANCELLED,
-        "{answers:?}"
+        "{answer}"
     );
     assert_eq!(hydra.prompt_cancels().len(), 1);
     assert_eq!(hydra.cancels(), Vec::<Value>::new());
     // hydra answers the withdrawn prompt's request just after; give it time to land.
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let opened = call(
-        &mut client,
-        3,
-        "_sh.uniji/session/open",
-        json!({"sessionId": SESSION}),
-    )
-    .await;
-    assert_eq!(opened["result"]["state"], json!("running"), "{opened}");
+    let opened = client.open(SESSION).await;
+    assert_eq!(opened["state"], json!("running"), "{opened}");
 }
 
 #[tokio::test]
 async fn a_cancel_request_withdraws_a_prompt_queued_behind_a_queued_one() {
-    let (hydra, _hub, mut client) = queued_behind_a_turn().await;
-    send(&mut client, prompt(3, "later")).await;
+    let (hydra, mut client, _) = queued_behind_a_turn().await;
+    let later = prompt(&mut client, "later");
     prompts_heard(&hydra, 3).await;
 
-    notify(&mut client, "$/cancel_request", json!({"requestId": 3})).await;
+    withdraw(&client, later);
 
-    let answers = answers_through(&mut client, 3).await;
+    let answer = client.answer(later).await;
     assert_eq!(
-        answers.last().expect("answered")["error"]["code"],
+        answer["error"]["code"],
         error_code::REQUEST_CANCELLED,
-        "{answers:?}"
+        "{answer}"
     );
     assert_eq!(hydra.prompt_cancels().len(), 1);
 }
 
 #[tokio::test]
 async fn requests_behind_a_queued_prompt_are_served_and_it_can_still_be_withdrawn() {
-    let (hydra, _hub, mut client) = queued_behind_a_turn().await;
-    for id in 10..30 {
-        send(&mut client, open_request(id)).await;
-    }
+    let (hydra, mut client, prompts) = queued_behind_a_turn().await;
+    let opens: Vec<u64> = (0..20)
+        .map(|_| client.send("_sh.uniji/session/open", json!({"sessionId": SESSION})))
+        .collect();
 
-    let answers = answers_through(&mut client, 29).await;
+    for open in opens {
+        client.answer(open).await;
+    }
     assert_eq!(
-        answers.len(),
-        20,
-        "the queued prompt is still unanswered: {answers:?}"
+        answers_passed_over(&mut client),
+        Vec::<Value>::new(),
+        "the queued prompt is still unanswered"
     );
-    notify(&mut client, "$/cancel_request", json!({"requestId": 2})).await;
-    let withdrawn = answers_through(&mut client, 2).await;
+    withdraw(&client, prompts.queued);
+    let withdrawn = client.answer(prompts.queued).await;
     assert_eq!(
-        withdrawn.last().expect("answered")["error"]["code"],
+        withdrawn["error"]["code"],
         error_code::REQUEST_CANCELLED,
-        "{withdrawn:?}"
+        "{withdrawn}"
     );
     assert_eq!(hydra.prompt_cancels().len(), 1);
 }
@@ -419,22 +380,16 @@ async fn requests_behind_a_queued_prompt_are_served_and_it_can_still_be_withdraw
 #[tokio::test]
 async fn a_cancel_request_naming_any_other_request_changes_nothing() {
     let (hydra, hub) = connected().await;
-    let mut client = handshaken(Arc::clone(&hub)).await;
-    resumed(&mut client, 100, SESSION).await;
-    send(&mut client, prompt(1, "go")).await;
-    answers_through(&mut client, 1).await;
+    let mut client = ServedClient::greeted(Arc::clone(&hub)).await;
+    client.resume(SESSION).await;
+    let answered = prompt(&mut client, "go");
+    client.answer(answered).await;
 
-    notify(&mut client, "$/cancel_request", json!({"requestId": 1})).await;
-    notify(&mut client, "$/cancel_request", json!({"requestId": 99})).await;
-    let opened = call(
-        &mut client,
-        2,
-        "_sh.uniji/session/open",
-        json!({"sessionId": SESSION}),
-    )
-    .await;
+    withdraw(&client, answered);
+    withdraw(&client, 99);
+    let opened = client.open(SESSION).await;
 
-    assert_eq!(opened["result"]["state"], json!("running"), "{opened}");
+    assert_eq!(opened["state"], json!("running"), "{opened}");
     assert_eq!(hydra.prompt_cancels(), Vec::<Value>::new());
     assert_eq!(hydra.cancels(), Vec::<Value>::new());
 }
@@ -444,19 +399,19 @@ async fn a_cancel_before_hydra_starts_a_prompt_withdraws_it() {
     let (hydra, hub) = connected().await;
     let before = open(&hub).await.transcript;
     hydra.hold_prompts(SESSION);
-    let mut client = handshaken(Arc::clone(&hub)).await;
-    resumed(&mut client, 100, SESSION).await;
-    send(&mut client, prompt(1, "never run")).await;
+    let mut client = ServedClient::greeted(Arc::clone(&hub)).await;
+    client.resume(SESSION).await;
+    let asked = prompt(&mut client, "never run");
     prompts_heard(&hydra, 1).await;
 
     let reply = cancel(&hub).await;
 
     assert_eq!(reply["result"], json!({}), "{reply}");
-    let answers = answers_through(&mut client, 1).await;
+    let answer = client.answer(asked).await;
     assert_eq!(
-        answers.last().expect("answered")["error"]["code"],
+        answer["error"]["code"],
         error_code::REQUEST_CANCELLED,
-        "{answers:?}"
+        "{answer}"
     );
     assert_eq!(hydra.prompt_cancels().len(), 1);
     assert_eq!(hydra.cancels(), Vec::<Value>::new());

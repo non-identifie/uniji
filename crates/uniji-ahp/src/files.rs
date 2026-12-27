@@ -1,7 +1,7 @@
 //! A prompt's uploads and images as an AHP message's attachments, and a message's attachments as
 //! the links a transcript shows.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use ahp_types::state::{MessageAttachment, MessageEmbeddedResourceAttachment};
 use serde_json::json;
@@ -11,16 +11,10 @@ use uniji_protocol::prompt::{ContentBlock, upload_id};
 use uniji_server::held::Uploads;
 use uniji_server::upload::{decoded_size, extension_for, uploaded_link};
 
-pub(crate) type Store = Arc<Mutex<Uploads>>;
+pub(crate) type Store = Arc<Uploads>;
 
 /// Names the upload an attachment carried, so its echo links the upload rather than a copy.
 const UPLOAD: &str = "sh.uniji/upload";
-
-pub(crate) fn locked(store: &Store) -> MutexGuard<'_, Uploads> {
-    store
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 /// What `prompt` attaches, in its order, with the ids of the uploads among them.
 ///
@@ -32,6 +26,7 @@ pub(crate) fn attachments(
     session_id: &str,
     prompt: &[ContentBlock],
 ) -> Result<(Vec<MessageAttachment>, Vec<String>), RpcError> {
+    let mut files = uploads.prompt_files(session_id, prompt)?;
     let mut attached = Vec::new();
     let mut ids = Vec::new();
     let mut images = 0;
@@ -41,18 +36,15 @@ pub(crate) fn attachments(
                 let Some(id) = upload_id(&link.uri) else {
                     continue;
                 };
-                if ids.iter().any(|carried| carried == id) {
+                let Some(file) = files.take(id) else {
                     continue;
-                }
-                let held = uploads
-                    .unsent(session_id, id)
-                    .ok_or_else(|| RpcError::upload_gone(&link.name))?;
+                };
                 let mut meta = serde_json::Map::new();
                 meta.insert(UPLOAD.to_string(), json!(id));
                 attached.push(embedded(
                     link.name.clone(),
-                    held.mime_type.clone(),
-                    held.base64.clone(),
+                    file.mime_type,
+                    file.base64,
                     Some(meta),
                 ));
                 ids.push(id.to_string());
@@ -95,7 +87,7 @@ fn embedded(
 /// The links a person's message shows for `attachments`: an upload this store still holds by its
 /// own link, any other bytes held anew, and a reference by the address it names.
 pub(crate) fn links(
-    uploads: &mut Uploads,
+    uploads: &Uploads,
     session_id: &str,
     attachments: &[MessageAttachment],
 ) -> Vec<v2::ContentBlock> {
@@ -107,7 +99,7 @@ pub(crate) fn links(
                     .meta
                     .as_ref()
                     .and_then(|meta| meta.get(UPLOAD)?.as_str())
-                    .filter(|id| uploads.held(id).is_some());
+                    .filter(|id| uploads.holds(id));
                 let link = match held {
                     Some(id) => {
                         let size = usize::try_from(decoded_size(&embedded.data)).ok()?;

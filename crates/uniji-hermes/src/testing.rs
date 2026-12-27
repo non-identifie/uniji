@@ -140,6 +140,8 @@ struct Shared {
     logins: AtomicU64,
     held: watch::Sender<bool>,
     reads_held: watch::Sender<bool>,
+    row_reads_held: watch::Sender<bool>,
+    row_reads: Mutex<Vec<String>>,
     companion: Mutex<Option<String>>,
     profile_companions: Mutex<HashMap<String, String>>,
     companion_refusal: Mutex<Option<String>>,
@@ -269,6 +271,7 @@ impl FakeHermes {
             version: Mutex::new(Some(crate::version::MINIMUM_VERSION.into())),
             held: watch::channel(false).0,
             reads_held: watch::channel(false).0,
+            row_reads_held: watch::channel(false).0,
             rows: Mutex::default(),
             patches: Mutex::default(),
             conflicts: Mutex::default(),
@@ -574,9 +577,9 @@ impl FakeHermes {
     }
 
     /// A file `GET /api/fs/read-text` answers `binary: true` for.
-    pub fn put_binary(&self, path: &str) {
+    pub fn put_binary(&self, path: &str, bytes: &[u8]) {
         let file = FakeFile {
-            bytes: b"\0PNG".to_vec(),
+            bytes: bytes.to_vec(),
             binary: true,
             size: None,
         };
@@ -630,6 +633,16 @@ impl FakeHermes {
         self.shared.reads_held.send_replace(true);
     }
 
+    /// The session of each `GET /api/sessions/{id}` so far.
+    pub fn row_reads(&self) -> Vec<String> {
+        locked(&self.shared.row_reads).clone()
+    }
+
+    /// Leaves every `GET /api/sessions/{id}` unanswered while `held`.
+    pub fn hold_row_reads(&self, held: bool) {
+        self.shared.row_reads_held.send_replace(held);
+    }
+
     /// Answers the REST reads that [`Self::hold_reads`] withheld.
     pub fn release_reads(&self) {
         self.shared.reads_held.send_replace(false);
@@ -680,7 +693,14 @@ async fn connection(mut stream: TcpStream, shared: Arc<Shared>) {
         ("GET", target)
             if target.starts_with("/api/sessions/") && !target.contains("/messages") =>
         {
-            read_row(&shared, &request, target)
+            let answer = read_row(&shared, &request, target);
+            locked(&shared.row_reads).push(row_id(target).to_string());
+            let _ = shared
+                .row_reads_held
+                .subscribe()
+                .wait_for(|held| !*held)
+                .await;
+            answer
         }
         ("GET", target) if target.starts_with("/api/sessions/") => {
             let answer = messages(&shared, &request);

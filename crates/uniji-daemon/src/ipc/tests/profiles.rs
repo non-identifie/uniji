@@ -97,6 +97,27 @@ async fn the_trusted_profile_is_not_granted_set_mark() {
 }
 
 #[tokio::test]
+async fn the_trusted_profile_is_not_granted_set_parent() {
+    let state = test_state();
+    let mut promoted = None;
+    initialize_as(Profile::Trusted, &mut promoted, &state).await;
+
+    let response = handle_line(
+        &request(
+            2,
+            method::SET_PARENT,
+            json!({"sessionId": "abc", "parent": null}),
+        ),
+        &mut promoted,
+        &state,
+    )
+    .await
+    .expect("answered");
+
+    assert_eq!(error_of(&response).code, error_code::METHOD_NOT_GRANTED);
+}
+
+#[tokio::test]
 async fn the_trusted_profile_is_not_granted_mark_read() {
     let state = test_state();
     let mut promoted = None;

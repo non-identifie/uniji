@@ -16,21 +16,26 @@ use uniji_protocol::prompt::{
 };
 use uniji_protocol::sequence::Seq;
 use uniji_protocol::session::{
-    SessionCommandsChangedNotification, SessionUsage, SessionUsageChangedNotification,
+    OpenSessionResponse, PageResponse, SessionCommandsChangedNotification, SessionUsage,
+    SessionUsageChangedNotification,
 };
 use uniji_protocol::session_options::SessionConfigChangedNotification;
 use uniji_protocol::session_options::SessionConfigOption;
 
 use crate::backend::Emitted;
 use crate::config;
+use crate::questions::Pending;
 use crate::sink::{SessionChange, TranscriptSink};
+use crate::state::bound_status;
 use crate::time::now_ms;
+use crate::{model_config, page, replay};
 
 /// What a translator holds of one session, with `X` for whatever else its backend makes it keep.
 #[derive(Debug, Default)]
 pub struct Transcript<X = ()> {
     entries: Vec<TranscriptEntry>,
-    /// Never lowered by a cut, so a re-read transcript reuses no entry id.
+    /// Cuts never lower it, so no entry id is reused. [`Transcript::restart`] resets it on a
+    /// dated transcript, so a turn read again keeps its numbers.
     last_id: EntryId,
     /// Whether a turn is numbered by when it opened: see [`Transcript::read_from_the_end`].
     dated: bool,
@@ -130,6 +135,61 @@ impl<X> Transcript<X> {
     #[must_use]
     pub fn seq(&self) -> Seq {
         self.seq
+    }
+
+    /// What `_sh.uniji/session/open` answers from this transcript: the newest `limit` entries,
+    /// or all of them, what is `pending`, and whether a turn is `blocked` on one of those.
+    #[must_use]
+    pub fn opened(
+        &self,
+        session_id: String,
+        limit: Option<u32>,
+        pending: Pending,
+        blocked: bool,
+    ) -> OpenSessionResponse {
+        let page = page::newest(&self.entries, limit);
+        OpenSessionResponse {
+            session_id,
+            transcript: page.entries,
+            pending_permissions: pending.permissions,
+            pending_elicitations: pending.elicitations,
+            state: bound_status(blocked, self.running),
+            seq: self.seq,
+            config_options: model_config::present(&self.config_options),
+            available_commands: self.commands.clone(),
+            prompt_suggestions: Vec::new(),
+            cursors: Vec::new(),
+            earlier: page.earlier,
+        }
+    }
+
+    /// What `_sh.uniji/session/page` answers from this transcript.
+    #[must_use]
+    pub fn paged(&self, session_id: String, before: EntryId, limit: u32) -> PageResponse {
+        let page = page::before(&self.entries, before, limit);
+        PageResponse {
+            session_id,
+            transcript: page.entries,
+            earlier: page.earlier,
+            cursors: Vec::new(),
+            seq: self.seq,
+        }
+    }
+
+    /// The state a resume sends before it answers, then the reading: `row_usage` for a
+    /// translator that keeps it beside the session's row, else the one folded here.
+    #[must_use]
+    pub fn current_state(
+        &self,
+        session_id: &str,
+        blocked: bool,
+        row_usage: Option<&SessionUsage>,
+    ) -> Vec<Event> {
+        replay::state(
+            &session_id.to_string(),
+            &bound_status(blocked, self.running),
+            row_usage.or(self.usage.as_ref()),
+        )
     }
 
     /// The upstream frame `seq` was minted from, or the newest one minted below it.

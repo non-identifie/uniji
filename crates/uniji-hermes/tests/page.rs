@@ -9,7 +9,8 @@ use uniji_protocol::envelope::{RpcError, error_code};
 use uniji_protocol::method;
 use uniji_protocol::session::{OpenSessionResponse, PageResponse};
 
-use common::{Client, call, connected, handshaken, session};
+use common::{connected, session};
+use uniji_server::testing::ServedClient;
 
 const MESSAGES: u32 = 1_200;
 const LIMIT: u32 = 200;
@@ -25,10 +26,10 @@ fn long_history() -> Value {
     json!({"session_id": "rt-long", "messages": messages, "running": false, "status": "idle"})
 }
 
-async fn long_session() -> (uniji_hermes::testing::FakeHermes, Client) {
+async fn long_session() -> (uniji_hermes::testing::FakeHermes, ServedClient) {
     let (fake, hub) = connected().await;
     fake.answer_next("session.resume", Ok(long_history()));
-    let client = handshaken(hub).await;
+    let client = ServedClient::greeted(hub).await;
     (fake, client)
 }
 
@@ -40,19 +41,19 @@ fn ids(entries: &[TranscriptEntry]) -> Vec<EntryId> {
     entries.iter().map(|entry| entry.id).collect()
 }
 
-async fn open(client: &mut Client, id: u64, limit: Option<u32>) -> OpenSessionResponse {
+async fn open(client: &mut ServedClient, limit: Option<u32>) -> OpenSessionResponse {
     let mut params = json!({"sessionId": session()});
     if let Some(limit) = limit {
         params["limit"] = json!(limit);
     }
-    result(&call(client, id, method::OPEN_SESSION, params).await)
+    result(&client.call(method::OPEN_SESSION, params).await)
 }
 
 #[tokio::test]
 async fn pages_walk_back_from_the_open_to_the_transcripts_head() {
     let (_fake, mut client) = long_session().await;
 
-    let opened = open(&mut client, 1, Some(LIMIT)).await;
+    let opened = open(&mut client, Some(LIMIT)).await;
     assert_eq!(opened.transcript.len(), LIMIT as usize);
     assert_eq!(
         opened.earlier,
@@ -60,25 +61,22 @@ async fn pages_walk_back_from_the_open_to_the_transcripts_head() {
     );
     let mut read = ids(&opened.transcript);
     let mut earlier = opened.earlier;
-    let mut id = 2;
     while let Some(before) = earlier {
         let page: PageResponse = result(
-            &call(
-                &mut client,
-                id,
-                method::PAGE,
-                json!({"sessionId": session(), "before": before, "limit": LIMIT}),
-            )
-            .await,
+            &client
+                .call(
+                    method::PAGE,
+                    json!({"sessionId": session(), "before": before, "limit": LIMIT}),
+                )
+                .await,
         );
         assert!(page.transcript.len() <= LIMIT as usize);
         assert!(page.seq >= opened.seq);
         read.splice(0..0, ids(&page.transcript));
         earlier = page.earlier;
-        id += 1;
     }
 
-    let whole = open(&mut client, id, None).await;
+    let whole = open(&mut client, None).await;
     assert!(
         whole.transcript.len() >= 1_000,
         "{}",
@@ -92,7 +90,7 @@ async fn pages_walk_back_from_the_open_to_the_transcripts_head() {
 async fn an_open_whose_limit_covers_the_transcript_has_nothing_earlier() {
     let (_fake, mut client) = long_session().await;
 
-    let opened = open(&mut client, 1, Some(MESSAGES * 4)).await;
+    let opened = open(&mut client, Some(MESSAGES * 4)).await;
 
     assert_eq!(opened.earlier, None);
     assert!(opened.transcript.len() >= 1_000);
@@ -102,20 +100,18 @@ async fn an_open_whose_limit_covers_the_transcript_has_nothing_earlier() {
 async fn a_zero_limit_is_refused() {
     let (_fake, mut client) = long_session().await;
 
-    let opened = call(
-        &mut client,
-        1,
-        method::OPEN_SESSION,
-        json!({"sessionId": session(), "limit": 0}),
-    )
-    .await;
-    let paged = call(
-        &mut client,
-        2,
-        method::PAGE,
-        json!({"sessionId": session(), "before": 10, "limit": 0}),
-    )
-    .await;
+    let opened = client
+        .call(
+            method::OPEN_SESSION,
+            json!({"sessionId": session(), "limit": 0}),
+        )
+        .await;
+    let paged = client
+        .call(
+            method::PAGE,
+            json!({"sessionId": session(), "before": 10, "limit": 0}),
+        )
+        .await;
 
     assert_eq!(
         opened["error"]["code"],
@@ -133,15 +129,14 @@ async fn a_zero_limit_is_refused() {
 async fn a_page_of_a_session_hermes_does_not_know_is_unknown() {
     let (fake, hub) = connected().await;
     fake.answer_next("session.resume", Err((4007, "session not found")));
-    let mut client = handshaken(hub).await;
+    let mut client = ServedClient::greeted(hub).await;
 
-    let paged = call(
-        &mut client,
-        1,
-        method::PAGE,
-        json!({"sessionId": "nobody", "before": 10, "limit": 5}),
-    )
-    .await;
+    let paged = client
+        .call(
+            method::PAGE,
+            json!({"sessionId": "nobody", "before": 10, "limit": 5}),
+        )
+        .await;
 
     assert_eq!(
         paged["error"],

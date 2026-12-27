@@ -6,6 +6,7 @@ pub(crate) mod caller;
 pub(crate) mod later;
 mod start;
 mod tail;
+mod turns;
 mod wait;
 
 use std::path::{Path, PathBuf};
@@ -27,7 +28,9 @@ pub use act::{archive, cancel, close, fork, rename, send, show};
 pub use caller::Env;
 pub(crate) use start::{Asked, Preview, initial as starting_options, starting_values};
 pub use start::{StartRequest, first_prompt, start};
+pub(crate) use tail::last_turns;
 pub use tail::tail;
+pub(crate) use turns::Turns;
 pub use wait::{Until, wait};
 
 use crate::document;
@@ -122,7 +125,7 @@ impl Filters {
     }
 }
 
-fn is_archived(row: &SessionInfo) -> bool {
+pub(crate) fn is_archived(row: &SessionInfo) -> bool {
     row.archived == Some(true) || row.uniji.archived_at.is_some()
 }
 
@@ -274,12 +277,6 @@ pub(crate) async fn rows(connection: &mut Connection) -> Result<Vec<SessionInfo>
     Ok(serde_json::from_value::<ListSessionsResponse>(listed)
         .context("reading the daemon's session list")?
         .sessions)
-}
-
-/// A relaying daemon routes a session's request only after a list on this connection names it.
-/// The list omits side chats, so the request, not the list, decides whether a session exists.
-pub(crate) async fn learn_routes(connection: &mut Connection) -> Result<()> {
-    rows(connection).await.map(drop)
 }
 
 /// `session/list` for every session, archived ones included where the server serves archive.

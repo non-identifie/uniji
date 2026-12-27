@@ -124,6 +124,7 @@ fn spawn_new_or_fork(
 ) {
     let (origin, cwd, worktree, title, asked, reply) = match command {
         DaemonCommand::ForkSession {
+            source,
             acp_session_id,
             cwd,
             cut,
@@ -133,9 +134,9 @@ fn spawn_new_or_fork(
             setup,
             side_chat,
             reply,
-            ..
         } => (
             Origin::Fork {
+                source,
                 acp_session_id,
                 cut,
                 seed,
@@ -158,7 +159,7 @@ fn spawn_new_or_fork(
             unattended,
             side_chat,
             source,
-            parent,
+            origin,
             title,
             config,
             system_prompt,
@@ -170,7 +171,7 @@ fn spawn_new_or_fork(
                 scripted,
                 unattended,
                 source,
-                parent,
+                from: origin,
                 config,
             },
             cwd,
@@ -246,7 +247,8 @@ fn spawn_resume(
         } else {
             rebind
         };
-        let result = resume_session(&adapter, generation, cx, state, target, rebind, offers).await;
+        let resumed = resume_session(&adapter, generation, cx, state, target, rebind, offers);
+        let result = Box::pin(resumed).await;
         let _ = reply.send(result.map_err(|err| bind_refusal(&err)));
     });
 }
