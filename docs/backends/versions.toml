@@ -13,12 +13,6 @@ checked = "2026-12-27"
 record = "docs/backends/checks/codex-acp-2.18.0.md"
 run = "https://github.com/non-identifie/uniji/actions/runs/52139682647"
 
-[hermes]
-version = "1.1.1"
-checked = "2026-12-27"
-record = "docs/backends/checks/hermes-1.1.1.md"
-run = "https://github.com/non-identifie/uniji/actions/runs/52139682647"
-
 [hydra]
 version = "0.1.235"
 checked = "2026-12-27"
