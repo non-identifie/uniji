@@ -32,10 +32,10 @@ record = "docs/backends/checks/opencode-2.6.7.md"
 run = "https://github.com/non-identifie/uniji/actions/runs/52139682647"
 
 [paseo]
-version = "0.22.4"
-checked = "2026-12-27"
-record = "docs/backends/checks/paseo-0.22.4.md"
-run = "https://github.com/non-identifie/uniji/actions/runs/52139682647"
+version = "0.23.0"
+checked = "2026-12-28"
+record = "docs/backends/checks/paseo-0.23.0.md"
+run = "https://github.com/non-identifie/uniji/actions/runs/52383609790"
 
 [vscode-ahp]
 version = "1.151.1"
