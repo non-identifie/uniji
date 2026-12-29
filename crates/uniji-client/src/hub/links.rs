@@ -136,8 +136,18 @@ impl RelayedBackend {
 
     /// Moves the link, and answers whether that changed anything.
     pub(super) fn moved(&mut self, link: BackendLink, reason: Option<String>) -> bool {
+        self.set(link, reason, false)
+    }
+
+    /// Lists the server down because it is closed, and answers whether that changed anything.
+    pub(super) fn went_away(&mut self, reason: String) -> bool {
+        self.set(BackendLink::Down, Some(reason), true)
+    }
+
+    fn set(&mut self, link: BackendLink, reason: Option<String>, away: bool) -> bool {
         let was = self.0.clone();
         self.0.link = link;
+        self.0.away = away;
         self.0.reason = reason;
         self.0.since = match link {
             BackendLink::Live => None,

@@ -29,8 +29,14 @@ impl Hub {
     /// A session the host failed to make: the failure is announced on it, and the row made at
     /// once is deleted.
     pub(super) async fn creation_failed(&self, session_id: &str, error: &ErrorInfo) {
+        let provider = session_id
+            .split_once(":/")
+            .map_or("", |(provider, _)| provider);
+        let why = self
+            .signed_out_making(provider, error)
+            .map_or_else(|| error.message.clone(), |refused| refused.message);
         let notice = v2::Notice::new(v2::NoticeSeverity::Error, "The session could not be made")
-            .description(error.message.clone());
+            .description(why);
         let _ = self.events.send((
             Event::SessionNotice(SessionNoticeNotification {
                 session_id: session_id.to_string(),

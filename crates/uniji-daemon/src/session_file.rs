@@ -138,6 +138,10 @@ pub struct SessionHeader {
     /// side chat's, and its forks'. Written only when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherits_through: Option<String>,
+    /// What was said in the turn running when a side chat was asked, as its agent is told it ahead
+    /// of the first prompt. Written only when there is any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unfinished_turn: Option<String>,
     /// An agent's own sub-agent, whose `parent` delegated to it: restored beside the session
     /// list, never into it. Written only when true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1264,6 +1268,7 @@ mod tests {
             parent: None,
             origin: None,
             inherits_through: None,
+            unfinished_turn: None,
             subagent: false,
         }
     }

@@ -109,13 +109,20 @@ for one.
 
 | `sideChat` | Type | Default | Limit | |
 | --- | --- | --- | --- | --- |
-| `messageId` | string | absent: asked about the session up to now | the `messageId` of a message in the source's transcript, a person's or the agent's | The message asked about. The agent holds the source through that message's turn, the turn included |
+| `messageId` | string | absent: asked about the session up to now | the `messageId` of a message in the source's transcript, a person's or the agent's | The message asked about. The agent holds the source through that message's turn, the turn included, one [still running](#side-chats) as text |
 | `selection` | string | absent: nothing is quoted | a blank one reads as absent | The text selected in the source. The server quotes it to the agent ahead of the first prompt |
 
 - No entry of the source is in the side chat's transcript, whichever kind of history
   its agent was given, and a server that restarts still shows none.
 - The `selection` is not in the prompt's entry. It is kept in the side chat's
   [`origin`](./session-state.md#origin), with the `messageId`.
+- **A side chat is taken while a turn runs**, asked about now or about a message of that
+  turn, and it neither steers, queues nor stops anything in the source. A server whose agent
+  cannot fork an unfinished turn MUST fork after the last finished one, and send the agent the
+  running turn so far as text ahead of the first prompt, before a `selection`. It MAY cut that
+  text to its end. The text is in no entry of the side chat's transcript. With no finished turn
+  to fork after, the side chat is a new session that runs where the source does with its
+  options, its model among them, and is sent the same text.
 - A side chat starts in the agent's lowest-risk mode, a read-only one where it offers
   one, rather than in its source's, since the two share a directory. The request's
   `configOptions` are set after, so one that names a mode wins. A server MUST NOT send
@@ -127,8 +134,8 @@ for one.
   with `INVALID_PARAMS` (-32602), reason `forkUnsupported`.
 - `sideChat` beside `sh.uniji/sessionFork`'s own `messageId` or a `cursorId`, which
   name a prompt to cut before, is refused with `INVALID_PARAMS` (-32602).
-- A `sideChat.messageId` that names no message in the source, or whose turn the agent
-  cannot cut after, is refused as `noForkPoint`.
+- A `sideChat.messageId` that names no message in the source, or a side chat to be cut after
+  a finished turn the agent cannot cut after, is refused as `noForkPoint`.
 
 ### History kinds
 

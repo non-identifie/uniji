@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/uniji-protocol", "crates/uniji-config", "crates/uniji-server", "crates/uniji-usage", "crates/uniji-hydra-acp", "crates/uniji-ahp", "crates/uniji-paseo", "crates/uniji-hermes", "crates/uniji-opencode", "crates/uniji-translator", "crates/uniji-client", "crates/uniji-adapter-host", "crates/uniji-daemon", "crates/uniji-tui", "crates/uniji-cli", "crates/uniji", "crates/uniji-probe"]
+members = ["crates/uniji-protocol", "crates/uniji-config", "crates/uniji-server", "crates/uniji-usage", "crates/uniji-hydra-acp", "crates/uniji-ahp", "crates/uniji-paseo", "crates/uniji-hermes", "crates/uniji-opencode", "crates/uniji-orca", "crates/uniji-translator", "crates/uniji-client", "crates/uniji-adapter-host", "crates/uniji-daemon", "crates/uniji-plugins", "crates/uniji-github", "crates/uniji-tui", "crates/uniji-cli", "crates/uniji", "crates/uniji-probe"]
 
 [workspace.package]
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
@@ -17,12 +17,15 @@ uniji-hydra-acp = { path = "crates/uniji-hydra-acp", version = "0.1.0" }
 uniji-paseo = { path = "crates/uniji-paseo", version = "0.1.0" }
 uniji-hermes = { path = "crates/uniji-hermes", version = "0.1.0" }
 uniji-opencode = { path = "crates/uniji-opencode", version = "0.1.0" }
+uniji-orca = { path = "crates/uniji-orca", version = "0.1.0" }
 uniji-ahp = { path = "crates/uniji-ahp", version = "0.1.0" }
 uniji-client = { path = "crates/uniji-client", version = "0.1.0" }
 uniji-adapter-host = { path = "crates/uniji-adapter-host", version = "0.1.0" }
 uniji-daemon = { path = "crates/uniji-daemon", version = "0.1.0" }
 uniji-tui = { path = "crates/uniji-tui", version = "0.1.0" }
+uniji-plugins = { path = "crates/uniji-plugins", version = "0.1.0" }
 uniji-cli = { path = "crates/uniji-cli", version = "0.1.0" }
+uniji-probe = { path = "crates/uniji-probe", version = "0.1.0" }
 # Exact while ACP v2 is a draft.
 agent-client-protocol = "=5.10.0"
 # Exact while ACP v2 is a draft.

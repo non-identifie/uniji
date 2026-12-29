@@ -995,12 +995,17 @@ hook, declares
 `checking: true` says the session is not archived yet: its agent is checking first, or the
 archive waits for the running turn to end.
 
-- **`deny`** refuses the archive with `INVALID_PARAMS`, reason `archiveHeld`, `detail` the
-  guard's reason and `hook` its command. Nothing changed. A client shows `detail` and
-  offers to retry with `force`.
-- **`continue`** sends the guard's `reason` to the session's agent as a turn, framed as the
-  person's archive waiting on a check, and answers `checking: true`: the session is not
-  archived, and the agent archives it once it has checked. While the session's
+A server MUST run every guard, whatever the others answered, and give one answer for all of them:
+
+- **`deny`** from any guard refuses the archive with `INVALID_PARAMS`, reason `archiveHeld`, `detail`
+  the guard's reason and `hook` its command. When several guards object, `detail` lists each
+  objection with its hook, in the guards' order and a blank line between, the `reason` of one that
+  answered `continue` included, and `hook` is the first that refused. Nothing changed. A client
+  shows the whole `detail` and offers to retry with `force`.
+- **`continue`**, when none denied, sends the guard's `reason`, or those of several in their order,
+  to the session's agent as one turn, framed as the person's archive waiting on a check, and
+  answers `checking: true`: the session is not archived, and the agent archives it once it has
+  checked. While the session's
   [`pendingArchive`](./session-state.md#pending-archive) is `checking` or `armed`, a repeated
   request answers the same, and MUST NOT send a second turn or disarm the session.
 - **`force: true`** skips every guard. It never skips what removing the session's
@@ -1016,10 +1021,10 @@ The row says which of the two it is, as its
 [`pendingArchive`](./session-state.md#pending-archive), on a server that declares
 `sh.uniji/pendingArchive`.
 
-The guard is run once, when the archive is requested, and not again when an armed archive
+The guards are run once, when the archive is requested, and not again when an armed archive
 fires.
-The guards run before `session/archive` is answered, one after another, so a client gives
-that request a deadline over the time they can take rather than its usual one.
+They run before `session/archive` is answered, side by side, so a client gives that request a
+deadline over the time the slowest can take rather than its usual one.
 
 > **Departure.** `force` and `checking` are Uniji's own
 > ([departures.md](./departures.md#d4)).

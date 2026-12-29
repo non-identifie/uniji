@@ -3250,7 +3250,7 @@ mod tests {
     fn notice_reporting_on(origin: &str) -> Value {
         json!({"type":"tool_call","callId":"task_notification_b7x2k9q1m",
         "name":"task_notification",
-        "detail":{"type":"plain_text","label":"Run the full UnijiModel suite with the fix","icon":"wrench"},
+        "detail":{"type":"plain_text","label":"Run the full model suite with the fix","icon":"wrench"},
         "metadata":{"synthetic":true,"source":"claude_task_notification","taskId":"b7x2k9q1m",
             "toolUseId":origin,"status":"completed"},
         "status":"completed","error":null})
@@ -3260,7 +3260,7 @@ mod tests {
     fn a_notice_names_the_call_it_reports_on() {
         let mut transcript = Transcript::new("a".into(), None).with_provider("claude");
         let suite = json!({"type":"tool_call","callId":SUITE_CALL,"name":"Bash",
-            "detail":{"type":"shell","command":"swift test --package-path apple/UnijiModel"},
+            "detail":{"type":"shell","command":"swift test --package-path apple/Model"},
             "status":"completed","error":null});
         transcript.apply(&item(suite), Some("t1"), 1);
         transcript.apply(&item(notice_reporting_on(SUITE_CALL)), Some("t1"), 2);

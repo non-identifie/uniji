@@ -1420,7 +1420,7 @@ fn assert_footer(frame: &Frame, footer: &str) {
 }
 
 /// The transcript the wire's `entries` decode to.
-fn transcript(entries: &[Value]) -> Transcript {
+pub(crate) fn transcript(entries: &[Value]) -> Transcript {
     entries
         .iter()
         .map(|sent| serde_json::from_value::<TranscriptEntry>(sent.clone()).expect("decodes"))
@@ -1445,6 +1445,7 @@ fn down(backend: &str, reason: Option<&str>, reconnecting: bool) -> Down {
         reason: reason.map(str::to_string),
         reconnecting,
         restarting: false,
+        away: false,
     }
 }
 
@@ -1470,7 +1471,7 @@ fn entry(id: u64, turn: u64, body: &Value) -> Value {
     json!({"id": id, "turn": turn, "recordedAt": 0, "updatedAt": 0, "body": body})
 }
 
-fn message(id: u64, turn: u64, kind: &str, text: &str) -> Value {
+pub(crate) fn message(id: u64, turn: u64, kind: &str, text: &str) -> Value {
     entry(
         id,
         turn,
@@ -1481,7 +1482,7 @@ fn message(id: u64, turn: u64, kind: &str, text: &str) -> Value {
     )
 }
 
-fn turn_end(id: u64, turn: u64, reason: &str) -> Value {
+pub(crate) fn turn_end(id: u64, turn: u64, reason: &str) -> Value {
     entry(
         id,
         turn,

@@ -3,8 +3,8 @@
 use agent_client_protocol::v1::schema as v1;
 use tokio::sync::broadcast;
 use uniji_protocol::elicitation::{
-    CreateElicitationResponse, ElicitationAction, ElicitationRequestedNotification,
-    ElicitationResolvedNotification,
+    CreateElicitationResponse, ElicitationAction, ElicitationPropertySchema,
+    ElicitationRequestedNotification, ElicitationResolvedNotification,
 };
 use uniji_protocol::entry::{ElicitationBody, EntryId};
 use uniji_protocol::entry::{EntryBody, TranscriptEntry};
@@ -150,6 +150,21 @@ pub(crate) async fn decide<S: TranscriptSink>(
     if let Some((entry_id, body)) = held {
         sink.update(entry_id, body).await;
     }
+}
+
+/// Whether codex marked `property` as holding a secret, in its `_meta`. Such an answer reaches the
+/// agent alone: it is recorded nowhere, and a client keeps it off the screen.
+#[must_use]
+pub fn is_secret(property: &ElicitationPropertySchema) -> bool {
+    let meta = match property {
+        ElicitationPropertySchema::String(string) => string.meta.as_ref(),
+        ElicitationPropertySchema::Number(number) => number.meta.as_ref(),
+        ElicitationPropertySchema::Integer(integer) => integer.meta.as_ref(),
+        ElicitationPropertySchema::Boolean(boolean) => boolean.meta.as_ref(),
+        ElicitationPropertySchema::Array(multi) => multi.meta.as_ref(),
+        _ => None,
+    };
+    meta.and_then(|meta| meta.get("codex")?.get("isSecret")?.as_bool()) == Some(true)
 }
 
 #[cfg(test)]

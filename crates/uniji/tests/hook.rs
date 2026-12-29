@@ -97,9 +97,13 @@ impl Home {
     }
 
     fn start_daemon(&mut self) {
-        let daemon = self
-            .command(env!("CARGO_BIN_EXE_uniji"))
-            .arg("daemon")
+        let mut daemon = self.command(env!("CARGO_BIN_EXE_uniji"));
+        daemon.arg("daemon");
+        self.start(daemon);
+    }
+
+    fn start(&mut self, mut daemon: Command) {
+        let daemon = daemon
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -228,6 +232,56 @@ fn fake_daemon(
         writeln!(stream, "{answer}").expect("answers");
         then(&mut lines, &mut stream);
     });
+}
+
+#[test]
+fn the_hook_greets_the_daemon_as_a_connection_no_relayed_server_is_dialled_for() {
+    let home = Home::installed(&hook("PreToolUse", LOG, ""));
+    let (greeted, greeting) = channel();
+    std::fs::create_dir_all(home.socket().parent().unwrap()).expect("creates");
+    let listener = UnixListener::bind(home.socket()).expect("binds");
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accepts");
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).expect("reads");
+        greeted
+            .send(serde_json::from_str::<Value>(&line).expect("JSON"))
+            .expect("the test waits");
+    });
+
+    home.before();
+
+    let greeting = greeting.recv_timeout(SOON).expect("the hook greets");
+    assert_eq!(
+        greeting["params"]["_meta"]["sh.uniji/initialize"]["profile"],
+        "trusted"
+    );
+}
+
+#[test]
+fn a_daemon_started_with_few_open_files_allowed_raises_its_limit() {
+    let mut home = Home::installed(&hook("PreToolUse", "ulimit -n > ~/limit", ""));
+    let mut daemon = home.command("/bin/sh");
+    daemon.args([
+        "-c",
+        "ulimit -Sn 256; exec \"$0\" daemon",
+        env!("CARGO_BIN_EXE_uniji"),
+    ]);
+    home.start(daemon);
+
+    home.fire("PreToolUse", &shell_call().to_string());
+
+    let limit = std::fs::read_to_string(home.path("limit")).expect("the hook ran");
+    let hard = home
+        .command("/bin/sh")
+        .args(["-c", "ulimit -Hn"])
+        .output()
+        .expect("runs");
+    let hard = String::from_utf8_lossy(&hard.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(u64::MAX);
+    assert_eq!(limit.trim(), hard.min(10_240).to_string());
 }
 
 #[test]

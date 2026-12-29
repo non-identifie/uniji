@@ -256,6 +256,7 @@ pub(crate) async fn spawn(
             parent: Some(parent.to_string()),
             origin: None,
             inherits_through: None,
+            unfinished_turn: None,
             subagent: true,
         },
     )

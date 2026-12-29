@@ -1,6 +1,7 @@
 //! An in-memory AHP host for the crate's tests.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ahp::{Transport, TransportError, TransportMessage};
@@ -10,6 +11,7 @@ use ahp_types::messages::{
 };
 use futures::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, mpsc};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -86,7 +88,7 @@ pub struct FakeHost {
     initialize: Initialize,
     session_pages: Arc<Mutex<Vec<Vec<Value>>>>,
     snapshots: Arc<Mutex<Vec<(String, Value)>>>,
-    reconnect: Option<Value>,
+    reconnect: Option<Result<Value, (i32, String)>>,
     after_subscribe: Vec<(String, Value)>,
     /// Notifications sent ahead of each `listSessions` answer, by method.
     before_list: Vec<(String, Value)>,
@@ -96,6 +98,7 @@ pub struct FakeHost {
     refusing_upgrades: Arc<AtomicBool>,
     refusing_logins: Arc<AtomicBool>,
     agents: Value,
+    root_config: Value,
     /// The one token `authenticate` accepts; any is accepted when unset.
     accepted_token: Option<String>,
     authentication: Authentication,
@@ -119,6 +122,8 @@ pub struct FakeHost {
     older: Vec<(String, String, Value)>,
     /// The `fromSeq` every `subscribe` snapshot carries.
     snapshot_seq: u64,
+    /// The code and message `createSession` is refused with.
+    session_refusal: Option<(i32, String)>,
     /// The code and message `createChat` is refused with.
     chat_refusal: Option<(i32, String)>,
     /// Whether a chat `createChat` makes is left with no snapshot, so subscribing to it fails.
@@ -153,6 +158,7 @@ impl FakeHost {
             refusing_upgrades: Arc::default(),
             refusing_logins: Arc::default(),
             agents: Value::Null,
+            root_config: json!({}),
             accepted_token: None,
             authentication: Authentication::Answering,
             default_directory: Value::Null,
@@ -161,6 +167,7 @@ impl FakeHost {
             failing_reads: Arc::default(),
             older: Vec::new(),
             snapshot_seq: 0,
+            session_refusal: None,
             chat_refusal: None,
             unservable_chats: false,
             forgetting_sessions: false,
@@ -171,6 +178,13 @@ impl FakeHost {
             client_id: Arc::default(),
             echo_seq: Arc::new(std::sync::atomic::AtomicU64::new(500)),
         }
+    }
+
+    /// `createSession` is refused with `code` and `message`.
+    #[must_use]
+    pub fn refusing_sessions(mut self, code: i32, message: &str) -> Self {
+        self.session_refusal = Some((code, message.to_string()));
+        self
     }
 
     /// `createChat` is refused with `code` and `message`.
@@ -262,6 +276,13 @@ impl FakeHost {
     #[must_use]
     pub fn with_agents(mut self, agents: Value) -> Self {
         self.agents = agents;
+        self
+    }
+
+    /// The root snapshot [`Self::with_agents`] offers holds these config values.
+    #[must_use]
+    pub fn with_root_config(mut self, values: Value) -> Self {
+        self.root_config = values;
         self
     }
 
@@ -369,7 +390,14 @@ impl FakeHost {
     /// `reconnect` answers `result`.
     #[must_use]
     pub fn with_reconnect(mut self, result: Value) -> Self {
-        self.reconnect = Some(result);
+        self.reconnect = Some(Ok(result));
+        self
+    }
+
+    /// `reconnect` is refused with `code` and `message`, as by a host started since.
+    #[must_use]
+    pub fn with_reconnect_refused(mut self, code: i32, message: &str) -> Self {
+        self.reconnect = Some(Err((code, message.to_string())));
         self
     }
 
@@ -454,29 +482,64 @@ impl FakeHost {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("ws://{}", listener.local_addr()?);
         let host = self.clone();
-        let wanted = format!("tkn={token}");
+        let token = token.to_string();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let host = host.clone();
-                let wanted = wanted.clone();
-                tokio::spawn(async move {
-                    let admit = |request: &Request, response: Response| {
-                        let query = request.uri().query().unwrap_or_default();
-                        if query.split('&').any(|pair| pair == wanted) {
-                            Ok(response)
-                        } else {
-                            let mut refused = ErrorResponse::new(None);
-                            *refused.status_mut() = StatusCode::UNAUTHORIZED;
-                            Err(refused)
-                        }
-                    };
-                    if let Ok(socket) = tokio_tungstenite::accept_hdr_async(stream, admit).await {
-                        bridge(socket, host.transport()).await;
-                    }
-                });
+                tokio::spawn(host.clone().upgraded(stream, token.clone()));
             }
         });
         Ok(url)
+    }
+
+    async fn upgraded<S: AsyncRead + AsyncWrite + Unpin>(self, stream: S, token: String) {
+        let wanted = format!("tkn={token}");
+        let admit = |request: &Request, response: Response| {
+            let query = request.uri().query().unwrap_or_default();
+            if query.split('&').any(|pair| pair == wanted) {
+                Ok(response)
+            } else {
+                let mut refused = ErrorResponse::new(None);
+                *refused.status_mut() = StatusCode::UNAUTHORIZED;
+                Err(refused)
+            }
+        };
+        if let Ok(socket) = tokio_tungstenite::accept_hdr_async(stream, admit).await {
+            bridge(socket, self.transport()).await;
+        }
+    }
+
+    /// Runs the host as a VS Code window opened on `user_data` does: on a socket of its own,
+    /// published in the registry there with `token`.
+    ///
+    /// # Errors
+    ///
+    /// When the socket cannot be bound or the entry written.
+    pub fn open_vscode(&self, user_data: &Path, token: &str) -> std::io::Result<VsCodeWindow> {
+        static OPENED: AtomicU64 = AtomicU64::new(0);
+        let instance = format!("window-{}", OPENED.fetch_add(1, Ordering::Relaxed));
+        let socket = user_data.join(format!("{instance}.sock"));
+        let listener = tokio::net::UnixListener::bind(&socket)?;
+        let entries = user_data.join("agent-host/local-endpoint/entries");
+        std::fs::create_dir_all(&entries)?;
+        let entry = entries.join(format!("{instance}.json"));
+        let published = json!({
+            "schemaVersion": 2, "type": "editor", "pid": std::process::id(),
+            "instanceId": instance, "protocolVersion": "1.1.0", "connectionToken": token,
+            "endpoint": { "type": "socket", "path": socket }, "quality": "stable",
+        });
+        std::fs::write(&entry, published.to_string())?;
+        let host = self.clone();
+        let token = token.to_string();
+        let serving = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(host.clone().upgraded(stream, token.clone()));
+            }
+        });
+        Ok(VsCodeWindow {
+            host: self.clone(),
+            serving: serving.abort_handle(),
+            left: [socket, entry],
+        })
     }
 
     /// The client's half of a new connection, served until the client drops it.
@@ -590,7 +653,10 @@ impl FakeHost {
                 }
                 _ => success(id, json!({})),
             }),
-            "createSession" => Some(self.created(id, &params)),
+            "createSession" => Some(match &self.session_refusal {
+                Some((code, message)) => failure(id, *code, message),
+                None => self.created(id, &params),
+            }),
             "createChat" => Some(self.chat_created(id, &params)),
             "resolveSessionConfig" => Some(success(id, self.resolved_config.clone())),
             "disposeSession" if self.forgetting_sessions => {
@@ -604,7 +670,10 @@ impl FakeHost {
             }
             "resourceList" => Some(self.listed(id, params["uri"].as_str().unwrap_or_default())),
             "resourceRead" => Some(self.read(id, params["uri"].as_str().unwrap_or_default())),
-            "reconnect" => self.reconnect.clone().map(|result| success(id, result)),
+            "reconnect" => self.reconnect.as_ref().map(|answer| match answer {
+                Ok(result) => success(id, result.clone()),
+                Err((code, message)) => failure(id, *code, message),
+            }),
             _ => None,
         }
     }
@@ -847,7 +916,10 @@ impl FakeHost {
         let snapshots = if self.agents.is_null() {
             json!([])
         } else {
-            json!([{ "resource": "ahp-root://", "state": { "agents": self.agents }, "fromSeq": 0 }])
+            json!([{ "resource": "ahp-root://", "fromSeq": 0, "state": {
+                "agents": self.agents,
+                "config": { "schema": { "type": "object", "properties": {} }, "values": self.root_config },
+            } }])
         };
         match &self.initialize {
             Initialize::Speaking(version) => success(
@@ -935,8 +1007,30 @@ async fn redialing_with(
     .await
 }
 
+/// A stand-in for an open VS Code window, whose host goes when it closes. The registry stays.
+#[derive(Debug)]
+pub struct VsCodeWindow {
+    host: FakeHost,
+    serving: tokio::task::AbortHandle,
+    left: [PathBuf; 2],
+}
+
+impl VsCodeWindow {
+    /// Closes the window, dropping the connection its host has open.
+    pub fn close(self) {
+        self.serving.abort();
+        for path in &self.left {
+            let _ = std::fs::remove_file(path);
+        }
+        self.host.drop_connection();
+    }
+}
+
 /// Carries `client` over `socket` until either end closes.
-async fn bridge(socket: WebSocketStream<tokio::net::TcpStream>, client: MemTransport) {
+async fn bridge<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: WebSocketStream<S>,
+    client: MemTransport,
+) {
     let (mut to_socket, mut from_socket) = socket.split();
     let MemTransport { tx, mut rx } = client;
     let inbound = async move {

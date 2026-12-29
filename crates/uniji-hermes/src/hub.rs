@@ -1,6 +1,7 @@
 //! The translator's state and verbs: Hermes' sessions as Uniji protocol sessions,
 //! over one gateway connection to the dashboard.
 
+mod archive;
 mod config;
 mod departed;
 mod files;
@@ -159,6 +160,13 @@ fn connection_closed() -> RpcError {
 struct DashboardRows {
     rows: HashMap<String, Value>,
     unread: Vec<Option<String>>,
+}
+
+/// Which of a profile's rows the dashboard is asked for.
+#[derive(Clone, Copy)]
+enum Filed {
+    Listed,
+    Archived,
 }
 
 /// A session resumed on the gateway. `runtime` is the id every later call
@@ -544,6 +552,8 @@ pub struct Hub {
     described_models: bots::DescribedModels,
     /// Sessions created here that `session.list` omits until their first prompt writes a row.
     drafts: StdMutex<HashMap<String, Value>>,
+    /// The rows last read as archived, by id, kept out of `list`: they name their profile.
+    archived: StdMutex<HashMap<String, Value>>,
     asks: Asks<Asking, v2::RequestPermissionOutcome>,
     questions: Asks<Questioning, CreateElicitationResponse>,
     /// Events for a runtime not yet registered: they beat the resume reply to the pump.
@@ -1265,6 +1275,7 @@ impl Hub {
             avatar_stamps: StdMutex::new(HashMap::new()),
             described_models: bots::DescribedModels::default(),
             drafts: StdMutex::new(HashMap::new()),
+            archived: StdMutex::new(HashMap::new()),
             asks: Asks::default(),
             questions: Asks::default(),
             unplaced: StdMutex::new(VecDeque::new()),
@@ -1381,7 +1392,8 @@ impl Hub {
         self.listing(params).await.map(|(listed, _)| listed)
     }
 
-    /// The `session/list` answer, and why it is partial: a profile or the bots' roster unread.
+    /// The `session/list` answer, and why it is partial: a profile, its archive or the bots' roster
+    /// unread.
     async fn listing(
         &self,
         params: ListSessionsRequest,
@@ -1440,6 +1452,18 @@ impl Hub {
             }
             rows
         };
+        let mut rows: HashMap<String, Value> = rows.into_iter().collect();
+        locked(&self.archived).retain(|id, _| !rows.contains_key(id));
+        let mut archive_unread = None;
+        if archive::asked_for(params.archived.as_ref()) {
+            let read = self.read_archive().await;
+            archive_unread = read.unread;
+            for (id, row) in read.rows {
+                if !rows.get(&id).is_some_and(bots::is_bot) {
+                    rows.insert(id, row);
+                }
+            }
+        }
         let mut sessions = Vec::new();
         let admits = params.admits();
         for (id, row) in &rows {
@@ -1447,7 +1471,7 @@ impl Hub {
             sessions.extend(list::summary(row, standing).filter(|row| admits(row)));
         }
         uniji_server::most_recent_first(&mut sessions);
-        let left_out = left_out.or(unread);
+        let left_out = left_out.or(unread).or(archive_unread);
         let result = ListSessionsResponse::new(sessions, seq).with_partial(left_out.is_some());
         let result = serde_json::to_value(result)
             .map_err(|error| RpcError::internal_error(error.to_string()))?;
@@ -1461,13 +1485,12 @@ impl Hub {
     ///
     /// The request's refusal, as an [`RpcError`].
     pub async fn known_session(&self, id: &str) -> Result<(), RpcError> {
-        let lists = || self.list.lock().contains_key(id) || locked(&self.drafts).contains_key(id);
-        if lists() {
+        if self.lists(id) {
             return Ok(());
         }
         let (_, left_out) = self.listing(ListSessionsRequest::default()).await?;
         match left_out {
-            _ if lists() => Ok(()),
+            _ if self.lists(id) || self.find_archived(id).await.is_some() => Ok(()),
             Some(error) => Err(gateway_failure(&error)),
             None => Err(RpcError::unknown_session(id)),
         }
@@ -1536,6 +1559,7 @@ impl Hub {
     pub async fn prompt(&self, params: PromptRequest, withdrawal: Withdrawal) -> Reply {
         uniji_protocol::prompt::check_prompt(&params.prompt, &list::prompt_capabilities())?;
         let files = self.files(&params.session_id.0, &params.prompt)?;
+        self.leave_archive(&params.session_id.0).await?;
         self.prompt_with(params, files, withdrawal).await
     }
 
@@ -2489,11 +2513,10 @@ impl Hub {
     pub async fn resume(&self, params: ResumeSessionRequest) -> Reply {
         let id = params.session_id;
         let bot = self.list.lock().get(id.as_str()).is_some_and(bots::is_bot);
-        if !bot && !self.sessions.lock().await.contains_key(id.as_str()) {
+        let held = self.sessions.lock().await.contains_key(id.as_str());
+        if !bot && (!held || locked(&self.archived).contains_key(id.as_str())) {
             let _ = self.list_sessions(ListSessionsRequest::default()).await;
-            let listed = self.list.lock().contains_key(id.as_str())
-                || locked(&self.drafts).contains_key(id.as_str());
-            if !listed {
+            if !self.lists(&id) {
                 self.unarchive(UnarchiveSessionRequest::new(id.clone()))
                     .await?;
             }
@@ -2527,12 +2550,12 @@ impl Hub {
             .await
             .map_err(|error| refusal(&id.0, error))?;
         let _ = self.list_sessions(ListSessionsRequest::default()).await;
+        locked(&self.archived).remove(&*id.0);
         self.changed(&id.0).await;
         Ok(json!({}))
     }
 
-    /// An archived row is listed by no profile, so one whose profile is not held is looked for
-    /// in each profile's store in turn.
+    /// A session whose profile is not known is looked for in each profile's store in turn.
     async fn unarchive_stored(&self, gateway: &Gateway, id: &str) -> Result<Value, GatewayError> {
         let unarchive = json!({"session_id": id, "archived": false});
         let mut answered = Self::set_archived(gateway, self.scoped(id, unarchive.clone())).await;
@@ -2564,6 +2587,9 @@ impl Hub {
         let id = params.session_id;
         let gateway = self.gateway().await?;
         let held = self.sessions.lock().await.get(&*id.0).cloned();
+        if held.is_none() {
+            self.look_up(&id.0).await;
+        }
         if let Some(live) = &held {
             self.release(&gateway, &id.0, live).await;
             if live.relayed() {
@@ -2613,6 +2639,7 @@ impl Hub {
     /// Forgets a session Hermes deleted, or no longer had, telling clients that listed it.
     fn forget_deleted(&self, id: &str, deleted: bool) {
         locked(&self.drafts).remove(id);
+        locked(&self.archived).remove(id);
         self.uploads.forget_session(id);
         let mut listed = self.list.lock();
         if listed.remove(id).is_some() || deleted {
@@ -2866,9 +2893,7 @@ impl Hub {
             held.touch();
             return Ok(Arc::clone(held));
         }
-        if !self.list.lock().contains_key(id) && !locked(&self.drafts).contains_key(id) {
-            let _ = self.list_sessions(ListSessionsRequest::default()).await;
-        }
+        self.look_up(id).await;
         let profile = self.profile_of(id);
         let Newest {
             resumed,
@@ -3720,7 +3745,7 @@ impl Hub {
         let mut stored = DashboardRows::default();
         for profile in self.roster() {
             if !self
-                .dashboard_rows_of(profile.param(), &mut stored.rows)
+                .dashboard_rows_of(profile.param(), Filed::Listed, &mut stored.rows)
                 .await
             {
                 stored.unread.push(profile.param().map(ToString::to_string));
@@ -3733,12 +3758,17 @@ impl Hub {
     async fn dashboard_rows_of(
         &self,
         profile: Option<&str>,
+        filed: Filed,
         rows: &mut HashMap<String, Value>,
     ) -> bool {
         let scope = profile_scope(profile);
-        for offset in (0..LISTED).step_by(DASHBOARD_PAGE) {
+        let (archived, up_to) = match filed {
+            Filed::Listed => ("", LISTED),
+            Filed::Archived => ("&archived=only", usize::MAX),
+        };
+        for offset in (0..up_to).step_by(DASHBOARD_PAGE) {
             let path = format!(
-                "/api/sessions?limit={DASHBOARD_PAGE}&offset={offset}&order=recent&min_messages=1&exclude_sources=cron{scope}"
+                "/api/sessions?limit={DASHBOARD_PAGE}&offset={offset}&order=recent&min_messages=1&exclude_sources=cron{archived}{scope}"
             );
             let Some(page) = self.dashboard_get(&path).await else {
                 return false;
@@ -3748,6 +3778,7 @@ impl Hub {
                 return false;
             };
             let count = read.len();
+            let known = rows.len();
             for mut row in read {
                 if let Some(name) = profile {
                     row[profiles::ROW_KEY] = json!(name);
@@ -3756,7 +3787,8 @@ impl Hub {
                     rows.insert(id.to_string(), row);
                 }
             }
-            if count < DASHBOARD_PAGE {
+            // Every page repeats the profile's pins, so a page past the end may still be full.
+            if count < DASHBOARD_PAGE || rows.len() == known {
                 break;
             }
         }
@@ -3966,17 +3998,26 @@ impl Hub {
     /// A bot's chat is resumed under its own `source` and drop
     fn resume_params(&self, id: &str) -> Value {
         let mut params = self.scoped(id, json!({"session_id": id}));
-        if let Some(row) = self.list.lock().get(id).filter(|row| bots::is_bot(row)) {
+        let bot = self
+            .list
+            .lock()
+            .get(id)
+            .filter(|row| bots::is_bot(row))
+            .cloned();
+        if let Some(row) = bot.or_else(|| locked(&self.archived).get(id).cloned()) {
             params["source"] = row["source"].clone();
         }
         params
     }
 
+    fn lists(&self, id: &str) -> bool {
+        self.list.lock().contains_key(id) || locked(&self.drafts).contains_key(id)
+    }
+
     fn profile_of(&self, id: &str) -> Option<String> {
-        self.list
-            .lock()
-            .get(id)
-            .and_then(|row| profiles::row_profile(row).map(ToString::to_string))
+        let listed = self.list.lock().get(id).cloned();
+        let row = listed.or_else(|| locked(&self.archived).get(id).cloned())?;
+        profiles::row_profile(&row).map(ToString::to_string)
     }
 
     /// A call naming a stored id is answered from its profile's store
@@ -4138,11 +4179,13 @@ impl Hub {
 
     /// Whether this is a bot's chat, listing once when the row is not known yet.
     async fn refuse_on_bot(&self, id: &str, action: &str) -> Result<(), RpcError> {
-        if !self.list.lock().contains_key(id) {
+        let archived = locked(&self.archived).get(id).cloned();
+        if archived.is_none() && !self.list.lock().contains_key(id) {
             let _ = self.list_sessions(ListSessionsRequest::default()).await;
         }
         let cached = self.list.lock().get(id).cloned();
         let is_bot = match cached {
+            None if archived.is_some() => archived.as_ref().is_some_and(bots::is_canonical),
             Some(row) => bots::is_bot(&row),
             None => self
                 .dashboard_get(&row_path(id, None))

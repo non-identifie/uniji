@@ -1,0 +1,96 @@
+{
+  "meta_keys": [
+    {
+      "at": "_meta",
+      "name": "sh.uniji/items",
+      "on": [
+        "../../uniji-protocol/schema/schema.json#/$defs/SessionInfo"
+      ],
+      "value": {
+        "$ref": "#/$defs/SessionItems"
+      }
+    },
+    {
+      "at": "capabilities._meta",
+      "name": "sh.uniji/plugins",
+      "on": [
+        "../../uniji-protocol/schema/acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "maxProperties": 0,
+        "type": "object"
+      }
+    },
+    {
+      "at": "capabilities._meta",
+      "name": "sh.uniji/pushInstall",
+      "on": [
+        "../../uniji-protocol/schema/acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "$ref": "#/$defs/PushInstallCapability"
+      }
+    }
+  ],
+  "methods": {
+    "_sh.uniji/push/install": {
+      "params": "#/$defs/PushInstallRequest",
+      "result": "#/$defs/PushInstallResponse"
+    },
+    "control_invoked": {
+      "params": "#/$defs/ControlInvokedRequest",
+      "result": "#/$defs/ControlInvokedResponse"
+    },
+    "hook_event": {
+      "params": "#/$defs/HookEventRequest",
+      "result": "#/$defs/HookEventResponse"
+    },
+    "invoke_command": {
+      "params": "#/$defs/InvokeCommandRequest",
+      "result": "#/$defs/InvokeCommandResponse"
+    },
+    "invoke_control": {
+      "params": "#/$defs/InvokeControlRequest",
+      "result": "#/$defs/InvokeControlResponse"
+    },
+    "list_commands": {
+      "params": null,
+      "result": "#/$defs/ListCommandsResponse"
+    },
+    "list_plugins": {
+      "params": null,
+      "result": "#/$defs/ListPluginsResponse"
+    },
+    "publish_items": {
+      "params": "#/$defs/PublishItemsRequest",
+      "result": "#/$defs/PublishItemsResponse"
+    },
+    "register_commands": {
+      "params": "#/$defs/RegisterCommandsRequest",
+      "result": "#/$defs/RegisterCommandsResponse"
+    },
+    "register_hooks": {
+      "params": "#/$defs/RegisterHooksRequest",
+      "result": "#/$defs/RegisterHooksResponse"
+    },
+    "request_attention": {
+      "params": "#/$defs/RequestAttentionRequest",
+      "result": "#/$defs/RequestAttentionResponse"
+    },
+    "subscribe_hooks": {
+      "params": "#/$defs/SubscribeHooksRequest",
+      "result": "#/$defs/SubscribeHooksResponse"
+    }
+  },
+  "notifications": {
+    "command_invoked": {
+      "params": "#/$defs/CommandInvokedNotification"
+    },
+    "commands_changed": {
+      "params": "#/$defs/CommandsChangedNotification"
+    },
+    "hook_event": {
+      "params": "#/$defs/HookEventNotification"
+    }
+  }
+}

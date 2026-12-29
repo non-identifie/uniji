@@ -87,7 +87,7 @@ impl Peer {
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, Unanswered> {
         let (id, answered) = self.requests.open();
         let waiting = Waiting { peer: self, id };
-        let sent = self.notices.send(Notice {
+        let sent = self.notices.send(Notice::Send {
             envelope: Envelope::request(waiting.id.clone(), method, params),
             taken: None,
         });

@@ -28,6 +28,7 @@ impl Hub {
     pub async fn set_config_option(&self, params: SetSessionConfigOptionRequest) -> Reply {
         let id = params.session_id.0.to_string();
         let confirm = params.uniji().confirm;
+        self.leave_archive(&id).await?;
         let mut retried = false;
         let live = loop {
             let live = self.live(&id).await?;

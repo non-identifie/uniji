@@ -19,6 +19,8 @@ pub struct Missing {
     pub relayed: Option<String>,
     /// The link to it.
     pub link: LinkState,
+    /// It is down because it is closed, and nothing is wrong.
+    pub away: bool,
     /// The agents the relayed server runs, whose sessions it holds; none for a backend.
     pub agents: Vec<String>,
 }
@@ -188,6 +190,7 @@ impl Backend {
                 backend: self.id.clone(),
                 relayed: None,
                 link: self.link.clone(),
+                away: false,
                 agents: Vec::new(),
             }];
         }
@@ -202,6 +205,7 @@ impl Backend {
                     backend: self.id.clone(),
                     relayed: Some(relayed.name.clone()),
                     link: relayed_link(standing),
+                    away: standing.away,
                     agents: self
                         .relayed_agents
                         .iter()

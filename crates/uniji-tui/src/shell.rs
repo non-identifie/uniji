@@ -11,10 +11,11 @@ use uniji_client::merge::{BackendId, MergedSession, Opened, SessionKey};
 use uniji_protocol::directory::DirectoryEntry;
 use uniji_protocol::entry::v2::AvailableCommand;
 use uniji_protocol::entry::{EntryBody, EntryId};
-use uniji_protocol::session::{RewindMode, SessionState};
+use uniji_protocol::session::SessionState;
 use uniji_protocol::session_options::SessionConfigOption;
 
 use crate::asks::{self, Card, Form, Picked, Reply};
+use crate::attention;
 use crate::commands::{self, Menu};
 use crate::composer::{self, Chosen, Completion, Draft, Fresh, Said, Starting};
 use crate::controls::{self, Chooser, Control};
@@ -27,6 +28,7 @@ use crate::page::{self, Anchor, Laid, Rest};
 use crate::palette::{Outcome, Palette};
 use crate::panes;
 use crate::reading;
+pub use crate::requests::Request;
 
 use crate::background::{self, Work};
 use crate::row_actions::Rename;
@@ -34,100 +36,6 @@ use crate::rows::{self, Kind, Level, Live, Row, Slot};
 use crate::sessions::{self, Filed, Reading};
 use crate::stage::Stage;
 use crate::usage;
-
-/// What the shell asks a session's backend to do. The row moves when the
-/// backend's push says it changed, not when this is asked.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Request {
-    /// Give the session this title.
-    Rename {
-        /// Which session.
-        session: SessionKey,
-        /// Its new title, trimmed and never blank.
-        title: String,
-    },
-    /// File the session in the archive.
-    Archive(SessionKey),
-    /// Bring the archived session back to the list.
-    Restore(SessionKey),
-    /// Remove the archived session from every list.
-    Delete(SessionKey),
-    /// Send the session a prompt of this text.
-    Prompt {
-        /// Which session.
-        session: SessionKey,
-        /// The prompt, never blank.
-        text: String,
-    },
-    /// Put this text into the session's running turn.
-    Steer {
-        /// Which session.
-        session: SessionKey,
-        /// The message, never blank.
-        text: String,
-    },
-    /// Stop the session's running turn.
-    Cancel(SessionKey),
-    /// List a directory an `@` path completes from.
-    List {
-        /// The backend whose host holds the directory.
-        backend: BackendId,
-        /// The agent the prompt is for, whose server's directory it is.
-        agent: Option<String>,
-        /// The directory, as an absolute path on that host.
-        path: PathBuf,
-        /// Names the completion its answer belongs to.
-        token: u64,
-    },
-    /// Answer a permission with one of its options.
-    AnswerPermission {
-        /// The session it holds.
-        session: SessionKey,
-        /// The server's id for it.
-        permission: String,
-        /// The option picked.
-        option: String,
-    },
-    /// Answer a question.
-    AnswerQuestion {
-        /// The session it holds.
-        session: SessionKey,
-        /// The server's id for it.
-        question: String,
-        /// How it is answered.
-        reply: Reply,
-    },
-    /// Set one of the session's options to one of its choices.
-    SetOption {
-        /// Which session.
-        session: SessionKey,
-        /// The option's `configId`.
-        option: String,
-        /// The choice's value.
-        value: String,
-        /// What the refusal this pick confirms sent.
-        confirm: Option<String>,
-    },
-    /// Return the session to before one of its prompts.
-    Rewind {
-        /// Which session.
-        session: SessionKey,
-        /// The prompt's `messageId`.
-        message: String,
-        /// What is taken back.
-        mode: RewindMode,
-    },
-    /// Make a new session from this one, up to before one of its prompts.
-    Fork {
-        /// The session forked.
-        session: SessionKey,
-        /// The prompt's `messageId`.
-        message: String,
-        /// The fork's first prompt, where its history rides on one.
-        prompt: Option<String>,
-    },
-}
 
 /// What the transcript pane holds.
 pub(crate) enum Shown<'a> {
@@ -252,6 +160,7 @@ pub struct Shell {
     choosing: Option<(String, usize)>,
     /// What the card says over an ask: why an answer did not go, or was refused.
     card_said: Option<(String, Said)>,
+    pub(crate) attention: attention::Held,
     /// What went wrong for the list, said under its header until the next key there.
     pub(crate) list_said: Option<String>,
     /// The open session's options, as its backend last sent them.
@@ -538,6 +447,7 @@ impl Shell {
             Action::RecoverStart => self.recover_start(),
             Action::CancelTurn => self.cancel_turn(),
             Action::TakeBackQueued => self.take_back_queued(),
+            Action::DismissRequest => self.dismiss_request(),
             Action::Level => {
                 let top = self.top_line();
                 self.level = self.level.next();
@@ -623,6 +533,9 @@ impl Shell {
         if action == Action::TakeBackQueued {
             return self.queued().is_some();
         }
+        if action == Action::DismissRequest {
+            return self.front == Pane::Transcript && self.dismissable() && self.request_drawn();
+        }
         if action == Action::NextMode {
             return self.docked().is_none() && self.offers(Action::Mode);
         }
@@ -677,6 +590,7 @@ impl Shell {
         }
         self.release_held();
         self.release_queued();
+        self.forget_requests_gone();
         let landing = self.landing();
         if landing && !self.landed {
             self.sweep = Some(0);
@@ -1228,6 +1142,7 @@ impl Shell {
         self.asks.clear();
         self.choosing = None;
         self.card_said = None;
+        self.attention.leave();
         self.options.clear();
         self.chooser = None;
     }
@@ -1370,7 +1285,11 @@ impl Shell {
             KeyCode::Tab | KeyCode::BackTab if self.docked().is_some() => {
                 self.choose(key.code == KeyCode::Tab);
             }
+            KeyCode::Tab | KeyCode::BackTab if !self.request_items().is_empty() => {
+                self.choose_request();
+            }
             KeyCode::Enter if self.chosen().is_some() => self.pick(),
+            KeyCode::Enter if self.chosen_request().is_some() => self.pick_request(),
             KeyCode::Enter => self.send(),
             KeyCode::Esc if self.menu.is_some() => {
                 self.menu_dismissed = self.draft().map(|draft| draft.text().to_string());
@@ -1381,6 +1300,7 @@ impl Shell {
                 self.completion = None;
             }
             KeyCode::Esc if self.chosen().is_some() => self.choosing = None,
+            KeyCode::Esc if self.chosen_request().is_some() => self.put_the_choice_down(),
             KeyCode::Esc if self.escape_unstages() => self.unstage(),
             KeyCode::Up | KeyCode::Down if self.menu.is_some() => {
                 if let Some(menu) = &mut self.menu {

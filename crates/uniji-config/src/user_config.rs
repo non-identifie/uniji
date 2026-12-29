@@ -236,7 +236,7 @@ pub struct UserConfig {
     #[schemars(extend("x-entry" = "server"))]
     pub tools: BTreeMap<String, crate::UserTool>,
     /// What runs at a point of a session's life, one `[[hooks]]` entry each, run in the order
-    /// written. An entry sets `event` and a handler: `command` on `Stop`, `SessionStart`,
+    /// written, or all at once on `PreArchive`. An entry sets `event` and a handler: `command` on `Stop`, `SessionStart`,
     /// `UserPromptSubmit`, `SessionTitle`, `PreArchive`, `PreToolUse` and `PostToolUse`;
     /// `side-chat` on the first four; `followup` or `skill` on the first two. `PostArchive`
     /// and `PostWorktreeCreate` take a `command` too, and `mcp-tool` goes wherever a `command`
@@ -247,6 +247,7 @@ pub struct UserConfig {
     pub hooks: Vec<crate::Hook>,
     /// The Agent Plugins whose hooks run after the `[[hooks]]` entries.
     #[serde(default)]
+    #[schemars(extend("x-entry" = "folder"))]
     pub plugins: crate::AgentPlugins,
     #[serde(flatten, skip_serializing)]
     #[schemars(skip)]
@@ -426,6 +427,15 @@ pub enum UserConfigError {
         /// The field that is empty.
         field: &'static str,
     },
+    /// A server of a kind that is looked up declares an address.
+    AddressOfKind {
+        /// The configuration file.
+        path: PathBuf,
+        /// The backend's id.
+        id: String,
+        /// Its kind.
+        kind: crate::BackendKind,
+    },
     /// A server's id carries [`crate::SERVER_NAME_SEPARATOR`], which ends the prefix of a name
     /// the hub relays.
     BackendIdCarriesSeparator {
@@ -542,6 +552,11 @@ impl fmt::Display for UserConfigError {
             Self::EmptyBackendField { path, id, field } => {
                 write!(f, "{}: server {id:?} has an empty {field}", path.display())
             }
+            Self::AddressOfKind { path, id, kind } => write!(
+                f,
+                "{}: server {id:?} is a {kind} server, which is looked up: remove its address",
+                path.display()
+            ),
             Self::BackendIdCarriesSeparator { path, id } => write!(
                 f,
                 "{}: server id {id:?} must not contain {:?}",
@@ -697,7 +712,8 @@ impl UserConfig {
         };
         let mut keys: Vec<String> = self.unknown.keys().cloned().collect();
         keys.extend(under("sessions", &self.sessions.unknown));
-        keys.extend(under("plugins", &self.plugins.unknown));
+        let plugins = self.plugins.unknown_keys();
+        keys.extend(plugins.into_iter().map(|key| format!("plugins.{key}")));
         for (id, adapter) in &self.adapters {
             keys.extend(under(&format!("agents.{id}"), &adapter.unknown));
         }
@@ -779,6 +795,7 @@ impl UserConfig {
             && self.tools.is_empty()
             && self.hooks.is_empty()
             && self.plugins.folder.is_none()
+            && self.plugins.settings().is_empty()
             && self.terminal.glyphs == crate::Glyphs::default()
             && self.terminal.notifications == crate::Notifications::default()
             && self.terminal.session_list == crate::SessionList::default()
@@ -896,9 +913,17 @@ impl UserConfig {
             if backend.relays() {
                 refuse_relay(path, id, backend)?;
             }
+            let addressed = backend.kind.needs_address();
+            if !addressed && !backend.address.is_empty() {
+                return Err(UserConfigError::AddressOfKind {
+                    path: path.to_path_buf(),
+                    id: id.clone(),
+                    kind: backend.kind.clone(),
+                });
+            }
             let named: [(&'static str, Option<&str>); 4] = [
                 ("id", Some(id)),
-                ("address", Some(&backend.address)),
+                ("address", addressed.then_some(&backend.address)),
                 ("name", backend.name.as_deref()),
                 ("username", backend.username()),
             ];

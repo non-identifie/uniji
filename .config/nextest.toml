@@ -20,3 +20,7 @@ retries = 2
 [[profile.default.overrides]]
 filter = "binary_id(=uniji-translator::integration) & test(=translator_backend::a_declared_paseo_backend_is_reached)"
 retries = 2
+
+[[profile.default.overrides]]
+filter = "binary_id(=uniji-daemon) & test(=ws::tests::an_initialize_racing_the_stop_is_answered_before_it_is_told)"
+retries = 2

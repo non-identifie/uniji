@@ -15,9 +15,8 @@ use uniji_protocol::session::{
 };
 use uniji_protocol::session_options::{
     InitialSessionConfigOption, SessionConfigId, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOption,
-    SessionConfigSelectOptions, SessionOptionsRequest, SessionOptionsResponse,
-    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
+    SessionConfigOptionCategory, SessionConfigOptionValue, SessionOptionsRequest,
+    SessionOptionsResponse, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
 };
 
 use super::caller::{self, Env};
@@ -419,102 +418,17 @@ fn choose(
     flag: &'static str,
     wanted: &str,
 ) -> Result<Chosen> {
-    let Some((option, choices)) = options.iter().find_map(|option| {
-        let SessionConfigKind::Select(select) = &option.kind else {
-            return None;
-        };
-        (option.category.as_ref() == Some(category)).then(|| (option, choices_of(&select.options)))
-    }) else {
-        return Err(Failure::error(
-            ExitKind::Usage,
-            format!("--{flag}: the agent offers no {flag} option"),
-        ));
-    };
-    let all = || choices.iter().flat_map(|group| &group.choices);
-    let Some(choice) = all()
-        .find(|choice| choice.value == wanted)
-        .or_else(|| all().find(|choice| choice.name.eq_ignore_ascii_case(wanted)))
-    else {
-        return Err(Failure::error(
-            ExitKind::Usage,
-            format!(
-                "--{flag}: the agent offers no {wanted}, only {}",
-                offered(&choices)
-            ),
-        ));
-    };
+    let (config_id, value) = uniji_server::option_changes::choose(options, category, flag, wanted)
+        .map_err(|refusal| crate::exit::usage(format!("--{flag}: {refusal}")))?;
     Ok(Chosen {
         flag,
-        config_id: option.config_id.clone(),
-        value: choice.value.clone(),
+        config_id,
+        value,
     })
-}
-
-struct Choice {
-    value: String,
-    name: String,
-}
-
-/// The choices under a group's name; `None` for an ungrouped list.
-struct Group {
-    name: Option<String>,
-    choices: Vec<Choice>,
-}
-
-fn choices_of(options: &SessionConfigSelectOptions) -> Vec<Group> {
-    let choices = |list: &[SessionConfigSelectOption]| {
-        list.iter()
-            .map(|choice| Choice {
-                value: choice.value.0.to_string(),
-                name: choice.name.clone(),
-            })
-            .collect()
-    };
-    match options {
-        SessionConfigSelectOptions::Ungrouped(list) => vec![Group {
-            name: None,
-            choices: choices(list),
-        }],
-        SessionConfigSelectOptions::Grouped(groups) => groups
-            .iter()
-            .map(|group| Group {
-                name: Some(group.name.clone()),
-                choices: choices(&group.options),
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn offered(groups: &[Group]) -> String {
-    groups
-        .iter()
-        .filter(|group| !group.choices.is_empty())
-        .map(|group| {
-            let choices: Vec<String> = group
-                .choices
-                .iter()
-                .map(|choice| {
-                    if choice.name.eq_ignore_ascii_case(&choice.value) {
-                        choice.value.clone()
-                    } else {
-                        format!("{} ({})", choice.value, choice.name)
-                    }
-                })
-                .collect();
-            match &group.name {
-                Some(name) => format!("{name}: {}", choices.join(", ")),
-                None => choices.join(", "),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
 }
 
 #[cfg(test)]
 mod tests {
-    use uniji_protocol::session_options::SessionConfigSelectGroup;
-
     use super::*;
 
     #[test]
@@ -526,112 +440,5 @@ mod tests {
         assert!(printed.contains("the daemon went away"), "{printed}");
         assert!(printed.contains("session s1 was left"), "{printed}");
         assert_eq!(crate::exit::exit_kind(&error), ExitKind::Refused);
-    }
-
-    fn models() -> Vec<SessionConfigOption> {
-        let group = |id: &str, name: &str, choices: &[(&str, &str)]| {
-            SessionConfigSelectGroup::new(
-                id.to_string(),
-                name.to_string(),
-                choices
-                    .iter()
-                    .map(|(value, name)| SessionConfigSelectOption::new(*value, *name))
-                    .collect(),
-            )
-        };
-        vec![
-            SessionConfigOption::select(
-                "model",
-                "Model",
-                "opus",
-                SessionConfigSelectOptions::Grouped(vec![
-                    group(
-                        "current",
-                        "Current",
-                        &[("fable", "Fable 5.2"), ("opus", "Opus 5.5")],
-                    ),
-                    group("older", "Older", &[("claude-fable-5-1", "Fable 5.1")]),
-                ]),
-            )
-            .category(SessionConfigOptionCategory::Model),
-        ]
-    }
-
-    fn model(wanted: &str) -> Result<String> {
-        choose(
-            &models(),
-            &SessionConfigOptionCategory::Model,
-            "model",
-            wanted,
-        )
-        .map(|chosen| chosen.value)
-    }
-
-    #[test]
-    fn a_choice_is_taken_by_its_value_or_by_the_name_a_person_reads() {
-        assert_eq!(model("fable").expect("by value"), "fable");
-        assert_eq!(model("Fable 5.2").expect("by name"), "fable");
-    }
-
-    #[test]
-    fn a_value_wins_over_an_earlier_choice_carrying_it_as_a_name() {
-        let options = vec![
-            SessionConfigOption::select(
-                "mode",
-                "Mode",
-                "fast",
-                SessionConfigSelectOptions::Ungrouped(vec![
-                    SessionConfigSelectOption::new("fast", "Balanced"),
-                    SessionConfigSelectOption::new("balanced", "Careful"),
-                ]),
-            )
-            .category(SessionConfigOptionCategory::Mode),
-        ];
-        let chosen = choose(
-            &options,
-            &SessionConfigOptionCategory::Mode,
-            "mode",
-            "balanced",
-        )
-        .expect("offered");
-        assert_eq!(chosen.value, "balanced");
-    }
-
-    #[test]
-    fn a_refusal_names_each_choice_under_its_group() {
-        let refusal = model("claude-fable-5-2").expect_err("not offered");
-        assert_eq!(
-            format!("{refusal:#}"),
-            "--model: the agent offers no claude-fable-5-2, only Current: fable (Fable 5.2), \
-             opus (Opus 5.5); Older: claude-fable-5-1 (Fable 5.1)"
-        );
-    }
-
-    #[test]
-    fn an_ungrouped_refusal_drops_a_name_that_only_repeats_the_value() {
-        let options = vec![
-            SessionConfigOption::select(
-                "effort",
-                "Effort",
-                "high",
-                SessionConfigSelectOptions::Ungrouped(vec![
-                    SessionConfigSelectOption::new("high", "High"),
-                    SessionConfigSelectOption::new("xhigh", "Extra high"),
-                ]),
-            )
-            .category(SessionConfigOptionCategory::ThoughtLevel),
-        ];
-        let refusal = choose(
-            &options,
-            &SessionConfigOptionCategory::ThoughtLevel,
-            "effort",
-            "max",
-        )
-        .map(|chosen| chosen.value)
-        .expect_err("not offered");
-        assert_eq!(
-            format!("{refusal:#}"),
-            "--effort: the agent offers no max, only high, xhigh (Extra high)"
-        );
     }
 }

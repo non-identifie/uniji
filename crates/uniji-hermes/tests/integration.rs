@@ -5,6 +5,8 @@
 mod common;
 
 #[cfg(feature = "testing")]
+mod archive;
+#[cfg(feature = "testing")]
 mod bots;
 #[cfg(feature = "testing")]
 mod cancel;

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `pipe::OpenError::Away` is a backend that is looked up and is not there now (**breaking**: a match
+  on `OpenError` names the variant).
+- `pipe::serve_until` closes a pipe once a future resolves, without telling the client it stops.
+- `elicitation::is_secret` says whether codex marked a form's field as holding a secret.
+- `option_changes` settles the options a person or an agent names, a choice by its value or its
+  name, against what a session offers, and says what is offered when it is not.
 - `list_feed::ListFeed` holds a session list and its count, and sends each change before the next is
   numbered. Its `read` lays the changes made while a backend's own list is read over the page read.
 - `Transcript::opened`, `Transcript::paged` and `Transcript::current_state` build what a session's

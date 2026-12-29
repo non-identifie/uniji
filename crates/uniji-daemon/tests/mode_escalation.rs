@@ -13,7 +13,10 @@ use uniji_daemon::testing::{
     Altered, ConfigOptionsStub, harness, relay_daemons, relay_daemons_altered,
     session_options_stub_runner,
 };
-use uniji_protocol::daemon::{AskModeRequest, DaemonRequest, SendSelfRequest, StartSelfRequest};
+use uniji_protocol::daemon::{
+    AskModeRequest, ConfigureSelfRequest, DaemonRequest, OptionChanges, SendSelfRequest,
+    StartSelfRequest,
+};
 use uniji_protocol::entry::v2;
 use uniji_protocol::event::Event;
 use uniji_protocol::mode_risk::current_mode;
@@ -556,7 +559,7 @@ async fn a_message_into_a_looser_relayed_session_reaches_its_server_only_once_al
             let refused = sent.expect_err("refused");
             assert_eq!(refused.code, error_code::INVALID_REQUEST);
             assert!(
-                refused.message.contains("the person did not allow it"),
+                refused.message.contains("the user did not allow it"),
                 "{refused:?}"
             );
             assert_eq!(received(&hub.relayed, &loose).await, 0);
@@ -665,4 +668,191 @@ async fn an_allowed_message_goes_to_the_server_whose_mode_was_asked_about() {
 
     assert_eq!(received(&first, &namesake).await, 0);
     assert_ne!(received(&second, &loose).await, 0);
+}
+
+fn configure(token: &str, id: Option<&str>, changes: OptionChanges) -> DaemonRequest {
+    DaemonRequest::ConfigureSelf(ConfigureSelfRequest {
+        token: token.to_string(),
+        session_id: id.map(str::to_string),
+        changes,
+    })
+}
+
+fn to_mode(mode: &str) -> OptionChanges {
+    OptionChanges {
+        mode: Some(mode.to_string()),
+        ..OptionChanges::default()
+    }
+}
+
+/// The model and the mode `session_id` runs under.
+async fn holds(state: &Arc<SharedState>, session_id: &str) -> (String, String) {
+    let opened = handle_request(
+        ClientRequest::OpenSession(OpenSessionRequest {
+            session_id: session_id.to_string(),
+            limit: Some(1),
+        }),
+        state,
+    )
+    .await
+    .expect("opens");
+    let options = serde_json::from_value::<OpenSessionResponse>(opened)
+        .expect("decodes")
+        .config_options;
+    let model = options
+        .iter()
+        .find(|option| &*option.config_id.0 == "model")
+        .map(|option| serde_json::to_value(option).expect("encodes")["currentValue"].clone())
+        .and_then(|value| value.as_str().map(str::to_string))
+        .expect("declares a model");
+    (
+        model,
+        current_mode(&options).expect("in a mode").to_string(),
+    )
+}
+
+fn standard_in(mode: &str) -> (String, String) {
+    ("standard".to_string(), mode.to_string())
+}
+
+/// The caller's own session or another one, as the tool names it.
+async fn targets(state: &Arc<SharedState>, caller: &str) -> [(Option<String>, String); 2] {
+    let other = session_in(state, "default").await;
+    [(None, caller.to_string()), (Some(other.clone()), other)]
+}
+
+#[tokio::test]
+async fn a_change_to_a_looser_mode_waits_and_changes_nothing_unless_allowed() {
+    let (state, mut events) = daemon();
+    let caller = session_in(&state, "default").await;
+    let token = bound(&state, &caller);
+    let [own, other] = targets(&state, &caller).await;
+    let asks = [
+        to_mode("bypassPermissions"),
+        OptionChanges {
+            model: Some("large".to_string()),
+            ..to_mode("Bypass permissions")
+        },
+        OptionChanges {
+            options: [("mode".to_string(), "bypassPermissions".into())].into(),
+            ..OptionChanges::default()
+        },
+    ];
+
+    // The other session first: once the caller itself is loose, nothing is left to ask.
+    for (id, session) in [other, own] {
+        for changes in &asks {
+            let request = configure(&token, id.as_deref(), changes.clone());
+            let card = refused_card(&state, &mut events, request).await;
+            assert_eq!(card.session_id, caller, "asked on the caller's card");
+            let whose = if id.is_some() { "another" } else { "this" };
+            assert_eq!(
+                card.title,
+                format!("Put {whose} session in bypassPermissions mode")
+            );
+            assert_eq!(holds(&state, &session).await, standard_in("default"));
+        }
+
+        let call = tokio::spawn({
+            let state = Arc::clone(&state);
+            let request = configure(&token, id.as_deref(), asks[1].clone());
+            async move { handle_daemon_request(request, &state).await }
+        });
+        let ask = asked(&mut events).await;
+        assert_eq!(
+            holds(&state, &session).await,
+            standard_in("default"),
+            "nothing changed while asked"
+        );
+        answer(&state, &ask.permission_id, "allow").await;
+        call.await.expect("runs").expect("changed once allowed");
+        assert_eq!(
+            holds(&state, &session).await,
+            ("large".to_string(), "bypassPermissions".to_string())
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_change_to_a_mode_asking_as_much_or_more_asks_nothing() {
+    let (state, mut events) = daemon();
+    let caller = session_in(&state, "default").await;
+    let token = bound(&state, &caller);
+    let [own, other] = targets(&state, &caller).await;
+    while events.try_recv().is_ok() {}
+
+    for (id, session) in [other, own] {
+        for mode in ["default", "plan"] {
+            handle_daemon_request(configure(&token, id.as_deref(), to_mode(mode)), &state)
+                .await
+                .expect("changed");
+            assert_eq!(holds(&state, &session).await, standard_in(mode));
+        }
+    }
+
+    nothing_asked(&mut events);
+}
+
+#[tokio::test]
+async fn a_change_naming_no_mode_asks_nothing_whatever_mode_the_session_is_in() {
+    let (state, mut events) = daemon();
+    let caller = session_in(&state, "plan").await;
+    let loose = session_in(&state, "bypassPermissions").await;
+    let token = bound(&state, &caller);
+    while events.try_recv().is_ok() {}
+
+    let changes = OptionChanges {
+        model: Some("large".to_string()),
+        effort: Some("low".to_string()),
+        ..OptionChanges::default()
+    };
+    handle_daemon_request(configure(&token, Some(&loose), changes), &state)
+        .await
+        .expect("changed");
+
+    nothing_asked(&mut events);
+    assert_eq!(
+        holds(&state, &loose).await,
+        ("large".to_string(), "bypassPermissions".to_string())
+    );
+}
+
+#[tokio::test]
+async fn a_looser_mode_on_a_relayed_session_waits_for_the_person() {
+    let mut hub = relaying(Altered::RowsWithoutSettings);
+    let caller = session_in(&hub.state, "default").await;
+    let relayed = session_in(&hub.relayed, "default").await;
+    let token = bound(&hub.state, &caller);
+    let request = || configure(&token, Some(&relayed), to_mode("bypassPermissions"));
+
+    refused_card(&hub.state, &mut hub.events, request()).await;
+    assert_eq!(holds(&hub.relayed, &relayed).await, standard_in("default"));
+
+    let (changed, _) = asked_then(&hub.state, &mut hub.events, &caller, request(), "allow").await;
+    changed.expect("changed once allowed");
+    assert_eq!(
+        holds(&hub.relayed, &relayed).await,
+        standard_in("bypassPermissions")
+    );
+}
+
+#[tokio::test]
+async fn a_relayed_caller_is_refused_a_looser_mode_and_given_a_stricter_one() {
+    let hub = relaying(Altered::RowsWithoutSettings);
+    let caller = session_in(&hub.relayed, "default").await;
+    let token = bound(&hub.state, &caller);
+
+    let refused = handle_daemon_request(
+        configure(&token, None, to_mode("bypassPermissions")),
+        &hub.state,
+    )
+    .await
+    .expect_err("no card to ask on");
+    assert_eq!(refused.code, error_code::INVALID_REQUEST, "{refused:?}");
+    assert_eq!(holds(&hub.relayed, &caller).await, standard_in("default"));
+
+    handle_daemon_request(configure(&token, None, to_mode("plan")), &hub.state)
+        .await
+        .expect("changed");
+    assert_eq!(holds(&hub.relayed, &caller).await, standard_in("plan"));
 }

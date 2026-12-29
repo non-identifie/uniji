@@ -14,13 +14,17 @@ use crate::tui::Translator;
 pub(crate) fn relaying(
     config: &uniji_config::UserConfig,
     instance: &uniji_config::Instance,
-    translator: &Translator,
     kinds: &[ServerKind],
     settings: Vec<Setting>,
 ) -> Relaying {
+    let translator = Translator {
+        program: crate::translator::program(),
+        data_dir: instance.data_dir().to_path_buf(),
+        open_within: Some(uniji_client::hub::RELAYED_OPEN_WITHIN),
+    };
     Relaying {
         relays: uniji_client::hub::Relays::read(
-            std::sync::Arc::new(crate::tui::connectors(translator, kinds)),
+            std::sync::Arc::new(crate::tui::connectors(&translator, kinds)),
             &config.backends,
             &instance.secrets(),
         ),
@@ -31,7 +35,7 @@ pub(crate) fn relaying(
             .collect(),
         discoverer: kinds
             .iter()
-            .any(|kind| kind.recognise.is_some())
+            .any(|kind| kind.recognise.is_some() || kind.present.is_some())
             .then(|| discoverer(settings, kinds)),
     }
 }

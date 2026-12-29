@@ -1,0 +1,140 @@
+{
+  "orca": "v1.4.312",
+  "writes": [
+    {
+      "method": "agentSession.send",
+      "sessionId": "d1a2b3c4-0000-4000-8000-000000000001",
+      "fields": {
+        "body": {
+          "kind": "message",
+          "role": "user",
+          "blocks": [
+            {
+              "type": "text",
+              "text": "Hello"
+            }
+          ]
+        }
+      },
+      "fingerprint": "cc164aa12a9191cfc2b6bd35c19b7eb014892a43f9b4822c861fc029b91f3736"
+    },
+    {
+      "method": "agentSession.send",
+      "sessionId": "d1a2b3c4-0000-4000-8000-000000000001",
+      "fields": {
+        "body": {
+          "kind": "message",
+          "role": "user",
+          "blocks": [
+            {
+              "type": "text",
+              "text": "Quote \"this\", then\na tab\tand é ✓ 🦀"
+            },
+            {
+              "type": "image-ref",
+              "path": "/tmp/orca/attachments/shot.png"
+            }
+          ]
+        },
+        "delivery": "queue-if-active"
+      },
+      "fingerprint": "332119969c57addffaf1e89ab74f9de9d82f11c0f506b41ae0b00690acced7f6"
+    },
+    {
+      "method": "agentSession.cancel",
+      "sessionId": "d1a2b3c4-0000-4000-8000-000000000001",
+      "fields": {},
+      "fingerprint": "c5ab51c7d354608727cac7bd4be6d44ce672aea7eb81f8dc9665264a7f01afe5"
+    },
+    {
+      "method": "agentSession.cancel",
+      "sessionId": "d1a2b3c4-0000-4000-8000-000000000001",
+      "fields": {
+        "turnId": "turn-7"
+      },
+      "fingerprint": "50006997b5c57b300b67be8f2ad59088fb3f83629c36ae9325dcb283a6309049"
+    },
+    {
+      "method": "agentSession.rewind",
+      "sessionId": "d1a2b3c4-0000-4000-8000-000000000001",
+      "fields": {
+        "itemId": "orca:m-2",
+        "expectedEpoch": "context-v1:7"
+      },
+      "fingerprint": "504f697d2e7c7f19962d79b57624850cc85460fd723581756f1cdd7aed67fcbf"
+    },
+    {
+      "method": "agentSession.rewind",
+      "sessionId": "d1a2b3c4-0000-4000-8000-000000000001",
+      "fields": {
+        "itemId": "orca:m-2",
+        "expectedEpoch": "epoch-1",
+        "restoreFiles": true
+      },
+      "fingerprint": "7fe93fffb0110e035a6319d4d5910208e53b28cdd0ad370cb62f949b8eccc405"
+    },
+    {
+      "method": "agentSession.send",
+      "sessionId": "d1a2b3c4-0000-4000-8000-000000000001",
+      "fields": {
+        "body": {
+          "kind": "message",
+          "role": "user",
+          "blocks": [
+            {
+              "type": "text",
+              "text": ""
+            }
+          ]
+        },
+        "n": 3,
+        "z": null,
+        "a": [
+          1,
+          2
+        ]
+      },
+      "fingerprint": "a3e2377d108ada4e9ce72047793eb0dbb0dba5ff45734d9c0bb530a6f35c21e4"
+    }
+  ],
+  "creates": [
+    {
+      "sessionId": "d1a2b3c4-0000-4000-8000-000000000001",
+      "worktree": "path:/Users/demo/project",
+      "agent": "claude",
+      "fields": {
+        "worktree": "path:/Users/demo/project",
+        "agent": "claude"
+      },
+      "fingerprint": "93abde8557f650d685fe233e804408abdb71d8a543a9b66891358aec6728059b"
+    },
+    {
+      "sessionId": "d1a2b3c4-0000-4000-8000-000000000001",
+      "worktree": "id:wt-1",
+      "agent": "codex",
+      "fields": {
+        "worktree": "id:wt-1",
+        "agent": "codex"
+      },
+      "fingerprint": "190e56239677337f85db4baea68d97aefe4d03c47eb2d179ade018526f211d9b"
+    },
+    {
+      "sessionId": "d1a2b3c4-0000-4000-8000-000000000001",
+      "worktree": "id:wt-1",
+      "agent": "claude",
+      "forkFrom": {
+        "sessionId": "d1a2b3c4-0000-4000-8000-000000000002",
+        "throughItemId": "claude:a-1"
+      },
+      "fields": {
+        "worktree": "id:wt-1",
+        "agent": "claude",
+        "forkFrom": {
+          "sessionId": "d1a2b3c4-0000-4000-8000-000000000002",
+          "throughItemId": "claude:a-1"
+        }
+      },
+      "fingerprint": "0cf7dddbac058050e33ca8cb984638bda355ed64bdf72fe8ef5ab1c503e3bc55"
+    }
+  ]
+}

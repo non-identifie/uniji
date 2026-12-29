@@ -1177,6 +1177,50 @@ async fn a_pending_elicitation_restores_cancelled() {
     assert_eq!(bodies[0].decided_at, None);
 }
 
+/// A client reads whether an ask is settled off the entry its id names, so a restored
+/// session's next one must not take an answered one's.
+#[tokio::test]
+async fn a_restored_session_asks_again_under_an_id_of_its_own() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let daemon = || {
+        let runner = eliciting_stub_runner(
+            "acp",
+            ElicitationLog::new(),
+            ElicitationShape::Claude,
+            Duration::ZERO,
+        );
+        harness_at(
+            dir.path().to_path_buf(),
+            vec![("claude".to_string(), runner)],
+        )
+    };
+    let (session_id, answered) = {
+        let (state, mut events) = daemon();
+        let session_id = new_session(&state).await;
+        prompt(&state, &session_id).await;
+        let asked = next_elicitation(&mut events).await.elicitation_id;
+        respond(&state, &asked, decline())
+            .await
+            .expect("a client may answer");
+        turn_ends(&mut events, &session_id).await;
+        (session_id, asked)
+    };
+
+    let (state, mut events) = daemon();
+    let restored = restore(dir.path()).await;
+    state.sessions.lock().await.extend(restored.sessions);
+    prompt(&state, &session_id).await;
+    let again = next_elicitation(&mut events).await.elicitation_id;
+
+    assert_ne!(again, answered);
+    let responses: Vec<_> = elicitation_entries(&state, &session_id)
+        .await
+        .into_iter()
+        .map(|entry| (entry.elicitation_id, entry.response))
+        .collect();
+    assert_eq!(responses, [(answered, Some(decline())), (again, None)]);
+}
+
 /// `docs/protocol/elicitation.md` § Asking every connection: a connection where the session is
 /// active is sent `elicitation/create`, and its response answers the agent.
 #[tokio::test]

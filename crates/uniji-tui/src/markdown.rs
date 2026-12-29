@@ -47,14 +47,25 @@ struct Reader {
     head: Vec<Vec<Run>>,
     rows: Vec<Vec<Vec<Run>>>,
     gap_owed: bool,
+    names_addresses: bool,
 }
 
 /// Reads `source` as Markdown, in `ink` where the text asks for nothing else.
 pub(crate) fn blocks(source: &str, ink: Ink) -> Vec<Block> {
+    read_blocks(source, ink, false)
+}
+
+/// [`blocks`], a link and an image drawn with their address, whatever its scheme.
+pub(crate) fn naming_addresses(source: &str, ink: Ink) -> Vec<Block> {
+    read_blocks(source, ink, true)
+}
+
+fn read_blocks(source: &str, ink: Ink, names_addresses: bool) -> Vec<Block> {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut reader = Reader {
         inks: vec![ink],
+        names_addresses,
         ..Reader::default()
     };
     // Before it is parsed: a parser may part an escape from the sequence it opens.
@@ -214,6 +225,7 @@ impl Reader {
                     .map_or_else(|| "• ".to_string(), |at| format!("{at}. "));
                 self.containers.push(Container::Item { marker, led: false });
             }
+            Tag::Image { dest_url, .. } if self.names_addresses => self.open_link(&dest_url),
             Tag::Emphasis | Tag::Image { .. } => self.open(Modifier::ITALIC),
             Tag::Strong => self.open(Modifier::BOLD),
             Tag::Strikethrough => {
@@ -225,11 +237,27 @@ impl Reader {
                     self.say("~");
                 }
             }
-            Tag::Link { dest_url, .. } => {
-                self.links.push(dest_url.to_string());
-                self.open(Modifier::UNDERLINED);
-            }
+            Tag::Link { dest_url, .. } => self.open_link(&dest_url),
             _ => self.end_text(),
+        }
+    }
+
+    fn open_link(&mut self, address: &str) {
+        self.links.push(address.to_string());
+        self.open(Modifier::UNDERLINED);
+    }
+
+    fn close_link(&mut self) {
+        self.close();
+        let address = self.links.pop().unwrap_or_default();
+        let named = self
+            .runs
+            .last()
+            .is_some_and(|run| run.text.ends_with(&address));
+        let shown = self.names_addresses || address.starts_with("http");
+        if shown && !address.is_empty() && !named {
+            let ghost = Ink::of(Role::Ghost);
+            self.runs.push(Run::new(format!(" ({address})"), ghost));
         }
     }
 
@@ -281,6 +309,7 @@ impl Reader {
                 self.push(table);
                 self.gap_owed = true;
             }
+            TagEnd::Image if self.names_addresses => self.close_link(),
             TagEnd::Emphasis | TagEnd::Strong | TagEnd::Image => self.close(),
             TagEnd::Strikethrough => {
                 if self.strikes.pop().unwrap_or(false) {
@@ -289,18 +318,7 @@ impl Reader {
                     self.say("~");
                 }
             }
-            TagEnd::Link => {
-                self.close();
-                let address = self.links.pop().unwrap_or_default();
-                let named = self
-                    .runs
-                    .last()
-                    .is_some_and(|run| run.text.ends_with(&address));
-                if address.starts_with("http") && !named {
-                    let ghost = Ink::of(Role::Ghost);
-                    self.runs.push(Run::new(format!(" ({address})"), ghost));
-                }
-            }
+            TagEnd::Link => self.close_link(),
             _ => self.end_text(),
         }
     }

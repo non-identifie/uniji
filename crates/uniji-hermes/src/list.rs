@@ -51,8 +51,17 @@ pub(crate) fn live_only(listed: &Value) -> bool {
 /// A dashboard row the relayed socket's list leaves out, shown as the dashboard's own socket
 /// would have listed it: the dashboard backfills archived pins, which that socket never listed.
 pub(crate) fn shown_unheld(row: &Value) -> bool {
+    shown_stored(row) && !is_archived(row)
+}
+
+/// A dashboard row the archive shows: Hermes backfills pins it never archived into that answer.
+pub(crate) fn shown_archived(row: &Value) -> bool {
+    shown_stored(row) && is_archived(row)
+}
+
+fn shown_stored(row: &Value) -> bool {
     let source = row["source"].as_str().unwrap_or_default();
-    shown(row) && !INTERNAL_SOURCES.contains(&source) && !is_archived(row)
+    shown(row) && !INTERNAL_SOURCES.contains(&source)
 }
 
 /// `GET /api/sessions` answers the flag as a boolean, `GET /api/sessions/{id}` as 0 or 1.
@@ -183,6 +192,8 @@ pub(crate) fn summary(row: &Value, standing: Option<Standing>) -> Option<Session
     let millis = |key: &str| row[key].as_f64().and_then(epoch_millis);
     let created_at = millis("started_at").unwrap_or_default();
     let last_activity_at = millis("last_active");
+    // Hermes stores no archive time.
+    let archived_at = is_archived(row).then(|| last_activity_at.unwrap_or(created_at));
     let repo = text("git_repo_root")
         .and_then(|root| Path::new(root).file_name()?.to_str())
         .map(ToString::to_string);
@@ -192,7 +203,7 @@ pub(crate) fn summary(row: &Value, standing: Option<Standing>) -> Option<Session
         cwd: text("cwd").map(PathBuf::from),
         updated_at: last_activity_at.map(uniji_server::rfc3339_from_millis),
         additional_directories: Vec::new(),
-        archived: Some(false),
+        archived: Some(archived_at.is_some()),
         uniji: SessionInfoMeta {
             adapter: crate::profiles::agent_of(row),
             created_at,
@@ -210,7 +221,7 @@ pub(crate) fn summary(row: &Value, standing: Option<Standing>) -> Option<Session
                 ..SessionInfoCapabilities::bound(true)
             },
             prompt_capabilities: Box::new(prompt_capabilities()),
-            archived_at: None,
+            archived_at,
             usage: None,
             account: None,
             settings: standing

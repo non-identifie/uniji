@@ -64,7 +64,8 @@
         "interrupted",
         "timedOut",
         "refused",
-        "notFound"
+        "notFound",
+        "notPending"
       ]
     }
   }

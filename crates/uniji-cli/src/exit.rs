@@ -18,10 +18,11 @@ pub(crate) enum ExitKind {
     TimedOut,
     Refused,
     NotFound,
+    NotPending,
 }
 
 impl ExitKind {
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::Failed,
         Self::Usage,
         Self::NoDaemon,
@@ -33,6 +34,7 @@ impl ExitKind {
         Self::TimedOut,
         Self::Refused,
         Self::NotFound,
+        Self::NotPending,
     ];
 
     /// The row of the design page's exit-code table, which a test holds it to.
@@ -49,7 +51,8 @@ impl ExitKind {
             Self::Interrupted => "Interrupted.",
             Self::TimedOut => "Timed out.",
             Self::Refused => "The server refused this client.",
-            Self::NotFound => "No such session, device or agent host.",
+            Self::NotFound => "No such session, device, agent host or plugin.",
+            Self::NotPending => "The request no longer waits for an answer.",
         }
     }
 
@@ -67,6 +70,7 @@ impl ExitKind {
             Self::TimedOut => 8,
             Self::Refused => 9,
             Self::NotFound => 10,
+            Self::NotPending => 11,
         }
     }
 }
@@ -120,6 +124,16 @@ pub(crate) fn no_adapter_host(name: &str) -> anyhow::Error {
     Failure::error(
         ExitKind::NotFound,
         format!("no agent host named {name}; `uniji agent-host list` shows them"),
+    )
+}
+
+/// `place` is the folder of plugins, when one is read.
+#[must_use]
+pub(crate) fn no_plugin(folder: &str, place: Option<&str>) -> anyhow::Error {
+    let place = place.map_or_else(|| "no folder is read".into(), |place| format!("in {place}"));
+    Failure::error(
+        ExitKind::NotFound,
+        format!("no plugin {folder}, {place}; `uniji plugin list` shows them"),
     )
 }
 
@@ -238,12 +252,16 @@ mod tests {
     fn exit_ten_names_what_does_not_exist() {
         let kind = ExitKind::NotFound;
         assert_eq!(kind.code(), 10);
-        assert_eq!(kind.meaning(), "No such session, device or agent host.");
+        assert_eq!(
+            kind.meaning(),
+            "No such session, device, agent host or plugin."
+        );
         assert_eq!(serde_json::to_value(kind).expect("a kind"), "notFound");
         for error in [
             no_session("s1"),
             no_device("kitchen-ipad"),
             no_adapter_host("claude.2"),
+            no_plugin("notes", None),
         ] {
             assert_eq!(code_of(&error), 10, "{error:#}");
         }

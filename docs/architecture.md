@@ -18,7 +18,7 @@ merge their session lists.
 
 ## The crates
 
-Eleven crates make up the `uniji` binary, from the wire up, and `uniji-translator` ships beside it. Size is a rough T-shirt over `src/`, tests excluded:
+Eleven crates make up the `uniji` binary, from the wire up; `uniji-translator` ships beside it and `uniji-github` is installed apart. Size is a rough T-shirt over `src/`, tests excluded:
 S under 5,000 lines, M up to 15,000, L up to 30,000, XL beyond.
 
 | Crate | Owns | Size |
@@ -34,7 +34,9 @@ S under 5,000 lines, M up to 15,000, L up to 30,000, XL beyond.
 | `uniji-tui` | The terminal client: the shell's state, the session list, the transcript's rows, the composer. | L |
 | `uniji-cli` | The command line: what the arguments mean and which crate they reach. `run_with` is where another build links extensions in. | L |
 | `uniji-translator` | A second binary, released beside `uniji`: the translators that serve the Uniji protocol from another daemon's sessions. The command line starts it as a child process, one per server it relays or connects to. | S |
-| `uniji` | The binary: an async runtime around `uniji_cli::run`. | S |
+| `uniji-plugins` | The experimental [plugin surface](./plugin-protocol.md), linked into the daemon through [the extension seam](#the-extension-seam): the plugins' processes, and the commands, hooks and items they contribute. | M |
+| `uniji-github` | A plugin, built as a program of its own and installed apart: which session owns which GitHub pull request, and what wakes it. The daemon starts it once a person approves it. | M |
+| `uniji` | The binary: an async runtime around `uniji_cli::run_with`, which it hands the plugin surface. | S |
 
 An arrow reads "depends on". Left out to keep it readable: every crate below `uniji`
 but `uniji-config` and `uniji-adapter-host` also depends on `uniji-protocol`, the terminal
@@ -44,6 +46,9 @@ client and the command line also depend on `uniji-config`, and the command line 
 ```mermaid
 flowchart TD
     uniji --> cli[uniji-cli]
+    uniji --> plugins[uniji-plugins]
+    plugins --> daemon
+    plugins --> config
     cli --> tui[uniji-tui]
     cli --> daemon[uniji-daemon]
     cli --> client[uniji-client]
@@ -134,9 +139,10 @@ beside the crate, and the gate refuses a change an older file would not survive.
 
 `DaemonExtension` lets another build add to the daemon in-process: take over methods,
 answer `initialize` with a capability, gate admission, hand agents extra MCP servers,
-annotate entries, and hear of a fork, a rewind, a delete or a close. The public `uniji`
-links none. `uniji_cli::run_with` takes the factories, and a build that wants
-extensions calls it in place of `run`. The seam carries no stability promise and is not
+annotate entries, and hear of a fork, a rewind, a delete or a close. The released `uniji`
+links one, `uniji-plugins`, which serves the experimental
+[plugin surface](./plugin-protocol.md). `uniji_cli::run_with` takes the factories, so a build that wants
+others passes them there. The seam carries no stability promise and is not
 part of the protocol.
 
 ### The `Backend` seam

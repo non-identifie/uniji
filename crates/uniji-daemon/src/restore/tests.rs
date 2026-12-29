@@ -41,6 +41,7 @@ fn header(session_id: &str, label_n: u64) -> SessionHeader {
         parent: None,
         origin: None,
         inherits_through: None,
+        unfinished_turn: None,
         subagent: false,
     }
 }
@@ -201,6 +202,7 @@ async fn a_scripted_session_comes_back_scripted_with_its_parent() {
         parent: Some("codex:1:acp-0".to_string()),
         origin: None,
         inherits_through: None,
+        unfinished_turn: None,
         subagent: false,
     }));
     let plain = format!("{}\n", header_line("claude:1:acp-2", 2));
@@ -1196,6 +1198,7 @@ async fn an_agent_message_interleaved_with_a_tool_call_keeps_its_continuation() 
             parent: None,
             origin: None,
             inherits_through: None,
+            unfinished_turn: None,
             subagent: false,
         })),
         format!("{}\n", entry_line(1, Speaker::Agent, "Reading ")),
@@ -1252,6 +1255,7 @@ async fn a_restored_entry_carries_when_it_last_grew() {
             parent: None,
             origin: None,
             inherits_through: None,
+            unfinished_turn: None,
             subagent: false,
         })),
         line(
@@ -1308,6 +1312,7 @@ async fn a_dropped_continuation_moves_no_stamp() {
             parent: None,
             origin: None,
             inherits_through: None,
+            unfinished_turn: None,
             subagent: false,
         })),
         line(
@@ -1377,6 +1382,7 @@ async fn a_tool_calls_updates_replay_in_order() {
             parent: None,
             origin: None,
             inherits_through: None,
+            unfinished_turn: None,
             subagent: false,
         })),
         line(
@@ -1554,6 +1560,7 @@ async fn an_unrecognised_record_between_two_entries_leaves_them_untouched() {
             parent: None,
             origin: None,
             inherits_through: None,
+            unfinished_turn: None,
             subagent: false,
         })),
         format!("{}\n", entry_line(1, Speaker::User, "before")),

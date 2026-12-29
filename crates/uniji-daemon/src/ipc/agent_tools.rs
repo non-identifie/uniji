@@ -46,7 +46,7 @@ pub(super) enum Caller {
 }
 
 impl Caller {
-    fn session(&self) -> Option<&SessionId> {
+    pub(super) fn session(&self) -> Option<&SessionId> {
         match self {
             Self::Core(id) | Self::Relayed(id, _) => Some(id),
             Self::Unnamed => None,
@@ -178,7 +178,7 @@ async fn fork_relayed(
 }
 
 /// Refuses a caller the daemon holds no card for a mode that asks less than the server's default.
-fn asks_no_less(
+pub(super) fn asks_no_less(
     asked: Option<(ModeRisk, String)>,
     what: impl FnOnce(&str) -> String,
 ) -> Result<(), RpcError> {

@@ -1,29 +1,50 @@
 //! The host's WebSocket, as the SDK's transport.
 
+use std::path::Path;
+
 use ahp::{Transport, TransportError, TransportMessage};
 use futures::{SinkExt, StreamExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpStream, UnixStream};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, client_async_with_config, connect_async_with_config,
+};
 use uniji_server::upload::MAX_UPLOAD;
 
 use crate::connect::Error;
 
-pub(crate) struct WebSocket(WebSocketStream<MaybeTlsStream<TcpStream>>);
+pub(crate) struct WebSocket<S = MaybeTlsStream<TcpStream>>(WebSocketStream<S>);
 
 impl WebSocket {
     pub(crate) async fn dial(url: &str) -> Result<Self, Error> {
         match connect_async_with_config(url, Some(config()), false).await {
             Ok((stream, _)) => Ok(Self(stream)),
-            Err(WsError::Http(response)) if [401, 403].contains(&response.status().as_u16()) => {
-                Err(Error::Refused(format!(
-                    "the host answered {}",
-                    response.status()
-                )))
-            }
-            Err(error) => Err(Error::Unreachable(error.into())),
+            Err(error) => Err(not_upgraded(error)),
         }
+    }
+}
+
+impl WebSocket<UnixStream> {
+    /// `url` is what the upgrade asks for over the socket at `path`.
+    pub(crate) async fn dial_socket(path: &Path, url: &str) -> Result<Self, Error> {
+        let stream = UnixStream::connect(path)
+            .await
+            .map_err(|error| Error::Unreachable(error.into()))?;
+        match client_async_with_config(url, stream, Some(config())).await {
+            Ok((stream, _)) => Ok(Self(stream)),
+            Err(error) => Err(not_upgraded(error)),
+        }
+    }
+}
+
+fn not_upgraded(error: WsError) -> Error {
+    match error {
+        WsError::Http(response) if [401, 403].contains(&response.status().as_u16()) => {
+            Error::Refused(format!("the host answered {}", response.status()))
+        }
+        error => Error::Unreachable(error.into()),
     }
 }
 
@@ -36,7 +57,7 @@ fn config() -> WebSocketConfig {
         .max_message_size(Some(room))
 }
 
-impl Transport for WebSocket {
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Transport for WebSocket<S> {
     async fn send(&mut self, message: TransportMessage) -> Result<(), TransportError> {
         let frame = match message {
             TransportMessage::Parsed(message) => Message::Text(

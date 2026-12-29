@@ -251,6 +251,9 @@ impl Backend for DaemonBackend {
             lease: ConnectionLease::new(Arc::clone(&self.state)),
             presence: self.state.push.connection(),
         });
+        if let Some(peer) = client.peer() {
+            self.state.extensions.joined(&peer, initialize);
+        }
         Ok(client)
     }
 
@@ -260,11 +263,16 @@ impl Backend for DaemonBackend {
         initialize: &InitializeRequest,
     ) -> Result<(), RpcError> {
         (client.profile, client.protocol_version) = self.promoted(initialize)?;
+        if let Some(peer) = client.peer() {
+            self.state.extensions.joined(&peer, initialize);
+        }
         Ok(())
     }
 
     fn serves_beside(&self, method: &str) -> bool {
+        let extension = self.state.extensions.owner(method);
         method == daemon::method::RUN_HOOKS
+            || extension.is_some_and(|extension| extension.serves_beside(method))
     }
 
     fn admit(&self, client: &DaemonClient, method: &str, params: &Value) -> Result<(), RpcError> {
@@ -316,7 +324,7 @@ impl Backend for DaemonBackend {
         let follow_ups = std::mem::take(&mut *locked(&client.follow_ups));
         (shutdown || !follow_ups.is_empty()).then_some(async move {
             for envelope in follow_ups {
-                let _ = client.notify.send(Notice {
+                let _ = client.notify.send(Notice::Send {
                     envelope,
                     taken: None,
                 });

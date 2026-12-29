@@ -13,6 +13,7 @@ mod name;
 mod opentunnel;
 mod pair;
 mod passthrough;
+mod plugins;
 mod run_exit;
 mod secret;
 mod ssh;

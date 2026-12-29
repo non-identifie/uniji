@@ -11,7 +11,7 @@ repository = "https://github.com/non-identifie/uniji"
 readme = false
 keywords = ["acp", "agent", "daemon", "json-rpc", "websocket"]
 categories = ["network-programming", "asynchronous"]
-include = ["src/**/*.rs", "schema/*.json", "tests/**/*.rs", "tests/**/*.json", "tests/**/*.jsonl", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["src/**/*.rs", "src/**/*.js", "examples/**/*.rs", "schema/*.json", "tests/**/*.rs", "tests/**/*.json", "tests/**/*.jsonl", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [lib]
 name = "uniji_daemon"
@@ -37,6 +37,7 @@ uniji-config = { workspace = true }
 uniji-protocol = { workspace = true }
 uniji-server = { workspace = true }
 uniji-usage = { workspace = true }
+schemars = { workspace = true }
 semver = { workspace = true }
 agent-client-protocol = { workspace = true, features = ["unstable_session_archive", "unstable_session_cursors", "unstable_session_fork"] }
 agent-client-protocol-conductor = { workspace = true }
@@ -78,9 +79,6 @@ pulldown-cmark = { workspace = true }
 
 [dev-dependencies]
 uniji-adapter-host = { workspace = true, features = ["testing"] }
-# Pinned to the major the ACP schema crate itself derives against; the graph
-# also carries schemars 0.9, whose `JsonSchema` is a different trait.
-schemars = { workspace = true }
 uniji-usage = { workspace = true, features = ["testing"] }
 proptest = { workspace = true }
 tracing-subscriber = { workspace = true }

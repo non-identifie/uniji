@@ -15,9 +15,7 @@ use uniji_protocol::entry::TranscriptEntry;
 use uniji_protocol::{
     RpcError,
     event::Event,
-    session::{
-        SessionChangedNotification, SessionId, SessionOrigin, SystemPrompt, check_system_prompt,
-    },
+    session::{SessionChangedNotification, SessionId, SystemPrompt, check_system_prompt},
     session_options::{InitialSessionConfigOption, SessionConfigChangedNotification},
 };
 
@@ -30,6 +28,7 @@ use super::offers::{Offers, Rebind};
 use crate::channel::{ConfigHandle, SteerHandle};
 use crate::client_setup::{ClientSetup, Handed};
 use crate::config::{self, SessionConfig};
+use crate::fork::Ancestry;
 use crate::session_file::{
     SessionHeader, Transcript, now_ms, persist_config, persist_entries, persist_header,
     persist_rebound, record_config,
@@ -78,12 +77,11 @@ pub(super) enum Origin {
         scripted: bool,
         unattended: bool,
         source: StartSource,
-        from: Option<SessionOrigin>,
+        from: Option<Ancestry>,
         config: Vec<InitialSessionConfigOption>,
     },
     Fork {
-        from: SessionOrigin,
-        inherits_through: Option<String>,
+        from: Ancestry,
         acp_session_id: String,
         cut: String,
         seed: Vec<TranscriptEntry>,
@@ -122,11 +120,13 @@ async fn spawn_session(
         Origin::New { from, .. } => from.clone(),
         Origin::Fork { from, .. } => Some(from.clone()),
     };
-    let inherits_through = match &origin {
-        Origin::New { .. } => None,
-        Origin::Fork {
-            inherits_through, ..
-        } => inherits_through.clone(),
+    let (from, inherits_through, unfinished_turn) = match from {
+        Some(from) => (
+            Some(from.origin),
+            from.inherits_through,
+            from.unfinished_turn,
+        ),
+        None => (None, None, None),
     };
     let parent = from.as_ref().map(|from| from.session_id.clone());
     let source = match &origin {
@@ -201,6 +201,7 @@ async fn spawn_session(
             parent: parent.clone(),
             origin: from.clone(),
             inherits_through: inherits_through.clone(),
+            unfinished_turn: unfinished_turn.clone(),
             subagent: false,
         },
     )
@@ -306,6 +307,7 @@ async fn spawn_session(
                 parent,
                 origin: from,
                 inherits_through,
+                unfinished_turn,
             });
         let summary = summary_of(&state, &session_id, entry.get()).await;
         state.publish(Event::SessionChanged(SessionChangedNotification {

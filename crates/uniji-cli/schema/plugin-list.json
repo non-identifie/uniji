@@ -1,0 +1,162 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PluginList",
+  "description": "The plugins of the person's folder.",
+  "type": "object",
+  "properties": {
+    "folder": {
+      "description": "`null` when `plugins.folder` is `false`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "fromDaemon": {
+      "description": "Whether a daemon said how its processes do. Without one, this is what the folder holds.",
+      "type": "boolean"
+    },
+    "plugins": {
+      "description": "The plugins, in folder order.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PluginListing"
+      }
+    },
+    "problems": {
+      "description": "What else is not loaded, and why, where no plugin's own state says it.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PluginProblem"
+      }
+    }
+  },
+  "required": [
+    "fromDaemon",
+    "plugins",
+    "problems"
+  ],
+  "$defs": {
+    "PluginListing": {
+      "description": "One plugin of the person's folder.",
+      "type": "object",
+      "properties": {
+        "folder": {
+          "description": "The name of its folder, which it is known by.",
+          "type": "string"
+        },
+        "name": {
+          "description": "What its manifest calls it.",
+          "type": "string"
+        },
+        "version": {
+          "description": "Its own version.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "description": "How it stands.",
+          "$ref": "#/$defs/PluginState"
+        },
+        "detail": {
+          "description": "Why, when the state alone does not say.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "unapproved": {
+          "description": "What it would run that the person has not approved.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "folder",
+        "name",
+        "state"
+      ]
+    },
+    "PluginState": {
+      "description": "How a plugin stands.",
+      "oneOf": [
+        {
+          "description": "Its process runs.",
+          "type": "string",
+          "const": "running"
+        },
+        {
+          "description": "Its process failed and is started again after a wait.",
+          "type": "string",
+          "const": "restarting"
+        },
+        {
+          "description": "Its process ended by itself, with success.",
+          "type": "string",
+          "const": "ended"
+        },
+        {
+          "description": "Its process failed too often to be started again.",
+          "type": "string",
+          "const": "failed"
+        },
+        {
+          "description": "Its process may run, and no daemon that runs one answered.",
+          "type": "string",
+          "const": "not_running"
+        },
+        {
+          "description": "It is loaded and declares no process.",
+          "type": "string",
+          "const": "loaded"
+        },
+        {
+          "description": "A setting is wrong, so nothing of it runs.",
+          "type": "string",
+          "const": "disabled"
+        },
+        {
+          "description": "Something of it waits for the person's approval.",
+          "type": "string",
+          "const": "waiting_for_approval"
+        },
+        {
+          "description": "A setting it requires has no value, so nothing of it runs.",
+          "type": "string",
+          "const": "waiting_for_setting"
+        },
+        {
+          "description": "It works with other versions of Uniji.",
+          "type": "string",
+          "const": "other_version"
+        },
+        {
+          "description": "Its manifest, or Uniji's part of it, does not read.",
+          "type": "string",
+          "const": "left_out"
+        }
+      ]
+    },
+    "PluginProblem": {
+      "description": "Something of the plugins' folder that is not loaded.",
+      "type": "object",
+      "properties": {
+        "of": {
+          "description": "The plugin's folder, or the folder of plugins itself.",
+          "type": "string"
+        },
+        "detail": {
+          "description": "What is wrong with it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "of",
+        "detail"
+      ]
+    }
+  }
+}

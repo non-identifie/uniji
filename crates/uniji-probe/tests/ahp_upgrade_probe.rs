@@ -6,6 +6,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use serde_json::json;
+use uniji_ahp::vscode::{HostKind, Registry};
 use uniji_ahp::{Login, open_pipe};
 use uniji_probe::daemon::{Daemon, free_port};
 use uniji_probe::staged::{PipeWire, announce, player, required, settle, tape};
@@ -125,6 +126,29 @@ async fn hydra_ahp_upgrade_probe() {
     settle(&results, &readings, &CASES);
 }
 
+/// Whether the server's host, a standalone one, is published in the registry under `user_data`
+/// in the shape the hub looks VS Code's own host up in.
+async fn published(user_data: &Path) -> Reading {
+    let registry = Registry::at(user_data);
+    let deadline = tokio::time::Instant::now() + READY_WITHIN;
+    loop {
+        let read = registry.hosts();
+        let ok = matches!(read.as_deref(), Ok([HostKind::Standalone]));
+        if ok || tokio::time::Instant::now() >= deadline {
+            let detail = match read {
+                Ok(hosts) => format!("hosts published: {hosts:?}"),
+                Err(missing) => missing.to_string(),
+            };
+            return Reading {
+                case: "registry",
+                ok,
+                detail,
+            };
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 /// Its agents each need a sign-in or a download, so no turn runs.
 #[tokio::test]
 #[ignore = "needs a staged backend; run through just backend-check"]
@@ -148,7 +172,8 @@ async fn vscode_ahp_upgrade_probe() {
         .args(["--connection-token", TOKEN])
         .arg("--server-data-dir")
         .arg(home.path().join("server"))
-        .env("HOME", home.path());
+        .env("HOME", home.path())
+        .env("VSCODE_AGENT_HOST_REGISTRY_USER_DATA_PATH", home.path());
     let daemon = Daemon::spawn(command, &home.path().join("probe.log")).expect("the server starts");
     announce(&daemon);
 
@@ -162,10 +187,13 @@ async fn vscode_ahp_upgrade_probe() {
                 unreplayed: Vec::new(),
                 session: None,
             };
-            reach(async || open(&login).await, &expect).await
+            let mut readings = reach(async || open(&login).await, &expect).await;
+            readings.push(published(home.path()).await);
+            readings
         }
         Err(detail) => unreached(detail),
     };
     drop(daemon);
-    settle(&results, &readings, &REACH_CASES);
+    let cases: Vec<_> = REACH_CASES.into_iter().chain(["registry"]).collect();
+    settle(&results, &readings, &cases);
 }

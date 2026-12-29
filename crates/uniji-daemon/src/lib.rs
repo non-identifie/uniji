@@ -290,7 +290,7 @@ pub async fn run(
         roots,
         hooks: hooks::Hooks::new(hooks, Some(socket_path.clone()))
             .calling(&declared_setup)
-            .with_agent_plugins(agent_plugins),
+            .with_agent_plugins(agent_plugins.clone()),
         shims: Some(Arc::new(shim::Shims::of_this_process())),
         worktrees_excluded_from_backups: worktrees.exclude_from_backups,
         worktree_idle_grace: state::idle_grace(&worktrees),
@@ -310,12 +310,7 @@ pub async fn run(
     hub::relay(&state, relays, &instance);
     state.extensions.turn_off(tools_off);
     state.extensions.declare(declared_setup);
-    state.extensions.link(
-        extensions
-            .into_iter()
-            .map(|make| make(&state.sessions_dir))
-            .collect(),
-    );
+    link(&state, extensions, &agent_plugins);
     ipc::seed_push_with_restored(&state).await;
     reattach::resume_last_run(&state, &instance.hosts_dir(), unsettled).await;
     start_watchers(&state);
@@ -355,14 +350,28 @@ pub async fn run(
             ws: ws_listener,
             mcp: mcp_listener,
         },
-        state,
+        state.clone(),
         &opentunnel,
         &instance,
         &devices_file,
     )
     .await;
+    state.extensions.stopped().await;
     drop(claim);
     served
+}
+
+fn link(
+    state: &SharedState,
+    extensions: Vec<extension::Factory>,
+    agent_plugins: &agent_plugins::AgentPlugins,
+) {
+    let seat = extension::Seat {
+        sessions_dir: &state.sessions_dir,
+        agent_plugins,
+    };
+    let linked = extensions.into_iter().map(|make| make(&seat)).collect();
+    state.extensions.link(linked);
 }
 
 /// Sends what the previous daemon stopped before sending.

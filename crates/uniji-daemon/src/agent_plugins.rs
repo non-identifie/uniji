@@ -1,21 +1,37 @@
-//! The plugins of the folder `plugins.folder` names, read for the hooks of their
-//! `hooks.json`, as [Agent Plugins 1.1.0](https://github.com/agentplugins/agent-plugins-spec/blob/3d00b03/spec/1.1.0.md)
-//! §4.1, §5, §7.3.1 and §7.3.2 have it. Another tool puts them there, so a plugin that does not
-//! read costs its own hooks and nothing else.
+//! The plugins of the folder `plugins.folder` names, read for the hooks of their `hooks.json`
+//! and for the `app.uniji` part of their `plugin.json`, as [Agent Plugins 1.1.0](https://github.com/agentplugins/agent-plugins-spec/blob/3d00b03/spec/1.1.0.md)
+//! §4.1, §5, §7.3.1, §7.3.2 and §8.1 have it. Another tool puts them there, so a plugin that
+//! does not read costs itself and nothing else.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::Read as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use rustix::fs::OFlags;
+use semver::Version;
 use serde_json::{Map, Value};
 use uniji_config::HookEvent;
+
+mod approvals;
+mod launch;
+mod listing;
+mod part;
+mod settings;
+
+pub use approvals::{Approval, Approvals, Component, Standing};
+pub use launch::{Launch, SETTINGS_ENV, TOKEN_ENV};
+pub use listing::{LIST_PLUGINS, ListPluginsResponse, PluginListing, PluginProblem, PluginState};
+pub use part::{Part, Program};
 
 const MANIFEST: &str = "plugin.json";
 const HOOKS: &str = "hooks.json";
 const MANIFEST_SCHEMA: &str = "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json";
 const HOOKS_SCHEMA: &str = "https://agent-plugins.org/schemas/1.1.0/hooks.schema.json";
+
+/// A key of `[plugins]`, so no plugin's folder can be set under that name.
+const RESERVED: &str = "folder";
 
 /// The most of a manifest or a `hooks.json` that is read, in bytes.
 const FILE_LIMIT: u64 = 256 * 1024;
@@ -32,25 +48,99 @@ const EVENTS: [HookEvent; 5] = [
     HookEvent::Stop,
 ];
 
-/// Where plugins are looked for, and where they keep their data. Empty, it finds none.
-#[derive(Debug, Clone, Default)]
+/// Where plugins are looked for, where they keep their data and what a person set for them.
+/// Empty, it finds none.
+#[derive(Debug, Clone)]
 pub struct AgentPlugins {
     folder: Option<PathBuf>,
+    /// Where the hooks of `hooks.json` keep theirs, the same for every daemon.
     data: Option<PathBuf>,
+    /// The data directory of the daemon that runs the `app.uniji` parts.
+    daemon_dir: PathBuf,
+    version: Version,
+    given: settings::Given,
     /// Whether a person named the folder, so one that is not there is worth saying.
     is_named: bool,
+}
+
+impl Default for AgentPlugins {
+    fn default() -> Self {
+        Self {
+            folder: None,
+            data: None,
+            daemon_dir: PathBuf::new(),
+            version: Version::new(0, 0, 0),
+            given: settings::Given::default(),
+            is_named: false,
+        }
+    }
 }
 
 /// What a folder holds.
 #[derive(Debug, Default)]
 pub struct Found {
-    /// The plugins whose hooks run, by directory name.
+    /// Every plugin, by directory name.
+    pub installed: Vec<Installed>,
+    /// The plugins whose `hooks.json` runs, by directory name.
     pub plugins: Vec<AgentPlugin>,
     /// What was left out, and why.
     pub problems: Vec<Problem>,
 }
 
-/// One plugin whose hooks run.
+/// One plugin of the folder, as its manifest was read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Installed {
+    /// The name of its directory in the folder, which it is known by.
+    pub directory: String,
+    /// Its resolved root.
+    pub root: PathBuf,
+    /// The directory its `app.uniji` part keeps its data in, which belongs to one daemon.
+    pub data: PathBuf,
+    /// What its manifest calls it, or its directory where the manifest does not say.
+    pub name: String,
+    /// Its own version.
+    pub version: Option<String>,
+    /// The bytes of its manifest, so any change to it is seen.
+    pub manifest: Vec<u8>,
+    /// What it asks of the daemon, if it asks anything and that reads.
+    pub part: Option<Part>,
+    /// What keeps its `app.uniji` part from running.
+    pub hold: Option<Hold>,
+    settings: settings::Values,
+}
+
+/// Why a plugin's `app.uniji` part does not run, before anyone is asked to approve it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Hold {
+    /// The part, or the whole manifest, does not read.
+    LeftOut(String),
+    /// It works with this range of versions, and this one is outside it.
+    OtherVersion(String),
+    /// A setting is wrong, which stops its `hooks.json` too.
+    Disabled(String),
+    /// This setting has no value, which stops its `hooks.json` too.
+    Setting(String),
+}
+
+impl Hold {
+    fn stops_everything(&self) -> bool {
+        matches!(self, Self::Disabled(_) | Self::Setting(_))
+    }
+
+    fn problem(&self, version: &Version) -> String {
+        match self {
+            Self::LeftOut(why) => format!("its `app.uniji` part is left out: {why}"),
+            Self::OtherVersion(range) => {
+                format!("its `app.uniji` part works with {range}, and this is {version}")
+            }
+            Self::Disabled(why) => format!("it is disabled: {why}"),
+            Self::Setting(name) => format!("it waits for its setting `{name}`"),
+        }
+    }
+}
+
+/// One plugin whose `hooks.json` runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentPlugin {
     /// The name of its directory in the folder, which no other plugin there shares.
@@ -80,6 +170,8 @@ pub struct Problem {
     pub of: String,
     /// What is wrong with it.
     pub detail: String,
+    /// Whether the plugin's own [`Hold`] says it too.
+    pub is_its_hold: bool,
 }
 
 impl PluginHandler {
@@ -108,9 +200,14 @@ fn outside(command: &str) -> String {
 }
 
 impl AgentPlugins {
-    /// The folder `table` names, or the default one.
+    /// The folder `table` names, or the default one, for the daemon of `instance`. `version` is
+    /// what a plugin's `requires` is compared with.
     #[must_use]
-    pub fn configured(table: &uniji_config::AgentPlugins) -> Self {
+    pub fn configured(
+        table: &uniji_config::AgentPlugins,
+        instance: &uniji_config::Instance,
+        version: Version,
+    ) -> Self {
         let folder = match &table.folder {
             None => uniji_config::AgentPlugins::default_folder(),
             Some(uniji_config::PluginFolder::Folder(folder)) => Some(folder.clone()),
@@ -119,6 +216,9 @@ impl AgentPlugins {
         Self {
             folder,
             data: uniji_config::AgentPlugins::data_dir(),
+            daemon_dir: instance.data_dir().to_path_buf(),
+            version,
+            given: settings::Given::read(table.settings(), &instance.secrets()),
             is_named: table.folder.is_some(),
         }
     }
@@ -130,7 +230,37 @@ impl AgentPlugins {
             folder: Some(folder),
             data: Some(data),
             is_named: true,
+            ..Self::default()
         }
+    }
+
+    /// The same plugins, run by a daemon of `version` that keeps its files in `data_dir`.
+    #[must_use]
+    pub fn of_daemon(self, data_dir: PathBuf, version: Version) -> Self {
+        Self {
+            daemon_dir: data_dir,
+            version,
+            ..self
+        }
+    }
+
+    /// The same plugins, with the settings `table` gives them.
+    #[must_use]
+    pub fn with_settings(
+        self,
+        table: &uniji_config::AgentPlugins,
+        secrets: &uniji_config::SecretStore,
+    ) -> Self {
+        Self {
+            given: settings::Given::read(table.settings(), secrets),
+            ..self
+        }
+    }
+
+    /// What the person approved for the daemon.
+    #[must_use]
+    pub fn approvals(&self) -> Approvals {
+        Approvals::in_dir(&self.daemon_dir)
     }
 
     /// The folder read, if one is.
@@ -143,6 +273,20 @@ impl AgentPlugins {
     /// restart.
     #[must_use]
     pub fn read(&self) -> Found {
+        let mut found = self.read_folder();
+        if self.folder.is_some() {
+            for folder in self.given.folders() {
+                let is_there = |one: &Installed| one.directory == folder;
+                if !found.installed.iter().any(is_there) {
+                    let why = "no plugin that loads is in a folder of that name, so its settings are not read";
+                    found.problem(&format!("plugins.{folder}"), why);
+                }
+            }
+        }
+        found
+    }
+
+    fn read_folder(&self) -> Found {
         let mut found = Found::default();
         let (Some(folder), Some(data)) = (&self.folder, &self.data) else {
             return found;
@@ -160,7 +304,7 @@ impl AgentPlugins {
         let mut names: Vec<_> = children.flatten().map(|child| child.file_name()).collect();
         names.sort();
         for name in names {
-            found.add(&folder.join(&name), &name, data);
+            found.add(self, &folder.join(&name), &name, data);
         }
         found
     }
@@ -178,27 +322,48 @@ impl Found {
         self.problems.push(Problem {
             of: of.to_string(),
             detail: detail.into(),
+            is_its_hold: false,
         });
     }
 
-    fn add(&mut self, child: &Path, name: &OsStr, data: &Path) {
+    fn add(&mut self, of: &AgentPlugins, child: &Path, name: &OsStr, data: &Path) {
         let has = |file: &str| child.join(file).symlink_metadata().is_ok();
-        if !has(MANIFEST) || !has(HOOKS) {
+        if !has(MANIFEST) {
             return;
         }
         let directory = name.to_string_lossy().into_owned();
+        if directory == RESERVED {
+            let why = format!("`plugins.{RESERVED}` is a key of its own: give it another name");
+            return self.problem(&directory, why);
+        }
         let Ok(root) = std::fs::canonicalize(child) else {
             return self.problem(&directory, "its directory does not resolve");
         };
-        if let Some(other) = self.plugins.iter().find(|plugin| plugin.root == root) {
+        if let Some(other) = self.installed.iter().find(|plugin| plugin.root == root) {
             let same = format!("it is the plugin `{}` again", other.directory);
             return self.problem(&directory, same);
         }
         let mut notes = Vec::new();
-        let read = package_json(&root, MANIFEST)
-            .and_then(|manifest| check_manifest(&manifest, &mut notes))
-            .and_then(|()| package_json(&root, HOOKS))
-            .and_then(|hooks| handlers(&root, &hooks, &mut notes));
+        let (installed, reads) = self.installed(of, &directory, root.clone(), &mut notes);
+        let is_stopped = installed.hold.as_ref().is_some_and(Hold::stops_everything);
+        let held = installed.hold.as_ref().map(|hold| match &reads {
+            Ok(()) => hold.problem(&of.version),
+            Err(why) => why.clone(),
+        });
+        self.problems.extend(held.map(|detail| Problem {
+            of: directory.clone(),
+            detail,
+            is_its_hold: true,
+        }));
+        self.installed.push(installed);
+        if reads.is_err() {
+            return;
+        }
+        let read = if is_stopped || !has(HOOKS) {
+            Ok(Vec::new())
+        } else {
+            package_json(&root, HOOKS).and_then(|hooks| handlers(&root, &hooks, &mut notes))
+        };
         for note in notes {
             self.problem(&directory, note);
         }
@@ -213,6 +378,88 @@ impl Found {
             }),
         }
     }
+
+    /// The plugin at `root`, and whether its manifest reads.
+    fn installed(
+        &self,
+        of: &AgentPlugins,
+        directory: &str,
+        root: PathBuf,
+        notes: &mut Vec<String>,
+    ) -> (Installed, Result<(), String>) {
+        let mut plugin = Installed {
+            directory: directory.to_string(),
+            data: of.daemon_dir.join("plugins").join(directory),
+            name: directory.to_string(),
+            version: None,
+            manifest: Vec::new(),
+            part: None,
+            hold: None,
+            settings: settings::Values::default(),
+            root,
+        };
+        let mut read = || {
+            plugin.manifest = package_bytes(&plugin.root, MANIFEST)?;
+            let manifest = json(MANIFEST, &plugin.manifest)?;
+            check_manifest(&manifest, notes)?;
+            Ok(manifest)
+        };
+        let manifest = match read() {
+            Ok(manifest) => manifest,
+            Err(why) => {
+                plugin.hold = Some(Hold::LeftOut(String::clone(&why)));
+                return (plugin, Err(why));
+            }
+        };
+        let text = |key: &str| manifest.get(key).and_then(Value::as_str).map(String::from);
+        plugin.name = text("name").unwrap_or(plugin.name);
+        plugin.version = text("version");
+        let written = manifest
+            .get("extensions")
+            .and_then(|spaces| spaces.get(part::NAMESPACE));
+        match self.part(&plugin, written) {
+            Ok(part) => plugin.part = part,
+            Err(why) => plugin.hold = Some(Hold::LeftOut(why)),
+        }
+        if plugin.hold.is_none() {
+            let settled = plugin.settled(of);
+            match settled {
+                Ok(values) => plugin.settings = values,
+                Err(hold) => plugin.hold = Some(hold),
+            }
+        }
+        (plugin, Ok(()))
+    }
+
+    /// What `plugin` asks of the daemon, unless an earlier folder has its name and asks too: a
+    /// name is one plugin's on the wire.
+    fn part(&self, plugin: &Installed, written: Option<&Value>) -> Result<Option<Part>, String> {
+        let Some(written) = written else {
+            return Ok(None);
+        };
+        let mut earlier = self.installed.iter();
+        let same = earlier.find(|other| other.part.is_some() && other.name == plugin.name);
+        if let Some(same) = same {
+            let (name, other) = (&plugin.name, &same.directory);
+            return Err(format!("the plugin in `{other}` is named `{name}` too"));
+        }
+        Part::read(&plugin.root, written).map(Some)
+    }
+}
+
+impl Installed {
+    fn settled(&self, of: &AgentPlugins) -> Result<settings::Values, Hold> {
+        let range = self
+            .part
+            .as_ref()
+            .map(|part| part.wants_other_than(&of.version));
+        if let Some(range) = range.flatten() {
+            return Err(Hold::OtherVersion(range));
+        }
+        let none = BTreeMap::new();
+        let offered = self.part.as_ref().map_or(&none, |part| &part.settings);
+        of.given.settle(&self.directory, offered)
+    }
 }
 
 /// `path`, resolved, when it is inside `root`, which is resolved already.
@@ -222,6 +469,14 @@ fn inside(root: &Path, path: &Path) -> std::io::Result<Option<PathBuf>> {
 }
 
 fn package_json(root: &Path, name: &str) -> Result<Value, String> {
+    json(name, &package_bytes(root, name)?)
+}
+
+fn json(name: &str, bytes: &[u8]) -> Result<Value, String> {
+    serde_json::from_slice(bytes).map_err(|error| format!("`{name}` is not JSON: {error}"))
+}
+
+fn package_bytes(root: &Path, name: &str) -> Result<Vec<u8>, String> {
     let read = || -> std::io::Result<Result<Vec<u8>, &str>> {
         let Some(path) = inside(root, &root.join(name))? else {
             return Ok(Err("resolves outside the plugin"));
@@ -243,10 +498,9 @@ fn package_json(root: &Path, name: &str) -> Result<Value, String> {
             Ok(bytes)
         })
     };
-    let bytes = read()
+    read()
         .map_err(|error| format!("`{name}` does not read: {error}"))?
-        .map_err(|why| format!("`{name}` {why}"))?;
-    serde_json::from_slice(&bytes).map_err(|error| format!("`{name}` is not JSON: {error}"))
+        .map_err(|why| format!("`{name}` {why}"))
 }
 
 fn object<'a>(value: &'a Value, what: &str) -> Result<&'a Map<String, Value>, String> {

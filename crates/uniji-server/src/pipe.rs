@@ -56,6 +56,15 @@ pub enum OpenError {
     /// This side would not send its credential in cleartext, so only another address opens it.
     #[error(transparent)]
     Cleartext(CleartextCredential),
+    /// The backend is looked up and is not there, or cannot be used as it is: a later look may
+    /// find one that can.
+    #[error("{reason}")]
+    Away {
+        /// Why, for a person.
+        reason: String,
+        /// Nothing is wrong: the program it runs in is closed.
+        closed: bool,
+    },
     /// Anything else, with its message.
     #[error("{0}")]
     Failed(String),
@@ -178,6 +187,14 @@ impl Drop for Pipe {
 /// Serves `backend` to one client until the client drops the pipe, on the
 /// caller's tokio runtime.
 pub fn serve<B: Backend>(backend: Arc<B>) -> Pipe {
+    serve_until(backend, std::future::pending())
+}
+
+/// [`serve()`], closing the pipe once `ended` resolves, with nothing said to the client.
+pub fn serve_until<B: Backend>(
+    backend: Arc<B>,
+    ended: impl Future<Output = ()> + Send + 'static,
+) -> Pipe {
     let (mut pipe, ends) = Pipe::new();
     let Ends {
         lines,
@@ -188,7 +205,11 @@ pub fn serve<B: Backend>(backend: Arc<B>) -> Pipe {
     let session = tokio::spawn(async move {
         // A dropped `stop` reads as stopped, ending `lines` at once.
         let _stop = stop;
-        serve::session(lines, sink, backend).await;
+        let lifetime = serve::Lifetime {
+            ended,
+            initialize_within: None,
+        };
+        serve::session_until(lines, sink, backend, serve::Origin::default(), lifetime).await;
         let _ = closing.send(Delivery::Closed(None)).await;
     });
     pipe.abort_on_drop(session.abort_handle());

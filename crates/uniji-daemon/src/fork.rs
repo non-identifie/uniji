@@ -60,6 +60,27 @@ pub enum AgentCut {
     AtCursor(String),
 }
 
+/// Where a session comes from, and what its agent holds of it that its transcript does not show.
+#[derive(Debug, Clone)]
+pub struct Ancestry {
+    /// The session it comes from, and how.
+    pub origin: SessionOrigin,
+    /// `SessionHeader::inherits_through`
+    pub inherits_through: Option<String>,
+    /// `SessionHeader::unfinished_turn`
+    pub unfinished_turn: Option<String>,
+}
+
+impl From<SessionOrigin> for Ancestry {
+    fn from(origin: SessionOrigin) -> Self {
+        Self {
+            origin,
+            inherits_through: None,
+            unfinished_turn: None,
+        }
+    }
+}
+
 /// A fork from now is cut at the snapshot's end too, so a turn starting while
 /// the adapter forks stays out of its context. A turn the adapter cannot keep
 /// whole is refused rather than cut short: a tool call has no `messageId`.
@@ -79,26 +100,46 @@ pub(crate) fn cut(
     })
 }
 
-/// Where a side chat asked about the message `about` is cut: after its turn, or now.
+/// Where a side chat asked about the message `about`, or about now, is cut: after that turn, or
+/// before one still running, with what was said in it so far.
 fn side_chat_cut(
     transcript: &[TranscriptEntry],
     about: Option<&str>,
     inherited: Option<&str>,
-) -> Result<Cut, RpcError> {
-    let Some(about) = about else {
-        return cut(transcript, None, inherited);
+) -> Result<(Cut, Option<String>), RpcError> {
+    let through = match about {
+        None => transcript.len(),
+        Some(about) => after_turn_of(transcript, about)?,
     };
+    let finished = finished_turns(transcript).min(through);
+    let cut = cut_at(transcript, finished, inherited).ok_or_else(|| {
+        uncuttable(&about.map_or_else(
+            || "now".to_string(),
+            |about| format!("about message {about}"),
+        ))
+    })?;
+    let unfinished = crate::side_chat::unfinished_turn(&transcript[finished..through]);
+    Ok((cut, unfinished))
+}
+
+fn after_turn_of(transcript: &[TranscriptEntry], message: &str) -> Result<usize, RpcError> {
     let turn = transcript
         .iter()
-        .find(|entry| is_message(&entry.body, about))
+        .find(|entry| is_message(&entry.body, message))
         .map(|entry| entry.turn)
-        .ok_or_else(|| RpcError::no_fork_point(format!("no message {about}"), None))?;
-    let after = transcript
+        .ok_or_else(|| RpcError::no_fork_point(format!("no message {message}"), None))?;
+    Ok(transcript
         .iter()
         .rposition(|entry| entry.turn == turn)
-        .map_or(0, |last| last + 1);
-    cut_at(transcript, after, inherited)
-        .ok_or_else(|| uncuttable(&format!("after the turn of message {about}")))
+        .map_or(0, |last| last + 1))
+}
+
+/// How many entries the transcript's finished turns hold.
+fn finished_turns(transcript: &[TranscriptEntry]) -> usize {
+    transcript
+        .iter()
+        .rposition(|entry| matches!(entry.body, EntryBody::TurnEnd(_)))
+        .map_or(0, |end| end + 1)
 }
 
 fn is_message(body: &EntryBody, id: &str) -> bool {
@@ -214,8 +255,7 @@ struct Source {
 struct Forking {
     message_id: String,
     kept: usize,
-    origin: SessionOrigin,
-    inherits_through: Option<String>,
+    from: Ancestry,
     title: Option<String>,
     /// A hook's side chat.
     hidden: bool,
@@ -234,9 +274,12 @@ pub(crate) async fn serve(
         check_prompt(prompt, &source.prompt_capabilities)?;
     }
     let inherited = source.inherits_through.as_deref();
-    let cut = match &uniji.side_chat {
+    let (cut, unfinished_turn) = match &uniji.side_chat {
         Some(asked) => side_chat_cut(&source.transcript, asked.message_id.as_deref(), inherited)?,
-        None => cut(&source.transcript, uniji.message_id.as_deref(), inherited)?,
+        None => (
+            cut(&source.transcript, uniji.message_id.as_deref(), inherited)?,
+            None,
+        ),
     };
     let cwd = crate::ipc::validated_cwd(params.cwd.clone().map(PathBuf::from))
         .await?
@@ -245,15 +288,18 @@ pub(crate) async fn serve(
     let state = state.clone();
     // A connection that closes drops its request, and a side chat left half made would stand in
     // its source's mode.
-    tokio::spawn(async move { make(params, source, cut, cwd, title, &state).await })
-        .await
-        .map_err(|error| RpcError::internal_error(format!("the fork did not finish: {error}")))?
+    tokio::spawn(
+        async move { make(params, source, cut, unfinished_turn, cwd, title, &state).await },
+    )
+    .await
+    .map_err(|error| RpcError::internal_error(format!("the fork did not finish: {error}")))?
 }
 
 async fn make(
     params: ForkSessionRequest,
     source: Source,
     cut: Cut,
+    unfinished_turn: Option<String>,
     cwd: Option<PathBuf>,
     title: Option<String>,
     state: &Arc<SharedState>,
@@ -266,13 +312,22 @@ async fn make(
         None => SessionOrigin::forked(source_id.clone()),
     };
     let Opened { session_id, place } = match cut {
-        Cut::BeforeAnyPrompt => empty_fork(origin, &source, cwd, title, state).await?,
+        Cut::BeforeAnyPrompt => {
+            let from = Ancestry {
+                unfinished_turn,
+                ..Ancestry::from(origin)
+            };
+            empty_fork(from, &source, cwd, title, state).await?
+        }
         Cut::AfterAgentMessage { message_id, .. } if is_side_chat => {
             let side_chat = Forking {
-                inherits_through: Some(message_id.clone()),
+                from: Ancestry {
+                    origin,
+                    inherits_through: Some(message_id.clone()),
+                    unfinished_turn,
+                },
                 message_id,
                 kept: 0,
-                origin,
                 title,
                 hidden: false,
             };
@@ -286,8 +341,10 @@ async fn make(
             let fork = Forking {
                 message_id,
                 kept,
-                origin,
-                inherits_through: source.inherits_through.clone(),
+                from: Ancestry {
+                    inherits_through: source.inherits_through.clone(),
+                    ..Ancestry::from(origin)
+                },
                 title,
                 hidden: false,
             };
@@ -339,8 +396,10 @@ pub(crate) async fn side_chat_fork(
     let hidden = Forking {
         message_id,
         kept,
-        origin: SessionOrigin::forked(params.session_id.clone()),
-        inherits_through: source.inherits_through.clone(),
+        from: Ancestry {
+            inherits_through: source.inherits_through.clone(),
+            ..Ancestry::from(SessionOrigin::forked(params.session_id.clone()))
+        },
         title: None,
         hidden: true,
     };
@@ -426,7 +485,7 @@ async fn record_source_worktree(state: &SharedState, source_id: &str, fork_id: &
 }
 
 async fn empty_fork(
-    origin: SessionOrigin,
+    from: Ancestry,
     source: &Source,
     cwd: Option<PathBuf>,
     title: Option<String>,
@@ -445,8 +504,7 @@ async fn empty_fork(
         title,
     );
     let uniji = request.uniji();
-    let opening =
-        crate::ipc::create_session(request, uniji, Some(origin), state, StartSource::Fork);
+    let opening = crate::ipc::create_session(request, uniji, Some(from), state, StartSource::Fork);
     Box::pin(opening).await.map(|(_, opened)| opened)
 }
 
@@ -474,7 +532,7 @@ async fn adapter_fork(
 ) -> Result<Opened, RpcError> {
     let Some(acp_session_id) = source.acp_session_id else {
         return Err(RpcError::fork_unsupported(
-            &fork.origin.session_id,
+            &fork.from.origin.session_id,
             "the session has no agent session to fork",
         ));
     };
@@ -494,8 +552,7 @@ async fn adapter_fork(
     let (reply, replied) = tokio::sync::oneshot::channel();
     cmd_tx
         .send(DaemonCommand::ForkSession {
-            origin: fork.origin,
-            inherits_through: fork.inherits_through,
+            from: fork.from,
             acp_session_id,
             cwd,
             cut: fork.message_id,

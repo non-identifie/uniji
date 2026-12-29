@@ -7,14 +7,16 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize as _;
+use tokio::net::UnixStream;
+use uniji_client::UnixLink;
 use uniji_config::{
-    Handler, Hook, HookInput, HookKind, OnFailure, ToolHookInput, UserConfig, UserConfigError,
+    Handler, Hook, HookInput, HookKind, Instance, OnFailure, ToolHookInput, UserConfig,
+    UserConfigError,
 };
-use uniji_daemon::agent_plugins::AgentPlugins;
 use uniji_daemon::shim::{Agent, Machine, Written};
 use uniji_protocol::daemon::{
-    DaemonRequest, HookAnswer, HookDecision, RunHooksCapability, RunHooksRequest, RunHooksResponse,
-    key,
+    DaemonRequest, HookAnswer, HookDecision, Profile, RunHooksCapability, RunHooksRequest,
+    RunHooksResponse, initialize_as, key,
 };
 use uniji_protocol::envelope::{Envelope, ResponsePayload};
 
@@ -297,7 +299,8 @@ struct Caller {
 /// Has the daemon run the event's hooks, or runs them here when it never took the request.
 async fn raise(input: HookInput, caller: &Caller, socket: &Path) -> (HookAnswer, Vec<Note>) {
     let declared = UserConfig::load().map(|config| {
-        let plugins = AgentPlugins::configured(&config.plugins);
+        let instance = Instance::at(socket.parent().unwrap_or(socket));
+        let plugins = crate::config::agent_plugins(&config, &instance);
         (config.hooks, plugins)
     });
     let cwd = own_directory();
@@ -420,8 +423,13 @@ async fn ask(socket: &Path, input: &HookInput, caller: &Caller) -> Asked {
         return Asked::Untaken;
     };
     let client = crate::client_implementation();
-    let greeting = uniji_client::daemon::connect_existing(socket, &client);
-    let Ok(Ok(Some(mut daemon))) = tokio::time::timeout(GREETED_WITHIN, greeting).await else {
+    let greeting = async {
+        let stream = UnixStream::connect(socket).await?;
+        // A client's connection would link every relayed server, for each hook an agent runs.
+        let initialize = initialize_as(client, Profile::Trusted);
+        uniji_client::handshake_with(UnixLink::new(stream), initialize).await
+    };
+    let Ok(Ok(mut daemon)) = tokio::time::timeout(GREETED_WITHIN, greeting).await else {
         return Asked::Untaken;
     };
     let meta = daemon.initialized.capabilities.meta.as_ref();

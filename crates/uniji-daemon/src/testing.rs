@@ -774,6 +774,7 @@ pub struct ConfigOptionsStub {
     /// Each prompt's session and the options its turn ran under.
     turns: Arc<std::sync::Mutex<Vec<Turn>>>,
     prompts: PromptLog,
+    held_turns: Option<Gate>,
 }
 
 #[derive(Clone, Debug)]
@@ -854,7 +855,15 @@ impl ConfigOptionsStub {
             setups: SetupLog::default(),
             turns: Arc::default(),
             prompts: PromptLog::new(),
+            held_turns: None,
         }
+    }
+
+    /// Holds every turn until `gate` opens.
+    #[must_use]
+    pub fn holding_turns(mut self, gate: Gate) -> Self {
+        self.held_turns = Some(gate);
+        self
     }
 
     /// Records every prompt it is handed into `prompts`.
@@ -3846,6 +3855,7 @@ pub fn session_options_stub_runner(
         news: NewSessionLog::with_setups(config.setups.clone()),
         declares: Some(Declares::ConfigOptions(Box::new(config.clone()))),
         prompts: config.prompts.clone(),
+        gate: config.held_turns.clone(),
         ..StubKit::default()
     })
 }

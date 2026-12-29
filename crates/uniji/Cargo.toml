@@ -29,6 +29,7 @@ opentunnel = ["uniji-cli/opentunnel"]
 
 [dependencies]
 uniji-cli = { workspace = true }
+uniji-plugins = { workspace = true }
 anyhow = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 

@@ -155,7 +155,7 @@ export default {
       if (said.deny !== undefined) {
         // OpenCode answers a refused prompt with a bare error, so the reason goes where the person reads.
         const refusal = {
-          text: `A Uniji hook refused the person's last prompt, which you were not shown: ${said.deny}`,
+          text: `A Uniji hook refused the user's last prompt, which you were not shown: ${said.deny}`,
           description: `Prompt refused by a hook: ${said.deny}`,
         }
         await ctx.session.synthetic({ sessionID, ...refusal, resume: false }).catch(() => {})

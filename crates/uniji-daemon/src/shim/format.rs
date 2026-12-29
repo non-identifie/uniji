@@ -462,7 +462,7 @@ pub(super) fn refused_with_input(mut answer: HookAnswer, input: &Value) -> HookA
 /// Turns an `ask` into a deny, for an agent that cannot put a call to the person for a hook.
 pub(super) fn refused_for_approval(mut answer: HookAnswer, agent: &str) -> HookAnswer {
     let approval = format!(
-        "the person must approve this call, and {agent} cannot ask them for a hook: tell them \
+        "the user must approve this call, and {agent} cannot ask them for a hook: tell them \
          what you want to run"
     );
     answer.reason = Some(match answer.reason {

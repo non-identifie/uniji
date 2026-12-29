@@ -97,11 +97,7 @@ pub(super) async fn forward(
                 Some(now) => say_link(&*backend, &delivering, &outbound, &now),
                 None => watching_link = false,
             },
-            Some(Notice { envelope, taken }) = next_notice(&mut notices) => {
-                if queue(&outbound, &envelope) && let Some(taken) = taken {
-                    let _ = taken.send(());
-                }
-            }
+            Some(notice) = next_notice(&mut notices) => notify(&outbound, notice),
             changed = activity.changed(), if following_activity => {
                 following_activity = changed.is_ok();
                 let now = activity.borrow_and_update().clone();
@@ -156,6 +152,19 @@ pub(super) async fn forward(
         if outbound.is_closed() {
             return;
         }
+    }
+}
+
+fn notify(outbound: &Outbox, notice: Notice) {
+    match notice {
+        Notice::Send { envelope, taken } => {
+            if queue(outbound, &envelope)
+                && let Some(taken) = taken
+            {
+                let _ = taken.send(());
+            }
+        }
+        Notice::Close => outbound.overflow(),
     }
 }
 

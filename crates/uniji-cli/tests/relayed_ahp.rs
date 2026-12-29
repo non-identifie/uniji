@@ -30,15 +30,15 @@ const SESSION: &str = "ahp-session:/s";
 const CHAT: &str = "ahp-chat:/s/main";
 const PROMPT: &str = "Reply with exactly the word: ready";
 
-struct Client {
+pub(crate) struct Client {
     lines: Lines<BufReader<ReadHalf<DuplexStream>>>,
     write: WriteHalf<DuplexStream>,
     next_id: i64,
-    accepted: Value,
+    pub(crate) accepted: Value,
 }
 
 impl Client {
-    async fn to(state: &Arc<SharedState>) -> Self {
+    pub(crate) async fn to(state: &Arc<SharedState>) -> Self {
         let (client, server) = tokio::io::duplex(1 << 20);
         let (read, write) = tokio::io::split(server);
         tokio::spawn(uniji_daemon::ipc::serve_connection(
@@ -70,7 +70,7 @@ impl Client {
         id
     }
 
-    async fn call(&mut self, method: &str, params: Value) -> Value {
+    pub(crate) async fn call(&mut self, method: &str, params: Value) -> Value {
         let id = self.send(method, params).await;
         tokio::time::timeout(HANG_GUARD, async {
             loop {
@@ -83,6 +83,21 @@ impl Client {
         })
         .await
         .unwrap_or_else(|_| panic!("{method} went unanswered"))
+    }
+
+    /// The next notification of `method`.
+    pub(crate) async fn heard(&mut self, method: &str) -> Value {
+        tokio::time::timeout(HANG_GUARD, async {
+            loop {
+                let line = self.lines.next_line().await.expect("reads").expect("open");
+                let frame: Value = serde_json::from_str(&line).expect("json");
+                if frame["method"] == method {
+                    return frame["params"].clone();
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no {method} was sent"))
     }
 
     fn links(&self) -> Vec<(String, String, String)> {
@@ -99,7 +114,7 @@ impl Client {
     }
 }
 
-fn host() -> FakeHost {
+pub(crate) fn host() -> FakeHost {
     let chat = json!({
         "resource": CHAT, "title": "Main", "status": 1, "modifiedAt": "2026-12-11T10:00:00Z",
         "turns": [], "activeTurn": null,

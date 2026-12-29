@@ -60,7 +60,7 @@ fn every_unavailable_reason_has_its_wire_shape() {
             json!({"reason": "hooksNotLoaded", "name": "omp", "detail": "d"}),
         ),
         (
-            RpcError::signed_out("copilotcli", "https://api.github.com", "m", Some("d")),
+            RpcError::signed_out("copilotcli", Some("https://api.github.com"), "m", Some("d")),
             json!({
                 "reason": "signedOut", "name": "copilotcli",
                 "resource": "https://api.github.com", "detail": "d"

@@ -31,6 +31,7 @@ fn kinds() -> Vec<ServerKind> {
         keys: &[],
         session_tools: None,
         recognise: None,
+        present: None,
         relayed_by_default: false,
     };
     let relayed = ServerKind {
@@ -82,6 +83,7 @@ fn kinds() -> Vec<ServerKind> {
             })
         }),
         relayed,
+        ServerKind::vscode(),
         ServerKind::ssh(),
     ]
 }
@@ -126,7 +128,9 @@ impl Machine {
 
     fn settled(&self) -> UserConfig {
         let mut config = self.config();
-        config.relay_by_default(|kind| self.relays_by_default && kind.as_str() == "keyed");
+        config.relay_by_default(|kind| {
+            self.relays_by_default && ["keyed", "vscode"].contains(&kind.as_str())
+        });
         config
     }
 
@@ -201,6 +205,80 @@ impl Machine {
         .expect("lists");
         String::from_utf8(out).expect("utf-8")
     }
+}
+
+fn vscode() -> AddRequest {
+    AddRequest {
+        kind: Some(BackendKind::VSCODE),
+        ..AddRequest::default()
+    }
+}
+
+#[test]
+fn vs_code_is_declared_with_neither_an_address_nor_a_credential() {
+    let machine = Machine::default_instance();
+    let refuse_to_answer = |_: &str| -> Result<String> { bail!("nothing is asked") };
+    let mut out = Vec::new();
+    let kinds = kinds();
+    let context = AddContext {
+        config_path: &machine.config,
+        credentials: &machine.credentials,
+        secrets: &machine.secrets,
+        pairing: &NoPairing,
+        translator: &machine.translator,
+        ask: &refuse_to_answer,
+        device_name: "laptop",
+        ssh: &NoSsh,
+        kinds: &kinds,
+        relays_by_default: true,
+    };
+    backend::add(vscode(), &context, &mut out).expect("declares it");
+    backend::add(vscode(), &context, &mut out).expect("keeps it");
+
+    let said = String::from_utf8(out).expect("utf-8");
+    assert_eq!(
+        said,
+        "added vscode (vscode)\nrelayed by the daemon once it restarts\n\
+         kept vscode (vscode)\nrelayed by the daemon once it restarts\n"
+    );
+    let written = std::fs::read_to_string(&machine.config).expect("reads");
+    assert_eq!(written.trim(), "[servers.vscode]\nkind = \"vscode\"");
+    assert!(!machine.secrets.path().exists());
+    assert!(!machine.credentials.path().exists());
+
+    let listed = machine.list(false);
+    let row = listed.lines().nth(1).expect("a row");
+    let cells: Vec<_> = row.split_whitespace().collect();
+    assert_eq!(
+        cells,
+        ["vscode", "vscode", "VS", "Code", "-", "no", "yes", "no"]
+    );
+    let document: serde_json::Value = serde_json::from_str(&machine.list(true)).expect("JSON");
+    assert!(document["servers"][0]["address"].is_null(), "{document}");
+}
+
+#[test]
+fn an_address_is_asked_of_every_kind_but_vs_code_which_refuses_one() {
+    let machine = Machine::new();
+    let addressed = AddRequest {
+        address: Some("ws://127.0.0.1:1".into()),
+        ..vscode()
+    };
+    let refused = machine
+        .add(addressed, "")
+        .expect_err("looked up")
+        .to_string();
+    assert!(refused.contains("leave out --address"), "{refused}");
+    let unaddressed = AddRequest {
+        kind: Some(BackendKind::named("keyed")),
+        ..AddRequest::default()
+    };
+    let refused = machine
+        .add(unaddressed, "t")
+        .expect_err("nowhere")
+        .to_string();
+    assert!(refused.contains("needs --address"), "{refused}");
+    assert!(!machine.config.exists());
 }
 
 struct NoPairing;

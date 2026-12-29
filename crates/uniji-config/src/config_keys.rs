@@ -83,7 +83,9 @@ fn collect(root: &Value, schema: &Value, prefix: &str, keys: &mut Vec<ConfigKey>
                 text(entry, "description"),
                 entry,
             ));
-            continue;
+            if target.get("properties").is_none() {
+                continue;
+            }
         }
         if target.get("properties").is_some() {
             tables.push((path, text(property, "description"), target));
@@ -276,6 +278,8 @@ mod tests {
                 "opentunnel.on",
                 "opentunnel.server",
                 "plugins",
+                "plugins.<folder>",
+                "plugins.<folder>.settings",
                 "plugins.folder",
                 "redaction",
                 "redaction.agent-stderr",
@@ -367,21 +371,14 @@ mod tests {
     }
 
     #[test]
-    fn only_an_adapters_command_and_a_backends_kind_and_address_are_required() {
+    fn only_an_adapters_command_and_a_backends_kind_are_always_required() {
         let mut required: Vec<_> = config_keys()
             .into_iter()
             .filter(|key| key.required)
             .map(|key| key.name)
             .collect();
         required.sort();
-        assert_eq!(
-            required,
-            [
-                "agents.<id>.command",
-                "servers.<id>.address",
-                "servers.<id>.kind"
-            ]
-        );
+        assert_eq!(required, ["agents.<id>.command", "servers.<id>.kind"]);
     }
 
     #[test]

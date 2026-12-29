@@ -6,7 +6,10 @@ use anyhow::Result;
 use schemars::JsonSchema;
 use serde::Serialize;
 use uniji_config::{BackendKind, UserConfig};
-use uniji_daemon::agent_plugins::{AgentPlugin, AgentPlugins, Found};
+use uniji_daemon::agent_plugins::{
+    AgentPlugin, AgentPlugins, Found, ListPluginsResponse, PluginListing,
+    PluginProblem as UnreadPlugin,
+};
 use uniji_protocol::session::SessionInfo;
 
 use crate::exit::ExitKind;
@@ -165,7 +168,8 @@ pub(crate) struct Backend {
     pub(crate) id: String,
     pub(crate) kind: BackendKind,
     pub(crate) name: String,
-    pub(crate) address: String,
+    /// `null` for a server that is looked up.
+    pub(crate) address: Option<String>,
     pub(crate) off: bool,
     /// The daemon connects to it and serves its sessions.
     pub(crate) relay: bool,
@@ -182,9 +186,10 @@ pub(crate) struct DiscoveredList {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Discovered {
     pub(crate) kind: BackendKind,
-    /// What `[servers.<id>] address` would read.
-    pub(crate) address: String,
-    pub(crate) port: u16,
+    /// What `[servers.<id>] address` would read; `null` for a server that is looked up.
+    pub(crate) address: Option<String>,
+    /// `null` for a server that is looked up.
+    pub(crate) port: Option<u16>,
     /// The version it says it runs; `null` when it says none.
     pub(crate) version: Option<String>,
     /// The id it is declared under; `null` when it is not declared.
@@ -221,6 +226,31 @@ pub(crate) struct ConfigCheck<'a> {
     pub(crate) unserved_servers: Vec<String>,
     /// `null` when `plugins.folder` is `false`.
     pub(crate) agent_plugins: Option<AgentPluginFolder>,
+}
+
+/// The plugins of the person's folder.
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PluginList {
+    /// `null` when `plugins.folder` is `false`.
+    pub(crate) folder: Option<String>,
+    /// Whether a daemon said how its processes do. Without one, this is what the folder holds.
+    pub(crate) from_daemon: bool,
+    /// The plugins, in folder order.
+    pub(crate) plugins: Vec<PluginListing>,
+    /// What else is not loaded, and why, where no plugin's own state says it.
+    pub(crate) problems: Vec<UnreadPlugin>,
+}
+
+impl PluginList {
+    pub(crate) fn of(folder: Option<String>, from_daemon: bool, read: ListPluginsResponse) -> Self {
+        Self {
+            folder,
+            from_daemon,
+            plugins: read.plugins,
+            problems: read.problems,
+        }
+    }
 }
 
 /// The folder of Agent Plugins, and the plugins in it that have hooks.
@@ -353,6 +383,17 @@ pub(crate) struct Tail<'a> {
     pub(crate) transcript: &'a [uniji_protocol::entry::TranscriptEntry],
 }
 
+/// The wire's requests as they are, so it carries no schema of its own.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingRequests<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) pending_permissions:
+        &'a [uniji_protocol::permission::PermissionRequestedNotification],
+    pub(crate) pending_elicitations:
+        &'a [uniji_protocol::elicitation::ElicitationRequestedNotification],
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -373,6 +414,7 @@ mod tests {
             one::<AdapterList>("agent-list"),
             one::<OutdatedList>("agent-outdated"),
             one::<AdapterHostList>("agent-host-list"),
+            one::<PluginList>("plugin-list"),
             one::<BackendList>("server-list"),
             one::<DiscoveredList>("server-discover"),
             one::<ConfigList>("config-list"),

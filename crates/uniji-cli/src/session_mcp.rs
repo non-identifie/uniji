@@ -18,8 +18,9 @@ use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConf
 use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use uniji_protocol::daemon::{
     ArchiveSelfOutcome, ArchiveSelfRequest, ArchiveSelfResponse, AskModeRequest, AttachSelfRequest,
-    AttachSelfResponse, CloseSelfRequest, DaemonRequest, ForkSelfRequest, ListSelfRequest,
-    NeedsUserRequest, SendSelfRequest, SendSelfResponse, SetSelfTitleRequest, StartSelfRequest,
+    AttachSelfResponse, CloseSelfRequest, ConfigureSelfRequest, DaemonRequest, ForkSelfRequest,
+    ListSelfRequest, NeedsUserRequest, NeedsUserResponse, OptionChanges, SendSelfRequest,
+    SendSelfResponse, SetSelfTitleRequest, StartSelfRequest,
 };
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{
@@ -36,14 +37,14 @@ use crate::exit::{ExitKind, exit_kind};
 use crate::session::{Preview, Until};
 use crate::tool_schema::slimmed;
 use args::{
-    ArchiveArgs, AttachArgs, CloseArgs, ForkArgs, GetArgs, ListArgs, ReadReplyArgs, RenameArgs,
-    RequestAttentionArgs, SendArgs, StartArgs, UntilArg, WaitArgs,
+    ArchiveArgs, AttachArgs, CloseArgs, ConfigureArgs, ForkArgs, GetArgs, ListArgs, ReadReplyArgs,
+    RenameArgs, RequestAttentionArgs, SendArgs, StartArgs, UntilArg, WaitArgs,
 };
 use listing::{details, listing, started_in};
 use reply::{last_reply, turns_answer};
 use wording::{
-    ARCHIVE, ATTACH, ATTENTION_REQUESTED, CLOSE, FORK, GET, LIST, NOTICE_COMING, READ_REPLY,
-    RENAME, REQUEST_ATTENTION, SEND, SESSION_INSTRUCTIONS, START, WAIT,
+    ARCHIVE, ATTACH, ATTENTION_DISMISSED, ATTENTION_REQUESTED, CLOSE, CONFIGURE, FORK, GET, LIST,
+    NOTICE_COMING, READ_REPLY, RENAME, REQUEST_ATTENTION, SEND, SESSION_INSTRUCTIONS, START, WAIT,
 };
 
 /// Below the tool-call limit of the clients that set one shortest.
@@ -489,6 +490,35 @@ impl SessionServer {
         }))
     }
 
+    #[tool(description = CONFIGURE)]
+    async fn configure_session(
+        &self,
+        Parameters(args): Parameters<ConfigureArgs>,
+    ) -> CallToolResult {
+        let changed = args.id.as_ref().map_or_else(
+            || "Changed this session.".to_string(),
+            |id| format!("Changed session {id}."),
+        );
+        let request = DaemonRequest::ConfigureSelf(ConfigureSelfRequest {
+            token: self.token.clone(),
+            session_id: args.id,
+            changes: OptionChanges {
+                model: args.model,
+                effort: args.effort,
+                mode: args.mode,
+                options: args.options.unwrap_or_default(),
+            },
+        });
+        let answer = self
+            .link
+            .call_refusable(request.method(), request.params())
+            .await;
+        answered(answer.map(|_| changed).map_err(|refusal| {
+            crate::session::set::unconfirmed(&refusal.message, refusal.data.as_ref())
+                .unwrap_or(refusal.message)
+        }))
+    }
+
     #[tool(description = SEND)]
     async fn send_message(&self, Parameters(args): Parameters<SendArgs>) -> CallToolResult {
         let request = DaemonRequest::SendSelf(SendSelfRequest {
@@ -557,13 +587,17 @@ impl SessionServer {
         let request = DaemonRequest::NeedsUser(NeedsUserRequest {
             token: self.token.clone(),
             reason: args.reason,
-            details: None,
+            details: args.details,
         });
-        answered(
-            self.call(&request)
-                .await
-                .map(|_| ATTENTION_REQUESTED.to_string()),
-        )
+        answered(self.call(&request).await.and_then(|value| {
+            let answer: NeedsUserResponse =
+                serde_json::from_value(value).map_err(|error| error.to_string())?;
+            Ok(if answer.dismissed {
+                ATTENTION_DISMISSED.to_string()
+            } else {
+                ATTENTION_REQUESTED.to_string()
+            })
+        }))
     }
 }
 
@@ -579,10 +613,19 @@ impl ServerHandler for SessionServer {
 }
 
 #[cfg(test)]
+mod configure_session_tests;
+
+#[cfg(test)]
 mod get_session_tests;
 
 #[cfg(test)]
 mod read_reply_tests;
+
+#[cfg(test)]
+mod request_attention_tests;
+
+#[cfg(test)]
+mod send_message_tests;
 
 #[cfg(test)]
 mod tests {
@@ -632,6 +675,11 @@ mod tests {
             Arc::new(AtomicUsize::new(0)),
         );
         daemon_on(runner, gate).await
+    }
+
+    pub(super) async fn configurable(stub: uniji_daemon::testing::ConfigOptionsStub) -> Daemon {
+        let runner = uniji_daemon::testing::session_options_stub_runner("conf", stub);
+        daemon_on(runner, Gate::closed()).await
     }
 
     async fn daemon_on(runner: uniji_daemon::adapter::AdapterRunner, gate: Gate) -> Daemon {
@@ -1574,85 +1622,6 @@ mod tests {
         )
     }
 
-    async fn senders(state: &Arc<SharedState>, session_id: &str) -> Vec<Option<String>> {
-        let opened = uniji_daemon::ipc::handle_request(
-            ClientRequest::OpenSession(uniji_protocol::session::OpenSessionRequest {
-                session_id: session_id.to_string(),
-                limit: None,
-            }),
-            state,
-        )
-        .await
-        .expect("opens");
-        serde_json::from_value::<uniji_protocol::session::OpenSessionResponse>(opened)
-            .expect("decodes")
-            .transcript
-            .into_iter()
-            .filter_map(|entry| match entry.body {
-                uniji_protocol::entry::EntryBody::UserMessage(_) => Some(None),
-                uniji_protocol::entry::EntryBody::SessionMessage(message) => {
-                    Some(message.sender_session_id.value().map(ToString::to_string))
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn message_to(id: &str, message: &str) -> CallToolRequestParams {
-        CallToolRequestParams::new("send_message").with_arguments(
-            serde_json::json!({"id": id, "message": message})
-                .as_object()
-                .expect("an object")
-                .clone(),
-        )
-    }
-
-    #[tokio::test]
-    async fn send_message_reaches_another_session_named_as_its_sender() {
-        let daemon = daemon().await;
-        let other = other_session(&daemon).await;
-        let agent = bound_agent(&daemon).await;
-
-        let result = agent
-            .call_tool(message_to(&other, "hello"))
-            .await
-            .expect("answered");
-
-        assert_ne!(result.is_error, Some(true), "{result:?}");
-        assert_eq!(text(&result), format!("Sent to session {other}."));
-        let recorded = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let found = senders(&daemon.state, &other).await;
-                if !found.is_empty() {
-                    return found;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the message is recorded");
-        assert_eq!(recorded, vec![Some(daemon.session_id.clone())]);
-        daemon.gate.open();
-    }
-
-    #[tokio::test]
-    async fn send_message_to_itself_is_a_tool_error() {
-        let daemon = daemon().await;
-        let agent = bound_agent(&daemon).await;
-
-        let result = agent
-            .call_tool(message_to(&daemon.session_id, "hello"))
-            .await
-            .expect("answered");
-
-        assert_eq!(result.is_error, Some(true), "{result:?}");
-        assert!(
-            text(&result).contains("cannot message itself"),
-            "{result:?}"
-        );
-        daemon.gate.open();
-    }
-
     #[tokio::test]
     async fn attach_file_names_why_a_file_is_refused() {
         let daemon = daemon().await;
@@ -1920,6 +1889,7 @@ mod tests {
                 "archive_session",
                 "attach_file",
                 "close_session",
+                "configure_session",
                 "fork_session",
                 "get_session",
                 "list_sessions",
@@ -1940,6 +1910,7 @@ mod tests {
         assert_eq!(described("list_sessions").as_deref(), Some(LIST));
         assert_eq!(described("get_session").as_deref(), Some(GET));
         assert_eq!(described("close_session").as_deref(), Some(CLOSE));
+        assert_eq!(described("configure_session").as_deref(), Some(CONFIGURE));
         assert_eq!(described("rename_session").as_deref(), Some(RENAME));
         assert_eq!(described("fork_session").as_deref(), Some(FORK));
         assert_eq!(
@@ -1971,9 +1942,9 @@ mod tests {
     #[test]
     fn the_tool_definitions_fit_their_budget() {
         let tools = super::slimmed(SessionServer::tool_router()).list_all();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         let definitions = serde_json::to_string(&tools).expect("encodes");
-        assert!(definitions.len() < 6_500, "{} bytes", definitions.len());
+        assert!(definitions.len() < 7_200, "{} bytes", definitions.len());
         assert!(!definitions.contains("$schema"), "{definitions}");
         assert!(!definitions.contains("null"), "{definitions}");
     }

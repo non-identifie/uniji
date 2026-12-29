@@ -39,7 +39,7 @@ pub(crate) async fn connect(declared: Declared) -> Result<Box<dyn Link>> {
 
 /// A translator in this process, carried as a link.
 #[derive(Debug)]
-struct PipeLink(Pipe);
+pub(crate) struct PipeLink(pub(crate) Pipe);
 
 impl Link for PipeLink {
     fn split(self: Box<Self>) -> (Box<dyn LineSink>, Box<dyn LineSource>) {

@@ -48,7 +48,9 @@ pub(crate) fn insert_backend(
     let (backends, inline) = table_at(document.as_table_mut(), false, "servers", &shown)?;
     let (table, inline) = table_at(backends, inline, backend.id, &shown)?;
     table.insert("kind", value(backend.kind.as_str()));
-    table.insert("address", value(backend.address));
+    if !backend.address.is_empty() {
+        table.insert("address", value(backend.address));
+    }
     if let Some(name) = backend.name {
         table.insert("name", value(name));
     }

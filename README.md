@@ -127,7 +127,7 @@ walks through the first prompt.
 - There is no Windows build and no build for Intel Macs.
 - It is in beta. The wire format and the session files change between releases without
   migration, so clients and the daemon have to be upgraded together, and the
-  `uniji session` verbs are still marked experimental.
+  `uniji session` verbs and [plugins](docs/plugin-protocol.md) are still marked experimental.
 
 ## Documentation
 

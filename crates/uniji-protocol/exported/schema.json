@@ -282,6 +282,10 @@
     "AdvertisedBackend": {
       "description": "One backend, as listed under [`key::BACKENDS`](crate::meta::key::BACKENDS); a server lists\nitself first.",
       "properties": {
+        "away": {
+          "description": "It is down because it is closed, and nothing is wrong; the server still looks for it.",
+          "type": "boolean"
+        },
         "capabilities": {
           "anyOf": [
             {

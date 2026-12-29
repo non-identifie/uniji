@@ -9,6 +9,7 @@ use crate::method as protocol;
 use crate::session::{NewSessionRequest, SessionId, SessionInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// The method names only the daemon serves.
 pub mod method {
@@ -43,6 +44,8 @@ pub mod method {
     /// Ask the person on the calling session's card for a mode a start scheduled for later
     /// names, when it asks less than the caller's.
     pub const SELF_ASK_MODE: &str = "_sh.uniji/self/ask_mode";
+    /// Change a session's options, under the authority of a token.
+    pub const SELF_CONFIGURE: &str = "_sh.uniji/self/configure";
 }
 
 /// The capabilities, under `capabilities._meta`, that announce [`method`].
@@ -69,7 +72,8 @@ pub const PROFILE_MEMBER: &str = "profile";
 pub enum Profile {
     /// A program a person uses, or any ACP client.
     Client,
-    /// The connection the daemon's own tools and plugins use.
+    /// The connection the daemon's own tools, plugins and `uniji hook` use. The hub links it to no
+    /// relayed server.
     Trusted,
 }
 
@@ -110,7 +114,7 @@ pub fn initialize_as(info: Implementation, profile: Profile) -> InitializeReques
     request
 }
 
-const SELF_METHODS: [&str; 10] = [
+const SELF_METHODS: [&str; 11] = [
     method::SELF_ARCHIVE,
     method::SELF_NEEDS_USER,
     method::SELF_SET_TITLE,
@@ -121,9 +125,10 @@ const SELF_METHODS: [&str; 10] = [
     method::SELF_SEND,
     method::SELF_ATTACH,
     method::SELF_ASK_MODE,
+    method::SELF_CONFIGURE,
 ];
 
-const TRUSTED_GRANTED: [&str; 18] = [
+const TRUSTED_GRANTED: [&str; 19] = [
     protocol::INITIALIZE,
     protocol::LIST_SESSIONS,
     protocol::NEW_SESSION,
@@ -142,6 +147,7 @@ const TRUSTED_GRANTED: [&str; 18] = [
     protocol::SUBSCRIBE,
     protocol::LIST_DIRECTORY,
     protocol::LIST_AGENTS,
+    method::RUN_HOOKS,
 ];
 
 const OWN: [&str; 4] = [
@@ -453,6 +459,46 @@ pub struct SendSelfResponse {
     pub queued: bool,
 }
 
+/// The options to change on a session, each by a value or a name its agent offers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionChanges {
+    /// The option of category `model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The option of category `thought_level`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// The option of category `mode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Any other option by its `configId`: a choice, or a boolean.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: BTreeMap<String, Value>,
+}
+
+/// `_sh.uniji/self/configure`'s params: a session's options changed, for a token still bound.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigureSelfRequest {
+    /// The token bound to the calling session.
+    pub token: String,
+    /// The session to change; absent is the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    /// What to change.
+    #[serde(flatten)]
+    pub changes: OptionChanges,
+}
+
+/// `_sh.uniji/self/configure`'s result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigureSelfResponse {
+    /// The session's whole option set, as `session/set_config_option` answers it.
+    pub config_options: Vec<crate::session_options::SessionConfigOption>,
+}
+
 /// `_sh.uniji/self/attach`'s params: a file the session a token is bound to hands the person,
 /// recorded in its turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -512,13 +558,15 @@ pub struct DiscoverServersResponse {
     pub servers: Vec<DiscoveredServer>,
 }
 
-/// A server running on the daemon's machine that its configuration does not declare.
+/// A server on the daemon's machine that its configuration does not declare.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredServer {
-    /// The kind it answered as, as `[servers.<id>] kind` reads.
+    /// Its kind, as `[servers.<id>] kind` reads.
     pub kind: String,
-    /// Where the daemon's machine reaches it, as `[servers.<id>] address` reads.
-    pub address: String,
+    /// Where the daemon's machine reaches it, as `[servers.<id>] address` reads; `None` for a
+    /// kind that is looked up, which may be installed and not running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
     /// The `uniji server add` command that declares it, run on the daemon's machine.
     pub command: String,
 }
@@ -628,6 +676,8 @@ pub enum DaemonRequest {
     AttachSelf(AttachSelfRequest),
     /// The calling session asks for a mode it schedules a session in.
     AskMode(AskModeRequest),
+    /// The calling session changes a session's options.
+    ConfigureSelf(ConfigureSelfRequest),
     /// The daemon stops.
     Shutdown,
     /// The daemon rereads its agents.
@@ -659,6 +709,7 @@ impl DaemonRequest {
             method::SELF_SEND => params_of(params).map(Self::SendSelf),
             method::SELF_ATTACH => params_of(params).map(Self::AttachSelf),
             method::SELF_ASK_MODE => params_of(params).map(Self::AskMode),
+            method::SELF_CONFIGURE => params_of(params).map(Self::ConfigureSelf),
             method::SHUTDOWN => Ok(Self::Shutdown),
             method::RELOAD_AGENTS => Ok(Self::ReloadAgents),
             method::DISCOVER_SERVERS => Ok(Self::DiscoverServers),
@@ -681,6 +732,7 @@ impl DaemonRequest {
             Self::SendSelf(_) => method::SELF_SEND,
             Self::AttachSelf(_) => method::SELF_ATTACH,
             Self::AskMode(_) => method::SELF_ASK_MODE,
+            Self::ConfigureSelf(_) => method::SELF_CONFIGURE,
             Self::Shutdown => method::SHUTDOWN,
             Self::ReloadAgents => method::RELOAD_AGENTS,
             Self::DiscoverServers => method::DISCOVER_SERVERS,
@@ -702,6 +754,7 @@ impl DaemonRequest {
             Self::SendSelf(params) => serde_json::to_value(params),
             Self::AttachSelf(params) => serde_json::to_value(params),
             Self::AskMode(params) => serde_json::to_value(params),
+            Self::ConfigureSelf(params) => serde_json::to_value(params),
             Self::RunHooks(params) => serde_json::to_value(params),
             Self::Shutdown | Self::ReloadAgents | Self::DiscoverServers => Ok(Value::Null),
         };
@@ -792,7 +845,7 @@ mod tests {
     }
 
     #[test]
-    fn the_trusted_profile_is_refused_twenty_one_methods_and_no_other() {
+    fn the_trusted_profile_is_refused_what_only_a_client_is_granted_and_no_more() {
         let mut expected = vec![
             protocol::ARCHIVE,
             protocol::AUTH_LOGIN,
@@ -815,7 +868,6 @@ mod tests {
             method::SHUTDOWN,
             method::RELOAD_AGENTS,
             method::DISCOVER_SERVERS,
-            method::RUN_HOOKS,
         ];
         let mut refused: Vec<&str> = protocol::ALL
             .iter()
@@ -865,6 +917,15 @@ mod tests {
                 token: "tok".to_string(),
                 session_id: "s:1".to_string(),
                 message: "hi".to_string(),
+            }),
+            DaemonRequest::ConfigureSelf(ConfigureSelfRequest {
+                token: "tok".to_string(),
+                session_id: None,
+                changes: OptionChanges {
+                    model: Some("opus".to_string()),
+                    options: [("ultracode".to_string(), json!(true))].into(),
+                    ..OptionChanges::default()
+                },
             }),
             DaemonRequest::ReloadAgents,
             DaemonRequest::RunHooks(RunHooksRequest {

@@ -174,16 +174,17 @@ impl Connectors {
     /// The future fails as [`Self::link`] and [`handshake`] do, and when the
     /// connector hands over no link within ten seconds.
     pub fn dial(&self, declared: Declared, client: Implementation) -> Dial {
-        let address = declared.backend.address.clone();
+        let named = if declared.backend.kind.needs_address() {
+            declared.backend.address.clone()
+        } else {
+            declared.id.0.clone()
+        };
         let linking = self.link(declared);
         Box::pin(async move {
             let link = tokio::time::timeout(DIAL_TIMEOUT, linking)
                 .await
                 .map_err(|_| {
-                    anyhow!(
-                        "{address} did not answer within {}s",
-                        DIAL_TIMEOUT.as_secs()
-                    )
+                    anyhow!("{named} did not answer within {}s", DIAL_TIMEOUT.as_secs())
                 })??;
             handshake(link, &client).await
         })

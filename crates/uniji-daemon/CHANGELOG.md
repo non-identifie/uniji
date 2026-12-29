@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `_sh.uniji/self/configure` changes the options of any session for a session's tools. A mode that
+  asks less than the caller's waits on the caller's permission card, and nothing changes before it
+  is allowed. A relayed server's refusal keeps its `reason` and `confirm`.
 - `_sh.uniji/self/needs_user` from a session on a relayed server marks its row for every client
   connected through the daemon, until a dismissal, a person's prompt, a new turn or an archive.
 - `[sessions] auto-title` has a title generated for a session nobody has named, once a turn ends.

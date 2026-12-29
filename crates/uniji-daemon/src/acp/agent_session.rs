@@ -316,7 +316,6 @@ pub(super) async fn open_agent_session(
             cut,
             seed,
             from: _,
-            inherits_through: _,
         } => {
             let (session, declared) = fork_session(
                 cx,

@@ -1,0 +1,2703 @@
+{
+  "$defs": {
+    "AnsweredHook": {
+      "additionalProperties": false,
+      "description": "One event a plugin answers. Its members are those of a `[[hooks]]` entry, in `snake_case`.",
+      "properties": {
+        "event": {
+          "$ref": "#/$defs/HookEvent",
+          "description": "The event, any but `DaemonStart` and `SessionEnd`, which wait on no answer."
+        },
+        "on_failure": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OnFailure"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What a failure reads as, overriding the event's default."
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StartSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Narrows `SessionStart` to one source. Refused on any other event."
+        },
+        "timeout": {
+          "description": "Seconds before the request is withdrawn and the hook fails. Defaults to 30, or 300 for\nan observer.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "tool": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolFilter"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Narrows a tool event to one kind of call. Refused on an event that has none."
+        }
+      },
+      "required": [
+        "event"
+      ],
+      "type": "object"
+    },
+    "ArchiveOrigin": {
+      "description": "Who asked for an archive.",
+      "oneOf": [
+        {
+          "const": "client",
+          "description": "A person, by a swipe or `/archive` in a client.",
+          "type": "string"
+        },
+        {
+          "const": "tool",
+          "description": "An agent archiving its own session with `archive_session`.",
+          "type": "string"
+        },
+        {
+          "const": "agent",
+          "description": "An agent archiving another session with `archive_session({id})`.",
+          "type": "string"
+        }
+      ]
+    },
+    "CommandInvokedNotification": {
+      "description": "One invocation delivered to the plugin that owns the command.\n\nRouted to that one connection rather than broadcast, like a hook and unlike\nan [`Event`] — a command belongs to the plugin that registered it.\n`command` is the **bare** name the plugin registered, never the qualified\nform: a plugin should not have to strip its own name back off, nor behave\ndifferently because some other plugin happens to have collided with it.",
+      "properties": {
+        "args": {
+          "default": "",
+          "description": "Everything the user typed after the command name, unparsed.",
+          "type": "string"
+        },
+        "command": {
+          "description": "The bare name the plugin registered.",
+          "type": "string"
+        },
+        "session_id": {
+          "description": "The session the composer was in, when it was in one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "type": "object"
+    },
+    "CommandSpec": {
+      "description": "One command a plugin contributes: what a composer needs to offer it, and no more.",
+      "properties": {
+        "description": {
+          "default": "",
+          "description": "One line, shown beside the name wherever a client lists commands.",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "CommandsChangedNotification": {
+      "description": "The registry after a change, pushed to every promoted connection.\n\nA full snapshot rather than a delta: the registry is small, and a client that\nmissed one delta would be wrong about the command list until it reconnected\n— which is the failure the live push exists to remove.",
+      "properties": {
+        "commands": {
+          "description": "Every registered command after the change.",
+          "items": {
+            "$ref": "#/$defs/RegisteredCommand"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "commands"
+      ],
+      "type": "object"
+    },
+    "ControlInvokedRequest": {
+      "description": "[`method::CONTROL_INVOKED`]'s params. An error in answer refuses, its `message` the sentence\nthe person reads.",
+      "properties": {
+        "control": {
+          "description": "The control's `id`.",
+          "type": "string"
+        },
+        "item": {
+          "description": "The item's `id`.",
+          "type": "string"
+        },
+        "session_id": {
+          "description": "The session the item was published for.",
+          "type": "string"
+        },
+        "value": {
+          "description": "What to set it to: a boolean for a `switch`, absent for a `button`."
+        }
+      },
+      "required": [
+        "session_id",
+        "item",
+        "control"
+      ],
+      "type": "object"
+    },
+    "ControlInvokedResponse": {
+      "description": "The answer to [`method::CONTROL_INVOKED`]. The daemon reads nothing of it.",
+      "type": "object"
+    },
+    "ControlType": {
+      "anyOf": [
+        {
+          "const": "switch",
+          "description": "On or off.",
+          "type": "string"
+        },
+        {
+          "const": "button",
+          "description": "Pressed.",
+          "type": "string"
+        },
+        {
+          "description": "A type this build does not know, kept as received. A client draws nothing for it.",
+          "type": "string"
+        }
+      ],
+      "description": "How a control is used."
+    },
+    "FileModifyInput": {
+      "description": "What a file change does.",
+      "properties": {
+        "operations": {
+          "description": "Each change, in no promised order.",
+          "items": {
+            "$ref": "#/$defs/FileOperation"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "operations"
+      ],
+      "type": "object"
+    },
+    "FileModifyResult": {
+      "description": "How a file change went: `{}` when it was made.",
+      "properties": {
+        "error": {
+          "description": "Why it failed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "FileOperation": {
+      "description": "One change to one file, its paths absolute save as [`FileReadInput::path`] says.",
+      "oneOf": [
+        {
+          "description": "Part of the file is replaced.",
+          "properties": {
+            "kind": {
+              "const": "edit",
+              "type": "string"
+            },
+            "path": {
+              "description": "The file.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The whole file is written.",
+          "properties": {
+            "kind": {
+              "const": "write",
+              "type": "string"
+            },
+            "path": {
+              "description": "The file.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The file is deleted.",
+          "properties": {
+            "kind": {
+              "const": "delete",
+              "type": "string"
+            },
+            "path": {
+              "description": "The file.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The file is moved.",
+          "properties": {
+            "from": {
+              "description": "Where it was.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "move",
+              "type": "string"
+            },
+            "to": {
+              "description": "Where it goes.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "from",
+            "to"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "FileReadInput": {
+      "description": "What a file read reads.",
+      "properties": {
+        "path": {
+          "description": "The file's path, absolute save where the agent does not say what the model's relative or\n`~` path is relative to.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "FileReadResult": {
+      "anyOf": [
+        {
+          "description": "The file was read.",
+          "properties": {
+            "content": {
+              "description": "What it holds.",
+              "items": {
+                "$ref": "#/$defs/ProfileContent"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "content"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The read failed.",
+          "properties": {
+            "error": {
+              "description": "Why.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "What a file read gave."
+    },
+    "HookEvent": {
+      "description": "One point of a session's life a hook can name, by Claude Code's name for it.",
+      "oneOf": [
+        {
+          "const": "DaemonStart",
+          "description": "The daemon finished starting.",
+          "type": "string"
+        },
+        {
+          "const": "SessionStart",
+          "description": "A session started, whatever its source.",
+          "type": "string"
+        },
+        {
+          "const": "SessionEnd",
+          "description": "A session stopped being live.",
+          "type": "string"
+        },
+        {
+          "const": "UserPromptSubmit",
+          "description": "Someone sent the agent a prompt, and the hook may refuse it, replace its text, or add to\nit.",
+          "type": "string"
+        },
+        {
+          "const": "Stop",
+          "description": "A turn ended. A `[[hooks]]` entry runs after neither a cancel nor a failure, and a plugin\nis told of every ending.",
+          "type": "string"
+        },
+        {
+          "const": "PreArchive",
+          "description": "A session is about to archive, and the hook may refuse or ask the agent to check first.",
+          "type": "string"
+        },
+        {
+          "const": "PostArchive",
+          "description": "A session was archived, and the removal of its worktree finished or declined.",
+          "type": "string"
+        },
+        {
+          "const": "PostWorktreeCreate",
+          "description": "The daemon made or rebuilt a session's worktree, and the hook may refuse it.",
+          "type": "string"
+        },
+        {
+          "const": "PreToolUse",
+          "description": "An agent is about to run a tool, and the hook may refuse, ask the person, or change the\ninput.",
+          "type": "string"
+        },
+        {
+          "const": "PostToolUse",
+          "description": "An agent ran a tool, and the hook may hand the agent more context.",
+          "type": "string"
+        },
+        {
+          "const": "SessionTitle",
+          "description": "A title is asked for, and the hook may give it.",
+          "type": "string"
+        }
+      ]
+    },
+    "HookEventAnswer": {
+      "description": "The object a `[[hooks]]` command prints.",
+      "properties": {
+        "additional_context": {
+          "description": "Text for the agent's model.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "decision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HookEventDecision"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What becomes of the action; the event says which it reads."
+        },
+        "reason": {
+          "description": "Why, or the text a `continue` sends the agent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "The title, for `SessionTitle`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updated_input": {
+          "description": "What replaces a tool's input, or a prompt's text."
+        }
+      },
+      "type": "object"
+    },
+    "HookEventDecision": {
+      "description": "A decision a plugin gives.",
+      "oneOf": [
+        {
+          "const": "allow",
+          "description": "The action goes ahead.",
+          "type": "string"
+        },
+        {
+          "const": "deny",
+          "description": "The action is refused.",
+          "type": "string"
+        },
+        {
+          "const": "ask",
+          "description": "The person decides.",
+          "type": "string"
+        },
+        {
+          "const": "continue",
+          "description": "The session's agent is sent the `reason`.",
+          "type": "string"
+        }
+      ]
+    },
+    "HookEventNotification": {
+      "description": "One delivered hook. Internally tagged on `hook_event_name`, so each member carries\nexactly its own payload: a flat struct of optional fields would put three\nnulls on the wire for every `DaemonStart`, and leave a plugin unable to\ntell \"absent because this event has no session\" from \"absent because the\ndaemon forgot\".",
+      "oneOf": [
+        {
+          "description": "The daemon finished starting.",
+          "properties": {
+            "hook_event_name": {
+              "const": "DaemonStart",
+              "type": "string"
+            },
+            "protocol_version": {
+              "description": "The version agreed with *this* plugin, not the daemon's own — it is\nthe one that governs what the daemon will send it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "hook_event_name",
+            "protocol_version"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/SessionStartInput",
+          "description": "A session started. The payload is the one a `SessionStart` command reads.",
+          "properties": {
+            "hook_event_name": {
+              "const": "SessionStart",
+              "type": "string"
+            }
+          },
+          "required": [
+            "hook_event_name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A session stopped being live.",
+          "properties": {
+            "hook_event_name": {
+              "const": "SessionEnd",
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/SessionCloseReason",
+              "description": "Why it closed."
+            },
+            "session_id": {
+              "description": "The session that closed.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "hook_event_name",
+            "session_id",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/StopInput",
+          "description": "A turn ended. The payload is the one a `Stop` command reads.",
+          "properties": {
+            "hook_event_name": {
+              "const": "Stop",
+              "type": "string"
+            }
+          },
+          "required": [
+            "hook_event_name"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/PostArchiveInput",
+          "description": "A session was archived. The payload is the one a `PostArchive` command reads.",
+          "properties": {
+            "hook_event_name": {
+              "const": "PostArchive",
+              "type": "string"
+            }
+          },
+          "required": [
+            "hook_event_name"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "HookEventRequest": {
+      "description": "One event asked of a plugin that answers it: the object a `[[hooks]]` command is fed, in the\nhooks' own `snake_case`.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/SessionStartInput",
+          "description": "A session started.",
+          "properties": {
+            "hook_event_name": {
+              "const": "SessionStart",
+              "type": "string"
+            }
+          },
+          "required": [
+            "hook_event_name"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/PromptInput",
+          "description": "A prompt is about to reach the agent.",
+          "properties": {
+            "hook_event_name": {
+              "const": "UserPromptSubmit",
+              "type": "string"
+            }
+          },
+          "required": [
+            "hook_event_name"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/StopInput",
+          "description": "A turn ended.",
+          "properties": {
+            "hook_event_name": {
+              "const": "Stop",
+              "type": "string"
+            }
+          },
+          "required": [
+            "hook_event_name"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/PreArchiveInput",
+          "description": "A session is about to be archived.",
+          "properties": {
+            "hook_event_name": {
+              "const": "PreArchive",
+              "type": "string"
+            }
+          },
+          "required": [
+            "hook_event_name"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/PostArchiveInput",
+          "description": "A session was archived.",
+          "properties": {
+            "hook_event_name": {
+              "const": "PostArchive",
+              "type": "string"
+            }
+          },
+          "required": [
+            "hook_event_name"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/PostWorktreeCreateInput",
+          "description": "The daemon made a session's worktree.",
+          "properties": {
+            "hook_event_name": {
+              "const": "PostWorktreeCreate",
+              "type": "string"
+            }
+          },
+          "required": [
+            "hook_event_name"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ToolCall",
+          "description": "A tool is about to run.",
+          "properties": {
+            "hook_event_name": {
+              "const": "PreToolUse",
+              "type": "string"
+            }
+          },
+          "required": [
+            "hook_event_name"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ToolCallEnded",
+          "description": "A tool ran.",
+          "properties": {
+            "hook_event_name": {
+              "const": "PostToolUse",
+              "type": "string"
+            }
+          },
+          "required": [
+            "hook_event_name"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/SessionTitleInput",
+          "description": "A session's title was asked for.",
+          "properties": {
+            "hook_event_name": {
+              "const": "SessionTitle",
+              "type": "string"
+            }
+          },
+          "required": [
+            "hook_event_name"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "HookEventResponse": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/HookEventAnswer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "What a plugin answers an event with. `null` is no opinion, as an empty object is."
+    },
+    "InvokeCommandRequest": {
+      "description": "`invoke_command` — a client asking for a registered verb to run. `name` is\nthe [`invoke_as`](RegisteredCommand::invoke_as) the registry served.",
+      "properties": {
+        "args": {
+          "default": "",
+          "description": "Everything the user typed after the command name, unparsed. Splitting it\nis the plugin's business — the daemon has no idea what any command's\narguments mean.",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "session_id": {
+          "description": "The session the composer was in, when it was in one. A command that acts\non \"the current session\" has no other way to learn which that is.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "InvokeCommandResponse": {
+      "description": "`invoke_command` acknowledges that the invocation reached the owning plugin,\nnot that the plugin did anything with it: a command's effect arrives through\nthe ordinary session verbs the plugin calls back, on their own timing. Empty,\nso it can gain members.",
+      "type": "object"
+    },
+    "InvokeControlRequest": {
+      "description": "[`method::INVOKE_CONTROL`]'s params: the control as the row held it.",
+      "properties": {
+        "control": {
+          "description": "The control's `id`.",
+          "type": "string"
+        },
+        "item": {
+          "description": "The item's `id`.",
+          "type": "string"
+        },
+        "plugin": {
+          "description": "The item's `plugin`.",
+          "type": "string"
+        },
+        "session_id": {
+          "description": "The session whose row held the item.",
+          "type": "string"
+        },
+        "value": {
+          "description": "What to set it to: a boolean for a `switch`, absent for a `button`."
+        }
+      },
+      "required": [
+        "session_id",
+        "plugin",
+        "item",
+        "control"
+      ],
+      "type": "object"
+    },
+    "InvokeControlResponse": {
+      "description": "The answer to [`method::INVOKE_CONTROL`], once the plugin took it.",
+      "type": "object"
+    },
+    "ItemControl": {
+      "description": "Something a person may do about an item.",
+      "properties": {
+        "group": {
+          "description": "The heading it goes under. Neighbours with the same one share it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "The plugin's own name for the control, unique in the item.",
+          "type": "string"
+        },
+        "label": {
+          "description": "What it says.",
+          "type": "string"
+        },
+        "type": {
+          "$ref": "#/$defs/ControlType",
+          "description": "How it is used."
+        },
+        "value": {
+          "description": "What it is set to: a boolean for a `switch`, absent for a `button`."
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "label"
+      ],
+      "type": "object"
+    },
+    "ItemFact": {
+      "description": "A label and its value.",
+      "properties": {
+        "label": {
+          "description": "What the value is of.",
+          "type": "string"
+        },
+        "value": {
+          "description": "The value.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "value"
+      ],
+      "type": "object"
+    },
+    "ItemKind": {
+      "anyOf": [
+        {
+          "const": "change_request",
+          "description": "A change proposed to a repository.",
+          "type": "string"
+        },
+        {
+          "const": "task",
+          "description": "Something to be done.",
+          "type": "string"
+        },
+        {
+          "description": "A kind this build does not know, kept as received. Drawn with a plain glyph.",
+          "type": "string"
+        }
+      ],
+      "description": "What sort of thing an item is."
+    },
+    "ItemMark": {
+      "anyOf": [
+        {
+          "const": "conflict",
+          "description": "It conflicts with something else.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Something about it failed.",
+          "type": "string"
+        },
+        {
+          "const": "changes",
+          "description": "Changes to it are asked for.",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "Something about it is running.",
+          "type": "string"
+        },
+        {
+          "const": "draft",
+          "description": "It is not ready to be looked at.",
+          "type": "string"
+        },
+        {
+          "const": "ready",
+          "description": "It is ready to go ahead.",
+          "type": "string"
+        },
+        {
+          "const": "merged",
+          "description": "It went in.",
+          "type": "string"
+        },
+        {
+          "const": "closed",
+          "description": "It was closed.",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "No shape: the kind's glyph alone.",
+          "type": "string"
+        },
+        {
+          "description": "A mark this build does not know, kept as received. Read by the state's `word`.",
+          "type": "string"
+        }
+      ],
+      "description": "The shape a state is drawn in."
+    },
+    "ItemState": {
+      "description": "Where an item stands.",
+      "properties": {
+        "changed_at": {
+          "description": "When the state last changed, in Unix epoch milliseconds: the latest wins between two\nitems as urgent.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mark": {
+          "$ref": "#/$defs/ItemMark",
+          "description": "The state's shape."
+        },
+        "urgency": {
+          "$ref": "#/$defs/ItemUrgency",
+          "description": "How much it asks of a person, which picks the item that speaks for the session."
+        },
+        "word": {
+          "description": "The state in words, shown and read aloud.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "word",
+        "mark",
+        "urgency",
+        "changed_at"
+      ],
+      "type": "object"
+    },
+    "ItemUrgency": {
+      "anyOf": [
+        {
+          "const": "blocked",
+          "description": "It is stuck until somebody acts.",
+          "type": "string"
+        },
+        {
+          "const": "active",
+          "description": "It is under way.",
+          "type": "string"
+        },
+        {
+          "const": "ready",
+          "description": "It waits to be taken further.",
+          "type": "string"
+        },
+        {
+          "const": "done",
+          "description": "Nothing is left to do.",
+          "type": "string"
+        },
+        {
+          "description": "An urgency this build does not know, kept as received. It ranks last.",
+          "type": "string"
+        }
+      ],
+      "description": "How much an item asks of a person, most first."
+    },
+    "ListCommandsResponse": {
+      "description": "`list_commands` — the whole registry, for any client. A **client** verb, not\na plugin one: the reach rule is that plugin output renders on every client,\nand a composer that could only learn about commands by being a plugin would\nbe exactly the local-only surface the rule exists to prevent.",
+      "properties": {
+        "commands": {
+          "description": "Every registered command, ordered by plugin and then command.",
+          "items": {
+            "$ref": "#/$defs/RegisteredCommand"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "commands"
+      ],
+      "type": "object"
+    },
+    "ListPluginsResponse": {
+      "description": "The answer to [`LIST_PLUGINS`].",
+      "properties": {
+        "plugins": {
+          "description": "The plugins, in folder order.",
+          "items": {
+            "$ref": "#/$defs/PluginListing"
+          },
+          "type": "array"
+        },
+        "problems": {
+          "description": "What else is not loaded, and why, where no plugin's own state says it.",
+          "items": {
+            "$ref": "#/$defs/PluginProblem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "plugins",
+        "problems"
+      ],
+      "type": "object"
+    },
+    "McpInput": {
+      "description": "A call of an MCP server's tool.",
+      "properties": {
+        "arguments": {
+          "additionalProperties": true,
+          "description": "What it is called with, `{}` where the call names nothing.",
+          "type": "object"
+        },
+        "name": {
+          "description": "The tool's name on that server.",
+          "type": "string"
+        },
+        "server": {
+          "description": "The server's name, which Uniji adds to the standard's fields.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "server",
+        "name",
+        "arguments"
+      ],
+      "type": "object"
+    },
+    "OnFailure": {
+      "description": "What a hook that crashes, times out or answers badly is read as.",
+      "oneOf": [
+        {
+          "const": "allow",
+          "description": "The action goes ahead as if the hook had no opinion.",
+          "type": "string"
+        },
+        {
+          "const": "deny",
+          "description": "The action is held.",
+          "type": "string"
+        }
+      ]
+    },
+    "PluginListing": {
+      "description": "One plugin of the person's folder.",
+      "properties": {
+        "detail": {
+          "description": "Why, when the state alone does not say.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "folder": {
+          "description": "The name of its folder, which it is known by.",
+          "type": "string"
+        },
+        "name": {
+          "description": "What its manifest calls it.",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/PluginState",
+          "description": "How it stands."
+        },
+        "unapproved": {
+          "description": "What it would run that the person has not approved.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "version": {
+          "description": "Its own version.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "folder",
+        "name",
+        "state"
+      ],
+      "type": "object"
+    },
+    "PluginProblem": {
+      "description": "Something of the plugins' folder that is not loaded.",
+      "properties": {
+        "detail": {
+          "description": "What is wrong with it.",
+          "type": "string"
+        },
+        "of": {
+          "description": "The plugin's folder, or the folder of plugins itself.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "of",
+        "detail"
+      ],
+      "type": "object"
+    },
+    "PluginState": {
+      "description": "How a plugin stands.",
+      "oneOf": [
+        {
+          "const": "running",
+          "description": "Its process runs.",
+          "type": "string"
+        },
+        {
+          "const": "restarting",
+          "description": "Its process failed and is started again after a wait.",
+          "type": "string"
+        },
+        {
+          "const": "ended",
+          "description": "Its process ended by itself, with success.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Its process failed too often to be started again.",
+          "type": "string"
+        },
+        {
+          "const": "not_running",
+          "description": "Its process may run, and no daemon that runs one answered.",
+          "type": "string"
+        },
+        {
+          "const": "loaded",
+          "description": "It is loaded and declares no process.",
+          "type": "string"
+        },
+        {
+          "const": "disabled",
+          "description": "A setting is wrong, so nothing of it runs.",
+          "type": "string"
+        },
+        {
+          "const": "waiting_for_approval",
+          "description": "Something of it waits for the person's approval.",
+          "type": "string"
+        },
+        {
+          "const": "waiting_for_setting",
+          "description": "A setting it requires has no value, so nothing of it runs.",
+          "type": "string"
+        },
+        {
+          "const": "other_version",
+          "description": "It works with other versions of Uniji.",
+          "type": "string"
+        },
+        {
+          "const": "left_out",
+          "description": "Its manifest, or Uniji's part of it, does not read.",
+          "type": "string"
+        }
+      ]
+    },
+    "PostArchiveInput": {
+      "description": "What a `PostArchive` hook reads beside its `hook_event_name`: the envelope every event\ncarries, and what became of the session's worktree. A command is fed it on standard input,\nand a plugin receives it whole.",
+      "properties": {
+        "agent": {
+          "description": "The agent's id, as `config.toml` declares it.",
+          "type": "string"
+        },
+        "agent_session_id": {
+          "description": "The agent's own id for the session, where it gave one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "description": "The session's directory, where it has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kept_because": {
+          "description": "Why the tree was kept.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "removal": {
+          "$ref": "#/$defs/TreeRemoval",
+          "description": "What the archive did with it."
+        },
+        "session_id": {
+          "description": "The Uniji session the event is about.",
+          "type": "string"
+        },
+        "title": {
+          "description": "The session's title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title_source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TitleSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the title came from, absent while it is the one minted with the session."
+        },
+        "transcript_path": {
+          "description": "The session file: the daemon's JSON Lines record of the session, which a hook may read\nand must not write. Absent when the daemon keeps no files.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "worktree": {
+          "description": "The worktree the daemon made for the session, on disk or not.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agent",
+        "session_id",
+        "removal"
+      ],
+      "type": "object"
+    },
+    "PostWorktreeCreateInput": {
+      "description": "What a `PostWorktreeCreate` hook reads beside its `hook_event_name`: the envelope, with no\nsession named, and the worktree the daemon made. A command is fed it on standard input.",
+      "properties": {
+        "agent": {
+          "description": "The agent's id, as `config.toml` declares it, or the agent's own name outside Uniji.",
+          "type": "string"
+        },
+        "agent_session_id": {
+          "description": "The agent's own id for the session, where it gave one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "branch": {
+          "description": "The branch it has checked out, absent on a detached `HEAD`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "description": "The session's directory, where it has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "main_checkout": {
+          "description": "The repository's main checkout.",
+          "type": "string"
+        },
+        "path": {
+          "description": "The worktree's directory.",
+          "type": "string"
+        },
+        "recreated": {
+          "description": "Whether a session that already was got its removed tree back.",
+          "type": "boolean"
+        },
+        "session_id": {
+          "description": "The Uniji session, absent outside Uniji.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "The session's title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title_source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TitleSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the title came from, absent while it is the one minted with the session."
+        },
+        "transcript_path": {
+          "description": "The session file of a session the daemon hosts, which a hook may read and must not\nwrite; the agent's own transcript outside Uniji, where one is known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agent",
+        "path",
+        "main_checkout",
+        "recreated"
+      ],
+      "type": "object"
+    },
+    "PreArchiveInput": {
+      "description": "What a `PreArchive` hook reads beside its `hook_event_name`: the envelope every event\ncarries, and the archive's own fields.",
+      "properties": {
+        "agent": {
+          "description": "The agent's id, as `config.toml` declares it.",
+          "type": "string"
+        },
+        "agent_session_id": {
+          "description": "The agent's own id for the session, where it gave one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "background_tasks": {
+          "description": "How many background tasks the session has running.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "caller": {
+          "description": "The session of the agent asking, for an archive of another session.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "description": "The session's directory, where it has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "note": {
+          "description": "What the asking agent said it checked.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "origin": {
+          "$ref": "#/$defs/ArchiveOrigin",
+          "description": "Who asked."
+        },
+        "running": {
+          "description": "Whether a turn is running in the session.",
+          "type": "boolean"
+        },
+        "session_id": {
+          "description": "The Uniji session the event is about.",
+          "type": "string"
+        },
+        "title": {
+          "description": "The session's title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title_source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TitleSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the title came from, absent while it is the one minted with the session."
+        },
+        "transcript_path": {
+          "description": "The session file: the daemon's JSON Lines record of the session, which a hook may read\nand must not write. Absent when the daemon keeps no files.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "worktree": {
+          "description": "The worktree the daemon made for the session, which the archive may remove.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agent",
+        "session_id",
+        "origin",
+        "running",
+        "background_tasks"
+      ],
+      "type": "object"
+    },
+    "ProfileContent": {
+      "description": "One piece of what a file read gave.",
+      "oneOf": [
+        {
+          "description": "Text.",
+          "properties": {
+            "text": {
+              "description": "The text.",
+              "type": "string"
+            },
+            "type": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Bytes.",
+          "properties": {
+            "data": {
+              "description": "The bytes, in base64.",
+              "type": "string"
+            },
+            "media_type": {
+              "description": "Their media type.",
+              "type": "string"
+            },
+            "type": {
+              "const": "binary",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "media_type",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PromptInput": {
+      "description": "What a `UserPromptSubmit` hook reads beside its `hook_event_name`.",
+      "properties": {
+        "agent": {
+          "description": "The agent's id, as `config.toml` declares it, or the agent's own name outside Uniji.",
+          "type": "string"
+        },
+        "agent_session_id": {
+          "description": "The agent's own id for the session, where it gave one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "description": "The session's directory, where it has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prompt": {
+          "description": "The prompt's text.",
+          "type": "string"
+        },
+        "session_id": {
+          "description": "The Uniji session, absent outside Uniji.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "The session's title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title_source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TitleSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the title came from, absent while it is the one minted with the session."
+        },
+        "transcript_path": {
+          "description": "The session file of a session the daemon hosts, which a hook may read and must not\nwrite; the agent's own transcript outside Uniji, where one is known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agent",
+        "prompt"
+      ],
+      "type": "object"
+    },
+    "PublishItemsRequest": {
+      "description": "[`method::PUBLISH_ITEMS`]'s params: everything the connection publishes, in place of what it\npublished before.",
+      "properties": {
+        "items": {
+          "default": [],
+          "description": "Its items, in the order each session's row holds them.",
+          "items": {
+            "$ref": "#/$defs/PublishedItem"
+          },
+          "type": "array"
+        },
+        "plugin": {
+          "description": "The plugin's own name for itself, which a client sends back to use a control.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "plugin"
+      ],
+      "type": "object"
+    },
+    "PublishItemsResponse": {
+      "description": "The answer to [`method::PUBLISH_ITEMS`].",
+      "properties": {
+        "unknown_sessions": {
+          "description": "The sessions named that this daemon does not hold, whose items no client sees.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "unknown_sessions"
+      ],
+      "type": "object"
+    },
+    "PublishedItem": {
+      "description": "An item and the session it is for.",
+      "properties": {
+        "controls": {
+          "description": "What a person may do about it, in the order it is shown.",
+          "items": {
+            "$ref": "#/$defs/ItemControl"
+          },
+          "type": "array"
+        },
+        "facts": {
+          "description": "More about it, in the order it is shown.",
+          "items": {
+            "$ref": "#/$defs/ItemFact"
+          },
+          "type": "array"
+        },
+        "holds_for": {
+          "description": "How long after `read_at` the reading is good for, in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "description": "The plugin's own name for the item, unique among those it publishes for the session.",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ItemKind",
+          "description": "What sort of thing it is, which picks the glyph."
+        },
+        "label": {
+          "description": "Which one it is.",
+          "type": "string"
+        },
+        "name": {
+          "description": "What such a thing is called, as a person reads it.",
+          "type": "string"
+        },
+        "read_at": {
+          "description": "When it was read, in Unix epoch milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session_id": {
+          "description": "The session that works on it.",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/ItemState",
+          "description": "Where it stands."
+        },
+        "url": {
+          "description": "Where it opens.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "id",
+        "kind",
+        "name",
+        "label",
+        "url",
+        "state",
+        "read_at",
+        "holds_for"
+      ],
+      "type": "object"
+    },
+    "PushInstallCapability": {
+      "description": "What [`PUSH_INSTALL_KEY`] holds.",
+      "properties": {
+        "source": {
+          "description": "Where the companion is installed from, which a client names before asking.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "type": "object"
+    },
+    "PushInstallRequest": {
+      "description": "[`method::PUSH_INSTALL`]'s params.",
+      "type": "object"
+    },
+    "PushInstallResponse": {
+      "description": "What a successful [`method::PUSH_INSTALL`] answers.",
+      "properties": {
+        "version": {
+          "description": "The installed companion's version, as `sh.uniji/push` now declares it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "version"
+      ],
+      "type": "object"
+    },
+    "RegisterCommandsRequest": {
+      "description": "`register_commands` — the second contribution verb. Replaces the\nconnection's whole command set rather than adding to it, for the reason\n[`SubscribeHooksRequest`] does: a plugin's state after the call is what it\njust sent.\n\n`plugin` is **self-declared and unverified**: a process connects back over the\nordinary socket, and the person approved it to run with full protocol access.",
+      "properties": {
+        "commands": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/CommandSpec"
+          },
+          "type": "array"
+        },
+        "plugin": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "plugin"
+      ],
+      "type": "object"
+    },
+    "RegisterCommandsResponse": {
+      "description": "Echoes back what the daemon recorded *for this plugin*, resolved names and\nall — so a plugin whose bare name was taken by a collision can see that it\nis now offered qualified rather than assume it kept the short form.",
+      "properties": {
+        "commands": {
+          "description": "The plugin's commands as the registry now offers them.",
+          "items": {
+            "$ref": "#/$defs/RegisteredCommand"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "commands"
+      ],
+      "type": "object"
+    },
+    "RegisterHooksRequest": {
+      "additionalProperties": false,
+      "description": "`register_hooks` — a plugin answers events, as a `[[hooks]]` command does. Replaces every\nevent the connection answered.",
+      "properties": {
+        "hooks": {
+          "description": "The events it answers, in the order it is asked.",
+          "items": {
+            "$ref": "#/$defs/AnsweredHook"
+          },
+          "type": "array"
+        },
+        "plugin": {
+          "description": "The plugin's own name for itself, which a failure is told under.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "plugin",
+        "hooks"
+      ],
+      "type": "object"
+    },
+    "RegisterHooksResponse": {
+      "description": "Echoes the registration back with each default filled in.",
+      "properties": {
+        "hooks": {
+          "description": "The registration as recorded.",
+          "items": {
+            "$ref": "#/$defs/AnsweredHook"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "hooks"
+      ],
+      "type": "object"
+    },
+    "RegisteredCommand": {
+      "description": "One command as the *registry* serves it, which is not quite as the plugin\ndeclared it — see [`invoke_as`](Self::invoke_as).",
+      "properties": {
+        "command": {
+          "description": "The name the plugin registered.",
+          "type": "string"
+        },
+        "description": {
+          "description": "What the plugin says the command does.",
+          "type": "string"
+        },
+        "invoke_as": {
+          "description": "**What a client offers, and sends back to `invoke_command`.**\n\nThe bare `command` while exactly one plugin claims that name, and the\nqualified `plugin:command` once more than one does. Resolved by the\ndaemon rather than by each client, so the collision rule is applied once\nand every client agrees about which name means what.",
+          "type": "string"
+        },
+        "plugin": {
+          "description": "Which plugin contributed it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "plugin",
+        "command",
+        "invoke_as",
+        "description"
+      ],
+      "type": "object"
+    },
+    "RequestAttentionRequest": {
+      "description": "[`method::REQUEST_ATTENTION`]'s params.",
+      "properties": {
+        "reason": {
+          "description": "What the person is asked to do, in one line.",
+          "type": "string"
+        },
+        "session_id": {
+          "description": "The session a person is asked to look at.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "RequestAttentionResponse": {
+      "description": "The answer to [`method::REQUEST_ATTENTION`].",
+      "type": "object"
+    },
+    "SessionCloseReason": {
+      "anyOf": [
+        {
+          "const": "adapter_exited",
+          "description": "The adapter process behind the session exited under it. The Uniji session\nsurvives in the session list — it has a transcript and an identity — but the\nACP session it was bound to is gone.",
+          "type": "string"
+        },
+        {
+          "const": "client_requested",
+          "description": "A client called `close` on it. The same end state as\n[`Self::AdapterExited`] — unbound, still in the session list — reached\ndeliberately rather than by something going wrong, which is the whole\ndistinction a plugin branching on this reason is branching on. A session\nclosed this way is **not** flagged errored.",
+          "type": "string"
+        },
+        {
+          "description": "A reason this build does not know, kept as received. Read as a session\nthat closed for an unknown reason.",
+          "type": "string"
+        }
+      ],
+      "description": "Why a session stopped being live.\n\nA plugin branches on it. A reason this build does not know is `Other`, with the string kept."
+    },
+    "SessionItem": {
+      "description": "An item as a session's row holds it.",
+      "properties": {
+        "controls": {
+          "description": "What a person may do about it, in the order it is shown.",
+          "items": {
+            "$ref": "#/$defs/ItemControl"
+          },
+          "type": "array"
+        },
+        "facts": {
+          "description": "More about it, in the order it is shown.",
+          "items": {
+            "$ref": "#/$defs/ItemFact"
+          },
+          "type": "array"
+        },
+        "holds_for": {
+          "description": "How long after `read_at` the reading is good for, in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "description": "The plugin's own name for the item, unique among those it publishes for the session.",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ItemKind",
+          "description": "What sort of thing it is, which picks the glyph."
+        },
+        "label": {
+          "description": "Which one it is.",
+          "type": "string"
+        },
+        "name": {
+          "description": "What such a thing is called, as a person reads it.",
+          "type": "string"
+        },
+        "plugin": {
+          "description": "The plugin that published it.",
+          "type": "string"
+        },
+        "read_at": {
+          "description": "When it was read, in Unix epoch milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "state": {
+          "$ref": "#/$defs/ItemState",
+          "description": "Where it stands."
+        },
+        "url": {
+          "description": "Where it opens.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "plugin",
+        "id",
+        "kind",
+        "name",
+        "label",
+        "url",
+        "state",
+        "read_at",
+        "holds_for"
+      ],
+      "type": "object"
+    },
+    "SessionItems": {
+      "description": "What [`ITEMS_KEY`] holds on a session's row.",
+      "properties": {
+        "items": {
+          "description": "The session's items, by plugin name and then in the order each plugin gave.",
+          "items": {
+            "$ref": "#/$defs/SessionItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
+    "SessionStartInput": {
+      "description": "What a `SessionStart` hook reads beside its `hook_event_name`. `S` is the session as the\nsession list shows it.",
+      "properties": {
+        "agent": {
+          "description": "The agent's id, as `config.toml` declares it, or the agent's own name outside Uniji.",
+          "type": "string"
+        },
+        "agent_session_id": {
+          "description": "The agent's own id for the session, where it gave one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "description": "The session's directory, where it has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "../../uniji-protocol/schema/schema.json#/$defs/SessionInfo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The session as the session list shows it, absent outside Uniji."
+        },
+        "session_id": {
+          "description": "The Uniji session, absent outside Uniji.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/StartSource",
+          "description": "Where it came from."
+        },
+        "title": {
+          "description": "The session's title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title_source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TitleSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the title came from, absent while it is the one minted with the session."
+        },
+        "transcript_path": {
+          "description": "The session file of a session the daemon hosts, which a hook may read and must not\nwrite; the agent's own transcript outside Uniji, where one is known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agent",
+        "source"
+      ],
+      "type": "object"
+    },
+    "SessionTitleInput": {
+      "description": "What a `SessionTitle` hook reads beside its `hook_event_name`: the envelope every event\ncarries, and the title it may replace.",
+      "properties": {
+        "agent": {
+          "description": "The agent's id, as `config.toml` declares it.",
+          "type": "string"
+        },
+        "agent_session_id": {
+          "description": "The agent's own id for the session, where it gave one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "current_title": {
+          "description": "The title the session has now, as `title` says.",
+          "type": "string"
+        },
+        "cwd": {
+          "description": "The session's directory, where it has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "description": "The Uniji session the event is about.",
+          "type": "string"
+        },
+        "title": {
+          "description": "The session's title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title_source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TitleSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the title came from, absent while it is the one minted with the session."
+        },
+        "transcript_path": {
+          "description": "The session file: the daemon's JSON Lines record of the session, which a hook may read\nand must not write. Absent when the daemon keeps no files.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agent",
+        "session_id",
+        "current_title"
+      ],
+      "type": "object"
+    },
+    "ShellInput": {
+      "description": "What a shell call runs.",
+      "properties": {
+        "command": {
+          "description": "The exact string the shell runs.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "type": "object"
+    },
+    "ShellResult": {
+      "description": "What a shell call gave.",
+      "properties": {
+        "exit_code": {
+          "description": "The exit code.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "output": {
+          "description": "Standard output and standard error, in one string.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "output",
+        "exit_code"
+      ],
+      "type": "object"
+    },
+    "StartSource": {
+      "description": "Where a started session came from.",
+      "oneOf": [
+        {
+          "const": "new",
+          "description": "Created with nothing in it.",
+          "type": "string"
+        },
+        {
+          "const": "resume",
+          "description": "A session that already was, whose agent started again.",
+          "type": "string"
+        },
+        {
+          "const": "fork",
+          "description": "Created from another session.",
+          "type": "string"
+        }
+      ]
+    },
+    "StopInput": {
+      "description": "What a `Stop` hook reads beside its `hook_event_name`: the envelope every event carries, and\nthe turn's own fields. A command is fed it on standard input, and a plugin receives it whole.",
+      "properties": {
+        "agent": {
+          "description": "The agent's id, as `config.toml` declares it.",
+          "type": "string"
+        },
+        "agent_session_id": {
+          "description": "The agent's own id for the session, where it gave one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "armed": {
+          "description": "Whether an archive was armed for the turn's end, and fires once the hooks have run.",
+          "type": "boolean"
+        },
+        "continuation_active": {
+          "description": "Whether a hook's `continue` started the turn.",
+          "type": "boolean"
+        },
+        "cwd": {
+          "description": "The session's directory, where it has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "description": "The Uniji session the event is about.",
+          "type": "string"
+        },
+        "stop_reason": {
+          "description": "How the turn ended, as the agent reported it.",
+          "type": "string"
+        },
+        "title": {
+          "description": "The session's title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title_source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TitleSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the title came from, absent while it is the one minted with the session."
+        },
+        "transcript_path": {
+          "description": "The session file: the daemon's JSON Lines record of the session, which a hook may read\nand must not write. Absent when the daemon keeps no files.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agent",
+        "session_id",
+        "stop_reason",
+        "continuation_active",
+        "armed"
+      ],
+      "type": "object"
+    },
+    "SubscribeHooksRequest": {
+      "description": "`subscribe_hooks` — the first contribution verb, and the reason the `trusted`\nprofile is a gate rather than a label. Replaces the connection's whole\nsubscription set rather than adding to it, so a plugin's state after the call\nis what it just sent, not what it sent plus whatever it forgot.",
+      "properties": {
+        "events": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/HookEvent"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "SubscribeHooksResponse": {
+      "description": "Echoes the subscription back, deduplicated and ordered, so a plugin can see\nwhat the daemon actually recorded rather than assume.",
+      "properties": {
+        "events": {
+          "description": "The subscription as recorded.",
+          "items": {
+            "$ref": "#/$defs/HookEvent"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "events"
+      ],
+      "type": "object"
+    },
+    "TextContent": {
+      "description": "One piece of what a fetch gave, which is text alone.",
+      "oneOf": [
+        {
+          "description": "Text.",
+          "properties": {
+            "text": {
+              "description": "The text.",
+              "type": "string"
+            },
+            "type": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "TitleSource": {
+      "description": "Where a session's title came from, highest first.",
+      "oneOf": [
+        {
+          "const": "person",
+          "description": "A person gave it, or asked for it to be generated.",
+          "type": "string"
+        },
+        {
+          "const": "generated",
+          "description": "It was generated for an agent or a hook that asked.",
+          "type": "string"
+        },
+        {
+          "const": "agent",
+          "description": "The agent volunteered it.",
+          "type": "string"
+        },
+        {
+          "const": "prompt",
+          "description": "The first line of the first prompt.",
+          "type": "string"
+        }
+      ]
+    },
+    "ToolCall": {
+      "description": "What a `PreToolUse` hook reads beside its `hook_event_name`: the envelope every event\ncarries, and the call.",
+      "properties": {
+        "agent": {
+          "description": "The agent's id, as `config.toml` declares it, or the agent's own name outside Uniji.",
+          "type": "string"
+        },
+        "agent_session_id": {
+          "description": "The agent's own id for the session, where it gave one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "description": "The session's directory, where it has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "description": "The Uniji session, absent outside Uniji.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "The session's title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title_source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TitleSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the title came from, absent while it is the one minted with the session."
+        },
+        "tool_input": {
+          "description": "What the agent calls the tool with, in its own shape."
+        },
+        "tool_name": {
+          "description": "The agent's own name for the tool.",
+          "type": "string"
+        },
+        "tool_profile": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolProfile"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The portable view of the call, absent when no profile describes it."
+        },
+        "tool_use_id": {
+          "description": "The agent's id for the call.",
+          "type": "string"
+        },
+        "transcript_path": {
+          "description": "The session file of a session the daemon hosts, which a hook may read and must not\nwrite; the agent's own transcript outside Uniji, where one is known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agent",
+        "tool_use_id",
+        "tool_name",
+        "tool_input"
+      ],
+      "type": "object"
+    },
+    "ToolCallEnded": {
+      "description": "What a `PostToolUse` hook reads beside its `hook_event_name`: the call, and what it gave.",
+      "properties": {
+        "agent": {
+          "description": "The agent's id, as `config.toml` declares it, or the agent's own name outside Uniji.",
+          "type": "string"
+        },
+        "agent_session_id": {
+          "description": "The agent's own id for the session, where it gave one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "description": "The session's directory, where it has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "description": "The Uniji session, absent outside Uniji.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "The session's title.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title_source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TitleSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the title came from, absent while it is the one minted with the session."
+        },
+        "tool_input": {
+          "description": "What the agent calls the tool with, in its own shape."
+        },
+        "tool_name": {
+          "description": "The agent's own name for the tool.",
+          "type": "string"
+        },
+        "tool_profile": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolProfile"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The portable view of the call, absent when no profile describes it."
+        },
+        "tool_result": {
+          "description": "What the tool gave, in the agent's own shape."
+        },
+        "tool_use_id": {
+          "description": "The agent's id for the call.",
+          "type": "string"
+        },
+        "transcript_path": {
+          "description": "The session file of a session the daemon hosts, which a hook may read and must not\nwrite; the agent's own transcript outside Uniji, where one is known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agent",
+        "tool_use_id",
+        "tool_name",
+        "tool_input",
+        "tool_result"
+      ],
+      "type": "object"
+    },
+    "ToolFilter": {
+      "description": "A kind of tool call, one tool of one MCP server as `mcp:<server>/<tool>`, or `other` for a call of no known kind.",
+      "pattern": "^(shell|file\\.read|file\\.modify|web\\.fetch|web\\.search|other|mcp:[^\\s*/]+/[^\\s*]+)$",
+      "type": "string"
+    },
+    "ToolProfile": {
+      "description": "The portable view of a tool call, named from what the call does. `result` is there on\n`PostToolUse` alone, and absent where the profile cannot say what the call gave.",
+      "oneOf": [
+        {
+          "description": "A shell command.",
+          "properties": {
+            "input": {
+              "$ref": "#/$defs/ShellInput",
+              "description": "What runs."
+            },
+            "name": {
+              "const": "shell",
+              "type": "string"
+            },
+            "result": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ShellResult"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What it printed."
+            }
+          },
+          "required": [
+            "name",
+            "input"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A read of one file.",
+          "properties": {
+            "input": {
+              "$ref": "#/$defs/FileReadInput",
+              "description": "What is read."
+            },
+            "name": {
+              "const": "file.read",
+              "type": "string"
+            },
+            "result": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/FileReadResult"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What was read."
+            }
+          },
+          "required": [
+            "name",
+            "input"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A change to one or more files.",
+          "properties": {
+            "input": {
+              "$ref": "#/$defs/FileModifyInput",
+              "description": "What changes."
+            },
+            "name": {
+              "const": "file.modify",
+              "type": "string"
+            },
+            "result": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/FileModifyResult"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How it went."
+            }
+          },
+          "required": [
+            "name",
+            "input"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A fetch of one URL.",
+          "properties": {
+            "input": {
+              "$ref": "#/$defs/WebFetchInput",
+              "description": "What is fetched."
+            },
+            "name": {
+              "const": "web.fetch",
+              "type": "string"
+            },
+            "result": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WebFetchResult"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the server answered."
+            }
+          },
+          "required": [
+            "name",
+            "input"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A web search.",
+          "properties": {
+            "input": {
+              "$ref": "#/$defs/WebSearchInput",
+              "description": "What is searched for."
+            },
+            "name": {
+              "const": "web.search",
+              "type": "string"
+            },
+            "result": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WebSearchResult"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What was found."
+            }
+          },
+          "required": [
+            "name",
+            "input"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A call of an MCP server's tool.",
+          "properties": {
+            "input": {
+              "$ref": "#/$defs/McpInput",
+              "description": "The call."
+            },
+            "name": {
+              "const": "mcp",
+              "type": "string"
+            },
+            "result": {
+              "additionalProperties": true,
+              "description": "MCP's `CallToolResult`, as the server sent it.",
+              "type": [
+                "object",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name",
+            "input"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "TreeRemoval": {
+      "description": "What became of an archived session's worktree.",
+      "oneOf": [
+        {
+          "const": "removed",
+          "description": "The tree is gone.",
+          "type": "string"
+        },
+        {
+          "const": "kept",
+          "description": "The tree is still on disk.",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "The daemon made no tree for the session.",
+          "type": "string"
+        }
+      ]
+    },
+    "WebFetchInput": {
+      "description": "What a fetch asks for.",
+      "properties": {
+        "url": {
+          "description": "The absolute URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "WebFetchResult": {
+      "description": "What a fetch gave.",
+      "properties": {
+        "content": {
+          "description": "The response, as text.",
+          "items": {
+            "$ref": "#/$defs/TextContent"
+          },
+          "type": "array"
+        },
+        "status_code": {
+          "description": "The status of the response `content` is from, from 100 through 599.",
+          "format": "uint16",
+          "maximum": 599,
+          "minimum": 100,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "status_code",
+        "content"
+      ],
+      "type": "object"
+    },
+    "WebSearchInput": {
+      "description": "What a search asks for.",
+      "properties": {
+        "queries": {
+          "description": "Each query.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "queries"
+      ],
+      "type": "object"
+    },
+    "WebSearchItem": {
+      "description": "One page a search found.",
+      "properties": {
+        "snippet": {
+          "description": "The extract the search gave, where it gave one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "Its title.",
+          "type": "string"
+        },
+        "url": {
+          "description": "Its address.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "title"
+      ],
+      "type": "object"
+    },
+    "WebSearchResult": {
+      "anyOf": [
+        {
+          "description": "The search ran.",
+          "properties": {
+            "items": {
+              "description": "Each page found.",
+              "items": {
+                "$ref": "#/$defs/WebSearchItem"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "items"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The search failed.",
+          "properties": {
+            "error": {
+              "description": "Why.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "What a search gave."
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Experimental: nothing here is promised between versions. The plugin surface's methods, notifications and key, served beside the Uniji protocol by a server that advertises sh.uniji/plugins, or sh.uniji/pushInstall for _sh.uniji/push/install. A type the protocol defines is referred to in its schema.json or acp.json.",
+  "title": "plugins"
+}

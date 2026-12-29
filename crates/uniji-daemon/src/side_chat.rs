@@ -3,7 +3,7 @@
 //! daemon's life, and is deleted once the reply is read.
 //!
 //! A side chat a person asks for is an ordinary session `crate::fork` makes. What it shares with a
-//! hook's is here: the mode it starts in.
+//! hook's is here: the mode it starts in, and the text its agent is told.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -216,7 +216,7 @@ async fn fresh(
             unattended: false,
             side_chat: true,
             source: uniji_config::StartSource::New,
-            origin: None,
+            from: None,
             title: None,
             config: Vec::new(),
             system_prompt: None,
@@ -356,25 +356,41 @@ fn safest<'a>(ids: &'a [String], current: &str) -> Option<&'a String> {
         .min_by_key(|id| (ModeRisk::of_target(id), *id != current))
 }
 
-/// The selection a side chat was asked about, as the agent reads it ahead of the first prompt.
-/// `None` once the transcript holds a prompt no hook sent.
-pub(crate) async fn quoted_selection(
-    state: &SharedState,
-    session_id: &str,
-) -> Option<ContentBlock> {
+/// What a side chat's agent reads ahead of the first prompt: its parent's unfinished turn, then
+/// the selection it was asked about. Empty once the transcript holds a prompt no hook sent.
+pub(crate) async fn told_first(state: &SharedState, session_id: &str) -> Vec<ContentBlock> {
     let sessions = state.sessions.lock().await;
-    let entry = sessions.get(session_id)?;
-    let selection = entry.origin.as_ref()?.selection.as_deref()?;
+    let Some(entry) = sessions.get(session_id) else {
+        return Vec::new();
+    };
+    let selection = entry
+        .origin
+        .as_ref()
+        .and_then(|origin| origin.selection.as_deref());
+    let told: Vec<ContentBlock> = entry
+        .unfinished_turn
+        .as_deref()
+        .map(ContentBlock::from)
+        .into_iter()
+        .chain(selection.map(quote))
+        .collect();
+    if told.is_empty() {
+        return told;
+    }
     let transcript = entry.transcript.lock().await;
     let asked = |body: &EntryBody| body.is_prompt() && !crate::hooks::is_a_hooks_prompt(body);
     if transcript.iter().any(|held| asked(&held.body)) {
-        return None;
+        return Vec::new();
     }
+    told
+}
+
+fn quote(selection: &str) -> ContentBlock {
     let quoted: Vec<String> = selection.lines().map(|line| format!("> {line}")).collect();
-    Some(ContentBlock::from(format!(
+    ContentBlock::from(format!(
         "This question is about this part of the conversation:\n\n{}",
         quoted.join("\n")
-    )))
+    ))
 }
 
 /// The modes an agent offers in a session, and the one it is in.
@@ -499,8 +515,22 @@ pub(crate) fn has_messages(transcript: &[TranscriptEntry]) -> bool {
     !tail_of(transcript).is_empty()
 }
 
-/// The last messages of the transcript as plain text, cut to a size a prompt can carry.
+/// The end of the transcript as a hook's side chat is handed it, empty where nothing was said.
 fn tail_of(transcript: &[TranscriptEntry]) -> String {
+    last_messages(transcript)
+        .map(|said| format!("The end of the conversation this question is about:\n\n{said}"))
+        .unwrap_or_default()
+}
+
+/// The entries of a turn still running, as a side chat's agent is told of them.
+pub(crate) fn unfinished_turn(entries: &[TranscriptEntry]) -> Option<String> {
+    last_messages(entries).map(|said| {
+        format!("The turn still running when this question was asked, so far:\n\n{said}")
+    })
+}
+
+/// The last messages of `transcript` as plain text, cut to a size a prompt can carry.
+fn last_messages(transcript: &[TranscriptEntry]) -> Option<String> {
     let said: Vec<(&str, String)> = transcript
         .iter()
         .filter_map(|entry| {
@@ -524,14 +554,8 @@ fn tail_of(transcript: &[TranscriptEntry]) -> String {
         size += text.len();
         kept.push(format!("{who}: {text}"));
     }
-    if kept.is_empty() {
-        return String::new();
-    }
     kept.reverse();
-    format!(
-        "The end of the conversation this question is about:\n\n{}",
-        kept.join("\n\n")
-    )
+    (!kept.is_empty()).then(|| kept.join("\n\n"))
 }
 
 /// The last `limit` bytes of `text`, from a character boundary.
@@ -556,7 +580,7 @@ mod tests {
 
     use uniji_config::SideChatMode;
 
-    use super::{TAIL_CHARS, mode_at, safest, tail_of};
+    use super::{TAIL_CHARS, TAIL_MESSAGES, mode_at, safest, tail_of, unfinished_turn};
     use crate::testing::{agent_text, user_text};
 
     fn entry(id: u64, body: uniji_protocol::entry::EntryBody) -> TranscriptEntry {
@@ -582,6 +606,35 @@ mod tests {
         assert!(tail.len() < TAIL_CHARS + 100, "{}", tail.len());
         assert!(tail.contains("Agent: é"));
         assert!(!tail.contains("earlier"));
+    }
+
+    #[test]
+    fn a_running_turn_is_told_as_a_hooks_tail_is_cut() {
+        let asked = entry(1, user_text("why a queue?")(1));
+        let said = [asked.clone(), entry(2, agent_text("Because")(2))];
+        assert_eq!(
+            unfinished_turn(&said).as_deref(),
+            Some(
+                "The turn still running when this question was asked, so far:\n\n\
+                 User: why a queue?\n\nAgent: Because"
+            )
+        );
+        assert_eq!(unfinished_turn(&[]), None);
+
+        let long = agent_text(&"é".repeat(TAIL_CHARS));
+        let mut chatty = vec![asked.clone()];
+        chatty.extend(
+            (2..)
+                .take(TAIL_MESSAGES)
+                .map(|id| entry(id, agent_text("on it")(id))),
+        );
+        for turn in [vec![asked, entry(2, long(2))], chatty] {
+            let body = |text: &str| text.split_once("\n\n").expect("a heading").1.to_string();
+            let told = body(&unfinished_turn(&turn).expect("told"));
+            assert_eq!(told, body(&tail_of(&turn)));
+            assert!(told.len() < TAIL_CHARS + 100, "{}", told.len());
+            assert!(!told.contains("why a queue?"));
+        }
     }
 
     #[test]

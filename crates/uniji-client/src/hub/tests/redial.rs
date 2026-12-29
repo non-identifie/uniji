@@ -95,6 +95,59 @@ async fn a_relayed_server_that_refuses_the_link_is_down_and_not_redialled() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_relayed_server_that_is_away_is_down_with_its_reason_until_a_redial_finds_it() {
+    away_until_found(true, json!(true)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_relayed_server_that_is_open_and_unusable_is_not_told_as_away() {
+    away_until_found(false, Value::Null).await;
+}
+
+async fn away_until_found(closed: bool, told: Value) {
+    let present = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let found = Arc::clone(&present);
+    let connectors = Connectors::new().with(MEMORY, move |_: Declared| {
+        let link: Result<Box<dyn Link>, _> = if found.load(std::sync::atomic::Ordering::SeqCst) {
+            Ok(Box::new(server("beta", &["beta-1"], Received::default())))
+        } else {
+            Err(crate::Away {
+                reason: "the editor is not running".into(),
+                closed,
+            }
+            .into())
+        };
+        async move { link }
+    });
+    let declared = Declared {
+        id: BackendId::from("beta"),
+        backend: serde_json::from_value(json!({"kind": "memory", "address": "beta"})).unwrap(),
+        credential: Credential::default(),
+    };
+    let relays =
+        Relays::new(Arc::new(connectors), vec![declared]).redialling_after(Duration::from_secs(1));
+    let core = Box::new(server(CORE, &[], Received::default()));
+    let mut hub = Hubbed::redialling(core, relays, HashMap::new());
+
+    let accepted = greet(&mut hub).await;
+    let away = &accepted.pointer(BACKENDS).unwrap()[1];
+    assert_eq!(
+        (&away["link"], &away["reason"], &away["away"]),
+        (&json!("down"), &json!("the editor is not running"), &told)
+    );
+    tokio::time::sleep(Duration::from_secs(100)).await;
+
+    present.store(true, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(REDIAL_CEILING).await;
+    let back = backend_changed(&mut hub).await;
+    assert_eq!(
+        (&back["link"], back.get("reason"), back.get("away")),
+        (&json!("live"), None, None),
+        "nothing else was told while it was away: {back}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_relayed_server_refused_for_cleartext_is_down_and_not_redialled() {
     let dialled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = Arc::clone(&dialled);

@@ -234,17 +234,17 @@ impl RpcError {
     }
 
     /// `-31004`, reason `signedOut`: the agent `name` needs a sign-in to `resource` that the
-    /// server does not hold.
+    /// server does not hold, or, without one, a sign-in made where the agent runs.
     pub fn signed_out(
         name: &str,
-        resource: &str,
+        resource: Option<&str>,
         message: impl Into<String>,
         detail: Option<&str>,
     ) -> Self {
         Self::new(error_code::AGENT_UNAVAILABLE, message)
             .with_reason("signedOut")
             .with_member("name", name)
-            .with_member("resource", resource)
+            .with_optional("resource", resource)
             .with_optional("detail", detail)
     }
 
@@ -457,7 +457,7 @@ impl RpcError {
     }
 
     /// `-32602`, reason `archiveHeld`: a guard of `PreArchive` refused, and `detail`
-    /// is what it said. `hook` names the one that did.
+    /// is what it said, or what each said when several objected. `hook` names the first that did.
     pub fn archive_held(detail: &str, hook: Option<&str>) -> Self {
         Self::invalid_params(format!("the archive is held: {detail}"))
             .with_reason("archiveHeld")

@@ -11,6 +11,7 @@ use uniji_config::{Handler, Hook, HookEvent};
 
 use super::Hooks;
 use super::command::{self, Door, Ended, Failure, OUTPUT_LIMIT};
+use crate::agent_plugins::Launch;
 use crate::extension::{DaemonExtension, Peer};
 use crate::peer_requests::Unanswered;
 
@@ -20,11 +21,42 @@ const QUOTED: usize = 1000;
 /// A hook an extension contributes.
 #[derive(Debug, Clone)]
 pub struct ContributedHook {
-    /// When it runs, for how long, and what its failure reads as. It names a handler unless
-    /// `answerer` answers it.
+    /// When it runs, for how long, and what its failure reads as. It names no handler.
     pub entry: Hook,
-    /// The connection that answers it, in place of a handler.
-    pub answerer: Option<Answerer>,
+    /// What answers it.
+    pub answers: Answers,
+}
+
+/// What answers a hook an extension contributes.
+#[derive(Debug, Clone)]
+#[allow(
+    clippy::exhaustive_enums,
+    reason = "one the runner skipped would refuse nothing"
+)]
+pub enum Answers {
+    /// A connection, asked over it.
+    Connection(Answerer),
+    /// A plugin's program, run and read as a `command` is.
+    Program(Launch),
+}
+
+impl Answers {
+    fn spelling(&self) -> String {
+        match self {
+            Self::Connection(answerer) => answerer.name.clone(),
+            Self::Program(launch) => launch.spelling(),
+        }
+    }
+
+    async fn feed(&self, hook: &Hook, input: &str, door: Door<'_>) -> Result<Ended, Failure> {
+        match self {
+            Self::Connection(answerer) => answerer.ask(input, hook.timeout_seconds()).await,
+            Self::Program(launch) => {
+                let command = launch.command().map_err(Failure::Crashed)?;
+                command::fed(hook, command, input, door).await
+            }
+        }
+    }
 }
 
 /// A connection that answers an event, sent it as a request.
@@ -95,7 +127,8 @@ impl Contributors {
 /// One hook of an event's run, whoever declared it.
 pub(super) struct Step<'a> {
     pub(super) hook: Cow<'a, Hook>,
-    answerer: Option<Answerer>,
+    /// What answers it, and what that is called; `None` for one that names its handler.
+    answers: Option<(String, Answers)>,
     /// When whoever raised the event stops waiting, less what the answer takes to reach it.
     until: Option<Instant>,
 }
@@ -104,7 +137,7 @@ impl<'a> From<&'a Hook> for Step<'a> {
     fn from(hook: &'a Hook) -> Self {
         Self {
             hook: Cow::Borrowed(hook),
-            answerer: None,
+            answers: None,
             until: None,
         }
     }
@@ -114,7 +147,7 @@ impl From<ContributedHook> for Step<'_> {
     fn from(hook: ContributedHook) -> Self {
         Self {
             hook: Cow::Owned(hook.entry),
-            answerer: hook.answerer,
+            answers: Some((hook.answers.spelling(), hook.answers)),
             until: None,
         }
     }
@@ -123,8 +156,8 @@ impl From<ContributedHook> for Step<'_> {
 impl Step<'_> {
     /// What the hook is called where it is refused or fails.
     pub(super) fn spelling(&self) -> &str {
-        match &self.answerer {
-            Some(answerer) => &answerer.name,
+        match &self.answers {
+            Some((name, _)) => name,
             None => self.hook.handler().map_or("", Handler::spelling),
         }
     }
@@ -139,7 +172,7 @@ impl Step<'_> {
         }
         Self {
             hook,
-            answerer: self.answerer.clone(),
+            answers: self.answers.clone(),
             until: left.map(|left| Instant::now() + left),
         }
     }
@@ -152,8 +185,8 @@ impl Step<'_> {
         door: Door<'_>,
     ) -> Result<Ended, Failure> {
         let answered = async {
-            match &self.answerer {
-                Some(answerer) => answerer.ask(input, self.hook.timeout_seconds()).await,
+            match &self.answers {
+                Some((_, answers)) => answers.feed(&self.hook, input, door).await,
                 None => command::feed(&self.hook, input, cwd, door).await,
             }
         };

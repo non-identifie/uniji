@@ -329,7 +329,7 @@ async fn discovering_servers_is_declared_and_answered_only_with_the_builds_look(
 
     let found = DiscoveredServer {
         kind: "sample".to_string(),
-        address: "http://127.0.0.1:8080".to_string(),
+        address: Some("http://127.0.0.1:8080".to_string()),
         command: "uniji server add --kind sample --address http://127.0.0.1:8080 --relay"
             .to_string(),
     };

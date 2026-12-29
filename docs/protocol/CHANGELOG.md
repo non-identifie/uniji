@@ -36,6 +36,12 @@ same versions, since the crate's version is the wire's.
   ([session-setup.md](./session-setup.md#dismissing-a-request)), and a row carries
   `attention`, with optional `details`, beside a `needsUser` an agent or a review raised. A
   client that reads neither shows `needsUser` as before.
+- A listed server may carry `away`: it is `down` because it is closed, and nothing is wrong
+  ([servers.md](./servers.md#a-listed-server)). A client that does not read it shows the
+  server as down.
+- `signedOut` no longer always names a `resource`: without one, the agent is signed out where it
+  runs, and `detail` says where to sign in ([errors.md](./errors.md)). A client that requires it
+  reads the refusal by its code.
 - `session/set_title` with no `title` generates one, under
   `capabilities.session._meta["sh.uniji/generateTitle"]`
   ([session-setup.md](./session-setup.md#asking-for-a-title)). It is refused with the new

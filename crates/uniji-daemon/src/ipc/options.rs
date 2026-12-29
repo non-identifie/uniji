@@ -215,21 +215,7 @@ pub(crate) async fn set_config_option(
 ) -> Result<Value, RpcError> {
     let session_id = params.session_id.0.to_string();
     let config_id = &*params.config_id.0;
-    crate::subagent_sessions::refuse(state, &session_id, "configuration change")?;
-    reopen(&session_id, "set_config_option", state).await?;
-    let unbound = {
-        let sessions = state.sessions.lock().await;
-        let Some(entry) = sessions.get(&session_id) else {
-            return Err(RpcError::unknown_session(&session_id));
-        };
-        entry
-            .config_handle
-            .is_none()
-            .then(|| entry.transcript.clone())
-    };
-    if let Some(transcript) = unbound {
-        bind_session(&session_id, &transcript, state).await?;
-    }
+    bind(&session_id, state).await?;
 
     // Read after the bind, which may have replaced the declared set.
     let (handle, is_legacy_mode, value) = {
@@ -300,6 +286,26 @@ pub(crate) async fn set_config_option(
     }
 
     encode_result(&SetSessionConfigOptionResponse::new(options))
+}
+
+/// Starts the agent of a session that has none running, an archived one brought back first.
+pub(super) async fn bind(session_id: &SessionId, state: &Arc<SharedState>) -> Result<(), RpcError> {
+    crate::subagent_sessions::refuse(state, session_id, "configuration change")?;
+    reopen(session_id, "set_config_option", state).await?;
+    let unbound = {
+        let sessions = state.sessions.lock().await;
+        let Some(entry) = sessions.get(session_id) else {
+            return Err(RpcError::unknown_session(session_id));
+        };
+        entry
+            .config_handle
+            .is_none()
+            .then(|| entry.transcript.clone())
+    };
+    if let Some(transcript) = unbound {
+        bind_session(session_id, &transcript, state).await?;
+    }
+    Ok(())
 }
 
 /// Only a closed connection is unavailable: the agent's error code cannot say

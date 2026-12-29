@@ -44,6 +44,7 @@ clap = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
 getrandom = { workspace = true }
+tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 rmcp = { version = "3.8", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
 tower-service = "0.3"
@@ -61,7 +62,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 percent-encoding = { workspace = true }
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 shell-words = { workspace = true }
-rustix = { workspace = true, features = ["system", "termios"] }
+rustix = { workspace = true, features = ["process", "system", "termios"] }
 clap_complete = "4"
 clap_mangen = "0.3.4"
 

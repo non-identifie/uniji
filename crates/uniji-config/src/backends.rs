@@ -24,6 +24,10 @@ impl BackendKind {
     /// there over SSH.
     pub const SSH: Self = Self::named("ssh");
 
+    /// VS Code's own agent host on this machine, whose socket and token are looked up at each
+    /// connection.
+    pub const VSCODE: Self = Self::named("vscode");
+
     /// The kind spelled `name`, which must be lowercase letters, digits and dashes.
     #[must_use]
     pub const fn named(name: &'static str) -> Self {
@@ -37,10 +41,16 @@ impl BackendKind {
     }
 
     /// Whether a client needs a kept secret to connect: an `ssh` server
-    /// leaves login to SSH.
+    /// leaves login to SSH, and a `vscode` one's token is looked up.
     #[must_use]
     pub fn needs_credential(&self) -> bool {
-        *self != Self::SSH
+        ![Self::SSH, Self::VSCODE].contains(self)
+    }
+
+    /// Whether a server of the kind is declared at an address: a `vscode` one is looked up.
+    #[must_use]
+    pub fn needs_address(&self) -> bool {
+        *self != Self::VSCODE
     }
 }
 
@@ -104,9 +114,12 @@ pub struct UserBackend {
     /// Where it answers: `ws://` or `wss://` for `uniji`, anything `ssh` takes
     /// as a destination for `ssh` (a `Host` alias, `user@host` or
     /// `ssh://user@host:2222`), and the server's host for any other kind.
+    /// Required, except on a `vscode` server, which is looked up and takes none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schemars(extend("x-read-by" = "daemon, client"))]
     pub address: String,
-    /// The name a client lists it under. Falls back to the id.
+    /// The name a client lists it under. Falls back to `VS Code` for a `vscode` server, else to
+    /// the id.
     #[schemars(extend("x-read-by" = "daemon, client"))]
     pub name: Option<String>,
     /// What only an `ssh` server reads; refused on a server of any other kind.
@@ -134,6 +147,7 @@ impl Serialize for UserBackend {
         #[serde(rename_all = "kebab-case")]
         struct Declared<'a> {
             kind: &'a BackendKind,
+            #[serde(skip_serializing_if = "str::is_empty")]
             address: &'a str,
             name: Option<&'a str>,
             ssh: Option<&'a SshServer>,
@@ -188,10 +202,15 @@ impl UserBackend {
         }
     }
 
-    /// The name, else the id.
+    /// The name, else `VS Code` for this machine's VS Code, else the id.
     #[must_use]
     pub fn name_or<'a>(&'a self, id: &'a str) -> &'a str {
-        self.name.as_deref().unwrap_or(id)
+        let unnamed = if self.kind == BackendKind::VSCODE {
+            "VS Code"
+        } else {
+            id
+        };
+        self.name.as_deref().unwrap_or(unnamed)
     }
 
     /// The login its `[servers.<id>.<kind>]` names, for a kind that signs in with a password.
@@ -236,6 +255,29 @@ mod tests {
     #[derive(Deserialize)]
     struct Holder {
         kind: BackendKind,
+    }
+
+    fn declare(source: &str) -> Result<crate::UserConfig, crate::UserConfigError> {
+        crate::UserConfig::parse(source, std::path::Path::new("config.toml"))
+    }
+
+    #[test]
+    fn a_vscode_server_is_declared_without_an_address_and_refused_with_one() {
+        let config = declare("[servers.code]\nkind = \"vscode\"\nrelay = true\n").expect("parses");
+        let code = &config.backends["code"];
+        assert_eq!(code.kind, BackendKind::VSCODE);
+        assert!(code.is_relayed());
+        assert!(!code.kind.needs_credential());
+        let written = toml::to_string(code).expect("writes");
+        assert!(!written.contains("address"), "{written}");
+
+        let err = declare("[servers.code]\nkind = \"vscode\"\naddress = \"ws://h\"\n")
+            .expect_err("refuses");
+        assert!(
+            matches!(&err, crate::UserConfigError::AddressOfKind { id, .. } if id == "code"),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("remove its address"), "{err}");
     }
 
     #[test]

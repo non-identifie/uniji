@@ -386,7 +386,7 @@ async fn a_notice_reaches_its_connection_and_is_acknowledged() {
     greeted(&received, &mut lines, &[]).await;
     let (taken, queued) = oneshot::channel();
     notify
-        .send(Notice {
+        .send(Notice::Send {
             envelope: Envelope::notification("test/notice", json!({"n": 1})),
             taken: Some(taken),
         })

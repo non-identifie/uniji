@@ -3,6 +3,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 mod asks;
+mod attention;
 mod backends;
 mod background;
 mod commands;
@@ -12,6 +13,7 @@ mod daemon;
 mod floor;
 mod fork_rewind;
 mod frames;
+mod items;
 mod list;
 mod new_session;
 mod reading;

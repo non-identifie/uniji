@@ -679,7 +679,7 @@ async fn a_notice_the_full_queue_refused_is_not_acknowledged() {
     let (notify, notices) = mpsc::unbounded_channel();
     let (taken, acknowledged) = oneshot::channel();
     notify
-        .send(Notice {
+        .send(Notice::Send {
             envelope: Envelope::notification("test/notice", json!({})),
             taken: Some(taken),
         })

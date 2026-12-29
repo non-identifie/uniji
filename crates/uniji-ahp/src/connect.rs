@@ -8,6 +8,9 @@ use ahp_types::commands::{AuthenticateParams, InitializeResult};
 use ahp_types::errors::ahp_error_codes::{AUTH_REQUIRED, PERMISSION_DENIED};
 use uniji_server::pipe::OpenError;
 
+use crate::vscode::{Address, Registry};
+use crate::ws::WebSocket;
+
 /// The newest protocol version this build was read against.
 pub const KNOWN_VERSION: &str = ahp_types::PROTOCOL_VERSION;
 
@@ -109,6 +112,15 @@ pub enum Error {
         /// The version the host chose.
         found: String,
     },
+    #[error("{reason}")]
+    /// A host that is looked up is not there, or cannot be used as it is: a later look may find
+    /// one that can.
+    Away {
+        /// Why, for a person.
+        reason: String,
+        /// Nothing is wrong: the program that runs the host is closed.
+        closed: bool,
+    },
     #[error("{0}")]
     /// Any other error the host answered.
     Unexpected(String),
@@ -123,6 +135,7 @@ impl From<Error> for OpenError {
                 found,
                 known: KNOWN_VERSION.to_string(),
             },
+            Error::Away { reason, closed } => Self::Away { reason, closed },
             Error::Unexpected(reason) => Self::Failed(reason),
         }
     }
@@ -147,8 +160,57 @@ pub(crate) fn dialling(login: &Login) -> Dial {
     let url = with_path(&login.url);
     Arc::new(move || {
         let url = url.clone();
-        Box::pin(async move { open(crate::ws::WebSocket::dial(&url).await?).await })
+        Box::pin(async move { open(WebSocket::dial(&url).await?).await })
     })
+}
+
+/// Looks VS Code's host up in `registry` each time, since its socket and token change with each
+/// start of VS Code.
+pub(crate) fn looking_up(registry: Registry) -> Dial {
+    Arc::new(move || {
+        let registry = registry.clone();
+        Box::pin(async move { dial_vscode(&registry).await.map_err(Error::away) })
+    })
+}
+
+async fn dial_vscode(registry: &Registry) -> Result<Client, Error> {
+    let host = registry.look_up().map_err(|missing| Error::Away {
+        reason: missing.to_string(),
+        closed: missing.is_closed(),
+    })?;
+    match host.address {
+        Address::Socket { path } => {
+            let url = Login::new("ws://localhost/", &host.token).url;
+            open(WebSocket::dial_socket(&path, &url).await?).await
+        }
+        Address::Tcp { host: name, port } => {
+            let url = Login::new(&format!("ws://{name}:{port}/"), &host.token).url;
+            open(WebSocket::dial(&url).await?).await
+        }
+    }
+}
+
+impl Error {
+    /// This failure to reach VS Code's host, which a later look may get past: the host, its token
+    /// and its version are another's once VS Code restarts.
+    pub(crate) fn away(self) -> Self {
+        let reason = match self {
+            Self::Away { .. } => return self,
+            Self::Unreachable(reason) => {
+                format!("VS Code's agent host does not answer: {reason:#}")
+            }
+            Self::Refused(reason) => {
+                format!("VS Code's agent host refused the token it published: {reason}")
+            }
+            Self::UnknownVersion { .. } | Self::Unexpected(_) => {
+                format!("VS Code's agent host cannot be used: {self}")
+            }
+        };
+        Self::Away {
+            reason,
+            closed: false,
+        }
+    }
 }
 
 pub(crate) async fn open<T: Transport>(transport: T) -> Result<Client, Error> {

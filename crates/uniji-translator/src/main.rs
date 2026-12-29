@@ -9,12 +9,13 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use uniji_cli::exit;
+use uniji_server::pipe::OpenError;
 
 #[derive(Parser)]
 #[command(
     name = "uniji-translator",
     version,
-    about = "Serve the Uniji protocol from another daemon: Paseo, Hermes, hydra-acp or OpenCode"
+    about = "Serve the Uniji protocol from another daemon: Paseo, Hermes, hydra-acp, OpenCode or Orca"
 )]
 struct Cli {
     /// The instance's data directory, where a translator keeps its listener token.
@@ -35,9 +36,9 @@ enum Command {
     /// Run a translator in the foreground.
     #[command(subcommand, name = "run")]
     Translator(Translator),
-    /// Read a Paseo pairing link on stdin and print the relay address it names, which
+    /// Read a Paseo or Orca pairing link on stdin and print the address it names, which
     /// `uniji server add` declares.
-    RelayAddress,
+    PairingAddress,
     /// Run as a hydra-acp extension handing hydra's agents a relaying daemon's session tools;
     /// reads `HYDRA_ACP_WS_URL` and `HYDRA_ACP_TOKEN`, set by hydra, and `UNIJI_RELAY_TOKEN`.
     HydraExtension {
@@ -69,6 +70,9 @@ enum Translator {
         #[arg(long, value_name = "URL", default_value = "http://127.0.0.1:4096")]
         opencode: String,
     },
+    /// Serve the Uniji protocol from an Orca host's chats to one client on stdin and stdout;
+    /// reads the `orca://pair` link in `ORCA_PAIRING_LINK`, which names the host.
+    Orca,
 }
 
 #[derive(Args)]
@@ -224,7 +228,7 @@ const TRANSLATOR_OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 async fn open_within(
     within: Duration,
     backend: &str,
-    opening: impl Future<Output = Result<uniji_server::pipe::Pipe, uniji_server::pipe::OpenError>>,
+    opening: impl Future<Output = Result<uniji_server::pipe::Pipe, OpenError>>,
 ) -> Result<uniji_server::pipe::Pipe> {
     tokio::time::timeout(within, opening)
         .await
@@ -233,11 +237,8 @@ async fn open_within(
 }
 
 /// A refusal from either side exits as one, so the client that started this translator stops redialling it.
-fn classify_open(error: uniji_server::pipe::OpenError) -> anyhow::Error {
-    let refused = matches!(
-        error,
-        uniji_server::pipe::OpenError::Refused(_) | uniji_server::pipe::OpenError::Cleartext(_)
-    );
+fn classify_open(error: OpenError) -> anyhow::Error {
+    let refused = matches!(error, OpenError::Refused(_) | OpenError::Cleartext(_));
     let error = anyhow::Error::from(error);
     if refused { exit::refused(error) } else { error }
 }
@@ -323,6 +324,24 @@ async fn run_opencode(address: &str, within: Duration) -> Result<()> {
     uniji_server::pipe::relay_lines(pipe, stdin_reader()?, tokio::io::stdout()).await
 }
 
+async fn run_orca(within: Duration) -> Result<()> {
+    log_to_stderr();
+    let link = std::env::var("ORCA_PAIRING_LINK")
+        .context("no pairing link: set ORCA_PAIRING_LINK to what `orca pair --address` prints")?;
+    let opening = async {
+        uniji_orca::open_pipe(&link)
+            .await
+            .map_err(|error| match error {
+                OpenError::Refused(reason) => {
+                    OpenError::Refused(format!("{reason}: {}", uniji_orca::PAIR_AGAIN))
+                }
+                other => other,
+            })
+    };
+    let pipe = open_within(within, "Orca", Box::pin(opening)).await?;
+    uniji_server::pipe::relay_lines(pipe, stdin_reader()?, tokio::io::stdout()).await
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     exit::report(run(Cli::parse()).await)
@@ -331,7 +350,7 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<()> {
     let translator = match cli.command {
         Command::Translator(translator) => translator,
-        Command::RelayAddress => return print_relay_address(),
+        Command::PairingAddress => return print_pairing_address(),
         Command::HydraExtension { tools } => return run_hydra_extension(tools).await,
     };
     let instance = uniji_config::Instance::resolve(None, cli.data_dir.as_deref())?;
@@ -341,18 +360,23 @@ async fn run(cli: Cli) -> Result<()> {
         Translator::Hermes(args) => run_hermes(args, &instance, within).await,
         Translator::HydraAcp { hydra } => run_hydra(&hydra, within).await,
         Translator::OpenCode { opencode } => run_opencode(&opencode, within).await,
+        Translator::Orca => run_orca(within).await,
     }
 }
 
-fn print_relay_address() -> Result<()> {
+fn print_pairing_address() -> Result<()> {
     let mut link = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut link)
         .context("reading the pairing link on stdin")?;
-    println!("{}", relay_address(&link)?);
+    println!("{}", pairing_address(&link)?);
     Ok(())
 }
 
-fn relay_address(link: &str) -> Result<String, uniji_paseo::relay::OfferError> {
+fn pairing_address(link: &str) -> Result<String> {
+    match uniji_orca::Pairing::parse(link) {
+        Err(uniji_orca::PairingError::NotALink) => {}
+        read => return Ok(read?.address()),
+    }
     let offer = uniji_paseo::relay::Offer::parse(link)?;
     Ok(format!(
         "paseo-relay://{}@{}",

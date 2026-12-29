@@ -54,7 +54,7 @@ impl FinishNotice {
 
 fn ended(stop_reason: &str, waits_on_a_person: bool) -> String {
     match stop_reason {
-        CLEAN_STOP if waits_on_a_person => "ended its turn waiting on the person".to_string(),
+        CLEAN_STOP if waits_on_a_person => "ended its turn waiting on the user".to_string(),
         CLEAN_STOP => "finished its turn".to_string(),
         STOP_CANCELLED => "was cancelled".to_string(),
         STOP_ERROR => "failed".to_string(),

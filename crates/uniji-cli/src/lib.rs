@@ -11,9 +11,10 @@
 //! crate of their own: each *is* a command-line surface — argv in, stdout out,
 //! exit status — with no interface to speak of once the arguments are parsed.
 //!
-//! [`run`] is the public build. A build that links more passes it to [`run_with`] as
-//! [`Extras`]: the daemon extensions it serves and the verbs that reach them. The translators
-//! are a binary released beside this one, which [`translator::program`] finds.
+//! What a build links beyond this crate it passes to [`run_with`] as [`Extras`]: the daemon
+//! extensions it serves and the verbs that reach them. The released `uniji` passes the plugin
+//! surface and no verb. The translators are a binary released beside it, which
+//! [`translator::program`] finds.
 //!
 //! The Rust API carries no stability promise: a release may change a type, a function or a
 //! module without a version. A release promises the command line `uniji docs` prints, less
@@ -57,8 +58,10 @@ mod kinds;
 pub mod list;
 mod logging;
 pub mod mcp_endpoints;
+mod open_files;
 pub mod pair;
 mod pair_route;
+mod plugin;
 pub mod print;
 pub mod reference;
 mod relaying;
@@ -75,6 +78,8 @@ pub mod tool_schema;
 pub mod translated;
 pub mod translator;
 pub mod tui;
+#[doc(hidden)]
+pub mod vscode;
 
 #[cfg(test)]
 mod ephemeral_tape_tests;
@@ -82,13 +87,14 @@ mod ephemeral_tape_tests;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use crate::instance_args::InstanceArgs;
 use crate::server_arg::{BackendArg, Server};
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use uniji_config::DeclaredAdapter;
 
-pub use instance_args::instance_in;
+pub use instance_args::InstanceArgs;
+#[doc(hidden)]
+pub use logging::logging_to;
 pub use logging::{log_filter, start_logging};
 pub use secret_prompt::device_name;
 pub use server_kind::ServerKind;
@@ -176,7 +182,7 @@ fn settings_in(matches: &clap::ArgMatches) -> Vec<uniji_config::layers::Setting>
     settings
 }
 
-/// What a build links beyond the public core: daemon extensions, the verbs that serve
+/// What a build links beyond this crate: daemon extensions, the verbs that serve
 /// them, and the server kinds it connects to.
 #[derive(Debug, Default)]
 pub struct Extras {
@@ -250,7 +256,7 @@ fn offering(command: clap::Command, kinds: &[server_kind::ServerKind]) -> clap::
     })
 }
 
-/// Prints `uniji docs --all` as the public build, with no extras, prints it.
+/// Prints `uniji docs --all` as the public build, which adds no verb, prints it.
 ///
 /// # Errors
 ///
@@ -434,6 +440,11 @@ enum Command {
     #[command(subcommand, subcommand_required = true, arg_required_else_help = true)]
     Tool(tool::ToolAction),
 
+    /// (experimental) The plugins of your folder, and what you approve of each. Nothing of
+    /// plugins is promised between versions.
+    #[command(subcommand, subcommand_required = true, arg_required_else_help = true)]
+    Plugin(plugin::PluginAction),
+
     /// (experimental) The processes that hold each agent outside the daemon's
     /// tree.
     #[command(subcommand_required = true, arg_required_else_help = true)]
@@ -539,6 +550,9 @@ enum SessionAction {
         #[command(flatten)]
         backend: BackendArg,
     },
+    /// (experimental) Change a session's options, a running turn's included. With no id, the
+    /// session this runs inside. `session show --json` lists them under `settings`.
+    Set(SessionSetArgs),
     /// (experimental) Archive a session; with no id, the session this runs inside.
     Archive {
         id: Option<String>,
@@ -558,6 +572,10 @@ enum SessionAction {
         #[command(flatten)]
         backend: BackendArg,
     },
+    /// (experimental) Print what a session waits on a person for, a permission or a question, and
+    /// answer it. With no answer given, each request is printed with what it takes. Run inside a
+    /// session, it is refused (exit 6): the person answers.
+    Answer(session::AnswerArgs),
     /// (experimental) End a session's running turn; the session stays.
     Cancel {
         id: String,
@@ -621,6 +639,57 @@ struct SessionStartArgs {
     backend: BackendArg,
     #[command(flatten)]
     output: JsonArg,
+}
+
+#[derive(Args)]
+#[group(id = "change", required = true, multiple = true, args = ["model", "effort", "mode", "options"])]
+struct SessionSetArgs {
+    id: Option<String>,
+    /// The model, by a value or a name the agent offers; a refusal lists both.
+    #[arg(long, value_name = "M")]
+    model: Option<String>,
+    /// The reasoning level, by a value or a name the agent offers; a refusal lists both.
+    #[arg(long, value_name = "E")]
+    effort: Option<String>,
+    /// The approval and sandboxing mode, by a value or a name the agent offers; a refusal lists both.
+    #[arg(long, value_name = "MODE")]
+    mode: Option<String>,
+    /// Any other option by its `configId`, such as `ultracode=true`; may be repeated. A refusal
+    /// lists the ids the session has.
+    #[arg(long = "option", value_name = "CONFIG_ID=VALUE", value_parser = key_value)]
+    options: Vec<(String, String)>,
+    #[command(flatten)]
+    backend: BackendArg,
+}
+
+impl SessionSetArgs {
+    async fn run(mut self, socket: &std::path::Path, env: session::Env<'_>) -> Result<()> {
+        let which = self.id.take().into();
+        session::set(socket, &which, env, &self.changes()?).await
+    }
+
+    fn changes(self) -> Result<uniji_protocol::daemon::OptionChanges> {
+        let mut options = std::collections::BTreeMap::new();
+        for (id, value) in self.options {
+            if options.insert(id.clone(), value.into()).is_some() {
+                return Err(exit::usage(format!("--option names {id} twice")));
+            }
+        }
+        Ok(uniji_protocol::daemon::OptionChanges {
+            model: self.model,
+            effort: self.effort,
+            mode: self.mode,
+            options,
+        })
+    }
+}
+
+fn key_value(argument: &str) -> std::result::Result<(String, String), String> {
+    argument
+        .split_once('=')
+        .filter(|(key, _)| !key.is_empty())
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .ok_or_else(|| "expected a name, `=` and its value".to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -1037,6 +1106,7 @@ async fn run_daemon(
     kinds: &[server_kind::ServerKind],
 ) -> Result<()> {
     start_logging();
+    open_files::raise_limit();
 
     // Loaded once: a second load could read a different file than the adapters came from.
     let config = server_kind::load_settled(&args.settings()?, &instance, kinds)?;
@@ -1050,12 +1120,7 @@ async fn run_daemon(
     uniji_daemon::redact_adapter_stderr(config.redaction.adapter_stderr);
     let declared_setup =
         uniji_daemon::declared_setup::DeclaredSetup::from_config(&config, &instance.secrets());
-    let translator = tui::Translator {
-        program: translator::program(),
-        data_dir: instance.data_dir().to_path_buf(),
-        open_within: Some(uniji_client::hub::RELAYED_OPEN_WITHIN),
-    };
-    let relays = relaying::relaying(&config, &instance, &translator, kinds, args.settings()?);
+    let relays = relaying::relaying(&config, &instance, kinds, args.settings()?);
 
     serve_daemon(
         daemon,
@@ -1067,7 +1132,7 @@ async fn run_daemon(
         roots,
         config.worktrees.clone(),
         config.hooks.clone(),
-        uniji_daemon::agent_plugins::AgentPlugins::configured(&config.plugins),
+        config::agent_plugins(&config, &instance),
         instance,
         listen_addr,
         config.tools_off(),
@@ -1322,8 +1387,10 @@ impl SessionAction {
             | Self::Wait { backend, .. }
             | Self::Tail { backend, .. }
             | Self::Rename { backend, .. }
+            | Self::Set(SessionSetArgs { backend, .. })
             | Self::Archive { backend, .. }
             | Self::Send { backend, .. }
+            | Self::Answer(session::AnswerArgs { backend, .. })
             | Self::Cancel { backend, .. }
             | Self::Close { backend, .. }
             | Self::Fork { backend, .. } => backend,
@@ -1483,6 +1550,7 @@ async fn run_session_with(
             let title = words.pop().unwrap_or_default();
             session::rename(socket, &words.pop().into(), env, &title).await
         }
+        SessionAction::Set(args) => args.run(socket, env).await,
         SessionAction::Archive { id, .. } => {
             session::archive(socket, &id.into(), env, &mut tokio::io::stderr()).await
         }
@@ -1493,6 +1561,7 @@ async fn run_session_with(
             anyhow::ensure!(!prompt.trim().is_empty(), "the prompt is empty");
             session::send(socket, &id, &prompt, steer, env).await
         }
+        SessionAction::Answer(args) => args.run(socket, env, out).await,
         SessionAction::Cancel { id, .. } => session::cancel(socket, &id).await,
         SessionAction::Close { id, .. } => session::close(socket, &id).await,
         SessionAction::Fork { id, output, .. } => {
@@ -1535,16 +1604,8 @@ async fn run_client(
     uniji_tui::run(reaching, &config.terminal, &mut tui::keep_list).await
 }
 
-/// Runs the command this process's arguments name; a malformed one exits here, as clap does.
-///
-/// # Errors
-///
-/// When the command fails: [`exit::report`] reads the exit code off the error.
-pub async fn run() -> Result<()> {
-    run_with(Extras::default()).await
-}
-
-/// [`run`], with what a build links beyond the public core.
+/// Runs the command this process's arguments name, with what the build links beyond this crate;
+/// a malformed one exits here, as clap does.
 ///
 /// # Errors
 ///
@@ -1623,6 +1684,7 @@ where
             .await?
         }
         Some(Command::Tool(action)) => tool::run(action, &instance()?).await,
+        Some(Command::Plugin(action)) => plugin::run(action, &instance()?).await,
         Some(Command::Translator(action)) => {
             translator::run(action, cli.instance, &mut std::io::stdout().lock())
         }
@@ -1858,7 +1920,7 @@ mod tests {
     #[test]
     fn help_names_the_tier() {
         let help = help_of(&[]);
-        for experimental in ["agent-host", "translator"] {
+        for experimental in ["agent-host", "plugin", "translator"] {
             let line =
                 help_line(&help, experimental).unwrap_or_else(|| panic!("{experimental}: {help}"));
             assert!(line.contains("(experimental)"), "{line}");
@@ -1882,7 +1944,7 @@ mod tests {
 
     #[test]
     fn a_bare_group_prints_its_help() {
-        for group in ["session", "device", "config", "agent-host"] {
+        for group in ["session", "device", "config", "plugin", "agent-host"] {
             let error = Cli::try_parse_argv(["uniji", group])
                 .err()
                 .unwrap_or_else(|| panic!("bare {group} parsed"));
@@ -2458,6 +2520,7 @@ mod tests {
                 "--address",
                 "laptop",
             ],
+            &["uniji", "server", "add", "--kind", "vscode"],
             &["uniji", "server", "list", "--json"],
             &["uniji", "server", "remove", "work"],
         ] {
@@ -2465,7 +2528,6 @@ mod tests {
         }
         for argv in [
             &["uniji", "server", "add"][..],
-            &["uniji", "server", "add", "--kind", "uniji"],
             &[
                 "uniji",
                 "server",

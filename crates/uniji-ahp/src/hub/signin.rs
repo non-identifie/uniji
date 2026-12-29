@@ -1,6 +1,6 @@
 //! The sign-in a host's agents require: the resource token sent as `authenticate` for the
 //! protected resource it was given for, once per connection, and only over a connection that
-//! keeps it.
+//! keeps it. VS Code's own host is left its sign-ins: it holds them, and says when one is missing.
 
 use std::collections::{BTreeSet, HashMap};
 #[cfg(any(test, feature = "testing"))]
@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use ahp_types::state::AgentInfo;
+use ahp_types::state::{AgentInfo, ErrorInfo};
 use uniji_protocol::envelope::RpcError;
 
 use super::{Hub, locked};
@@ -30,6 +30,8 @@ enum Outcome {
 
 #[derive(Debug)]
 pub(crate) struct Signing {
+    /// Whether the host is VS Code's own, which its window signs in.
+    vscode: bool,
     /// The token for [`GITHUB_RESOURCE`], which no other resource is sent.
     token: Option<String>,
     /// Whether the connection keeps a secret off the wire: `wss://`, or this machine or the
@@ -48,6 +50,7 @@ impl Signing {
     /// A blank `token` is none, since a host may accept it at `authenticate` and fail later.
     pub(crate) fn new(token: Option<String>, url: &str) -> Self {
         Self {
+            vscode: false,
             token: token
                 .map(|token| token.trim().to_string())
                 .filter(|token| !token.is_empty()),
@@ -57,6 +60,24 @@ impl Signing {
             epoch: AtomicU64::new(0),
         }
     }
+
+    /// Of VS Code's own host.
+    pub(crate) fn by_vscode() -> Self {
+        Self {
+            vscode: true,
+            ..Self::new(None, "")
+        }
+    }
+
+    pub(super) fn is_vscodes(&self) -> bool {
+        self.vscode
+    }
+}
+
+/// Whether a session or a turn failed for want of a sign-in: Copilot's failures are typed, and
+/// the host's own carry only its sentence.
+pub(crate) fn wants_sign_in(error: &ErrorInfo) -> bool {
+    error.error_type == "authentication" || error.message.starts_with("Authentication is required")
 }
 
 fn required(agent: &AgentInfo) -> impl Iterator<Item = &str> {
@@ -102,6 +123,9 @@ impl Hub {
     /// that this connection has not settled. A refusal is kept for [`Hub::signed_out`]; a host
     /// that does not answer in time, or a connection that fails, leaves the resource unsettled.
     pub(super) async fn sign_in(&self, provider: Option<&str>) {
+        if self.signing.is_vscodes() {
+            return;
+        }
         let _pass = self.signing.pass.lock().await;
         let epoch = self.signing.epoch.load(Ordering::Acquire);
         let resources: BTreeSet<String> = self
@@ -147,6 +171,9 @@ impl Hub {
     /// Why a session cannot be made under `provider`: a resource it requires is not signed in
     /// to, after [`Hub::sign_in`] has tried.
     pub(super) fn signed_out(&self, provider: &str) -> Result<(), RpcError> {
+        if self.signing.is_vscodes() {
+            return Ok(());
+        }
         let Some(agent) = self.agent_of(provider) else {
             return Ok(());
         };
@@ -167,11 +194,50 @@ impl Hub {
             );
             return Err(RpcError::signed_out(
                 provider,
-                resource,
+                Some(resource),
                 message,
                 Some(&why),
             ));
         }
         Ok(())
+    }
+
+    /// The refusal of `provider` for want of a sign-in only VS Code can make, when the host said
+    /// so, in `said`; `None` on a host declared at an address.
+    pub(super) fn signed_out_there(
+        &self,
+        provider: &str,
+        wanted: bool,
+        said: &str,
+    ) -> Option<RpcError> {
+        if !wanted {
+            return None;
+        }
+        let message = format!("{} {said}", self.signs_in_there(Some(provider))?);
+        Some(RpcError::signed_out(
+            provider,
+            None,
+            &message,
+            Some(&message),
+        ))
+    }
+
+    /// As [`Self::signed_out_there`], for a session the host started making.
+    pub(super) fn signed_out_making(&self, provider: &str, error: &ErrorInfo) -> Option<RpcError> {
+        self.signed_out_there(provider, wants_sign_in(error), &error.message)
+    }
+
+    /// Where a person signs `provider` in when only VS Code can; the host's own words follow it.
+    pub(super) fn signs_in_there(&self, provider: Option<&str>) -> Option<String> {
+        let agent = provider.map(|provider| {
+            self.agent_of(provider)
+                .map_or_else(|| provider.to_string(), |agent| agent.display_name)
+        });
+        self.signing.is_vscodes().then(|| {
+            format!(
+                "{} is signed out in VS Code. Sign in there, then try again. The agent said:",
+                agent.as_deref().unwrap_or("The agent")
+            )
+        })
     }
 }

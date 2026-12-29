@@ -116,6 +116,9 @@ pub async fn handle_daemon_request(
         }
         DaemonRequest::CloseSelf(params) => close_self(params, state).await,
         DaemonRequest::SendSelf(params) => send_self(params, state).await,
+        DaemonRequest::ConfigureSelf(params) => {
+            super::configure::configure_self(params, state).await
+        }
         DaemonRequest::AttachSelf(params) => {
             own_session(state, &params.token, "attach_file").await?;
             crate::attach_tool::attach(params, state).await

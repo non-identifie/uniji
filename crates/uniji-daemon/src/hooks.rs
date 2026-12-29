@@ -43,7 +43,7 @@ mod worktree;
 use answer::{Answer, read_guard, read_turn_end};
 pub(crate) use archived::{Archiving, raise_archived};
 pub(crate) use contributed::Contributors;
-pub use contributed::{Answerer, ContributedHook};
+pub use contributed::{Answerer, Answers, ContributedHook};
 use mcp::Servers;
 pub use mcp::may_log;
 pub use requested::{Caller, run_alone};
@@ -129,10 +129,10 @@ pub(crate) enum Verdict {
     Hold {
         /// What the person or the agent is told.
         detail: String,
-        /// The hook that refused, as its entry spells it.
+        /// The first hook that refused, as its entry spells it.
         hook: String,
     },
-    /// A guard asked the one archiving to check first, with this text.
+    /// None refused, and this is what those that asked for a check first said.
     Check(String),
 }
 
@@ -147,8 +147,54 @@ struct Failed<'a> {
 enum Objected {
     Denied(String),
     Check(String),
-    /// It failed, and its entry says a failure refuses.
     Failed(Failure),
+}
+
+/// `objected`, unless it is a failure `step`'s entry lets through. `failed` is told of any.
+fn standing<'h>(
+    step: &Step<'h>,
+    objected: Objected,
+    failed: impl Fn(&Step<'h>, &Failure),
+) -> Option<Objected> {
+    if let Objected::Failed(failure) = &objected {
+        failed(step, failure);
+        if step.hook.failure() != OnFailure::Deny {
+            return None;
+        }
+    }
+    Some(objected)
+}
+
+/// What the guards of an archive decided together, from each objection and its hook.
+fn combined(objections: &[(&str, Objected)]) -> Verdict {
+    let mut each = objections.iter();
+    let Some((hook, _)) = each.find(|(_, one)| !matches!(one, Objected::Check(_))) else {
+        let checks = objections.iter().filter_map(|(_, one)| match one {
+            Objected::Check(text) => Some(text.as_str()),
+            Objected::Denied(_) | Objected::Failed(_) => None,
+        });
+        let checks: Vec<&str> = checks.collect();
+        return if checks.is_empty() {
+            Verdict::Allow
+        } else {
+            Verdict::Check(checks.join("\n\n"))
+        };
+    };
+    let detail = match objections {
+        [(_, Objected::Denied(reason))] => reason.clone(),
+        [(hook, Objected::Failed(failure))] => format!("the hook `{hook}` {failure}"),
+        several => {
+            let told = several.iter().map(|(hook, one)| match one {
+                Objected::Denied(text) | Objected::Check(text) => format!("`{hook}`: {text}"),
+                Objected::Failed(failure) => format!("`{hook}` {failure}"),
+            });
+            told.collect::<Vec<_>>().join("\n\n")
+        }
+    };
+    Verdict::Hold {
+        detail,
+        hook: (*hook).to_string(),
+    }
 }
 
 impl Hooks {
@@ -266,8 +312,9 @@ impl Hooks {
         !self.steps(HookEvent::PreArchive).is_empty()
     }
 
-    /// Runs the `PreArchive` hooks in order, stopping at the first answer other
-    /// than `allow`. A hook that fails reads as `deny` unless its entry says `allow`.
+    /// Runs every `PreArchive` hook side by side, so whoever archives waits for the slowest
+    /// alone, and combines what they object in their order. A hook that fails reads as `deny`
+    /// unless its entry says `allow`.
     pub(crate) async fn archive_before(
         &self,
         state: &SharedState,
@@ -300,22 +347,15 @@ impl Hooks {
                 self.show_failure(state, session_id, &failed, 1, false);
             }
         };
-        let objected = self
-            .guarded(event, &guards, &input, || still_there(cwd, event), failed)
-            .await;
-        let Some((step, objected)) = objected else {
-            return Verdict::Allow;
-        };
-        let spelled = step.spelling();
-        let detail = match objected {
-            Objected::Check(text) => return Verdict::Check(text),
-            Objected::Denied(reason) => reason,
-            Objected::Failed(failure) => format!("the hook `{spelled}` {failure}"),
-        };
-        Verdict::Hold {
-            detail,
-            hook: spelled.to_string(),
-        }
+        let asked = guards
+            .iter()
+            .map(|step| self.objection(event, step, &input, still_there(cwd, event)));
+        let answered = futures::future::join_all(asked).await;
+        let objections = guards.iter().zip(answered).filter_map(|(step, objected)| {
+            let objected = standing(step, objected?, failed)?;
+            Some((step.spelling(), objected))
+        });
+        combined(&objections.collect::<Vec<_>>())
     }
 
     /// Runs `guards` in order, each in what `cwd` answers, up to the first that does not allow.
@@ -329,27 +369,36 @@ impl Hooks {
         failed: impl Fn(&Step<'h>, &Failure),
     ) -> Option<(&'s Step<'h>, Objected)> {
         for step in guards {
-            let answered = step
-                .feed(input, cwd(), self.door())
-                .await
-                .and_then(|ended| read_guard(event, ended));
-            let objected = match answered {
-                Ok(Answer::Allow) => continue,
-                Ok(Answer::Deny(reason)) => Objected::Denied(
-                    reason.unwrap_or_else(|| "the hook denied it and gave no reason".into()),
-                ),
-                Ok(Answer::Continue(text)) => Objected::Check(text.trim().to_string()),
-                Err(failure) => {
-                    failed(step, &failure);
-                    if step.hook.failure() != OnFailure::Deny {
-                        continue;
-                    }
-                    Objected::Failed(failure)
-                }
-            };
-            return Some((step, objected));
+            let objected = self.objection(event, step, input, cwd()).await;
+            if let Some(objected) = objected.and_then(|one| standing(step, one, &failed)) {
+                return Some((step, objected));
+            }
         }
         None
+    }
+
+    /// What one guard did other than allow, a failure included whatever its entry makes of one.
+    async fn objection(
+        &self,
+        event: HookEvent,
+        step: &Step<'_>,
+        input: &str,
+        cwd: Option<&Path>,
+    ) -> Option<Objected> {
+        let answered = step
+            .feed(input, cwd, self.door())
+            .await
+            .and_then(|ended| read_guard(event, ended));
+        match answered {
+            Ok(Answer::Allow) => None,
+            Ok(Answer::Deny(reason)) => {
+                Some(Objected::Denied(reason.unwrap_or_else(|| {
+                    "the hook denied it and gave no reason".into()
+                })))
+            }
+            Ok(Answer::Continue(text)) => Some(Objected::Check(text.trim().to_string())),
+            Err(failure) => Some(Objected::Failed(failure)),
+        }
     }
 
     /// Runs the hooks of an event an agent's own hook raised, `adapter` being the one the daemon

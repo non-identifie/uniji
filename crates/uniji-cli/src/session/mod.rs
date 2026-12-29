@@ -2,8 +2,10 @@
 //! steer them.
 
 mod act;
+mod answer;
 pub(crate) mod caller;
 pub(crate) mod later;
+pub(crate) mod set;
 mod start;
 mod tail;
 mod turns;
@@ -24,8 +26,11 @@ use uniji_protocol::session::{
     SessionInfo,
 };
 
-pub use act::{archive, cancel, close, fork, rename, send, show};
+pub use act::{archive, cancel, close, deliver, fork, rename, send, show};
+pub(crate) use answer::AnswerArgs;
+pub use answer::{Answer, answer, requests};
 pub use caller::Env;
+pub use set::set;
 pub(crate) use start::{Asked, Preview, initial as starting_options, starting_values};
 pub use start::{StartRequest, first_prompt, start};
 pub(crate) use tail::last_turns;

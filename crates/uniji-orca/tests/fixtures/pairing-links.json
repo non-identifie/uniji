@@ -1,0 +1,117 @@
+[
+  {
+    "case": "as orca pair prints it",
+    "link": "orca://pair?code=eyJ2IjoyLCJlbmRwb2ludCI6IndzOi8vMTAwLjY0LjAuMTo2NzY4IiwiZGV2aWNlVG9rZW4iOiJhYjEyIiwicHVibGljS2V5QjY0IjoiRDZwb1R0S0laN2wvU21vdDdsMzR6cGRPZHJjQmpqOGlvY1RQSm5oWER5QT0iLCJzY29wZSI6InJ1bnRpbWUifQ",
+    "endpoint": "ws://100.64.0.1:6768"
+  },
+  {
+    "case": "padded",
+    "link": "orca://pair?code=eyJ2IjoyLCJlbmRwb2ludCI6IndzOi8vMTAwLjY0LjAuMTo2NzY4IiwiZGV2aWNlVG9rZW4iOiJhYjEyIiwicHVibGljS2V5QjY0IjoiRDZwb1R0S0laN2wvU21vdDdsMzR6cGRPZHJjQmpqOGlvY1RQSm5oWER5QT0iLCJzY29wZSI6InJ1bnRpbWUifQ==",
+    "endpoint": "ws://100.64.0.1:6768"
+  },
+  {
+    "case": "upper-case scheme",
+    "link": "ORCA://pair?code=eyJ2IjoyLCJlbmRwb2ludCI6IndzOi8vMTAwLjY0LjAuMTo2NzY4IiwiZGV2aWNlVG9rZW4iOiJhYjEyIiwicHVibGljS2V5QjY0IjoiRDZwb1R0S0laN2wvU21vdDdsMzR6cGRPZHJjQmpqOGlvY1RQSm5oWER5QT0iLCJzY29wZSI6InJ1bnRpbWUifQ",
+    "endpoint": "ws://100.64.0.1:6768"
+  },
+  {
+    "case": "mixed-case scheme",
+    "link": "Orca://pair?code=eyJ2IjoyLCJlbmRwb2ludCI6IndzOi8vMTAwLjY0LjAuMTo2NzY4IiwiZGV2aWNlVG9rZW4iOiJhYjEyIiwicHVibGljS2V5QjY0IjoiRDZwb1R0S0laN2wvU21vdDdsMzR6cGRPZHJjQmpqOGlvY1RQSm5oWER5QT0iLCJzY29wZSI6InJ1bnRpbWUifQ",
+    "endpoint": "ws://100.64.0.1:6768"
+  },
+  {
+    "case": "upper-case endpoint scheme",
+    "link": "orca://pair?code=eyJ2IjoyLCJlbmRwb2ludCI6IldTOi8vMTAwLjY0LjAuMTo2NzY4IiwiZGV2aWNlVG9rZW4iOiJhYjEyIiwicHVibGljS2V5QjY0IjoiRDZwb1R0S0laN2wvU21vdDdsMzR6cGRPZHJjQmpqOGlvY1RQSm5oWER5QT0iLCJzY29wZSI6InJ1bnRpbWUifQ",
+    "endpoint": "ws://100.64.0.1:6768"
+  },
+  {
+    "case": "surrounding space",
+    "link": "  orca://pair?code=eyJ2IjoyLCJlbmRwb2ludCI6IndzOi8vMTAwLjY0LjAuMTo2NzY4IiwiZGV2aWNlVG9rZW4iOiJhYjEyIiwicHVibGljS2V5QjY0IjoiRDZwb1R0S0laN2wvU21vdDdsMzR6cGRPZHJjQmpqOGlvY1RQSm5oWER5QT0iLCJzY29wZSI6InJ1bnRpbWUifQ\n",
+    "endpoint": "ws://100.64.0.1:6768"
+  },
+  {
+    "case": "another parameter first",
+    "link": "orca://pair?x=1&code=eyJ2IjoyLCJlbmRwb2ludCI6IndzOi8vMTAwLjY0LjAuMTo2NzY4IiwiZGV2aWNlVG9rZW4iOiJhYjEyIiwicHVibGljS2V5QjY0IjoiRDZwb1R0S0laN2wvU21vdDdsMzR6cGRPZHJjQmpqOGlvY1RQSm5oWER5QT0iLCJzY29wZSI6InJ1bnRpbWUifQ",
+    "endpoint": "ws://100.64.0.1:6768"
+  },
+  {
+    "case": "another scheme",
+    "link": "https://desk/auth/connect/abc",
+    "refused": "notALink"
+  },
+  {
+    "case": "upper-case host",
+    "link": "orca://PAIR?code=eyJ2IjoyLCJlbmRwb2ludCI6IndzOi8vMTAwLjY0LjAuMTo2NzY4IiwiZGV2aWNlVG9rZW4iOiJhYjEyIiwicHVibGljS2V5QjY0IjoiRDZwb1R0S0laN2wvU21vdDdsMzR6cGRPZHJjQmpqOGlvY1RQSm5oWER5QT0iLCJzY29wZSI6InJ1bnRpbWUifQ",
+    "refused": "notALink"
+  },
+  {
+    "case": "no code",
+    "link": "orca://pair?",
+    "refused": "unreadable"
+  },
+  {
+    "case": "empty code",
+    "link": "orca://pair?code=",
+    "refused": "unreadable"
+  },
+  {
+    "case": "an empty code before a good one",
+    "link": "orca://pair?code=&code=eyJ2IjoyLCJlbmRwb2ludCI6IndzOi8vMTAwLjY0LjAuMTo2NzY4IiwiZGV2aWNlVG9rZW4iOiJhYjEyIiwicHVibGljS2V5QjY0IjoiRDZwb1R0S0laN2wvU21vdDdsMzR6cGRPZHJjQmpqOGlvY1RQSm5oWER5QT0iLCJzY29wZSI6InJ1bnRpbWUifQ",
+    "refused": "unreadable"
+  },
+  {
+    "case": "not base64",
+    "link": "orca://pair?code=!!!",
+    "refused": "unreadable"
+  },
+  {
+    "case": "padding in front",
+    "link": "orca://pair?code==eyJ2IjoyLCJlbmRwb2ludCI6IndzOi8vMTAwLjY0LjAuMTo2NzY4IiwiZGV2aWNlVG9rZW4iOiJhYjEyIiwicHVibGljS2V5QjY0IjoiRDZwb1R0S0laN2wvU21vdDdsMzR6cGRPZHJjQmpqOGlvY1RQSm5oWER5QT0iLCJzY29wZSI6InJ1bnRpbWUifQ",
+    "refused": "unreadable"
+  },
+  {
+    "case": "the standard alphabet",
+    "link": "orca://pair?code=eyJ2IjoyLCJlbmRwb2ludCI6IndzOi8vMTAwLjY0LjAuMTo2NzY4IiwiZGV2aWNlVG9rZW4iOiI+P34iLCJwdWJsaWNLZXlCNjQiOiJENnBvVHRLSVo3bC9TbW90N2wzNHpwZE9kcmNCamo4aW9jVFBKbmhYRHlBPSIsInNjb3BlIjoicnVudGltZSJ9",
+    "refused": "unreadable"
+  },
+  {
+    "case": "an empty token",
+    "link": "orca://pair?code=eyJ2IjoyLCJlbmRwb2ludCI6IndzOi8vMTAwLjY0LjAuMTo2NzY4IiwiZGV2aWNlVG9rZW4iOiIiLCJwdWJsaWNLZXlCNjQiOiJENnBvVHRLSVo3bC9TbW90N2wzNHpwZE9kcmNCamo4aW9jVFBKbmhYRHlBPSIsInNjb3BlIjoicnVudGltZSJ9",
+    "refused": "unreadable"
+  },
+  {
+    "case": "a short key",
+    "link": "orca://pair?code=eyJ2IjoyLCJlbmRwb2ludCI6IndzOi8vMTAwLjY0LjAuMTo2NzY4IiwiZGV2aWNlVG9rZW4iOiJhYjEyIiwicHVibGljS2V5QjY0IjoiQUE9PSIsInNjb3BlIjoicnVudGltZSJ9",
+    "refused": "unreadable"
+  },
+  {
+    "case": "an unpadded key",
+    "link": "orca://pair?code=eyJ2IjoyLCJlbmRwb2ludCI6IndzOi8vMTAwLjY0LjAuMTo2NzY4IiwiZGV2aWNlVG9rZW4iOiJhYjEyIiwicHVibGljS2V5QjY0IjoiRDZwb1R0S0laN2wvU21vdDdsMzR6cGRPZHJjQmpqOGlvY1RQSm5oWER5QSIsInNjb3BlIjoicnVudGltZSJ9",
+    "refused": "unreadable"
+  },
+  {
+    "case": "a URL-safe key",
+    "link": "orca://pair?code=eyJ2IjoyLCJlbmRwb2ludCI6IndzOi8vMTAwLjY0LjAuMTo2NzY4IiwiZGV2aWNlVG9rZW4iOiJhYjEyIiwicHVibGljS2V5QjY0IjoiRDZwb1R0S0laN2xfU21vdDdsMzR6cGRPZHJjQmpqOGlvY1RQSm5oWER5QT0iLCJzY29wZSI6InJ1bnRpbWUifQ",
+    "refused": "unreadable"
+  },
+  {
+    "case": "a relay",
+    "link": "orca://pair?code=eyJ2IjoyLCJlbmRwb2ludCI6IndzczovL3JlbGF5LmV4YW1wbGUiLCJkZXZpY2VUb2tlbiI6ImFiMTIiLCJwdWJsaWNLZXlCNjQiOiJENnBvVHRLSVo3bC9TbW90N2wzNHpwZE9kcmNCamo4aW9jVFBKbmhYRHlBPSIsInNjb3BlIjoicnVudGltZSJ9",
+    "refused": "notDirect"
+  },
+  {
+    "case": "an endpoint that is not ws",
+    "link": "orca://pair?code=eyJ2IjoyLCJlbmRwb2ludCI6Imh0dHA6Ly9kZXNrOjY3NjgiLCJkZXZpY2VUb2tlbiI6ImFiMTIiLCJwdWJsaWNLZXlCNjQiOiJENnBvVHRLSVo3bC9TbW90N2wzNHpwZE9kcmNCamo4aW9jVFBKbmhYRHlBPSIsInNjb3BlIjoicnVudGltZSJ9",
+    "refused": "notDirect"
+  },
+  {
+    "case": "Orca's phone app",
+    "link": "orca://pair?code=eyJ2IjoyLCJlbmRwb2ludCI6IndzOi8vMTAwLjY0LjAuMTo2NzY4IiwiZGV2aWNlVG9rZW4iOiJhYjEyIiwicHVibGljS2V5QjY0IjoiRDZwb1R0S0laN2wvU21vdDdsMzR6cGRPZHJjQmpqOGlvY1RQSm5oWER5QT0iLCJzY29wZSI6Im1vYmlsZSJ9",
+    "refused": "phoneApp"
+  },
+  {
+    "case": "another version",
+    "link": "orca://pair?code=eyJ2IjozLCJlbmRwb2ludCI6IndzOi8vMTAwLjY0LjAuMTo2NzY4IiwiZGV2aWNlVG9rZW4iOiJhYjEyIiwicHVibGljS2V5QjY0IjoiRDZwb1R0S0laN2wvU21vdDdsMzR6cGRPZHJjQmpqOGlvY1RQSm5oWER5QT0iLCJzY29wZSI6InJ1bnRpbWUifQ",
+    "refused": "version"
+  }
+]

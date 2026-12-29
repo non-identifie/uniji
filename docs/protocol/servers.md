@@ -44,6 +44,7 @@ in it.
 | `link` | string | required | `live`, `reconnecting`, `restarting`, `down` | The server's link to it. [Below](#link) |
 | `since` | integer | absent while `live` | Unix epoch milliseconds | When it stopped being `live`. It does not move while `link` goes from one other value to the next |
 | `reason` | string | absent | | Why it is not `live`, written for a person |
+| `away` | boolean | absent: `false` | | It is `down` because it is closed, and nothing is wrong. The server still looks for it |
 | `via` | string | absent: the server reaches it itself | an `id` in the list | The listed server it is reached through. Its state is then the worse of its own and that one's |
 | `capabilities` | [`AgentCapabilities`](./initialization.md#the-servers-capabilities) | absent: [below](#capabilities) | | What the server serves of its sessions and agents |
 
@@ -54,9 +55,11 @@ in it.
 | `live` | Reaches it, and what it serves of it is current |
 | `reconnecting` | Is trying to reach it, or waits for its first answer |
 | `restarting` | Was told it is [stopping](./transports.md#a-server-that-stops), and has not lost it yet or expects it back |
-| `down` | Does not reach it |
+| `down` | Does not reach it. It may still look for it, and tell the client when it is `live` |
 
 - A client MUST read a value it does not know as `down`.
+- A client SHOULD NOT report an `away` server as a failure: a program a person closed is
+  no outage. It says so where the person looks at that server, or at a session of its.
 - The server's own entry is always `live`: a server that is not cannot say so.
 - The sessions of a listed server that is not `live` stay listed, as last known
   ([session-setup.md](./session-setup.md#listing-sessions)), and a request to

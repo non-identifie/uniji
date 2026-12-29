@@ -18,6 +18,7 @@ mod cancel_forms;
 mod client_setup;
 mod close;
 mod commands_preview;
+mod configure;
 #[cfg(feature = "testing")]
 mod corpus;
 #[cfg(feature = "testing")]

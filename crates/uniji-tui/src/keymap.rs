@@ -43,6 +43,8 @@ pub enum Action {
     /// Takes the open session's queued prompt back into the draft, ahead of what
     /// was typed since.
     TakeBackQueued,
+    /// Puts aside the request the open session's card shows.
+    DismissRequest,
     /// Gives the keyboard to a field holding the title of the session at the
     /// front: the open one, or the list's selected row.
     RenameSession,
@@ -107,6 +109,7 @@ impl Action {
         Self::RecoverStart,
         Self::CancelTurn,
         Self::TakeBackQueued,
+        Self::DismissRequest,
         Self::RenameSession,
         Self::ArchiveSession,
         Self::RestoreSession,
@@ -143,6 +146,7 @@ impl Action {
             Self::RecoverStart => ("Recover start", "recover"),
             Self::CancelTurn => ("Cancel turn", "cancel"),
             Self::TakeBackQueued => ("Take back queued prompt", "take back"),
+            Self::DismissRequest => ("Dismiss request", "dismiss"),
             Self::RenameSession => ("Rename session", "rename"),
             Self::ArchiveSession => ("Archive session", "archive it"),
             Self::RestoreSession => ("Restore session", "restore"),
@@ -184,6 +188,7 @@ impl Action {
             | Self::EditDraft
             | Self::CancelTurn
             | Self::TakeBackQueued
+            | Self::DismissRequest
             | Self::SearchTranscript
             | Self::BlockAbove
             | Self::BlockBelow

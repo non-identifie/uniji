@@ -52,6 +52,7 @@ fn kinds() -> Vec<uniji_cli::ServerKind> {
             keys: &[],
             session_tools: None,
             recognise: None,
+            present: None,
             relayed_by_default: false,
         },
         uniji_cli::ServerKind::ssh(),

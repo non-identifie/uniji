@@ -34,6 +34,7 @@ fn docs_name_every_key_with_its_meaning() {
                     keys: &[("username", "The dashboard login.")],
                     session_tools: None,
                     recognise: None,
+                    present: None,
                     ..uniji_cli::ServerKind::ssh()
                 },
                 uniji_cli::ServerKind::ssh(),
@@ -425,7 +426,10 @@ fn config_check_as_json_carries_every_key_the_file_accepts() {
     let (_, printed) = check_json(
         "[agents.a]\ncommand = \"a-acp\"\n[servers.b]\nkind = \"ssh\"\naddress = \"b\"\n[servers.b.ssh]\n[tools.t]\n",
     );
-    for key in uniji_config::config_keys::config_keys() {
+    // A plugin's settings are left out: one a plugin calls sensitive may stand there as text.
+    let is_left_out = |name: &str| name.starts_with("plugins.<folder>");
+    let keys = uniji_config::config_keys::config_keys();
+    for key in keys.into_iter().filter(|key| !is_left_out(&key.name)) {
         let pointer: String = key
             .name
             .split('.')
@@ -476,4 +480,20 @@ fn check_names_a_server_whose_kind_this_build_does_not_connect_to() {
     assert!(!printed.contains("servers.box"), "{printed}");
     let (_, json) = check_json(source);
     assert_eq!(json["unservedServers"], serde_json::json!(["desk"]));
+}
+
+#[test]
+fn config_list_names_a_plugins_settings_and_shows_no_value() {
+    let layered = uniji_config::layers::Layered::resolve(
+        "[plugins.notes.settings]\ntoken = \"plain\"\n[plugins.shop]\nsettings = \"plain\"\n",
+        std::path::Path::new("/tmp/config.toml"),
+        uniji_config::layers::Layers::default(),
+    )
+    .expect("resolves");
+    for json in [false, true] {
+        let printed = printed(|out| config::show(&layered, json, out));
+        assert!(printed.contains("plugins.notes.settings"), "{printed}");
+        assert!(printed.contains("token"), "{printed}");
+        assert!(!printed.contains("plain"), "{printed}");
+    }
 }

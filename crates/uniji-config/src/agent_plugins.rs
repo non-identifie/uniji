@@ -1,5 +1,5 @@
-//! `[plugins]`: the folder whose Agent Plugins' hooks Uniji runs, and where those
-//! plugins keep their data.
+//! `[plugins]`: the folder of Agent Plugins Uniji runs, what a person sets for each, and where
+//! their hooks keep their data.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// `[plugins]`: the Agent Plugins whose hooks Uniji runs.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+/// `[plugins]`: the Agent Plugins Uniji runs.
+#[derive(Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub struct AgentPlugins {
     /// The folder whose Agent Plugins' `hooks.json` hooks run after the `[[hooks]]` entries: in a
@@ -22,9 +22,41 @@ pub struct AgentPlugins {
         "x-default-text" = "~/.agents/plugins"
     ))]
     pub folder: Option<PluginFolder>,
+    /// Every other key: a table is a plugin's, under its folder's name.
     #[serde(flatten, skip_serializing)]
-    #[schemars(skip)]
-    pub(crate) unknown: BTreeMap<String, toml::Value>,
+    #[schemars(with = "BTreeMap<String, PluginTable>")]
+    others: BTreeMap<String, toml::Value>,
+}
+
+const SETTINGS: &str = "settings";
+
+/// What a person sets for one plugin, under the name of its folder.
+#[derive(JsonSchema)]
+#[allow(
+    dead_code,
+    reason = "read for its schema: a plugin's settings are checked against its own"
+)]
+struct PluginTable {
+    /// The settings the plugin offers in its `plugin.json`, by name. A value is what the plugin
+    /// says it is, or `{ secret = "<name>" }` for a sensitive one, which `uniji tool secret set
+    /// <name>` keeps. A wrong one disables that plugin.
+    #[serde(default)]
+    #[schemars(extend(
+        "x-read-by" = "daemon, uniji hook",
+        "x-kind" = "table of values",
+        "x-default-text" = "the plugin's own"
+    ))]
+    settings: BTreeMap<String, serde_json::Value>,
+}
+
+/// Names the plugins and never what is set for one, which may be a secret written by mistake.
+impl std::fmt::Debug for AgentPlugins {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentPlugins")
+            .field("folder", &self.folder)
+            .field("others", &self.others.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 impl AgentPlugins {
@@ -39,6 +71,31 @@ impl AgentPlugins {
     #[must_use]
     pub fn data_dir() -> Option<PathBuf> {
         Some(crate::paths::data_dir().ok()?.join("agent-plugins"))
+    }
+
+    /// What `[plugins.<folder>.settings]` holds as it is written, by folder: only the plugin
+    /// says what is right.
+    #[must_use]
+    pub fn settings(&self) -> BTreeMap<String, toml::Value> {
+        let tables = self.others.iter();
+        tables
+            .filter_map(|(folder, table)| Some((folder.clone(), table.get(SETTINGS)?.clone())))
+            .collect()
+    }
+
+    /// The keys this build does not know, by dotted path under `plugins`.
+    pub(crate) fn unknown_keys(&self) -> Vec<String> {
+        let others = self.others.iter();
+        others
+            .flat_map(|(name, value)| match value {
+                toml::Value::Table(table) => table
+                    .keys()
+                    .filter(|key| *key != SETTINGS)
+                    .map(|key| format!("{name}.{key}"))
+                    .collect(),
+                _ => vec![name.clone()],
+            })
+            .collect()
     }
 
     pub(crate) fn relative_folder(&self) -> Option<&Path> {
@@ -132,5 +189,22 @@ mod tests {
         let config = parse("[plugins]\nfolders = false\n").expect("ignored");
         assert_eq!(config.unknown_keys(), ["plugins.folders"]);
         assert_eq!(config.plugins.folder, None);
+        let config = parse("[plugins.notes]\ncolour = 1\n[plugins.notes.settings]\na = 1\n");
+        assert_eq!(
+            config.expect("ignored").unknown_keys(),
+            ["plugins.notes.colour"]
+        );
+    }
+
+    #[test]
+    fn a_plugins_settings_are_kept_as_written_and_never_printed() {
+        let source = "[plugins.notes.settings]\ntoken = \"plain\"\n[plugins.shop]\nsettings = 3\n";
+        let plugins = parse(source).expect("the plugin judges them").plugins;
+        let settings = plugins.settings();
+        assert_eq!(settings["notes"]["token"].as_str(), Some("plain"));
+        assert_eq!(settings["shop"].as_integer(), Some(3));
+        assert!(!format!("{plugins:?}").contains("plain"));
+        let written = serde_json::to_string(&plugins).expect("serializes");
+        assert!(!written.contains("plain"));
     }
 }

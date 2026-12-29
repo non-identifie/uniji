@@ -48,11 +48,12 @@ use uniji_protocol::meta::key;
 use uniji_protocol::question::{CANCEL_REQUEST, CREATE_ELICITATION};
 use uniji_protocol::{error_code, method, notification};
 
-use crate::Refused;
 use crate::backends::{Connectors, Declared, Linking};
-use crate::link::{Incoming, LineSink, LineSource, Link};
+use crate::link::{Incoming, LineSink, Link};
 use crate::merge::{BackendId, Merge, Reach};
+use crate::{Away, Refused};
 use activity::{Activity, Asked};
+use events::{Ended, Events, From, read};
 use frames::{
     agents_of, declares_capabilities, declares_uniji, greeting, is_partial, listed_backends,
     offers_one, set_list_meta, unavailable,
@@ -66,6 +67,7 @@ use sequence::Sequencer;
 mod activity;
 mod attention;
 mod capabilities;
+mod events;
 mod frames;
 mod gathering;
 mod known;
@@ -139,7 +141,7 @@ impl Relays {
     }
 
     /// Relays the servers `backends` marks for it, each with the credential `secrets` keeps.
-    /// One without a credential is listed all the same, down with that reason.
+    /// One without a credential its kind needs is listed all the same, down with that reason.
     pub fn read(
         connectors: Arc<Connectors>,
         backends: &BTreeMap<String, UserBackend>,
@@ -159,6 +161,7 @@ impl Relays {
         for (id, backend) in relayed {
             let id = BackendId(id.clone());
             let credential = match &mut kept {
+                _ if !backend.kind.needs_credential() => Ok(Credential::default()),
                 Ok(kept) => kept.remove(&id.0).ok_or_else(|| {
                     format!(
                         "{id} has no credential in the daemon's secrets: run `uniji server add \
@@ -312,11 +315,15 @@ pub async fn serve(
             (From::Client, _) => hub.client_closed(),
             (From::Server(index), Incoming::Line(line)) => hub.server_line(index, &line).await,
             (From::Server(index), Incoming::Closed { reason }) => {
-                hub.closed(index, reason, false).await
+                hub.closed(index, reason, Ended::Lost).await
             }
             (From::Server(index), Incoming::Refused { reason }) => {
-                hub.closed(index, Some(reason), true).await
+                hub.closed(index, Some(reason), Ended::Refused).await
             }
+            (From::Away { server, closed }, Incoming::Closed { reason }) => {
+                hub.closed(server, reason, Ended::Away { closed }).await
+            }
+            (From::Away { .. }, _) => true,
             (From::Deadline(gathering), _) => hub.deadline(gathering).await,
             (From::Lookup(number), _) => hub.lookup_deadline(number).await,
             (From::Redial(index), _) => hub.redial(index),
@@ -332,31 +339,6 @@ pub async fn serve(
 
 const CORE: &str = "core";
 const CORE_INDEX: usize = 0;
-
-#[derive(Debug, Clone, Copy)]
-enum From {
-    Client,
-    Server(usize),
-    Deadline(u64),
-    /// Past it, a lookup waits for no more lists.
-    Lookup(u64),
-    /// Time to dial a lost relayed server again.
-    Redial(usize),
-    /// Past it, a client that closed its input waits no longer on the relayed servers.
-    Drain,
-}
-
-type Events = mpsc::Sender<(From, Incoming)>;
-
-async fn read(mut source: Box<dyn LineSource>, from: From, events: Events) {
-    loop {
-        let incoming = source.next_incoming().await;
-        let ended = !matches!(incoming, Incoming::Line(_));
-        if events.send((from, incoming)).await.is_err() || ended {
-            return;
-        }
-    }
-}
 
 #[derive(Debug)]
 struct Server {
@@ -437,6 +419,15 @@ impl Server {
             let link = match tokio::time::timeout(WITHIN, opener()).await {
                 Ok(Ok(link)) => link,
                 Ok(Err(error)) => {
+                    if let Some(&Away { closed, .. }) = Away::within(&error) {
+                        let away = From::Away {
+                            server: index,
+                            closed,
+                        };
+                        let reason = Some(format!("{error:#}"));
+                        let _ = events.send((away, Incoming::Closed { reason })).await;
+                        return;
+                    }
                     tracing::warn!(server = %named, "could not reach a relayed server: {error:#}");
                     let reason = format!("{error:#}");
                     let ended = if Refused::within(&error) {
@@ -1293,6 +1284,12 @@ impl Hub {
         (changed && self.tells_backends).then(|| backend.changed())
     }
 
+    fn went_away(&mut self, server: usize, reason: String) -> Option<Envelope> {
+        let backend = self.servers[server].backend.as_mut()?;
+        let changed = backend.went_away(reason);
+        (changed && self.tells_backends).then(|| backend.changed())
+    }
+
     /// A relayed server whose link is not live, however it is told: its rows are last known.
     fn is_unlive(&self, server: usize) -> bool {
         self.servers[server]
@@ -1888,30 +1885,34 @@ impl Hub {
     /// Answers what waits on a server whose link closed, withdraws its questions, and sends
     /// it nothing more until it is dialled again. The core closing ends the connection unless
     /// the client already did.
-    async fn closed(&mut self, server: usize, reason: Option<String>, refused: bool) -> bool {
+    async fn closed(&mut self, server: usize, reason: Option<String>, ended: Ended) -> bool {
         let name = self.servers[server].id.clone();
         if server == CORE_INDEX && !self.ending {
             tracing::debug!(?reason, "the daemon core closed the connection");
             return false;
         }
-        tracing::info!(server = %name, ?reason, refused, "a server's link closed");
+        tracing::info!(server = %name, ?reason, ?ended, "a server's link closed");
         self.servers[server].lines = None;
         self.servers[server].greeting_back = false;
         let why = reason.unwrap_or_else(|| "the connection closed".to_string());
-        let redials = !refused && self.servers[server].reopen.is_some() && self.greeting.is_some();
+        let redials = ended != Ended::Refused
+            && self.servers[server].reopen.is_some()
+            && self.greeting.is_some();
         // The hub hung up itself on a client that closed its input.
         if self.ending {
             self.unanswered_prompts(|at| at == server);
         } else {
-            let link = if redials {
+            if redials {
                 let attempt = self.servers[server].redials + 1;
                 self.servers[server].redials = attempt;
                 self.after(self.redial_wait(attempt), From::Redial(server));
-                BackendLink::Reconnecting
-            } else {
-                BackendLink::Down
+            }
+            let changed = match ended {
+                Ended::Away { closed: true } if redials => self.went_away(server, why),
+                Ended::Lost if redials => self.moved(server, BackendLink::Reconnecting, Some(why)),
+                _ => self.moved(server, BackendLink::Down, Some(why)),
             };
-            if let Some(changed) = self.moved(server, link, Some(why))
+            if let Some(changed) = changed
                 && !self.tell_client(&changed).await
             {
                 return false;

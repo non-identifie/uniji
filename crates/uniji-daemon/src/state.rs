@@ -267,6 +267,8 @@ pub struct SessionEntry {
     pub origin: Option<uniji_protocol::session::SessionOrigin>,
     /// `SessionHeader::inherits_through`
     pub inherits_through: Option<String>,
+    /// `SessionHeader::unfinished_turn`
+    pub unfinished_turn: Option<String>,
     /// Live state, not persisted: a dead adapter cannot report its tasks' ends.
     pub async_tasks: crate::air_tasks::AsyncTasks,
     /// Live state, not persisted: an agent predicts for the session it is running.
@@ -1785,7 +1787,7 @@ pub enum DaemonCommand {
         /// its cut is opened as a new one.
         source: uniji_config::StartSource,
         /// The session this one comes from.
-        origin: Option<uniji_protocol::session::SessionOrigin>,
+        from: Option<crate::fork::Ancestry>,
         /// Set as a person sets it, before the session is first published.
         title: Option<String>,
         /// `NewSessionRequest::config`, sent as `config_options` to an adapter
@@ -1825,9 +1827,7 @@ pub enum DaemonCommand {
     /// `cut` names, the new session starting from `seed`.
     ForkSession {
         /// The session forked, and how.
-        origin: uniji_protocol::session::SessionOrigin,
-        /// `SessionHeader::inherits_through`
-        inherits_through: Option<String>,
+        from: crate::fork::Ancestry,
         /// The agent's id for the session forked.
         acp_session_id: String,
         /// Where the fork runs.

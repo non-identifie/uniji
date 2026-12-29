@@ -8,9 +8,11 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use uniji_client::merge::{ListState, MergedSession, Opened};
 use uniji_protocol::session::SessionState;
 
+use crate::attention;
 use crate::capabilities::Capabilities;
 use crate::commands;
 use crate::composer::{self, Draft, Starting};
+use crate::items;
 use crate::landing;
 use crate::page;
 use crate::sessions::{self, Filed, Marks, Section};
@@ -46,6 +48,14 @@ const CARD_LEAST: u16 = 3;
 /// The transcript keeps at least three lines over a card.
 fn card_room(above: Rect) -> usize {
     usize::from(above.height.saturating_sub(TRANSCRIPT_HEAD + 3))
+}
+
+fn request_room(above: Rect) -> attention::Room {
+    attention::Room {
+        width: usize::from(above.width),
+        lines: card_room(above),
+        opened: usize::from(above.height.saturating_sub(TRANSCRIPT_HEAD) / 2),
+    }
 }
 
 enum Panes {
@@ -115,7 +125,7 @@ impl Shell {
     /// `None` where the list is drawn alone, or nothing is.
     pub(crate) fn transcript_lines(&self, window: Rect) -> Option<Rect> {
         let (pane, _) = self.above_the_composer(self.transcript_pane(window)?);
-        let (pane, _) = self.above_the_card(pane);
+        let (pane, _) = self.above_the_dock(pane);
         let [_, lines] =
             Layout::vertical([Constraint::Length(TRANSCRIPT_HEAD), Constraint::Fill(1)])
                 .areas(pane);
@@ -133,8 +143,35 @@ impl Shell {
     pub(crate) fn cut_ask(&self, window: Rect) -> Option<String> {
         let (above, _) = self.above_the_composer(self.transcript_pane(window)?);
         let card = self.card()?;
-        card.cuts_what_it_asks(usize::from(above.width), card_room(above))
+        card.cuts_what_it_asks(usize::from(above.width), self.ask_room(above))
             .then(|| card.whole_text())
+    }
+
+    /// The room the request's card has in `window`, where the transcript pane is drawn.
+    pub(crate) fn request_room(&self, window: Rect) -> Option<attention::Room> {
+        let (above, _) = self.above_the_composer(self.transcript_pane(window)?);
+        Some(request_room(above))
+    }
+
+    /// What an ask's card has, less the request's line over it.
+    fn ask_room(&self, above: Rect) -> usize {
+        card_room(above).saturating_sub(usize::from(self.request_card().is_some()))
+    }
+
+    /// The lines docked between the transcript and the composer: the request,
+    /// and the ask under its first line.
+    fn dock(&self, above: Rect, colour: Scheme) -> Vec<Line<'static>> {
+        let width = usize::from(above.width);
+        let request = self.request_card();
+        let Some(ask) = self.card() else {
+            return request.map_or_else(Vec::new, |card| card.lines(request_room(above), colour));
+        };
+        let mut lines: Vec<Line> = request
+            .map(|card| card.line(width, colour))
+            .into_iter()
+            .collect();
+        lines.extend(ask.lines(width, self.ask_room(above), colour));
+        lines
     }
 
     /// Whether a view drawn over the panes takes what is typed, in `press_key`'s order.
@@ -171,7 +208,13 @@ impl Shell {
         let Some(draft) = self.draft() else {
             return (pane, None);
         };
-        let card = if self.card().is_some() { CARD_LEAST } else { 0 };
+        let card = match (self.card(), self.request_card()) {
+            (Some(_), Some(_)) => CARD_LEAST + 1,
+            (Some(_), None) => CARD_LEAST,
+            (None, request) => {
+                request.map_or(0, |card| u16::try_from(card.least()).unwrap_or(CARD_LEAST))
+            }
+        };
         let most = pane.height.saturating_sub(TRANSCRIPT_HEAD + 3 + card);
         let height = composer::height(&draft, self.queued(), pane.width).min(most);
         if height == 0 {
@@ -182,16 +225,10 @@ impl Shell {
         (above, Some((rows, draft)))
     }
 
-    /// `above` less the card's rows, and those rows, where an ask is docked.
+    /// `above` less the docked cards' rows, and those rows, where one is docked.
     /// The transcript keeps at least three lines.
-    fn above_the_card(&self, above: Rect) -> (Rect, Option<Rect>) {
-        let Some(card) = self.card() else {
-            return (above, None);
-        };
-        let drawn = card
-            .lines(usize::from(above.width), card_room(above), Scheme::Off)
-            .len();
-        let height = u16::try_from(drawn).unwrap_or(u16::MAX);
+    fn above_the_dock(&self, above: Rect) -> (Rect, Option<Rect>) {
+        let height = u16::try_from(self.dock(above, Scheme::Off).len()).unwrap_or(u16::MAX);
         if height == 0 {
             return (above, None);
         }
@@ -203,10 +240,9 @@ impl Shell {
     fn draw_transcript(&self, frame: &mut Frame, area: Rect, capabilities: Capabilities) {
         let colour = capabilities.scheme();
         let (over, composer) = self.above_the_composer(area);
-        let (above, card) = self.above_the_card(over);
-        if let (Some(rows), Some(docked)) = (card, self.card()) {
-            let lines = docked.lines(usize::from(rows.width), usize::from(rows.height), colour);
-            frame.render_widget(Paragraph::new(lines), rows);
+        let (above, docked) = self.above_the_dock(over);
+        if let Some(rows) = docked {
+            frame.render_widget(Paragraph::new(self.dock(over, colour)), rows);
         }
         match self.shown() {
             Shown::Session(_) => self.draw_open(frame, above, capabilities),
@@ -421,7 +457,14 @@ impl Shell {
                     ));
                 } else {
                     lines.push(title_line(row, here, self.reading.now, width, colour));
-                    lines.push(words_line(row, filed.section, marks, width, colour));
+                    lines.push(words_line(
+                        row,
+                        filed.section,
+                        marks,
+                        self.reading.now,
+                        width,
+                        colour,
+                    ));
                 }
                 rows_end = lines.len();
                 if here {
@@ -595,6 +638,7 @@ fn one_line(
         row,
         filed,
         marks,
+        now,
         room.saturating_sub(TITLE_COLUMN + 1),
         colour,
     );
@@ -642,26 +686,36 @@ fn words_line(
     row: &MergedSession,
     filed: Section,
     marks: Marks,
+    now: u64,
     width: usize,
     colour: Scheme,
 ) -> Line<'static> {
     let mut spans = vec![Span::raw("   ")];
-    spans.extend(worded(row, filed, marks, width.saturating_sub(4), colour));
+    spans.extend(worded(
+        row,
+        filed,
+        marks,
+        now,
+        width.saturating_sub(4),
+        colour,
+    ));
     Line::from(spans)
 }
 
-/// Where the session is, its state, how it ended and what it says, in at
-/// most `room` cells.
+/// Where the session is, its item, its state, how it ended and what it says,
+/// in at most `room` cells.
 fn worded(
     row: &MergedSession,
     filed: Section,
     marks: Marks,
+    now: u64,
     mut room: usize,
     colour: Scheme,
 ) -> Vec<Span<'static>> {
     let info = &row.info;
     let dim = |words: Vec<String>| words.into_iter().map(|word| (word, Role::Dim));
     let said = dim(sessions::place(row, marks))
+        .chain(items::said(info, now))
         .chain(dim(sessions::state_words(info, filed)))
         .chain(
             sessions::outcome(info)

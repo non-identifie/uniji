@@ -149,6 +149,7 @@ pub(crate) async fn summary_of(
         },
         extensions: serde_json::Map::new(),
     };
+    state.extensions.add_row_keys(&mut row);
     if entry.scripted {
         uniji_protocol::daemon::mark_scripted(&mut row);
     }

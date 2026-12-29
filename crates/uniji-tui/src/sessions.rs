@@ -31,6 +31,8 @@ pub struct Down {
     pub reconnecting: bool,
     /// It is being dialled again after it said it was stopping.
     pub restarting: bool,
+    /// It is closed, and nothing is wrong: no line names it.
+    pub away: bool,
 }
 
 impl Down {
@@ -69,6 +71,8 @@ pub struct Reading {
     pub archivable: HashSet<SessionKey>,
     /// The sessions whose backend deletes them.
     pub deletable: HashSet<SessionKey>,
+    /// The sessions whose backend takes the dismissal of a request.
+    pub dismissable: HashSet<SessionKey>,
     /// Every backend's accounts, or `None` while no backend advertises them.
     pub accounts: Option<Vec<Account>>,
     /// The backends that list a directory, which an `@` path completes from.
@@ -86,6 +90,7 @@ impl Default for Reading {
             backends: Vec::new(),
             archivable: HashSet::new(),
             deletable: HashSet::new(),
+            dismissable: HashSet::new(),
             accounts: None,
             browsable: HashSet::new(),
             unapplied: false,
@@ -113,6 +118,7 @@ impl Reading {
                     reason,
                     reconnecting,
                     restarting,
+                    away: missing.away,
                 }
             })
             .collect();
@@ -134,6 +140,7 @@ impl Reading {
         };
         let archivable = offering(Capability::Archive);
         let deletable = offering(Capability::Delete);
+        let dismissable = offering(Capability::DismissAttention);
         let browsable = merge
             .backends()
             .into_iter()
@@ -150,6 +157,7 @@ impl Reading {
             backends: Backend::of(merge),
             archivable,
             deletable,
+            dismissable,
             accounts: merge.accounts(),
             browsable,
             unapplied: false,
@@ -479,7 +487,10 @@ pub(crate) fn unapplied_words(unapplied: bool) -> Option<String> {
 
 /// The links not dialled again: one with its reason, two by name, more by count.
 pub(crate) fn down_words(down: &[Down]) -> Option<String> {
-    let down: Vec<&Down> = down.iter().filter(|down| !down.reconnecting).collect();
+    let down: Vec<&Down> = down
+        .iter()
+        .filter(|down| !down.reconnecting && !down.away)
+        .collect();
     match down.as_slice() {
         [] => None,
         [one] => Some(match &one.reason {
@@ -932,6 +943,7 @@ pub(crate) mod tests {
             reason: reason.map(str::to_string),
             reconnecting: false,
             restarting: false,
+            away: false,
         };
         assert_eq!(down_words(&[]), None);
         assert_eq!(
@@ -958,6 +970,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_closed_server_is_no_failure_and_its_rows_still_wait_for_it() {
+        let editor = Down {
+            backend: LOCAL.into(),
+            relayed: Some("VS Code".to_string()),
+            agents: vec!["vscode/claude".to_string()],
+            reason: Some("VS Code is not running".to_string()),
+            reconnecting: false,
+            restarting: false,
+            away: true,
+        };
+        assert_eq!(down_words(std::slice::from_ref(&editor)), None);
+        assert_eq!(reconnecting_words(std::slice::from_ref(&editor)), None);
+        assert_eq!(
+            unreached_words(&[editor], &row("s", &json!({"agent": "vscode/claude"}))),
+            "VS Code is not reached: send once it is"
+        );
+    }
+
+    #[test]
     fn a_prompt_kept_on_a_relayed_servers_row_names_that_server() {
         let lean = Down {
             backend: LOCAL.into(),
@@ -966,6 +997,7 @@ pub(crate) mod tests {
             reason: None,
             reconnecting: true,
             restarting: false,
+            away: false,
         };
         let relayed = row("s", &json!({"agent": "lean/claude"}));
         let own = row("t", &json!({}));
@@ -988,6 +1020,7 @@ pub(crate) mod tests {
             reason: Some("the connection closed".to_string()),
             reconnecting,
             restarting: false,
+            away: false,
         };
         assert_eq!(
             down_words(&[relayed(false)]).as_deref(),
@@ -1008,6 +1041,7 @@ pub(crate) mod tests {
             reason: Some("connection refused".to_string()),
             reconnecting,
             restarting: false,
+            away: false,
         };
         let refused = link("attic", false);
         assert_eq!(reconnecting_words(std::slice::from_ref(&refused)), None);
@@ -1043,6 +1077,7 @@ pub(crate) mod tests {
             reason: None,
             reconnecting: true,
             restarting: true,
+            away: false,
         };
         for (down, said) in [
             (vec![link("north")], "Restarting north…"),
@@ -1068,6 +1103,7 @@ pub(crate) mod tests {
             reason: None,
             reconnecting: true,
             restarting,
+            away: false,
         };
         assert_eq!(
             reconnecting_words(&[link("north", true), link("south", false)]).as_deref(),

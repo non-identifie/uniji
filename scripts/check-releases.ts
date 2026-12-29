@@ -21,7 +21,7 @@ const REPLAY_ONLY: string[] = PROBED.filter((backend) => !isLive(BACKENDS[backen
 /** Every backend whose release a check on Linux can run. */
 export const CHECKED: string[] = [
   ...ADAPTERS,
-  ...PROBED.filter((backend) => isLive(BACKENDS[backend]) && !BACKENDS[backend].orcaApp),
+  ...PROBED.filter((backend) => isLive(BACKENDS[backend]) && !BACKENDS[backend].macApp),
 ].toSorted();
 
 const VERSION = /^\d{1,9}\.\d{1,9}\.\d{1,9}(-[0-9A-Za-z.]{1,40})?$/;

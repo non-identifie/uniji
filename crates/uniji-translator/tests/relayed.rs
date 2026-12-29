@@ -38,7 +38,7 @@ const OPENCODE_SESSION: &str = "ses_01JCAAAAAAAAAAAAAAAAAAAAAA";
 /// The one agent the Paseo recording lists, from its second connection on.
 const PASEO_SESSION: &str = "c5796254-9104-4d47-9387-60d5cb6c6315";
 
-struct Client {
+pub(crate) struct Client {
     lines: Lines<BufReader<ReadHalf<DuplexStream>>>,
     write: WriteHalf<DuplexStream>,
     next_id: i64,
@@ -46,7 +46,7 @@ struct Client {
 }
 
 impl Client {
-    async fn to(state: &Arc<SharedState>) -> Self {
+    pub(crate) async fn to(state: &Arc<SharedState>) -> Self {
         let (client, server) = tokio::io::duplex(1 << 20);
         let (read, write) = tokio::io::split(server);
         tokio::spawn(uniji_daemon::ipc::serve_connection(
@@ -78,14 +78,14 @@ impl Client {
         id
     }
 
-    async fn call(&mut self, method: &str, params: Value) -> Value {
+    pub(crate) async fn call(&mut self, method: &str, params: Value) -> Value {
         let id = self.send(method, params).await;
         tokio::time::timeout(HANG_GUARD, self.answer_to(id))
             .await
             .unwrap_or_else(|_| panic!("{method} went unanswered"))
     }
 
-    async fn listed(&mut self) -> Vec<String> {
+    pub(crate) async fn listed(&mut self) -> Vec<String> {
         let listed = self.call(method::LIST_SESSIONS, json!({})).await;
         listed["result"]["sessions"]
             .as_array()
@@ -96,7 +96,7 @@ impl Client {
     }
 
     /// Opens `session`, then prompts it without waiting for the turn.
-    async fn prompt(&mut self, session: &str) -> i64 {
+    pub(crate) async fn prompt(&mut self, session: &str) -> i64 {
         let opened = self
             .call(method::RESUME, json!({"sessionId": session}))
             .await;
@@ -108,21 +108,35 @@ impl Client {
         .await
     }
 
-    async fn answer_to(&mut self, id: i64) -> Value {
+    pub(crate) async fn answer_to(&mut self, id: i64) -> Value {
         loop {
-            let line = self.lines.next_line().await.expect("reads").expect("open");
-            let frame: Value = serde_json::from_str(&line).expect("json");
+            let frame = self.next_frame().await;
             if frame["id"] == id && frame.get("method").is_none() {
                 return frame;
             }
         }
     }
 
-    fn links(&self) -> Vec<(String, String)> {
+    pub(crate) async fn next_frame(&mut self) -> Value {
+        let line = self.lines.next_line().await.expect("reads").expect("open");
+        serde_json::from_str(&line).expect("json")
+    }
+
+    fn backends(&self) -> &[Value] {
         self.accepted
             .pointer("/result/capabilities/_meta/sh.uniji~1backends")
             .and_then(Value::as_array)
             .unwrap_or_else(|| panic!("no backends: {}", self.accepted))
+    }
+
+    /// The entry `id` is listed under when the handshake is answered.
+    pub(crate) fn backend(&self, id: &str) -> Value {
+        let found = self.backends().iter().find(|backend| backend["id"] == id);
+        found.unwrap_or_else(|| panic!("no {id}")).clone()
+    }
+
+    fn links(&self) -> Vec<(String, String)> {
+        self.backends()
             .iter()
             .map(|backend| {
                 let text = |key: &str| backend[key].as_str().expect("text").to_string();

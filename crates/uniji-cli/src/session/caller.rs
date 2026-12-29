@@ -40,6 +40,12 @@ impl Caller {
     }
 }
 
+/// Whether this runs in an agent's process, whichever session that is: not every agent says its
+/// own session id.
+pub(crate) fn is_agents_process(env: Env<'_>) -> bool {
+    env(ADAPTER).is_some() && env(GENERATION).is_some()
+}
+
 /// The row of the session this command runs inside.
 pub(crate) fn calling<'r>(rows: &'r [SessionInfo], env: Env<'_>) -> Result<&'r SessionInfo> {
     let caller = Caller::from_env(env).ok_or_else(|| {

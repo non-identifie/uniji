@@ -21,11 +21,18 @@
           "$ref": "#/$defs/ServerKind"
         },
         "address": {
-          "description": "What `[servers.<id>] address` would read.",
-          "type": "string"
+          "description": "What `[servers.<id>] address` would read; `null` for a server that is looked up.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "port": {
-          "type": "integer",
+          "description": "`null` for a server that is looked up.",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint16",
           "minimum": 0,
           "maximum": 65535
@@ -53,9 +60,7 @@
         }
       },
       "required": [
-        "kind",
-        "address",
-        "port"
+        "kind"
       ]
     },
     "ServerKind": {

@@ -1,5 +1,5 @@
-//! A session's tools starting or messaging a session whose mode asks less than its own: held
-//! on the caller's card until the person allows it.
+//! A session's tools reaching a session in a mode that asks less than its own, or putting one in
+//! such a mode: held on the caller's card until the person allows it.
 
 use std::sync::Arc;
 
@@ -10,7 +10,8 @@ use uniji_protocol::daemon::{AskModeRequest, AskModeResponse};
 use uniji_protocol::mode_risk::{ModeRisk, current_mode};
 use uniji_protocol::session::SessionId;
 use uniji_protocol::session_options::{
-    InitialSessionConfigOption, SessionConfigKind, SessionConfigOption, SessionConfigOptionValue,
+    InitialSessionConfigOption, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigOptionValue,
 };
 
 use super::dispatch::encode_result;
@@ -47,6 +48,31 @@ pub(super) fn asked_mode(starting: &[InitialSessionConfigOption]) -> Option<(Mod
             _ => None,
         })
         .max_by_key(|(risk, _)| *risk)
+}
+
+/// The mode `set` puts a session holding `options` in: its option of category `mode`, else what
+/// [`asked_mode`] reads in one whose category says nothing.
+pub(super) fn mode_set(
+    options: &[SessionConfigOption],
+    set: &InitialSessionConfigOption,
+) -> Option<(ModeRisk, String)> {
+    use SessionConfigOptionCategory::{Mode, Model, ModelConfig, ThoughtLevel};
+    let category = options
+        .iter()
+        .find(|option| option.config_id == set.config_id)
+        .and_then(|option| option.category.as_ref());
+    match (category, &set.value) {
+        (Some(Model | ModelConfig | ThoughtLevel), _) => None,
+        (Some(Mode), SessionConfigOptionValue::Id { value }) => {
+            Some((ModeRisk::of_target(&value.0), value.to_string()))
+        }
+        (_, SessionConfigOptionValue::Boolean { value: true })
+            if MODE_OPTIONS.contains(&&*set.config_id.0) =>
+        {
+            Some((ModeRisk::Unguarded, set.config_id.to_string()))
+        }
+        _ => asked_mode(std::slice::from_ref(set)),
+    }
 }
 
 /// The mode `options` hold: the `mode` category's, else the one under a backend's own id for it,
@@ -125,7 +151,7 @@ pub(super) async fn allow_mode(
         Ok(())
     } else {
         Err(RpcError::invalid_request(format!(
-            "the person did not allow it: {title}"
+            "the user did not allow it: {title}"
         )))
     }
 }

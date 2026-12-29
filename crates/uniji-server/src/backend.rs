@@ -122,13 +122,22 @@ impl Withdraw {
 /// An event as a backend emits it, with the sequence number it carries, if any.
 pub type Emitted = (Event, Option<Seq>);
 
-/// A notification or a request for one connection alone, as [`Backend::notices`] hands it on.
+/// What a backend asks of one connection alone, as [`Backend::notices`] hands it on.
 #[derive(Debug)]
-pub struct Notice {
-    /// What the connection is sent.
-    pub envelope: Envelope,
-    /// Fired once the notice is queued on the connection.
-    pub taken: Option<oneshot::Sender<()>>,
+#[allow(
+    clippy::exhaustive_enums,
+    reason = "a kind the server skipped would be lost"
+)]
+pub enum Notice {
+    /// A notification or a request to send it.
+    Send {
+        /// What the connection is sent.
+        envelope: Envelope,
+        /// Fired once the notice is queued on the connection.
+        taken: Option<oneshot::Sender<()>>,
+    },
+    /// Close the connection, whatever is queued on it.
+    Close,
 }
 
 /// A verb the backend has no equivalent for.

@@ -59,7 +59,15 @@ impl Backend for Hub {
     }
 
     fn stopping(&self) -> impl Future<Output = ()> + Send {
-        self.refused()
+        let given_up = self.refused();
+        // A VS Code that stays away is closed, not restarting: its pipe ends unannounced.
+        let announced = !self.is_vscodes();
+        async move {
+            if !announced {
+                std::future::pending::<()>().await;
+            }
+            given_up.await;
+        }
     }
 
     fn capabilities(&self) -> AgentCapabilities {
@@ -84,11 +92,7 @@ impl Backend for Hub {
         let advertised = self
             .agents()
             .into_iter()
-            .map(|agent| {
-                let mut advertised = AdvertisedAgent::new(&agent.provider, &agent.provider);
-                advertised.label = Some(agent.display_name);
-                advertised
-            })
+            .map(|agent| self.advertised(agent))
             .collect();
         ready(advertised)
     }

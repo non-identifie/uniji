@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `BackendKind::VSCODE`, a server with neither an address nor a credential, and
+  `BackendKind::needs_address`. `UserBackend::address` is empty on one, and a file that gives one is
+  refused (`UserConfigError::AddressOfKind`).
 - `Store`: a JSON object kept in one private file, written under a lock and replaced by rename.
 - `Instance::relayed_attention_file`: where the daemon keeps what relayed sessions ask of a person.
 - `Sessions::auto_title`: whether the daemon titles a session nobody has named.

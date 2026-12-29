@@ -3,7 +3,6 @@
 
 use serde_json::json;
 use tokio::sync::mpsc;
-use uniji_protocol::initialize::SessionCapabilitiesExt as _;
 
 use super::tests::*;
 use super::*;
@@ -169,6 +168,7 @@ async fn a_relayed_server_not_live_is_named_and_its_rows_kept() {
         link: LinkState::Reconnecting {
             reason: Some("the connection closed".to_string()),
         },
+        away: false,
         agents: vec![agent.to_string()],
     };
     let missing = merge.down();

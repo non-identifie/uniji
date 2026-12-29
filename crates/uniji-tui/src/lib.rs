@@ -46,6 +46,7 @@
 //! function or a module. The keymap is provisional.
 
 mod asks;
+mod attention;
 mod background;
 mod calls;
 mod capabilities;
@@ -54,6 +55,7 @@ mod composer;
 mod controls;
 mod draw;
 mod editor;
+mod items;
 pub mod keymap;
 mod landing;
 mod markdown;
@@ -66,6 +68,7 @@ mod palette;
 mod panes;
 mod reading;
 mod refused;
+mod requests;
 mod row_actions;
 pub mod rows;
 pub mod sessions;
@@ -99,9 +102,9 @@ use uniji_protocol::prompt::{
 };
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{
-    ArchiveSessionRequest, DeleteSessionRequest, ForkSessionRequest, ForkSessionResponse,
-    MarkReadRequest, NewSessionResponse, RewindMode, RewindRequest, SetSessionTitleRequest,
-    UnarchiveSessionRequest,
+    ArchiveSessionRequest, DeleteSessionRequest, DismissAttentionRequest, ForkSessionRequest,
+    ForkSessionResponse, MarkReadRequest, NewSessionResponse, RewindMode, RewindRequest,
+    SetSessionTitleRequest, UnarchiveSessionRequest,
 };
 use uniji_protocol::session_options::{
     SetSessionConfigOptionRequest, SetSessionConfigOptionRequestExt,
@@ -142,6 +145,7 @@ enum Answer {
     Rewound(SessionKey, Result<(), String>),
     Forked(SessionKey, Result<String, String>),
     Acted(SessionKey, &'static str, Result<(), String>),
+    Dismissed(SessionKey, String, Result<(), String>),
     MarkedRead((SessionKey, u64), Result<(), String>),
 }
 
@@ -443,6 +447,9 @@ impl Client {
             Answer::Acted(session, not_done, answer) => {
                 self.shell.acted(&session, not_done, answer);
             }
+            Answer::Dismissed(session, reason, answer) => {
+                self.shell.dismissed_request(&session, &reason, answer);
+            }
             Answer::MarkedRead(stamp, answer) => {
                 self.marked_read.answered(&stamp, answer.is_ok());
                 self.shell.marked_read(&stamp.0, answer);
@@ -530,6 +537,7 @@ impl Client {
                 Request::Prompt { session, text } => self.prompt(session, text),
                 Request::Steer { session, text } => self.steer(session, text),
                 Request::Cancel(session) => self.cancel(session),
+                Request::DismissRequest { session, reason } => self.dismiss(session, reason),
                 Request::List {
                     backend,
                     agent,
@@ -663,6 +671,25 @@ impl Client {
         tokio::spawn(async move {
             let answer = sent.await.map_err(|error| format!("{error:#}"));
             let _ = answering.send(Answer::Cancelled(session, answer));
+        });
+    }
+
+    /// Asks `session`'s backend to put its request aside, and hands a refusal to the shell.
+    fn dismiss(&self, session: SessionKey, reason: String) {
+        let dismiss = DismissAttentionRequest {
+            session_id: session.id.clone(),
+            reason: reason.clone(),
+        };
+        let answered = self
+            .merge
+            .request(&session.backend, ClientRequest::DismissAttention(dismiss));
+        let answering = self.answering.clone();
+        tokio::spawn(async move {
+            let answer = answered
+                .await
+                .map(drop)
+                .map_err(|error| format!("{error:#}"));
+            let _ = answering.send(Answer::Dismissed(session, reason, answer));
         });
     }
 

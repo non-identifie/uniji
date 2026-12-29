@@ -123,6 +123,7 @@ async fn a_header_without_a_repo_resolves_from_the_removed_worktrees_ancestor() 
         parent: None,
         origin: None,
         inherits_through: None,
+        unfinished_turn: None,
         subagent: false,
     }))
     .expect("serializes");

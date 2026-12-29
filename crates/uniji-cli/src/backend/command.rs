@@ -17,19 +17,15 @@ pub(crate) enum BackendAction {
     /// server already declared. A `uniji` link's code is traded for this
     /// machine's device token, re-keying the device when it already has one.
     /// An `ssh` server keeps no secret: one attended `ssh` settles the host key
-    /// and asks the host for `uniji --version`.
+    /// and asks the host for `uniji --version`. Neither does `vscode`, this
+    /// machine's VS Code, which takes no `--address`: it is looked up.
     Add {
         /// A `uniji://server/add` link, an `ssh://` address, or the id of a
         /// server already declared.
-        #[arg(value_name = "LINK|ID", required_unless_present_all = ["kind", "address"])]
+        #[arg(value_name = "LINK|ID", required_unless_present = "kind")]
         source: Option<String>,
         /// What answers at `--address`, for a server no link describes.
-        #[arg(
-            long,
-            value_parser = crate::kinds::parser(&[]),
-            conflicts_with = "source",
-            requires = "address"
-        )]
+        #[arg(long, value_parser = crate::kinds::parser(&[]), conflicts_with = "source")]
         kind: Option<uniji_config::BackendKind>,
         /// Where it answers, as `[servers.<id>] address` takes it.
         #[arg(long, conflicts_with = "source", requires = "kind")]
@@ -69,7 +65,8 @@ pub(crate) enum BackendAction {
     /// host until `uniji device revoke` there.
     Remove { id: String },
     /// Find the servers already running on this machine, each told from a stranger by the
-    /// process holding its port and by what the port answers, and say which are declared.
+    /// process holding its port and by what the port answers, and VS Code when it is
+    /// installed, and say which are declared.
     /// In a terminal, then offer the others, adding each one said yes to as `add`
     /// does. Looking reads only and sends no credential.
     Discover(crate::JsonArg),

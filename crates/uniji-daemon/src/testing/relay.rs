@@ -10,7 +10,8 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 use uniji_client::backends::{Connectors, Declared};
 use uniji_client::hub::Relays;
 use uniji_client::{ChannelLink, Incoming, Link};
-use uniji_protocol::method::{LIST_SESSIONS, OPEN_SESSION, PROMPT, RESUME};
+use uniji_protocol::RpcError;
+use uniji_protocol::method::{LIST_SESSIONS, OPEN_SESSION, PROMPT, RESUME, SET_CONFIG_OPTION};
 use uniji_protocol::session::{
     ListSessionsRequest, ListSessionsRequestExt as _, ListSessionsResponse,
 };
@@ -178,14 +179,21 @@ pub enum Altered {
     NoArchive,
     /// Its rows are bots' chats, whose archive it refuses.
     BotRows,
+    /// It takes a `session/set_config_option` only once a person confirms it.
+    SetsUnconfirmed,
 }
 
 impl Altered {
-    fn refusal(self, method: &Value) -> Option<&'static str> {
+    fn refusal(self, method: &Value) -> Option<RpcError> {
         match self {
-            Self::OpensRefused if method == OPEN_SESSION => Some("the open is refused"),
+            Self::OpensRefused if method == OPEN_SESSION => {
+                Some(RpcError::internal_error("the open is refused"))
+            }
+            Self::SetsUnconfirmed if method == SET_CONFIG_OPTION => {
+                Some(RpcError::option_unconfirmed("it costs more", None, "yes"))
+            }
             Self::PromptsRefused | Self::PromptsRefusedLate if method == PROMPT => {
-                Some("the prompt is refused")
+                Some(RpcError::internal_error("the prompt is refused"))
             }
             _ => None,
         }
@@ -225,7 +233,7 @@ fn altered_link(server: Arc<SharedState>, altered: Altered) -> ChannelLink {
                 }
             } else if let Some(refusal) = altered.refusal(&request["method"]) {
                 let refused = json!({"jsonrpc": "2.0", "id": request["id"],
-                    "error": {"code": -32603, "message": refusal}});
+                    "error": refusal});
                 let _ = answers.send(refused.to_string());
             } else if altered.drops(&request["method"]) {
             } else if to_server.send_line(&line).await.is_err() {

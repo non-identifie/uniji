@@ -46,6 +46,14 @@ pub fn neutralize(text: &str) -> Cow<'_, str> {
     Cow::Owned(safe)
 }
 
+/// [`neutralize`] for text that must stay on one line, so it cannot pass for the lines after it.
+#[must_use]
+pub fn one_line(text: &str) -> String {
+    neutralize(text)
+        .replace('\n', "\\x0a")
+        .replace('\t', "\\x09")
+}
+
 /// `text` as it goes on a sink: neutralized when a terminal reads it, its exact
 /// bytes otherwise.
 #[must_use]

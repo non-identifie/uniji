@@ -34,6 +34,7 @@ fn header(session_id: &str, label_n: u64) -> String {
         parent: None,
         origin: None,
         inherits_through: None,
+        unfinished_turn: None,
         subagent: false,
     }))
 }

@@ -273,6 +273,7 @@ impl ReplayedFile {
             parent: header.parent,
             origin: header.origin,
             inherits_through: header.inherits_through,
+            unfinished_turn: header.unfinished_turn,
             generation: RESTORED_GENERATION,
             created_at: header.created_at,
             acp_session_id: header.acp_session_id,
@@ -832,6 +833,7 @@ mod daemon_tests {
                 parent: None,
                 origin: None,
                 inherits_through: None,
+                unfinished_turn: None,
                 subagent: false,
             })),
             line(
@@ -991,6 +993,7 @@ mod daemon_tests {
                     parent: None,
                     origin: None,
                     inherits_through: None,
+                    unfinished_turn: None,
                     subagent: false,
                 })),
                 line(
@@ -2315,6 +2318,7 @@ mod daemon_tests {
                     parent: None,
                     origin: None,
                     inherits_through: None,
+                    unfinished_turn: None,
                     subagent: false,
                 }))
             ),
@@ -2510,6 +2514,7 @@ mod daemon_tests {
                     parent: None,
                     origin: None,
                     inherits_through: None,
+                    unfinished_turn: None,
                     subagent: false,
                 })),
                 line(
@@ -2589,6 +2594,7 @@ mod daemon_tests {
                     parent: None,
                     origin: None,
                     inherits_through: None,
+                    unfinished_turn: None,
                     subagent: false,
                 })),
                 serde_json::json!({

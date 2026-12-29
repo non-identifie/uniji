@@ -1,4 +1,5 @@
-// Build the release tarballs (`uniji` and `uniji-translator`, signed and notarized on macOS) and their checksums under
+// Build the release tarballs (`uniji` with `uniji-translator`, and `uniji-github` apart; signed and notarized on macOS)
+// and their checksums under
 // `target/release-artifacts/<version>/`. `bun scripts/release-artifacts.ts <version> [--sha <sha>]` runs every
 // stage for every target on one machine; the release workflow runs one stage per job:
 // `<version> stage <target>`, `<version> sign`, `<version> pack`, `<version> publish <notes-file>`.
@@ -15,8 +16,6 @@ export type Target = (typeof TARGETS)[number];
 const isMacos = (target: Target) => target.endsWith("-apple-darwin");
 
 export const RELEASES = "non-identifie/uniji";
-export const BINARIES = ["uniji", "uniji-translator"] as const;
-export type Binary = (typeof BINARIES)[number];
 export const GENERATED = {
   "completions/uniji.bash": ["completions", "bash"],
   "completions/_uniji": ["completions", "zsh"],
@@ -24,7 +23,20 @@ export const GENERATED = {
   "man/uniji.1": ["man"],
 } as const;
 export type Generated = keyof typeof GENERATED;
-export const TARBALL_MEMBERS = [...BINARIES, "lifecycle/uniji-service", ...Object.keys(GENERATED)];
+
+/** What a release packs for each target, one tarball a package. */
+export const PACKAGES = {
+  uniji: { binaries: ["uniji", "uniji-translator"], scripts: ["lifecycle/uniji-service"], generated: GENERATED },
+  "uniji-github": { binaries: ["uniji-github"], scripts: [], generated: {} },
+} as const satisfies Record<string, { binaries: readonly string[]; scripts: readonly string[]; generated: Record<string, readonly string[]> }>;
+export type Package = keyof typeof PACKAGES;
+export type Binary = (typeof PACKAGES)[Package]["binaries"][number];
+export const PACKAGE_NAMES = Object.keys(PACKAGES) as Package[];
+export const binariesOf = (name: Package): readonly Binary[] => PACKAGES[name].binaries;
+export const membersOf = (name: Package): string[] => {
+  const { binaries, scripts, generated } = PACKAGES[name];
+  return [...binaries, ...scripts, ...Object.keys(generated)];
+};
 
 export type Ops = {
   isDirty(): boolean;
@@ -60,11 +72,13 @@ export function binaryTriple(bytes: Uint8Array): Target {
   throw new Error("binary is not an ELF or Mach-O for a release target");
 }
 
-export const tarballName = (version: string, target: Target) => `uniji-${version}-${target}.tar.gz`;
+export const tarballName = (version: string, target: Target, name: Package = "uniji") => `${name}-${version}-${target}.tar.gz`;
 
 export const artifactsDir = (root: string, version: string) => join(root, "target/release-artifacts", version);
-/** One target's tarball members, laid out as the tarball holds them. */
+/** One target's packages, a directory each. */
 export const stagedDir = (root: string, version: string, target: Target) => join(artifactsDir(root, version), "staged", target);
+/** One package's members, laid out as its tarball holds them. */
+export const packageDir = (root: string, version: string, target: Target, name: Package) => join(stagedDir(root, version, target), name);
 
 export function sha256(bytes: Uint8Array): string {
   return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
@@ -86,22 +100,23 @@ function tar(args: string[]): Uint8Array {
   return proc.stdout;
 }
 
-export function packTarball(out: string, staged: string): void {
+export function packTarball(out: string, staged: string, name: Package): void {
+  const members = membersOf(name);
   // A staged tree that crossed machines as a workflow artifact comes back without its modes.
-  for (const member of TARBALL_MEMBERS) chmodSync(join(staged, member), 0o755);
+  for (const member of members) chmodSync(join(staged, member), 0o755);
   // bsdtar's pax headers for macOS xattrs make GNU tar warn on every Linux install.
-  tar(["--no-xattrs", "-czf", out, "-C", staged, ...TARBALL_MEMBERS]);
+  tar(["--no-xattrs", "-czf", out, "-C", staged, ...members]);
 }
 
-export function verifyTarball(path: string, target: Target): void {
+export function verifyTarball(path: string, target: Target, name: Package): void {
   if (/(LIBARCHIVE|SCHILY)\.xattr\./.test(gunzipSync(readFileSync(path)).toString("latin1"))) {
     throw new Error(`${path} carries extended-attribute headers`);
   }
   const members = tar(["-tzf", path]).toString().split("\n").filter(Boolean).map((m) => m.replace(/^\.\//, ""));
   const files = members.filter((m) => !m.endsWith("/")).sort();
-  const expected = [...TARBALL_MEMBERS].sort();
+  const expected = membersOf(name).sort();
   if (files.join() !== expected.join()) throw new Error(`${path} holds [${files}], expected [${expected}]`);
-  for (const binary of BINARIES) {
+  for (const binary of binariesOf(name)) {
     const triple = binaryTriple(tar(["-xzOf", path, binary]));
     if (triple !== target) throw new Error(`${path} holds a ${triple} ${binary}, expected ${target}`);
   }
@@ -113,21 +128,26 @@ export type Release = Packed & { warnings: string[] };
 const releasable = (root: string, version: string, dirty: boolean) =>
   assertReleasable(version, workspaceVersion(readFileSync(join(root, "Cargo.toml"), "utf8")), dirty);
 
-/** Build one target and lay out its tarball's members, unsigned. */
+/** Build one target and lay out each package's members, unsigned. */
 export function stage(root: string, version: string, target: Target, ops: Pick<Ops, "isDirty" | "generate" | "buildBinary">): string {
   releasable(root, version, ops.isDirty());
-  const generated = Object.entries(GENERATED).map(([member, args]) => [member, ops.generate(args)] as const);
-  for (const [member, text] of generated) {
-    if (text.trim() === "") throw new Error(`generating ${member} printed nothing`);
+  const packages = PACKAGE_NAMES.map((name) => {
+    const generated = Object.entries(PACKAGES[name].generated).map(([member, args]) => [member, ops.generate(args)] as const);
+    for (const [member, text] of generated) {
+      if (text.trim() === "") throw new Error(`generating ${member} printed nothing`);
+    }
+    return { name, generated };
+  });
+  const built = packages.map((each) => ({ ...each, binaries: binariesOf(each.name).map((binary) => [binary, ops.buildBinary(target, binary)] as const) }));
+  rmSync(stagedDir(root, version, target), { recursive: true, force: true });
+  for (const { name, generated, binaries } of built) {
+    const dir = packageDir(root, version, target, name);
+    for (const member of membersOf(name)) mkdirSync(dirname(join(dir, member)), { recursive: true });
+    for (const [member, text] of generated) writeFileSync(join(dir, member), text);
+    for (const [binary, path] of binaries) copyFileSync(path, join(dir, binary));
+    for (const script of PACKAGES[name].scripts) copyFileSync(join(root, script), join(dir, script));
   }
-  const built = BINARIES.map((binary) => [binary, ops.buildBinary(target, binary)] as const);
-  const dir = stagedDir(root, version, target);
-  rmSync(dir, { recursive: true, force: true });
-  for (const sub of ["lifecycle", "completions", "man"]) mkdirSync(join(dir, sub), { recursive: true });
-  for (const [member, text] of generated) writeFileSync(join(dir, member), text);
-  for (const [binary, path] of built) copyFileSync(path, join(dir, binary));
-  copyFileSync(join(root, "lifecycle/uniji-service"), join(dir, "lifecycle/uniji-service"));
-  return dir;
+  return stagedDir(root, version, target);
 }
 
 /** Sign and notarize the staged macOS binaries in place, keeping each notary log beside them; returns what could not be kept. */
@@ -137,7 +157,7 @@ export function sign(root: string, version: string, signing: Signing, ready: Rea
   if (staged.length === 0) throw new Error(`no macOS target is staged under ${dir}`);
   const warnings: string[] = [];
   for (const target of staged) {
-    const binaries = BINARIES.map((binary) => join(stagedDir(root, version, target), binary));
+    const binaries = PACKAGE_NAMES.flatMap((name) => binariesOf(name).map((binary) => join(packageDir(root, version, target, name), binary)));
     const { id, log, logError } = signAndNotarize(binaries, ready, signing);
     if (log !== undefined) writeFileSync(join(dir, `notary-${target}.json`), log);
     else warnings.push(`notary log of ${target} submission ${id} unavailable: ${logError}`);
@@ -145,17 +165,19 @@ export function sign(root: string, version: string, signing: Signing, ready: Rea
   return warnings;
 }
 
-/** Pack every target's staged members, check each tarball, and write their checksums. */
+/** Pack every target's staged packages, check each tarball, and write their checksums. */
 export function pack(root: string, version: string): Packed {
   const dir = artifactsDir(root, version);
-  const missing = TARGETS.find((target) => !existsSync(stagedDir(root, version, target)));
-  if (missing) throw new Error(`${missing} is not staged under ${dir}`);
+  const packed = TARGETS.flatMap((target) => PACKAGE_NAMES.map((name) => ({ target, name })));
+  const missing = packed.find(({ target, name }) => !existsSync(packageDir(root, version, target, name)));
+  if (missing) throw new Error(`${missing.name} for ${missing.target} is not staged under ${dir}`);
   const sums: Record<string, string> = {};
-  const tarballs = TARGETS.map((target) => {
-    const out = join(dir, tarballName(version, target));
-    packTarball(out, stagedDir(root, version, target));
-    verifyTarball(out, target);
-    sums[tarballName(version, target)] = sha256(readFileSync(out));
+  const tarballs = packed.map(({ target, name }) => {
+    const file = tarballName(version, target, name);
+    const out = join(dir, file);
+    packTarball(out, packageDir(root, version, target, name), name);
+    verifyTarball(out, target, name);
+    sums[file] = sha256(readFileSync(out));
     return out;
   });
   writeFileSync(join(dir, "SHA256SUMS"), checksumFile(sums));

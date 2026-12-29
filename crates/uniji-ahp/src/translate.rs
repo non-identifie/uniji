@@ -10,8 +10,8 @@ use std::collections::HashMap;
 
 use ahp_types::state::{
     ChatInputAnswer, ChatInputRequest, ChatInputResponseKind, ChatState, ConfirmationOption,
-    ConfirmationOptionKind, ContentRef, MessageAttachment, ResponsePart, TerminalCommandResult,
-    ToolCallCancellationReason, ToolCallState, ToolInput, ToolResultContent,
+    ConfirmationOptionKind, ContentRef, ErrorInfo, MessageAttachment, ResponsePart,
+    TerminalCommandResult, ToolCallCancellationReason, ToolCallState, ToolInput, ToolResultContent,
     ToolResultFileEditContent, ToolResultTerminalContent, TurnState,
 };
 use uniji_protocol::elicitation::{CreateElicitationResponse, ElicitationRequestedNotification};
@@ -25,6 +25,7 @@ use uniji_server::fold::{self, TurnState as FoldTurn};
 use uniji_server::{elicitation, permission, question_id};
 
 use crate::files;
+use crate::hub::signin::wants_sign_in;
 use crate::links::Linker;
 use crate::list;
 use crate::question::{self, Question};
@@ -106,6 +107,8 @@ pub(crate) enum Translated {
     },
     Failed {
         message: String,
+        /// The agent had no sign-in to run it with.
+        signed_out: bool,
         at: Option<u64>,
     },
 }
@@ -278,10 +281,16 @@ pub(crate) fn translate(
                     stop_reason: STOP_CANCELLED.to_string(),
                     at: closed,
                 },
-                TurnState::Error => Translated::Failed {
-                    message: failure(parts),
-                    at: closed,
-                },
+                TurnState::Error => {
+                    let error = failure(parts);
+                    Translated::Failed {
+                        message: error
+                            .map_or("the turn failed", |error| &error.message)
+                            .into(),
+                        signed_out: error.is_some_and(wants_sign_in),
+                        at: closed,
+                    }
+                }
             });
         }
     }
@@ -292,15 +301,11 @@ fn closed(opened: Option<u64>, duration: Option<i64>) -> Option<u64> {
     opened?.checked_add(u64::try_from(duration?).ok()?)
 }
 
-fn failure(parts: &[ResponsePart]) -> String {
-    parts
-        .iter()
-        .rev()
-        .find_map(|part| match part {
-            ResponsePart::Error(error) => Some(error.error.message.clone()),
-            _ => None,
-        })
-        .unwrap_or_else(|| "the turn failed".to_string())
+fn failure(parts: &[ResponsePart]) -> Option<&ErrorInfo> {
+    parts.iter().rev().find_map(|part| match part {
+        ResponsePart::Error(error) => Some(&error.error),
+        _ => None,
+    })
 }
 
 fn say(
@@ -1362,7 +1367,7 @@ pub(crate) async fn apply<X: Named + Send>(
             end_turn(&stamped(sink, at), stop_reason, live).await;
             *turn = FoldTurn::default();
         }
-        Translated::Failed { message, at } => {
+        Translated::Failed { message, at, .. } => {
             closing(sink, questioning, linker, live).await;
             fail_turn(
                 &stamped(sink, at),

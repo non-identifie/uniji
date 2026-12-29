@@ -41,6 +41,7 @@ use uniji_protocol::envelope::{Envelope, RequestId, ResponsePayload};
 use uniji_protocol::event::Event;
 use uniji_protocol::initialize::{
     AccountsRole, AgentCapabilities, AgentCapabilitiesExt as _, InitializeResponse,
+    SessionCapabilitiesExt as _,
 };
 use uniji_protocol::notification::{
     ELICITATION_REQUESTED, ELICITATION_RESOLVED, PERMISSION_REQUESTED, PERMISSION_RESOLVED,
@@ -200,6 +201,9 @@ pub enum Capability {
     Delete,
     /// `session/archive`, from the `session` capabilities of the server running its agent.
     Archive,
+    /// `_sh.uniji/session/dismiss_attention`, from the `session` capabilities of the server
+    /// running its agent.
+    DismissAttention,
 }
 
 /// A backend's connection once it is made, its handshake done.
@@ -487,6 +491,7 @@ impl Backend {
             Capability::Fork => turn.fork.is_some(),
             Capability::Delete => session.is_some_and(|session| session.delete.is_some()),
             Capability::Archive => session.is_some_and(|session| session.archive.is_some()),
+            Capability::DismissAttention => session.is_some_and(|session| session.attention()),
         }
     }
 

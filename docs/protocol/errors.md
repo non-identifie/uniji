@@ -125,7 +125,7 @@ under `-32600` are for a developer:
 | `-31004` | `agentFailed` | `detail?` | The agent answered, with a failure no method's page specifies as a refusal | `session/new`, `session/options`, `session/prompt`, `session/resume`, `session/fork`, `_sh.uniji/session/rewind`, `_sh.uniji/permission/respond`, `_sh.uniji/elicitation/respond`, `_sh.uniji/auth/login`, `_sh.uniji/auth/logout` |
 | `-31004` | `cannotRun` | `name`, `detail?` | The named agent is installed wrongly or cannot start | `session/new`, `session/options`, `session/prompt`, `session/resume`, `session/fork`, `session/set_config_option`, `_sh.uniji/auth/login`, `_sh.uniji/auth/logout` |
 | `-31004` | `hooksNotLoaded` | `name`, `detail?` | The named agent would run none of the hooks the server requires on its tool calls; `detail` says why and what to do | `session/new`, `session/prompt`, `session/resume`, `session/fork`, `session/set_config_option`, `_sh.uniji/session/rewind` |
-| `-31004` | `signedOut` | `name`, `resource`, `detail?` | The named agent needs a sign-in to `resource`, a URL, that the server does not hold, and `detail` says why | `session/new` |
+| `-31004` | `signedOut` | `name`, `resource?`, `detail?` | The named agent needs a sign-in. With `resource`, a URL, it is one to that resource which the server does not hold; without it, the person signs the agent in where it runs, and `detail` says where | `session/new` |
 | `-31004` | `notConfigured` | `name` | The server's configuration no longer declares the session's agent | `session/prompt`, `session/fork`, `session/set_config_option` |
 | `-31004` | `noProvider` | | The server has no agent it can run | `session/new`, `session/options` |
 | `-32602` | `unknownAgent` | `name`, `available?` | The server offers no agent by that name | `session/new`, `session/options`, `_sh.uniji/auth/status`, `_sh.uniji/auth/login`, `_sh.uniji/auth/logout` |
@@ -153,7 +153,7 @@ under `-32600` are for a developer:
 | `-32602` | `answerRequired` | `key` | An elicitation's answer leaves out a required field | `_sh.uniji/elicitation/respond` |
 | `-32602` | `answerRefused` | `key?`, `detail?` | The server or the agent refused the answer to an elicitation, over the field `key` when it names one | `_sh.uniji/elicitation/respond` |
 | `-32602` | `optionRefused` | `detail?`, `confirm?` | The agent refused the value of a config option, or with `confirm` takes it only once a person confirms it ([session-config-options.md](./session-config-options.md#a-set-the-agent-holds)) | `session/set_config_option` |
-| `-32602` | `archiveHeld` | `detail`, `hook?` | A guard of `PreArchive` refused the archive, or failed where a failure reads as a refusal; `detail` is its reason and `hook` its command | `session/archive` |
+| `-32602` | `archiveHeld` | `detail`, `hook?` | A guard of `PreArchive` refused the archive, or failed where a failure reads as a refusal; `detail` is its reason and `hook` its command. With several objections, `detail` lists each with its hook and `hook` is the first that refused | `session/archive` |
 | `-32602` | `promptDenied` | `detail` | A guard of `UserPromptSubmit` refused the prompt; `detail` is its reason. Nothing was recorded | `session/prompt`, `session/fork` |
 | `-32602` | `titleEmpty` | | The title is empty after trimming | `session/set_title` |
 | `-32602` | `titleTooLong` | `limit` | The title is over the limit, in characters | `session/set_title` |
@@ -220,6 +220,7 @@ of params that decode:
 | `-31011` | `PATH_NOT_BROWSABLE` | The server will not list that path | `_sh.uniji/directory/list` |
 | `-31013` | `UNKNOWN_ELICITATION` | The elicitation is not pending: it never existed, it was already answered, or it was already resolved as `cancel`. `data.response?` is what it resolved with | `_sh.uniji/elicitation/respond` |
 | `-31020` | `TURN_RUNNING` | The session is at work, on a turn or on the agent's own work, and the method needs it between turns | `_sh.uniji/session/rewind` on a session whose `capabilities.rewind.duringTurn` is `refuse`; `session/prompt` for a slash command, from a server that runs one only between turns ([prompt-turn.md](./prompt-turn.md#where-the-prompt-is-recorded)) |
+| `-31021`, `-31022`, `-31023` | | Reserved for a surface outside this specification | |
 
 What each method raises, and when, is specified on the method's own page. The
 notes below cover what a code means across methods.

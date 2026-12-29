@@ -1,0 +1,69 @@
+[package]
+autotests = false
+name = "uniji-orca"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "A Uniji protocol server in front of an Orca host's paired-runtime socket"
+repository = "https://github.com/non-identifie/uniji"
+readme = false
+keywords = ["acp", "agent", "translator", "websocket"]
+categories = ["network-programming", "asynchronous"]
+include = ["src/**/*.rs", "tests/**/*.rs", "tests/fixtures/*", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE", "LICENSE-ORCA"]
+
+[lib]
+name = "uniji_orca"
+path = "src/lib.rs"
+
+[features]
+# Exposes `testing::FakeOrca`, a loopback Orca host replaying recorded frames, to other crates' tests.
+testing = []
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+required-features = ["testing"]
+
+[dependencies]
+uniji-protocol = { workspace = true }
+uniji-server = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tokio-tungstenite = { workspace = true, features = ["connect"] }
+futures = { workspace = true }
+base64 = { workspace = true }
+data-encoding = { workspace = true }
+percent-encoding = { workspace = true }
+crypto_secretbox = { version = "0.1", default-features = false, features = ["alloc", "salsa20"] }
+curve25519-dalek = { version = "5", default-features = false }
+salsa20 = "0.11"
+hmac = "0.13"
+sha2 = { workspace = true }
+getrandom = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+uniji-probe = { workspace = true }
+anyhow = { workspace = true }
+tempfile = { workspace = true }
+uniji-server = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+cargo_common_metadata = "warn"
+exhaustive_enums = "warn"
+unwrap_used = "warn"
+expect_used = "warn"

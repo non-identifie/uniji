@@ -1,5 +1,5 @@
 //! The daemon's own guard for leaving: it exits for its supervisor once its
-//! binary on disk has changed, and on SIGTERM. Neither waits for a turn to end:
+//! binary on disk has changed, and on SIGTERM or an interrupt. None waits for a turn to end:
 //! every adapter runs under an adapter host that outlives the daemon and hands
 //! its turn, asks and unacknowledged updates to the next one. Only a prompt not
 //! yet sent to its host holds the exit, since no host could hand it over.
@@ -23,7 +23,7 @@ pub(crate) fn guard(state: &Arc<SharedState>) {
     } else {
         tracing::warn!("the running binary has no readable path; not watching it");
     }
-    tokio::spawn(await_sigterm(state.clone()));
+    tokio::spawn(await_signal(state.clone()));
 }
 
 /// Refuses new turns, then stops the daemon once no prompt is still being
@@ -38,21 +38,31 @@ pub async fn leave(state: &Arc<SharedState>) {
     state.shutdown.trigger();
 }
 
-async fn await_sigterm(state: Arc<SharedState>) {
+/// An interrupt from a terminal leaves as SIGTERM does, since a plugin's process is in a group of
+/// its own that the terminal does not reach. A second one is obeyed at once.
+async fn await_signal(state: Arc<SharedState>) {
     use tokio::signal::unix::{SignalKind, signal};
 
-    let mut term = match signal(SignalKind::terminate()) {
-        Ok(term) => term,
+    let listening = signal(SignalKind::terminate())
+        .and_then(|term| Ok((term, signal(SignalKind::interrupt())?)));
+    let (mut term, mut interrupt) = match listening {
+        Ok(listening) => listening,
         Err(err) => {
             tracing::warn!(
                 ?err,
-                "cannot listen for SIGTERM; it stops the daemon at once"
+                "cannot listen for signals; one stops the daemon at once"
             );
             return;
         }
     };
-    term.recv().await;
-    tracing::info!("SIGTERM received");
+    tokio::select! {
+        _ = term.recv() => tracing::info!("SIGTERM received"),
+        _ = interrupt.recv() => tracing::info!("interrupted"),
+    }
+    tokio::spawn(async move {
+        interrupt.recv().await;
+        std::process::exit(130);
+    });
     leave(&state).await;
 }
 

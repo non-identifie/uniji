@@ -7,6 +7,7 @@ mod bind;
 mod cancel;
 mod capabilities;
 mod close;
+mod configure;
 mod create;
 mod delete;
 mod dispatch;

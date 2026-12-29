@@ -20,7 +20,7 @@ use crate::files;
 use crate::links::Linker;
 use crate::options::Held;
 use crate::terminal;
-use crate::translate::{self, Applied, Asking, Questioning, Said};
+use crate::translate::{self, Applied, Asking, Questioning, Said, Translated};
 use crate::workers;
 use uniji_protocol::elicitation::ElicitationRequestedNotification;
 use uniji_protocol::permission::PermissionRequestedNotification;
@@ -53,6 +53,9 @@ pub(crate) struct Live {
     pub held: std::sync::Mutex<Held>,
     uploads: files::Store,
     linker: Linker,
+    /// What a person reads of a turn that failed for want of a sign-in only the host's own
+    /// window can make.
+    signs_in_there: Option<String>,
     /// Counts the refolds, each of which drops the terminals read so far.
     refolds: AtomicU64,
 }
@@ -75,6 +78,7 @@ impl Live {
         snapshot: ChatState,
         from_seq: u64,
         (provider, held, uploads, linker): (Option<String>, Held, files::Store, Linker),
+        signs_in_there: Option<String>,
     ) -> Arc<Self> {
         let live = Arc::new(Self {
             session_id,
@@ -99,6 +103,7 @@ impl Live {
             held: std::sync::Mutex::new(held),
             uploads,
             linker,
+            signs_in_there,
             refolds: AtomicU64::new(0),
         });
         live.fold(&broadcast::channel(1).0, false).await;
@@ -468,7 +473,16 @@ impl Live {
                 ..Origin::default()
             },
         };
-        for item in items {
+        for mut item in items {
+            if let Translated::Failed {
+                message,
+                signed_out: true,
+                ..
+            } = &mut item
+                && let Some(there) = &self.signs_in_there
+            {
+                *message = format!("{there} {message}");
+            }
             let applied = translate::apply(
                 &sink,
                 turn,

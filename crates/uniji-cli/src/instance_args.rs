@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 
 /// Which Uniji every command acts on.
-#[derive(clap::Args)]
-pub(crate) struct InstanceArgs {
+#[derive(Debug, clap::Args)]
+pub struct InstanceArgs {
     /// Run in the named instance, whose data lives in `~/.uniji-<NAME>`.
     /// Defaults to `UNIJI_INSTANCE`, else the default instance in `~/.uniji`.
     #[arg(long, global = true, value_name = "NAME")]
@@ -24,8 +24,13 @@ impl InstanceArgs {
         )?)
     }
 
-    /// The instance of the daemon that started this process, unless another is named.
-    fn hosting(&self) -> Result<uniji_config::Instance> {
+    /// The instance a plugin's program acts on: the one its command line names, else that of the
+    /// daemon whose agent, hook or plugin it runs as, else the default one.
+    ///
+    /// # Errors
+    ///
+    /// When the instance cannot be resolved.
+    pub fn hosting(&self) -> Result<uniji_config::Instance> {
         let socket = self.socket()?;
         socket
             .parent()
@@ -43,14 +48,4 @@ impl InstanceArgs {
         }
         Ok(self.resolve()?.socket())
     }
-}
-
-/// The instance an [`ExtraCommand`](crate::ExtraCommand) acts on: the one its command line names,
-/// else that of the daemon whose agent, hook or plugin it runs as, else the default one.
-///
-/// # Errors
-///
-/// When the instance cannot be resolved.
-pub fn instance_in(matches: &clap::ArgMatches) -> Result<uniji_config::Instance> {
-    <InstanceArgs as clap::FromArgMatches>::from_arg_matches(matches)?.hosting()
 }

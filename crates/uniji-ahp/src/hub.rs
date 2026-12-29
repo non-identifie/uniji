@@ -20,11 +20,14 @@ use ahp_types::commands::{
     CreateChatParams, CreateSessionParams, DisposeChatParams, DisposeSessionParams,
     ListSessionsParams, ListSessionsResult, ResolveSessionConfigParams, ResolveSessionConfigResult,
 };
-use ahp_types::errors::ahp_error_codes::{NOT_FOUND, SESSION_ALREADY_EXISTS, SESSION_NOT_FOUND};
+use ahp_types::common::JsonObject;
+use ahp_types::errors::ahp_error_codes::{
+    AUTH_REQUIRED, NOT_FOUND, SESSION_ALREADY_EXISTS, SESSION_NOT_FOUND,
+};
 use ahp_types::errors::json_rpc_error_codes::INVALID_PARAMS;
 use ahp_types::state::{
     AgentInfo, ChatInteractivity, ChatOrigin, ChatSummary, ConfirmationOptionKind, Message,
-    MessageKind, MessageOrigin, ModelSelection, PendingMessageKind, SessionConfigState,
+    MessageKind, MessageOrigin, ModelSelection, PendingMessageKind, RootState, SessionConfigState,
     SessionState, SessionStatus, SessionSummary, Snapshot, SnapshotState,
     ToolCallCancellationReason, ToolCallConfirmationReason,
 };
@@ -35,6 +38,7 @@ use tokio::sync::broadcast;
 use uniji_protocol::envelope::{RpcError, error_code};
 use uniji_protocol::event::Event;
 use uniji_protocol::file::{FetchFileRequest, UploadFileRequest};
+use uniji_protocol::initialize::AdvertisedAgent;
 use uniji_protocol::permission::{
     PermissionAnswer, PermissionRequestedNotification, RespondPermissionRequest,
 };
@@ -70,6 +74,7 @@ use crate::options::{self, Choice, Held, Target};
 use crate::question;
 use crate::reader::Reader;
 use crate::usage;
+use crate::vscode::Registry;
 use crate::workers::{self, Kind, Worker};
 use uniji_protocol::elicitation::{
     ElicitationRequestedNotification, RespondElicitationRequest, RespondElicitationResponse,
@@ -84,6 +89,9 @@ mod outcome;
 use outcome::Verdict;
 mod registry;
 use registry::OpenSessions;
+
+const NO_CLAUDE_MODEL: &str = "VS Code has no Claude model: it needs a Copilot plan with Claude or \
+     an Anthropic API key, and does not use a claude.ai login";
 mod resume;
 pub(crate) mod signin;
 mod terminals;
@@ -98,7 +106,8 @@ pub struct Hub {
     signing: signin::Signing,
     /// The newest `serverSeq` heard on any channel, which a `reconnect` resumes from.
     last_seq: AtomicU64,
-    /// Set once the host refuses a redial, which no retry will get past.
+    /// Set once this connection gives its host up: it refused a redial, or a looked-up one
+    /// stayed away.
     refused: tokio::sync::watch::Sender<bool>,
     pub(crate) host: Option<(String, Option<String>)>,
     list: ListFeed<Rows<SessionSummary>>,
@@ -106,6 +115,8 @@ pub struct Hub {
     made: Mutex<HashMap<String, SessionSummary>>,
     /// The host's agents, in its order, which a session is made under.
     agents: Mutex<Vec<AgentInfo>>,
+    /// The values of the host's own config, where VS Code says which agents it has downloaded.
+    root_config: Mutex<JsonObject>,
     pub(crate) default_cwd: Option<String>,
     reader: Reader,
     minted: AtomicU64,
@@ -147,6 +158,17 @@ impl Hub {
         Self::dialled(connect::dialling(&login), signing).await
     }
 
+    /// A hub on VS Code's own host, looked up in `registry` at each dial.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Away`] while no host there can be used.
+    pub async fn connect_vscode(registry: Registry) -> Result<Arc<Self>, Error> {
+        Self::dialled(connect::looking_up(registry), signin::Signing::by_vscode())
+            .await
+            .map_err(Error::away)
+    }
+
     /// A hub over what `dial` opens, dialling again whenever the connection drops.
     pub(crate) async fn dialled(dial: Dial, signing: signin::Signing) -> Result<Arc<Self>, Error> {
         let client = dial().await?;
@@ -186,11 +208,14 @@ impl Hub {
             .as_deref()
             .and_then(list::path)
             .map(|path| path.to_string_lossy().into_owned());
-        let agents = initialized
+        let (agents, root_config) = initialized
             .snapshots
             .into_iter()
             .find_map(|snapshot| match snapshot.state {
-                SnapshotState::Root(root) => Some(root.agents),
+                SnapshotState::Root(root) => Some((
+                    root.agents,
+                    root.config.map(|config| config.values).unwrap_or_default(),
+                )),
                 _ => None,
             })
             .unwrap_or_default();
@@ -211,6 +236,7 @@ impl Hub {
             list: ListFeed::new(Rows::default(), events.clone()),
             made: Mutex::default(),
             agents: Mutex::new(agents),
+            root_config: Mutex::new(root_config),
             default_cwd,
             minted: AtomicU64::new(0),
             open: OpenSessions::default(),
@@ -235,7 +261,11 @@ impl Hub {
         locked(&self.client).clone()
     }
 
-    /// Resolves once the host has refused a redial.
+    pub(crate) fn is_vscodes(&self) -> bool {
+        self.signing.is_vscodes()
+    }
+
+    /// Resolves once the host has refused a redial, or a looked-up one stayed away.
     pub fn refused(&self) -> impl Future<Output = ()> + Send + use<> {
         let mut refused = self.refused.subscribe();
         async move {
@@ -313,6 +343,15 @@ impl Hub {
         }
         if let StateAction::RootAgentsChanged(changed) = &envelope.action {
             locked(&self.agents).clone_from(&changed.agents);
+            return;
+        }
+        if let StateAction::RootConfigChanged(changed) = &envelope.action {
+            let mut config = locked(&self.root_config);
+            if changed.replace == Some(true) {
+                config.clone_from(&changed.config);
+            } else {
+                config.extend(changed.config.clone());
+            }
             return;
         }
         match &envelope.action {
@@ -593,7 +632,9 @@ impl Hub {
         if let Some(error) = &session.creation_error {
             let _ = self.client().unsubscribe(session_id.to_string()).await;
             self.withdraw_made(session_id).await;
-            return Err(RpcError::invalid_params(error.message.clone()));
+            return Err(self
+                .signed_out_making(&session.provider, error)
+                .unwrap_or_else(|| RpcError::invalid_params(error.message.clone())));
         }
         let chat = main_chat(session_id, &session)?;
         self.read_usage(session_id, usage::context(session.meta.as_ref()), None);
@@ -650,12 +691,14 @@ impl Hub {
             choice: choice.unwrap_or_else(|| Choice::of_turns(&snapshot.turns)),
             config,
         };
+        let signs_in_there = self.signs_in_there(provider.as_deref());
         let live = Live::read(
             session_id.to_string(),
             chat.to_string(),
             snapshot,
             from_seq,
             (provider, configured, Arc::clone(&self.uploads), linker),
+            signs_in_there,
         )
         .await;
         Ok((live, early))
@@ -937,6 +980,45 @@ impl Hub {
                 .available_commands(commands),
         )
         .map_err(|error| RpcError::internal_error(error.to_string()))
+    }
+
+    /// `agent` as a client is offered it: one that cannot run says why.
+    pub(crate) fn advertised(&self, agent: AgentInfo) -> AdvertisedAgent {
+        let command = format!("ahp:{}", agent.provider);
+        let mut advertised = match self.remedy(&agent) {
+            Some(remedy) => AdvertisedAgent::unavailable(agent.provider, command, Some(remedy)),
+            None => AdvertisedAgent::new(agent.provider, command),
+        };
+        advertised.label = Some(agent.display_name);
+        advertised
+    }
+
+    /// What would make `agent` run, for one VS Code cannot start: it has not downloaded it, or it
+    /// lists no model for Claude, as it does not count a claude.ai login:
+    /// <https://github.com/microsoft/vscode/issues/333738>.
+    fn remedy(&self, agent: &AgentInfo) -> Option<String> {
+        let setup = format!("vscode.agentSdkSetup.status.{}", agent.provider);
+        let undownloaded = locked(&self.root_config)
+            .get(&setup)
+            .is_some_and(|status| status["download"] == "notDownloaded");
+        if undownloaded {
+            return Some(format!(
+                "VS Code has not downloaded {0}: pick {0} in its Agents window, then Download",
+                agent.display_name
+            ));
+        }
+        (self.is_vscodes() && agent.provider == "claude" && agent.models.is_empty())
+            .then(|| NO_CLAUDE_MODEL.to_string())
+    }
+
+    /// The host's root state, as a reconnection finds it.
+    fn root_read(&self, root: &RootState) {
+        locked(&self.agents).clone_from(&root.agents);
+        *locked(&self.root_config) = root
+            .config
+            .as_ref()
+            .map(|config| config.values.clone())
+            .unwrap_or_default();
     }
 
     /// The agent `adapter` names, or the host's first.
@@ -1719,15 +1801,23 @@ impl Hub {
             Some(adapter) => adapter,
             None => self
                 .agents()
-                .first()
-                .map(|agent| agent.provider.clone())
+                .into_iter()
+                .find(|agent| self.remedy(agent).is_none())
+                .map(|agent| agent.provider)
                 .ok_or_else(|| RpcError::invalid_params("the AHP host offers no agent"))?,
         };
+        let agent = self.agent_of(&provider);
+        if let Some(remedy) = agent.as_ref().and_then(|agent| self.remedy(agent)) {
+            return Err(RpcError::cannot_run(
+                &provider,
+                format!("agent {provider} cannot run: {remedy}"),
+                Some(&remedy),
+            ));
+        }
         self.sign_in(Some(&provider)).await;
         self.signed_out(&provider)?;
         let channel = format!("{provider}:/{id}");
         let provider_name = provider.clone();
-        let agent = self.agent_named(Some(&provider)).ok();
         let mut held = Held::default();
         let config = held.start(agent.as_ref(), &params.config_options);
         let created: Result<serde_json::Value, _> = self
@@ -1748,7 +1838,11 @@ impl Hub {
         match created {
             Ok(_) => {}
             Err(ClientError::Rpc(error)) if error.code == SESSION_ALREADY_EXISTS => {}
-            Err(ClientError::Rpc(error)) => return Err(RpcError::invalid_params(error.message)),
+            Err(ClientError::Rpc(error)) => {
+                return Err(self
+                    .signed_out_there(&provider_name, error.code == AUTH_REQUIRED, &error.message)
+                    .unwrap_or_else(|| RpcError::invalid_params(error.message)));
+            }
             Err(error) => return Err(RpcError::unreachable(error.to_string())),
         }
         if let Some(summary) = drafts::draft(&channel, &provider_name, cwd) {

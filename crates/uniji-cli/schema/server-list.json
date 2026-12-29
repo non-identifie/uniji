@@ -27,7 +27,11 @@
           "type": "string"
         },
         "address": {
-          "type": "string"
+          "description": "`null` for a server that is looked up.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "off": {
           "type": "boolean"
@@ -45,7 +49,6 @@
         "id",
         "kind",
         "name",
-        "address",
         "off",
         "relay",
         "credential"

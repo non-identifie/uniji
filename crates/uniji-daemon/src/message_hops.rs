@@ -79,7 +79,7 @@ pub(crate) async fn next_hops(
     if next > MESSAGE_HOPS_MAX {
         return Err(RpcError::invalid_request(format!(
             "{MESSAGE_HOPS_MAX} messages have passed between sessions since a person last wrote; \
-             end the turn and leave the next step to the person"
+             end the turn and leave the next step to the user"
         )));
     }
     Ok(next)
@@ -106,7 +106,7 @@ fn framing(sender: &uniji_server::sender::Sender) -> String {
         None => id.clone(),
     };
     format!(
-        "From session {named}, another agent, not the person. \
+        "From session {named}, another agent, not the user. \
          If it needs an answer, reply with send_message to {id}."
     )
 }

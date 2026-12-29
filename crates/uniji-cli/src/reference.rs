@@ -74,6 +74,17 @@ pub const RECIPES: &[Recipe] = &[
         ],
     },
     Recipe {
+        title: "Change a session's model while it runs",
+        prose: "Values are the ones `session start` takes, and a refusal names what the agent \
+            offers. `--option` sets any other option by the `configId` that `session show --json` \
+            lists under `settings`. A value only a person can confirm exits 6, unchanged. An agent \
+            holding the session tools calls `configure_session` instead.",
+        steps: &[Step {
+            command: "uniji session set \"$ID\" --model opus --effort high",
+            capture: None,
+        }],
+    },
+    Recipe {
         title: "Send to a session and wait for its turn",
         prose: "`send` queues behind a running turn and returns once the prompt is accepted. \
             `wait` exits 0 when the turn ends, and with `--until requires_action` exits 6 as soon as \
@@ -99,7 +110,8 @@ pub const RECIPES: &[Recipe] = &[
         title: "List what waits on a person",
         prose: "A turn waiting on a permission or a question is `requires_action`; one background \
             work raised leaves the session `idle` with `needsUser` set. A listing asks the daemon \
-            that runs and never starts one.",
+            that runs and never starts one. A person reads and answers what a session asks with \
+            `uniji session answer`, which is refused inside a session.",
         steps: &[Step {
             command: "uniji session list --state requires_action --json",
             capture: None,
@@ -145,6 +157,15 @@ fn documents(verb: &str, offered: &[BackendKind]) -> Vec<(Option<&'static str>, 
                  values, and whether the last turn printed is still in flight.",
             ),
         )],
+        "session answer" => vec![(
+            None,
+            Document::Wire(
+                "`{\"sessionId\", \"pendingPermissions\": [...], \"pendingElicitations\": [...]}`: \
+                 what the session waits on, oldest first in each, in the shapes of the protocol's \
+                 `_sh.uniji/permission/requested` and `_sh.uniji/elicitation/requested`. An \
+                 answer takes no `--json`.",
+            ),
+        )],
         "session start" => vec![
             (None, schema(schema_for!(document::Started))),
             (
@@ -156,6 +177,7 @@ fn documents(verb: &str, offered: &[BackendKind]) -> Vec<(Option<&'static str>, 
         "device list" => vec![(None, schema(schema_for!(document::DeviceList)))],
         "agent list" => vec![(None, schema(schema_for!(document::AdapterList)))],
         "agent outdated" => vec![(None, schema(schema_for!(document::OutdatedList)))],
+        "plugin list" => vec![(None, schema(schema_for!(document::PluginList)))],
         "agent-host list" => vec![(None, schema(schema_for!(document::AdapterHostList)))],
         "server list" => vec![(None, schema(schema_for!(document::BackendList)))],
         "server discover" => vec![(None, schema(schema_for!(document::DiscoveredList)))],
@@ -759,6 +781,7 @@ mod tests {
         for (path, tier) in [
             ("session start", "Tier: experimental."),
             ("agent-host list", "Tier: experimental."),
+            ("plugin approve", "Tier: experimental."),
             ("agent-host stop", "Tier: experimental."),
             ("session list", "Tier: public."),
             ("run", "Tier: public."),

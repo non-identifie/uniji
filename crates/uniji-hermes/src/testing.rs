@@ -18,7 +18,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
+use uniji_protocol::session::SessionMark;
 use uniji_server::http::{self, RequestHead};
+
+use crate::list;
 
 /// A request off the socket: its head as text, and its body.
 #[derive(Debug)]
@@ -128,6 +131,8 @@ struct Shared {
     delayed: watch::Sender<HashSet<String>>,
     stored: Mutex<Vec<Value>>,
     reads: Mutex<Vec<String>>,
+    list_reads: Mutex<Vec<String>>,
+    archives_refused: Mutex<HashSet<String>>,
     listed: Mutex<Vec<Value>>,
     listing_refused: AtomicBool,
     listing_shapeless: AtomicBool,
@@ -449,9 +454,20 @@ impl FakeHermes {
         *locked(&self.shared.stored) = rows;
     }
 
-    /// Serves these as the dashboard's `GET /api/sessions` rows, paged as it pages them.
+    /// Serves these as the dashboard's `GET /api/sessions` rows, paged as it pages them. A row
+    /// naming a `profile` is answered in that profile alone.
     pub fn list_rest(&self, rows: Vec<Value>) {
         *locked(&self.shared.listed) = rows;
+    }
+
+    /// Every `GET /api/sessions` page asked for, by its query.
+    pub fn list_reads(&self) -> Vec<String> {
+        locked(&self.shared.list_reads).clone()
+    }
+
+    /// Answers every page of `profile`'s archived sessions 500.
+    pub fn refuse_archive_of(&self, profile: &str) {
+        locked(&self.shared.archives_refused).insert(profile.to_string());
     }
 
     /// Stops the dashboard answering while `down`: the current socket closes and every new
@@ -894,7 +910,13 @@ fn read_row(shared: &Shared, request: &Request, target: &str) -> Vec<u8> {
         return http::status_response(401, "Unauthorized");
     }
     locked(&shared.reads).push(target.to_string());
-    match locked(&shared.rows).get(row_id(target)) {
+    let query = target.split_once('?').map_or("", |(_, query)| query);
+    let profile = query_value(query, "profile").unwrap_or("default");
+    let rows = locked(&shared.rows);
+    match rows
+        .get(row_id(target))
+        .filter(|row| in_profile(row, profile))
+    {
         Some(row) => http::response(200, "OK", "application/json", row.to_string().as_bytes()),
         None => http::status_response(404, "Not Found"),
     }
@@ -950,6 +972,18 @@ fn messages(shared: &Shared, request: &Request) -> Vec<u8> {
     http::response(200, "OK", "application/json", body.to_string().as_bytes())
 }
 
+fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(name, _)| *name == key)
+        .map(|(_, value)| value)
+}
+
+fn in_profile(row: &Value, profile: &str) -> bool {
+    row["profile"].as_str().is_none_or(|own| own == profile)
+}
+
 fn sessions(shared: &Shared, request: &Request) -> Vec<u8> {
     if !signed_in(request) {
         return http::status_response(401, "Unauthorized");
@@ -960,26 +994,42 @@ fn sessions(shared: &Shared, request: &Request) -> Vec<u8> {
         .split_once('?')
         .map_or("", |(_, query)| query);
     let number = |key: &str, default: usize| {
-        query
-            .split('&')
-            .filter_map(|pair| pair.split_once('='))
-            .find(|(name, _)| *name == key)
-            .and_then(|(_, value)| value.parse().ok())
+        query_value(query, key)
+            .and_then(|value| value.parse().ok())
             .unwrap_or(default)
     };
+    locked(&shared.list_reads).push(query.to_string());
     if shared.listing_refused.load(Ordering::Acquire) {
         return http::status_response(500, "Internal Server Error");
     }
     if shared.listing_shapeless.load(Ordering::Acquire) {
         return http::response(200, "OK", "application/json", b"{}");
     }
-    let listed = locked(&shared.listed).clone();
-    let page: Vec<Value> = listed
+    let profile = query_value(query, "profile").unwrap_or("default");
+    let only_archived = query_value(query, "archived") == Some("only");
+    if only_archived && locked(&shared.archives_refused).contains(profile) {
+        return http::status_response(500, "Internal Server Error");
+    }
+    let held: Vec<Value> = locked(&shared.listed)
+        .iter()
+        .filter(|row| in_profile(row, profile))
+        .cloned()
+        .collect();
+    let listed: Vec<&Value> = held
+        .iter()
+        .filter(|row| list::is_archived(row) == only_archived)
+        .collect();
+    let mut page: Vec<&Value> = listed
         .iter()
         .skip(number("offset", 0))
         .take(number("limit", 20))
-        .cloned()
+        .copied()
         .collect();
+    // Hermes backfills every pin into every page, whatever the filter.
+    let pins = held
+        .iter()
+        .filter(|row| list::mark(row) == SessionMark::Pinned && !page.contains(row));
+    page.extend(pins.collect::<Vec<_>>());
     let body = json!({"sessions": page, "total": listed.len()});
     http::response(200, "OK", "application/json", body.to_string().as_bytes())
 }

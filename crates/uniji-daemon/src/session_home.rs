@@ -191,7 +191,15 @@ async fn reached(state: &SharedState, backend: &BackendId) -> Result<Arc<Merge>,
 
 fn refused(backend: &BackendId, error: anyhow::Error) -> RpcError {
     match error.downcast::<Refusal>() {
-        Ok(refusal) => RpcError::new(refusal.code, refusal.message),
+        Ok(refusal) => {
+            let error = RpcError::new(refusal.code, refusal.message);
+            [("reason", refusal.reason), ("confirm", refusal.confirm)]
+                .into_iter()
+                .filter_map(|(member, value)| Some((member, value?)))
+                .fold(error, |error, (member, value)| {
+                    error.with_member(member, value)
+                })
+        }
         Err(error) => RpcError::internal_error(format!("{backend}: {error:#}")),
     }
 }

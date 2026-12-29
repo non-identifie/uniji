@@ -12,10 +12,11 @@ use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use uniji_protocol::entry::EntryBody;
 use uniji_protocol::initialize::InitializeRequest;
-use uniji_protocol::session::{SessionId, SetupOffer};
+use uniji_protocol::session::{SessionId, SessionInfo, SetupOffer};
 use uniji_protocol::{Envelope, RpcError, event::Event, prompt::PromptRequest};
 use uniji_server::sender::Sender;
 
+use crate::agent_plugins::AgentPlugins;
 use crate::declared_setup::DeclaredSetup;
 use crate::hooks::Contributors;
 use crate::ipc::Insertion;
@@ -26,11 +27,20 @@ use crate::session_token::SessionTokens;
 use crate::state::SharedState;
 use uniji_protocol::daemon::Profile;
 
-pub use crate::hooks::{Answerer, ContributedHook};
+pub use crate::hooks::{Answerer, Answers, ContributedHook};
 pub use crate::peer_requests::Unanswered;
 
-/// Builds an extension once the daemon knows its sessions directory.
-pub type Factory = Box<dyn FnOnce(&Path) -> Arc<dyn DaemonExtension> + Send>;
+/// Builds an extension once the daemon knows what it runs on.
+pub type Factory = Box<dyn FnOnce(&Seat<'_>) -> Arc<dyn DaemonExtension> + Send>;
+
+/// What a daemon hands an extension as it links it.
+#[derive(Debug, Clone, Copy)]
+pub struct Seat<'a> {
+    /// Where the daemon keeps its sessions, with its other files beside it.
+    pub sessions_dir: &'a Path,
+    /// The person's plugins, and what they approved of them for this daemon.
+    pub agent_plugins: &'a AgentPlugins,
+}
 
 /// Builds the MCP endpoints from the daemon's socket and session tokens, after
 /// every [`Factory`] has run.
@@ -75,6 +85,12 @@ pub trait DaemonExtension: Send + Sync + 'static {
         host: Host,
     ) -> BoxFuture<'_, Result<Reply, RpcError>>;
 
+    /// Whether `method`, one this extension owns, waits on none of the connection's requests
+    /// and holds none of them: [`Self::handle`]'s future is then dropped when the client cancels.
+    fn serves_beside(&self, _method: &str) -> bool {
+        false
+    }
+
     /// Runs before a connection is promoted.
     ///
     /// # Errors
@@ -84,8 +100,16 @@ pub trait DaemonExtension: Send + Sync + 'static {
         Ok(())
     }
 
+    /// A connection [`Self::admit`] let through, first or again on the same connection.
+    fn joined(&self, _peer: &Peer, _initialize: &InitializeRequest) {}
+
     /// The daemon's socket is bound and nothing is served on it yet.
     fn started<'a>(&'a self, _socket: &'a Path) -> BoxFuture<'a, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
+    /// The daemon serves nothing any more, and exits once this ends.
+    fn stopped(&self) -> BoxFuture<'_, ()> {
         Box::pin(std::future::ready(()))
     }
 
@@ -113,6 +137,13 @@ pub trait DaemonExtension: Send + Sync + 'static {
 
     /// Runs under the session's transcript lock, so it must not block.
     fn annotate(&self, _session_id: &str, _body: &mut EntryBody) {}
+
+    /// What it adds to a session's row, each value under a `_meta` key of its own beside
+    /// `sh.uniji/session`. Runs under the session list's lock, so it must not block;
+    /// [`Host::republish`] sends the row again once a value moves.
+    fn row_keys(&self, _session_id: &SessionId) -> Vec<(&'static str, Value)> {
+        Vec::new()
+    }
 
     /// `cut` is the first entry id the fork dropped.
     fn forked<'a>(
@@ -202,7 +233,7 @@ impl Peer {
     #[must_use]
     pub fn notify(&self, method: &str, params: Value) -> bool {
         self.notices
-            .send(Notice {
+            .send(Notice::Send {
                 envelope: Envelope::notification(method, params),
                 taken: None,
             })
@@ -213,11 +244,16 @@ impl Peer {
     /// never is. It waits for no room: a full queue ends the connection.
     pub async fn deliver(&self, method: &str, params: Value) -> bool {
         let (taken, queued) = oneshot::channel();
-        let sent = self.notices.send(Notice {
+        let sent = self.notices.send(Notice::Send {
             envelope: Envelope::notification(method, params),
             taken: Some(taken),
         });
         sent.is_ok() && queued.await.is_ok()
+    }
+
+    /// Ends the connection, dropping what is queued on it.
+    pub fn close(&self) {
+        let _ = self.notices.send(Notice::Close);
     }
 
     /// Resolves once the connection has ended.
@@ -488,6 +524,18 @@ impl Extensions {
         }
     }
 
+    pub(crate) fn joined(&self, peer: &Peer, initialize: &InitializeRequest) {
+        for extension in self.all() {
+            extension.joined(peer, initialize);
+        }
+    }
+
+    /// Has the linked extensions end what they started, all at once.
+    pub async fn stopped(&self) {
+        let ending = self.all().iter().map(|extension| extension.stopped());
+        futures::future::join_all(ending).await;
+    }
+
     pub(crate) fn capabilities(&self) -> impl Iterator<Item = (&'static str, Value)> + '_ {
         self.all().iter().map(|extension| extension.capability())
     }
@@ -578,6 +626,14 @@ impl Extensions {
     pub(crate) fn annotate(&self, session_id: &str, body: &mut EntryBody) {
         for extension in self.all() {
             extension.annotate(session_id, body);
+        }
+    }
+
+    pub(crate) fn add_row_keys(&self, row: &mut SessionInfo) {
+        for extension in self.all() {
+            for (key, value) in extension.row_keys(&row.id) {
+                row.set_extension(key, &value);
+            }
         }
     }
 
@@ -721,6 +777,12 @@ impl Host {
         self.state.sessions.lock().await.contains_key(session_id)
     }
 
+    /// Sends the session's row to every client again, for a value of
+    /// [`DaemonExtension::row_keys`] that moved. A session the daemon does not hold sends none.
+    pub async fn republish(&self, session_id: &SessionId) {
+        crate::session_view::publish_session_changed(&self.state, session_id).await;
+    }
+
     /// The id of the session's last transcript entry, or 0 when it has none or
     /// the session is unknown.
     pub async fn last_entry_id(&self, session_id: &SessionId) -> u64 {
@@ -859,6 +921,10 @@ pub mod stub {
     pub const REFUSED: &str = "stub/refused";
     /// The capability the stub advertises.
     pub const CAPABILITY: &str = "stub";
+    /// Answered once the row of the session its `sessionId` names was sent again.
+    pub const REPUBLISHED: &str = "stub/republished";
+    /// The key the stub adds to every row, holding the session's id.
+    pub const ROW_KEY: &str = "stub/row";
 
     /// A notification of the stub's, on no topic.
     #[must_use]
@@ -958,7 +1024,7 @@ pub mod stub {
             params: Value,
             host: Host,
         ) -> BoxFuture<'_, Result<Reply, RpcError>> {
-            let mut reply = Reply::from(json!({ "method": method, "params": params }));
+            let mut reply = Reply::from(json!({ "method": method, "params": &params }));
             if method == FOLLOWED {
                 reply
                     .follow_ups
@@ -968,6 +1034,13 @@ pub mod stub {
                 && let Some(peer) = host.peer()
             {
                 let _ = peer.notify(NOTIFIED, json!({}));
+            }
+            if method == REPUBLISHED {
+                return Box::pin(async move {
+                    let session_id = params["sessionId"].as_str().unwrap_or_default();
+                    host.republish(&session_id.to_string()).await;
+                    Ok(reply)
+                });
             }
             Box::pin(std::future::ready(Ok(reply)))
         }
@@ -994,6 +1067,10 @@ pub mod stub {
                 }),
                 release: Box::new(|| {}),
             }]
+        }
+
+        fn row_keys(&self, session_id: &SessionId) -> Vec<(&'static str, Value)> {
+            vec![(ROW_KEY, json!(session_id))]
         }
 
         fn annotate(&self, session_id: &str, body: &mut EntryBody) {

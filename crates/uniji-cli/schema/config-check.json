@@ -93,7 +93,7 @@
       "x-entry": "server"
     },
     "hooks": {
-      "description": "What runs at a point of a session's life, one `[[hooks]]` entry each, run in the order\nwritten. An entry sets `event` and a handler: `command` on `Stop`, `SessionStart`,\n`UserPromptSubmit`, `SessionTitle`, `PreArchive`, `PreToolUse` and `PostToolUse`;\n`side-chat` on the first four; `followup` or `skill` on the first two. `PostArchive`\nand `PostWorktreeCreate` take a `command` too, and `mcp-tool` goes wherever a `command`\ndoes. It may set `timeout` (seconds) and `on-failure` (`allow` or\n`deny`). `tool` narrows the two tool events, and `source` narrows `SessionStart`.",
+      "description": "What runs at a point of a session's life, one `[[hooks]]` entry each, run in the order\nwritten, or all at once on `PreArchive`. An entry sets `event` and a handler: `command` on `Stop`, `SessionStart`,\n`UserPromptSubmit`, `SessionTitle`, `PreArchive`, `PreToolUse` and `PostToolUse`;\n`side-chat` on the first four; `followup` or `skill` on the first two. `PostArchive`\nand `PostWorktreeCreate` take a `command` too, and `mcp-tool` goes wherever a `command`\ndoes. It may set `timeout` (seconds) and `on-failure` (`allow` or\n`deny`). `tool` narrows the two tool events, and `source` narrows `SessionStart`.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/Hook"
@@ -106,7 +106,8 @@
       "$ref": "#/$defs/AgentPlugins",
       "default": {
         "folder": null
-      }
+      },
+      "x-entry": "folder"
     },
     "unknownKeys": {
       "type": "array",
@@ -345,12 +346,12 @@
           "x-read-by": "daemon, client"
         },
         "address": {
-          "description": "Where it answers: `ws://` or `wss://` for `uniji`, anything `ssh` takes\nas a destination for `ssh` (a `Host` alias, `user@host` or\n`ssh://user@host:2222`), and the server's host for any other kind.",
+          "description": "Where it answers: `ws://` or `wss://` for `uniji`, anything `ssh` takes\nas a destination for `ssh` (a `Host` alias, `user@host` or\n`ssh://user@host:2222`), and the server's host for any other kind.\nRequired, except on a `vscode` server, which is looked up and takes none.",
           "type": "string",
           "x-read-by": "daemon, client"
         },
         "name": {
-          "description": "The name a client lists it under. Falls back to the id.",
+          "description": "The name a client lists it under. Falls back to `VS Code` for a `vscode` server, else to\nthe id.",
           "type": [
             "string",
             "null"
@@ -385,8 +386,7 @@
         }
       },
       "required": [
-        "kind",
-        "address"
+        "kind"
       ]
     },
     "ServerKind": {
@@ -863,7 +863,7 @@
       ]
     },
     "AgentPlugins": {
-      "description": "`[plugins]`: the Agent Plugins whose hooks Uniji runs.",
+      "description": "`[plugins]`: the Agent Plugins Uniji runs.",
       "type": "object",
       "properties": {
         "folder": {
@@ -881,6 +881,9 @@
           "x-kind": "absolute path or false",
           "x-default-text": "~/.agents/plugins"
         }
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/PluginTable"
       }
     },
     "PluginFolder": {
@@ -896,6 +899,21 @@
           ]
         }
       ]
+    },
+    "PluginTable": {
+      "description": "What a person sets for one plugin, under the name of its folder.",
+      "type": "object",
+      "properties": {
+        "settings": {
+          "description": "The settings the plugin offers in its `plugin.json`, by name. A value is what the plugin\nsays it is, or `{ secret = \"<name>\" }` for a sensitive one, which `uniji tool secret set\n<name>` keeps. A wrong one disables that plugin.",
+          "type": "object",
+          "additionalProperties": true,
+          "default": {},
+          "x-read-by": "daemon, uniji hook",
+          "x-kind": "table of values",
+          "x-default-text": "the plugin's own"
+        }
+      }
     },
     "AgentPluginFolder": {
       "description": "The folder of Agent Plugins, and the plugins in it that have hooks.",

@@ -9,6 +9,15 @@ which is their source; an entry here lists what changed in the Rust API.
 
 ## 0.1.2
 
+- `backend::AdvertisedBackend::away` says that a server is down because it is closed (**breaking**: a
+  literal names it).
+- `RpcError::signed_out` takes its `resource` as an `Option` (**breaking**): `None` for an agent
+  signed in where it runs.
+- `daemon::DiscoveredServer::address` is an `Option` (**breaking**): `None` for a kind that is
+  looked up.
+- `daemon::DaemonRequest::ConfigureSelf` sends `_sh.uniji/self/configure`, with
+  `ConfigureSelfRequest`, its `OptionChanges` and `ConfigureSelfResponse` (**breaking**: a match
+  on `DaemonRequest` names the variant).
 - `session::SessionMark::Parked` and `initialize::MarkKind::Parked` are renamed `SetAside`
   (**breaking**), written `set_aside`.
 - `credential::CleartextCredential` is `Clone`.

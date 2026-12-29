@@ -177,6 +177,34 @@ pub(crate) fn lay(rows: &[Row], pane: usize, marks: Marks) -> Vec<Laid> {
     laid
 }
 
+/// Markdown's blocks as a docked card draws them in a pane: prose led by `lead` blank cells.
+pub(crate) fn prose(blocks: &[Block], pane: usize, lead: usize) -> Vec<Vec<Run>> {
+    let widths = Widths {
+        pane,
+        column: column(pane),
+        marks: Marks::Plain,
+    };
+    widths.blocks(blocks, lead)
+}
+
+/// Whether [`prose`] cuts some line of `blocks` short at the pane's edge.
+pub(crate) fn clips(blocks: &[Block], pane: usize) -> bool {
+    let widths = Widths {
+        pane,
+        column: column(pane),
+        marks: Marks::Plain,
+    };
+    let long_code = blocks.iter().any(|block| match block {
+        Block::Code(code) => code.iter().any(|line| cells(line) > widths.wide()),
+        _ => false,
+    });
+    long_code
+        || widths
+            .blocks(blocks, 0)
+            .iter()
+            .any(|line| runs_cells(line) > pane)
+}
+
 /// Where a marked row's path sits on its first line, when it names a file.
 fn link_of(kind: &Kind, lines: &Lines, marks: Marks) -> Option<Link> {
     let Kind::Marked(row) = kind else {

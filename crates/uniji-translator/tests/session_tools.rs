@@ -40,3 +40,8 @@ fn a_hydra_server_s_agents_name_their_caller_through_the_extension() {
         ))
     );
 }
+
+#[test]
+fn an_orca_server_s_agents_get_no_session_tools_as_no_call_names_its_chat() {
+    assert_eq!(session_tools("orca"), None);
+}

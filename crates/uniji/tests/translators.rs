@@ -112,19 +112,22 @@ fn the_released_build_offers_every_kind_and_refuses_any_other() {
     let home = tempfile::tempdir().expect("a home");
     let (_, docs) = uniji(home.path(), &["config", "docs"]);
     assert!(
-        docs.contains("  kind  (uniji, ahp, paseo, hydra-acp, hermes, opencode, ssh, required, read by daemon, client)"),
+        docs.contains("  kind  (uniji, ahp, vscode, paseo, hydra-acp, hermes, opencode, orca, ssh, required, read by daemon, client)"),
         "{docs}"
     );
     assert!(docs.contains("[servers.<id>.hermes]\n"), "{docs}");
     let (_, help) = uniji(home.path(), &["server", "add", "--help"]);
     assert!(
-        help.contains("[possible values: uniji, ahp, paseo, hydra-acp, hermes, opencode, ssh]"),
+        help.contains(
+            "[possible values: uniji, ahp, vscode, paseo, hydra-acp, hermes, opencode, orca, ssh]"
+        ),
         "{help}"
     );
     let (_, reference) = uniji(home.path(), &["docs", "--all"]);
     assert!(
-        reference
-            .contains("(one of `uniji`, `ahp`, `paseo`, `hydra-acp`, `hermes`, `opencode`, `ssh`)"),
+        reference.contains(
+            "(one of `uniji`, `ahp`, `vscode`, `paseo`, `hydra-acp`, `hermes`, `opencode`, `orca`, `ssh`)"
+        ),
         "{reference}"
     );
     let schemas: Vec<serde_json::Value> = reference
@@ -141,8 +144,11 @@ fn the_released_build_offers_every_kind_and_refuses_any_other() {
     for schema in &schemas {
         let kind = &schema["$defs"]["ServerKind"];
         assert!(
-            kind["description"].as_str().is_some_and(|text| text
-                .contains("connects to uniji, ahp, paseo, hydra-acp, hermes, opencode and ssh;")),
+            kind["description"]
+                .as_str()
+                .is_some_and(|text| text.contains(
+                    "connects to uniji, ahp, vscode, paseo, hydra-acp, hermes, opencode, orca and ssh;"
+                )),
             "{schema}"
         );
         assert!(
@@ -164,7 +170,7 @@ fn the_released_build_offers_every_kind_and_refuses_any_other() {
         assert!(!succeeded, "{printed}");
         assert!(
             printed.contains(&format!(
-                "this uniji connects to uniji, ahp, paseo, hydra-acp, hermes, opencode and ssh servers only, not {kind}"
+                "this uniji connects to uniji, ahp, vscode, paseo, hydra-acp, hermes, opencode, orca and ssh servers only, not {kind}"
             )),
             "{printed}"
         );

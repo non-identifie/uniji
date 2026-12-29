@@ -157,3 +157,34 @@ async fn an_extension_notifies_the_connection_that_asked_and_no_other() {
         "got {before_the_reply:?}"
     );
 }
+
+#[tokio::test]
+async fn an_extensions_key_is_on_every_row_and_sent_again_when_it_says_so() {
+    let (state, _stub) = stub_linked();
+    let session_id = mint(&state).await;
+    let mut client = Wire::open(&state).await;
+
+    client
+        .send(json!({"jsonrpc": "2.0", "id": 2, "method": method::LIST_SESSIONS}))
+        .await;
+    let frames = client
+        .read_until("the list", |frames| answers(frames, 2).is_some())
+        .await;
+    let listed = &frames[answers(&frames, 2).expect("answered")]["result"]["sessions"][0];
+    assert_eq!(listed["_meta"][stub::ROW_KEY], json!(session_id));
+
+    client
+        .send(
+            json!({"jsonrpc": "2.0", "id": 3, "method": stub::REPUBLISHED,
+            "params": {"sessionId": session_id}}),
+        )
+        .await;
+    let is_row = |frame: &Value| frame["method"] == notification::SESSION_CHANGED;
+    let frames = client
+        .read_until("the row", |frames| frames.iter().any(is_row))
+        .await;
+    let row = frames.iter().find(|frame| is_row(frame)).expect("sent");
+    let meta = &row["params"]["session"]["_meta"];
+    assert_eq!(meta[stub::ROW_KEY], json!(session_id));
+    assert!(meta["sh.uniji/session"].is_object(), "{meta}");
+}

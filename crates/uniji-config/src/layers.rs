@@ -355,11 +355,26 @@ impl Layered {
                 let schema = key_for(&keys, key)?;
                 (!is_default(schema, value)).then(|| Changed {
                     key: key.clone(),
-                    value: value.clone(),
+                    value: shown(key, value),
                     origin: *origin,
                 })
             })
             .collect()
+    }
+}
+
+/// `value`, without what a plugin's settings hold: a secret may be among them.
+fn shown(key: &Key, value: &toml::Value) -> toml::Value {
+    let hidden = || toml::Value::from("(not shown)");
+    match (key.0.as_slice(), value) {
+        ([table, _, settings], toml::Value::Table(set))
+            if table == "plugins" && settings == "settings" =>
+        {
+            let names = set.keys().map(|name| (name.clone(), hidden()));
+            toml::Value::Table(names.collect())
+        }
+        ([table, _, settings], _) if table == "plugins" && settings == "settings" => hidden(),
+        _ => value.clone(),
     }
 }
 

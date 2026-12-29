@@ -15,6 +15,7 @@ Each guard below names the source that implements it and the test that proves it
 | A local process of the same user | The Unix socket | A full operator |
 | A paired device | The WebSocket listener, with its device token | A full operator |
 | A peer that has not paired | The WebSocket listener or the tunnel, without a device token | `POST /pair` |
+| An approved plugin | The Unix socket, with a token of its own, and whatever its own code reaches | A full operator; see [Plugins](#plugins) |
 | An agent | Its adapter's stdio, its session's MCP token, and whatever its own tools reach | Its session's tools; see [Agents](#agents) |
 | Another account on the machine | The filesystem | Nothing |
 | A link or QR code maker | A person who opens it | Nothing it does not show first |
@@ -192,16 +193,54 @@ the push service relays it without reading it (`a_wrong_key_or_a_flipped_byte_re
 The daemon reads only the response's status and follows no redirect
 (`an_endless_response_body_is_not_read`). See [push](./protocol/push.md).
 
+## Plugins
+
+**Plugins are experimental.** Nothing about them is promised between versions
+([the plugin protocol](./plugin-protocol.md)).
+
+A plugin is a folder in `~/.agents/plugins`. Part of it may be for Uniji alone: a process the daemon
+keeps running, and hooks on the daemon's own events. That part runs only once the person approves it,
+with `uniji plugin approve <folder>`, which shows each command and where its program was found.
+
+**Nothing sandboxes a plugin, before or after.** What approving one grants:
+
+- **It runs as you.** Its process and its hooks read and write your files, use your network, and get the
+  daemon's environment. Its process starts with the daemon, stays, and is started again when it fails.
+- **It reaches every session**: it connects to the daemon as `trusted`, reads them, sends messages to
+  them, starts new ones and answers their permission requests. Its hooks can refuse a tool call,
+  or let one go on without asking you.
+- **It is given its settings**, the secrets you set for it included.
+
+`trusted` withholds closing, archiving and deleting a session. That limits a mistake and stops no
+plugin that means harm, since a process of yours can connect as a `client`
+([Principals](#principals)). **Approve only what you would run as yourself.**
+
+| Property | Guard | Test |
+| --- | --- | --- |
+| Nothing of that part runs before the approval, or once it is taken back | `crates/uniji-daemon/src/agent_plugins/approvals.rs`, `crates/uniji-plugins/src/host.rs` | `nothing_of_a_part_runs_before_it_is_approved_or_once_revoked`, `a_process_waits_for_its_approval_and_starts_once_it_has_it`, `a_revoked_approval_ends_the_process` |
+| A changed command asks again, and does not run meanwhile | `approvals.rs`, `host.rs` | `a_changed_component_asks_again_and_the_others_keep_running`, `a_changed_command_ends_the_process_and_asks_again` |
+| Approvals are kept `0600`, one file for each daemon | `approvals.rs` | `approvals_are_the_owners_alone` |
+| A token is minted for each start, ends with the process, and holds its connection to `trusted` | `crates/uniji-plugins/src/lib.rs` | `a_token_this_daemon_never_handed_out_is_refused`, `a_plugin_holding_its_token_cannot_initialize_as_client` |
+
+**The approval is about the command, not the program.** An update that replaces the program under the same
+command runs unasked: what can replace it can already run code as you. `uniji plugin approve --yes` asks
+nothing, so any process of yours, an agent included, can approve a plugin. `uniji plugin list` shows what is
+approved and what runs, and `uniji plugin revoke <folder>` stops it within five seconds.
+
+A plugin's `hooks.json` is another part, written for any agent, and **runs with no approval**: see
+[Not defended against](#not-defended-against).
+
 ## Extensions
 
 The daemon has a private, in-process seam for code linked into it at build time. The
-released build links none. A method an extension owns is admitted by that extension's own
-rule, not by the profile table.
+released build links one extension, the [plugin surface](#plugins). A method an extension owns is
+admitted by that extension's own rule, not by the profile table.
 
 ## Not defended against
 
 - A paired device, or a process of the same user, acting against the user: both are
   operators.
+- A plugin the person approved.
 - An agent acting through its own tools, beyond what its own permission mode stops.
 - A repository's git hooks and configuration.
 - A tool call an agent makes without asking its hooks. One agent Uniji installs its hooks in drops

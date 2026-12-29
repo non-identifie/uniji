@@ -807,11 +807,11 @@ fn indented(said: &[String], ink: Ink, colour: Scheme) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn reads_it_whole() -> String {
+pub(crate) fn reads_it_whole() -> String {
     format!("{} reads it whole", keymap::named(Action::Pager))
 }
 
-fn more_follows(lines: usize) -> String {
+pub(crate) fn more_follows(lines: usize) -> String {
     let lines = match lines {
         1 => "1 more line".to_string(),
         many => format!("{many} more lines"),

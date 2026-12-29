@@ -1,0 +1,61 @@
+[package]
+autotests = false
+name = "uniji-github"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Experimental: the GitHub plugin of Uniji, which wakes a session when its pull request needs work"
+repository = "https://github.com/non-identifie/uniji"
+readme = false
+keywords = ["uniji", "github", "agent", "plugin", "pull-request"]
+categories = ["command-line-utilities", "development-tools"]
+include = ["src/**/*.rs", "plugin/**/*.md", "tests/**/*.rs", "tests/*.sh", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[lib]
+name = "uniji_github"
+path = "src/lib.rs"
+
+[[bin]]
+name = "uniji-github"
+path = "src/main.rs"
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[dependencies]
+uniji-cli = { workspace = true }
+uniji-client = { workspace = true }
+uniji-config = { workspace = true }
+uniji-daemon = { workspace = true }
+uniji-plugins = { workspace = true }
+uniji-protocol = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+percent-encoding = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+uniji-daemon = { workspace = true, features = ["testing"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+cargo_common_metadata = "warn"
+exhaustive_enums = "warn"
+unwrap_used = "warn"
+expect_used = "warn"

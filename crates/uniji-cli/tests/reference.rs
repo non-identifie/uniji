@@ -4,15 +4,14 @@ use crate::common;
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 
 use uniji_cli::reference::{RECIPES, Step};
 use uniji_cli::session::{self, StartRequest, Which};
 use uniji_cli::{SessionContext, run_session_argv};
-use uniji_daemon::proxy::TraceLog;
-use uniji_daemon::testing::{fixture_git, stub_runner};
+use uniji_daemon::testing::{config_options_stub_runner_declaring, fixture_git};
 use uniji_protocol::session::SessionInfo;
+
+const RECIPE_MODELS: [(&str, &str); 2] = [("sonnet", "Sonnet"), ("opus", "Opus")];
 
 /// Splits a recipe's command line as a shell would, after putting in its variables.
 /// Recipes quote only with double quotes and escape nothing.
@@ -110,7 +109,7 @@ fn repository(at: &Path) {
 
 #[tokio::test]
 async fn every_recipe_runs_as_written() {
-    let runner = stub_runner("stub", None, TraceLog::new(), Arc::new(AtomicUsize::new(0)));
+    let runner = config_options_stub_runner_declaring("stub", &RECIPE_MODELS);
     let daemon = common::start_daemon_keeping(vec![("default".to_string(), runner)]).await;
     let tmp = tempfile::tempdir().expect("temp dir");
     let repo = tmp.path().join("project");

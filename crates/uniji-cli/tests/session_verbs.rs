@@ -12,12 +12,13 @@ use uniji_cli::session::{self, Filters, StartRequest, Until, Which};
 use uniji_daemon::proxy::TraceLog;
 use uniji_daemon::state::TurnControl;
 use uniji_daemon::testing::{
-    CancelLog, ConfigOptionsStub, ForkLog, Gate, LifecycleLog, PermissionLog, PromptLog,
+    Altered, CancelLog, ConfigOptionsStub, ForkLog, Gate, LifecycleLog, PermissionLog, PromptLog,
     SteerAnswer, SteerLog, UNPROMPTED_CHUNK, Wake, asking_stub_runner, cancellable_stub_runner,
     config_options_stub_runner, cut_reader_packages, fixture_git, forking_stub_runner,
-    lifecycle_stub_runner, prompt_stub_runner, session_options_stub_runner, steering_stub_runner,
-    stoppable_runner, stub_runner, waking_stub_runner, writing_main,
+    lifecycle_stub_runner, prompt_stub_runner, relay_daemons_altered, session_options_stub_runner,
+    steering_stub_runner, stoppable_runner, stub_runner, waking_stub_runner, writing_main,
 };
+use uniji_protocol::daemon::OptionChanges;
 use uniji_protocol::entry::{self, EntryBody};
 use uniji_protocol::session::{SessionInfo, SettingValue};
 
@@ -781,6 +782,151 @@ async fn an_archive_a_hook_holds_says_the_session_is_not_archived_yet() {
     let said = String::from_utf8(said).expect("utf-8");
     assert!(said.starts_with("not archived yet: "), "{said}");
     assert_ne!(row_of(&daemon, &id).await.archived, Some(true));
+}
+
+fn settings(row: &SessionInfo) -> Vec<(String, SettingValue)> {
+    row.uniji
+        .settings
+        .iter()
+        .flatten()
+        .map(|reading| (reading.config_id.to_string(), reading.value.clone()))
+        .collect()
+}
+
+fn setting(row: &SessionInfo, id: &str) -> SettingValue {
+    settings(row)
+        .into_iter()
+        .find_map(|(config_id, value)| (config_id == id).then_some(value))
+        .unwrap_or_else(|| panic!("no {id} in {:?}", settings(row)))
+}
+
+fn named(value: &str) -> SettingValue {
+    SettingValue::Label(value.to_string())
+}
+
+async fn set(daemon: &TestDaemon, id: &str, changes: OptionChanges) -> anyhow::Result<()> {
+    let which = Which::Id(id.to_string());
+    session::set(&daemon.instance.socket(), &which, &outside, &changes).await
+}
+
+#[tokio::test]
+async fn set_changes_a_running_session_s_options_and_show_reports_them() {
+    let gate = Gate::closed();
+    let stub = ConfigOptionsStub::new()
+        .declaring_a_mode()
+        .holding_turns(gate.clone());
+    let daemon = common::start_daemon(session_options_stub_runner("conf", stub)).await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let id = start_in(&daemon, dir.path(), Some("take a while")).await;
+    until_running(&daemon, &id).await;
+
+    let changes = OptionChanges {
+        model: Some("Large".to_string()),
+        effort: Some("low".to_string()),
+        mode: Some("read-only".to_string()),
+        options: [("fast".to_string(), "true".into())].into(),
+    };
+    set(&daemon, &id, changes).await.expect("changed");
+
+    assert!(running(&daemon, &id).await, "the turn still runs");
+    let row = row_of(&daemon, &id).await;
+    assert_eq!(setting(&row, "model"), named("Large"));
+    assert_eq!(setting(&row, "effort"), named("Low"));
+    assert_eq!(setting(&row, "mode"), named("Read-only"));
+    assert_eq!(setting(&row, "fast"), SettingValue::Toggle(true));
+
+    let own = inside(&row);
+    let changes = OptionChanges {
+        model: Some("standard".to_string()),
+        ..OptionChanges::default()
+    };
+    session::set(&daemon.instance.socket(), &Which::Calling, &own, &changes)
+        .await
+        .expect("the session it runs inside");
+    let row = row_of(&daemon, &id).await;
+    assert_eq!(setting(&row, "model"), named("Standard"));
+    gate.open();
+}
+
+#[tokio::test]
+async fn set_refuses_what_the_session_does_not_offer_and_changes_nothing() {
+    let daemon = common::start_daemon(mode_declaring_stub()).await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let id = start_in(&daemon, dir.path(), None).await;
+    let before = settings(&row_of(&daemon, &id).await);
+    let low = || OptionChanges {
+        effort: Some("low".to_string()),
+        ..OptionChanges::default()
+    };
+
+    for (changes, said) in [
+        (
+            OptionChanges {
+                mode: Some("read-olny".to_string()),
+                ..low()
+            },
+            "mode: the agent offers no read-olny, only default, read-only",
+        ),
+        (
+            OptionChanges {
+                options: [("ultra".to_string(), "true".into())].into(),
+                ..low()
+            },
+            "ultra: the session has no such option, only model, effort, fast, mode, style",
+        ),
+    ] {
+        let refused = set(&daemon, &id, changes).await.expect_err("refused");
+        assert_eq!(code_of(&refused), 2);
+        assert!(format!("{refused:#}").contains(said), "{refused:#}");
+    }
+
+    assert_eq!(settings(&row_of(&daemon, &id).await), before);
+}
+
+#[tokio::test]
+async fn set_starts_the_agent_of_a_session_whose_agent_is_not_running() {
+    let daemon = common::start_daemon(mode_declaring_stub()).await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let id = start_in(&daemon, dir.path(), None).await;
+    session::close(&daemon.instance.socket(), &id)
+        .await
+        .expect("closed");
+
+    let changes = OptionChanges {
+        model: Some("large".to_string()),
+        ..OptionChanges::default()
+    };
+    set(&daemon, &id, changes).await.expect("changed");
+
+    let row = row_of(&daemon, &id).await;
+    assert!(row.status().is_bound());
+    assert_eq!(setting(&row, "model"), named("Large"));
+}
+
+#[tokio::test]
+async fn set_reports_a_value_a_person_has_to_confirm_and_confirms_nothing() {
+    let remote = common::start_daemon(mode_declaring_stub()).await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let id = start_in(&remote, dir.path(), None).await;
+    let hub = common::start_daemon(plain(None)).await;
+    relay_daemons_altered(
+        &hub.state,
+        &[("remote", None, Arc::clone(&remote.state))],
+        &dir.path().join("tokens.json"),
+        Altered::SetsUnconfirmed,
+    );
+
+    let changes = OptionChanges {
+        model: Some("large".to_string()),
+        ..OptionChanges::default()
+    };
+    let refused = set(&hub, &id, changes).await.expect_err("held");
+
+    assert_eq!(code_of(&refused), 6);
+    let said = format!("{refused:#}");
+    assert!(said.contains("only once a person confirms it"), "{said}");
+    let row = row_of(&remote, &id).await;
+    assert_eq!(setting(&row, "model"), named("Standard"));
 }
 
 #[tokio::test]

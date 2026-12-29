@@ -299,10 +299,14 @@ pub fn add(request: AddRequest, context: &AddContext<'_>, out: &mut impl Write) 
     );
     plan(&config, &id, &draft)?.apply(&source, &id, &draft, path)?;
     if !draft.kind.needs_credential() {
-        let said = probed(&draft, context)?;
+        let said = if draft.kind == BackendKind::SSH {
+            Some(probed(&draft, context)?)
+        } else {
+            relayed.then(|| "relayed by the daemon once it restarts".to_string())
+        };
         let _lock = lock(path)?;
         let added = prepare(&id, &draft, path)?.write(path)?;
-        return added_line(out, added, &id, &draft, Some(said));
+        return added_line(out, added, &id, &draft, said);
     }
     if relayed {
         return add_relayed(&id, &draft, declared.is_some(), registered, context, out);
@@ -402,14 +406,12 @@ fn added_line(
     draft: &Draft,
     said: Option<String>,
 ) -> Result<()> {
-    writeln!(
-        out,
-        "{} {} ({}, {})",
-        if added { "added" } else { "kept" },
-        id,
-        draft.kind,
-        draft.address
-    )?;
+    let verb = if added { "added" } else { "kept" };
+    if draft.kind.needs_address() {
+        writeln!(out, "{verb} {id} ({}, {})", draft.kind, draft.address)?;
+    } else {
+        writeln!(out, "{verb} {id} ({})", draft.kind)?;
+    }
     if let Some(said) = said {
         writeln!(out, "{said}")?;
     }
@@ -453,10 +455,14 @@ fn plan(config: &UserConfig, id: &str, draft: &Draft) -> Result<Edit> {
         return Ok(Edit::Insert);
     };
     if declared.kind != draft.kind || declared.address != draft.address {
+        let at = if declared.kind.needs_address() {
+            format!(" at {}", declared.address)
+        } else {
+            String::new()
+        };
         bail!(
-            "servers.{id} already declares a {} server at {}: pass --id to add this one under another id, or `uniji server remove {id}` first",
+            "servers.{id} already declares a {} server{at}: pass --id to add this one under another id, or `uniji server remove {id}` first",
             declared.kind,
-            declared.address,
         );
     }
     if draft.command.is_some() && declared.ssh_command() != draft.command.as_deref() {
@@ -533,6 +539,12 @@ fn draft<'a>(
     path: &Path,
     context: &AddContext<'a>,
 ) -> Result<(String, Draft, &'a ServerKind)> {
+    let given = request.source.as_deref().or(request.address.as_deref());
+    if let Some(paired) = given.and_then(crate::translated::pairing_link_kind)
+        && request.kind.as_ref().map(BackendKind::as_str) != Some(paired)
+    {
+        bail!("that is an {paired} pairing link: pass it as --kind {paired} --address <link>");
+    }
     let link = request.source.as_deref().and_then(link::read).transpose()?;
     let (id, mut draft) = match (link, request.source) {
         (Some(link), _) => (request.id, from_link(link)),
@@ -554,10 +566,20 @@ fn draft<'a>(
             (Some(id), from_declared(backend))
         }
         (None, None) => {
-            let (Some(kind), Some(address)) = (request.kind, request.address) else {
+            let Some(kind) = request.kind else {
                 bail!(
                     "name a uniji://server/add link, a declared server's id, or --kind and --address"
                 );
+            };
+            let address = match request.address {
+                Some(_) if !kind.needs_address() => {
+                    bail!("a {kind} server is looked up on this machine: leave out --address")
+                }
+                None if kind.needs_address() => {
+                    crate::kinds::registered(&kind, context.kinds)?;
+                    bail!("a {kind} server needs --address: where it answers")
+                }
+                address => address.unwrap_or_default(),
             };
             (request.id, blank(kind, address))
         }
@@ -676,6 +698,8 @@ fn secret(
         return Ok((Credential::default(), None, false));
     };
     let credential = login(&Asking {
+        address: &draft.address,
+        translator: context.translator,
         username: draft.username.as_deref(),
         held: &held,
         fields: &draft.fields,
@@ -725,7 +749,7 @@ struct Listed<'a> {
     id: &'a str,
     kind: &'a BackendKind,
     name: &'a str,
-    address: &'a str,
+    address: Option<&'a str>,
     off: bool,
     relay: bool,
     credential: bool,
@@ -756,7 +780,7 @@ pub fn list(
             id,
             kind: &backend.kind,
             name: backend.name_or(id),
-            address: &backend.address,
+            address: Some(backend.address.as_str()).filter(|address| !address.is_empty()),
             off: backend.off,
             relay: backend.relays(),
             credential: if backend.relays() { &relayed } else { &held }.contains_key(id),
@@ -771,7 +795,7 @@ pub fn list(
                         id: row.id.to_string(),
                         kind: row.kind.clone(),
                         name: row.name.to_string(),
-                        address: row.address.to_string(),
+                        address: row.address.map(str::to_string),
                         off: row.off,
                         relay: row.relay,
                         credential: row.credential,
@@ -791,7 +815,7 @@ pub fn list(
     let id = width("ID", &|row| row.id.chars().count());
     let kind = width("KIND", &|row| row.kind.as_str().len());
     let name = width("NAME", &|row| row.name.chars().count());
-    let address = width("ADDRESS", &|row| row.address.chars().count());
+    let address = width("ADDRESS", &|row| row.address.unwrap_or("-").chars().count());
     writeln!(
         out,
         "{:<id$}  {:<kind$}  {:<name$}  {:<address$}  {:<3}  {:<5}  CREDENTIAL",
@@ -805,7 +829,7 @@ pub fn list(
             row.id,
             row.kind.as_str(),
             row.name,
-            row.address,
+            row.address.unwrap_or("-"),
             yes(row.off),
             yes(row.relay),
             yes(row.credential)

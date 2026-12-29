@@ -215,29 +215,142 @@ async fn on_failure_allow_lets_a_failing_guard_through() {
     assert!(archived(&daemon.state, &session_id).await);
 }
 
-#[tokio::test]
-async fn the_first_answer_other_than_allow_stops_the_guards() {
-    let dir = tempfile::tempdir().unwrap();
-    let ran = dir.path().join("ran");
-    let daemon = daemon(vec![
-        guard("echo no >&2; exit 2"),
-        guard(&format!(
-            "touch {}",
-            shell_words::quote(ran.to_str().unwrap())
-        )),
-    ]);
-    let (session_id, _token) = started(&daemon.state).await;
+const ASKS_PR: &str = r#"echo '{"decision":"continue","reason":"Check the PR."}'"#;
+const ASKS_SPARKS: &str = r#"echo '{"decision":"continue","reason":"Check the sparks."}'"#;
+const HOLDS_PR: &str = "echo 'PR 214 waits' >&2; exit 2";
+const HOLDS_SPARKS: &str = r#"echo '{"decision":"deny","reason":"two sparks wait"}'"#;
 
-    swipe(&daemon.state, &session_id, false)
+/// How a refusal names the hook that runs `script`.
+fn named(script: &str) -> String {
+    guard(script).command.unwrap()
+}
+
+async fn held_by(scripts: &[&str]) -> (String, Option<String>) {
+    let daemon = daemon(scripts.iter().map(|script| guard(script)).collect());
+    let (session_id, _token) = started(&daemon.state).await;
+    let refused = swipe(&daemon.state, &session_id, false)
         .await
         .expect_err("held");
-
-    assert!(!ran.exists(), "a guard after the refusal still ran");
+    assert!(!archived(&daemon.state, &session_id).await);
+    assert!(daemon.prompts.prompts().is_empty(), "a turn was spent");
+    held(&refused)
 }
 
 #[tokio::test]
-async fn force_skips_the_guard() {
-    let daemon = daemon(vec![guard("echo no >&2; exit 2")]);
+async fn two_refusals_are_both_told_with_their_hooks() {
+    let (detail, hook) = held_by(&[HOLDS_PR, "true", HOLDS_SPARKS]).await;
+
+    assert_eq!(
+        detail,
+        format!(
+            "`{}`: PR 214 waits\n\n`{}`: two sparks wait",
+            named(HOLDS_PR),
+            named(HOLDS_SPARKS)
+        )
+    );
+    assert_eq!(hook, Some(named(HOLDS_PR)));
+}
+
+#[tokio::test]
+async fn a_refusal_carries_what_the_other_guards_asked_to_check() {
+    let pr = format!("`{}`: Check the PR.", named(ASKS_PR));
+    let sparks = format!("`{}`: two sparks wait", named(HOLDS_SPARKS));
+
+    let (asked_first, hook) = held_by(&[ASKS_PR, HOLDS_SPARKS]).await;
+    assert_eq!(asked_first, format!("{pr}\n\n{sparks}"));
+    assert_eq!(hook, Some(named(HOLDS_SPARKS)), "the one that refused");
+
+    let (refused_first, hook) = held_by(&[HOLDS_SPARKS, ASKS_PR]).await;
+    assert_eq!(refused_first, format!("{sparks}\n\n{pr}"));
+    assert_eq!(hook, Some(named(HOLDS_SPARKS)));
+}
+
+#[tokio::test]
+async fn a_failing_guard_beside_a_check_holds_the_archive_with_both() {
+    let (detail, hook) = held_by(&["exit 1", ASKS_PR]).await;
+
+    let (failure, check) = detail.split_once("\n\n").expect("two objections");
+    assert!(
+        failure.starts_with(&format!("`{}` ", named("exit 1")))
+            && failure.contains("exited with 1"),
+        "{failure}"
+    );
+    assert_eq!(check, format!("`{}`: Check the PR.", named(ASKS_PR)));
+    assert_eq!(hook, Some(named("exit 1")));
+}
+
+#[tokio::test]
+async fn a_failure_let_through_beside_a_check_leaves_the_check_alone() {
+    let mut failing = guard("exit 1");
+    failing.on_failure = Some(OnFailure::Allow);
+    let daemon = daemon(vec![failing, guard(ASKS_PR)]);
+    let (_session_id, token) = started(&daemon.state).await;
+
+    let answered = tool(&daemon.state, &token, None, None, false)
+        .await
+        .expect("answered");
+
+    assert_eq!(answered.prompt.as_deref(), Some("Check the PR."));
+}
+
+#[tokio::test]
+async fn two_checks_reach_the_agent_as_one_message_in_the_hooks_order() {
+    let slow = format!("sleep 0.3; {ASKS_PR}");
+    let daemon = daemon(vec![guard(&slow), guard("true"), guard(ASKS_SPARKS)]);
+    let (session_id, _token) = started(&daemon.state).await;
+    let (_caller, token) = started(&daemon.state).await;
+    let both = "Check the PR.\n\nCheck the sparks.";
+
+    let called = tool(&daemon.state, &token, None, None, false)
+        .await
+        .expect("answered");
+    swipe(&daemon.state, &session_id, false)
+        .await
+        .expect("answered");
+    until_prompted(&daemon.prompts).await;
+
+    assert_eq!(called.outcome, ArchiveSelfOutcome::Checking);
+    assert_eq!(called.prompt.as_deref(), Some(both));
+    let prompts = daemon.prompts.prompts();
+    assert_eq!(prompts.len(), 1, "one turn for both");
+    let sent = text(&prompts[0][0]);
+    assert_eq!(sent.matches(both).count(), 1, "{sent}");
+    assert_eq!(sent.matches("Check the").count(), 2, "{sent}");
+}
+
+#[tokio::test]
+async fn slow_guards_hold_a_swipe_for_the_slowest_and_each_is_told() {
+    let hung = |name: &str| {
+        let mut hung = guard(&format!("sleep 60 # {name}"));
+        hung.timeout = Some(2);
+        hung
+    };
+    let daemon = daemon(vec![hung("one"), hung("two"), hung("three")]);
+    let (session_id, _token) = started(&daemon.state).await;
+
+    let sum = Duration::from_secs(6);
+    let refused = tokio::time::timeout(sum, swipe(&daemon.state, &session_id, false))
+        .await
+        .expect("the guards were waited for one after another")
+        .expect_err("held");
+
+    let (detail, _hook) = held(&refused);
+    let told: Vec<&str> = detail.split("\n\n").collect();
+    assert_eq!(told.len(), 3, "{detail}");
+    for (objection, name) in told.iter().zip(["one", "two", "three"]) {
+        assert!(
+            objection.contains(&format!("# {name}")) && objection.contains("did not finish"),
+            "{objection}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn force_skips_every_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran");
+    let marking = format!("touch {}", shell_words::quote(ran.to_str().unwrap()));
+    let daemon = daemon(vec![guard("echo no >&2; exit 2"), guard(&marking)]);
     let (_caller, token) = started(&daemon.state).await;
     let (session_id, _) = started(&daemon.state).await;
     let (other, _) = started(&daemon.state).await;
@@ -252,6 +365,7 @@ async fn force_skips_the_guard() {
     assert!(archived(&daemon.state, &session_id).await);
     assert_eq!(answered.outcome, ArchiveSelfOutcome::Archived);
     assert!(archived(&daemon.state, &other).await);
+    assert!(!ran.exists(), "a guard still ran");
 }
 
 #[tokio::test]

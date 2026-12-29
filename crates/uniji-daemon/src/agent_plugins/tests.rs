@@ -4,6 +4,8 @@ use serde_json::json;
 
 use super::*;
 
+mod part;
+
 struct Folder(tempfile::TempDir);
 
 impl Folder {
@@ -63,12 +65,14 @@ fn every_child_with_a_manifest_and_hooks_is_read_and_the_rest_passed_over() {
     );
     folder.write("marketplace.json", "{}");
     folder.write("data/a/state.json", "{}");
-    folder.write("skills-only/plugin.json", "not read");
+    folder.write("skills-only/plugin.json", &manifest().to_string());
     folder.write("group/nested/plugin.json", &manifest().to_string());
     folder.write("group/nested/hooks.json", "{}");
 
     let found = folder.read();
     assert_eq!(directories(&found), ["a", "b"]);
+    let installed = found.installed.iter().map(|plugin| &*plugin.directory);
+    assert_eq!(installed.collect::<Vec<_>>(), ["a", "b", "skills-only"]);
     assert_eq!(found.problems, []);
     let root = std::fs::canonicalize(folder.path("a")).expect("resolves");
     assert_eq!(found.plugins[0].root, root);
@@ -90,7 +94,8 @@ fn a_folder_that_is_not_there_is_said_only_when_a_person_named_it() {
     assert_eq!(AgentPlugins::default().read().plugins, []);
     let mut table = uniji_config::AgentPlugins::default();
     table.folder = Some(uniji_config::PluginFolder::Off);
-    let off = AgentPlugins::configured(&table);
+    let instance = uniji_config::Instance::at(folder.path("daemon"));
+    let off = AgentPlugins::configured(&table, &instance, Version::new(0, 3, 0));
     assert_eq!(off.folder(), None);
 }
 

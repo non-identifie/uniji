@@ -263,8 +263,9 @@ impl Shell {
             self.to_page = Some(block);
             return;
         }
-        if let Some(asked) = self.cut_ask(self.window_area()) {
-            self.to_page = Some(asked);
+        let window = self.window_area();
+        if let Some(docked) = self.cut_ask(window).or_else(|| self.cut_request(window)) {
+            self.to_page = Some(docked);
             return;
         }
         let rows = self.rows(Level::Full);

@@ -1,0 +1,59 @@
+[package]
+autotests = false
+name = "uniji-plugins"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Experimental: the plugin surface of the Uniji daemon"
+repository = "https://github.com/non-identifie/uniji"
+readme = false
+keywords = ["acp", "agent", "plugins", "hooks", "daemon"]
+categories = ["development-tools"]
+include = ["src/**/*.rs", "tests/**/*.rs", "schema/*.json", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[lib]
+name = "uniji_plugins"
+path = "src/lib.rs"
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[dependencies]
+uniji-config = { workspace = true }
+uniji-daemon = { workspace = true }
+uniji-protocol = { workspace = true }
+anyhow = { workspace = true }
+futures = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rustix = { workspace = true, features = ["process"] }
+tokio = { workspace = true, features = ["fs", "process", "rt", "sync", "macros", "time"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+uniji-hermes = { workspace = true }
+uniji-daemon = { workspace = true, features = ["testing"] }
+proptest = { workspace = true }
+semver = { workspace = true }
+shell-words = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "test-util", "time"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+cargo_common_metadata = "warn"
+exhaustive_enums = "warn"
+unwrap_used = "warn"
+expect_used = "warn"

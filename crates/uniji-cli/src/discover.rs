@@ -1,7 +1,7 @@
 //! `uniji server discover`: the servers already running on this machine, each told from a
 //! stranger by the process holding its port and by what the port answers, and the offer to
 //! declare the ones not yet declared. Each kind says how it is recognised, on
-//! [`ServerKind::recognise`].
+//! [`ServerKind::recognise`], or whether it is here at all, on [`ServerKind::present`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead as _, IsTerminal as _, Read as _, Write};
@@ -223,17 +223,13 @@ fn by_pid(table: &str) -> BTreeMap<u32, String> {
         .collect()
 }
 
-/// A server found running on this machine.
+/// A server found on this machine.
 #[derive(Debug, Clone)]
 pub struct Found {
-    /// The kind it answered as.
+    /// Its kind.
     pub kind: ServerKind,
-    /// How that kind is recognised, and so what adding it asks for.
-    pub recognise: Recognise,
-    /// What `[servers.<id>] address` would read.
-    pub address: String,
-    /// The TCP port it listens on, the usual one or not.
-    pub port: u16,
+    /// Where it listens; `None` for a kind that is looked up instead.
+    pub listens: Option<Listens>,
     /// What it says it runs, when it says.
     pub version: Option<String>,
     /// The id of the server declared at this machine on that port, when one is.
@@ -242,8 +238,42 @@ pub struct Found {
     pub credential_file: Option<PathBuf>,
 }
 
+/// Where a found server listens.
+#[derive(Debug, Clone)]
+pub struct Listens {
+    /// What `[servers.<id>] address` would read.
+    pub address: String,
+    /// The TCP port, the usual one or not.
+    pub port: u16,
+    /// How its kind is recognised, and so what adding it asks for.
+    pub recognise: Recognise,
+}
+
+impl Found {
+    /// What `[servers.<id>] address` would read; `None` for a kind that takes none.
+    #[must_use]
+    pub fn address(&self) -> Option<&str> {
+        self.listens
+            .as_ref()
+            .map(|listens| listens.address.as_str())
+    }
+
+    fn port(&self) -> Option<u16> {
+        self.listens.as_ref().map(|listens| listens.port)
+    }
+
+    fn offered_as(&self) -> String {
+        let name = self.kind.name;
+        match self.address() {
+            Some(address) => format!("the {name} server at {address}"),
+            None => format!("this machine's {name} server"),
+        }
+    }
+}
+
 /// The servers `kinds` recognise among `listeners`, each one a process of its kind whose port
-/// answers as its kind does. Whatever has not answered by `within` is left out.
+/// answers as its kind does, and those that are looked up and are here. Whatever has not
+/// answered by `within` is left out.
 ///
 /// # Errors
 ///
@@ -256,12 +286,26 @@ pub fn discover(
     within: Duration,
 ) -> Result<Vec<Found>> {
     let until = Instant::now() + within;
+    let mut found: Vec<_> = kinds
+        .iter()
+        .filter(|kind| kind.present.is_some_and(|present| present()))
+        .map(|kind| Found {
+            kind: *kind,
+            listens: None,
+            version: None,
+            declared_as: declared
+                .iter()
+                .find(|(_, backend)| backend.kind == kind.kind())
+                .map(|(id, _)| id.clone()),
+            credential_file: None,
+        })
+        .collect();
     let recognising: Vec<_> = kinds
         .iter()
         .filter_map(|kind| kind.recognise.map(|recognise| (*kind, recognise)))
         .collect();
     if recognising.is_empty() {
-        return Ok(Vec::new());
+        return Ok(found);
     }
     let mut seen = BTreeSet::new();
     let mut candidates = Vec::new();
@@ -291,7 +335,6 @@ pub fn discover(
         };
         heard.insert(index, answer);
     }
-    let mut found = Vec::new();
     for (index, answer) in heard {
         let (kind, recognise, port, at) = &candidates[index];
         let Some(recognised) = answer.as_ref().and_then(recognise.answers) else {
@@ -299,9 +342,11 @@ pub fn discover(
         };
         found.push(Found {
             kind: *kind,
-            recognise: *recognise,
-            address: (recognise.address)(at),
-            port: *port,
+            listens: Some(Listens {
+                address: (recognise.address)(at),
+                port: *port,
+                recognise: *recognise,
+            }),
             version: recognised.version,
             declared_as: declared_id(&kind.kind(), *port, declared),
             credential_file: recognise
@@ -311,7 +356,7 @@ pub fn discover(
                 .filter(|path| path.is_file()),
         });
     }
-    found.sort_by(|a, b| (a.kind.name, a.port).cmp(&(b.kind.name, b.port)));
+    found.sort_by(|a, b| (a.kind.name, a.port()).cmp(&(b.kind.name, b.port())));
     Ok(found)
 }
 
@@ -330,20 +375,20 @@ pub fn undeclared(
         .into_iter()
         .filter(|found| found.declared_as.is_none())
         .map(|found| uniji_protocol::daemon::DiscoveredServer {
-            command: add_command(found.kind.name, &found.address),
+            command: add_command(found.kind.name, found.address()),
             kind: found.kind.name.to_string(),
-            address: found.address,
+            address: found.address().map(str::to_string),
         })
         .collect()
 }
 
 /// The command that declares a found server as relayed, quoted for a POSIX shell: an IPv6
 /// address's brackets would otherwise read as a glob.
-fn add_command(kind: &str, address: &str) -> String {
-    format!(
-        "uniji server add --kind {kind} --address {} --relay",
-        shell_words::quote(address)
-    )
+fn add_command(kind: &str, address: Option<&str>) -> String {
+    let address = address
+        .map(|address| format!(" --address {}", shell_words::quote(address)))
+        .unwrap_or_default();
+    format!("uniji server add --kind {kind}{address} --relay")
 }
 
 /// Where this machine reaches a socket bound at `ip`.
@@ -428,8 +473,8 @@ pub fn print(found: &[Found], json: bool, out: &mut impl Write) -> Result<()> {
                     .iter()
                     .map(|found| crate::document::Discovered {
                         kind: found.kind.kind(),
-                        address: found.address.clone(),
-                        port: found.port,
+                        address: found.address().map(str::to_string),
+                        port: found.port(),
                         version: found.version.clone(),
                         declared_as: found.declared_as.clone(),
                         credential_file: found
@@ -443,11 +488,16 @@ pub fn print(found: &[Found], json: bool, out: &mut impl Write) -> Result<()> {
         );
     }
     if found.is_empty() {
-        writeln!(out, "no server found running on this machine")?;
+        writeln!(out, "no server found on this machine")?;
         return Ok(());
     }
     let kind = width("KIND", found.iter().map(|found| found.kind.name.len()));
-    let address = width("ADDRESS", found.iter().map(|found| found.address.len()));
+    let address = width(
+        "ADDRESS",
+        found
+            .iter()
+            .map(|found| found.address().unwrap_or("-").len()),
+    );
     let version = width(
         "VERSION",
         found
@@ -464,7 +514,7 @@ pub fn print(found: &[Found], json: bool, out: &mut impl Write) -> Result<()> {
             out,
             "{:<kind$}  {:<address$}  {:<version$}  {}",
             found.kind.name,
-            found.address,
+            found.address().unwrap_or("-"),
             found.version.as_deref().unwrap_or("-"),
             found
                 .declared_as
@@ -560,20 +610,24 @@ pub fn offer(
     let mut taken = declared_ids.clone();
     for found in found.iter().filter(|found| found.declared_as.is_none()) {
         let name = found.kind.name;
-        if !person.confirm(&format!("Add the {name} server at {}?", found.address))? {
+        if !person.confirm(&format!("Add {}?", found.offered_as()))? {
             continue;
         }
         let id = free_id(found, &taken);
         let mut request = AddRequest {
             kind: Some(found.kind.kind()),
-            address: Some(found.address.clone()),
+            address: found.address().map(str::to_string),
             id: Some(id.clone()),
             ..AddRequest::default()
         };
         if found.kind.keys.iter().any(|(key, _)| *key == "username") {
             request.username = Some(person.line(&format!("{name} username:"))?);
         }
-        if let Some(question) = found.recognise.pairs_by {
+        if let Some(question) = found
+            .listens
+            .as_ref()
+            .and_then(|listens| listens.recognise.pairs_by)
+        {
             let link = person.line(question)?;
             if !link.is_empty() {
                 request.address = Some(link);
@@ -603,7 +657,7 @@ pub fn offer(
             Ok(()) => {
                 taken.insert(id);
             }
-            Err(error) => writeln!(out, "{name} at {} not added: {error:#}", found.address)?,
+            Err(error) => writeln!(out, "{} not added: {error:#}", found.offered_as())?,
         }
     }
     Ok(())
@@ -612,10 +666,9 @@ pub fn offer(
 /// The kind's name, or with the port once that is taken, so two servers of a kind both fit.
 fn free_id(found: &Found, taken: &BTreeSet<String>) -> String {
     let name = found.kind.name;
-    if taken.contains(name) {
-        format!("{name}-{}", found.port)
-    } else {
-        name.to_string()
+    match found.port() {
+        Some(port) if taken.contains(name) => format!("{name}-{port}"),
+        _ => name.to_string(),
     }
 }
 
@@ -653,7 +706,7 @@ pub fn home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Offers the servers running on this machine once, on a first launch with none declared;
+/// Offers the servers on this machine once, on a first launch with none declared;
 /// whether it offered. A look that fails opens the client as if it found nothing.
 pub(crate) async fn offer_at_launch(
     config: &uniji_config::UserConfig,
@@ -705,7 +758,7 @@ fn offer_found(
         );
         return false;
     }
-    let _ = writeln!(out, "Servers running on this machine, not yet declared:");
+    let _ = writeln!(out, "Servers on this machine, not yet declared:");
     let offered = print(found, false, out).and_then(|()| {
         crate::backend::command::offer(found, &BTreeSet::new(), instance, kinds, out)
     });
@@ -793,7 +846,7 @@ mod tests {
         assert!(!offered);
         let marker = offered_marker(&data_dir);
         assert!(said.contains(&marker.display().to_string()), "{said}");
-        assert!(!said.contains("Servers running"), "{said}");
+        assert!(!said.contains("Servers on this machine"), "{said}");
     }
 
     #[test]
@@ -962,12 +1015,16 @@ mod tests {
     #[test]
     fn an_add_command_quotes_an_address_a_shell_would_glob() {
         assert_eq!(
-            add_command("sample", "http://127.0.0.1:8080"),
+            add_command("sample", Some("http://127.0.0.1:8080")),
             "uniji server add --kind sample --address http://127.0.0.1:8080 --relay"
         );
         assert_eq!(
-            add_command("sample", "[::1]:9119"),
+            add_command("sample", Some("[::1]:9119")),
             "uniji server add --kind sample --address '[::1]:9119' --relay"
+        );
+        assert_eq!(
+            add_command("sample", None),
+            "uniji server add --kind sample --relay"
         );
     }
 

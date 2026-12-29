@@ -344,6 +344,7 @@ pub(super) fn entry_for(session_id: &str, transcript: Arc<Transcript>) -> Sessio
         parent: None,
         origin: None,
         inherits_through: None,
+        unfinished_turn: None,
     }
 }
 

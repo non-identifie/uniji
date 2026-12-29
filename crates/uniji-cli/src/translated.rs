@@ -1,5 +1,5 @@
-//! The server kinds reached through `uniji-translator`: Paseo, hydra-acp, Hermes and
-//! `OpenCode`.
+//! The server kinds reached through `uniji-translator`: Paseo, hydra-acp, Hermes,
+//! `OpenCode` and Orca.
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -15,12 +15,14 @@ use crate::discover::{Answer, Recognise, Recognised};
 use crate::server_kind::{Asking, ReadOut, ServerKind};
 use crate::tui::Translator;
 
-/// The `#offer=` link a Paseo relay pairing came from, which admits whoever holds it.
+/// The link a Paseo relay or Orca pairing came from, which admits whoever holds it.
 pub const PAIRING_LINK: &str = "pairing-link";
 /// The id this client presents to Paseo.
 pub const CLIENT_ID: &str = "client-id";
 const OFFER_FRAGMENT: &str = "#offer=";
 const RELAY_SCHEME: &str = "paseo-relay://";
+const ORCA_LINK: &str = "orca://";
+const ORCA_SCHEME: &str = "orca+ws://";
 
 const OPENCODE_CONNECT: &str = "/auth/connect/";
 
@@ -35,10 +37,10 @@ const HYDRA_SESSION_META: &str = "sh.uniji/sessionId";
 /// Where `OpenCode` names the session of an MCP call.
 const OPENCODE_SESSION_META: &str = "ai.opencode/sessionID";
 
-/// `paseo`, `hydra-acp`, `hermes` and `opencode`, in the order `uniji server add --kind` lists them.
+/// `paseo`, `hydra-acp`, `hermes`, `opencode` and `orca`, in the order `uniji server add --kind` lists them.
 #[must_use]
 pub fn kinds() -> Vec<ServerKind> {
-    vec![paseo(), hydra(), hermes(), opencode()]
+    vec![paseo(), hydra(), hermes(), opencode(), orca()]
 }
 
 fn paseo() -> ServerKind {
@@ -62,6 +64,7 @@ fn paseo() -> ServerKind {
             credential_file: None,
             pairs_by: None,
         }),
+        present: None,
         relayed_by_default: true,
     }
 }
@@ -98,6 +101,7 @@ fn hydra() -> ServerKind {
             credential_file: Some(".hydra-acp/auth-token"),
             pairs_by: None,
         }),
+        present: None,
         relayed_by_default: true,
     }
 }
@@ -119,6 +123,7 @@ fn hermes() -> ServerKind {
             credential_file: None,
             pairs_by: None,
         }),
+        present: None,
         relayed_by_default: true,
     }
 }
@@ -162,6 +167,32 @@ fn opencode() -> ServerKind {
                 "Run `opencode pair` and paste the link it prints, or leave it empty to type a token:",
             ),
         }),
+        present: None,
+        relayed_by_default: true,
+    }
+}
+
+fn orca() -> ServerKind {
+    ServerKind {
+        name: "orca",
+        connect: Some(|translator, declared| ready(connect_orca(translator, &declared))),
+        read_address: Some(read_orca_link),
+        login: Some(|asking| {
+            let link = match asking.fields.get(PAIRING_LINK) {
+                Some(link) => link.clone(),
+                None => typed_orca_link(asking)?,
+            };
+            Ok(Credential {
+                fields: [(PAIRING_LINK.to_string(), link.into())].into(),
+                ..Credential::default()
+            })
+        }),
+        translator_dir: None,
+        keys: &[],
+        // Orca passes an agent's MCP call on without naming the chat it came from.
+        session_tools: None,
+        recognise: None,
+        present: None,
         relayed_by_default: true,
     }
 }
@@ -231,6 +262,17 @@ fn connect_hermes(translator: &Translator, declared: &Declared) -> Result<Box<dy
     if let Some(password) = &declared.credential.password {
         command.env("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD", password);
     }
+    translator.spawn(command)
+}
+
+/// The link names the host as well as admitting to it, so it is all the translator is given.
+fn connect_orca(translator: &Translator, declared: &Declared) -> Result<Box<dyn Link>> {
+    let link = declared
+        .credential
+        .field(PAIRING_LINK)
+        .with_context(|| format!("{} has no pairing link: add it again", declared.id))?;
+    let mut command = translator.command("orca");
+    command.env("ORCA_PAIRING_LINK", link);
     translator.spawn(command)
 }
 
@@ -320,7 +362,46 @@ fn hermes_login(asking: &Asking<'_>) -> Result<Credential> {
     })
 }
 
-/// A Paseo pairing link names its relay address, which `uniji-translator relay-address`
+/// The kind whose pairing link `text` is, for one that must not be read as anything else: it lasts,
+/// so an error or the configuration file must not hold it.
+pub(crate) fn pairing_link_kind(text: &str) -> Option<&'static str> {
+    is_orca_link(text.trim()).then_some("orca")
+}
+
+fn is_orca_link(text: &str) -> bool {
+    text.get(..ORCA_LINK.len())
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case(ORCA_LINK))
+}
+
+/// Asks for the link of the host already named, and refuses another's.
+fn typed_orca_link(asking: &Asking<'_>) -> Result<String> {
+    let link = asking.required("Orca pairing link, which `orca pair --address` prints")?;
+    let link = link.trim();
+    let named = pairing_address(&asking.translator.program, link, ORCA_SCHEME)?;
+    if named != asking.address {
+        bail!("that link pairs {named}, not {}", asking.address);
+    }
+    Ok(link.to_string())
+}
+
+/// An Orca pairing link names its host, which `uniji-translator pairing-address` reads since it
+/// links the Orca crate this binary does not.
+fn read_orca_link(translator: &Translator, address: &str) -> Result<Option<ReadOut>> {
+    let address = address.trim();
+    if !is_orca_link(address) {
+        if address.starts_with(ORCA_SCHEME) {
+            return Ok(None);
+        }
+        bail!("an orca server is added by the link `orca pair --address` prints");
+    }
+    Ok(Some(ReadOut {
+        address: pairing_address(&translator.program, address, ORCA_SCHEME)?,
+        fields: [(PAIRING_LINK.to_string(), address.to_string())].into(),
+        host_names_it: true,
+    }))
+}
+
+/// A Paseo pairing link names its relay address, which `uniji-translator pairing-address`
 /// reads since it links the Paseo crate this binary does not.
 fn read_pairing_link(translator: &Translator, address: &str) -> Result<Option<ReadOut>> {
     if address.starts_with(RELAY_SCHEME) {
@@ -334,31 +415,30 @@ fn read_pairing_link(translator: &Translator, address: &str) -> Result<Option<Re
         return Ok(None);
     }
     Ok(Some(ReadOut {
-        address: relay_address(&translator.program, address)?,
+        address: pairing_address(&translator.program, address, RELAY_SCHEME)?,
         fields: [(PAIRING_LINK.to_string(), address.to_string())].into(),
         host_names_it: false,
     }))
 }
 
-/// What `uniji-translator relay-address` reads `link` as.
+/// What `uniji-translator pairing-address` reads `link` as, an address of `scheme`.
 ///
 /// # Errors
 ///
 /// When the translator cannot start, refuses the link, or answers with something else.
-pub fn relay_address(program: &std::path::Path, link: &str) -> Result<String> {
+pub fn pairing_address(program: &std::path::Path, link: &str, scheme: &str) -> Result<String> {
     use std::process::{Command, Stdio};
     let name = crate::translator::PROGRAM;
     let mut child = Command::new(program)
-        .arg("relay-address")
+        .arg("pairing-address")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| {
             anyhow!(
-                "reading a Paseo pairing link needs {name} beside this binary or on PATH \
-                 ({error}): install it, or declare the relay address and password with \
-                 --kind paseo --address"
+                "reading a pairing link needs {name} beside this binary or on PATH ({error}): \
+                 install it"
             )
         })?;
     child
@@ -376,10 +456,10 @@ pub fn relay_address(program: &std::path::Path, link: &str) -> Result<String> {
         bail!("{}", said.strip_prefix("uniji: ").unwrap_or(said));
     }
     let address = String::from_utf8(output.stdout)
-        .with_context(|| format!("{name} answered with a relay address that is not UTF-8"))?;
+        .with_context(|| format!("{name} answered with an address that is not UTF-8"))?;
     let address = address.trim();
-    if !address.starts_with(RELAY_SCHEME) {
-        bail!("{name} answered `{address}`, not a {RELAY_SCHEME} address");
+    if !address.starts_with(scheme) {
+        bail!("{name} answered `{address}`, not a {scheme} address");
     }
     Ok(address.to_string())
 }
@@ -428,17 +508,19 @@ mod tests {
     }
 
     #[test]
-    fn every_build_offers_the_four_translated_kinds_and_relays_each_by_default() {
+    fn every_build_offers_vs_code_and_the_translated_kinds_and_relays_each_by_default() {
         let offered: Vec<&str> = every_kind().iter().map(|kind| kind.name).collect();
         assert_eq!(
             offered,
             [
                 "uniji",
                 "ahp",
+                "vscode",
                 "paseo",
                 "hydra-acp",
                 "hermes",
                 "opencode",
+                "orca",
                 "ssh"
             ]
         );
@@ -447,7 +529,10 @@ mod tests {
             .filter(|kind| kind.relayed_by_default)
             .map(|kind| kind.name)
             .collect();
-        assert_eq!(relayed, ["paseo", "hydra-acp", "hermes", "opencode"]);
+        assert_eq!(
+            relayed,
+            ["vscode", "paseo", "hydra-acp", "hermes", "opencode", "orca"]
+        );
     }
 
     fn link(text: &str) -> AddRequest {
@@ -790,6 +875,129 @@ mod tests {
         );
     }
 
+    const ORCA_PAIRING: &str = "orca://pair?code=c2VjcmV0";
+
+    fn orca_request(address: &str) -> AddRequest {
+        AddRequest {
+            kind: Some(BackendKind::named("orca")),
+            address: Some(address.into()),
+            id: Some("desk".into()),
+            ..AddRequest::default()
+        }
+    }
+
+    #[test]
+    fn an_orca_pairing_link_is_kept_as_a_credential_alone() {
+        let machine = Machine::new();
+        let handed = machine.translator_running("echo orca+ws://100.64.0.1:6768");
+        let said = machine
+            .add(orca_request(ORCA_PAIRING), "not asked for")
+            .expect("adds");
+        assert_eq!(
+            std::fs::read_to_string(handed).expect("handed"),
+            ORCA_PAIRING
+        );
+        assert!(!said.contains("c2VjcmV0"), "{said}");
+        let written = std::fs::read_to_string(&machine.config).expect("reads");
+        assert!(
+            written.contains("orca+ws://100.64.0.1:6768") && !written.contains("c2VjcmV0"),
+            "{written}"
+        );
+        let kept = machine.credentials.get("desk").expect("reads");
+        assert_eq!(kept.expect("kept").field(PAIRING_LINK), Some(ORCA_PAIRING));
+    }
+
+    #[test]
+    fn an_orca_server_named_by_its_address_asks_for_the_link_and_any_other_address_is_refused() {
+        let machine = Machine::new();
+        machine.translator_running("echo orca+ws://desk:6768");
+        machine
+            .add(orca_request("orca+ws://desk:6768"), ORCA_PAIRING)
+            .expect("adds");
+        let kept = machine.credentials.get("desk").expect("reads");
+        assert_eq!(kept.expect("kept").field(PAIRING_LINK), Some(ORCA_PAIRING));
+
+        let refused = machine
+            .add(orca_request("ws://other:6768"), "")
+            .expect_err("no link");
+        assert!(refused.to_string().contains("orca pair"), "{refused}");
+    }
+
+    #[test]
+    fn a_link_typed_for_another_orca_host_is_refused_and_nothing_is_written() {
+        let machine = Machine::new();
+        machine.translator_running("echo orca+ws://other:6768");
+        let refused = machine
+            .add(orca_request("orca+ws://desk:6768"), ORCA_PAIRING)
+            .expect_err("another host");
+        assert_eq!(
+            refused.to_string(),
+            "that link pairs orca+ws://other:6768, not orca+ws://desk:6768"
+        );
+        assert!(!machine.config.exists());
+        assert!(!machine.credentials.path().exists());
+    }
+
+    #[test]
+    fn an_orca_pairing_link_given_as_anything_else_is_neither_echoed_nor_kept() {
+        let machine = Machine::new();
+        let as_kind = |kind: &'static str| AddRequest {
+            kind: Some(BackendKind::named(kind)),
+            ..orca_request(ORCA_PAIRING)
+        };
+        for request in [link(ORCA_PAIRING), as_kind("paseo"), as_kind("hydra-acp")] {
+            let refused = format!("{:#}", machine.add(request, "pw").expect_err("refused"));
+            assert!(refused.contains("--kind orca"), "{refused}");
+            assert!(!refused.contains("c2VjcmV0"), "{refused}");
+        }
+        assert!(!machine.config.exists());
+        assert!(!machine.credentials.path().exists());
+    }
+
+    #[tokio::test]
+    async fn the_orca_translator_is_given_the_link_in_its_environment_and_never_as_an_argument() {
+        let machine = Machine::new();
+        let program = &machine.translator.program;
+        machine.translator_running("");
+        let told = program.with_extension("told");
+        std::fs::write(
+            program,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n%s' \"$*\" \"$ORCA_PAIRING_LINK\" > '{0}.part'\nmv '{0}.part' '{0}'\n",
+                told.display()
+            ),
+        )
+        .expect("writes");
+        let config = UserConfig::parse(
+            "[servers.desk]\nkind = \"orca\"\naddress = \"orca+ws://desk:6768\"\n",
+            std::path::Path::new("config.toml"),
+        )
+        .unwrap();
+        let declared = Declared {
+            id: BackendId("desk".into()),
+            backend: config.backends["desk"].clone(),
+            credential: Credential {
+                fields: [(PAIRING_LINK.to_string(), ORCA_PAIRING.into())].into(),
+                ..Credential::default()
+            },
+        };
+        let _link = connect_orca(&machine.translator, &declared).expect("starts");
+        let said = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Ok(said) = std::fs::read_to_string(&told) {
+                    return said;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the translator ran");
+        let (arguments, link) = said.split_once('\n').expect("two lines");
+        assert!(arguments.ends_with("run orca"), "{arguments}");
+        assert!(!arguments.contains("c2VjcmV0"), "{arguments}");
+        assert_eq!(link, ORCA_PAIRING);
+    }
+
     #[test]
     fn a_used_opencode_pairing_link_says_to_pair_again_and_writes_nothing() {
         let machine = Machine::new();
@@ -895,6 +1103,99 @@ mod tests {
             r#"{"version":"1.0.7","config_version":59,"gateway_state":"running"}"#;
         const HYDRA_REFUSAL: &str = r#"{"error":"Missing bearer token"}"#;
 
+        /// Every kind of this build, but this machine's VS Code, which a test cannot place.
+        fn every_kind() -> Vec<ServerKind> {
+            let mut kinds = super::every_kind();
+            kinds.retain(|kind| kind.present.is_none());
+            kinds
+        }
+
+        /// The kind of this machine's VS Code, there or not.
+        fn vscode(present: fn() -> bool) -> ServerKind {
+            ServerKind {
+                present: Some(present),
+                ..ServerKind::vscode()
+            }
+        }
+
+        fn looking_for(kind: ServerKind, declared: &UserConfig) -> Vec<Found> {
+            let nothing_listens = Table(Vec::new());
+            let within = discover::LOOK;
+            discover::discover(&[kind], &nothing_listens, &declared.backends, None, within)
+                .expect("looks")
+        }
+
+        #[test]
+        fn vs_code_is_found_without_a_port_while_it_is_there_and_named_by_its_declaration() {
+            let none = UserConfig::default();
+            assert!(looking_for(vscode(|| false), &none).is_empty());
+
+            let found = looking_for(vscode(|| true), &none);
+            assert_eq!(found.len(), 1);
+            assert_eq!((found[0].address(), &found[0].declared_as), (None, &None));
+            let printed = |json| {
+                let mut out = Vec::new();
+                discover::print(&found, json, &mut out).unwrap();
+                String::from_utf8(out).unwrap()
+            };
+            assert!(
+                printed(false).contains("vscode  -        -        no"),
+                "{}",
+                printed(false)
+            );
+            let document: serde_json::Value = serde_json::from_str(&printed(true)).unwrap();
+            let server = &document["servers"][0];
+            assert_eq!(server["kind"], "vscode", "{document}");
+            assert!(
+                server["address"].is_null() && server["port"].is_null(),
+                "{document}"
+            );
+
+            let declared = UserConfig::parse(
+                "[servers.editor]\nkind = \"vscode\"\n",
+                std::path::Path::new("config.toml"),
+            )
+            .unwrap();
+            let found = looking_for(vscode(|| true), &declared);
+            assert_eq!(found[0].declared_as.as_deref(), Some("editor"));
+        }
+
+        #[test]
+        fn the_daemon_offers_vs_code_with_a_command_that_names_no_address() {
+            let offered = discover::undeclared(
+                &[vscode(|| true)],
+                &Table(Vec::new()),
+                &BTreeMap::new(),
+                discover::LOOK,
+            );
+            assert_eq!(
+                offered,
+                [uniji_protocol::daemon::DiscoveredServer {
+                    kind: "vscode".into(),
+                    address: None,
+                    command: "uniji server add --kind vscode --relay".into(),
+                }]
+            );
+        }
+
+        #[test]
+        fn a_yes_to_vs_code_declares_it_asking_for_nothing_else() {
+            let found = looking_for(vscode(|| true), &UserConfig::default());
+            let machine = Machine::new();
+            let script = Script {
+                confirms: RefCell::new([true].into()),
+                ..Script::default()
+            };
+            offering_among(&super::every_kind(), &machine, &found, &script);
+            assert_eq!(
+                *script.asked.borrow(),
+                ["Add this machine's vscode server?"]
+            );
+            let written = std::fs::read_to_string(&machine.config).unwrap();
+            assert_eq!(written.trim(), "[servers.vscode]\nkind = \"vscode\"");
+            assert!(machine.secrets.servers().unwrap().is_empty());
+        }
+
         fn found(listeners: Vec<Listener>) -> Vec<Found> {
             discover::discover(
                 &every_kind(),
@@ -926,7 +1227,7 @@ mod tests {
                 .map(|found| {
                     (
                         found.kind.name,
-                        found.address.clone(),
+                        found.address().unwrap_or_default().to_string(),
                         found.version.clone(),
                     )
                 })
@@ -997,7 +1298,7 @@ mod tests {
                 offered,
                 [uniji_protocol::daemon::DiscoveredServer {
                     kind: "hydra-acp".into(),
-                    address: format!("ws://127.0.0.1:{free_port}"),
+                    address: Some(format!("ws://127.0.0.1:{free_port}")),
                     command: format!(
                         "uniji server add --kind hydra-acp --address ws://127.0.0.1:{free_port} --relay"
                     ),
@@ -1072,6 +1373,15 @@ mod tests {
         }
 
         fn offering(machine: &Machine, found: &[Found], script: &Script) {
+            offering_among(&every_kind(), machine, found, script);
+        }
+
+        fn offering_among(
+            kinds: &[ServerKind],
+            machine: &Machine,
+            found: &[Found],
+            script: &Script,
+        ) {
             let mut out = Vec::new();
             discover::offer(
                 found,
@@ -1089,7 +1399,7 @@ mod tests {
                             ask,
                             device_name: "laptop",
                             ssh: &NoSsh,
-                            kinds: &every_kind(),
+                            kinds,
                             relays_by_default: true,
                         },
                         &mut out,
@@ -1154,7 +1464,8 @@ mod tests {
             offering(&machine, &found, &script);
             let backends = machine.config().backends;
             assert_eq!(backends.len(), 2, "{backends:?}");
-            assert!(backends.contains_key(&format!("hydra-acp-{}", found[1].port)));
+            let port = found[1].listens.as_ref().unwrap().port;
+            assert!(backends.contains_key(&format!("hydra-acp-{port}")));
         }
 
         #[test]

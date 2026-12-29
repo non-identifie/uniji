@@ -24,6 +24,9 @@ pub struct AdvertisedBackend {
     /// Why it is not live, for a person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// It is down because it is closed, and nothing is wrong; the server still looks for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub away: bool,
     /// The id of the backend it is reached through; absent when the server reaches it itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
@@ -43,6 +46,7 @@ impl AdvertisedBackend {
             link: BackendLink::Live,
             since: None,
             reason: None,
+            away: false,
             via: None,
             capabilities: None,
         }

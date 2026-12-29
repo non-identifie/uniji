@@ -50,7 +50,7 @@ type Spec = {
   /** The GitHub release whose `<bin>-<os>-<arch>` archive holds the binary, for a live probe with no npm package. */
   release?: string;
   /** Staged from Orca's GitHub release of its desktop app, whose CLI serves headless. */
-  orcaApp?: boolean;
+  macApp?: boolean;
   /** A report section read from the clone at both tags, and the paths the protocol diff reads instead of `surface`. */
   wire?: (run: Exec, clone: string, from: string, to: string) => Promise<{ section: string; surface: string[] }>;
   /** The release notes, when a commit log between two tags is not what to read. */
@@ -131,7 +131,7 @@ export const BACKENDS: Record<Backend, Spec> = {
   orca: {
     upstream: "stablyai/orca",
     bin: "orca",
-    orcaApp: true,
+    macApp: true,
     crate: "uniji-orca",
     module: "upgrade_probe",
     test: "upgrade_probe",
@@ -164,7 +164,7 @@ export const BACKENDS: Record<Backend, Spec> = {
     features: [],
     surface: [],
     exclude: [],
-    cases: ["initialize", "list"],
+    cases: ["initialize", "list", "registry"],
     notCovered: "turns, since each of the host's agents needs a sign-in or a download",
     extra: [],
   },
@@ -184,7 +184,7 @@ async function readyClone(run: Exec, spec: Spec): Promise<string | undefined> {
 /** Whether a check stages the release; otherwise it replays tapes, which read the same for every version. */
 export const isLive = (spec: Spec | undefined) =>
   spec !== undefined &&
-  (spec.npm !== undefined || spec.release !== undefined || spec.vscodeServer === true || spec.orcaApp === true);
+  (spec.npm !== undefined || spec.release !== undefined || spec.vscodeServer === true || spec.macApp === true);
 
 const casesOf = (spec: Spec | undefined) => spec?.cases ?? [...CASES, ...(spec?.extra ?? [])];
 
@@ -374,7 +374,7 @@ async function stage(run: Exec, spec: Spec, to: string, dir: string, beside?: st
   if (spec.npm) return stageNpm(run, { pkg: spec.npm, bin: spec.bin, to, beside: spec.beside && [`${spec.beside.npm}@${beside}`] }, dir);
   if (spec.vscodeServer) return stageServer(run, to, dir);
   if (spec.release) return stageRelease(run, { repo: spec.release, bin: spec.bin, to }, dir);
-  if (spec.orcaApp) return stageApp(run, to, dir);
+  if (spec.macApp) return stageApp(run, to, dir);
   return undefined;
 }
 

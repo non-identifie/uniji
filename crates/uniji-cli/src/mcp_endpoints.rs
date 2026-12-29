@@ -330,6 +330,7 @@ mod tests {
             "send_message",
             "list_sessions",
             "get_session",
+            "configure_session",
             "close_session",
             "request_attention",
             "archive_session",

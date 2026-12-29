@@ -106,6 +106,32 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// A backend found by looking it up on this machine is not there. Its link is down, as after a
+/// [`Refused`] dial, and a later dial looks again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::exhaustive_structs)]
+pub struct Away {
+    /// Why, for a person.
+    pub reason: String,
+    /// Nothing is wrong: the program it runs in is closed.
+    pub closed: bool,
+}
+
+impl Away {
+    /// The one `error` is, or was caused by.
+    pub fn within(error: &anyhow::Error) -> Option<&Self> {
+        error.chain().find_map(|cause| cause.downcast_ref())
+    }
+}
+
+impl std::fmt::Display for Away {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for Away {}
+
 /// The server answered `initialize` with an error. Unlike [`Refused`], a later
 /// dial may be taken.
 #[derive(Debug, Clone, PartialEq, Eq)]

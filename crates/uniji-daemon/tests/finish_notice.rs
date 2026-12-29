@@ -307,7 +307,7 @@ async fn a_child_waiting_on_the_person_says_so_without_its_reason() {
 
     let (_, text) = told(&state, &parent).await;
     assert!(
-        text.contains("ended its turn waiting on the person"),
+        text.contains("ended its turn waiting on the user"),
         "{text}"
     );
     assert!(!text.contains("Merge"), "{text}");

@@ -181,10 +181,28 @@ pub async fn send(socket: &Path, id: &str, prompt: &str, steer: bool, env: Env<'
     if let Some(sender) = sender {
         name_sender(&mut request.meta, sender);
     }
-    resume(&mut connection, id, "send").await?;
     if steer {
+        resume(&mut connection, id, "send").await?;
         return send_steer(&mut connection, id, request.steering()).await;
     }
+    deliver_on(&mut connection, request).await
+}
+
+/// Sends `request` as [`send`] sends a message, and returns once the server has taken it. One
+/// sent again under its own `idempotencyKey` is taken once.
+///
+/// # Errors
+///
+/// When no daemon runs, or the server refuses the prompt.
+pub async fn deliver(socket: &Path, request: PromptRequest) -> Result<()> {
+    deliver_on(&mut connect(socket).await?, request).await
+}
+
+async fn deliver_on(
+    connection: &mut uniji_client::daemon::Connection,
+    request: PromptRequest,
+) -> Result<()> {
+    resume(connection, &request.session_id.0, "send").await?;
     let (sent, _) = connection
         .writer
         .send(ClientRequest::Prompt(request))
@@ -219,7 +237,7 @@ pub async fn send(socket: &Path, id: &str, prompt: &str, steer: bool, env: Env<'
 }
 
 /// A session takes a prompt only on a connection it is active on, so this one resumes it first.
-async fn resume(
+pub(super) async fn resume(
     connection: &mut uniji_client::daemon::Connection,
     id: &str,
     verb: &str,

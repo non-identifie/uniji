@@ -8,13 +8,14 @@ use uniji_protocol::entry::{ElicitationBody, EntryBody};
 use uniji_protocol::{
     RpcError,
     elicitation::{
-        CreateElicitationResponse, ElicitationAction, ElicitationId, ElicitationPropertySchema,
+        CreateElicitationResponse, ElicitationAction, ElicitationId,
         ElicitationRequestedNotification, ElicitationResolvedNotification, ElicitationSchema, Meta,
         RaisedMode, Unfit, validate, validate_page,
     },
     event::Event,
     session::SessionId,
 };
+use uniji_server::elicitation::is_secret;
 
 use crate::asks::{AnswerError, Asks, Kind, Registry};
 
@@ -136,21 +137,6 @@ fn without_secrets(
         content.retain(|key, _| !schema.properties.get(key).is_some_and(is_secret));
     }
     answer
-}
-
-fn is_secret(property: &ElicitationPropertySchema) -> bool {
-    let meta = match property {
-        ElicitationPropertySchema::String(string) => string.meta.as_ref(),
-        ElicitationPropertySchema::Number(number) => number.meta.as_ref(),
-        ElicitationPropertySchema::Integer(integer) => integer.meta.as_ref(),
-        ElicitationPropertySchema::Boolean(boolean) => boolean.meta.as_ref(),
-        ElicitationPropertySchema::Array(multi) => multi.meta.as_ref(),
-        _ => None,
-    };
-    crate::elicitation::codex_meta(meta)
-        .and_then(|codex| codex.get("isSecret"))
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
 }
 
 /// The refusal a client is sent for `error`, answering `elicitation_id`.

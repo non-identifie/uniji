@@ -32,6 +32,7 @@ async fn a_records_seq_is_its_ordinal_in_the_file() {
             parent: None,
             origin: None,
             inherits_through: None,
+            unfinished_turn: None,
             subagent: false,
         },
     )
@@ -174,6 +175,7 @@ async fn open_session_carries_the_sequence_its_snapshot_reflects() {
             parent: None,
             origin: None,
             inherits_through: None,
+            unfinished_turn: None,
         },
     );
 

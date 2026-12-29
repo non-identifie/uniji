@@ -9,6 +9,7 @@ use uniji_config::{BackendKind, Credential};
 use super::*;
 use crate::captured::Captured;
 use crate::link::ChannelLink;
+use crate::link::LineSource;
 
 const SOON: Duration = Duration::from_secs(5);
 const MEMORY: BackendKind = BackendKind::named("memory");
@@ -1869,6 +1870,22 @@ async fn a_relayed_server_without_a_credential_is_down_naming_it_and_the_others_
         listed_ids(&listed(&mut hub).await),
         [json!("own"), json!("beta-1")]
     );
+}
+
+#[tokio::test]
+async fn a_relayed_vscode_needs_no_credential_and_no_readable_secrets() {
+    for secrets in [r#"{"servers": {}}"#, r#"{"servers": "hunter2"}"#] {
+        let mut hub = configured(
+            "[servers.editor]\nkind = \"vscode\"\nrelay = true\n",
+            secrets,
+        );
+        let accepted = greet(&mut hub).await;
+        let editor = &accepted.pointer(BACKENDS).unwrap()[1];
+        assert_eq!(
+            editor["reason"], "this build leaves out vscode servers",
+            "it is dialled: {editor}"
+        );
+    }
 }
 
 #[tokio::test]

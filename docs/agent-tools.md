@@ -13,13 +13,14 @@ session each time the daemon starts or resumes its agent.
 | Tool | What the agent does with it |
 | --- | --- |
 | `attach_file` | Puts a file it made or found in the turn, for you to open |
-| `request_attention` | Marks the session as waiting on you, with a one-line reason |
+| `request_attention` | Marks the session as waiting on you, with a one-line reason and, optionally, details in Markdown; the agent is told when you dismissed that reason |
 | `rename_session` | Titles its session; with no title, has one generated, which leaves a title of yours alone |
 | `archive_session` | Archives its session when the turn ends, or another one at once |
 | `fork_session` | Starts a session from its own history |
 | `start_session` | Starts a session: agent, directory, worktree, model, effort, mode, first prompt, whether to be told when it finishes, and experimentally a later time |
 | `list_sessions` | Lists the daemon's sessions |
 | `get_session` | Reads one session's details, its own included: state, last error, model and other settings, context usage, git checkout, parent, background work |
+| `configure_session` | Changes the model, effort, mode or another option of a session, its own included, while a turn runs too |
 | `send_message` | Sends another session its next prompt, naming the sender |
 | `wait_session` | Waits for another session's turn to end, or for it to need you |
 | `read_reply` | Reads another session's last reply, or its last turns: prompts, replies and tool calls |
@@ -77,9 +78,11 @@ still working.
 ## What they can reach
 
 **These tools act on every session the daemon holds, not only the ones the agent started.**
-An agent can read another session's turns, send it a prompt, stop it or archive it. A
-message runs under the receiving session's own settings, so it can ask an agent with wider
-permissions to act. The daemon refuses a long exchange between agents in which no person
+An agent can read another session's turns, send it a prompt, change its model and other
+options, stop it or archive it. A message runs under the receiving session's own settings, so it
+can ask an agent with wider permissions to act. When an agent starts or messages a session in a
+mode that asks for your approval less than its own does, or puts one in such a mode, its own
+session included, the daemon asks you first. The daemon refuses a long exchange between agents in which no person
 writes. Whether an agent asks you before calling a tool is that agent's own permission
 setting.
 
@@ -90,15 +93,15 @@ Tool definitions take up context. What the `uniji` server adds to a request:
 | Agent | Tokens |
 | --- | --- |
 | Codex | 61 |
-| Claude Code, with tool search | 267 |
-| Claude Code, with tool search off | 2,575 |
+| Claude Code, with tool search | 280 |
+| Claude Code, with tool search off | 2,843 |
 
 Codex and Claude Code's tool search load a tool's full definition only when the agent
 reaches for it, which adds that tool's share then. An agent that loads every definition up
 front pays something near the last row on each request, mostly at the
 cached-input price.
 
-*Measured 2026-12-27 on macOS, as the difference in reported input tokens with and without
+*Measured 2026-12-28 on macOS, as the difference in reported input tokens with and without
 the server on a one-line prompt: Claude Code 2.1.358 with Claude Opus 5.5, and Codex CLI
 0.180.0 with its default model. Other models count tokens differently.*
 

@@ -46,7 +46,7 @@ struct Asked {
 enum Gate {
     /// Nothing guards the archive, or the guards let it through.
     Open { guarded: bool },
-    /// A guard asked whoever is archiving to check first, with this text.
+    /// Guards asked whoever is archiving to check first, with this text.
     Check(String),
 }
 
@@ -143,7 +143,7 @@ async fn has_pending_archive(state: &SharedState, session_id: &str) -> bool {
 /// A guard's `continue` reason as the session's agent reads it after a swipe.
 fn framed_check(text: &str) -> String {
     format!(
-        "The person asked to archive this session, and a check they set up asks you first:\n\n\
+        "The user asked to archive this session, and their check asks first:\n\n\
          {text}\n\nOnce it is done, call archive_session with a note saying what you found, \
          or say why this session should stay."
     )

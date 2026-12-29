@@ -36,6 +36,7 @@ mod reader;
 mod terminal;
 mod translate;
 mod usage;
+pub mod vscode;
 mod workers;
 mod ws;
 
@@ -44,4 +45,4 @@ pub mod testing;
 
 pub use connect::{Error, KNOWN_VERSION, Login, with_path};
 pub use hub::Hub;
-pub use pipe::open_pipe;
+pub use pipe::{open_pipe, open_vscode_pipe};

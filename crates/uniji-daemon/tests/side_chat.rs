@@ -14,14 +14,19 @@ use uniji_protocol::entry::v2;
 use uniji_protocol::entry::{EntryBody, TranscriptEntry};
 use uniji_protocol::event::Event;
 use uniji_protocol::permission::RespondPermissionRequest;
-use uniji_protocol::prompt::{ContentBlock, PromptRequest, PromptRequestExt};
+use uniji_protocol::prompt::{
+    CancelSessionNotification, ContentBlock, PromptRequest, PromptRequestExt,
+};
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{
     ForkSessionRequest, ForkSessionResponse, ListSessionsRequest, ListSessionsResponse,
     NewSessionRequest, NewSessionResponse, OpenSessionRequest, OpenSessionResponse, RewindMode,
     RewindRequest, SessionId, SessionInfo, SessionOrigin, SideChatRequest,
 };
-use uniji_protocol::session_options::{InitialSessionConfigOption, SessionConfigOptionValue};
+use uniji_protocol::session_options::{
+    InitialSessionConfigOption, SessionConfigKind, SessionConfigOptionValue,
+    SetSessionConfigOptionRequest,
+};
 use uniji_protocol::{RpcError, error_code};
 
 const SOON: Duration = Duration::from_secs(5);
@@ -224,12 +229,199 @@ async fn a_side_chat_about_a_finished_turn_is_made_while_another_runs() {
     let source = source_with(&state, &["one"]).await;
     prompt(&state, &source, "hold").await;
 
-    let from_now = asking(&source, SideChatRequest::default(), "why?");
-    let error = refused(&state, &log, from_now).await;
-    assert_eq!(error.reason(), Some("noForkPoint"));
     side_chat(&state, &source, about("am-1"), "why?").await;
 
     assert_eq!(cuts(&log), ["am-1"]);
+    assert_eq!(sent_last(&log), ["why?"], "the running turn is not its own");
+}
+
+/// The text blocks of the newest prompt an agent took.
+fn sent_last(log: &ForkLog) -> Vec<String> {
+    log.prompts().pop().expect("a prompt").1
+}
+
+/// The running turn a `hold` prompt opened, as a side chat's agent is told of it.
+const HOLDING: &str = "The turn still running when this question was asked, so far:\n\nUser: hold";
+
+#[tokio::test]
+async fn a_side_chat_of_a_running_turn_forks_before_it_and_is_told_it_so_far() {
+    let log = ForkLog::new();
+    let state = daemon(&log);
+    let source = source_with(&state, &["one"]).await;
+    prompt(&state, &source, "hold").await;
+    let running = transcript(&state, &source)
+        .await
+        .iter()
+        .filter_map(|entry| entry.body.prompt_message_id().map(ToString::to_string))
+        .next_back()
+        .expect("a prompt");
+    let mut selected = about(&running);
+    selected.selection = Some("old".to_string());
+
+    for asked in [SideChatRequest::default(), about(&running)] {
+        let made = side_chat(&state, &source, asked, "why?").await;
+        assert_eq!(sent_last(&log), [HOLDING, "why?"]);
+        assert_eq!(messages(&state, &made).await, ["why?", "answered"]);
+        prompt(&state, &made, "and then?").await;
+        settled(&state, &made).await;
+        assert_eq!(sent_last(&log), ["and then?"]);
+    }
+    side_chat(&state, &source, selected, "why?").await;
+
+    let quote = "This question is about this part of the conversation:\n\n> old";
+    assert_eq!(sent_last(&log), [HOLDING, quote, "why?"]);
+    assert_eq!(cuts(&log), ["am-1", "am-1", "am-1"]);
+}
+
+#[tokio::test]
+async fn a_side_chat_of_a_first_turn_still_running_is_a_new_session_like_its_parent() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let cwd = dir.path().canonicalize().expect("a real path");
+    let log = ForkLog::with_models();
+    let state = daemon(&log);
+    let request = NewSessionRequest {
+        cwd: Some(cwd.clone()),
+        ..NewSessionRequest::default()
+    }
+    .with_adapter("agent".to_string());
+    let made = asked(&state, ClientRequest::NewSession(request)).await;
+    let source = serde_json::from_value::<NewSessionResponse>(made)
+        .expect("decodes")
+        .session_id
+        .to_string();
+    let large = SetSessionConfigOptionRequest::new(
+        source.clone(),
+        "model",
+        SessionConfigOptionValue::Id {
+            value: "large".into(),
+        },
+    );
+    asked(&state, ClientRequest::SetConfigOption(large)).await;
+    prompt(&state, &source, "hold").await;
+
+    let request = asking(&source, SideChatRequest::default(), "why?");
+    let forked = asked(&state, ClientRequest::Fork(request)).await;
+    let forked = serde_json::from_value::<ForkSessionResponse>(forked).expect("decodes");
+    let made = forked.session_id.to_string();
+    settled(&state, &made).await;
+
+    assert_eq!(cuts(&log), Vec::<String>::new());
+    assert_eq!(sent_last(&log), [HOLDING, "why?"]);
+    assert_eq!(messages(&state, &made).await, ["why?", "answered"]);
+    let sessions = state.sessions.lock().await;
+    assert_eq!(sessions[&made].cwd.as_ref(), Some(&cwd));
+    let model = forked
+        .config_options
+        .iter()
+        .find_map(|option| match &option.kind {
+            SessionConfigKind::Select(select) if *option.config_id.0 == *"model" => {
+                Some(select.current_value.0.to_string())
+            }
+            _ => None,
+        });
+    assert_eq!(model.as_deref(), Some("large"));
+}
+
+#[tokio::test]
+async fn a_running_turn_and_its_queue_go_on_as_they_were_beside_a_side_chat() {
+    let log = ForkLog::new();
+    let state = daemon(&log);
+    let source = source_with(&state, &["one"]).await;
+    prompt(&state, &source, "hold").await;
+    let queued = tokio::spawn({
+        let (state, source) = (state.clone(), source.clone());
+        async move { prompt(&state, &source, "next").await }
+    });
+    let waiting = async || {
+        let sessions = state.sessions.lock().await;
+        let turn = sessions[&source].turn.as_ref().expect("a turn");
+        turn.accepted_turns()
+    };
+    tokio::time::timeout(SOON, async {
+        while waiting().await < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the prompt queues");
+    let before = (transcript(&state, &source).await, waiting().await);
+
+    side_chat(&state, &source, SideChatRequest::default(), "why?").await;
+
+    assert_eq!((transcript(&state, &source).await, waiting().await), before);
+    assert!(!queued.is_finished());
+    uniji_daemon::ipc::cancel_session(CancelSessionNotification::new(source.clone()), &state)
+        .await
+        .expect("cancels");
+    queued.await.expect("the queued prompt is taken");
+    settled(&state, &source).await;
+    assert_eq!(
+        messages(&state, &source).await,
+        ["one", "answered", "hold", "next", "answered"]
+    );
+}
+
+#[tokio::test]
+async fn an_ordinary_fork_from_now_is_refused_while_a_turn_runs() {
+    let log = ForkLog::new();
+    let state = daemon(&log);
+    let source = source_with(&state, &["one"]).await;
+    prompt(&state, &source, "hold").await;
+
+    let from_now = ForkSessionRequest::new(source).with_prompt(vec![ContentBlock::from("go")]);
+    let error = refused(&state, &log, from_now).await;
+
+    assert_eq!(error.reason(), Some("noForkPoint"));
+}
+
+#[tokio::test]
+async fn a_side_chat_of_a_turn_running_after_one_stopped_in_a_tool_is_refused() {
+    let log = ForkLog::new();
+    let state = daemon(&log);
+    let source = source_with(&state, &["one"]).await;
+    prompt(&state, &source, "hold in a tool").await;
+    uniji_daemon::ipc::cancel_session(CancelSessionNotification::new(source.clone()), &state)
+        .await
+        .expect("cancels");
+    settled(&state, &source).await;
+    prompt(&state, &source, "hold until released").await;
+
+    let from_now = asking(&source, SideChatRequest::default(), "why?");
+    let error = refused(&state, &log, from_now).await;
+
+    assert_eq!(error.reason(), Some("noForkPoint"));
+}
+
+#[tokio::test]
+async fn a_side_chat_rewound_after_a_restart_is_told_the_running_turn_again() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let log = ForkLog::new();
+    let state = daemon_at(dir.path(), &log);
+    let source = source_with(&state, &["one"]).await;
+    prompt(&state, &source, "hold").await;
+    let made = side_chat(&state, &source, SideChatRequest::default(), "why?").await;
+    drop(state);
+
+    let (state, _unsettled) = boot_restored(dir.path(), runners(&log)).await;
+    prompt(&state, &made, "still there?").await;
+    settled(&state, &made).await;
+    assert_eq!(sent_last(&log), ["still there?"]);
+    let message_id = transcript(&state, &made).await[0]
+        .body
+        .prompt_message_id()
+        .expect("a prompt")
+        .to_string();
+    let rewind = RewindRequest {
+        session_id: made.clone(),
+        message_id,
+        mode: RewindMode::Conversation,
+    };
+    asked(&state, ClientRequest::Rewind(rewind)).await;
+    prompt(&state, &made, "how?").await;
+    settled(&state, &made).await;
+
+    assert_eq!(sent_last(&log), [HOLDING, "how?"]);
+    assert_eq!(messages(&state, &made).await, ["how?", "answered"]);
 }
 
 #[tokio::test]
@@ -473,9 +665,16 @@ async fn a_side_chat_whose_caller_hangs_up_is_made_whole() {
     let source = source_with(&state, &["one"]).await;
 
     let request = asking(&source, SideChatRequest::default(), "why?");
-    tokio::time::timeout(Duration::ZERO, fork(&state, request))
-        .await
-        .expect_err("hung up before the answer");
+    let forking = async {
+        while log.forks().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = forking => {}
+        _ = fork(&state, request) => panic!("answered before the caller hung up"),
+    }
 
     tokio::time::timeout(SOON, async {
         while log.prompts().len() < 2 {

@@ -9,6 +9,7 @@ use ahp::{Client, ClientError, ClientEvent, ClientEventStream, SubscriptionEvent
 use ahp_types::ROOT_RESOURCE_URI;
 use ahp_types::commands::ReconnectResult;
 use ahp_types::state::{SessionState, SnapshotState};
+use tokio::time::Instant;
 use uniji_protocol::entry::TranscriptReplacedNotification;
 use uniji_protocol::event::Event;
 
@@ -19,6 +20,11 @@ use crate::usage;
 
 const FIRST_WAIT: Duration = Duration::from_millis(250);
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
+
+/// How long a connection waits for a looked-up host to come back, as a restart does, before it
+/// ends, so that its client reads the host as away.
+const RETURNS_WITHIN: Duration = Duration::from_secs(10);
+const LONGEST_LOOK: Duration = Duration::from_secs(2);
 
 /// How far a redial got.
 enum Caught {
@@ -42,9 +48,16 @@ pub(super) fn pump(hub: Weak<Hub>, mut heard: ClientEventStream) {
     });
 }
 
-/// Dials until the host answers and the hub has caught up, or the hub is gone.
+/// Dials until the host answers and the hub has caught up, or gives the host up.
 async fn resume(hub: &Weak<Hub>) -> Option<ClientEventStream> {
     let mut wait = FIRST_WAIT;
+    let lost = Instant::now();
+    let looked_up = hub.upgrade()?.signing.is_vscodes();
+    let longest = if looked_up {
+        LONGEST_LOOK
+    } else {
+        LONGEST_WAIT
+    };
     loop {
         let dial = hub.upgrade()?.dial.clone()?;
         match dial().await {
@@ -52,11 +65,11 @@ async fn resume(hub: &Weak<Hub>) -> Option<ClientEventStream> {
                 let heard = client.events();
                 match Box::pin(hub.upgrade()?.caught_up(client)).await {
                     Caught::Up => return Some(heard),
-                    Caught::Refused => {
+                    Caught::Refused if !looked_up => {
                         hub.upgrade()?.refused.send_replace(true);
                         return None;
                     }
-                    Caught::Behind => {}
+                    Caught::Behind | Caught::Refused => {}
                 }
             }
             Err(connect::Error::Refused(_)) => {
@@ -65,8 +78,12 @@ async fn resume(hub: &Weak<Hub>) -> Option<ClientEventStream> {
             }
             Err(_) => {}
         }
+        if looked_up && lost.elapsed() >= RETURNS_WITHIN {
+            hub.upgrade()?.refused.send_replace(true);
+            return None;
+        }
         tokio::time::sleep(wait).await;
-        wait = (wait * 2).min(LONGEST_WAIT);
+        wait = (wait * 2).min(longest);
     }
 }
 
@@ -117,7 +134,7 @@ impl Hub {
                 let mut stale: HashSet<String> = chats.into_iter().chain(sessions).collect();
                 for snapshot in result.snapshots {
                     if let SnapshotState::Root(root) = &snapshot.state {
-                        locked(&self.agents).clone_from(&root.agents);
+                        self.root_read(root);
                         continue;
                     }
                     if self.open.session(&snapshot.resource).is_some() {
@@ -150,9 +167,12 @@ impl Hub {
                     Err(_) => return Caught::Behind,
                 };
                 *locked(&self.client) = client;
+                // A host started since numbers its actions afresh.
+                let seq = u64::try_from(initialized.server_seq).unwrap_or_default();
+                self.last_seq.store(seq, Ordering::Release);
                 for snapshot in initialized.snapshots {
                     if let SnapshotState::Root(root) = snapshot.state {
-                        locked(&self.agents).clone_from(&root.agents);
+                        self.root_read(&root);
                     }
                 }
                 for channel in sessions.iter().chain(&chats) {

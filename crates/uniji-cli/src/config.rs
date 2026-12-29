@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use uniji_config::config_keys::{ConfigKey, config_keys};
 use uniji_config::layers::Layered;
-use uniji_config::{BackendKind, Instance};
+use uniji_config::{BackendKind, Instance, UserConfig};
 use uniji_daemon::agent_plugins::{AgentPlugins, Found};
 use uniji_daemon::browse::Roots;
 
@@ -200,7 +200,7 @@ pub fn check_layered(
     let config = &layered.config;
     let catalog = config.resolve(path)?;
     let roots = Roots::resolve(&config.files.roots, instance)?;
-    let plugins = AgentPlugins::configured(&config.plugins);
+    let plugins = agent_plugins(config, instance);
     let found = plugins.read();
     let unserved: Vec<(&String, &BackendKind)> = config
         .backends
@@ -292,6 +292,17 @@ pub fn check_layered(
         )?;
     }
     Ok(())
+}
+
+/// The plugins `config` names, as the daemon of `instance` reads them.
+pub fn agent_plugins(config: &UserConfig, instance: &Instance) -> AgentPlugins {
+    let number = |part: &str| part.parse().unwrap_or(0);
+    let version = semver::Version::new(
+        number(env!("CARGO_PKG_VERSION_MAJOR")),
+        number(env!("CARGO_PKG_VERSION_MINOR")),
+        number(env!("CARGO_PKG_VERSION_PATCH")),
+    );
+    AgentPlugins::configured(&config.plugins, instance, version)
 }
 
 /// The plugins with hooks, listed since another tool may have put them there.

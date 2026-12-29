@@ -113,9 +113,18 @@ async fn run(
     cwd: Option<&Path>,
     door: Door<'_>,
 ) -> Result<Ended, Failure> {
+    fed(hook, split(command, cwd)?, input, door).await
+}
+
+/// Runs `command` for `hook` on `input`, and reads how it ended.
+pub(super) async fn fed(
+    hook: &Hook,
+    command: tokio::process::Command,
+    input: &str,
+    door: Door<'_>,
+) -> Result<Ended, Failure> {
     let seconds = hook.timeout_seconds();
     let deadline = deadline_in(Duration::from_secs(seconds));
-    let command = split(command, cwd)?;
     let ran = output_by(deadline, hook.event, command, input, door).await;
     ended(&ran?.ok_or(Failure::TimedOut(seconds))?)
 }

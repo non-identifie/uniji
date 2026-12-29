@@ -4852,6 +4852,13 @@
           "description": "Started unattended. Written only when true.",
           "type": "boolean"
         },
+        "unfinishedTurn": {
+          "description": "What was said in the turn running when a side chat was asked, as its agent is told it ahead\nof the first prompt. Written only when there is any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "version": {
           "default": 0,
           "description": "The format version the file was created in. Zero in a file written\nbefore the header carried one.",

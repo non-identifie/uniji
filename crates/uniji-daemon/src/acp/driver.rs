@@ -109,10 +109,10 @@ pub(crate) fn drive_turns(
             }
             let title = title_from(&prompt);
             state.hooks.tell_of_start(&session_id, &mut prompt.prompt);
-            let quoted = if prompt.extension_meta.contains_key(crate::hooks::HOOK_META) {
-                None
+            let told_first = if prompt.extension_meta.contains_key(crate::hooks::HOOK_META) {
+                Vec::new()
             } else {
-                crate::side_chat::quoted_selection(&state, &session_id).await
+                crate::side_chat::told_first(&state, &session_id).await
             };
             let id = record_handed(&state, &session_id, &transcript, &prompt).await;
             let message_id = minted_message_id(id);
@@ -129,7 +129,7 @@ pub(crate) fn drive_turns(
                 transcript: &transcript,
                 state: &state,
             };
-            let handed: Vec<_> = quoted.into_iter().chain(prompt.prompt).collect();
+            let handed: Vec<_> = told_first.into_iter().chain(prompt.prompt).collect();
             let outcome = run_turn(
                 &sink,
                 session.as_mut(),

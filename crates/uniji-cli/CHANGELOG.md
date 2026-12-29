@@ -2,13 +2,28 @@
 
 ## Unreleased
 
-- `session::named`, `session::every`, `session::is_archived` and `instance_in`: what a verb a build
+- `ServerKind::vscode` is this machine's VS Code, relayed by default, and `ServerKind::present`
+  finds a kind that has no port to answer on (**breaking**: a literal names it).
+- `uniji server add --kind vscode` takes no `--address`, and `uniji server discover` lists VS Code
+  when it is installed. `discover::Found` holds where a server listens in `listens`, a `Listens`
+  that is `None` for VS Code, and `address` and `port` are `null` for it in `--json`
+  (**breaking**).
+- The daemon logs nothing of the WebSocket library, whose lines hold the URLs it connects to.
+- `session::named`, `session::every`, `session::is_archived` and `InstanceArgs`: what a verb a build
   adds needs to read the daemon's sessions, in the instance it was started for.
 - `uniji session tail --turns <N>` prints the last N turns, a running one marked, with a line per
   tool call. The session server's `read_reply` takes `turns` too, and answers at most 50,000
   characters, saying what it cut. `session::tail` takes the turns asked for (**breaking**).
+- `uniji session answer <ID>` prints what a session waits on a person for and answers it, by option,
+  by form field, or declined or dismissed. It is refused inside a session (exit `6`), and a request
+  no longer pending exits `11`, a new kind, `notPending`. `session::requests` and `session::answer`
+  are the verb.
 - The session server's `get_session` reads one session's details, the caller's without an `id`:
   state, last error, settings, usage, checkout, parent and background work.
+- `uniji session set [ID]` changes a session's model, effort, mode or any other option, a running
+  one's included, and exits 6 on a value only a person can confirm. `session::set` is the verb.
+- The session server's `configure_session` changes the same options, the caller's own without an
+  `id`.
 - The session server's tools refuse an argument they do not take, naming it and those they take, and
   their schemas say `additionalProperties: false` (**breaking**).
 - The session server's `list_sessions` answers `{sessions, left_out}` rather than an array

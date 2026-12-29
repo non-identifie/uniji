@@ -1,5 +1,6 @@
 //! What each session tool takes.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
@@ -27,7 +28,7 @@ pub(super) struct ArchiveArgs {
     pub(super) id: Option<String>,
     /// What you checked.
     pub(super) note: Option<String>,
-    /// Skips the checks, only when the person dismissed them.
+    /// Skips the checks, only when the user dismissed them.
     pub(super) force: Option<bool>,
 }
 
@@ -56,8 +57,30 @@ pub(super) struct CloseArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(super) struct ConfigureArgs {
+    /// From `list_sessions`; absent is this session.
+    pub(super) id: Option<String>,
+    /// A value or name the agent offers, as for effort and mode.
+    pub(super) model: Option<String>,
+    pub(super) effort: Option<String>,
+    pub(super) mode: Option<String>,
+    /// Others, by their id in `get_session`'s settings.
+    #[serde(default)]
+    #[schemars(schema_with = "options_schema")]
+    pub(super) options: Option<BTreeMap<String, serde_json::Value>>,
+}
+
+fn options_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "object",
+        "additionalProperties": {"type": ["string", "boolean"]},
+    })
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(super) struct AttachArgs {
-    /// Absolute, ~/, or relative to this session's directory, inside a directory the daemon
+    /// Absolute, ~/, or relative to this session's directory, in a directory the daemon
     /// reads; at most 32 MiB.
     pub(super) path: String,
 }
@@ -80,14 +103,14 @@ pub(super) struct StartArgs {
     /// Run in a new worktree of that repository.
     pub(super) worktree: Option<bool>,
     pub(super) title: Option<String>,
-    /// Its first message, sent without waiting for the turn.
+    /// Its first message; the turn is not awaited.
     pub(super) prompt: Option<String>,
     /// A value or name the agent offers, as for effort and mode.
     pub(super) model: Option<String>,
     pub(super) effort: Option<String>,
     /// The approval and sandboxing preset, such as read-only.
     pub(super) mode: Option<String>,
-    /// For automation nobody watches: listed apart, reaching the person only when it needs them.
+    /// For automation nobody watches: listed apart, reaching the user only when it needs them.
     pub(super) unattended: Option<bool>,
     /// Message this session when that turn ends: no need to wait.
     pub(super) notify_on_finish: Option<bool>,
@@ -120,9 +143,9 @@ pub(super) enum UntilArg {
 pub(super) struct WaitArgs {
     /// From `list_sessions`.
     pub(super) id: String,
-    /// Default idle, the turn's end; `requires_action` also stops once it needs the person.
+    /// Default idle, the turn's end; `requires_action` also stops once it needs the user.
     pub(super) until: Option<UntilArg>,
-    /// Seconds, default 50; a client may cut off a longer call.
+    /// Seconds, default 50; a client may cut a longer call.
     pub(super) timeout: Option<u64>,
 }
 
@@ -140,4 +163,6 @@ pub(super) struct ReadReplyArgs {
 pub(super) struct RequestAttentionArgs {
     /// One line, at most 200 characters, what to act on first.
     pub(super) reason: String,
+    /// Markdown: links, what to decide. At most 2,000 characters.
+    pub(super) details: Option<String>,
 }

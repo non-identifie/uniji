@@ -1,6 +1,6 @@
 //! A server kind a build connects to, and what `uniji server add` and the terminal client
-//! do for it. Every build registers `uniji`, `ahp`, `ssh` and [`crate::translated`]'s; a build that
-//! links more passes its own through [`crate::Extras::kinds`].
+//! do for it. Every build registers `uniji`, `ahp`, `vscode`, `ssh` and [`crate::translated`]'s; a
+//! build that links more passes its own through [`crate::Extras::kinds`].
 
 use std::collections::BTreeMap;
 
@@ -43,6 +43,8 @@ pub struct ServerKind {
     /// How `uniji server discover` tells its server from a stranger on this machine; without
     /// one, it is never found.
     pub recognise: Option<crate::discover::Recognise>,
+    /// For a kind with no address: whether this machine has it.
+    pub present: Option<fn() -> bool>,
     /// Whether the default instance's daemon relays a server of the kind whose `relay` is
     /// unset.
     pub relayed_by_default: bool,
@@ -61,12 +63,15 @@ pub struct ReadOut {
 
 /// What [`ServerKind::login`] reads from and asks with.
 pub struct Asking<'a> {
+    /// Where the server answers, as the file has it.
+    pub address: &'a str,
     /// `--username`, or the one the link or the file holds.
     pub username: Option<&'a str>,
     /// The credential already kept under the id.
     pub held: &'a Credential,
     /// What [`ServerKind::read_address`] kept.
     pub fields: &'a BTreeMap<String, String>,
+    pub(crate) translator: &'a Translator,
     pub(crate) ask: &'a dyn Fn(&str) -> Result<String>,
 }
 
@@ -116,6 +121,7 @@ impl ServerKind {
             keys: &[],
             session_tools: None,
             recognise: None,
+            present: None,
             relayed_by_default: false,
         }
     }
@@ -156,7 +162,26 @@ impl ServerKind {
             keys: &[],
             session_tools: None,
             recognise: None,
+            present: None,
             relayed_by_default: false,
+        }
+    }
+
+    /// This machine's VS Code, whose own Agent Host Protocol host is looked up at each
+    /// connection and holds its agents' sign-ins.
+    #[must_use]
+    pub fn vscode() -> Self {
+        Self {
+            name: "vscode",
+            connect: Some(|_, _| Box::pin(crate::vscode::connect())),
+            read_address: None,
+            login: None,
+            translator_dir: None,
+            keys: &[],
+            session_tools: None,
+            recognise: None,
+            present: Some(crate::vscode::is_present),
+            relayed_by_default: true,
         }
     }
 
@@ -172,6 +197,7 @@ impl ServerKind {
             keys: &[],
             session_tools: None,
             recognise: None,
+            present: None,
             relayed_by_default: false,
         }
     }
@@ -183,9 +209,9 @@ impl ServerKind {
     }
 }
 
-/// `uniji`, `ahp`, the translated kinds, then `extra`, then `ssh`, in the order a build lists them.
+/// `uniji`, `ahp`, `vscode`, the translated kinds, then `extra`, then `ssh`, in the order a build lists them.
 pub(crate) fn every(extra: &[ServerKind]) -> Vec<ServerKind> {
-    let mut kinds = vec![ServerKind::uniji(), ServerKind::ahp()];
+    let mut kinds = vec![ServerKind::uniji(), ServerKind::ahp(), ServerKind::vscode()];
     kinds.extend(crate::translated::kinds());
     kinds.extend_from_slice(extra);
     kinds.push(ServerKind::ssh());

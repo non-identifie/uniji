@@ -79,6 +79,7 @@ pub struct ForkLog {
     pub(super) reply: &'static str,
     pub(super) cursors: CursorStub,
     pub(super) modes: ModeStub,
+    pub(super) models: Option<ConfigOptionsStub>,
     pub(super) prompts: Arc<std::sync::Mutex<Vec<PromptTaken>>>,
     pub(super) setups: SetupLog,
     pub(super) system_prompts: SystemPromptLog,
@@ -98,6 +99,7 @@ impl Default for ForkLog {
             reply: "answered",
             cursors: CursorStub::default(),
             modes: ModeStub::default(),
+            models: None,
             prompts: Arc::default(),
         }
     }
@@ -194,6 +196,36 @@ impl ForkLog {
     pub fn refusing_modes(mut self) -> Self {
         self.modes.refuses = true;
         self
+    }
+
+    /// A log whose agent declares a model, `standard` to start with.
+    #[must_use]
+    pub fn with_models() -> Self {
+        Self {
+            models: Some(ConfigOptionsStub::declaring(&CONFIG_MODELS)),
+            ..Self::default()
+        }
+    }
+
+    fn created_as(&self, session_id: String, request: &NewSessionRequest) -> NewSessionResponse {
+        self.setups.record_new(request);
+        self.system_prompts
+            .record("session/new", request.system_prompt.as_ref());
+        self.created.fetch_add(1, Ordering::SeqCst);
+        let options = self.models.as_ref().map(|stub| stub.declare(&session_id));
+        NewSessionResponse::new(session_id)
+            .modes(self.modes.state())
+            .config_options(options)
+    }
+
+    fn answer_set(
+        &self,
+        request: &SetSessionConfigOptionRequest,
+    ) -> Result<SetSessionConfigOptionResponse, agent_client_protocol::Error> {
+        self.models
+            .as_ref()
+            .ok_or_else(agent_client_protocol::Error::method_not_found)?
+            .answer_set(request)
     }
 
     /// Each `session/set_mode` answered: the ACP session and the mode.
@@ -311,15 +343,8 @@ pub(crate) fn forking_stub_agent(
                 })
                 .await
                 .if_request(async |request: NewSessionRequest, responder| {
-                    log.setups.record_new(&request);
-                    log.system_prompts
-                        .record("session/new", request.system_prompt.as_ref());
-                    log.created.fetch_add(1, Ordering::SeqCst);
                     let n = next_session.fetch_add(1, Ordering::SeqCst);
-                    responder.respond(
-                        NewSessionResponse::new(format!("{id_prefix}-{n}"))
-                            .modes(log.modes.state()),
-                    )
+                    responder.respond(log.created_as(format!("{id_prefix}-{n}"), &request))
                 })
                 .await
                 .if_request(async |request: CloseSessionRequest, responder| {
@@ -347,6 +372,10 @@ pub(crate) fn forking_stub_agent(
                         ForkSessionResponse::new(format!("{id_prefix}-{n}"))
                             .modes(log.modes.state()),
                     )
+                })
+                .await
+                .if_request(async |request: SetSessionConfigOptionRequest, responder| {
+                    responder.respond_with_result(log.answer_set(&request))
                 })
                 .await
                 .if_request(async |request: SetSessionModeRequest, responder| {

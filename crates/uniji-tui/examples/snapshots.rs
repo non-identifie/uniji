@@ -1,7 +1,8 @@
 //! Draws every session of a backend as text, for review: each session's
 //! transcript at every level, in windows of 40, 80, 120 and 160 columns, and
 //! the views a person opens over a session, at the floor and at 80 by 24: the
-//! first session with background work, else the last.
+//! first session with background work, else the last. Last, the list with sample
+//! items on four idle rows, since a fixture server publishes none.
 //!
 //! ```sh
 //! cargo run -p uniji-tui --example snapshots -- ws://127.0.0.1:8430 target/tui-snapshots [case…]
@@ -10,7 +11,8 @@
 //! The backend is reached over a WebSocket link with no token, as a fixture
 //! server asks for none. A `case` keeps the sessions whose id starts with it.
 //! Each file is `<session id>.<columns>.txt`, and the views'
-//! `views.<session id>.<columns>x<rows>.txt`.
+//! `views.<session id>.<columns>x<rows>.txt`, and the items list's
+//! `items.<columns>x<rows>.txt`.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -22,12 +24,14 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Cell;
 use ratatui::layout::Size;
+use serde_json::{Value, json};
 
-use uniji_client::merge::{Opened, SessionKey};
+use uniji_client::merge::{ListState, Opened, SessionKey};
 use uniji_client::{WebSocketLink, handshake};
 use uniji_protocol::initialize::Implementation;
 use uniji_tui::keymap::Action;
 use uniji_tui::rows::Level;
+use uniji_tui::sessions::{self, Reading, Section};
 use uniji_tui::{Capabilities, Client, FLOOR, Shell};
 
 const WIDTHS: [u16; 4] = [40, 80, 120, 160];
@@ -101,6 +105,17 @@ async fn main() -> Result<()> {
             std::fs::write(&file, views(client.shell_mut(), window))
                 .with_context(|| format!("writing {}", file.display()))?;
         }
+    }
+    let shell = client.shell_mut();
+    shell.read(with_items(shell.reading()));
+    if shell.front() != uniji_tui::Pane::List {
+        shell.run(Action::Sessions);
+    }
+    for window in VIEW_WINDOWS {
+        let file = out.join(format!("items.{}x{}.txt", window.width, window.height));
+        shell.resize(window);
+        std::fs::write(&file, frame(shell, window))
+            .with_context(|| format!("writing {}", file.display()))?;
     }
     Ok(())
 }
@@ -248,6 +263,47 @@ fn views(shell: &mut Shell, window: Size) -> String {
         }
     }
     text
+}
+
+/// `reading` cut to its first four idle rows, holding in turn: one item, two
+/// open ones, one out of date and one marked in a word no client knows.
+fn with_items(reading: &Reading) -> Reading {
+    let item = |mark: &str, word: &str, urgency: &str, read_at: u64| {
+        json!({
+            "kind": "change_request",
+            "name": "Proposal",
+            "state": {"word": word, "mark": mark, "urgency": urgency, "changed_at": read_at},
+            "read_at": read_at,
+            "holds_for": 600_000,
+        })
+    };
+    let now = reading.now;
+    let samples: [Vec<Value>; 4] = [
+        vec![item("running", "building", "active", now)],
+        vec![
+            item("failed", "failing", "blocked", now),
+            item("ready", "ready", "ready", now),
+        ],
+        vec![item("failed", "failing", "blocked", 0)],
+        vec![item("siren", "paging", "paging", now)],
+    ];
+    let idle = sessions::file(reading.rows(), "", false)
+        .into_iter()
+        .filter(|filed| filed.section == Section::Idle)
+        .flat_map(|filed| filed.rows);
+    let rows = idle
+        .zip(samples)
+        .map(|(row, items)| {
+            let mut row = row.clone();
+            row.info
+                .set_extension("sh.uniji/items", &json!({ "items": items }));
+            row
+        })
+        .collect();
+    Reading {
+        list: ListState::Loaded(rows),
+        ..reading.clone()
+    }
 }
 
 fn frame(shell: &Shell, window: Size) -> String {
