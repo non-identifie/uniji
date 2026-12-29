@@ -26,10 +26,10 @@ record = "docs/backends/checks/hydra-ahp-0.1.22.md"
 run = "https://github.com/non-identifie/uniji/actions/runs/52139682647"
 
 [opencode]
-version = "2.6.7"
-checked = "2026-12-27"
-record = "docs/backends/checks/opencode-2.6.7.md"
-run = "https://github.com/non-identifie/uniji/actions/runs/52139682647"
+version = "2.7.0"
+checked = "2026-12-29"
+record = "docs/backends/checks/opencode-2.7.0.md"
+run = "https://github.com/non-identifie/uniji/actions/runs/52523991472"
 
 [paseo]
 version = "0.23.0"
