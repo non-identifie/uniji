@@ -130,7 +130,7 @@ under `-32600` are for a developer:
 | `-31004` | `noProvider` | | The server has no agent it can run | `session/new`, `session/options` |
 | `-32602` | `unknownAgent` | `name`, `available?` | The server offers no agent by that name | `session/new`, `session/options`, `_sh.uniji/auth/status`, `_sh.uniji/auth/login`, `_sh.uniji/auth/logout` |
 | `-32602` | `noDefault` | `what` (`agent`, `cwd`) | The request named none, and the server has no usable default | `session/new`, `session/options` |
-| `-32602` | `cwdUnavailable` | `cwd`, `detail?` | The directory is relative, missing, unreadable or not a directory | `session/new`, `session/options`, `session/fork` |
+| `-32602` | `cwdUnavailable` | `cwd`, `detail?` | The directory is relative, missing, unreadable or not a directory | `session/new`, `session/options`, `session/fork`, `_sh.uniji/session/diff` |
 | `-32602` | `notAbsolute` | `path` | The path a directory listing was asked for is relative | `session/new`, `_sh.uniji/directory/list` |
 | `-32602` | `notARepository` | `cwd` | The directory is not in a git repository, so it has no worktree to make | `session/new` |
 | `-32602` | `noCommits` | `cwd` | The directory is in a git repository with no commit to cut a worktree from | `session/new` |
@@ -150,10 +150,11 @@ under `-32600` are for a developer:
 | `-32602` | `rewindUnsupported` | | The session's `capabilities.rewind` does not list the mode asked for | `_sh.uniji/session/rewind` |
 | `-32602` | `forkUnsupported` | | The session's `capabilities.fork` is absent, or lists only `context` and the fork has no `prompt`; or the fork is a side chat, and `capabilities.fork.sideChat` is not `true` or it has no `prompt` | `session/fork` |
 | `-32602` | `noForkPoint` | `detail?` | The session cannot be cut at the point asked for | `session/fork`, `_sh.uniji/session/rewind` |
+| `-32602` | `explainUnsupported` | | The session's `capabilities.explain` is absent: the server has no agent to explain its commands | `_sh.uniji/session/explain` |
 | `-32602` | `answerRequired` | `key` | An elicitation's answer leaves out a required field | `_sh.uniji/elicitation/respond` |
 | `-32602` | `answerRefused` | `key?`, `detail?` | The server or the agent refused the answer to an elicitation, over the field `key` when it names one | `_sh.uniji/elicitation/respond` |
 | `-32602` | `optionRefused` | `detail?`, `confirm?` | The agent refused the value of a config option, or with `confirm` takes it only once a person confirms it ([session-config-options.md](./session-config-options.md#a-set-the-agent-holds)) | `session/set_config_option` |
-| `-32602` | `archiveHeld` | `detail`, `hook?` | A guard of `PreArchive` refused the archive, or failed where a failure reads as a refusal; `detail` is its reason and `hook` its command. With several objections, `detail` lists each with its hook and `hook` is the first that refused | `session/archive` |
+| `-32602` | `archiveHeld` | `detail`, `hook?` | A guard of `PreArchive` refused the archive, or failed where a failure reads as a refusal; `detail` is its reason and `hook` its command. With several objections, `detail` lists each with its hook and `hook` is the first that refused. Also when the agent was already asked to check and the session is still open, with no `hook` | `session/archive` |
 | `-32602` | `promptDenied` | `detail` | A guard of `UserPromptSubmit` refused the prompt; `detail` is its reason. Nothing was recorded | `session/prompt`, `session/fork` |
 | `-32602` | `titleEmpty` | | The title is empty after trimming | `session/set_title` |
 | `-32602` | `titleTooLong` | `limit` | The title is over the limit, in characters | `session/set_title` |
@@ -162,7 +163,8 @@ under `-32600` are for a developer:
 | `-32602` | `nothingToName` | | The session has no message to generate a title from | `session/set_title` |
 | `-32602` | `sessionAsleep` | | No agent is bound to the session, and the request needs one | `session/set_title` |
 | `-32602` | `sessionReadOnly` | `detail?` | The agent will not let this connection drive the session | `session/prompt` |
-| `-32602` | `sessionArchived` | | The session is archived, and takes no such change until it is resumed | `_sh.uniji/session/set_mark`, `_sh.uniji/session/set_parent` |
+| `-32602` | `sessionArchived` | | The session is archived, and takes no such request until it is unarchived | `session/resume`, `_sh.uniji/session/set_mark`, `_sh.uniji/session/set_parent`, `_sh.uniji/session/detach` |
+| `-32602` | `notDetachable` | | The session is not a side chat tied to its parent, or its server cannot detach it | `_sh.uniji/session/detach` |
 | `-32602` | `tooManyBindings` | `limit` | The server holds as many push bindings as it takes | `_sh.uniji/push/register` |
 | `-32602` | `accessRevoked` | | The access the connection was admitted with has been revoked since | `_sh.uniji/push/register` |
 
@@ -194,12 +196,15 @@ of params that decode:
 | `session/rewind` | A `cursorId` the server did not issue, or one a rewind dropped (`noForkPoint`); a `mode` the session does not list (`rewindUnsupported`) |
 | `_sh.uniji/session/rewind` | A `mode` the session's `capabilities.rewind` does not list (`rewindUnsupported`); a `messageId` that names no prompt, or one the agent cannot cut before (`noForkPoint`) |
 | `session/fork` | A fork the session's `capabilities.fork` does not grant (`forkUnsupported`); a `cwd` `session/new` would refuse; a `cursorId` the server did not issue, or one beside a `messageId`; a `sideChat` beside either; a `messageId` that names no prompt, a `sideChat.messageId` that names no message, or a point the agent cannot cut at (`noForkPoint`); a `prompt` `session/prompt` would refuse, unless it is empty; a `systemPrompt` the agent cannot apply (`systemPromptUnsupported`); servers or roots `session/new` would refuse |
-| `session/resume` | A `replayFrom` cursor the server does not know; a `systemPrompt` the session's agent cannot apply (`systemPromptUnsupported`), or another than the bound agent holds (`systemPromptBound`); servers or roots `session/new` would refuse, or others than the bound agent holds (`setupBound`) |
+| `session/resume` | An archived session (`sessionArchived`); a `replayFrom` cursor the server does not know; a `systemPrompt` the session's agent cannot apply (`systemPromptUnsupported`), or another than the bound agent holds (`systemPromptBound`); servers or roots `session/new` would refuse, or others than the bound agent holds (`setupBound`) |
 | `_sh.uniji/file/upload` | `data` that is not base64, or larger once decoded than the advertised `maxSize` |
 | `_sh.uniji/file/fetch` | A `uri` outside the schemes the server issues; a file over `maxSize`; a `preview` of a file the server cannot draw a still of |
 | `session/set_title` | A title empty after trimming, or longer than 200 characters; no `title`, on a server that generates none; [a title that could not be generated](./session-setup.md#asking-for-a-title) |
 | `_sh.uniji/session/set_mark` | A mark the server does not know or does not serve; an archived session (`sessionArchived`) |
-| `_sh.uniji/session/set_parent` | A `parent` the server does not list, that is the session itself or under it, or that is a sub-agent; a sub-agent as the session; either one archived (`sessionArchived`) ([session-setup.md](./session-setup.md#moving-a-session)) |
+| `_sh.uniji/session/set_parent` | A `parent` the server does not list, that is the session itself or under it, or that is a sub-agent; a sub-agent or a side chat still tied to its parent as the session; either one archived (`sessionArchived`) ([session-setup.md](./session-setup.md#moving-a-session)) |
+| `_sh.uniji/session/detach` | A session that is not a tied side chat, or one the server cannot detach (`notDetachable`); an archived one (`sessionArchived`) ([session-setup.md](./session-setup.md#detaching-a-side-chat)) |
+| `_sh.uniji/session/diff` | A session whose directory is gone or cannot be read (`cwdUnavailable`) ([session-diff.md](./session-diff.md)) |
+| `_sh.uniji/session/explain` | A session that lists no `capabilities.explain` (`explainUnsupported`); a `toolCallId` the session does not hold, or one of a call that runs no command, or whose agent has not said its command yet ([tool-calls.md](./tool-calls.md#explaining-a-command)) |
 | `_sh.uniji/permission/respond` | An `optionId` the agent did not offer for that permission; an outcome other than `selected` or `cancelled`; `cancelled` on a server whose agent takes only an offered option ([permissions.md](./permissions.md#cancelling)) |
 | `_sh.uniji/elicitation/respond` | A response that does not fit the form (`answerRefused`); a required field left out, where the server checks it (`answerRequired`); a response the agent refused (`answerRefused`) |
 | `session/set_config_option` | Beyond [ACP's own](https://agentclientprotocol.com/protocol/v2/error#invalid-parameters): a value not of `type` `id` for the synthesised legacy `mode` option; a refusal by the agent, carrying its message ([session-config-options.md](./session-config-options.md)) |

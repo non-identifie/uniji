@@ -28,6 +28,7 @@ pub struct ForkFixture {
 #[derive(Debug, Default)]
 struct Armed {
     granted: Option<Vec<ForkHistory>>,
+    side_chats: bool,
     refuse_next: bool,
     received: usize,
 }
@@ -41,6 +42,11 @@ impl ForkFixture {
     /// Whatever the kinds, the fork is served by copying the transcript.
     pub fn grant(&self, history: Vec<ForkHistory>) {
         self.lock().granted = Some(history);
+    }
+
+    /// Grants side chats too, on every session but a side chat.
+    pub fn grant_side_chats(&self) {
+        self.lock().side_chats = true;
     }
 
     /// The backend's refusal, after admission: the next fork only.
@@ -57,8 +63,12 @@ impl ForkFixture {
         self.lock().granted.is_some()
     }
 
-    pub(crate) fn capability(&self) -> Option<ForkCapability> {
-        self.lock().granted.clone().map(ForkCapability::carrying)
+    pub(crate) fn capability(&self, is_a_side_chat: bool) -> Option<ForkCapability> {
+        let armed = self.lock();
+        armed.granted.clone().map(|history| ForkCapability {
+            side_chat: armed.side_chats && !is_a_side_chat,
+            ..ForkCapability::carrying(history)
+        })
     }
 
     fn receive(&self) -> bool {
@@ -106,6 +116,13 @@ pub(crate) async fn serve(
     if let Some(prompt) = &uniji.prompt {
         crate::ipc::refuse_unservable(prompt, &params.session_id, state).await?;
     }
+    let mut origin = match uniji.side_chat.clone() {
+        Some(asked) => {
+            kept.clear();
+            SessionOrigin::side_chat(params.session_id.clone(), asked)
+        }
+        None => SessionOrigin::forked(params.session_id.clone()),
+    };
     if let Some(message_id) = &uniji.message_id {
         let Some(cut) = kept.iter().position(|entry| {
             matches!(&entry.body, EntryBody::UserMessage(m) if m.message_id.to_string() == *message_id)
@@ -116,6 +133,12 @@ pub(crate) async fn serve(
             ));
         };
         kept.truncate(cut);
+    }
+    if uniji.side_chat.is_none() {
+        origin.through_message_id = kept.iter().rev().find_map(|entry| match &entry.body {
+            EntryBody::AgentMessage(message) => Some(message.message_id.to_string()),
+            body => body.prompt_message_id().map(ToString::to_string),
+        });
     }
 
     let request = uniji_protocol::daemon::titled(
@@ -130,7 +153,7 @@ pub(crate) async fn serve(
     let created = Box::pin(crate::ipc::make_session(
         request,
         started,
-        Some(SessionOrigin::forked(params.session_id.clone())),
+        Some(origin),
         Arc::clone(state),
     ))
     .await?;
@@ -147,6 +170,11 @@ pub(crate) async fn serve(
                 session: summary,
             }));
         }
+    }
+    if uniji.side_chat.is_some() {
+        crate::side_chat::start_safest(state, &session_id)
+            .await
+            .map_err(|untaken| RpcError::agent_failed(untaken, None))?;
     }
     crate::ipc::take_starting_values(&session_id, &params.config_options, state).await;
     if let Some(prompt) = uniji.prompt.filter(|prompt| !prompt.is_empty()) {

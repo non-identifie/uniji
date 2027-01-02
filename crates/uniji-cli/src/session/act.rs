@@ -21,6 +21,7 @@ use uniji_protocol::session::{
 use super::{Env, Which, call, caller, connect, refused, resolve, write};
 use crate::document;
 use crate::exit::{ExitKind, Failure};
+use crate::print::{await_response, is_archived, resume_to_prompt};
 use crate::terminal::neutralize;
 
 const ARCHIVE_HELD: &str = "not archived yet: the session's agent checks first, or its turn has \
@@ -108,15 +109,23 @@ pub async fn archive(
     Ok(())
 }
 
-/// `uniji session cancel`: ends the running turn and keeps the session.
+/// `uniji session cancel`: ends the running turn and keeps the session. An archived one runs no
+/// turn and stays archived, which is said on `said`.
 ///
 /// # Errors
 ///
 /// When no daemon runs or no session has `id`. Nothing answers a cancel, so a session with no
 /// turn running is not refused.
-pub async fn cancel(socket: &Path, id: &str) -> Result<()> {
+pub async fn cancel(socket: &Path, id: &str, said: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
     let mut connection = connect(socket).await?;
-    resume(&mut connection, id, "cancel").await?;
+    let request = ClientRequest::Resume(ResumeSessionRequest::of(id));
+    let (asked, _) = connection.writer.send(request).await?;
+    let resumed = await_response(&mut connection.lines, &asked).await?;
+    if is_archived(&resumed) {
+        let archived = format!("session {id} is archived, so no turn runs in it\n");
+        return write(said, &archived).await;
+    }
+    super::answered(&connection.initialized, "cancel", resumed)?;
     let cancel = CancelSessionNotification::new(id.to_string());
     connection.writer.send_cancel(cancel).await?;
     // A connection's frames are read in order, so a list answered says the cancel was taken;
@@ -182,7 +191,7 @@ pub async fn send(socket: &Path, id: &str, prompt: &str, steer: bool, env: Env<'
         name_sender(&mut request.meta, sender);
     }
     if steer {
-        resume(&mut connection, id, "send").await?;
+        resume_to_send(&mut connection, id).await?;
         return send_steer(&mut connection, id, request.steering()).await;
     }
     deliver_on(&mut connection, request).await
@@ -202,7 +211,7 @@ async fn deliver_on(
     connection: &mut uniji_client::daemon::Connection,
     request: PromptRequest,
 ) -> Result<()> {
-    resume(connection, &request.session_id.0, "send").await?;
+    resume_to_send(connection, &request.session_id.0).await?;
     let (sent, _) = connection
         .writer
         .send(ClientRequest::Prompt(request))
@@ -242,12 +251,13 @@ pub(super) async fn resume(
     id: &str,
     verb: &str,
 ) -> Result<()> {
-    let (sent, _) = connection
-        .writer
-        .send(ClientRequest::Resume(ResumeSessionRequest::of(id)))
-        .await?;
-    let payload = crate::print::await_response(&mut connection.lines, &sent).await?;
-    super::answered(&connection.initialized, verb, payload).map(drop)
+    let request = ClientRequest::Resume(ResumeSessionRequest::of(id));
+    call(connection, verb, request).await.map(drop)
+}
+
+async fn resume_to_send(connection: &mut uniji_client::daemon::Connection, id: &str) -> Result<()> {
+    let resumed = resume_to_prompt(&mut connection.writer, &mut connection.lines, id).await?;
+    super::answered(&connection.initialized, "send", resumed).map(drop)
 }
 
 async fn send_steer(
@@ -259,7 +269,7 @@ async fn send_steer(
         .writer
         .send(ClientRequest::Prompt(request))
         .await?;
-    let payload = crate::print::await_response(&mut connection.lines, &sent).await?;
+    let payload = await_response(&mut connection.lines, &sent).await?;
     if let ResponsePayload::Error(error) = &payload
         && error.reason() == Some("steeringUnsupported")
     {

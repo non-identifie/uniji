@@ -16,13 +16,11 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedReadHalf;
-use tokio::sync::Mutex;
 
 use uniji_daemon::adapter::{AdapterCtx, AdapterRegistry, AdapterRunner};
 use uniji_daemon::agent_plugins::AgentPlugins;
-use uniji_daemon::config::SessionConfig;
 use uniji_daemon::ipc;
-use uniji_daemon::state::{DaemonCommand, LabelOrigin, SessionEntry, SharedState};
+use uniji_daemon::state::{DaemonCommand, SessionEntry, SharedState};
 use uniji_plugins::PluginExtension;
 use uniji_plugins::wire::{
     self as plugin, CommandInvokedNotification, CommandsChangedNotification, ListCommandsResponse,
@@ -39,60 +37,12 @@ use uniji_protocol::{
 
 fn stand_in_entry(label: String, label_n: u64, adapter: String, generation: u64) -> SessionEntry {
     SessionEntry {
-        last_prompt_at: None,
-        label_origin: LabelOrigin::Ordinal,
-        title_requests: uniji_daemon::state::TitleRequests::default(),
         label,
         label_n,
         adapter,
         generation,
-        created_at: 0,
-        acp_session_id: None,
-        cwd: None,
-        repo: None,
-        worktree: None,
-        source_worktree: None,
-        errored: false,
-        prompt_tx: None,
-        binding: Arc::new(Mutex::new(())),
-        admission: Arc::default(),
-        turn: None,
-        transcript: Arc::new(uniji_daemon::session_file::Transcript::held(Vec::new())),
-        last_activity_at: None,
-        last_error: None,
-        config: SessionConfig::default(),
-        config_handle: None,
-        steer_handle: None,
-        prompt_capabilities: None,
-        forks: false,
-        system_prompt: None,
-        system_prompt_offer: None,
-        client_setup: uniji_daemon::client_setup::ClientSetup::default(),
-        setup_offer: uniji_protocol::session::SetupOffer::default(),
-        started_with_config: false,
-        archived_at: None,
-        usage: None,
-        available_commands: Vec::new(),
-        async_tasks: uniji_daemon::air_tasks::AsyncTasks::default(),
-        prompt_suggestions: uniji_daemon::air_suggestions::Predicted::default(),
-        agent_cursors: uniji_daemon::agent_cursors::AgentCursors::default(),
-        message_hops: 0,
-        unread_since: None,
-        pending_context_lost: None,
-        pending_worktree_recut: None,
-        pending_worktree_unrestored: None,
-        mark: uniji_protocol::session::SessionMark::Unmarked,
-        pending_archive: None,
-        archive_arm: 0,
-        attention: uniji_daemon::attention::Attention::Quiet,
-        finish_notice: None,
         notify: true,
-        scripted: false,
-        unattended: false,
-        parent: None,
-        origin: None,
-        inherits_through: None,
-        unfinished_turn: None,
+        ..SessionEntry::default()
     }
 }
 
@@ -119,7 +69,7 @@ fn session_list_runner() -> AdapterRunner {
             ready.ready();
             while let Some(command) = cmd_rx.recv().await {
                 match command {
-                    DaemonCommand::NewSession { reply, .. } => {
+                    DaemonCommand::OpenSession { reply, .. } => {
                         let label_n = state.next_label.fetch_add(1, Ordering::SeqCst);
                         let session_id = format!("{name}:{generation}:{label_n}");
                         let summary = SessionInfo {
@@ -133,30 +83,7 @@ fn session_list_runner() -> AdapterRunner {
                                 adapter: name.clone(),
                                 created_at: 0,
                                 state: Some(SessionState::Idle),
-                                last_error: None,
-                                headline: None,
-                                capabilities:
-                                    uniji_protocol::session::SessionInfoCapabilities::default(),
-                                prompt_capabilities: Box::default(),
-                                archived_at: None,
-                                usage: None,
-                                account: None,
-                                settings: None,
-                                checkout: None,
-                                last_prompt_at: None,
-                                turn_started_at: None,
-                                agent_session_id: None,
-                                background: None,
-                                background_paused: None,
-                                unread_since: None,
-                                mark: uniji_protocol::session::SessionMark::Unmarked,
-                                needs_user: None,
-                                attention: None,
-                                pending_archive: None,
-                                unattended: false,
-                                parent: None,
-                                origin: None,
-                                subagent: false,
+                                ..SessionInfoMeta::default()
                             },
                             extensions: serde_json::Map::new(),
                         };
@@ -185,7 +112,6 @@ fn session_list_runner() -> AdapterRunner {
                     | DaemonCommand::DeleteAcpSession { .. }
                     | DaemonCommand::ArchiveAcpSession { .. }
                     | DaemonCommand::UnarchiveAcpSession { .. }
-                    | DaemonCommand::ForkSession { .. }
                     | DaemonCommand::SessionOptions { .. }
                     | DaemonCommand::BindOffer { .. }
                     | DaemonCommand::RebindRewound { .. } => {}

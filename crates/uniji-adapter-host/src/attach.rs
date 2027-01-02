@@ -121,13 +121,17 @@ pub struct HostIdentity {
 /// The attach request as one line, newline included.
 #[must_use]
 pub fn attach_request() -> Vec<u8> {
-    let request = serde_json::json!({
+    encode(serde_json::json!({
         "jsonrpc": "2.0",
         "id": ATTACH_ID,
         "method": ATTACH_METHOD,
         "params": {},
-    });
-    let mut line = request.to_string().into_bytes();
+    }))
+}
+
+/// `frame` as one line of the stream, its newline included.
+pub(crate) fn encode(frame: impl Into<serde_json::Value>) -> Vec<u8> {
+    let mut line = frame.into().to_string().into_bytes();
     line.push(b'\n');
     line
 }

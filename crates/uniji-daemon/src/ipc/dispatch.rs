@@ -12,8 +12,8 @@ use uniji_protocol::daemon::{self, DaemonRequest};
 use uniji_protocol::{RpcError, request::ClientRequest, session::ListSessionsRequest};
 
 use super::agent_tools::{
-    Caller, caller, close_self, fork_self, own_session, send_self, set_self_title, start_self,
-    unnamed,
+    Caller, caller, caller_agent, close_self, fork_self, own_session, send_self, set_self_title,
+    start_self, unnamed,
 };
 use super::list::list_sessions;
 use crate::backend::{DaemonBackend, DaemonClient};
@@ -107,10 +107,14 @@ pub async fn handle_daemon_request(
             };
             let mut listed = list_sessions(request, state).await?;
             with_relayed_rows(&mut listed, with_archived, state);
+            let agent = caller_agent(state, &caller).await?;
             if let Value::Object(members) = &mut listed
                 && let Caller::Core(caller) | Caller::Relayed(caller, _) = caller
             {
                 members.insert("caller".to_string(), Value::String(caller));
+                if let Some(agent) = agent {
+                    members.insert("callerAgent".to_string(), Value::String(agent));
+                }
             }
             Ok(listed)
         }

@@ -114,6 +114,8 @@ does instead. ACP's own, in `capabilities.session`, are in
 | `sh.uniji/page` | `capabilities.session._meta` | An open answers the whole transcript, with no `earlier` |
 | `sh.uniji/archiveForce` | `capabilities.session._meta` | `force` is ignored, and no guard runs |
 | `sh.uniji/pendingArchive` | `capabilities.session._meta` | No row says it is about to be archived, and a client offers no way to keep one |
+| `sh.uniji/diff` | `capabilities.session._meta` | A client shows no diff of a session's work ([session-diff.md](./session-diff.md)) |
+| `sh.uniji/references` | `capabilities.session._meta` | A client offers no list of what a session named ([session-references.md](./session-references.md)) |
 | `sh.uniji/generateTitle` | `capabilities.session._meta` | A `session/set_title` with no `title` is refused `INVALID_PARAMS`, and a client offers no way to ask for one |
 
 ### What each session grants
@@ -142,9 +144,10 @@ A persisting server MUST keep, for every session it restores:
 | Its id, unchanged | [session-setup.md](./session-setup.md#session-ids) |
 | Its row: title, agent, `cwd` and `updatedAt` | [session-setup.md](./session-setup.md#setting-a-sessions-title), [session-state.md](./session-state.md#the-row) |
 | A title a person or a generated title set, as outranking what an agent volunteers | [session-setup.md](./session-setup.md#titles-an-agent-volunteers) |
-| `archivedAt`, persisted before an archive or a resume answers | [session-setup.md](./session-setup.md#archiving-a-session) |
+| `archivedAt`, persisted before an archive or an unarchive answers | [session-setup.md](./session-setup.md#archiving-a-session) |
 | Its mark | [session-setup.md](./session-setup.md#pinning-or-setting-aside-a-session) |
 | Its `parent`, as last moved, and its `origin` | [session-setup.md](./session-setup.md#moving-a-session), [session-state.md](./session-state.md#origin) |
+| Whether a side chat is detached | [session-setup.md](./session-setup.md#detaching-a-side-chat) |
 | A dismissed request, until a person next writes | [session-setup.md](./session-setup.md#dismissing-a-request) |
 | Its transcript, with a turn the restart cut off settled `cancelled` | [prompt-turn.md](./prompt-turn.md#a-turn-a-restart-cut-off) |
 | The last option set it recorded, with its values | [session-config-options.md](./session-config-options.md#across-close-and-restart) |

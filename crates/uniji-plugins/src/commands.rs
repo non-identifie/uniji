@@ -51,75 +51,40 @@ pub const MAX_NAME_CHARS: usize = 64;
 pub const MAX_DESCRIPTION_CHARS: usize = 256;
 
 /// A registration this build will not record.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum RegisterError {
+    #[error("a plugin must name itself to register")]
     EmptyPluginName,
+    #[error("a command name must not be empty")]
     EmptyCommandName,
     /// A name carrying [`COMMAND_SEPARATOR`], which would make the qualified
     /// form ambiguous — plugin `a:b` command `c` and plugin `a` command `b:c`
     /// would be one name.
-    NameCarriesSeparator {
-        name: String,
-    },
+    #[error("plugin and command names must not contain {COMMAND_SEPARATOR:?} (in {name:?})")]
+    NameCarriesSeparator { name: String },
     /// A name carrying whitespace, which no composer can round-trip: a
     /// slash-command line ends the name at the first space and calls the rest
     /// arguments, so `foo bar` would be advertised and then never invocable.
-    NameCarriesWhitespace {
-        name: String,
-    },
+    #[error(
+        "plugin and command names must not contain whitespace — a composer ends \
+         the name there and calls the rest arguments (in {name:?})"
+    )]
+    NameCarriesWhitespace { name: String },
     /// A plugin name another live connection registered under. Two holders
     /// would list the same qualified name twice, and it would resolve to
     /// neither.
-    PluginNameHeld {
-        plugin: String,
-    },
-    TooManyCommands {
-        count: usize,
-    },
-    NameTooLong {
-        name: String,
-    },
-    DescriptionTooLong {
-        command: String,
-    },
+    #[error(
+        "another connection is registered as plugin {plugin:?}; a plugin name \
+         is held until that connection ends"
+    )]
+    PluginNameHeld { plugin: String },
+    #[error("a registration carries at most {MAX_COMMANDS} commands, not {count}")]
+    TooManyCommands { count: usize },
+    #[error("plugin and command names are at most {MAX_NAME_CHARS} characters (in {name:?})")]
+    NameTooLong { name: String },
+    #[error("a description is at most {MAX_DESCRIPTION_CHARS} characters (for {command:?})")]
+    DescriptionTooLong { command: String },
 }
-
-impl std::fmt::Display for RegisterError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::EmptyPluginName => f.write_str("a plugin must name itself to register"),
-            Self::EmptyCommandName => f.write_str("a command name must not be empty"),
-            Self::NameCarriesSeparator { name } => write!(
-                f,
-                "plugin and command names must not contain {COMMAND_SEPARATOR:?} (in {name:?})"
-            ),
-            Self::NameCarriesWhitespace { name } => write!(
-                f,
-                "plugin and command names must not contain whitespace — a composer ends \
-                 the name there and calls the rest arguments (in {name:?})"
-            ),
-            Self::PluginNameHeld { plugin } => write!(
-                f,
-                "another connection is registered as plugin {plugin:?}; a plugin name \
-                 is held until that connection ends"
-            ),
-            Self::TooManyCommands { count } => write!(
-                f,
-                "a registration carries at most {MAX_COMMANDS} commands, not {count}"
-            ),
-            Self::NameTooLong { name } => write!(
-                f,
-                "plugin and command names are at most {MAX_NAME_CHARS} characters (in {name:?})"
-            ),
-            Self::DescriptionTooLong { command } => write!(
-                f,
-                "a description is at most {MAX_DESCRIPTION_CHARS} characters (for {command:?})"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for RegisterError {}
 
 /// What one name resolved to.
 #[derive(Debug)]

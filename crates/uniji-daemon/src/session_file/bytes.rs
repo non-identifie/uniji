@@ -9,10 +9,10 @@ use uniji_protocol::session_options::SessionConfigOption;
 use super::{
     Record, SessionHeader, Transcript, append_entry, persist_entries, persist_header,
     persist_rebound, persist_rewound, record_archive_armed, record_background, record_child_report,
-    record_closed, record_config, record_entry, record_finish_notice, record_generated,
-    record_mark, record_moved, record_needs_user, record_prompt, record_rename, record_title,
-    record_unread, record_worktree_branch, record_worktree_kept, record_worktree_released,
-    record_worktree_source, transcript_file_name, update_entry,
+    record_closed, record_config, record_detached, record_entry, record_finish_notice,
+    record_generated, record_mark, record_moved, record_needs_user, record_prompt, record_rename,
+    record_title, record_unread, record_worktree_branch, record_worktree_kept,
+    record_worktree_released, record_worktree_source, transcript_file_name, update_entry,
 };
 use crate::attention::{Attention, Request};
 use crate::config::SessionConfig;
@@ -203,6 +203,7 @@ async fn write_the_rest(state: &SharedState) {
     }
     record_moved(state, SESSION, Some("stub:1:above")).await;
     record_moved(state, SESSION, None).await;
+    record_detached(state, SESSION).await;
     let mut attention = Attention::default();
     attention.raise(Request::new("Sign in", None), 0);
     record_needs_user(state, SESSION, &attention).await;

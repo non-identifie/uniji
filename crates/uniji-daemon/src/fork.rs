@@ -22,9 +22,9 @@ use uniji_protocol::{
 use uniji_server::air::AirName;
 use uniji_server::fold::minted_message_id;
 
-use crate::adapter::adapter_sender;
+use crate::adapter::{adapter_sender, ask};
 use crate::hooks::Opened;
-use crate::state::{DaemonCommand, SharedState};
+use crate::state::{DaemonCommand, OpenAsk, OpenOrigin, SharedState};
 
 /// The adapters that read the AIR cut point; any other one ignores it
 /// silently. Their `agentInfo.name`, in the npm and the compiled binary form
@@ -288,9 +288,18 @@ pub(crate) async fn serve(
     let state = state.clone();
     // A connection that closes drops its request, and a side chat left half made would stand in
     // its source's mode.
-    tokio::spawn(
-        async move { make(params, source, cut, unfinished_turn, cwd, title, &state).await },
-    )
+    tokio::spawn(async move {
+        Box::pin(make(
+            params,
+            source,
+            cut,
+            unfinished_turn,
+            cwd,
+            title,
+            &state,
+        ))
+        .await
+    })
     .await
     .map_err(|error| RpcError::internal_error(format!("the fork did not finish: {error}")))?
 }
@@ -338,6 +347,11 @@ async fn make(
                 .transcript
                 .get(kept)
                 .map_or(u64::MAX, |entry| entry.id);
+            let origin = if kept == 0 {
+                origin
+            } else {
+                SessionOrigin::forked_through(source_id.clone(), message_id.clone())
+            };
             let fork = Forking {
                 message_id,
                 kept,
@@ -536,37 +550,34 @@ async fn adapter_fork(
             "the session has no agent session to fork",
         ));
     };
-    let cwd = match cwd {
-        Some(cwd) => cwd,
-        None => std::env::current_dir().map_err(|error| {
-            RpcError::internal_error(format!("resolving the working directory: {error}"))
-        })?,
-    };
+    let cwd = crate::ipc::cwd_or_own(cwd)?;
     if !fork.hidden {
         crate::shim::refuse_unhooked(state, &source.adapter, Some(&cwd), None).await?;
     }
     source.transcript.truncate(fork.kept);
+    crate::explain::fail_running(&mut source.transcript);
     let cmd_tx = adapter_sender(state, Some(&source.adapter))
         .await
         .map_err(|error| error.unavailable())?;
-    let (reply, replied) = tokio::sync::oneshot::channel();
-    cmd_tx
-        .send(DaemonCommand::ForkSession {
-            from: fork.from,
-            acp_session_id,
-            cwd,
-            cut: fork.message_id,
-            seed: source.transcript,
+    ask(&cmd_tx, "agent", |reply| DaemonCommand::OpenSession {
+        ask: OpenAsk {
+            cwd: Some(cwd),
+            worktree: None,
+            origin: OpenOrigin::Fork {
+                from: fork.from,
+                acp_session_id,
+                cut: fork.message_id,
+                seed: source.transcript,
+            },
             title: fork.title,
             system_prompt: source.system_prompt,
             setup: source.setup,
             side_chat: fork.hidden,
-            reply,
-        })
-        .map_err(|_| RpcError::unreachable("agent connection is not running"))?;
-    replied
-        .await
-        .map_err(|_| RpcError::unreachable("agent connection dropped the reply"))?
+            toolless: false,
+        },
+        reply,
+    })
+    .await?
 }
 
 #[cfg(test)]

@@ -101,65 +101,28 @@ impl ModelName {
     /// `Mistral Large 4`, `Qwen 4 Max` or `Muse Wonder 1.0`.
     #[must_use]
     pub(crate) fn from_label(label: &str) -> Option<Self> {
-        let trimmed = label.trim();
-        let words: Vec<&str> = trimmed.split_whitespace().collect();
-        match words.as_slice() {
-            [vendor, version, family]
-                if vendor.eq_ignore_ascii_case("gemini") && is_word(family) =>
-            {
-                return Some(Self {
-                    vendor: Vendor::Gemini,
-                    family: Some(family.to_ascii_lowercase()),
-                    version: parse_version(version)?,
-                    variant: Vec::new(),
-                });
+        let label = label.trim().to_ascii_lowercase();
+        let words: Vec<&str> = label.split_whitespace().collect();
+        let (vendor, family, version) = match words.as_slice() {
+            ["gemini", version, family] if is_word(family) => (Vendor::Gemini, *family, *version),
+            ["qwen", version, family] if is_word(family) => (Vendor::Qwen, *family, *version),
+            [qwen, family] if qwen_version_of(qwen).is_some() && is_word(family) => {
+                (Vendor::Qwen, *family, qwen_version_of(qwen)?)
             }
-            [vendor, version, family] if vendor.eq_ignore_ascii_case("qwen") && is_word(family) => {
-                return Some(Self {
-                    vendor: Vendor::Qwen,
-                    family: Some(family.to_ascii_lowercase()),
-                    version: parse_version(version)?,
-                    variant: Vec::new(),
-                });
+            ["mistral", family, version] if is_word(family) => (Vendor::Mistral, *family, *version),
+            ["muse", family, version] if is_word(family) => (Vendor::Muse, *family, *version),
+            _ => {
+                let (family, version) = label.rsplit_once(' ')?;
+                let family = family.trim();
+                let family = family
+                    .strip_prefix("claude ")
+                    .map_or(family, str::trim_start);
+                is_word(family).then_some(())?;
+                (Vendor::Claude, family, version)
             }
-            [qwen_version, family]
-                if qwen_version_of(qwen_version).is_some() && is_word(family) =>
-            {
-                return Some(Self {
-                    vendor: Vendor::Qwen,
-                    family: Some(family.to_ascii_lowercase()),
-                    version: parse_version(qwen_version_of(qwen_version)?)?,
-                    variant: Vec::new(),
-                });
-            }
-            [vendor, family, version]
-                if vendor.eq_ignore_ascii_case("mistral") && is_word(family) =>
-            {
-                return Some(Self {
-                    vendor: Vendor::Mistral,
-                    family: Some(family.to_ascii_lowercase()),
-                    version: parse_version(version)?,
-                    variant: Vec::new(),
-                });
-            }
-            [vendor, family, version] if vendor.eq_ignore_ascii_case("muse") && is_word(family) => {
-                return Some(Self {
-                    vendor: Vendor::Muse,
-                    family: Some(family.to_ascii_lowercase()),
-                    version: parse_version(version)?,
-                    variant: Vec::new(),
-                });
-            }
-            _ => {}
-        }
-        let (family, version) = trimmed.rsplit_once(' ')?;
-        let family = family.trim().to_ascii_lowercase();
-        let family = family
-            .strip_prefix("claude ")
-            .map_or(family.as_str(), str::trim_start);
-        is_word(family).then_some(())?;
+        };
         Some(Self {
-            vendor: Vendor::Claude,
+            vendor,
             family: Some(family.to_string()),
             version: parse_version(version)?,
             variant: Vec::new(),
@@ -335,7 +298,9 @@ fn parse_version(segment: &str) -> Option<Vec<u32>> {
     segment.split('.').map(|part| part.parse().ok()).collect()
 }
 
-fn capitalised(word: &str) -> String {
+/// `word` with its first letter upper-cased.
+#[must_use]
+pub fn capitalised(word: &str) -> String {
     let mut chars = word.chars();
     chars.next().map_or_else(String::new, |first| {
         first.to_ascii_uppercase().to_string() + chars.as_str()

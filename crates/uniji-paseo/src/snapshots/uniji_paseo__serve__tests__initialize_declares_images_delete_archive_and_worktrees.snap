@@ -13,6 +13,7 @@ source: crates/uniji-paseo/src/serve.rs
   "_meta": {
     "sh.uniji/worktree": {},
     "sh.uniji/sessionOptions": {},
-    "sh.uniji/page": {}
+    "sh.uniji/page": {},
+    "sh.uniji/diff": {}
   }
 }

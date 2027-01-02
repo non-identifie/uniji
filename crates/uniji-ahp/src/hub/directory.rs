@@ -9,7 +9,7 @@ use ahp_types::commands::{ResourceListParams, ResourceListResult, ResourceType};
 use uniji_protocol::directory::{DirectoryEntry, DirectoryListing, ListDirectoryRequest};
 use uniji_protocol::envelope::RpcError;
 use uniji_protocol::file::FetchFileRequest;
-use uniji_server::backend::Reply;
+use uniji_server::backend::{Reply, encoded};
 use uniji_server::file_links::{self, sniff};
 use uniji_server::upload::MAX_UPLOAD;
 
@@ -79,23 +79,18 @@ impl Hub {
                 is_repo_root: None,
             })
             .collect();
-        entries.sort_by(|a, b| {
-            b.browsable
-                .cmp(&a.browsable)
-                .then_with(|| a.name.cmp(&b.name))
-        });
+        uniji_server::directory::sort(&mut entries);
         let parent = directory
             .parent()
             .filter(|parent| self.inside(parent).is_some())
             .map(Path::to_path_buf);
-        serde_json::to_value(DirectoryListing {
+        encoded(&DirectoryListing {
             path: Some(directory),
             parent,
             entries,
             is_git: None,
             truncated: None,
         })
-        .map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
     /// A file inside the host's default directory, read as a browsable root's file.
@@ -132,17 +127,11 @@ impl Hub {
         if !sniff::is_served_by_path(&mime_type) {
             return Err(not_found());
         }
-        let links = match (&params.preview, std::str::from_utf8(&bytes)) {
-            (None, Ok(text)) if mime_type == "text/markdown" => {
-                let mut lookup = Lookup {
-                    reader: &self.reader,
-                    base: path.parent().map(Path::to_path_buf),
-                };
-                file_links::markdown_file_links(text, &mut lookup, file_links::DEADLINE).await
-            }
-            _ => Vec::new(),
+        let mut lookup = Lookup {
+            reader: &self.reader,
+            base: path.parent().map(Path::to_path_buf),
         };
-        uniji_server::fetch::linked(uri, bytes, mime_type, params.preview, &links).await
+        uniji_server::fetch::text(uri, bytes, mime_type, params.preview, &mut lookup).await
     }
 
     /// A message's link to a host file, which resolves only in the session whose transcript
@@ -166,13 +155,6 @@ impl Hub {
                 MAX_UPLOAD,
             )?;
         }
-        let owned = uri.to_string();
-        let preview = params.preview;
-        let blob = tokio::task::spawn_blocking(move || {
-            uniji_server::fetch::blob(&owned, bytes, mime_type, preview)
-        })
-        .await
-        .map_err(|error| RpcError::internal_error(error.to_string()))??;
-        serde_json::to_value(blob).map_err(|error| RpcError::internal_error(error.to_string()))
+        uniji_server::fetch::linked(uri, bytes, mime_type, params.preview, &[]).await
     }
 }

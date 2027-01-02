@@ -8,8 +8,7 @@ use super::*;
 #[tokio::test]
 async fn a_bare_new_session_still_routes_to_the_default_adapter() {
     let state = test_state();
-    let mut promoted = None;
-    initialize(&mut promoted, &state).await;
+    let mut wire = Wire::open(&state).await;
 
     let line = serde_json::to_string(&Envelope::Request {
         id: RequestId::Number(2),
@@ -18,9 +17,7 @@ async fn a_bare_new_session_still_routes_to_the_default_adapter() {
     })
     .expect("serializes");
 
-    let response = handle_line(&line, &mut promoted, &state)
-        .await
-        .expect("answered");
+    let response = wire.reply_to(&line).await.expect("answered");
     assert!(
         is_result(&response),
         "a params-less new_session must succeed, got {response:?}"
@@ -34,28 +31,24 @@ async fn a_bare_new_session_still_routes_to_the_default_adapter() {
 #[tokio::test]
 async fn a_prompt_lands_in_the_transcript_as_a_user_message() {
     let state = test_state();
-    let mut promoted = None;
-    initialize(&mut promoted, &state).await;
+    let mut wire = Wire::open(&state).await;
 
-    let created = dispatch(
-        method::NEW_SESSION,
-        json!({"_meta": {"sh.uniji/sessionNew": {"agent": "stub"}}}),
-        &mut promoted,
-        &state,
-    )
-    .await
-    .expect("a new session is created");
+    let created = wire
+        .call(
+            method::NEW_SESSION,
+            json!({"_meta": {"sh.uniji/sessionNew": {"agent": "stub"}}}),
+        )
+        .await
+        .expect("a new session is created");
     let created: NewSessionResponse =
         serde_json::from_value(created).expect("a session_created result");
 
-    dispatch(
+    wire.call(
         method::PROMPT,
         json!({
             "sessionId": created.session_id,
             "prompt": [{"type": "text", "text": "hello there"}],
         }),
-        &mut promoted,
-        &state,
     )
     .await
     .expect("the prompt is accepted");
@@ -77,20 +70,18 @@ async fn a_prompt_records_its_blocks_in_one_user_message() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let sessions_dir = dir.path().join("sessions");
     let (state, _events) = harness_at(sessions_dir.clone(), stub_adapter());
-    let mut promoted = None;
-    initialize(&mut promoted, &state).await;
-    let created = dispatch(
-        method::NEW_SESSION,
-        json!({"_meta": {"sh.uniji/sessionNew": {"agent": "stub"}}}),
-        &mut promoted,
-        &state,
-    )
-    .await
-    .expect("a new session is created");
+    let mut wire = Wire::open(&state).await;
+    let created = wire
+        .call(
+            method::NEW_SESSION,
+            json!({"_meta": {"sh.uniji/sessionNew": {"agent": "stub"}}}),
+        )
+        .await
+        .expect("a new session is created");
     let created: NewSessionResponse =
         serde_json::from_value(created).expect("a session_created result");
 
-    dispatch(
+    wire.call(
         method::PROMPT,
         json!({
             "sessionId": created.session_id,
@@ -101,8 +92,6 @@ async fn a_prompt_records_its_blocks_in_one_user_message() {
                 {"type": "text", "text": "this file?"}
             ],
         }),
-        &mut promoted,
-        &state,
     )
     .await
     .expect("the prompt is accepted");
@@ -157,20 +146,15 @@ async fn a_prompt_records_its_blocks_in_one_user_message() {
 #[tokio::test]
 async fn an_unknown_adapter_is_refused_rather_than_silently_defaulted() {
     let state = test_state();
-    let mut promoted = None;
-    initialize(&mut promoted, &state).await;
+    let mut wire = Wire::open(&state).await;
 
-    let response = handle_line(
-        &request(
-            2,
+    let error = wire
+        .call(
             method::NEW_SESSION,
             json!({"_meta": {"sh.uniji/sessionNew": {"agent": "nonesuch"}}}),
-        ),
-        &mut promoted,
-        &state,
-    )
-    .await
-    .expect("answered");
+        )
+        .await
+        .expect_err("refused");
 
-    assert_eq!(error_of(&response).code, error_code::INVALID_PARAMS);
+    assert_eq!(error.code, error_code::INVALID_PARAMS);
 }

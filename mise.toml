@@ -1,6 +1,6 @@
 # `just test`'s runner. CI installs the version this line names.
 [tools]
-"github:nextest-rs/nextest" = { version = "0.9.154", version_prefix = "cargo-nextest-" }
+"github:nextest-rs/nextest" = { version = "0.9.155", version_prefix = "cargo-nextest-" }
 # What the release workflow builds and packs with: its scripts run on bun, and a Linux binary links through zig.
 bun = "1.5.0"
 zig = "0.17.1"

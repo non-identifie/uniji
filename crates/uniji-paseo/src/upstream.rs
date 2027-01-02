@@ -3,9 +3,10 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use uniji_protocol::backend::BackendLink;
+use uniji_server::sync::locked;
 use uniji_server::upstream_link::UpstreamLinkGauge;
 
 use anyhow::{Context, Result, anyhow};
@@ -64,12 +65,7 @@ struct Asked<'a> {
 
 impl Drop for Asked<'_> {
     fn drop(&mut self) {
-        if let Some(pending) = self
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_mut()
-        {
+        if let Some(pending) = locked(self.pending).as_mut() {
             pending.remove(&self.id);
         }
     }
@@ -136,18 +132,10 @@ async fn ping(upstream: Weak<Upstream>, every: Duration) {
 
 pub(crate) type Pushes = mpsc::UnboundedReceiver<Value>;
 
-/// What Paseo's `server_info` says it serves, beyond the verbs every version has.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct Features {
-    pub usage_sources: bool,
-    pub fork_context: bool,
-    pub fork_context_cursor: bool,
-}
-
 /// What Paseo's `server_info` says it is and serves.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ServerInfo {
-    pub features: Features,
+    pub usage_sources: bool,
     pub version: Option<String>,
     pub hostname: Option<String>,
 }
@@ -182,11 +170,7 @@ fn server_info(message: &Value) -> Option<ServerInfo> {
     (message.get("type")?.as_str()? == "status"
         && payload.get("status")?.as_str()? == "server_info")
         .then(|| ServerInfo {
-            features: Features {
-                usage_sources: advertised("usageSources"),
-                fork_context: advertised("agentForkContext"),
-                fork_context_cursor: advertised("agentForkContextCursor"),
-            },
+            usage_sources: advertised("usageSources"),
             version: named("version"),
             hostname: named("hostname"),
         })
@@ -231,6 +215,7 @@ fn relay_reason(error: &(dyn std::error::Error + 'static)) -> Option<String> {
 }
 
 /// Paseo's refusal of a hello: `packages/server/src/server/websocket-server.ts`, `rejectHello`.
+/// The app's `BackendFailure` matches both password strings exactly.
 fn rejection(value: &Value) -> Option<String> {
     (value.get("type")?.as_str()? == "hello.rejected").then(|| {
         match value.get("reason").and_then(Value::as_str) {
@@ -462,8 +447,8 @@ impl Upstream {
     fn end(&self, ending: Option<String>) {
         let reason = ending.as_deref().unwrap_or("paseo connection closed");
         self.link.lost(BackendLink::Down, reason);
-        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        *self.ended.lock().unwrap_or_else(PoisonError::into_inner) = ending;
+        *locked(&self.pending) = None;
+        *locked(&self.ended) = ending;
     }
 
     fn claim_reply(&self, message: Value) -> Option<Value> {
@@ -474,7 +459,7 @@ impl Upstream {
         let Some(id) = request_id else {
             return Some(message);
         };
-        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pending = locked(&self.pending);
         let Some(pending) = pending.as_mut() else {
             return Some(message);
         };
@@ -506,7 +491,7 @@ impl Upstream {
         let Some((id, frame)) = wire::decode_file_frame(bytes) else {
             return;
         };
-        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pending = locked(&self.pending);
         let Some(pending) = pending.as_mut() else {
             return;
         };
@@ -553,10 +538,7 @@ impl Upstream {
 
     /// Why the connection ended, once it has and something said why.
     pub(crate) fn ended(&self) -> Option<String> {
-        self.ended
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.ended).clone()
     }
 
     fn admitted(&self, message: &Message) -> Result<(), FrameTooLarge> {
@@ -708,9 +690,7 @@ impl Upstream {
         id: &str,
         waiter: Waiter,
     ) -> Result<Asked<'_>> {
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        locked(&self.pending)
             .as_mut()
             .ok_or_else(|| anyhow!("paseo connection closed"))?
             .insert(id.to_string(), waiter);
@@ -819,8 +799,13 @@ fn fake_waiting(
     let (replier, log) = (Arc::clone(&upstream), Arc::clone(&requested));
     tokio::spawn(async move {
         while let Some(outbound) = outbound_rx.recv().await {
-            let Outbound::Send(Message::Text(text)) = outbound else {
-                continue;
+            let text = match outbound {
+                Outbound::Send(Message::Text(text)) => text,
+                Outbound::Send(_) => continue,
+                Outbound::Flushed(flushed) => {
+                    let _ = flushed.send(());
+                    continue;
+                }
             };
             let request: Value = serde_json::from_str(&text).expect("JSON");
             let request = request.get("message").cloned().unwrap_or_default();
@@ -828,9 +813,7 @@ fn fake_waiting(
                 .get("type")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            log.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(kind.to_string());
+            locked(&log).push(kind.to_string());
             let delay = delayed
                 .filter(|(delayed, _)| *delayed == kind)
                 .map(|(_, delay)| delay);
@@ -939,36 +922,15 @@ mod tests {
             server_info(&json!({"type": "status", "payload": {
                 "status": "server_info", "version": "0.11.0-beta.5", "features": features,
             }}))
-            .map(|info| info.features.usage_sources)
+            .map(|info| info.usage_sources)
         };
         assert_eq!(info(json!({"usageSources": true})), Some(true));
         assert_eq!(info(json!({"hubAgentRpc": true})), Some(false));
         assert_eq!(
             server_info(&json!({"type": "status", "payload": {"status": "restarting"}}))
-                .map(|info| info.features.usage_sources),
+                .map(|info| info.usage_sources),
             None
         );
-    }
-
-    #[test]
-    fn fork_context_and_its_cursor_are_read_off_server_info() {
-        let info = |features: Value| {
-            server_info(&json!({"type": "status", "payload": {
-                "status": "server_info", "features": features,
-            }}))
-            .map(|info| {
-                (
-                    info.features.fork_context,
-                    info.features.fork_context_cursor,
-                )
-            })
-        };
-        assert_eq!(
-            info(json!({"agentForkContext": true, "agentForkContextCursor": true})),
-            Some((true, true))
-        );
-        assert_eq!(info(json!({"agentForkContext": true})), Some((true, false)));
-        assert_eq!(info(json!({})), Some((false, false)));
     }
 
     #[test]
@@ -1022,10 +984,7 @@ mod tests {
         let reports: Vec<&Value> = frames.iter().map(|frame| &frame["report"]).collect();
         assert_eq!(reports, [&json!(1), &json!(2)]);
         assert!(
-            upstream
-                .pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+            locked(&upstream.pending)
                 .as_ref()
                 .is_some_and(HashMap::is_empty)
         );
@@ -1234,6 +1193,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_password_rejection_reads_in_the_words_the_app_matches() {
+        for (reason, words) in [
+            ("incorrect_password", "Incorrect password"),
+            ("password_required", "Password required"),
+        ] {
+            let rejected = json!({"type": "hello.rejected", "reason": reason});
+            assert_eq!(rejection(&rejected).as_deref(), Some(words));
+        }
+    }
+
     #[tokio::test]
     async fn a_request_refused_before_sending_leaves_no_waiter() {
         let (outbound, _outbound_rx) = mpsc::unbounded_channel();
@@ -1251,10 +1221,7 @@ mod tests {
             refused.downcast_ref::<FrameTooLarge>().is_some(),
             "{refused:#}"
         );
-        let pending = upstream
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let pending = locked(&upstream.pending);
         assert_eq!(pending.as_ref().map(HashMap::len), Some(0));
     }
 
@@ -1270,10 +1237,7 @@ mod tests {
         .await;
 
         assert!(cancelled.is_err(), "answered");
-        let pending = upstream
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let pending = locked(&upstream.pending);
         assert_eq!(pending.as_ref().map(HashMap::len), Some(0));
     }
 
@@ -1302,7 +1266,7 @@ mod tests {
         let asked = Arc::new(std::sync::Mutex::new(Value::Null));
         let seen = Arc::clone(&asked);
         let (upstream, _) = fake(move |request| {
-            *seen.lock().unwrap_or_else(PoisonError::into_inner) = request.clone();
+            *locked(&seen) = request.clone();
             fake_file_read(request, "image/jpeg", &sent)
         });
 
@@ -1311,7 +1275,7 @@ mod tests {
             .await
             .expect("read");
         assert_eq!(read, bytes);
-        let asked = asked.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let asked = locked(&asked).clone();
         assert_eq!(asked["type"], "file_explorer_request");
         assert_eq!(asked["cwd"], "/");
         assert_eq!(asked["path"], "/tmp/paseo-attachments-1/a.jpg");

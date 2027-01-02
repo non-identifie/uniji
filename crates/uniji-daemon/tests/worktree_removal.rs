@@ -5,33 +5,26 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::calls::{self, git, start};
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::session_home;
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{
     Altered, NewSessionLog, boot_restored, fixture_git, harness_at, logging_stub_runner,
-    relay_daemons, relay_daemons_altered, relay_silent,
+    relay_away, relay_daemons, relay_daemons_altered, relay_silent, relay_until_closed,
 };
 use uniji_daemon::worktree_removal::{
     CARRIED_FILE_CAP, archive_ref, expire, removal_ref, sweep as sweep_once,
 };
+#[cfg(target_os = "macos")]
+use uniji_protocol::prompt::{PromptRequest, PromptRequestExt};
 use uniji_protocol::{
-    prompt::{PromptRequest, PromptRequestExt},
     request::ClientRequest,
     session::{
-        ArchiveSessionRequest, ListSessionsRequest, ListSessionsResponse, NewSessionRequest,
-        NewWorktree, ResumeSessionRequest, SessionInfo, UnarchiveSessionRequest,
+        ListSessionsRequest, ListSessionsResponse, NewSessionRequest, NewWorktree, SessionInfo,
+        UnarchiveSessionRequest,
     },
 };
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let output = fixture_git(dir).args(args).output().expect("git runs");
-    assert!(output.status.success(), "git {args:?}: {output:?}");
-    String::from_utf8(output.stdout)
-        .expect("utf-8")
-        .trim()
-        .to_owned()
-}
 
 fn git_succeeds(dir: &Path, args: &[&str]) -> bool {
     fixture_git(dir)
@@ -104,12 +97,7 @@ async fn worktree_session() -> Session {
 }
 
 async fn archive(state: &Arc<SharedState>, id: &str) {
-    handle_request(
-        ClientRequest::Archive(ArchiveSessionRequest::new(id.to_owned())),
-        state,
-    )
-    .await
-    .expect("archives");
+    calls::archive(state, id).await;
     sweep(state).await;
 }
 
@@ -259,7 +247,7 @@ async fn a_listed_file_the_main_checkout_cannot_give_back_survives_an_archive() 
     let same = format!("{}:.env.same", archive_ref(&session.id));
     assert!(!git_succeeds(root, &["cat-file", "-e", &same]));
 
-    resume(&session.state, &session.id).await;
+    unarchive(&session.state, &session.id).await;
     prompt(&session.state, &session.id).await;
 
     for (path, left) in [
@@ -288,7 +276,7 @@ async fn an_ignored_list_that_lists_itself_is_carried() {
 
     archive(&session.state, &session.id).await;
     assert!(!tree.exists(), "the tree is removed");
-    resume(&session.state, &session.id).await;
+    unarchive(&session.state, &session.id).await;
     prompt(&session.state, &session.id).await;
 
     assert_eq!(read(&tree.join(".env")), "TOKEN=main");
@@ -441,6 +429,67 @@ async fn a_relayed_server_that_listed_in_part_keeps_the_tree() {
         "the relayed server desk has not listed all its sessions",
     )
     .await;
+}
+
+/// Sweeps until the tree is gone, since a sweep made while the server is dialled keeps it.
+async fn until_removed(session: &Session) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while session.tree.exists() {
+            sweep(&session.state).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the tree is removed");
+}
+
+#[tokio::test]
+async fn a_relayed_server_whose_program_is_closed_leaves_the_tree_to_its_removal() {
+    let session = worktree_session().await;
+    relay_away(&session.state, "desk", true);
+
+    archive(&session.state, &session.id).await;
+    until_removed(&session).await;
+    assert_eq!(kept(&session.state, &session.id).await, None);
+}
+
+#[tokio::test]
+async fn a_relayed_server_that_could_not_be_looked_up_keeps_the_tree() {
+    let session = worktree_session().await;
+    relay_away(&session.state, "desk", false);
+    archive(&session.state, &session.id).await;
+
+    // Long enough for several dials to have failed.
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        sweep(&session.state).await;
+        assert_kept(
+            &session,
+            "the relayed server desk has not listed all its sessions",
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_session_a_closed_server_last_listed_in_the_tree_keeps_it() {
+    let session = worktree_session().await;
+    let (desk, _) = other_daemon(&session, &session.tree).await;
+    relay_until_closed(&session.state, "desk", Arc::clone(&desk));
+    until_listed(&session, |rows| rows == 1).await;
+    desk.shutdown.trigger();
+    until_listed(&session, |rows| rows == 0).await;
+    archive(&session.state, &session.id).await;
+
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        sweep(&session.state).await;
+        assert_kept(
+            &session,
+            "a session open on the relayed server desk runs in it",
+        )
+        .await;
+    }
 }
 
 /// A process group ended however the test ends, so no fixture outlives it.
@@ -745,43 +794,18 @@ async fn a_ref_only_this_worktree_holds_keeps_the_tree() {
     assert_kept(&session, "refs/worktree/saved").await;
 }
 
-pub(crate) async fn resume(state: &Arc<SharedState>, id: &str) {
+pub(crate) async fn unarchive(state: &Arc<SharedState>, id: &str) {
     handle_request(
-        ClientRequest::Resume(ResumeSessionRequest {
-            system_prompt: None,
-            mcp_servers: None,
-            additional_directories: None,
-            session_id: id.to_owned(),
-            replay_from: None,
-            config_options: Vec::new(),
-        }),
+        ClientRequest::Unarchive(UnarchiveSessionRequest::new(id.to_owned())),
         state,
     )
     .await
-    .expect("resumes");
+    .expect("unarchives");
 }
 
 pub(crate) async fn prompt(state: &Arc<SharedState>, id: &str) {
-    handle_request(
-        ClientRequest::Prompt(PromptRequest::text(id.to_owned(), "go".to_owned())),
-        state,
-    )
-    .await
-    .expect("prompted");
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while state
-            .sessions
-            .lock()
-            .await
-            .get(id)
-            .and_then(|entry| entry.turn.as_ref())
-            .is_some_and(uniji_daemon::state::TurnControl::is_running)
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the turn ends");
+    calls::prompt(state, id, "go").await;
+    calls::settled(state, id).await;
 }
 
 fn lock_reason(root: &Path, tree: &Path) -> Option<String> {
@@ -804,10 +828,10 @@ async fn a_resumed_session_prompted_gets_its_tree_back_locked_and_archiving_agai
     archive(&session.state, &session.id).await;
     assert!(!session.tree.exists());
 
-    resume(&session.state, &session.id).await;
+    unarchive(&session.state, &session.id).await;
     assert!(
         !session.tree.exists(),
-        "a resume binds nothing, so builds no tree"
+        "an unarchive binds nothing, so builds no tree"
     );
     prompt(&session.state, &session.id).await;
 
@@ -824,21 +848,19 @@ async fn a_resumed_session_prompted_gets_its_tree_back_locked_and_archiving_agai
 #[tokio::test]
 async fn a_session_sharing_a_removed_tree_rebuilds_it_at_its_next_prompt() {
     let session = worktree_session().await;
-    let sharer = handle_request(
-        ClientRequest::NewSession(NewSessionRequest {
+    let sharer = start(
+        &session.state,
+        NewSessionRequest {
             cwd: Some(session.tree.clone()),
             ..NewSessionRequest::default()
-        }),
-        &session.state,
+        },
     )
-    .await
-    .expect("a second session runs there, as a fork does");
-    let sharer = sharer["sessionId"].as_str().expect("an id").to_owned();
+    .await;
     archive(&session.state, &session.id).await;
     archive(&session.state, &sharer).await;
     assert!(!session.tree.exists());
 
-    resume(&session.state, &sharer).await;
+    unarchive(&session.state, &sharer).await;
     prompt(&session.state, &sharer).await;
 
     assert!(session.tree.exists(), "the sharer's cwd is back");
@@ -856,16 +878,14 @@ async fn a_session_sharing_a_tree_rebuilt_without_its_snapshot_is_told() {
         &session.tree,
         &["commit", "-q", "--allow-empty", "-m", "session work"],
     );
-    let sharer = handle_request(
-        ClientRequest::NewSession(NewSessionRequest {
+    let sharer = start(
+        &session.state,
+        NewSessionRequest {
             cwd: Some(session.tree.clone()),
             ..NewSessionRequest::default()
-        }),
-        &session.state,
+        },
     )
-    .await
-    .expect("a second session runs there, as a fork does");
-    let sharer = sharer["sessionId"].as_str().expect("an id").to_owned();
+    .await;
     archive(&session.state, &session.id).await;
     archive(&session.state, &sharer).await;
     assert!(!session.tree.exists());
@@ -885,7 +905,7 @@ async fn a_session_sharing_a_tree_rebuilt_without_its_snapshot_is_told() {
     let kept_on = archive_ref(&session.id);
     git(&session.root, &["update-ref", &kept_on, &snapshot]);
 
-    resume(&session.state, &sharer).await;
+    unarchive(&session.state, &sharer).await;
     prompt(&session.state, &sharer).await;
 
     assert!(session.tree.exists(), "the sharer's cwd is back");
@@ -923,7 +943,7 @@ async fn prompting_a_resumed_archived_session_applies_its_snapshot_and_drops_the
     archive(&session.state, &session.id).await;
     assert!(!tree.exists());
 
-    resume(&session.state, &session.id).await;
+    unarchive(&session.state, &session.id).await;
     prompt(&session.state, &session.id).await;
 
     assert_eq!(git(tree, &["rev-parse", "HEAD"]), head);
@@ -972,7 +992,7 @@ async fn a_skip_worktree_edit_survives_archiving() {
         );
     }
 
-    resume(&session.state, &session.id).await;
+    unarchive(&session.state, &session.id).await;
     prompt(&session.state, &session.id).await;
 
     assert_eq!(read(&tree.join("f")), "edited f");
@@ -1036,7 +1056,7 @@ async fn unarchiving_keeps_the_snapshot_until_the_session_binds_again() {
     assert!(snapshot_exists(), "the snapshot waits for the next bind");
     assert_eq!(kept(&session.state, &session.id).await, None);
 
-    resume(&session.state, &session.id).await;
+    unarchive(&session.state, &session.id).await;
     prompt(&session.state, &session.id).await;
 
     assert_eq!(read(&tree.join("new.txt")), "untracked");
@@ -1051,7 +1071,7 @@ async fn a_session_whose_branch_is_gone_resumes_on_the_snapshots_commit() {
     archive(&session.state, &session.id).await;
     git(&session.root, &["branch", "-D", &branch]);
 
-    resume(&session.state, &session.id).await;
+    unarchive(&session.state, &session.id).await;
     prompt(&session.state, &session.id).await;
 
     let tree = &session.tree;
@@ -1072,7 +1092,7 @@ async fn a_snapshot_moved_past_by_its_branch_is_merged_onto_it() {
     git(&session.root, &["commit", "-qm", "later"]);
     git(&session.root, &["switch", "-q", "main"]);
 
-    resume(&session.state, &session.id).await;
+    unarchive(&session.state, &session.id).await;
     prompt(&session.state, &session.id).await;
 
     let tree = &session.tree;
@@ -1093,7 +1113,7 @@ async fn a_conflicting_snapshot_is_kept_and_holds_off_the_next_removal() {
     git(&session.root, &["commit", "-qam", "conflicting"]);
     git(&session.root, &["switch", "-q", "main"]);
 
-    resume(&session.state, &session.id).await;
+    unarchive(&session.state, &session.id).await;
     prompt(&session.state, &session.id).await;
 
     assert_eq!(
@@ -1116,12 +1136,7 @@ async fn a_conflicting_snapshot_is_kept_and_holds_off_the_next_removal() {
 async fn archive_interrupted(session: &Session, meanwhile: impl FnOnce(&Path)) {
     let state = &session.state;
     state.fixtures.removal_held.arm();
-    handle_request(
-        ClientRequest::Archive(ArchiveSessionRequest::new(session.id.clone())),
-        state,
-    )
-    .await
-    .expect("archives");
+    calls::archive(state, &session.id).await;
     until_removal_held(state, &session.id).await;
     meanwhile(&session.tree);
     state.fixtures.removal_held.release();
@@ -1247,7 +1262,7 @@ async fn commits_made_on_a_detached_head_stay_in_the_kept_snapshot() {
     let detached = git(tree, &["rev-parse", "HEAD"]);
     archive(&session.state, &session.id).await;
 
-    resume(&session.state, &session.id).await;
+    unarchive(&session.state, &session.id).await;
     prompt(&session.state, &session.id).await;
 
     let snapshot = archive_ref(&session.id);
@@ -1286,19 +1301,15 @@ fn checkpoint_ref(session_id: &str, message_id: &str) -> String {
 #[tokio::test]
 async fn snapshots_expire_after_30_days_with_their_checkpoints() {
     let old = worktree_session().await;
-    let fresh = handle_request(
-        ClientRequest::NewSession(
-            NewSessionRequest {
-                cwd: Some(old.root.clone()),
-                ..NewSessionRequest::default()
-            }
-            .with_worktree(NewWorktree {}),
-        ),
+    let fresh = start(
         &old.state,
+        NewSessionRequest {
+            cwd: Some(old.root.clone()),
+            ..NewSessionRequest::default()
+        }
+        .with_worktree(NewWorktree {}),
     )
-    .await
-    .expect("a second session");
-    let fresh = fresh["sessionId"].as_str().expect("an id").to_owned();
+    .await;
     let root = &old.root;
     let head = git(root, &["rev-parse", "HEAD"]);
     for id in [&old.id, &fresh] {
@@ -1543,7 +1554,7 @@ async fn a_removal_git_stops_part_way_is_finished_and_a_resume_restores_every_fi
     assert!(!session.tree.exists(), "the daemon finishes what git left");
     assert_eq!(kept(&session.state, &session.id).await, None);
     assert!(!released(&session.state, &session.id).await);
-    resume(&session.state, &session.id).await;
+    unarchive(&session.state, &session.id).await;
     prompt(&session.state, &session.id).await;
     for (path, text) in files {
         assert_eq!(read(&session.tree.join(path)), text, "{path}");
@@ -1603,7 +1614,7 @@ async fn a_tree_left_half_deleted_and_unregistered_stays_managed_until_a_resume_
         snapshot,
         "no second snapshot of the half-deleted tree"
     );
-    resume(&session.state, &session.id).await;
+    unarchive(&session.state, &session.id).await;
     let refused = handle_request(
         ClientRequest::Prompt(PromptRequest::text(session.id.clone(), "go".to_owned())),
         &session.state,
@@ -1634,7 +1645,7 @@ async fn a_snapshot_a_resume_could_not_apply_never_expires_while_its_tree_stands
     write(&session.root.join("f"), "moved on");
     git(&session.root, &["commit", "-qam", "conflicting"]);
     git(&session.root, &["switch", "-q", "main"]);
-    resume(&session.state, &session.id).await;
+    unarchive(&session.state, &session.id).await;
     prompt(&session.state, &session.id).await;
     let snapshot = archive_ref(&session.id);
 

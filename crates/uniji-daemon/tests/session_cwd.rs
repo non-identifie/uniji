@@ -14,20 +14,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::calls::{archive, close, git};
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::proxy::TraceLog;
 use uniji_daemon::restore::restore;
 use uniji_daemon::state::SharedState;
-use uniji_daemon::testing::{
-    NewSessionLog, fixture_git, harness, harness_at, logging_stub_runner, stub_runner,
-};
+use uniji_daemon::testing::{NewSessionLog, harness, harness_at, logging_stub_runner, stub_runner};
 use uniji_protocol::{
     RpcError, error_code,
     request::ClientRequest,
     session::{
-        ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, ListSessionsRequest,
-        ListSessionsResponse, NewSessionRequest, NewWorktree, UnarchiveSessionRequest,
-        WorktreeKind,
+        DeleteSessionRequest, ListSessionsRequest, ListSessionsResponse, NewSessionRequest,
+        NewWorktree, UnarchiveSessionRequest, WorktreeKind,
     },
 };
 
@@ -102,35 +100,38 @@ async fn an_absent_cwd_lands_in_the_daemons_own_directory() {
 
 /// ACP requires an absolute `cwd`, and a relative one has no meaning across a
 /// socket: it would resolve against the daemon's directory, not the caller's.
+/// A file is the near miss a path-picker produces, and the one an existence
+/// check alone would wave through.
 #[tokio::test]
-async fn a_relative_cwd_is_refused() {
-    let (state, spawns) = counting_daemon();
+async fn a_cwd_that_is_not_an_absolute_directory_is_refused() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("a-file");
+    std::fs::write(&file, b"not a directory").expect("writes");
 
-    let error = new_session_in(&state, Some(PathBuf::from("work/here")))
-        .await
-        .expect_err("a relative path is not a legal cwd");
+    for (case, cwd) in [
+        ("relative", PathBuf::from("work/here")),
+        ("missing", dir.path().join("not-here")),
+        ("a file", file),
+    ] {
+        let (state, spawns) = counting_daemon();
 
-    assert_eq!(error.code, error_code::INVALID_PARAMS);
-    assert_eq!(error.reason(), Some("cwdUnavailable"));
-    assert!(
-        error.message.contains("work/here"),
-        "the refusal must name the path it refused; got {:?}",
-        error.message
-    );
-    assert_eq!(
-        spawns.load(Ordering::SeqCst),
-        0,
-        "a path refused before dispatch must not start an adapter"
-    );
-}
+        let error = new_session_in(&state, Some(cwd.clone()))
+            .await
+            .expect_err(case);
 
-fn git(dir: &Path, args: &[&str]) -> String {
-    let output = fixture_git(dir).args(args).output().expect("git runs");
-    assert!(output.status.success(), "git {args:?}: {output:?}");
-    String::from_utf8(output.stdout)
-        .expect("utf-8")
-        .trim()
-        .to_owned()
+        assert_eq!(error.code, error_code::INVALID_PARAMS, "{case}");
+        assert_eq!(error.reason(), Some("cwdUnavailable"), "{case}");
+        assert!(
+            error.message.contains(&cwd.display().to_string()),
+            "{case}: the refusal must name the path it refused; got {:?}",
+            error.message
+        );
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            0,
+            "{case}: a refused path must not have started an adapter"
+        );
+    }
 }
 
 /// A repository whose checked-out `topic` branch is one commit ahead of `main`,
@@ -294,12 +295,7 @@ async fn closing_a_session_keeps_its_worktree_locked() {
     let [ran_in] = news.cwds().try_into().expect("one session");
     let session_id = id(&created);
 
-    handle_request(
-        ClientRequest::Close(CloseSessionRequest::new(session_id.clone())),
-        &state,
-    )
-    .await
-    .expect("closes");
+    close(&state, &session_id).await;
     assert_eq!(
         lock_of(&root, &ran_in),
         Some(format!("uniji-daemon: session {session_id}")),
@@ -327,12 +323,7 @@ async fn a_sharer_leaving_a_worktree_keeps_the_owners_lock() {
         .await
         .expect("a second session runs there, as a fork does");
 
-    handle_request(
-        ClientRequest::Archive(ArchiveSessionRequest::new(id(&sharer))),
-        &state,
-    )
-    .await
-    .expect("archives the sharer");
+    archive(&state, &id(&sharer)).await;
     handle_request(
         ClientRequest::Delete(DeleteSessionRequest::new(id(&sharer))),
         &state,
@@ -370,12 +361,7 @@ async fn a_worktree_a_person_unlocked_is_never_relocked() {
         &root,
         &["worktree", "unlock", ran_in.to_str().expect("utf-8")],
     );
-    handle_request(
-        ClientRequest::Archive(ArchiveSessionRequest::new(session_id.clone())),
-        &state,
-    )
-    .await
-    .expect("archives");
+    archive(&state, &session_id).await;
     handle_request(
         ClientRequest::Unarchive(UnarchiveSessionRequest::new(session_id.clone())),
         &state,
@@ -630,46 +616,5 @@ async fn a_worktree_that_cannot_be_made_is_refused_with_the_reason() {
     assert_eq!(error.reason(), Some("worktreeFailed"));
     let data = error.data.as_ref().expect("members");
     assert!(data["detail"].is_string(), "{data}");
-    assert_eq!(spawns.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn a_missing_cwd_is_refused() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let absent = dir.path().join("not-here");
-    let (state, spawns) = counting_daemon();
-
-    let error = new_session_in(&state, Some(absent.clone()))
-        .await
-        .expect_err("a directory that does not exist is not a legal cwd");
-
-    assert_eq!(error.code, error_code::INVALID_PARAMS);
-    assert!(
-        error.message.contains(&absent.display().to_string()),
-        "the refusal must name the path it refused; got {:?}",
-        error.message
-    );
-    assert_eq!(spawns.load(Ordering::SeqCst), 0);
-}
-
-/// A file is the near miss a path-picker produces, and the one an existence
-/// check alone would wave through.
-#[tokio::test]
-async fn a_cwd_that_is_not_a_directory_is_refused() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let file = dir.path().join("a-file");
-    std::fs::write(&file, b"not a directory").expect("writes");
-    let (state, spawns) = counting_daemon();
-
-    let error = new_session_in(&state, Some(file.clone()))
-        .await
-        .expect_err("a file is not a legal cwd");
-
-    assert_eq!(error.code, error_code::INVALID_PARAMS);
-    assert!(
-        error.message.contains(&file.display().to_string()),
-        "the refusal must name the path it refused; got {:?}",
-        error.message
-    );
     assert_eq!(spawns.load(Ordering::SeqCst), 0);
 }

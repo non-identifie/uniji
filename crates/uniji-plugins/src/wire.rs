@@ -74,6 +74,12 @@ pub struct RequestAttentionResponse {}
 /// The key of a session's row, beside `sh.uniji/session`, that holds its items.
 pub const ITEMS_KEY: &str = "sh.uniji/items";
 
+/// The kind an item is among a session's references.
+pub const ITEM_REFERENCE: &str = "item";
+
+/// In the `_meta` of a session's reference: an [`ItemReference`], for one that is an item.
+pub const ITEM_KEY: &str = "sh.uniji/item";
+
 /// [`method::PUBLISH_ITEMS`]'s params: everything the connection publishes, in place of what it
 /// published before.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -260,6 +266,15 @@ pub struct SessionItem {
     /// The item, as published.
     #[serde(flatten)]
     pub item: Item,
+}
+
+/// Which of a session's items a reference is, under [`ITEM_KEY`]. Its state is on the row alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ItemReference {
+    /// The plugin that published it.
+    pub plugin: String,
+    /// The plugin's own name for the item.
+    pub id: String,
 }
 
 /// [`method::INVOKE_CONTROL`]'s params: the control as the row held it.
@@ -873,29 +888,7 @@ mod tests {
                         adapter: "claude".to_string(),
                         created_at: 3,
                         state: Some(uniji_protocol::session::SessionState::Idle),
-                        last_error: None,
-                        headline: None,
-                        capabilities: uniji_protocol::session::SessionInfoCapabilities::default(),
-                        prompt_capabilities: Box::default(),
-                        archived_at: None,
-                        usage: None,
-                        account: None,
-                        settings: None,
-                        checkout: None,
-                        last_prompt_at: None,
-                        turn_started_at: None,
-                        agent_session_id: None,
-                        background: None,
-                        background_paused: None,
-                        unread_since: None,
-                        mark: uniji_protocol::session::SessionMark::Unmarked,
-                        needs_user: None,
-                        attention: None,
-                        pending_archive: None,
-                        unattended: false,
-                        parent: None,
-                        origin: None,
-                        subagent: false,
+                        ..SessionInfoMeta::default()
                     },
                     extensions: serde_json::Map::new(),
                 }),

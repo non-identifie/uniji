@@ -60,3 +60,38 @@ pub(crate) fn man_page(command: clap::Command, out: &mut impl Write) -> Result<(
     clap_mangen::Man::new(command).render(out)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn public() -> clap::Command {
+        crate::command_with(&[], &crate::server_kind::every(&[]))
+    }
+
+    #[test]
+    fn every_shell_completes_the_verbs() {
+        for shell in Shell::value_variants() {
+            let mut out = Vec::new();
+            completions(public(), *shell, &mut out).unwrap();
+            let script = String::from_utf8(out).unwrap();
+            for verb in ["daemon", "session", "completions", "man"] {
+                assert!(script.contains(verb), "{shell:?} script lacks `{verb}`");
+            }
+        }
+    }
+
+    #[test]
+    fn the_man_page_names_the_command_and_its_verbs() {
+        let mut out = Vec::new();
+        man_page(public(), &mut out).unwrap();
+        let page = String::from_utf8(out).unwrap();
+        assert!(page.contains(".TH uniji 1"), "no man header");
+        assert!(
+            page.contains("uniji\\-session(1)"),
+            "no session subcommand entry"
+        );
+    }
+}

@@ -11,7 +11,7 @@ repository = "https://github.com/non-identifie/uniji"
 readme = false
 keywords = ["acp", "agent", "translator", "websocket"]
 categories = ["network-programming", "asynchronous"]
-include = ["src/**/*.rs", "src/snapshots/*.snap", "tests/**/*.rs", "tests/snapshots/*.snap", "tests/fixtures/*", "examples/*.rs", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["src/**/*.rs", "src/snapshots/*.snap", "src/hub/snapshots/*.snap", "tests/**/*.rs", "tests/snapshots/*.snap", "tests/fixtures/*", "examples/*.rs", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [lib]
 name = "uniji_paseo"

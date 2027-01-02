@@ -8,9 +8,31 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+use crate::support::{self, Stopped};
+
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The host's own interval between checks that its socket is still its own.
 const SOCKET_CHECK: Duration = Duration::from_secs(5);
+
+fn launching(socket: &Path, log: &Path, idle: &str, command: &[&str]) -> Command {
+    let mut launch = Command::new(env!("CARGO_BIN_EXE_uniji"));
+    launch
+        .args(["agent-host", "launch", "--socket"])
+        .arg(socket)
+        .arg("--log")
+        .arg(log)
+        .args(["--idle-timeout", idle, "--"])
+        .args(command);
+    launch
+}
+
+fn signal(pid: u32, flag: &str) {
+    let sent = Command::new("kill")
+        .args([flag, &pid.to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(sent.success());
+}
 
 struct Host {
     dir: tempfile::TempDir,
@@ -32,14 +54,7 @@ impl Host {
     }
 
     fn launch_at(&self, socket: &Path, command: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_uniji"))
-            .args(["agent-host", "launch", "--socket"])
-            .arg(socket)
-            .arg("--log")
-            .arg(self.path("h.log"))
-            .args(["--idle-timeout", "1"])
-            .arg("--")
-            .args(command)
+        launching(socket, &self.path("h.log"), "1", command)
             .output()
             .expect("the binary runs")
     }
@@ -52,6 +67,15 @@ impl Host {
             String::from_utf8_lossy(&output.stderr)
         );
         output
+    }
+
+    fn launch_as(&self, adapter: &str, generation: &str) {
+        let output = launching(&self.socket(), &self.path("h.log"), "1", &["cat"])
+            .env("UNIJI_ADAPTER", adapter)
+            .env("UNIJI_GENERATION", generation)
+            .output()
+            .expect("the binary runs");
+        assert!(output.status.success());
     }
 
     fn pid(&self) -> u32 {
@@ -242,11 +266,7 @@ fn sigterm_ends_the_host_and_its_adapter_group() {
     let pid = host.pid();
     let sleeper = read_pid(&bg);
 
-    let killed = Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
-        .status()
-        .expect("kill runs");
-    assert!(killed.success());
+    signal(pid, "-TERM");
 
     wait_until("the host to exit", || !alive(pid));
     wait_until("the backgrounded child to die", || !alive(sleeper));
@@ -257,17 +277,7 @@ fn sigterm_ends_the_host_and_its_adapter_group() {
 #[test]
 fn attach_reports_the_generation_the_host_was_launched_with() {
     let host = Host::new();
-    let output = Command::new(env!("CARGO_BIN_EXE_uniji"))
-        .args(["agent-host", "launch", "--socket"])
-        .arg(host.socket())
-        .arg("--log")
-        .arg(host.path("h.log"))
-        .args(["--idle-timeout", "1", "--", "cat"])
-        .env("UNIJI_ADAPTER", "claude")
-        .env("UNIJI_GENERATION", "4")
-        .output()
-        .expect("the binary runs");
-    assert!(output.status.success());
+    host.launch_as("claude", "4");
     let mut stream = host.connect();
     let reply = round_trip(
         &mut stream,
@@ -348,20 +358,27 @@ fn adapter_stderr_reaches_the_log() {
     assert!(log.contains("boom"), "{log}");
 }
 
-fn hosted(dir: &Path) -> uniji_adapter_host::hosted::AdapterSpawn {
-    uniji_adapter_host::hosted::AdapterSpawn::Hosted {
-        program: PathBuf::from(env!("CARGO_BIN_EXE_uniji")),
-        hosts_dir: dir.join("hosts"),
-        idle_timeout: Duration::from_secs(1),
-    }
+fn hosted_runner(host: &Host, command: String) -> uniji_daemon::adapter::AdapterRunner {
+    uniji_daemon::acp::command_runner(
+        command,
+        PathBuf::from("/tmp/uniji-declared.sock"),
+        uniji_adapter_host::hosted::AdapterSpawn::Hosted {
+            program: PathBuf::from(env!("CARGO_BIN_EXE_uniji")),
+            hosts_dir: host.path("hosts"),
+            idle_timeout: Duration::from_secs(1),
+        },
+    )
+}
+
+fn new_session() -> uniji_protocol::request::ClientRequest {
+    uniji_protocol::request::ClientRequest::NewSession(
+        uniji_protocol::session::NewSessionRequest::default(),
+    )
 }
 
 async fn open_session(runner: uniji_daemon::adapter::AdapterRunner, name: &str) -> String {
     let (state, _events) = uniji_daemon::testing::harness(vec![(name.to_string(), runner)]);
-    let request = uniji_protocol::request::ClientRequest::NewSession(
-        uniji_protocol::session::NewSessionRequest::default(),
-    );
-    let refusal = uniji_daemon::ipc::handle_request(request, &state)
+    let refusal = uniji_daemon::ipc::handle_request(new_session(), &state)
         .await
         .expect_err("an adapter that exits before initialize fails its session");
     format!("{refusal:?}")
@@ -375,19 +392,12 @@ async fn a_hosted_adapter_is_told_its_socket_name_and_generation() {
         "sh -c 'printf \"%s %s %s\\n\" \"$UNIJI_SOCKET\" \"$UNIJI_ADAPTER\" \"$UNIJI_GENERATION\" >> {}'",
         seen.display()
     );
-    let runner = uniji_daemon::acp::command_runner(
-        command,
-        PathBuf::from("/tmp/uniji-declared.sock"),
-        hosted(host.dir.path()),
-    );
+    let runner = hosted_runner(&host, command);
     let (state, _events) = uniji_daemon::testing::harness(vec![("echoer".to_string(), runner)]);
 
     for _ in 0..2 {
-        let request = uniji_protocol::request::ClientRequest::NewSession(
-            uniji_protocol::session::NewSessionRequest::default(),
-        );
         assert!(
-            uniji_daemon::ipc::handle_request(request, &state)
+            uniji_daemon::ipc::handle_request(new_session(), &state)
                 .await
                 .is_err(),
             "an adapter that exits before initialize fails its session"
@@ -405,11 +415,7 @@ async fn a_hosted_adapter_is_told_its_socket_name_and_generation() {
 async fn a_hosted_adapter_that_dies_has_its_stderr_in_the_refusal() {
     let host = Host::new();
     let command = "sh -c 'echo no space left on device >&2; exit 1'".to_string();
-    let runner = uniji_daemon::acp::command_runner(
-        command,
-        PathBuf::from("/tmp/uniji-declared.sock"),
-        hosted(host.dir.path()),
-    );
+    let runner = hosted_runner(&host, command);
     let refusal = open_session(runner, "dying").await;
     assert!(refusal.contains("no space left on device"), "got {refusal}");
 }
@@ -419,17 +425,10 @@ async fn a_hosted_adapter_is_not_the_daemons_descendant() {
     let host = Host::new();
     let marker = host.path("a.pid");
     let command = format!("sh -c 'echo $$ > {}; exec cat'", marker.display());
-    let runner = uniji_daemon::acp::command_runner(
-        command,
-        PathBuf::from("/tmp/uniji-declared.sock"),
-        hosted(host.dir.path()),
-    );
+    let runner = hosted_runner(&host, command);
     let (state, _events) = uniji_daemon::testing::harness(vec![("cat".to_string(), runner)]);
-    let request = uniji_protocol::request::ClientRequest::NewSession(
-        uniji_protocol::session::NewSessionRequest::default(),
-    );
     let session = tokio::spawn(async move {
-        let _ = uniji_daemon::ipc::handle_request(request, &state).await;
+        let _ = uniji_daemon::ipc::handle_request(new_session(), &state).await;
     });
 
     let adapter = read_pid(&marker);
@@ -508,17 +507,7 @@ fn the_host_log_stays_bounded_and_keeps_the_latest_lines() {
 #[tokio::test(flavor = "multi_thread")]
 async fn attach_reads_a_launched_hosts_identity() {
     let host = Host::new();
-    let output = Command::new(env!("CARGO_BIN_EXE_uniji"))
-        .args(["agent-host", "launch", "--socket"])
-        .arg(host.socket())
-        .arg("--log")
-        .arg(host.path("h.log"))
-        .args(["--idle-timeout", "1", "--", "cat"])
-        .env("UNIJI_ADAPTER", "echoer")
-        .env("UNIJI_GENERATION", "2")
-        .output()
-        .expect("the binary runs");
-    assert!(output.status.success());
+    host.launch_as("echoer", "2");
 
     let (_stream, attached) = uniji_adapter_host::hosted::attach(&host.socket())
         .await
@@ -599,11 +588,7 @@ fn a_stopped_host_leaves_a_replacements_files_alone() {
     assert_eq!(echoed, "still\n", "the host answers past a socket check");
     std::fs::write(host.path("h.sock.pid"), "999999").expect("the replacement's pid");
 
-    let killed = Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
-        .status()
-        .expect("kill runs");
-    assert!(killed.success());
+    signal(pid, "-TERM");
     wait_until("the old host to exit", || !alive(pid));
 
     assert!(host.socket().exists(), "the replacement's socket is kept");
@@ -659,13 +644,7 @@ fn launch_named_running(home: &Path, name: &str, command: &[&str]) -> u32 {
         .hosts_dir();
     std::fs::create_dir_all(&hosts).expect("the hosts dir");
     let socket = hosts.join(format!("{name}.sock"));
-    let launched = Command::new(env!("CARGO_BIN_EXE_uniji"))
-        .args(["agent-host", "launch", "--socket"])
-        .arg(&socket)
-        .arg("--log")
-        .arg(hosts.join(format!("{name}.log")))
-        .arg("--")
-        .args(command)
+    let launched = launching(&socket, &hosts.join(format!("{name}.log")), "600", command)
         .output()
         .expect("the binary runs");
     assert!(launched.status.success(), "{launched:?}");
@@ -687,33 +666,17 @@ fn sockets_left(home: &Path) -> Vec<PathBuf> {
         .expect("the hosts directory reads")
 }
 
-struct Daemon(std::process::Child);
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        crate::support::stop(&mut self.0);
-    }
-}
-
-fn start_daemon(home: &Path, agent: &str) -> Daemon {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_uniji"));
-    for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("UNIJI_") {
-            command.env_remove(&name);
-        }
-    }
-    let daemon = command
+fn start_daemon(home: &Path, agent: &str) -> Stopped {
+    let daemon = support::uniji(home)
         .args(["daemon", "--agent", agent, "--data-dir"])
         .arg(home.join(".uniji"))
         .current_dir(home)
-        .env("HOME", home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("the daemon starts");
-    Daemon(daemon)
+    Stopped(daemon)
 }
 
 #[test]
@@ -722,16 +685,16 @@ fn a_daemon_listens_past_an_agent_that_never_answered_initialize() {
     let hosts = home.path().join(".uniji/hosts");
     std::fs::create_dir_all(&hosts).expect("the hosts dir");
     let socket = hosts.join("stub.1.sock");
-    let launched = Command::new(env!("CARGO_BIN_EXE_uniji"))
-        .args(["agent-host", "launch", "--socket"])
-        .arg(&socket)
-        .arg("--log")
-        .arg(hosts.join("stub.1.log"))
-        .args(["--idle-timeout", "60", "--", "tail", "-f", "/dev/null"])
-        .env("UNIJI_ADAPTER", "stub")
-        .env("UNIJI_GENERATION", "1")
-        .output()
-        .expect("the binary runs");
+    let launched = launching(
+        &socket,
+        &hosts.join("stub.1.log"),
+        "60",
+        &["tail", "-f", "/dev/null"],
+    )
+    .env("UNIJI_ADAPTER", "stub")
+    .env("UNIJI_GENERATION", "1")
+    .output()
+    .expect("the binary runs");
     assert!(launched.status.success(), "{launched:?}");
     let host = read_pid(&hosts.join("stub.1.sock.pid"));
 
@@ -804,11 +767,7 @@ async fn stopping_a_silent_socket_removes_it() {
 fn stop_ends_a_host_that_accepts_but_never_answers() {
     let home = tempfile::tempdir().expect("tempdir");
     let pid = launch_named(home.path(), "stub.1");
-    let frozen = Command::new("kill")
-        .args(["-STOP", &pid.to_string()])
-        .status()
-        .expect("kill runs");
-    assert!(frozen.success());
+    signal(pid, "-STOP");
 
     let stopped = stop(home.path(), None);
     assert!(stopped.status.success(), "{stopped:?}");
@@ -843,11 +802,7 @@ fn killing_a_frozen_host_reaches_its_adapters_group() {
     let script = format!("sleep 600 & echo $! > {}; exec cat", bg.display());
     let pid = launch_named_running(home.path(), "stub.1", &["sh", "-c", &script]);
     let sleeper = read_pid(&bg);
-    let frozen = Command::new("kill")
-        .args(["-STOP", &pid.to_string()])
-        .status()
-        .expect("kill runs");
-    assert!(frozen.success());
+    signal(pid, "-STOP");
 
     assert!(stop(home.path(), None).status.success());
     wait_until("the frozen host to die", || !alive(pid));
@@ -908,12 +863,7 @@ fn a_successor_outlives_its_predecessors_exit(command: &[&str], end: impl FnOnce
     let daemon = host.connect();
     let predecessor = host.pid();
 
-    let successor = Command::new(env!("CARGO_BIN_EXE_uniji"))
-        .args(["agent-host", "launch", "--socket"])
-        .arg(host.socket())
-        .arg("--log")
-        .arg(host.path("successor.log"))
-        .args(["--idle-timeout", "30", "--", "cat"])
+    let successor = launching(&host.socket(), &host.path("successor.log"), "30", &["cat"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -951,11 +901,7 @@ fn a_successor_outlives_a_predecessor_ending_on_its_idle_timeout() {
 #[test]
 fn a_successor_outlives_a_predecessor_ending_on_sigterm() {
     a_successor_outlives_its_predecessors_exit(&["cat"], |_daemon, pid| {
-        let killed = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status()
-            .expect("kill runs");
-        assert!(killed.success());
+        signal(pid, "-TERM");
     });
 }
 
@@ -982,11 +928,7 @@ fn a_lock_file_left_by_a_killed_host_does_not_block_the_next() {
     let host = Host::new();
     host.launch(&["cat"]);
     let pid = host.pid();
-    let killed = Command::new("kill")
-        .args(["-KILL", &pid.to_string()])
-        .status()
-        .expect("kill runs");
-    assert!(killed.success());
+    signal(pid, "-KILL");
     wait_until("the killed host to exit", || !alive(pid));
     assert!(
         host.path("h.sock.lock").exists(),

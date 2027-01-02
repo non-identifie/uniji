@@ -183,6 +183,8 @@ mod tests {
         key::PARENT,
         key::ATTENTION,
         key::PENDING_ARCHIVE,
+        key::DIFF,
+        key::REFERENCES,
         key::SESSION_OPTIONS,
         key::SESSION,
         key::SESSION_NEW,

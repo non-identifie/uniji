@@ -63,6 +63,19 @@ enum Creation {
     AnnouncedFirst,
 }
 
+/// How the host moves a chat, and when it announces the removal and the new session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Move {
+    Answered,
+    /// They go out ahead of the answer.
+    AnnouncedFirst,
+    /// Announced after the answer, the chats made from the one moved staying where they are.
+    Alone,
+}
+
+/// The session `moveChat` moves a chat to.
+pub const MOVED_SESSION: &str = "ahp-session:/moved";
+
 fn notification(method: &str, params: Value) -> TransportMessage {
     TransportMessage::Parsed(JsonRpcMessage::Notification(JsonRpcNotification {
         jsonrpc: JsonRpcVersion::V2,
@@ -131,6 +144,9 @@ pub struct FakeHost {
     /// Whether `disposeSession` and `disposeChat` answer that the host has no such session or chat.
     forgetting_sessions: bool,
     creation: Creation,
+    /// The code and message `moveChat` is refused with.
+    move_refusal: Option<(i32, String)>,
+    moving: Move,
 }
 
 impl FakeHost {
@@ -172,6 +188,8 @@ impl FakeHost {
             unservable_chats: false,
             forgetting_sessions: false,
             creation: Creation::Answered,
+            move_refusal: None,
+            moving: Move::Answered,
             links: Vec::new(),
             confirming: false,
             rejecting: Vec::new(),
@@ -191,6 +209,27 @@ impl FakeHost {
     #[must_use]
     pub fn refusing_chats(mut self, code: i32, message: &str) -> Self {
         self.chat_refusal = Some((code, message.to_string()));
+        self
+    }
+
+    /// `moveChat` is refused with `code` and `message`.
+    #[must_use]
+    pub fn refusing_moves(mut self, code: i32, message: &str) -> Self {
+        self.move_refusal = Some((code, message.to_string()));
+        self
+    }
+
+    /// `moveChat` leaves the chats made from the one it moves where they are.
+    #[must_use]
+    pub fn moving_chats_alone(mut self) -> Self {
+        self.moving = Move::Alone;
+        self
+    }
+
+    /// What a `moveChat` changed reaches the client before its answer.
+    #[must_use]
+    pub fn announcing_moves_first(mut self) -> Self {
+        self.moving = Move::AnnouncedFirst;
         self
     }
 
@@ -601,6 +640,17 @@ impl FakeHost {
                     {
                         let _ = to_client.send(notification("action", loaded)).await;
                     }
+                    let mut moved = if request.method == "moveChat" {
+                        this.moved(channel.as_deref().unwrap_or_default())
+                    } else {
+                        Vec::new()
+                    };
+                    if this.moving == Move::AnnouncedFirst && !moved.is_empty() {
+                        for change in moved.drain(..) {
+                            let _ = to_client.send(change).await;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
                     if let Some(reply) = this.answer(request.id, &request.method, request.params)
                         && to_client
                             .send(TransportMessage::Parsed(reply))
@@ -608,6 +658,9 @@ impl FakeHost {
                             .is_err()
                     {
                         break;
+                    }
+                    for change in moved {
+                        let _ = to_client.send(change).await;
                     }
                     let acting = this
                         .after_subscribe
@@ -658,6 +711,10 @@ impl FakeHost {
                 None => self.created(id, &params),
             }),
             "createChat" => Some(self.chat_created(id, &params)),
+            "moveChat" => Some(match &self.move_refusal {
+                Some((code, message)) => failure(id, *code, message),
+                None => success(id, json!({ "session": MOVED_SESSION })),
+            }),
             "resolveSessionConfig" => Some(success(id, self.resolved_config.clone())),
             "disposeSession" if self.forgetting_sessions => {
                 Some(failure(id, -32001, "Session not found"))
@@ -800,11 +857,7 @@ impl FakeHost {
         let chat = params["chat"].as_str().unwrap_or_default();
         let source = &params["source"];
         let origin = match source.as_object() {
-            Some(source) => {
-                let mut origin = source.clone();
-                origin.remove("selection");
-                Value::Object(origin)
-            }
+            Some(source) => Value::Object(source.clone()),
             None => json!({ "kind": "user" }),
         };
         let mut turns = Vec::new();
@@ -836,6 +889,50 @@ impl FakeHost {
             );
         }
         success(id, json!({}))
+    }
+
+    /// Moves `chat`, with the chats made from it unless it moves alone, to [`MOVED_SESSION`], and answers what the host
+    /// says of it.
+    fn moved(&self, chat: &str) -> Vec<TransportMessage> {
+        if self.move_refusal.is_some() {
+            return Vec::new();
+        }
+        let holds = |state: &Value| {
+            let chats = state["chats"].as_array();
+            chats.is_some_and(|chats| chats.iter().any(|held| held["resource"] == chat))
+        };
+        let from = self.snapshots.lock().ok().and_then(|snapshots| {
+            let mut sessions = snapshots.iter();
+            sessions.find(|(_, state)| holds(state)).cloned()
+        });
+        let Some((from, mut left)) = from else {
+            return Vec::new();
+        };
+        let chats = left["chats"].as_array().cloned().unwrap_or_default();
+        let (moving, staying): (Vec<Value>, Vec<Value>) = chats.into_iter().partition(|held| {
+            held["resource"] == chat || self.moving != Move::Alone && held["origin"]["chat"] == chat
+        });
+        let mut session = left.clone();
+        session["title"] = json!("Moved");
+        session["defaultChat"] = json!(chat);
+        session["chats"] = json!(moving);
+        left["chats"] = json!(staying);
+        self.set_snapshot(&from, left);
+        self.set_snapshot(MOVED_SESSION, session);
+        let created = added(Some(MOVED_SESSION));
+        if let (TransportMessage::Parsed(message), Ok(mut pages)) =
+            (&created, self.session_pages.lock())
+            && let Ok(message) = serde_json::to_value(message)
+        {
+            pages.push(vec![message["params"]["summary"].clone()]);
+        }
+        let removed = moving.iter().map(|gone| {
+            let seq = self.echo_seq.fetch_add(1, Ordering::Relaxed);
+            let action = json!({ "type": "session/chatRemoved", "chat": gone["resource"] });
+            let params = json!({ "channel": from, "serverSeq": seq, "action": action });
+            notification("action", params)
+        });
+        removed.chain([created]).collect()
     }
 
     fn snapshot(&self, channel: &str) -> Option<Value> {

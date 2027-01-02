@@ -2,21 +2,14 @@
 //! the `_sh.uniji/error` that records it, however the agent delivered it, and never
 //! without the agent's own words.
 
-use std::sync::Arc;
 use std::time::Duration;
 
+use crate::calls::{new_session, prompt};
 use tokio::sync::broadcast;
-use uniji_daemon::ipc::handle_request;
 use uniji_daemon::sequence::SequencedEvent;
-use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{FailureDelivery, harness, session_failure_stub_runner};
 use uniji_protocol::entry::{EntryBody, ErrorBody, SESSION_FAILURE};
-use uniji_protocol::{
-    event::Event,
-    prompt::{PromptRequest, PromptRequestExt, STOP_ERROR},
-    request::ClientRequest,
-    session::{NewSessionRequest, NewSessionResponse},
-};
+use uniji_protocol::{event::Event, prompt::STOP_ERROR};
 
 const SOON: Duration = Duration::from_secs(5);
 
@@ -32,26 +25,8 @@ async fn turn_of(delivery: FailureDelivery) -> Turn {
         session_failure_stub_runner(delivery),
     )]);
     let session_id = new_session(&state).await;
-    handle_request(
-        ClientRequest::Prompt(PromptRequest::text(session_id, "go".to_string())),
-        &state,
-    )
-    .await
-    .expect("the prompt is accepted");
+    prompt(&state, &session_id, "go").await;
     until_turn_end(&mut events).await
-}
-
-async fn new_session(state: &Arc<SharedState>) -> String {
-    let created = handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default()),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    serde_json::from_value::<NewSessionResponse>(created)
-        .expect("decodes")
-        .session_id
-        .to_string()
 }
 
 async fn until_turn_end(events: &mut broadcast::Receiver<SequencedEvent>) -> Turn {

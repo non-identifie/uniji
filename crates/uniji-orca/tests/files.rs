@@ -189,7 +189,7 @@ async fn a_text_file_in_a_workspace_is_read_by_its_path() {
     let big = "line\n".repeat(120_000);
     fake.host_file("/w/a.md", b"see [b](sub/b.txt)\n");
     fake.host_file("/w/sub/b.txt", big.as_bytes());
-    fake.host_file("/w/paper.txt", b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n");
+    fake.host_file("/w/bundle.txt", b"PK\x03\x04\x14\0\0\0");
     fake.host_file("/elsewhere/shot.png", PNG);
     fake.host_file("/elsewhere/secret.txt", b"secret");
     fake.host_file("/w/out.txt", b"secret");
@@ -213,7 +213,7 @@ async fn a_text_file_in_a_workspace_is_read_by_its_path() {
         "uniji://file/elsewhere/secret.txt",
         "uniji://file/w/../elsewhere/secret.txt",
         "uniji://file/w/out.txt",
-        "uniji://file/w/paper.txt",
+        "uniji://file/w/bundle.txt",
         "uniji://file/elsewhere/shot.png",
         "uniji://file/w/sub",
         "uniji://file/w/nope.txt",

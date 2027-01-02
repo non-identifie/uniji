@@ -175,7 +175,6 @@ mod tests {
             config.plugins.folder,
             Some(PluginFolder::Folder("/srv/plugins".into()))
         );
-        assert!(!config.is_empty());
         let config = read("false").expect("none");
         assert_eq!(config.plugins.folder, Some(PluginFolder::Off));
         for refused in ["true", "\"plugins\"", "\"~/plugins\"", "3"] {

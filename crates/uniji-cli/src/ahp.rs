@@ -7,7 +7,6 @@ use std::pin::Pin;
 
 use anyhow::Result;
 use tokio::sync::mpsc;
-use tokio::task::AbortHandle;
 use uniji_client::backends::Declared;
 use uniji_client::{Incoming, LineSink, LineSource, Link, Refused};
 use uniji_server::pipe::{Delivery, OpenError, Pipe};
@@ -43,40 +42,9 @@ pub(crate) struct PipeLink(pub(crate) Pipe);
 
 impl Link for PipeLink {
     fn split(self: Box<Self>) -> (Box<dyn LineSink>, Box<dyn LineSource>) {
-        let (outgoing, mut to_send) = mpsc::unbounded_channel::<String>();
-        let (deliver, incoming) = mpsc::unbounded_channel();
-        let mut pipe = self.0;
-        let carrying = tokio::spawn(async move {
-            let mut sending = true;
-            loop {
-                tokio::select! {
-                    line = to_send.recv(), if sending => match line {
-                        Some(line) => {
-                            if pipe.send(line).is_err() {
-                                let _ = deliver.send(Incoming::Closed { reason: None });
-                                return;
-                            }
-                        }
-                        None => sending = false,
-                    },
-                    delivery = pipe.next() => {
-                        let (incoming, last) = match delivery {
-                            Delivery::Frame(frame) => (Incoming::Line(frame), false),
-                            Delivery::Closed(reason) => (Incoming::Closed { reason }, true),
-                        };
-                        if deliver.send(incoming).is_err() || last {
-                            return;
-                        }
-                    }
-                }
-            }
-        });
         (
-            Box::new(PipeSink(outgoing)),
-            Box::new(PipeSource {
-                incoming,
-                carrying: carrying.abort_handle(),
-            }),
+            Box::new(PipeSink(self.0.sender())),
+            Box::new(PipeSource(self.0)),
         )
     }
 }
@@ -97,25 +65,54 @@ impl LineSink for PipeSink {
     }
 }
 
+/// Dropping it drops the pipe, which stops the translator.
 #[derive(Debug)]
-struct PipeSource {
-    incoming: mpsc::UnboundedReceiver<Incoming>,
-    carrying: AbortHandle,
-}
+struct PipeSource(Pipe);
 
 impl LineSource for PipeSource {
     fn next_incoming(&mut self) -> Pin<Box<dyn Future<Output = Incoming> + Send + '_>> {
         Box::pin(async move {
-            self.incoming
-                .recv()
-                .await
-                .unwrap_or(Incoming::Closed { reason: None })
+            match self.0.next().await {
+                Delivery::Frame(frame) => Incoming::Line(frame),
+                Delivery::Closed(reason) => Incoming::Closed { reason },
+            }
         })
     }
 }
 
-impl Drop for PipeSource {
-    fn drop(&mut self) {
-        self.carrying.abort();
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_the_source_ends_the_sending_side_too() {
+        let (mut pipe, ends) = Pipe::new();
+        let translator = tokio::spawn(async move {
+            let _ends = ends;
+            std::future::pending::<()>().await;
+        });
+        pipe.abort_on_drop(translator.abort_handle());
+        let (mut sink, source) = Box::new(PipeLink(pipe)).split();
+        sink.send_line("while it runs").await.unwrap();
+
+        drop(source);
+
+        assert!(translator.await.unwrap_err().is_cancelled());
+        assert!(sink.send_line("once it stopped").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_close_carries_the_translators_reason() {
+        let (pipe, ends) = Pipe::new();
+        let (_sink, mut source) = Box::new(PipeLink(pipe)).split();
+        let gone = Delivery::Closed(Some("the host went away".to_string()));
+        ends.closing.send(gone).await.unwrap();
+
+        let Incoming::Closed { reason } = source.next_incoming().await else {
+            panic!("a close");
+        };
+        assert_eq!(reason.as_deref(), Some("the host went away"));
     }
 }

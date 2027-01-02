@@ -407,3 +407,20 @@ async fn a_generated_title_leaves_one_given_in_orca() {
     assert_eq!(kept["title"], "Named in Orca");
     assert_eq!(fake.requests("agentSession.rename"), Vec::<Value>::new());
 }
+
+#[tokio::test]
+async fn a_title_given_at_the_start_names_the_chat() {
+    let (fake, hub) = host().await;
+    let request = uniji_protocol::session::NewSessionRequest {
+        cwd: Some("/repo".into()),
+        ..Default::default()
+    };
+    let request = uniji_protocol::daemon::titled(request, Some("é".repeat(201)));
+
+    let created = hub.new_session(request).await.expect("creates");
+
+    assert_eq!(
+        fake.requests("agentSession.rename"),
+        [json!({"sessionId": created["sessionId"], "name": "é".repeat(200)})]
+    );
+}

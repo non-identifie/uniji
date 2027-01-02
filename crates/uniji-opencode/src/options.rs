@@ -1,5 +1,5 @@
 //! What an `OpenCode` session runs on, as Uniji's session config: the model, the agent and the
-//! model's variant. The `OpenCode` backend page § Session options
+//! model's speed and variant. The `OpenCode` backend page § Session options
 
 use std::sync::Arc;
 
@@ -13,11 +13,14 @@ use uniji_protocol::session_options::{
     marked_default,
 };
 use uniji_server::levels::level_name;
+use uniji_server::model_name::capitalised;
 use uniji_server::recommended::mark_recommended;
 
 pub(crate) const MODEL: &str = "model";
 pub(crate) const AGENT: &str = "agent";
 pub(crate) const VARIANT: &str = "variant";
+pub(crate) const SPEED: &str = "speed";
+const STANDARD_SPEED: &str = "standard";
 const DEFAULT_VARIANT: &str = "default";
 const LEVELS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
@@ -27,6 +30,26 @@ struct Model {
     id: String,
     name: String,
     variants: Vec<String>,
+    speed: Option<Speed>,
+}
+
+/// Set on a model that is the same provider's `base` served faster or slower.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Speed {
+    base: String,
+    id: String,
+}
+
+impl Speed {
+    fn read(speed: &Value) -> Option<Self> {
+        Some(Self {
+            base: speed["base"].as_str()?.to_string(),
+            id: speed["id"]
+                .as_str()
+                .filter(|id| *id != STANDARD_SPEED)?
+                .to_string(),
+        })
+    }
 }
 
 impl Model {
@@ -70,6 +93,7 @@ impl Catalogue {
                         .flatten()
                         .filter_map(|variant| variant["id"].as_str().map(ToString::to_string))
                         .collect(),
+                    speed: Speed::read(&row["experimental"]["speed"]),
                 })
             })
             .collect();
@@ -94,10 +118,33 @@ impl Catalogue {
         }
     }
 
-    /// Whether a model or agent `choice` names is listed. Any other option's values follow the
-    /// model, so they wait for nothing.
+    /// Whether the location lists every model, speed and agent `config` names. `OpenCode` can
+    /// list a model before its speeds, while a provider's account is still being read.
     #[must_use]
-    pub(crate) fn lists(&self, choice: &InitialSessionConfigOption) -> bool {
+    pub(crate) fn lists_all(&self, config: &[InitialSessionConfigOption]) -> bool {
+        let named = |id: &str| {
+            config
+                .iter()
+                .rev()
+                .find(|choice| *choice.config_id.0 == *id)
+                .and_then(|choice| match &choice.value {
+                    SessionConfigOptionValue::Id { value } => Some(&*value.0),
+                    _ => None,
+                })
+        };
+        let speed_listed = named(SPEED).is_none_or(|speed| {
+            let default = self.default_model();
+            named(MODEL)
+                .and_then(|value| value.split_once(':'))
+                .or_else(|| default.as_ref().map(|(provider, id)| (&**provider, &**id)))
+                .and_then(|(provider, id)| self.model(provider, id))
+                .is_some_and(|model| self.at_speed(self.standing(model).0, speed).is_some())
+        });
+        speed_listed && config.iter().all(|choice| self.lists(choice))
+    }
+
+    /// Whether a model or agent `choice` names is listed.
+    fn lists(&self, choice: &InitialSessionConfigOption) -> bool {
         let SessionConfigOptionValue::Id { value } = &choice.value else {
             return true;
         };
@@ -132,13 +179,48 @@ impl Catalogue {
             .find(|model| model.provider == provider && model.id == id)
     }
 
+    /// The listed model `model` is a speed of, and that speed's id. `None` for a model listed as
+    /// one of its own: no speed, a base that is not listed, or a speed its base already has.
+    fn speed_of<'a>(&'a self, model: &'a Model) -> Option<(&'a Model, &'a str)> {
+        let speed = model.speed.as_ref()?;
+        let base = self
+            .model(&model.provider, &speed.base)
+            .filter(|base| base.speed.is_none())?;
+        let first = self
+            .models
+            .iter()
+            .find(|other| other.provider == model.provider && other.speed == model.speed)?;
+        (first.id == model.id).then_some((base, &*speed.id))
+    }
+
+    /// The model a choice of `model` shows as, and the speed it runs at.
+    fn standing<'a>(&'a self, model: &'a Model) -> (&'a Model, &'a str) {
+        self.speed_of(model).unwrap_or((model, STANDARD_SPEED))
+    }
+
+    fn speeds<'a>(&'a self, base: &'a Model) -> impl Iterator<Item = (&'a str, &'a Model)> {
+        self.models.iter().filter_map(move |model| {
+            let (of, id) = self.speed_of(model)?;
+            (of == base).then_some((id, model))
+        })
+    }
+
+    fn at_speed<'a>(&'a self, base: &'a Model, speed: &str) -> Option<&'a Model> {
+        if speed == STANDARD_SPEED {
+            return Some(base);
+        }
+        self.speeds(base)
+            .find_map(|(id, model)| (id == speed).then_some(model))
+    }
+
     fn default_model(&self) -> Option<(String, String)> {
         self.default_model
             .clone()
             .filter(|(provider, id)| self.model(provider, id).is_some())
             .or_else(|| {
                 self.models
-                    .first()
+                    .iter()
+                    .find(|model| self.speed_of(model).is_none())
                     .map(|model| (model.provider.clone(), model.id.clone()))
             })
     }
@@ -232,18 +314,22 @@ impl Settings {
     #[must_use]
     pub(crate) fn options(&self) -> Vec<SessionConfigOption> {
         let mut options = Vec::new();
-        if let Some((provider, id)) = &self.model {
+        let shown = self.shown_model();
+        if let Some((provider, id)) = shown {
             options.push(self.model_option(provider, id));
         }
         if let Some(agent) = &self.agent {
             options.push(self.agent_option(agent));
         }
+        // Before the variant: starting values apply in order, and a speed's variants can differ
+        // from its base's.
+        options.extend(self.speed_option());
         if let Some(variants) = self.current().map(|model| &model.variants)
             && !variants.is_empty()
         {
             options.push(self.variant_option(variants));
         }
-        if let Some((_, id)) = &self.model {
+        if let Some((_, id)) = shown {
             mark_recommended(&mut options, id);
         }
         options
@@ -259,13 +345,29 @@ impl Settings {
         self.catalogue.model(provider, id)
     }
 
+    /// The provider and id the model select shows: the base's, for a session on one of its speeds.
+    fn shown_model(&self) -> Option<(&str, &str)> {
+        let (provider, id) = self.model.as_ref()?;
+        let id = self
+            .current()
+            .map_or(id, |model| &self.catalogue.standing(model).0.id);
+        Some((provider, id))
+    }
+
+    /// The speed the session runs at, [`STANDARD_SPEED`] for a model that is no other's speed.
+    fn current_speed(&self) -> &str {
+        self.current()
+            .map_or(STANDARD_SPEED, |model| self.catalogue.standing(model).1)
+    }
+
     /// Grouped by provider, so `uniji_server::model_ladder` ladders each provider on its own
     /// rather than folding every non-ladder model, including the `opencode` provider's whole
     /// free catalogue, into one `Older` bucket.
     fn model_option(&self, provider: &str, id: &str) -> SessionConfigOption {
         let current = format!("{provider}:{id}");
         let mut groups: Vec<SessionConfigSelectGroup> = Vec::new();
-        for model in &self.catalogue.models {
+        let listed = |model: &&Model| self.catalogue.speed_of(model).is_none();
+        for model in self.catalogue.models.iter().filter(listed) {
             let choice = SessionConfigSelectOption::new(model.value(), &model.name);
             match groups
                 .iter_mut()
@@ -330,6 +432,31 @@ impl Settings {
         .category(SessionConfigOptionCategory::Mode)
     }
 
+    fn speed_option(&self) -> Option<SessionConfigOption> {
+        let (base, current) = self.catalogue.standing(self.current()?);
+        let mut choices: Vec<_> = self
+            .catalogue
+            .speeds(base)
+            .map(|(id, _)| SessionConfigSelectOption::new(id, capitalised(id)))
+            .collect();
+        if choices.is_empty() {
+            return None;
+        }
+        choices.insert(
+            0,
+            SessionConfigSelectOption::new(STANDARD_SPEED, "Standard"),
+        );
+        Some(
+            SessionConfigOption::select(
+                SPEED,
+                "Speed",
+                current,
+                SessionConfigSelectOptions::Ungrouped(choices),
+            )
+            .category(SessionConfigOptionCategory::ModelConfig),
+        )
+    }
+
     fn variant_option(&self, variants: &[String]) -> SessionConfigOption {
         let named = |id: &str| level_name(id).unwrap_or(id).to_string();
         let mut choices = vec![marked_default(SessionConfigSelectOption::new(
@@ -361,6 +488,16 @@ impl Settings {
 
     fn current_variant(&self) -> &str {
         self.variant.as_deref().unwrap_or(DEFAULT_VARIANT)
+    }
+
+    /// Names `model`, keeping the variant where it lists it.
+    fn move_to(&mut self, model: &Model) {
+        self.variant = self
+            .variant
+            .take()
+            .filter(|variant| model.variants.contains(variant));
+        self.model = Some((model.provider.clone(), model.id.clone()));
+        self.model_named = true;
     }
 
     fn model_route(&self) -> Option<Route> {
@@ -399,17 +536,32 @@ impl Settings {
         match config_id {
             MODEL => {
                 let (provider, id) = value.0.split_once(':').ok_or_else(refused)?;
-                let model = self.catalogue.model(provider, id).ok_or_else(refused)?;
-                let chosen = Some((provider.to_string(), id.to_string()));
+                let picked = self.catalogue.model(provider, id).ok_or_else(refused)?;
+                // A speed that is only the default's was not chosen, so it is not kept.
+                let model = self
+                    .model_named
+                    .then(|| self.catalogue.at_speed(picked, self.current_speed()))
+                    .flatten()
+                    .unwrap_or(picked);
+                let chosen = Some((model.provider.clone(), model.id.clone()));
                 if self.model_named && self.model == chosen {
                     return Ok(None);
                 }
-                next.variant = self
-                    .variant
-                    .clone()
-                    .filter(|variant| model.variants.contains(variant));
-                next.model = chosen;
-                next.model_named = true;
+                next.move_to(model);
+            }
+            SPEED => {
+                let (base, current) = self.catalogue.standing(self.current().ok_or_else(refused)?);
+                if self.catalogue.speeds(base).next().is_none() {
+                    return Err(refused());
+                }
+                if self.model_named && *value.0 == *current {
+                    return Ok(None);
+                }
+                let model = self
+                    .catalogue
+                    .at_speed(base, &value.0)
+                    .ok_or_else(refused)?;
+                next.move_to(model);
             }
             VARIANT => {
                 let listed = self.current().ok_or_else(refused)?;
@@ -581,6 +733,84 @@ mod tests {
                 .iter()
                 .all(|option| *option.config_id.0 != *VARIANT)
         );
+    }
+
+    fn speed(provider: &str, id: &str, base: &str, speed: &str) -> Value {
+        json!({"id": id, "providerID": provider, "name": id, "enabled": true, "variants": [],
+               "experimental": {"speed": {"base": base, "id": speed, "faster": true}}})
+    }
+
+    fn listed(models: &Value) -> Vec<String> {
+        let catalogue = Catalogue::read(&json!({"data": models}), &Value::Null, &Value::Null);
+        catalogue
+            .models
+            .iter()
+            .filter(|model| catalogue.speed_of(model).is_none())
+            .map(Model::value)
+            .collect()
+    }
+
+    #[test]
+    fn only_a_speed_a_listed_base_can_offer_leaves_the_models() {
+        let base = json!({"id": "gpt", "providerID": "openai", "enabled": true, "variants": []});
+        let disabled =
+            json!({"id": "off", "providerID": "openai", "enabled": false, "variants": []});
+
+        assert_eq!(
+            listed(&json!([
+                speed("openai", "gpt-fast", "gpt", "fast"),
+                base,
+                disabled,
+                speed("openai", "off-fast", "off", "fast"),
+                speed("openai", "gone-fast", "gone", "fast"),
+                speed("azure", "gpt-fast", "gpt", "fast"),
+                speed("openai", "gpt-quick", "gpt", "fast"),
+                speed("openai", "gpt-plain", "gpt", "standard"),
+                speed("openai", "loop", "loop", "fast"),
+            ])),
+            [
+                "openai:gpt",
+                "openai:off-fast",
+                "openai:gone-fast",
+                "azure:gpt-fast",
+                "openai:gpt-quick",
+                "openai:gpt-plain",
+                "openai:loop",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_speed_gets_its_base_models_recommended_level() {
+        let levels = json!([{"id": "low"}, {"id": "medium"}, {"id": "high"}]);
+        let mut fast = speed(
+            "anthropic",
+            "claude-opus-5-5-fast",
+            "claude-opus-5-5",
+            "fast",
+        );
+        fast["variants"] = levels.clone();
+        let catalogue = Catalogue::read(
+            &json!({"data": [
+                {"id": "claude-opus-5-5", "providerID": "anthropic", "enabled": true, "variants": levels},
+                fast,
+            ]}),
+            &json!({"data": {"id": "claude-opus-5-5-fast", "providerID": "anthropic"}}),
+            &Value::Null,
+        );
+        let options = Settings::preview(catalogue).options();
+
+        let marked: Vec<_> = options
+            .iter()
+            .filter_map(|option| match &option.kind {
+                uniji_protocol::session_options::SessionConfigKind::Select(select) => Some(select),
+                _ => None,
+            })
+            .flat_map(|select| uniji_protocol::session_options::choices(&select.options))
+            .filter(|choice| uniji_protocol::session_options::is_recommended(choice))
+            .map(|choice| &*choice.value.0)
+            .collect();
+        assert_eq!(marked, ["medium"]);
     }
 
     #[test]

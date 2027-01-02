@@ -35,6 +35,7 @@
 {"kind":"marked","mark":"later"}
 {"kind":"moved","parent":"stub:1:above"}
 {"kind":"moved","parent":null}
+{"kind":"detached"}
 {"kind":"needs_user","reason":"Sign in"}
 {"kind":"needs_user","reason":null}
 {"kind":"needs_user","reason":"Merge","details":"Checks are green"}

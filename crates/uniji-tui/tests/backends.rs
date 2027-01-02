@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use crossterm::event::KeyCode;
 
 use uniji_client::backends::{Connectors, Declarations, LeftOut, Why, uniji};
-use uniji_client::merge::BackendId;
+use uniji_client::merge::{BackendId, LinkState};
 use uniji_client::{WebSocketLink, handshake};
 use uniji_config::{BackendKind, Credential, CredentialStore, UserConfig};
 use uniji_daemon::testing::WebSocketDaemon;
@@ -362,11 +362,10 @@ async fn a_kind_without_a_connector_fails_naming_it() {
     };
     assert_eq!(down.backend, "cellar".into());
     assert_eq!(
-        down.reason.as_deref(),
-        Some("this build leaves out gopher servers")
-    );
-    assert!(
-        !down.reconnecting,
+        down.link,
+        LinkState::Down {
+            reason: Some("this build leaves out gopher servers".to_string())
+        },
         "dialling it again would meet the same refusal"
     );
     assert_eq!(

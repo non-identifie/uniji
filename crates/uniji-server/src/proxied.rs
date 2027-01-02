@@ -12,7 +12,7 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore, mpsc};
-use tokio::task::JoinHandle;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::accept::{Acceptor, accept_surviving};
 
@@ -29,9 +29,9 @@ const READING: usize = 64;
 /// Bound on loopback, so only a process on this machine reaches it.
 #[derive(Debug)]
 pub struct ProxiedListener {
+    _reading: AbortOnDropHandle<()>,
     local: SocketAddr,
     admitted: Mutex<mpsc::Receiver<(TcpStream, SocketAddr)>>,
-    reading: JoinHandle<()>,
 }
 
 impl ProxiedListener {
@@ -49,11 +49,11 @@ impl ProxiedListener {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let local = listener.local_addr()?;
         let (admit, admitted) = mpsc::channel(READING);
-        let reading = tokio::spawn(read_headers(listener, admit, deadline));
+        let reading = AbortOnDropHandle::new(tokio::spawn(read_headers(listener, admit, deadline)));
         Ok(Self {
             local,
             admitted: Mutex::new(admitted),
-            reading,
+            _reading: reading,
         })
     }
 
@@ -61,12 +61,6 @@ impl ProxiedListener {
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {
         self.local
-    }
-}
-
-impl Drop for ProxiedListener {
-    fn drop(&mut self) {
-        self.reading.abort();
     }
 }
 

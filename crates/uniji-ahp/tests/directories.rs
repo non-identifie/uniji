@@ -122,9 +122,10 @@ async fn a_text_file_in_the_root_is_read_by_its_path() {
 }
 
 #[tokio::test]
-async fn an_image_in_the_root_is_read_by_its_path_and_typed_by_its_bytes() {
+async fn an_image_or_a_pdf_in_the_root_is_read_by_its_path_and_typed_by_its_bytes() {
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
     const JPEG: &[u8] = b"\xff\xd8\xff\xe0\0\x10JFIF";
+    const PDF: &[u8] = b"%PDF-1.7\n\xe2\xe3\xcf\xd3";
     let base64 = |bytes: &[u8]| data_encoding::BASE64.encode(bytes);
     let mut huge = PNG.to_vec();
     huge.resize(usize::try_from(MAX_UPLOAD + 1).expect("fits"), 0);
@@ -133,9 +134,10 @@ async fn an_image_in_the_root_is_read_by_its_path_and_typed_by_its_bytes() {
         .with_binary_file("file:///home/u/shot.png", &base64(PNG))
         .with_binary_file("file:///home/u/photo.jpg", &base64(JPEG))
         .with_file("file:///home/u/notes.png", "plain words")
+        .with_binary_file("file:///home/u/paper.pdf", &base64(PDF))
         .with_binary_file(
-            "file:///home/u/paper.png",
-            &base64(b"%PDF-1.7\n\xe2\xe3\xcf\xd3"),
+            "file:///home/u/bundle.png",
+            &base64(b"PK\x03\x04\x14\0\0\0"),
         )
         .with_binary_file("file:///home/u/huge.png", &base64(&huge))
         .with_binary_file("file:///etc/logo.png", &base64(PNG))
@@ -145,13 +147,14 @@ async fn an_image_in_the_root_is_read_by_its_path_and_typed_by_its_bytes() {
     for (name, bytes, mime_type) in [
         ("shot.png", PNG, "image/png"),
         ("photo.jpg", JPEG, "image/jpeg"),
+        ("paper.pdf", PDF, "application/pdf"),
         ("notes.png", b"plain words", "text/plain"),
     ] {
         let read = fetch(&hub, &format!("/home/u/{name}")).await.expect(name);
         assert_eq!(read["blob"], base64(bytes), "{name}");
         assert_eq!(read["mimeType"], mime_type, "{name}");
     }
-    for path in ["/home/u/paper.png", "/home/u/out.png", "/etc/logo.png"] {
+    for path in ["/home/u/bundle.png", "/home/u/out.png", "/etc/logo.png"] {
         let refused = fetch(&hub, path).await.expect_err(path);
         assert_eq!(refused.code, error_code::RESOURCE_NOT_FOUND, "{path}");
     }

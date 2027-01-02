@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
 use tokio::sync::OwnedMutexGuard;
@@ -12,6 +12,7 @@ use uniji_protocol::RpcError;
 use uniji_protocol::daemon::{HookDecision, RunHooksResponse};
 use uniji_protocol::prompt::ContentBlock;
 use uniji_protocol::session::{SessionId, SessionInfo};
+use uniji_server::sync::locked;
 
 use super::{Caller, Failed, Hooks, envelope, requested};
 use crate::agent_plugins::Found;
@@ -34,13 +35,13 @@ pub(crate) type Mark = Arc<()>;
 
 impl Marks {
     fn mark(&self, session_id: &SessionId) -> Mark {
-        let mut marks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut marks = locked(&self.0);
         marks.retain(|_, mark| Arc::strong_count(mark) > 1);
         Arc::clone(marks.entry(session_id.clone()).or_default())
     }
 
     fn stands(&self, session_id: &str) -> bool {
-        let marks = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let marks = locked(&self.0);
         let mark = marks.get(session_id);
         mark.is_some_and(|mark| Arc::strong_count(mark) > 1)
     }
@@ -71,13 +72,13 @@ impl From<SessionId> for Opened {
 
 impl Lineup {
     fn of(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut lines = locked(&self.0);
         lines.retain(|_, line| Arc::strong_count(line) > 1);
         Arc::clone(lines.entry(session_id.to_string()).or_default())
     }
 
     fn is_held(&self, session_id: &str) -> bool {
-        let lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let lines = locked(&self.0);
         let line = lines.get(session_id);
         line.is_some_and(|line| Arc::strong_count(line) > 1)
     }
@@ -99,10 +100,7 @@ pub(crate) struct Bind {
 
 impl Drop for Bind {
     fn drop(&mut self) {
-        self.held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|opening| !Arc::ptr_eq(opening, &self.opening));
+        locked(&self.held).retain(|opening| !Arc::ptr_eq(opening, &self.opening));
     }
 }
 
@@ -113,7 +111,7 @@ fn resolved(cwd: &Path) -> PathBuf {
 impl Binds {
     fn begin(&self, adapter: &str, cwd: &Path) -> Bind {
         let opening = Arc::new((adapter.to_string(), resolved(cwd)));
-        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = locked(&self.0);
         held.push(Arc::clone(&opening));
         Bind {
             held: Arc::clone(&self.0),
@@ -123,7 +121,7 @@ impl Binds {
 
     fn has(&self, adapter: &str, cwd: &Path) -> bool {
         let cwd = resolved(cwd);
-        let held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = locked(&self.0);
         held.iter().any(|held| held.0 == adapter && held.1 == cwd)
     }
 }
@@ -312,7 +310,7 @@ impl Hooks {
     #[cfg(feature = "testing")]
     #[must_use]
     pub fn lined_up(&self, session_id: &str) -> usize {
-        let lines = self.lineup.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let lines = locked(&self.lineup.0);
         lines
             .get(session_id)
             .map_or(0, |line| Arc::strong_count(line) - 1)

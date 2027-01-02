@@ -11,14 +11,18 @@
 //! not doing it is worse than stopping.
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::explain::Explain;
 use crate::sessions::Sessions;
+
+mod error;
+
+pub use error::UserConfigError;
 
 /// One agent as the file declares it, under `[agents.<id>]`: what `uniji
 /// agent add` writes.
@@ -208,6 +212,9 @@ pub struct UserConfig {
     /// `uniji agent add` writes them.
     #[serde(default, rename = "agents")]
     pub adapters: BTreeMap<String, UserAdapter>,
+    /// The model that explains a shell command when a person asks what it does.
+    #[serde(default)]
+    pub explain: Explain,
     /// What the daemon lets a client browse and fetch.
     #[serde(default)]
     pub files: Files,
@@ -343,269 +350,6 @@ pub fn parse_listener_address(value: &str) -> Result<SocketAddr, String> {
         .map_err(|_| format!("expected `PORT` or `ADDR:PORT`, got {value:?}"))
 }
 
-/// A user configuration Uniji refuses to start on.
-///
-/// Every variant names the file, because the first thing an operator needs is
-/// *which* file — there is only one, but its path is platform-dependent and
-/// not everyone knows where their config directory is.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum UserConfigError {
-    /// The file exists and cannot be read.
-    Unreadable {
-        /// The configuration file.
-        path: PathBuf,
-        /// What the read reported.
-        detail: String,
-    },
-    /// The file is not valid TOML, or not a configuration.
-    Malformed {
-        /// The configuration file.
-        path: PathBuf,
-        /// What the parser reported.
-        detail: String,
-    },
-    /// An adapter field is empty or blank.
-    EmptyField {
-        /// The configuration file.
-        path: PathBuf,
-        /// The adapter's id.
-        id: String,
-        /// The field that is empty.
-        field: &'static str,
-    },
-    /// An adapter id carries the session-id separator.
-    IdCarriesSeparator {
-        /// The configuration file.
-        path: PathBuf,
-        /// The offending id.
-        id: String,
-    },
-    /// `sessions.agent` names an adapter the file does not declare.
-    UnknownDefault {
-        /// The configuration file.
-        path: PathBuf,
-        /// The id `sessions.agent` names.
-        id: String,
-    },
-    /// Several adapters and no `sessions.agent`: the order of the tables is
-    /// not allowed to pick one.
-    NoDefault {
-        /// The configuration file.
-        path: PathBuf,
-        /// The declared ids.
-        ids: Vec<String>,
-    },
-    /// A root under `files.roots` or `sessions.directories`, or `plugins.folder`, that
-    /// is not an absolute path.
-    ///
-    /// Refused rather than resolved against the daemon's working directory: a
-    /// relative root means something different depending on where the daemon
-    /// was started, and a security boundary that moves with the launch
-    /// directory is not one.
-    RelativeRoot {
-        /// The configuration file.
-        path: PathBuf,
-        /// The key that lists the root.
-        key: &'static str,
-        /// The root as written.
-        root: PathBuf,
-    },
-    /// `listener.address` is neither `PORT` nor `ADDR:PORT`.
-    ListenerAddress {
-        /// The configuration file.
-        path: PathBuf,
-        /// What the address parse reported.
-        detail: String,
-    },
-    /// A backend field is empty or blank.
-    EmptyBackendField {
-        /// The configuration file.
-        path: PathBuf,
-        /// The backend's id.
-        id: String,
-        /// The field that is empty.
-        field: &'static str,
-    },
-    /// A server of a kind that is looked up declares an address.
-    AddressOfKind {
-        /// The configuration file.
-        path: PathBuf,
-        /// The backend's id.
-        id: String,
-        /// Its kind.
-        kind: crate::BackendKind,
-    },
-    /// A server's id carries [`crate::SERVER_NAME_SEPARATOR`], which ends the prefix of a name
-    /// the hub relays.
-    BackendIdCarriesSeparator {
-        /// The configuration file.
-        path: PathBuf,
-        /// The backend's id.
-        id: String,
-    },
-    /// A key only one kind of agent or server reads, outside that kind's sub-table.
-    KindSpecificKey {
-        /// The configuration file.
-        path: PathBuf,
-        /// The key as written, by dotted path.
-        key: String,
-        /// The sub-table it belongs in, by dotted path.
-        table: String,
-    },
-    /// A server carries the sub-table of a kind it is not.
-    SubTableOfAnotherKind {
-        /// The configuration file.
-        path: PathBuf,
-        /// The server's id.
-        id: String,
-        /// The server's kind.
-        kind: crate::BackendKind,
-        /// The sub-table's kind.
-        table: crate::BackendKind,
-    },
-    /// `relay = true` on a server of a kind the daemon does not relay.
-    RelayOfKind {
-        /// The configuration file.
-        path: PathBuf,
-        /// The server's id.
-        id: String,
-        /// The server's kind.
-        kind: crate::BackendKind,
-    },
-    /// A `[tools.<name>]` table declares no server an agent can be handed.
-    ToolServer {
-        /// The configuration file.
-        path: PathBuf,
-        /// The table's name.
-        name: String,
-        /// What is wrong with it.
-        problem: crate::ToolServerError,
-    },
-    /// A `[[hooks]]` entry this build cannot run.
-    Hook {
-        /// The configuration file.
-        path: PathBuf,
-        /// The entry's place among the `[[hooks]]`, from 0.
-        index: usize,
-        /// What is wrong with it.
-        problem: String,
-    },
-    /// The declared adapters fail a rule every adapter set obeys; see
-    /// [`crate::CatalogError`].
-    Catalog(crate::CatalogError),
-    /// The file is valid alone, and the environment, `--config` or a flag
-    /// made it invalid.
-    Overridden(Box<UserConfigError>),
-}
-
-impl From<crate::CatalogError> for UserConfigError {
-    fn from(err: crate::CatalogError) -> Self {
-        Self::Catalog(err)
-    }
-}
-
-impl fmt::Display for UserConfigError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unreadable { path, detail } => {
-                write!(f, "{} could not be read: {detail}", path.display())
-            }
-            Self::Malformed { path, detail } => {
-                write!(
-                    f,
-                    "{} is not a valid Uniji configuration: {detail}",
-                    path.display()
-                )
-            }
-            Self::EmptyField { path, id, field } => {
-                write!(f, "{}: agent {id:?} has an empty {field}", path.display())
-            }
-            Self::IdCarriesSeparator { path, id } => write!(
-                f,
-                "{}: agent id {id:?} must not contain {:?} or {:?}",
-                path.display(),
-                crate::ADAPTER_ID_SEPARATOR,
-                crate::SERVER_NAME_SEPARATOR
-            ),
-            Self::UnknownDefault { path, id } => write!(
-                f,
-                "{}: sessions.agent names agent {id:?}, which this file does not declare",
-                path.display()
-            ),
-            Self::NoDefault { path, ids } => write!(
-                f,
-                "{}: {} agents are declared ({}), so sessions.agent must name the one a session gets by default",
-                path.display(),
-                ids.len(),
-                ids.join(", ")
-            ),
-            Self::RelativeRoot { path, key, root } => write!(
-                f,
-                "{}: {key} entry {:?} must be an absolute path",
-                path.display(),
-                root.display().to_string()
-            ),
-            Self::ListenerAddress { path, detail } => {
-                write!(f, "{}: listener.address: {detail}", path.display())
-            }
-            Self::EmptyBackendField { path, id, field } => {
-                write!(f, "{}: server {id:?} has an empty {field}", path.display())
-            }
-            Self::AddressOfKind { path, id, kind } => write!(
-                f,
-                "{}: server {id:?} is a {kind} server, which is looked up: remove its address",
-                path.display()
-            ),
-            Self::BackendIdCarriesSeparator { path, id } => write!(
-                f,
-                "{}: server id {id:?} must not contain {:?}",
-                path.display(),
-                crate::SERVER_NAME_SEPARATOR
-            ),
-            Self::KindSpecificKey { path, key, table } => write!(
-                f,
-                "{}: {key} is read only under [{table}]: move it there",
-                path.display()
-            ),
-            Self::SubTableOfAnotherKind {
-                path,
-                id,
-                kind,
-                table,
-            } => write!(
-                f,
-                "{}: server {id:?} is of kind {kind}, and [servers.{}.{table}] is read only on kind {table}",
-                path.display(),
-                key_segment(id)
-            ),
-            Self::RelayOfKind { path, id, kind } => write!(
-                f,
-                "{}: the daemon does not relay a {kind} server: remove `relay` from [servers.{}]",
-                path.display(),
-                key_segment(id)
-            ),
-            Self::ToolServer {
-                path,
-                name,
-                problem,
-            } => write!(f, "{}: tool server {name:?} {problem}", path.display()),
-            Self::Hook {
-                path,
-                index,
-                problem,
-            } => write!(f, "{}: hooks[{index}]: {problem}", path.display()),
-            Self::Catalog(err) => write!(f, "{err}"),
-            Self::Overridden(err) => write!(
-                f,
-                "{err}, once the environment, --config and flags are applied over it"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for UserConfigError {}
-
 impl UserConfig {
     /// Read the user's file, treating its absence as an empty configuration.
     ///
@@ -712,6 +456,7 @@ impl UserConfig {
         };
         let mut keys: Vec<String> = self.unknown.keys().cloned().collect();
         keys.extend(under("sessions", &self.sessions.unknown));
+        keys.extend(under("explain", &self.explain.unknown));
         let plugins = self.plugins.unknown_keys();
         keys.extend(plugins.into_iter().map(|key| format!("plugins.{key}")));
         for (id, adapter) in &self.adapters {
@@ -777,31 +522,6 @@ impl UserConfig {
             .filter(|(_, adapter)| adapter.claude_agent_acp.force_prompt_suggestions)
             .map(|(id, _)| id.clone())
             .collect()
-    }
-
-    /// Whether the file asks for anything at all.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.sessions.adapter.is_none()
-            && self.adapters.is_empty()
-            && self.files.roots.is_empty()
-            && self.sessions.directories.is_empty()
-            && !self.sessions.auto_title
-            && self.listener.address.is_none()
-            && self.opentunnel == OpenTunnel::default()
-            && self.redaction.adapter_stderr
-            && self.sessions.backend.is_none()
-            && self.backends.is_empty()
-            && self.tools.is_empty()
-            && self.hooks.is_empty()
-            && self.plugins.folder.is_none()
-            && self.plugins.settings().is_empty()
-            && self.terminal.glyphs == crate::Glyphs::default()
-            && self.terminal.notifications == crate::Notifications::default()
-            && self.terminal.session_list == crate::SessionList::default()
-            && self.worktrees.exclude_from_backups == Worktrees::default().exclude_from_backups
-            && self.worktrees.idle_process_grace_minutes
-                == Worktrees::default().idle_process_grace_minutes
     }
 
     /// The listener address the file declares, read as `--listen` reads one.
@@ -871,6 +591,12 @@ impl UserConfig {
                 path: path.to_path_buf(),
                 key: "plugins.folder",
                 root: root.to_path_buf(),
+            });
+        }
+        if let Some(key) = self.explain.blank() {
+            return Err(UserConfigError::BlankKey {
+                path: path.to_path_buf(),
+                key,
             });
         }
         self.listener_address(path)?;
@@ -966,7 +692,8 @@ impl UserConfig {
     /// # Errors
     ///
     /// Fails when `sessions.agent` names an adapter the file does not declare,
-    /// or several are declared and none is named.
+    /// or several are declared and none is named, or when `explain.agent` names one it does not
+    /// declare.
     pub fn resolve(&self, path: &Path) -> Result<crate::catalog::AdapterCatalog, UserConfigError> {
         let adapters = self
             .adapters
@@ -978,20 +705,16 @@ impl UserConfig {
                 command: user.command.clone(),
             })
             .collect();
+        if let Some(id) = &self.explain.agent
+            && !self.adapters.contains_key(id)
+        {
+            return Err(UserConfigError::UnknownExplainer {
+                path: path.to_path_buf(),
+                id: id.clone(),
+            });
+        }
 
-        crate::catalog::AdapterCatalog::from_parts(adapters, self.sessions.adapter.clone()).map_err(
-            |err| match err {
-                crate::CatalogError::UnknownDefault { id } => UserConfigError::UnknownDefault {
-                    path: path.to_path_buf(),
-                    id,
-                },
-                crate::CatalogError::NoDefault { ids } => UserConfigError::NoDefault {
-                    path: path.to_path_buf(),
-                    ids,
-                },
-                other => UserConfigError::Catalog(other),
-            },
-        )
+        crate::catalog::AdapterCatalog::from_parts(adapters, self.sessions.adapter.clone(), path)
     }
 
     /// [`Self::resolve`] against the file's real location.
@@ -1030,21 +753,35 @@ mod tests {
     fn adapter_stderr_is_redacted_unless_the_file_says_otherwise() {
         let default = parse("").unwrap();
         assert!(default.redaction.adapter_stderr);
-        assert!(default.is_empty());
         let off = parse("[redaction]\nagent-stderr = false").unwrap();
         assert!(!off.redaction.adapter_stderr);
-        assert!(!off.is_empty());
         assert_eq!(off.unknown_keys(), Vec::<String>::new());
     }
 
     #[test]
-    fn a_file_holding_only_worktrees_or_the_session_list_is_not_empty() {
-        for source in [
-            "[worktrees]\nexclude-from-backups = true",
-            "[worktrees]\nidle-process-grace-minutes = 5",
-            "[terminal]\nsession-list = \"pinned\"",
-        ] {
-            assert!(!parse(source).unwrap().is_empty(), "{source}");
+    fn the_explaining_agent_is_a_declared_one_and_neither_key_is_blank() {
+        let source = "[explain]\nagent = \"a\"\nmodel = \"haiku\"\n[agents.a]\ncommand = \"x\"\n";
+        let set = parse(source).unwrap();
+        assert_eq!(set.explain.agent.as_deref(), Some("a"));
+        assert_eq!(set.explain.model.as_deref(), Some("haiku"));
+        assert_eq!(set.unknown_keys(), Vec::<String>::new());
+        assert!(resolve(source).is_ok());
+
+        let only = parse("[explain]\nmodel = \"haiku\"\nspeed = 3").unwrap();
+        assert_eq!(only.unknown_keys(), ["explain.speed"]);
+
+        let unknown = resolve("[explain]\nagent = \"b\"\n[agents.a]\ncommand = \"x\"\n");
+        assert!(matches!(
+            unknown,
+            Err(UserConfigError::UnknownExplainer { id, .. }) if id == "b"
+        ));
+        for key in ["agent", "model"] {
+            let blank = parse(&format!("[explain]\n{key} = \" \"")).unwrap_err();
+            assert!(
+                blank
+                    .to_string()
+                    .contains(&format!("explain.{key} is empty"))
+            );
         }
     }
 
@@ -1053,7 +790,6 @@ mod tests {
         assert!(!parse("").unwrap().sessions.auto_title);
         let set = parse("[sessions]\nauto-title = true").unwrap();
         assert!(set.sessions.auto_title);
-        assert!(!set.is_empty());
         assert_eq!(set.unknown_keys(), Vec::<String>::new());
     }
 
@@ -1076,7 +812,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("uniji").join("config.toml");
         let config = UserConfig::load_from(&path).expect("absence is not an error");
-        assert!(config.is_empty());
+        assert_eq!(config, UserConfig::default());
     }
 
     /// Uniji owns no file next to the user's — reading must not create one.
@@ -1507,7 +1243,7 @@ mod tests {
         );
     }
 
-    /// The same injectivity rule `--agent` ids and catalog ids obey —
+    /// The same injectivity rule `--agent` ids obey —
     /// session ids are `<adapter>:<generation>:<acp id>`.
     #[test]
     fn an_id_carrying_the_session_separator_is_refused() {
@@ -1622,10 +1358,6 @@ mod tests {
             config.files.roots,
             [PathBuf::from("/home/u/Code"), PathBuf::from("/srv/work")]
         );
-        assert!(
-            !config.is_empty(),
-            "a file declaring roots asks for something"
-        );
     }
 
     /// A root that moves with the daemon's launch directory is not a boundary.
@@ -1651,7 +1383,6 @@ mod tests {
             config.sessions.directories,
             [PathBuf::from("/srv/notes"), PathBuf::from("/home/u/lib")]
         );
-        assert!(!config.is_empty());
         assert_eq!(config.unknown_keys(), Vec::<String>::new());
     }
 
@@ -1735,7 +1466,6 @@ mod tests {
         assert!(dash.off);
         assert!(dash.relays() && !dash.is_relayed());
         assert_eq!(config.unknown_keys(), Vec::<String>::new());
-        assert!(!config.is_empty());
     }
 
     /// No secret is declared: one written in the table is an unknown key, not a
@@ -1803,7 +1533,6 @@ mod tests {
         assert_eq!(second.command.as_deref(), Some("b"));
         assert_eq!(second.timeout_seconds(), crate::DEFAULT_TIMEOUT_SECONDS);
         assert_eq!(second.failure(), crate::OnFailure::Allow);
-        assert!(!config.is_empty());
     }
 
     #[test]

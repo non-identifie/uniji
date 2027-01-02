@@ -15,6 +15,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
 use tokio_tungstenite::tungstenite::{self, Message};
 use uniji_server::serve::websocket_config;
+use uniji_server::sync::locked;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -223,7 +224,7 @@ impl Upstream {
     /// reply ends what.
     pub(crate) fn start(&self, method: &str, params: Value) -> Result<Pending> {
         let (reply, answered) = oneshot::channel();
-        let mut pending = self.lock_pending();
+        let mut pending = locked(&self.pending);
         let id = self.send_request(method, params)?;
         pending.insert(id, reply);
         Ok(Pending { id, answered })
@@ -256,20 +257,14 @@ impl Upstream {
     }
 
     pub(crate) fn resolve(&self, id: u64, outcome: Result<Value, Failure>) {
-        if let Some(waiter) = self.lock_pending().remove(&id) {
+        if let Some(waiter) = locked(&self.pending).remove(&id) {
             let _ = waiter.send(outcome);
         }
     }
 
     /// Fails every request still waiting.
     pub(crate) fn abandon(&self) {
-        self.lock_pending().clear();
-    }
-
-    fn lock_pending(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Waiter>> {
-        self.pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        locked(&self.pending).clear();
     }
 }
 

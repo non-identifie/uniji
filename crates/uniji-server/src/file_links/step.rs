@@ -173,7 +173,6 @@ mod tests {
     use super::super::Found;
     use super::*;
     use crate::backend::Emitted;
-    use crate::transcript::Origin;
 
     const NONE: [EntryId; 0] = [];
 
@@ -211,12 +210,7 @@ mod tests {
         }
 
         fn sink(&self) -> Sink<'_, X> {
-            Sink {
-                session_id: "s",
-                transcript: &self.transcript,
-                events: &self.events,
-                origin: Origin::default(),
-            }
+            Sink::now("s", &self.transcript, &self.events)
         }
 
         async fn say(&self, text: &str) -> EntryId {

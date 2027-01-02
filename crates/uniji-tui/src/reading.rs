@@ -7,18 +7,19 @@ use std::ops::Range;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
 use ratatui::buffer::{Buffer, CellDiffOption};
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::capabilities::Capabilities;
 use crate::composer::Said;
+use crate::draw::put_cursor;
 use crate::keymap::{self, Action};
 use crate::marks::Marks;
 use crate::page::{self, Anchor, Laid, Rest};
 use crate::rows::{Body, DiffLine, Kind, Level, Name, Row};
 use crate::shell::{Pane, Shell};
-use crate::text::{cells, fit};
+use crate::text::{cells, fit, within};
 use crate::theme::Role;
 use crate::theme::Scheme;
 
@@ -36,20 +37,20 @@ pub(crate) struct Find {
 
 /// The page laid for the transcript's window, how tall the window is, and
 /// the page's line the window starts at.
-struct Window {
-    lines: Vec<Laid>,
-    height: usize,
-    top: usize,
+pub(crate) struct Window {
+    pub(crate) lines: Vec<Laid>,
+    pub(crate) height: usize,
+    pub(crate) top: usize,
 }
 
 impl Window {
-    fn bottom(&self) -> usize {
+    pub(crate) fn bottom(&self) -> usize {
         self.lines.len().saturating_sub(self.height)
     }
 
     /// Where the window is held to start at `top`, or `None` where that is
     /// the newest lines, which it then follows.
-    fn held_at(&self, top: usize) -> Option<Anchor> {
+    pub(crate) fn held_at(&self, top: usize) -> Option<Anchor> {
         self.lines
             .get(top)
             .filter(|_| top < self.bottom())
@@ -58,9 +59,9 @@ impl Window {
 }
 
 impl Shell {
-    fn window(&self) -> Option<Window> {
+    pub(crate) fn window(&self) -> Option<Window> {
         let body = self.transcript_lines(self.window_area())?;
-        let lines = self.page(body.width, Marks::Plain);
+        let lines = self.page(body.width, Marks::Plain, self.hyperlinks);
         let height = usize::from(body.height);
         let top = page::top(&lines, self.held_at, height);
         Some(Window { lines, height, top })
@@ -259,7 +260,10 @@ impl Shell {
     /// the composer still offers it, or the ask the card cuts.
     pub(crate) fn page_transcript(&mut self) {
         let offered = self.offer.clone();
-        if let Some(block) = offered.filter(|_| self.said() == Some(not_copied())) {
+        let still_said = self
+            .said()
+            .is_some_and(|said| said.ends_with(&not_copied()));
+        if let Some(block) = offered.filter(|_| still_said) {
             self.to_page = Some(block);
             return;
         }
@@ -273,7 +277,7 @@ impl Shell {
             return;
         }
         let width = self.window_area().width;
-        let lines = page::lay(&rows, usize::from(width), Marks::Plain);
+        let lines = page::lay(&rows, usize::from(width), Marks::Plain, false);
         let mut text = String::new();
         for laid in &lines {
             let line: String = laid.runs.iter().map(|run| run.text.as_str()).collect();
@@ -427,17 +431,14 @@ impl Shell {
         ]);
         frame.render_widget(Paragraph::new(line), row);
         if self.find_has_the_keyboard() {
-            let typed = u16::try_from(FIND_LABEL.len() + cells(&query)).unwrap_or(u16::MAX);
-            let column = row
-                .x
-                .saturating_add(typed)
-                .min(row.right().saturating_sub(1));
-            frame.set_cursor_position(Position::new(column, row.y));
+            put_cursor(frame, row, FIND_LABEL.len() + cells(&query), 0);
         }
     }
 
     /// Marks the cursor's block on the lines drawn from `shown` in `body`, and
-    /// makes each path a link where the terminal takes OSC 8.
+    /// makes each path and reference a link where the terminal takes OSC 8. A
+    /// link's cells are sent as one, over whatever is drawn on them, so none is
+    /// made under a dialog.
     pub(crate) fn mark_lines(
         &self,
         buffer: &mut Buffer,
@@ -447,15 +448,14 @@ impl Shell {
     ) {
         let cursor = self.drawn_cursor(lines);
         let shown = lines.iter().skip(top);
+        let hyperlinks = capabilities.hyperlinks && !self.an_overlay_has_the_keyboard();
         for (laid, y) in shown.zip(body.rows().map(|row| row.y)) {
             if cursor.is_some_and(|rest| rest.holds(laid)) {
                 buffer[(body.x, y)]
                     .set_symbol(CURSOR)
                     .set_style(Role::Accent.style(capabilities.scheme()));
             }
-            if capabilities.hyperlinks
-                && let Some(link) = &laid.link
-            {
+            for link in laid.links.iter().filter(|_| hyperlinks) {
                 linked(buffer, body, y, link);
             }
         }
@@ -465,19 +465,22 @@ impl Shell {
 /// Writes the link's cells as one, opened and closed around their text, so a
 /// terminal draws them as one link and the cells after are not drawn again.
 fn linked(buffer: &mut Buffer, body: Rect, y: u16, link: &page::Link) {
-    let (Ok(at), Ok(cells)) = (u16::try_from(link.at), u16::try_from(link.cells)) else {
+    let room = usize::from(body.width).saturating_sub(link.at);
+    let (text, cells) = if link.cells > room {
+        within(&link.text, room)
+    } else {
+        (link.text.as_str(), link.cells)
+    };
+    let (Ok(at), Ok(cells)) = (u16::try_from(link.at), u16::try_from(cells)) else {
         return;
     };
     let Some(wide) = NonZeroU16::new(cells) else {
         return;
     };
-    if at.saturating_add(cells) > body.width {
-        return;
-    }
     buffer[(body.x + at, y)]
         .set_symbol(&format!(
             "\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\",
-            link.target, link.text
+            link.target, text
         ))
         .set_diff_option(CellDiffOption::ForcedWidth(wide));
 }
@@ -489,6 +492,28 @@ mod tests {
     use ratatui::style::Style;
 
     use super::*;
+
+    #[test]
+    fn a_link_past_the_edge_is_the_part_that_shows() {
+        let body = Rect::new(0, 0, 6, 1);
+        let link = |at| page::Link {
+            at,
+            cells: 5,
+            text: "a界bc".to_string(),
+            target: "https://a.b/".to_string(),
+        };
+        for (at, shown) in [(3, "a界"), (4, "a"), (5, "a")] {
+            let mut buffer = Buffer::empty(body);
+            linked(&mut buffer, body, 0, &link(at));
+            assert_eq!(
+                buffer[(u16::try_from(at).expect("short"), 0)].symbol(),
+                format!("\x1b]8;;https://a.b/\x1b\\{shown}\x1b]8;;\x1b\\")
+            );
+        }
+        let mut buffer = Buffer::empty(body);
+        linked(&mut buffer, body, 0, &link(6));
+        assert_eq!(buffer, Buffer::empty(body));
+    }
 
     #[test]
     fn a_link_over_a_wide_letter_carries_the_text_once() {

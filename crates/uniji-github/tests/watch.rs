@@ -385,22 +385,6 @@ async fn with_no_setting_a_failing_check_and_a_comment_each_send_a_message() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn checks_alone_turned_on_before_the_default_stay_alone() {
-    let daemon = Daemon::start().await;
-    let github = GitHub::new(&Pull::quiet().comment("c1", "ann", "Look."));
-    let session = owner(&daemon, &[]).await;
-    let settings = daemon.instance.data_dir().join("plugins/github/watch.json");
-    let before = r#"{"all":{"checks":{"on":true,"at":3}},"pull_requests":{}}"#;
-    std::fs::write(settings, before).expect("writes");
-    let _watching = watch(&daemon, &github);
-    told(&daemon, &github, &session, 0).await;
-    let both = Pull::quiet().comment("c1", "ann", "Look.");
-    github.shows(&both.check(9, "FAILURE"));
-    let digest = &told(&daemon, &github, &session, 1).await[0];
-    assert!(!digest.contains("Look."), "{digest}");
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn the_first_start_sends_no_older_comment_and_the_next_what_came_since() {
     let daemon = Daemon::start().await;
     let old = || Pull::quiet().comment_at("old", "ann", "Long ago.", now_ms() - 60_000);

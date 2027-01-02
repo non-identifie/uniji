@@ -26,7 +26,7 @@ One row per ACP v2 method or concept, marked:
 | `session/options` | extended | ACP's request; `cwd` optional ([D1](./departures.md#d1)); `additionalDirectories` passed to the agent, or refused; Uniji's agent and starting values under `_meta` | [session-config-options.md](./session-config-options.md#before-a-session-exists) |
 | `session/list` | extended | ACP's unstable `archived`; Uniji's `reread` under `_meta`, and the snapshot's `seq` and `partial`; one page | [session-setup.md](./session-setup.md#listing-sessions) |
 | `SessionInfo` | extended | The session row: Uniji's members under `_meta["sh.uniji/session"]`, which is required, `title` never null; `cwd` nullable ([D1](./departures.md#d1)) | [session-state.md](./session-state.md#the-row) |
-| `session/resume` | extended | Makes the session active on the connection and binds no agent; brings an archived session back; `replayFrom: {type: "start"}` for any connection; a `systemPrompt` replaces the session's, refused for a bound session holding another | [session-setup.md](./session-setup.md#resuming-a-session) |
+| `session/resume` | extended | Makes the session active on the connection and binds no agent; an archived session is refused; `replayFrom: {type: "start"}` for any connection; a `systemPrompt` replaces the session's, refused for a bound session holding another | [session-setup.md](./session-setup.md#resuming-a-session) |
 | `session/close` | carried | Stops the agent; the session stays listed. Closing an unbound session answers `{}`. Ends the session's activity, and an ACP client's delivery of it, on its connection | [session-setup.md](./session-setup.md#closing-a-session) |
 | `session/archive`, `session/unarchive` | extended | ACP's unstable requests. Archiving closes the session and files it, marked by `archivedAt`; unarchiving does not bind the agent. The archived state persists across a restart | [session-setup.md](./session-setup.md#archiving-a-session) |
 | `session/set_title` | extended | ACP's request; answers the stored title. With no `title`, generates one ([D5](./departures.md#d5)); Uniji's `generated` and `hook` under `_meta` | [session-setup.md](./session-setup.md#setting-a-sessions-title) |
@@ -105,8 +105,12 @@ server MUST serve is in [conformance.md](./conformance.md#methods-a-server-serve
 | `session/set_title` with no `title` | `sh.uniji/generateTitle` | `INVALID_PARAMS` | [session-setup.md](./session-setup.md#asking-for-a-title) |
 | `_sh.uniji/session/set_mark` | `sh.uniji/mark` | `METHOD_NOT_FOUND`; a mark not listed, `INVALID_PARAMS` | [session-setup.md](./session-setup.md#pinning-or-setting-aside-a-session) |
 | `_sh.uniji/session/set_parent` | `sh.uniji/parent` | `METHOD_NOT_FOUND` | [session-setup.md](./session-setup.md#moving-a-session) |
+| `_sh.uniji/session/detach` | The row's `sideChat.detachable` | `INVALID_PARAMS`, reason `notDetachable`; `METHOD_NOT_FOUND` from a server that ties none | [session-setup.md](./session-setup.md#detaching-a-side-chat) |
 | `_sh.uniji/session/dismiss_attention` | `sh.uniji/attention` | `METHOD_NOT_FOUND` | [session-setup.md](./session-setup.md#dismissing-a-request) |
 | `_sh.uniji/session/disarm_archive` | `sh.uniji/pendingArchive` | `METHOD_NOT_FOUND` | [session-setup.md](./session-setup.md#keeping-an-armed-session) |
+| `_sh.uniji/session/diff` | `sh.uniji/diff` | `METHOD_NOT_FOUND` | [session-diff.md](./session-diff.md) |
+| `_sh.uniji/session/references` | `sh.uniji/references` | `METHOD_NOT_FOUND` | [session-references.md](./session-references.md) |
+| `_sh.uniji/session/explain` | The session's `capabilities.explain` | `INVALID_PARAMS`, reason `explainUnsupported` | [tool-calls.md](./tool-calls.md#explaining-a-command) |
 | `_sh.uniji/session/rewind` | The session's `capabilities.rewind` | `INVALID_PARAMS`, reason `rewindUnsupported` | [rewind.md](./rewind.md) |
 | `_sh.uniji/permission/respond` | none | | [permissions.md](./permissions.md) |
 | `_sh.uniji/elicitation/respond` | none | | [elicitation.md](./elicitation.md) |
@@ -133,6 +137,7 @@ each one:
 | `_sh.uniji/session/mark_read` | Clears the row's `unreadSince` for every client | none | [session-setup.md](./session-setup.md#marking-a-session-read) |
 | `_sh.uniji/session/set_mark`, the row's `mark` | Pins a session or sets it aside for every client | `sh.uniji/mark` | [session-setup.md](./session-setup.md#pinning-or-setting-aside-a-session) |
 | `_sh.uniji/session/set_parent`, the row's `parent` and `origin` | Moves a session under another one for every client, and says where it came from | `sh.uniji/parent` for the move; none for the row | [session-setup.md](./session-setup.md#moving-a-session) |
+| `_sh.uniji/session/detach`, the row's `sideChat` | Ties a side chat to its parent, and ends the tie | the row's `sideChat.detachable` | [session-setup.md](./session-setup.md#detaching-a-side-chat) |
 | The row's `background`, `backgroundPaused` and `unreadSince` | Background work still live, how much of it is paused, and the earliest unread turn end | none; absent where unobserved | [session-state.md](./session-state.md#background-and-unread) |
 | `session/prompt`'s `_meta["sh.uniji/prompt"].delivery` | Puts the prompt into the running turn | `capabilities.steer` on the row | [steering.md](./steering.md) |
 | `session/update`'s `_meta["sh.uniji/entry"]` | The transcript's envelope: one integer id per entry, the operation on it and a turn counter | none | [transcript.md](./transcript.md#notifications) |
@@ -154,6 +159,9 @@ each one:
 | The row's `needsUser` | What the agent says a person has to do before anything moves | none | [session-state.md](./session-state.md#background-and-unread) |
 | `_sh.uniji/session/dismiss_attention`, the row's `attention` | What the agent gave to read beside `needsUser`, and putting the request aside for every client | `sh.uniji/attention`; the row's member, none | [session-setup.md](./session-setup.md#dismissing-a-request) |
 | `_sh.uniji/session/disarm_archive`, the row's `pendingArchive` | That a session is archived when its turn ends, or its agent is checking first, and a person keeping it | `sh.uniji/pendingArchive` | [session-state.md](./session-state.md#pending-archive), [session-setup.md](./session-setup.md#keeping-an-armed-session) |
+| `_sh.uniji/session/diff` | What a session's worktree changed since its base, or since its last turn began | `sh.uniji/diff` | [session-diff.md](./session-diff.md) |
+| `_sh.uniji/session/references` | What a session's transcript names or holds, one entry for each thing | `sh.uniji/references` | [session-references.md](./session-references.md) |
+| `_sh.uniji/session/explain`, a call's `explanation` | A model's account of a shell command, kept on its call for every client | `capabilities.explain` on the row | [tool-calls.md](./tool-calls.md#explaining-a-command) |
 
 Where a server does not honour a row yet, the page it links says so in a
 **Divergence** note.

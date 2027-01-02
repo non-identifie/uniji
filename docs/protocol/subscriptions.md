@@ -138,10 +138,9 @@ list stays live without resuming the sessions it lists. A Uniji client:
   `_sh.uniji/session/open`, so its transcript, its asks and its other updates
   reach the connection;
 - does not resume every session it lists: on a server whose resume loads its
-  agent, that loads every agent on each connection, and a resume that reaches
-  the server after another client archived the session brings it back;
-- does not resume an archived session, since a resume brings it back to the
-  active list ([session-setup.md](./session-setup.md#resuming-a-session)). A
+  agent, that loads every agent on each connection;
+- does not resume an archived session, since a server refuses that resume
+  ([session-setup.md](./session-setup.md#resuming-a-session)). A
   session opened from the archive is read with `_sh.uniji/session/open` alone,
   and receives none of its live events.
 

@@ -4,9 +4,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::calls::{archive, start};
 use agent_client_protocol::v1::schema::StopReason;
 use uniji_daemon::file_links::link_turn;
-use uniji_daemon::ipc::handle_request;
 use uniji_daemon::restore::restore;
 use uniji_daemon::session_file::{Transcript, record_entry};
 use uniji_daemon::state::SharedState;
@@ -15,8 +15,7 @@ use uniji_daemon::testing::{
 };
 use uniji_protocol::entry::{EntryBody, EntryId};
 use uniji_protocol::file_link::message_links;
-use uniji_protocol::request::ClientRequest;
-use uniji_protocol::session::{ArchiveSessionRequest, NewSessionRequest, NewSessionResponse};
+use uniji_protocol::session::NewSessionRequest;
 use uniji_protocol::session_mention::{SessionMention, message_mentions};
 
 struct Daemon {
@@ -41,19 +40,14 @@ impl Daemon {
     }
 
     async fn session(&self) -> (String, Arc<Transcript>) {
-        let created = handle_request(
-            ClientRequest::NewSession(NewSessionRequest {
+        let id = start(
+            &self.state,
+            NewSessionRequest {
                 cwd: Some(std::fs::canonicalize(self.dir.path()).expect("canonical")),
                 ..NewSessionRequest::default()
-            }),
-            &self.state,
+            },
         )
-        .await
-        .expect("the adapter starts");
-        let id = serde_json::from_value::<NewSessionResponse>(created)
-            .expect("decodes")
-            .session_id
-            .to_string();
+        .await;
         let transcript = self.transcript(&id).await;
         (id, transcript)
     }
@@ -116,12 +110,7 @@ async fn a_streaming_message_carries_none() {
 async fn an_archived_session_is_marked() {
     let daemon = Daemon::new();
     let (one, (other, _)) = (daemon.session().await, daemon.session().await);
-    handle_request(
-        ClientRequest::Archive(ArchiveSessionRequest::new(other.clone())),
-        &daemon.state,
-    )
-    .await
-    .expect("archives");
+    archive(&daemon.state, &other).await;
     let text = format!("done in {other}");
     let id = daemon.say(&one, &text).await;
     daemon.settle(&one).await;

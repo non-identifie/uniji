@@ -5,6 +5,7 @@ mod act;
 mod answer;
 pub(crate) mod caller;
 pub(crate) mod later;
+mod listing;
 pub(crate) mod set;
 mod start;
 mod tail;
@@ -13,7 +14,7 @@ mod wait;
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use serde_json::Value;
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 
@@ -22,14 +23,14 @@ use uniji_protocol::envelope::{ResponsePayload, RpcError, error_code};
 use uniji_protocol::initialize::{AgentCapabilitiesExt as _, InitializeResponse};
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{
-    ListSessionsRequest, ListSessionsRequestExt as _, ListSessionsResponse, SessionArchiveFilter,
-    SessionInfo,
+    ListSessionsRequest, ListSessionsRequestExt as _, SessionArchiveFilter, SessionInfo,
 };
 
 pub use act::{archive, cancel, close, deliver, fork, rename, send, show};
 pub(crate) use answer::AnswerArgs;
 pub use answer::{Answer, answer, requests};
 pub use caller::Env;
+pub(crate) use listing::resolve;
 pub use set::set;
 pub(crate) use start::{Asked, Preview, initial as starting_options, starting_values};
 pub use start::{StartRequest, first_prompt, start};
@@ -41,7 +42,7 @@ pub use wait::{Until, wait};
 use crate::document;
 use crate::exit::{ExitKind, Failure, classify};
 use crate::print::{await_response, refusal};
-use crate::terminal::neutralize;
+use crate::terminal::{neutralize, table};
 
 /// What a `uniji session` verb reads from its process, passed in so a test can run the
 /// verb in-process against a daemon of its own.
@@ -146,7 +147,8 @@ pub async fn named(socket: &Path, which: &Which, env: Env<'_>) -> Result<Session
     resolve(&mut connect(socket).await?, which, env).await
 }
 
-/// Every session the daemon at `socket` holds, archived ones included. It starts no daemon.
+/// Every session the daemon at `socket` holds, archived ones included, without waiting for the
+/// servers it relays: one still opening has its sessions left out. It starts no daemon.
 ///
 /// # Errors
 ///
@@ -155,33 +157,39 @@ pub async fn every(socket: &Path) -> Result<Vec<SessionInfo>> {
     rows(&mut connect(socket).await?).await
 }
 
-/// Never starts a daemon: a listing that spawned one would list nothing.
+/// Never starts a daemon: a listing that spawned one would list nothing. A server the daemon
+/// relays has 12 seconds past the first answer to answer too; `said` names one that did not.
 ///
 /// # Errors
 ///
-/// When no daemon listens at `socket`, it refuses the listing, or `out` cannot be written.
+/// When no daemon listens at `socket`, it refuses the listing, or `out` or `said` cannot be
+/// written.
 pub async fn list(
     socket: &Path,
     filters: &Filters,
     json: bool,
     out: &mut (impl AsyncWrite + Unpin),
+    said: &mut (impl AsyncWrite + Unpin),
 ) -> Result<()> {
-    list_on(connect(socket).await?, filters, json, out).await
+    list_on(connect(socket).await?, filters, json, out, said).await
 }
 
 /// [`list`] on a connection already made, such as a declared backend's.
 ///
 /// # Errors
 ///
-/// When the server refuses the listing, or `out` cannot be written.
+/// When the server refuses the listing, or `out` or `said` cannot be written.
 pub async fn list_on(
     mut connection: Connection,
     filters: &Filters,
     json: bool,
     out: &mut (impl AsyncWrite + Unpin),
+    said: &mut (impl AsyncWrite + Unpin),
 ) -> Result<()> {
-    let admitted: Vec<SessionInfo> = rows(&mut connection)
-        .await?
+    let listed = listing::whole(&mut connection).await?;
+    let unanswered = listing::left_out(&listed);
+    let admitted: Vec<SessionInfo> = listed
+        .sessions
         .into_iter()
         .filter(|row| filters.admits(row))
         .collect();
@@ -196,7 +204,11 @@ pub async fn list_on(
     };
     write(out, &text).await?;
     if left_out > 0 && !json {
-        eprintln!("{left_out} archived sessions left out; `--limit <N>` lists more");
+        let cut = format!("{left_out} archived sessions left out; `--limit <N>` lists more\n");
+        write(said, &cut).await?;
+    }
+    if let Some(unanswered) = unanswered {
+        write(said, &format!("{}\n", neutralize(&unanswered))).await?;
     }
     Ok(())
 }
@@ -297,34 +309,15 @@ fn server_name(initialized: &InitializeResponse) -> String {
         .map_or_else(|| initialized.info.name.clone(), |upstream| upstream.name)
 }
 
+/// The connection's first list, which may lack the sessions of a relayed server still opening.
 pub(crate) async fn rows(connection: &mut Connection) -> Result<Vec<SessionInfo>> {
-    let every = every_session(&connection.initialized);
-    let listed = call(connection, "list", ClientRequest::ListSessions(every)).await?;
-    Ok(serde_json::from_value::<ListSessionsResponse>(listed)
-        .context("reading the daemon's session list")?
-        .sessions)
+    Ok(listing::ask(connection, false).await?.sessions)
 }
 
 /// `session/list` for every session, archived ones included where the server serves archive.
 pub(crate) fn every_session(initialized: &InitializeResponse) -> ListSessionsRequest {
     ListSessionsRequest::default()
         .archived_if_served(SessionArchiveFilter::Include, &initialized.capabilities)
-}
-
-/// The row of the session `which` names.
-pub(crate) async fn resolve(
-    connection: &mut Connection,
-    which: &Which,
-    env: Env<'_>,
-) -> Result<SessionInfo> {
-    let rows = rows(connection).await?;
-    match which {
-        Which::Id(id) => rows
-            .into_iter()
-            .find(|row| row.id == *id)
-            .ok_or_else(|| crate::exit::no_session(id)),
-        Which::Calling => caller::calling(&rows, env).cloned(),
-    }
 }
 
 pub(crate) async fn row(connection: &mut Connection, id: &str) -> Result<SessionInfo> {
@@ -348,23 +341,7 @@ pub(crate) fn render(sessions: &[SessionInfo]) -> String {
         }))
         .map(|row| row.map(|cell| neutralize(&cell).into_owned()))
         .collect();
-    let mut widths = [0; 5];
-    for row in &rows {
-        for (width, cell) in widths.iter_mut().zip(row) {
-            *width = (*width).max(cell.chars().count());
-        }
-    }
-    let mut text = String::new();
-    for row in &rows {
-        let cells: Vec<String> = row
-            .iter()
-            .zip(widths)
-            .map(|(cell, width)| format!("{cell:width$}"))
-            .collect();
-        text.push_str(cells.join("  ").trim_end());
-        text.push('\n');
-    }
-    text
+    table(&rows)
 }
 
 fn directory(session: &SessionInfo) -> String {
@@ -385,7 +362,7 @@ pub(crate) fn state_of(session: &SessionInfo) -> String {
 const STATE_PREFIX: &str = "_sh.uniji/";
 
 /// Without the `_sh.uniji/` prefix, for what a person reads.
-fn short_state(session: &SessionInfo) -> String {
+pub(crate) fn short_state(session: &SessionInfo) -> String {
     let wire = state_of(session);
     wire.strip_prefix(STATE_PREFIX).unwrap_or(&wire).to_string()
 }
@@ -419,10 +396,6 @@ pub const STATES: [&str; 5] = [
     "_sh.uniji/asleep",
     "_sh.uniji/lost",
 ];
-
-pub(crate) fn has_turn_in_flight(row: &SessionInfo) -> bool {
-    row.status().has_turn()
-}
 
 #[cfg(test)]
 mod tests {

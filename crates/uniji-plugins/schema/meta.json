@@ -2,6 +2,16 @@
   "meta_keys": [
     {
       "at": "_meta",
+      "name": "sh.uniji/item",
+      "on": [
+        "../../uniji-protocol/schema/schema.json#/$defs/Reference"
+      ],
+      "value": {
+        "$ref": "#/$defs/ItemReference"
+      }
+    },
+    {
+      "at": "_meta",
       "name": "sh.uniji/items",
       "on": [
         "../../uniji-protocol/schema/schema.json#/$defs/SessionInfo"

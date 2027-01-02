@@ -3,12 +3,12 @@
 //!
 //! The protocol specification's *Transports* page, § Ordering.
 
+use crate::calls::new_session_on;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
-use uniji_daemon::ipc::handle_request;
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{ConfigOptionsStub, Gate, harness, session_options_stub_runner};
 use uniji_daemon::transport::{ByteLines, ByteSink};
@@ -16,8 +16,6 @@ use uniji_protocol::{
     initialize::{Implementation, InitializeRequest, InitializeRequestExt},
     method,
     prompt::{PromptRequest, PromptRequestExt},
-    request::ClientRequest,
-    session::{NewSessionRequest, NewSessionResponse},
     session_options::{SessionConfigOptionValue, SetSessionConfigOptionRequest},
 };
 
@@ -106,25 +104,12 @@ fn daemon(gate: &Gate) -> (Arc<SharedState>, ConfigOptionsStub) {
     (state, stub)
 }
 
-async fn new_session(state: &Arc<SharedState>) -> String {
-    let created = handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default().with_adapter("claude".to_string())),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    serde_json::from_value::<NewSessionResponse>(created)
-        .expect("decodes")
-        .session_id
-        .to_string()
-}
-
 #[tokio::test]
 async fn a_request_on_another_session_is_answered_before_a_slow_one_before_it() {
     let gate = Gate::closed();
     let (state, _stub) = daemon(&gate);
-    let slow = new_session(&state).await;
-    let fast = new_session(&state).await;
+    let slow = new_session_on(&state, "claude").await;
+    let fast = new_session_on(&state, "claude").await;
     let mut client = Connected::to(&state).await;
     client.resumed(10, &slow).await;
     client.resumed(11, &fast).await;
@@ -145,7 +130,7 @@ async fn a_request_on_another_session_is_answered_before_a_slow_one_before_it() 
 async fn a_config_set_takes_effect_before_the_prompt_sent_behind_it() {
     let gate = Gate::closed();
     let (state, stub) = daemon(&gate);
-    let session = new_session(&state).await;
+    let session = new_session_on(&state, "claude").await;
     let mut client = Connected::to(&state).await;
     client.resumed(10, &session).await;
 

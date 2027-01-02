@@ -26,8 +26,9 @@
 
 use agent_client_protocol::util::MatchDispatchFrom;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, PromptRequest, PromptResponse, SessionNotification,
-    SetSessionModeRequest, StopReason,
+    CancelNotification, ContentBlock, LoadSessionRequest, PromptRequest, PromptResponse,
+    ResumeSessionRequest, SessionNotification, SetSessionModeRequest, SetSessionTitleRequest,
+    StopReason,
 };
 use agent_client_protocol::{
     Agent, BoxFuture, ConnectionTo, Dispatch, DynamicHandlerGuard, HandleDispatchFrom, Handled,
@@ -40,9 +41,7 @@ use tokio::sync::oneshot;
 use uniji_protocol::entry::v2;
 
 use crate::air_subagents::{ChildUpdate, SubagentRoutes};
-use crate::config::{
-    LoadSessionAsDeclared, ResumeSessionAsDeclared, SessionConfig, SetConfigOption,
-};
+use crate::config::{DeclaredLoad, SessionConfig, SetConfigOption, ask_reading};
 use crate::steer::{SteeringRequest, SteeringResponse};
 use uniji_adapter_host::attach::{
     ADAPTER_EXITED_METHOD, HOST_SEQ_META, HostExit, OVERFLOWED_METHOD, TURN_ENDED_METHOD,
@@ -256,6 +255,45 @@ impl ConfigHandle {
     }
 }
 
+/// Names a session in its agent's own list. Held only for a session whose adapter advertised
+/// `sessionCapabilities.title`.
+#[derive(Clone)]
+pub struct TitleHandle {
+    cx: ConnectionTo<Agent>,
+    /// The **agent's** id for the session, not the daemon's: this goes out on ACP.
+    acp_session_id: String,
+}
+
+impl std::fmt::Debug for TitleHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TitleHandle")
+            .field("acp_session_id", &self.acp_session_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TitleHandle {
+    #[must_use]
+    pub(crate) fn new(cx: ConnectionTo<Agent>, acp_session_id: String) -> Self {
+        Self { cx, acp_session_id }
+    }
+
+    /// Queues `session/set_title` before returning, so titles reach the agent in the order they
+    /// were set. A refusal is only logged: the title is Uniji's either way.
+    pub(crate) fn send(&self, title: &str) {
+        let sent = self.cx.send_request(SetSessionTitleRequest::new(
+            self.acp_session_id.clone(),
+            title,
+        ));
+        let acp_session_id = self.acp_session_id.clone();
+        tokio::spawn(async move {
+            if let Err(error) = sent.block_task().await {
+                tracing::warn!(%acp_session_id, %error, "the agent did not take the session's title");
+            }
+        });
+    }
+}
+
 /// Injects a message into the turn running on a session, from outside the
 /// task driving it.
 ///
@@ -407,14 +445,11 @@ impl AttachedSession {
     ) -> Result<(Self, Option<SessionConfig>), agent_client_protocol::Error> {
         let mut session = Self::attach(cx, acp_session_id)?;
 
-        let declared = session
-            .cx
-            .send_request(
-                LoadSessionAsDeclared::new(session.session_id.clone(), cwd, handed)
-                    .instructed(system_prompt),
-            )
-            .block_task()
-            .await?;
+        let request = LoadSessionRequest::new(session.session_id.clone(), cwd)
+            .mcp_servers(handed.servers)
+            .additional_directories(handed.roots)
+            .system_prompt(system_prompt);
+        let declared: DeclaredLoad = ask_reading(&session.cx, request).await?;
 
         // `session/load` replays history before answering; left queued, the next prompt reads it as
         // its reply. Drain only here: order is preserved and no prompt has been sent yet.
@@ -443,14 +478,11 @@ impl AttachedSession {
         system_prompt: Option<agent_client_protocol::v1::schema::SystemPrompt>,
     ) -> Result<(Self, Option<SessionConfig>), agent_client_protocol::Error> {
         let session = Self::attach(cx, acp_session_id)?;
-        let declared = session
-            .cx
-            .send_request(
-                ResumeSessionAsDeclared::new(session.session_id.clone(), cwd, handed)
-                    .instructed(system_prompt),
-            )
-            .block_task()
-            .await?;
+        let request = ResumeSessionRequest::new(session.session_id.clone(), cwd)
+            .mcp_servers(handed.servers)
+            .additional_directories(handed.roots)
+            .system_prompt(system_prompt);
+        let declared: DeclaredLoad = ask_reading(&session.cx, request).await?;
         Ok((session, SessionConfig::loaded(&declared)))
     }
 

@@ -10,7 +10,7 @@ use uniji_protocol::{
     session::{DismissAttentionRequest, DismissAttentionResponse, SessionId},
 };
 
-use crate::archive_tool::session_gone;
+use crate::archive_tool::{session_gone, token_session};
 use crate::attention::Request;
 use crate::ipc::encode_result;
 use crate::session_file::record_needs_user;
@@ -62,11 +62,7 @@ pub(crate) async fn declare(
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {
     let request = checked(params.reason, params.details)?;
-    let session_id = state
-        .extensions
-        .session_tokens()
-        .session(&params.token)
-        .ok_or_else(session_gone)?;
+    let session_id = token_session(state, &params.token)?;
     let shown = set(state, &session_id, request).await?;
     encode_result(&NeedsUserResponse { dismissed: !shown })
 }

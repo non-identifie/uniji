@@ -25,6 +25,7 @@ async fn a_verb_announces_the_binarys_version() {
         &session::Filters::default(),
         false,
         &mut Vec::new(),
+        &mut Vec::new(),
     )
     .await;
 

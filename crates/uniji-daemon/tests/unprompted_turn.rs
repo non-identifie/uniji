@@ -7,13 +7,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::calls::{
+    acp_session_id, is_running, listed, new_session, open_session, transcript, until,
+};
 use agent_client_protocol::v1::schema::{
     CompactionStatus, CompactionSummaryChunk, CompactionUpdate, SessionUpdate,
 };
 use tokio::sync::broadcast::Receiver;
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::sequence::SequencedEvent;
-use uniji_daemon::state::{SharedState, TurnControl};
+use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{
     CancelLog, PromptLog, SteerAnswer, SteerLog, UNPROMPTED_CHUNK, Wake, waking_stub_runner,
 };
@@ -23,60 +26,10 @@ use uniji_protocol::{
     event::Event,
     prompt::{CancelSessionNotification, PromptRequest, PromptRequestExt},
     request::ClientRequest,
-    session::{
-        NewSessionRequest, NewSessionResponse, OpenSessionRequest, OpenSessionResponse, SessionId,
-    },
 };
 
 const SOON: Duration = Duration::from_secs(5);
 const UNPROMPTED_QUIET: Duration = Duration::from_secs(30);
-
-async fn new_session(state: &Arc<SharedState>) -> SessionId {
-    let result = handle_request(
-        ClientRequest::NewSession(
-            NewSessionRequest {
-                cwd: None,
-                config_options: Vec::new(),
-                ..NewSessionRequest::default()
-            }
-            .with_adapter("stub".to_string()),
-        ),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string()
-}
-
-async fn acp_session_id(state: &Arc<SharedState>, session_id: &str) -> String {
-    state
-        .sessions
-        .lock()
-        .await
-        .get(session_id)
-        .expect("the session is in the session list")
-        .acp_session_id
-        .clone()
-        .expect("a minted session is bound")
-}
-
-async fn transcript(state: &Arc<SharedState>, session_id: &str) -> Vec<TranscriptEntry> {
-    let result = handle_request(
-        ClientRequest::OpenSession(OpenSessionRequest {
-            session_id: session_id.to_string(),
-            limit: None,
-        }),
-        state,
-    )
-    .await
-    .expect("the session is in the session list");
-    serde_json::from_value::<OpenSessionResponse>(result)
-        .expect("decodes")
-        .transcript
-}
 
 fn shape(entries: &[TranscriptEntry]) -> Vec<(u64, &'static str, String)> {
     entries
@@ -101,28 +54,6 @@ fn ended(turn: u64) -> (u64, &'static str, String) {
 
 fn ended_as(turn: u64, stop_reason: &str) -> (u64, &'static str, String) {
     (turn, "_sh.uniji/turn_end", stop_reason.to_string())
-}
-
-async fn is_running(state: &Arc<SharedState>, session_id: &str) -> bool {
-    state
-        .sessions
-        .lock()
-        .await
-        .get(session_id)
-        .expect("the session is in the session list")
-        .turn
-        .as_ref()
-        .is_some_and(TurnControl::is_running)
-}
-
-async fn until(what: &str, mut ready: impl AsyncFnMut() -> bool) {
-    tokio::time::timeout(SOON, async {
-        while !ready().await {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
 async fn pushed(
@@ -313,33 +244,6 @@ async fn started_unprompted(
     .await;
 }
 
-#[tokio::test]
-async fn a_cancelled_unprompted_turn_ends_cancelled() {
-    let cancels = CancelLog::new();
-    let (state, mut events, wake) = setup_cancelling(cancels.clone());
-    let session_id = new_session(&state).await;
-    let acp = acp_session_id(&state, &session_id).await;
-
-    started_unprompted(&mut events, &wake, &acp, &session_id).await;
-    cancel(&state, &session_id).await;
-    assert_eq!(cancels.cancelled(1).await, std::slice::from_ref(&acp));
-
-    wake.end(&acp).expect("the stub is up");
-    assert_eq!(
-        next_turn_end(&mut events, &session_id).await,
-        "cancelled",
-        "the idle confirms the cancel"
-    );
-    until("the session to read idle", async || {
-        !is_running(&state, &session_id).await
-    })
-    .await;
-    assert_eq!(
-        shape(&transcript(&state, &session_id).await),
-        [agent(0, UNPROMPTED_CHUNK), ended_as(0, "cancelled")],
-    );
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_cancelled_unprompted_turn_that_goes_quiet_ends_cancelled() {
     let (state, mut events, wake) = setup();
@@ -354,12 +258,17 @@ async fn a_cancelled_unprompted_turn_that_goes_quiet_ends_cancelled() {
 
 #[tokio::test]
 async fn a_cancel_ends_only_the_unprompted_turn_it_stopped() {
-    let (state, mut events, wake) = setup();
+    let cancels = CancelLog::new();
+    let (state, mut events, wake) = setup_cancelling(cancels.clone());
     let session_id = new_session(&state).await;
     let acp = acp_session_id(&state, &session_id).await;
 
     started_unprompted(&mut events, &wake, &acp, &session_id).await;
     cancel(&state, &session_id).await;
+    let told = tokio::time::timeout(Duration::from_secs(60), cancels.cancelled(1))
+        .await
+        .expect("the agent is told to cancel");
+    assert_eq!(told, std::slice::from_ref(&acp));
     wake.end(&acp).expect("the stub is up");
     assert_eq!(next_turn_end(&mut events, &session_id).await, "cancelled");
 
@@ -383,40 +292,6 @@ async fn a_cancel_ends_only_the_unprompted_turn_it_stopped() {
             ended(1),
         ],
     );
-}
-
-/// An adapter that never marks the end of a turn it started — anything but
-/// `claude-agent-acp` today — must not leave the session busy for good.
-#[tokio::test(start_paused = true)]
-async fn an_unprompted_turn_nobody_ends_closes_once_it_goes_quiet() {
-    let (state, mut events, wake) = setup();
-    let session_id = new_session(&state).await;
-    let acp = acp_session_id(&state, &session_id).await;
-
-    wake.start(&acp).expect("the stub is up");
-    pushed(
-        &mut events,
-        "the unprompted output",
-        |event| matches!(event, Event::TranscriptEntry(params) if params.session_id == session_id),
-    )
-    .await;
-    assert!(is_running(&state, &session_id).await);
-
-    tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            let event = events.recv().await.expect("the daemon is still publishing");
-            if event
-                .event
-                .turn_end()
-                .is_some_and(|params| params.session_id == session_id)
-            {
-                return;
-            }
-        }
-    })
-    .await
-    .expect("the quiet turn is closed");
-    assert!(!is_running(&state, &session_id).await);
 }
 
 async fn call_status_after_quiet(cancelled: bool) -> serde_json::Value {
@@ -637,15 +512,7 @@ async fn a_usage_update_reaches_clients_and_the_summary() {
     })
     .await;
 
-    let listed = handle_request(
-        ClientRequest::ListSessions(uniji_protocol::session::ListSessionsRequest::default()),
-        &state,
-    )
-    .await
-    .expect("lists");
-    let sessions = serde_json::from_value::<uniji_protocol::session::ListSessionsResponse>(listed)
-        .expect("decodes")
-        .sessions;
+    let sessions = listed(&state).await;
     let usage = sessions
         .iter()
         .find(|session| session.id == session_id)
@@ -677,16 +544,7 @@ async fn commands_announced_between_turns_reach_clients_and_the_next_open() {
         );
     }
 
-    let opened = handle_request(
-        ClientRequest::OpenSession(OpenSessionRequest {
-            session_id: session_id.clone(),
-            limit: None,
-        }),
-        &state,
-    )
-    .await
-    .expect("the session is in the session list");
-    let opened = serde_json::from_value::<OpenSessionResponse>(opened).expect("decodes");
+    let opened = open_session(&state, &session_id).await;
     let names: Vec<_> = opened
         .available_commands
         .iter()

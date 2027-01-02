@@ -21,6 +21,7 @@
     "needsUser": null,
     "parent": null,
     "origin": null,
+    "sideChat": null,
     "scripted": true
   },
   "notify": false,

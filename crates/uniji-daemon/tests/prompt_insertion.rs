@@ -8,21 +8,18 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+use crate::calls::{close, new_session, transcript, until};
 use serde_json::Value;
 use tokio::task::JoinHandle;
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::proxy::TraceLog;
 use uniji_daemon::state::{SharedState, TurnControl};
 use uniji_daemon::testing::{CancelLog, Gate, cancellable_stub_runner, harness, said, stub_runner};
-use uniji_protocol::entry::{EntryBody, TranscriptEntry};
+use uniji_protocol::entry::EntryBody;
 use uniji_protocol::{
     RpcError, error_code,
     prompt::{CancelSessionNotification, PromptRequest, PromptRequestExt, PromptResponse},
     request::ClientRequest,
-    session::{
-        CloseSessionRequest, NewSessionRequest, NewSessionResponse, OpenSessionRequest,
-        OpenSessionResponse, SessionId,
-    },
 };
 
 const SOON: Duration = Duration::from_secs(5);
@@ -50,26 +47,6 @@ fn cancellable_stub(gate: &Gate) -> Arc<SharedState> {
     .0
 }
 
-async fn new_session(state: &Arc<SharedState>) -> SessionId {
-    let result = handle_request(
-        ClientRequest::NewSession(
-            NewSessionRequest {
-                cwd: None,
-                config_options: Vec::new(),
-                ..NewSessionRequest::default()
-            }
-            .with_adapter("stub".to_string()),
-        ),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string()
-}
-
 fn send_prompt(state: &Arc<SharedState>, session_id: &str, text: &str) -> Reply {
     let state = state.clone();
     let params = PromptRequest::text(session_id.to_string(), text.to_string());
@@ -91,21 +68,6 @@ async fn refused(reply: Reply) -> RpcError {
         .expect("the prompt is answered")
         .expect("the request task does not panic")
         .expect_err("the prompt is refused")
-}
-
-async fn transcript(state: &Arc<SharedState>, session_id: &str) -> Vec<TranscriptEntry> {
-    let result = handle_request(
-        ClientRequest::OpenSession(OpenSessionRequest {
-            session_id: session_id.to_string(),
-            limit: None,
-        }),
-        state,
-    )
-    .await
-    .expect("the session is in the session list");
-    serde_json::from_value::<OpenSessionResponse>(result)
-        .expect("decodes")
-        .transcript
 }
 
 async fn message_id_and_turn_of(
@@ -132,16 +94,6 @@ async fn turn_control(state: &Arc<SharedState>, session_id: &str) -> TurnControl
         .get(session_id)
         .and_then(|entry| entry.turn.clone())
         .expect("the session is bound")
-}
-
-async fn until(what: &str, mut ready: impl AsyncFnMut() -> bool) {
-    tokio::time::timeout(SOON, async {
-        while !ready().await {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
 async fn run_first_turn(state: &Arc<SharedState>, session_id: &str) {
@@ -224,12 +176,7 @@ async fn a_queued_prompt_is_answered_request_cancelled_when_its_session_closes()
 
     let second = send_prompt(&state, &session_id, "second");
     tokio::time::sleep(Duration::from_millis(50)).await;
-    handle_request(
-        ClientRequest::Close(CloseSessionRequest::new(session_id.clone())),
-        &state,
-    )
-    .await
-    .expect("the session closes");
+    close(&state, &session_id).await;
 
     assert_eq!(refused(second).await.code, error_code::REQUEST_CANCELLED);
     until("the discarded prompt to stop counting", async || {

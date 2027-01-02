@@ -30,6 +30,7 @@ mod backends;
 mod catalog;
 pub mod config_keys;
 mod credentials;
+mod explain;
 mod hook_input;
 mod hooks;
 mod instance;
@@ -49,8 +50,9 @@ pub use adapters::{
 };
 pub use agent_plugins::{AgentPlugins, PluginFolder};
 pub use backends::{BackendKind, SshServer, UnknownKind, UserBackend};
-pub use catalog::{AdapterCatalog, CatalogAdapter, CatalogError};
+pub use catalog::{AdapterCatalog, CatalogAdapter};
 pub use credentials::{Credential, CredentialStore};
+pub use explain::Explain;
 pub use hook_input::{HookInput, PromptInput, RaisedEnvelope, SessionStartInput, UnreadInput};
 pub use hooks::{
     ArchiveOrigin, DEFAULT_TIMEOUT_SECONDS, Handler, Hook, HookEnvelope, HookEvent, HookKind,

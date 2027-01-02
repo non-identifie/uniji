@@ -5,7 +5,7 @@
 //! answers through `uniji-server`'s `Backend`, so a Uniji client reaches hydra's
 //! sessions. [`open_pipe`] runs the translator in the caller's process, serving one
 //! client over a pair of channels; [`Hub`] is the translator itself, for a server
-//! that serves it over a socket with `uniji-server`'s `serve`.
+//! that serves it over a socket with `uniji-server`'s `serve_on`.
 //!
 //! It is an example of a translator built on `uniji-server`, not a promised API: the
 //! wire is the contract, and this crate's Rust API, like `uniji-server`'s, may

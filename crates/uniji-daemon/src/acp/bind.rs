@@ -6,43 +6,37 @@ use std::sync::atomic::Ordering;
 use agent_client_protocol::Agent;
 use agent_client_protocol::v1::ConnectionTo;
 use anyhow::{Context, Result, anyhow};
-use tokio::sync::Mutex;
 
 use crate::hooks::Opened;
 use crate::lifecycle::Lifecycle;
 use uniji_config::{ADAPTER_ID_SEPARATOR, StartSource};
-use uniji_protocol::entry::TranscriptEntry;
 use uniji_protocol::{
     RpcError,
     event::Event,
-    session::{SessionChangedNotification, SessionId, SystemPrompt, check_system_prompt},
-    session_options::{InitialSessionConfigOption, SessionConfigChangedNotification},
+    session::{SessionChangedNotification, SessionId, check_system_prompt},
+    session_options::SessionConfigChangedNotification,
 };
 
 use super::agent_session::{
-    Bound, ResumeTarget, adapter_session_meta, load_or_fresh, open_agent_session, refusal_of,
+    Bound, NewMeta, adapter_session_meta, load_or_fresh, open_agent_session, refusal_of,
 };
 use super::cursor_models::catalogue_for;
 use super::driver::{DriverStart, drive_turns};
 use super::offers::{Offers, Rebind};
 use crate::channel::{ConfigHandle, SteerHandle};
-use crate::client_setup::{ClientSetup, Handed};
+use crate::client_setup::Handed;
 use crate::config::{self, SessionConfig};
-use crate::fork::Ancestry;
 use crate::session_file::{
     SessionHeader, Transcript, now_ms, persist_config, persist_entries, persist_header,
     persist_rebound, record_config,
 };
 use crate::session_view::{publish_session_changed, summary_of};
-use crate::state::{LabelOrigin, PromptTx, SessionEntry, SharedState};
+use crate::state::{
+    LabelOrigin, OpenAsk, OpenOrigin, PromptTx, ResumeTarget, SessionEntry, SharedState,
+};
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_session_task(
-    origin: Origin,
-    cwd: Option<std::path::PathBuf>,
-    worktree: Option<crate::worktree::ManagedWorktree>,
-    title: Option<String>,
-    asked: BindAsk,
+    ask: OpenAsk,
     reply: tokio::sync::oneshot::Sender<Result<Opened, RpcError>>,
     cx: &ConnectionTo<Agent>,
     state: &Arc<SharedState>,
@@ -56,69 +50,43 @@ pub(super) fn spawn_session_task(
     let adapter = adapter.to_string();
     tokio::spawn(async move {
         let _held = held;
-        let result = spawn_session(
-            adapter, generation, cwd, worktree, origin, title, asked, cx, state, offers,
-        )
-        .await;
+        let result = Box::pin(spawn_session(adapter, generation, ask, cx, state, offers)).await;
         let _ = reply.send(result.map_err(|err| refusal_of(&err)));
     });
 }
 
-/// What a client asked a new session's agent to be bound with.
-pub(super) struct BindAsk {
-    pub(super) system_prompt: Option<Box<SystemPrompt>>,
-    pub(super) setup: ClientSetup,
-    pub(super) side_chat: bool,
-}
-
-pub(super) enum Origin {
-    New {
-        notify: bool,
-        scripted: bool,
-        unattended: bool,
-        source: StartSource,
-        from: Option<Ancestry>,
-        config: Vec<InitialSessionConfigOption>,
-    },
-    Fork {
-        from: Ancestry,
-        acp_session_id: String,
-        cut: String,
-        seed: Vec<TranscriptEntry>,
-    },
-}
-
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_lines)]
 async fn spawn_session(
     adapter: String,
     generation: u64,
-    cwd: Option<std::path::PathBuf>,
-    worktree: Option<crate::worktree::ManagedWorktree>,
-    origin: Origin,
-    title: Option<String>,
-    asked: BindAsk,
+    ask: OpenAsk,
     cx: ConnectionTo<Agent>,
     state: Arc<SharedState>,
     offers: Offers,
 ) -> Result<Opened> {
-    let BindAsk {
+    let OpenAsk {
+        cwd,
+        worktree,
+        origin,
+        title,
         system_prompt,
         setup,
         side_chat,
-    } = asked;
+        toolless,
+    } = ask;
     check_system_prompt(system_prompt.as_deref(), offers.system_prompt.as_ref())?;
-    let notify = !side_chat && !matches!(origin, Origin::New { notify: false, .. });
-    let scripted = matches!(origin, Origin::New { scripted: true, .. });
+    let notify = !side_chat && !matches!(origin, OpenOrigin::New { notify: false, .. });
+    let scripted = matches!(origin, OpenOrigin::New { scripted: true, .. });
     let unattended = matches!(
         origin,
-        Origin::New {
+        OpenOrigin::New {
             unattended: true,
             ..
         }
     );
     let from = match &origin {
-        Origin::New { from, .. } => from.clone(),
-        Origin::Fork { from, .. } => Some(from.clone()),
+        OpenOrigin::New { from, .. } => from.clone(),
+        OpenOrigin::Fork { from, .. } => Some(from.clone()),
     };
     let (from, inherits_through, unfinished_turn) = match from {
         Some(from) => (
@@ -130,8 +98,8 @@ async fn spawn_session(
     };
     let parent = from.as_ref().map(|from| from.session_id.clone());
     let source = match &origin {
-        Origin::New { source, .. } => *source,
-        Origin::Fork { .. } => StartSource::Fork,
+        OpenOrigin::New { source, .. } => *source,
+        OpenOrigin::Fork { .. } => StartSource::Fork,
     };
     // Resolved here so the value that opened the session is the one persisted: `session/load`
     // must quote it back exactly. A client's choice is already validated by the caller.
@@ -139,17 +107,26 @@ async fn spawn_session(
         Some(cwd) => cwd,
         None => std::env::current_dir().context("resolving the working directory")?,
     };
-    let (servers, pending_servers) = state.extensions.session_servers(&adapter, offers.mcp_http);
-    setup.check(offers.setup, &servers, state.extensions.declared_servers())?;
+    let meta = state.session_meta.for_adapter(&adapter, unattended);
+    let (handed, pending_servers, meta) = if toolless {
+        let meta = crate::session_meta::toolless(meta, &cwd).await?;
+        (Handed::default(), None, NewMeta::Required(meta))
+    } else {
+        let (servers, pending) = state.extensions.session_servers(&adapter, offers.mcp_http);
+        setup.check(offers.setup, &servers, state.extensions.declared_servers())?;
+        let directories = state.extensions.declared_directories(offers.setup);
+        let handed = setup.handed(servers, directories);
+        (handed, Some(pending), NewMeta::Wanted(meta))
+    };
     let _bind = state.hooks.binding(&adapter, &cwd);
     let (session, declared, seed, started_with_config) = open_agent_session(
         &cx,
         &cwd,
         origin,
-        setup.handed(servers, state.extensions.declared_directories(offers.setup)),
+        handed,
         crate::system_prompt::for_agent(system_prompt.as_deref()),
         offers.verbs.options,
-        state.session_meta.for_adapter(&adapter, unattended),
+        meta,
     )
     .await?;
     let acp_session_id = declared.session_id.clone();
@@ -159,6 +136,7 @@ async fn spawn_session(
     let steer_handle = offers
         .steering
         .then(|| SteerHandle::new(cx.clone().into_raw(), acp_session_id.clone()));
+    let title_handle = offers.title_handle(&cx, &acp_session_id);
     // ACP ids are unique only within one connection, so adapter and generation namespace them.
     // Injective: an adapter name never holds the separator and the generation is digits.
     let session_id = format!(
@@ -168,8 +146,13 @@ async fn spawn_session(
     if side_chat {
         state.mark_side_chat(&session_id);
     }
+    if toolless {
+        state.mark_toolless(&session_id);
+    }
     state.fixtures.hold_bind().await;
-    pending_servers.bind(&session_id);
+    if let Some(pending) = pending_servers {
+        pending.bind(&session_id);
+    }
     let label_n = state.next_label.fetch_add(1, Ordering::SeqCst);
     let label = format!("Session {label_n}");
     let created_at = now_ms();
@@ -253,10 +236,8 @@ async fn spawn_session(
         let entry = sessions
             .entry(session_id.clone())
             .insert_entry(SessionEntry {
-                last_prompt_at: None,
                 label,
                 label_origin,
-                title_requests: crate::state::TitleRequests::default(),
                 label_n,
                 adapter: adapter.clone(),
                 generation,
@@ -265,19 +246,13 @@ async fn spawn_session(
                 cwd: Some(cwd.clone()),
                 repo: repo.clone(),
                 worktree,
-                source_worktree: None,
-                errored: false,
                 prompt_tx: Some(driver.prompt_tx),
-                binding: Arc::new(Mutex::new(())),
-                admission: Arc::default(),
                 turn: Some(driver.turn),
                 transcript,
-                last_activity_at: None,
-                // No turn has run yet — nothing to have failed.
-                last_error: None,
                 config,
                 config_handle: Some(config_handle),
                 steer_handle,
+                title_handle,
                 prompt_capabilities: Some(offers.prompt_capabilities),
                 forks: offers.verbs.fork,
                 system_prompt,
@@ -285,30 +260,19 @@ async fn spawn_session(
                 client_setup: setup,
                 setup_offer: offers.setup,
                 started_with_config,
-                archived_at: None,
-                usage: None,
-                available_commands: Vec::new(),
-                async_tasks: crate::air_tasks::AsyncTasks::default(),
-                prompt_suggestions: crate::air_suggestions::Predicted::default(),
-                agent_cursors: crate::agent_cursors::AgentCursors::default(),
-                message_hops: 0,
-                unread_since: None,
-                pending_context_lost: None,
-                pending_worktree_recut: None,
-                pending_worktree_unrestored: None,
-                mark: uniji_protocol::session::SessionMark::Unmarked,
-                pending_archive: None,
                 archive_arm: 0,
-                attention: crate::attention::Attention::default(),
-                finish_notice: None,
+                archive_terms: crate::archive_tool::ArchiveTerms::default(),
                 notify,
                 scripted,
                 unattended,
                 parent,
                 origin: from,
+                detached: false,
                 inherits_through,
                 unfinished_turn,
+                ..SessionEntry::default()
             });
+        entry.get().tell_agent_title();
         let summary = summary_of(&state, &session_id, entry.get()).await;
         state.publish(Event::SessionChanged(SessionChangedNotification {
             session: summary,
@@ -347,6 +311,7 @@ pub(super) async fn resume_session(
         worktree,
         transcript,
         inherited_turn,
+        taken_back,
         system_prompt,
         setup,
     } = target;
@@ -409,6 +374,7 @@ pub(super) async fn resume_session(
         transcript,
         Bound {
             inherited_turn,
+            taken_back: taken_back && bound.rebound_to.is_none(),
             system_prompt,
             setup,
             ..bound
@@ -514,7 +480,11 @@ pub(super) async fn install_bound(
         // Re-decided: this connection's adapter may be a different build that does not steer.
         entry.steer_handle = offers
             .steering
-            .then(|| SteerHandle::new(cx.clone().into_raw(), acp_session_id));
+            .then(|| SteerHandle::new(cx.clone().into_raw(), acp_session_id.clone()));
+        entry.title_handle = offers.title_handle(cx, &acp_session_id);
+        if !bound.taken_back {
+            entry.tell_agent_title();
+        }
     }
     entry.prompt_capabilities = Some(offers.prompt_capabilities);
     entry.forks = offers.verbs.fork;

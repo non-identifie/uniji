@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ahp::{Client, ClientError, ClientEvent, SubscriptionEvent};
@@ -26,10 +26,9 @@ use ahp_types::errors::ahp_error_codes::{
 };
 use ahp_types::errors::json_rpc_error_codes::INVALID_PARAMS;
 use ahp_types::state::{
-    AgentInfo, ChatInteractivity, ChatOrigin, ChatSummary, ConfirmationOptionKind, Message,
-    MessageKind, MessageOrigin, ModelSelection, PendingMessageKind, RootState, SessionConfigState,
-    SessionState, SessionStatus, SessionSummary, Snapshot, SnapshotState,
-    ToolCallCancellationReason, ToolCallConfirmationReason,
+    AgentInfo, ConfirmationOptionKind, Message, MessageKind, MessageOrigin, ModelSelection,
+    PendingMessageKind, RootState, SessionConfigState, SessionState, SessionSummary, Snapshot,
+    SnapshotState, ToolCallCancellationReason, ToolCallConfirmationReason,
 };
 use ahp_types::{ActionEnvelope, StateAction};
 use data_encoding::HEXLOWER;
@@ -55,13 +54,14 @@ use uniji_protocol::session::{
 };
 use uniji_protocol::time::now_ms;
 use uniji_server::asks::Request;
-use uniji_server::backend::{Emitted, History, Reply, Withdraw, Withdrawal};
+use uniji_server::backend::{Emitted, History, Reply, Withdraw, Withdrawal, encoded};
 use uniji_server::file_links::KeptLinks;
 use uniji_server::fold;
 use uniji_server::list_feed::{ListFeed, Rows};
 use uniji_server::prompt_text::text_with_links;
 use uniji_server::snapshot::SnapshotHold;
 use uniji_server::submissions::Submissions;
+use uniji_server::sync::locked;
 use uniji_server::upload::MAX_UPLOAD;
 
 use crate::connect::{self, Dial, Error, Login};
@@ -75,7 +75,7 @@ use crate::question;
 use crate::reader::Reader;
 use crate::usage;
 use crate::vscode::Registry;
-use crate::workers::{self, Kind, Worker};
+use crate::workers::{self, Filing, Kind, Worker};
 use uniji_protocol::elicitation::{
     ElicitationRequestedNotification, RespondElicitationRequest, RespondElicitationResponse,
 };
@@ -83,6 +83,7 @@ use uniji_protocol::session_options::{SessionOptionsRequest, SessionOptionsRespo
 
 mod closing;
 mod config;
+mod detach;
 mod directory;
 mod drafts;
 mod outcome;
@@ -93,6 +94,7 @@ use registry::OpenSessions;
 const NO_CLAUDE_MODEL: &str = "VS Code has no Claude model: it needs a Copilot plan with Claude or \
      an Anthropic API key, and does not use a claude.ai login";
 mod resume;
+mod side_chats;
 pub(crate) mod signin;
 mod terminals;
 
@@ -135,6 +137,8 @@ pub struct Hub {
     backgrounds: Mutex<HashMap<String, u32>>,
     /// The sub-agents an open chat named, by worker chat URI, which is each one's session id.
     workers: Mutex<HashMap<String, Worker>>,
+    /// The sessions made here by detaching a side chat, each with where it came from.
+    detached: Mutex<HashMap<String, detach::Kept>>,
     /// Dispatches from here waiting on the host's echo.
     outcomes: Mutex<outcome::Outcomes>,
     /// Each start key's session, made once however many starts ask for it.
@@ -249,6 +253,7 @@ impl Hub {
             usages: Mutex::default(),
             backgrounds: Mutex::default(),
             workers: Mutex::default(),
+            detached: Mutex::default(),
             starts: tokio::sync::Mutex::default(),
             outcomes: Mutex::default(),
         });
@@ -333,6 +338,9 @@ impl Hub {
         row.uniji.capabilities.fork = fork::grant(self.agent_of(&summary.provider).as_ref());
         row.uniji.usage = locked(&self.usages).get(&summary.resource).cloned();
         row.uniji.background = locked(&self.backgrounds).get(&summary.resource).copied();
+        if let Some(kept) = locked(&self.detached).get(&summary.resource) {
+            kept.lay_on(&mut row);
+        }
         row
     }
 
@@ -360,7 +368,7 @@ impl Hub {
                 return;
             }
             StateAction::SessionChatRemoved(removed) => {
-                self.chat_removed(&removed.chat).await;
+                self.chat_removed(channel, &removed.chat).await;
                 return;
             }
             StateAction::SessionChatUpdated(updated) => {
@@ -397,57 +405,49 @@ impl Hub {
         }
     }
 
-    /// A chat another client made on the open session `channel`, followed as the catalog read
-    /// does; a session not open reads it with its catalog on open.
-    async fn chat_added(&self, channel: &str, summary: &ChatSummary) {
-        let main = self.open.session(channel).map(|live| live.chat.clone());
-        if let Some(main) = main {
-            let fresh = self.adopted_chats(channel, &main, std::slice::from_ref(summary));
-            self.open_chats(fresh).await;
-        }
-    }
-
-    /// A chat another client removed: its row is deleted, with the rows hanging under it.
-    async fn chat_removed(&self, chat: &str) {
-        let followed = locked(&self.workers)
-            .get(chat)
-            .is_some_and(|worker| worker.kind == Kind::Chat);
-        if followed {
-            self.reparent_children(chat);
-            self.forget_session(chat).await;
-            self.drop_worker(chat);
-        }
-    }
-
-    /// Hangs the chats under `chat` from the parent of `chat`, which is going.
-    fn reparent_children(&self, chat: &str) {
-        let mut workers = locked(&self.workers);
-        let Some(parent) = workers.get(chat).map(|worker| worker.parent.clone()) else {
-            return;
-        };
-        for worker in workers.values_mut().filter(|worker| worker.parent == chat) {
-            worker.parent.clone_from(&parent);
-        }
-    }
-
     fn listed(&self, summary: SessionSummary) {
         let mut listed = self.list.lock();
         let session = self.row(&summary);
         let resource = summary.resource.clone();
+        let refiled = listed
+            .get(&resource)
+            .is_some_and(|held| list::is_archived(held) != list::is_archived(&summary));
         listed.put(&resource, summary);
         listed.send_changed(session);
+        drop(listed);
+        if refiled {
+            self.announce_side_chats(&resource);
+        }
     }
 
     /// `changes` laid over the held summary; a session not held yet waits for the next listing.
     fn summary_changed(&self, resource: &str, changes: serde_json::Value) {
-        let mut listed = self.list.lock();
-        let altered = listed.alter(resource, move |held| {
+        self.alter_summary(resource, move |held| {
             if let Some(summary) = merged(held, &changes) {
                 *held = summary;
             }
         });
+    }
+
+    /// `change` made to the held summary and announced, with the side chats it archives or restores.
+    fn alter_summary(
+        &self,
+        resource: &str,
+        change: impl Fn(&mut SessionSummary) + Send + Sync + 'static,
+    ) {
+        let mut listed = self.list.lock();
+        let was_archived = listed.get(resource).map(list::is_archived);
+        if let Some(made) = locked(&self.made).get_mut(resource) {
+            change(made);
+        }
+        let altered = listed.alter(resource, change);
+        let is_archived = altered.map(list::is_archived);
         if let Some(session) = altered.map(|summary| self.row(summary)) {
             listed.send_changed(session);
+        }
+        drop(listed);
+        if was_archived != is_archived {
+            self.announce_side_chats(resource);
         }
     }
 
@@ -456,6 +456,7 @@ impl Hub {
         let mut listed = self.list.lock();
         listed.remove(resource);
         locked(&self.made).remove(resource);
+        locked(&self.detached).remove(resource);
         listed.send_deleted(resource.to_string());
     }
 
@@ -482,8 +483,7 @@ impl Hub {
             .collect();
         drop(listed);
         uniji_server::most_recent_first(&mut sessions);
-        serde_json::to_value(ListSessionsResponse::new(sessions, seq))
-            .map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&ListSessionsResponse::new(sessions, seq))
     }
 
     /// The host's `summaries`, and those of the sessions made here it does not list yet.
@@ -539,7 +539,7 @@ impl Hub {
             elicitations: live.pending_questions(),
         };
         let opened = transcript.opened(params.session_id, params.limit, pending, live.waits());
-        serde_json::to_value(opened).map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&opened)
     }
 
     /// Serves `_sh.uniji/session/page`: the entries before a point of an open transcript.
@@ -553,8 +553,7 @@ impl Hub {
         let _settled = live.settled().await;
         let transcript = live.transcript.lock().await;
         hold.begin();
-        serde_json::to_value(transcript.paged(params.session_id, params.before, params.limit))
-            .map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&transcript.paged(params.session_id, params.before, params.limit))
     }
 
     /// The session's turn state now, as a replayed `state_update`.
@@ -733,24 +732,38 @@ impl Hub {
                 self.announce(&live.session_id);
             }
         }
+        self.name_messages_asked(live).await;
         // A worker's own row goes first: a sub-agent it names is announced under it.
         if is_worker {
             let state = live.state().await;
-            self.publish_worker(&live.session_id, &state);
+            let filing = live.filing().await;
+            self.publish_worker(&live.session_id, &state, filing);
         }
         let fresh = self.adopted(&live.session_id, named);
         self.open_chats(fresh).await;
     }
 
-    /// Announces a sub-agent's row when its state moves; one never listed stays unannounced
-    /// until it works or asks.
-    fn publish_worker(&self, chat: &str, state: &uniji_protocol::session::SessionState) {
-        let moved = locked(&self.workers).get_mut(chat).is_some_and(|worker| {
+    /// Announces a followed chat's row when its state moves, or a side chat's when its filing does; a sub-agent never listed stays unannounced until it works or asks.
+    fn publish_worker(
+        &self,
+        chat: &str,
+        state: &uniji_protocol::session::SessionState,
+        filing: Filing,
+    ) {
+        let (mut moved, mut refiled) = (false, false);
+        if let Some(worker) = locked(&self.workers).get_mut(chat) {
             let was = worker.published.replace(state.clone());
-            was.as_ref() != Some(state) && (was.is_some() || workers::is_listed(worker, state))
-        });
+            let was_filed = std::mem::replace(&mut worker.filing, filing);
+            let is_side_chat = worker.side_chat().is_some();
+            refiled = is_side_chat && was_filed.is_archived() != filing.is_archived();
+            moved = (was.as_ref() != Some(state) || (is_side_chat && was_filed != filing))
+                && (was.is_some() || workers::is_listed(worker, state));
+        }
         if moved {
             self.announce(chat);
+        }
+        if refiled {
+            self.announce_side_chats(chat);
         }
     }
 
@@ -760,7 +773,11 @@ impl Hub {
         let kind = locked(&self.workers).get(chat).map(|worker| worker.kind);
         match kind {
             Some(Kind::Subagent) => {
-                self.publish_worker(chat, &uniji_protocol::session::SessionState::Idle);
+                self.publish_worker(
+                    chat,
+                    &uniji_protocol::session::SessionState::Idle,
+                    Filing::default(),
+                );
             }
             Some(Kind::Chat) => self.list.lock().send_deleted(chat.to_string()),
             None => return,
@@ -786,6 +803,8 @@ impl Hub {
                     provider: None,
                     parent: parent.to_string(),
                     origin: Some(SessionOrigin::subagent(parent)),
+                    asked: None,
+                    filing: Filing::default(),
                     title: named.title,
                     created_at: at,
                     published: None,
@@ -793,63 +812,6 @@ impl Hub {
             );
             fresh.push(named.chat);
         }
-        fresh
-    }
-
-    /// The chats of `session_id`'s catalog beside its `main` one, not followed yet, now held as
-    /// sessions under the session of the chat each came from. A worker chat is left to the tool
-    /// call that names it.
-    fn adopted_chats(&self, session_id: &str, main: &str, chats: &[ChatSummary]) -> Vec<String> {
-        let mut workers = locked(&self.workers);
-        let at = now_ms();
-        let mut fresh = Vec::new();
-        for chat in chats {
-            if chat.resource == main
-                || matches!(chat.origin, Some(ChatOrigin::Tool { .. }))
-                || chat.interactivity == Some(ChatInteractivity::Hidden)
-                || workers.contains_key(&chat.resource)
-            {
-                continue;
-            }
-            let source = match &chat.origin {
-                Some(
-                    ChatOrigin::Fork { chat: from, .. } | ChatOrigin::SideChat { chat: from, .. },
-                ) if from == main => Some(session_id.to_string()),
-                Some(
-                    ChatOrigin::Fork { chat: from, .. } | ChatOrigin::SideChat { chat: from, .. },
-                ) => Some(from.clone()),
-                _ => None,
-            };
-            let from = source
-                .clone()
-                .filter(|from| {
-                    chats.iter().any(|known| known.resource == *from) || workers.contains_key(from)
-                })
-                .unwrap_or_else(|| session_id.to_string());
-            workers.insert(
-                chat.resource.clone(),
-                Worker {
-                    kind: Kind::Chat,
-                    read_only: chat.interactivity == Some(ChatInteractivity::ReadOnly),
-                    provider: chat.provider.clone(),
-                    parent: from,
-                    origin: source.map(SessionOrigin::forked),
-                    title: chat.title.clone(),
-                    created_at: at,
-                    published: None,
-                },
-            );
-            fresh.push(chat.resource.clone());
-        }
-        let depth = |chat: &String| {
-            let (mut depth, mut at) = (0, chat.clone());
-            while let Some(worker) = workers.get(&at) {
-                at.clone_from(&worker.parent);
-                depth += 1;
-            }
-            depth
-        };
-        fresh.sort_by_key(depth);
         fresh
     }
 
@@ -948,7 +910,8 @@ impl Hub {
     /// # Errors
     ///
     /// For an open session, when it cannot be opened. For a new one, `cwdUnavailable` for a
-    /// relative `cwd`, and `INVALID_PARAMS` for an agent the host lacks, or when it has none.
+    /// relative `cwd`, `unknownAgent` for an agent the host does not list, and `INVALID_PARAMS`
+    /// when it has none.
     pub async fn session_options(&self, params: SessionOptionsRequest) -> Reply {
         let (options, commands) = if let Some(session_id) = &params.session_id {
             let live = self.live(session_id).await?;
@@ -974,12 +937,11 @@ impl Hub {
             held.start(Some(&agent), &meta.config_options);
             (held.options(Some(&agent), false), Vec::new())
         };
-        serde_json::to_value(
-            SessionOptionsResponse::new()
+        encoded(
+            &SessionOptionsResponse::new()
                 .config_options(uniji_server::model_config::present(&options))
                 .available_commands(commands),
         )
-        .map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
     /// `agent` as a client is offered it: one that cannot run says why.
@@ -1025,12 +987,9 @@ impl Hub {
     fn agent_named(&self, adapter: Option<&str>) -> Result<AgentInfo, RpcError> {
         let agents = self.agents();
         match adapter {
-            Some(adapter) => agents
-                .into_iter()
-                .find(|agent| agent.provider == adapter)
-                .ok_or_else(|| {
-                    RpcError::invalid_params(format!("the AHP host has no agent {adapter}"))
-                }),
+            Some(adapter) => {
+                uniji_server::offered(&agents, adapter, |agent| agent.provider.clone()).cloned()
+            }
             None => agents
                 .into_iter()
                 .next()
@@ -1136,8 +1095,7 @@ impl Hub {
                 tokio::select! {
                     heard = inserted.recv() => match heard {
                         Ok((heard, entry)) if heard == key => {
-                            return serde_json::to_value(PromptResponse::new(fold::minted_message_id(entry)))
-                                .map_err(|error| RpcError::internal_error(error.to_string()));
+                            return encoded(&PromptResponse::new(fold::minted_message_id(entry)));
                         }
                         Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                         Err(broadcast::error::RecvError::Closed) => {
@@ -1234,8 +1192,7 @@ impl Hub {
             .await?;
         tokio::select! {
             verdict = verdict => match verdict {
-                Ok(Verdict::Accepted) => serde_json::to_value(RewindResponse {})
-                    .map_err(|error| RpcError::internal_error(error.to_string())),
+                Ok(Verdict::Accepted) => encoded(&RewindResponse {}),
                 Ok(Verdict::Rejected(reason)) => Err(outcome::refused(&reason)),
                 Ok(Verdict::Lost) => Err(outcome::lost()),
                 Err(_) => Err(RpcError::unreachable("the AHP host did not confirm the rewind")),
@@ -1258,14 +1215,15 @@ impl Hub {
     }
 
     /// Serves `session/fork` as `createChat` on the session that holds the source chat: a `fork`
-    /// source for verbatim history, a `sideChat` source for context. The new chat is a session of
-    /// its own under the source's. It runs where its source does, and starts with the source's
-    /// values.
+    /// source for verbatim history, a `sideChat` source for context, which a side chat carries
+    /// whatever history is asked for. The new chat is a session of its own under the source's. It
+    /// runs where its source does, and starts with the source's values.
     ///
     /// # Errors
     ///
     /// `forkUnsupported` when the agent grants no such fork, `noForkPoint` when the host or the
-    /// cut leaves no completed turn to fork after, or when the host cannot be reached.
+    /// cut leaves no completed turn to fork after or a side chat names no message of its source,
+    /// or when the host cannot be reached.
     pub async fn fork(&self, params: ForkSessionRequest) -> Reply {
         let params = uniji_server::fork::at_cursor(params)?;
         let source = params.session_id.clone();
@@ -1277,7 +1235,10 @@ impl Hub {
             grant.ok_or_else(|| RpcError::fork_unsupported(&source, "it grants no fork"))?;
         let uniji = params.uniji();
         let prompt = uniji.prompt.filter(|prompt| !prompt.is_empty());
-        let history = fork::carried(&grant, uniji.history.as_ref(), prompt.is_some());
+        let history = match &uniji.side_chat {
+            Some(_) => ForkHistory::Context,
+            None => fork::carried(&grant, uniji.history.as_ref(), prompt.is_some()),
+        };
         if let Some(prompt) = &prompt {
             uniji_protocol::prompt::check_prompt(prompt, &list::prompt_capabilities())?;
         }
@@ -1294,9 +1255,14 @@ impl Hub {
         let agent = self.agent(&live);
         let mut started = live.held().clone();
         started.start(agent.as_ref(), &params.config_options);
-        let turn_id = live
-            .fork_point(uniji.message_id.as_deref(), history == ForkHistory::Context)
-            .await?;
+        let from = side_chats::cut_from(
+            &live,
+            uniji.side_chat,
+            uniji.message_id.as_deref(),
+            &history,
+        )
+        .await?;
+        let recorded = fork::recorded(&from);
         let initial_message = prompt
             .map(|prompt| {
                 let selection = started.selection(agent.as_ref());
@@ -1316,7 +1282,7 @@ impl Hub {
             meta: None,
             chat: chat.clone(),
             initial_message: initial_message.as_ref().map(|(message, _)| message.clone()),
-            source: Some(fork::source(&history, &live.chat, turn_id)),
+            source: Some(from),
             working_directories: None,
             title: title.clone(),
             provider: None,
@@ -1329,7 +1295,9 @@ impl Hub {
             kind: Kind::Chat,
             read_only: false,
             provider: live.provider.clone(),
-            origin: Some(SessionOrigin::forked(source.clone())),
+            origin: Some(fork::origin(recorded.as_ref(), source.clone())),
+            asked: fork::asked(recorded.as_ref()),
+            filing: Filing::default(),
             parent: source,
             title: title.unwrap_or_default(),
             created_at: now_ms(),
@@ -1338,11 +1306,10 @@ impl Hub {
         let forked = self.opened_fork(&chat).await?;
         forked.held().choice = started.choice;
         let options = self.reconfigured(&forked).await;
-        serde_json::to_value(
-            uniji_protocol::session::forked(chat, history)
+        encoded(
+            &uniji_protocol::session::forked(chat, history)
                 .config_options(uniji_server::model_config::present(&options)),
         )
-        .map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
     /// Asks the host for a chat; a turn it rejects is no fork point.
@@ -1385,12 +1352,7 @@ impl Hub {
 
     /// The AHP session that holds `session_id`'s chat: itself, or the session a chat hangs under.
     fn owning_session(&self, session_id: &str) -> String {
-        let workers = locked(&self.workers);
-        let mut owner = session_id.to_string();
-        while let Some(worker) = workers.get(&owner) {
-            owner.clone_from(&worker.parent);
-        }
-        owner
+        side_chats::owner(&locked(&self.workers), session_id)
     }
 
     /// The session that `knows` the request `id`, waiting or resolved.
@@ -1429,8 +1391,7 @@ impl Hub {
             StateAction::ChatInputCompleted(completion),
         )
         .await?;
-        serde_json::to_value(RespondElicitationResponse {})
-            .map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&RespondElicitationResponse {})
     }
 
     /// Answers an open permission with the option the person chose, once the host accepts it.
@@ -1528,20 +1489,17 @@ impl Hub {
         uniji_server::title::persisted(title)
     }
 
-    /// Binds the session to this connection, unarchiving it first when the host holds it
-    /// archived, and applies its starting values.
+    /// Binds the session to this connection and applies its starting values.
     ///
     /// # Errors
     ///
-    /// When the session cannot be unarchived or opened, or `unreachable` when the host does not
+    /// `sessionArchived` for a session the host holds archived, or a side chat archived with its
+    /// session; when the session cannot be opened; or `unreachable` when the host does not
     /// confirm a starting value. A value the session does not take is left out.
     pub async fn resume(&self, params: ResumeSessionRequest) -> Reply {
         let id = params.session_id.clone();
-        let archived = self.list.lock().get(&id).is_some_and(|row| {
-            SessionStatus::from_bits(row.status).bits() & SessionStatus::IsArchived.bits() != 0
-        });
-        if archived {
-            self.set_archived(&id, false).await?;
+        if self.reads_archived(&id) {
+            return Err(uniji_server::placement::archived(&id));
         }
         let live = self.live(&id).await?;
         let agent = self.agent(&live);
@@ -1567,26 +1525,38 @@ impl Hub {
         }
         let options = self.reconfigured(&live).await;
         let transcript = live.transcript.lock().await;
-        serde_json::to_value(
-            ResumeSessionResponse::new()
+        encoded(
+            &ResumeSessionResponse::new()
                 .config_options(uniji_server::model_config::present(&options))
                 .available_commands(transcript.commands.clone()),
         )
-        .map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
-    /// Sets or clears the session's archived bit on the host.
+    fn reads_archived(&self, session_id: &str) -> bool {
+        self.session_row(&self.list.lock(), session_id)
+            .is_some_and(|row| row.archived == Some(true))
+    }
+
+    /// Sets or clears the session's archived bit on the host, and on its row once the host accepts
+    /// it, ahead of the summary change the host sends.
     ///
     /// # Errors
     ///
     /// For a sub-agent or a chat beside the main one, a session that cannot be opened, or a
     /// change the host rejects or does not confirm.
     pub async fn set_archived(&self, session_id: &str, is_archived: bool) -> Result<(), RpcError> {
+        if self.is_side_chat(session_id) {
+            return self.set_side_chat_archived(session_id, is_archived).await;
+        }
         self.on_session(
             session_id,
             StateAction::SessionIsArchivedChanged(SessionIsArchivedChangedAction { is_archived }),
         )
-        .await
+        .await?;
+        self.alter_summary(session_id, move |held| {
+            list::set_archived(held, is_archived);
+        });
+        Ok(())
     }
 
     /// Serves `_sh.uniji/session/mark_read`, setting the session's read bit on the host.
@@ -1601,11 +1571,11 @@ impl Hub {
             StateAction::SessionIsReadChanged(SessionIsReadChangedAction { is_read: true }),
         )
         .await?;
-        serde_json::to_value(MarkReadResponse::default())
-            .map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&MarkReadResponse::default())
     }
 
-    /// Serves `session/delete`, disposing of the session on the host.
+    /// Serves `session/delete`, disposing of the session on the host, or of a chat alone once the
+    /// side chats tied to it are.
     ///
     /// # Errors
     ///
@@ -1619,7 +1589,11 @@ impl Hub {
         match kind {
             Some(Kind::Subagent) => self.refuse_subagent(&session_id)?,
             Some(Kind::Chat) => {
+                for tied in self.side_chats_under(&session_id) {
+                    Box::pin(self.delete(DeleteSessionRequest::new(tied))).await?;
+                }
                 self.stop_turn(&session_id).await;
+                let owner = self.owning_session(&session_id);
                 let disposed = self
                     .client()
                     .request::<_, serde_json::Value>(
@@ -1631,7 +1605,7 @@ impl Hub {
                     )
                     .await;
                 Self::gone(disposed)?;
-                self.chat_removed(&session_id).await;
+                self.chat_removed(&owner, &session_id).await;
             }
             None => {
                 self.stop_turn(&session_id).await;
@@ -1650,8 +1624,7 @@ impl Hub {
                 self.removed(&session_id);
             }
         }
-        serde_json::to_value(DeleteSessionResponse::new())
-            .map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&DeleteSessionResponse::new())
     }
 
     /// What the host answered a dispose: one naming nothing it has is gone already.
@@ -1738,6 +1711,7 @@ impl Hub {
     /// # Errors
     ///
     /// `INVALID_PARAMS` for a worktree, a missing `cwd`, no agent, or a session the host refuses;
+    /// `unknownAgent` for an agent the host does not list;
     /// `cwdUnavailable` for a relative `cwd`; `signedOut` for an agent not signed in to;
     /// `unreachable`, or when the session made cannot be opened.
     pub async fn new_session(&self, params: NewSessionRequest) -> Reply {
@@ -1753,6 +1727,7 @@ impl Hub {
             .or_else(|| self.default_cwd.clone().map(PathBuf::from))
             .ok_or_else(|| RpcError::invalid_params("an AHP session needs a cwd"))?;
         uniji_server::check_cwd(&cwd)?;
+        let title = uniji_server::title::asked(&params, uniji_server::title::LIMIT)?;
         let channel = if let Some(key) = uniji.start_key {
             let id = HEXLOWER.encode(key.to_string().as_bytes());
             let start = Arc::clone(self.starts.lock().await.entry(id.clone()).or_default());
@@ -1761,21 +1736,31 @@ impl Hub {
                     if let Some(channel) = self.known_under(&id) {
                         return Ok(channel);
                     }
-                    self.create(&params, uniji.adapter, &cwd, &id).await
+                    let made = self.create(&params, uniji.adapter, &cwd, &id).await?;
+                    self.give_title(&made, title).await;
+                    Ok::<_, RpcError>(made)
                 })
                 .await?
                 .clone()
         } else {
             let id = self.mint_id();
-            self.create(&params, uniji.adapter, &cwd, &id).await?
+            let made = self.create(&params, uniji.adapter, &cwd, &id).await?;
+            self.give_title(&made, title).await;
+            made
         };
         let live = self.live(&channel).await?;
         let options = live.transcript.lock().await.config_options.clone();
-        serde_json::to_value(
-            NewSessionResponse::new(channel)
+        encoded(
+            &NewSessionResponse::new(channel)
                 .config_options(uniji_server::model_config::present(&options)),
         )
-        .map_err(|error| RpcError::internal_error(error.to_string()))
+    }
+
+    /// `createSession` takes no title.
+    async fn give_title(&self, channel: &str, title: Option<String>) {
+        let renamed =
+            uniji_server::title::give(channel, title, async |request| self.rename(request).await);
+        Box::pin(renamed).await;
     }
 
     /// A session the host already lists, or that was made here, whose id is `id`, under any agent.
@@ -1797,17 +1782,16 @@ impl Hub {
         cwd: &Path,
         id: &str,
     ) -> Result<String, RpcError> {
-        let provider = match adapter {
-            Some(adapter) => adapter,
+        let agent = match adapter {
+            Some(adapter) => self.agent_named(Some(&adapter))?,
             None => self
                 .agents()
                 .into_iter()
                 .find(|agent| self.remedy(agent).is_none())
-                .map(|agent| agent.provider)
                 .ok_or_else(|| RpcError::invalid_params("the AHP host offers no agent"))?,
         };
-        let agent = self.agent_of(&provider);
-        if let Some(remedy) = agent.as_ref().and_then(|agent| self.remedy(agent)) {
+        let provider = agent.provider.clone();
+        if let Some(remedy) = self.remedy(&agent) {
             return Err(RpcError::cannot_run(
                 &provider,
                 format!("agent {provider} cannot run: {remedy}"),
@@ -1819,7 +1803,7 @@ impl Hub {
         let channel = format!("{provider}:/{id}");
         let provider_name = provider.clone();
         let mut held = Held::default();
-        let config = held.start(agent.as_ref(), &params.config_options);
+        let config = held.start(Some(&agent), &params.config_options);
         let created: Result<serde_json::Value, _> = self
             .client()
             .request(
@@ -1928,10 +1912,4 @@ fn main_chat(session_id: &str, session: &SessionState) -> Result<String, RpcErro
         .clone()
         .or_else(|| session.chats.first().map(|chat| chat.resource.clone()))
         .ok_or_else(|| RpcError::internal_error(format!("session {session_id} has no chat")))
-}
-
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

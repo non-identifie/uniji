@@ -145,15 +145,49 @@ pub fn readings(options: &[SessionConfigOption]) -> Vec<SettingReading> {
         .collect()
 }
 
-fn chosen_name(select: &SessionConfigSelect) -> String {
-    let choices: Vec<&SessionConfigSelectOption> = match &select.options {
+/// Every choice of a select, in declared order across its groups.
+#[must_use]
+pub fn choices(options: &SessionConfigSelectOptions) -> Vec<&SessionConfigSelectOption> {
+    match options {
         SessionConfigSelectOptions::Ungrouped(choices) => choices.iter().collect(),
         SessionConfigSelectOptions::Grouped(groups) => {
             groups.iter().flat_map(|group| &group.options).collect()
         }
         _ => Vec::new(),
-    };
-    choices
+    }
+}
+
+/// [`choices`], to change in place.
+#[must_use]
+pub fn choices_mut(
+    options: &mut SessionConfigSelectOptions,
+) -> Vec<&mut SessionConfigSelectOption> {
+    match options {
+        SessionConfigSelectOptions::Ungrouped(choices) => choices.iter_mut().collect(),
+        SessionConfigSelectOptions::Grouped(groups) => groups
+            .iter_mut()
+            .flat_map(|group| &mut group.options)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The first select of `category`, with the option that holds it.
+#[must_use]
+pub fn select_by_category<'a>(
+    options: &'a [SessionConfigOption],
+    category: &SessionConfigOptionCategory,
+) -> Option<(&'a SessionConfigOption, &'a SessionConfigSelect)> {
+    options.iter().find_map(|option| match &option.kind {
+        SessionConfigKind::Select(select) if option.category.as_ref() == Some(category) => {
+            Some((option, select))
+        }
+        _ => None,
+    })
+}
+
+fn chosen_name(select: &SessionConfigSelect) -> String {
+    choices(&select.options)
         .into_iter()
         .find(|choice| choice.value == select.current_value)
         .map_or_else(
@@ -340,6 +374,18 @@ mod tests {
                 value: SettingValue::Label("Model B 1".to_string()),
             }]
         );
+    }
+
+    #[test]
+    fn a_category_finds_its_first_select_and_no_boolean() {
+        let model = SessionConfigOptionCategory::Model;
+        let switch = SessionConfigOption::boolean("fast", "Fast", true).category(model.clone());
+        let select = SessionConfigOption::select("model", "Model", "a", vec![choice("a", "A")])
+            .category(model.clone());
+        let options = [switch, select];
+        let (option, _) = select_by_category(&options, &model).expect("a select");
+        assert_eq!(option.config_id, SessionConfigId::new("model"));
+        assert!(select_by_category(&options, &SessionConfigOptionCategory::Mode).is_none());
     }
 
     #[test]

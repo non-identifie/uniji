@@ -223,21 +223,21 @@ impl Registry {
 /// The entry at `path`; `None` for one whose host is gone, or that is not a plain file, which VS
 /// Code never writes.
 fn read_entry(path: &Path) -> Result<Option<Published>, Missing> {
-    let Ok(at) = fs::symlink_metadata(path).and_then(|file| {
-        if file.is_file() {
-            file.modified()
-        } else {
-            Err(std::io::ErrorKind::InvalidInput.into())
-        }
-    }) else {
-        return Ok(None);
+    let malformed = || Missing::Malformed(path.to_path_buf());
+    let unread = |error: std::io::Error| match error.kind() {
+        std::io::ErrorKind::NotFound => Ok(None),
+        _ => Err(malformed()),
     };
+    let file = match fs::symlink_metadata(path) {
+        Ok(file) if file.is_file() => file,
+        Ok(_) => return Ok(None),
+        Err(error) => return unread(error),
+    };
+    let at = file.modified().map_err(|_| malformed())?;
     let text = match fs::read(path) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(Missing::Malformed(path.to_path_buf())),
+        Err(error) => return unread(error),
     };
-    let malformed = || Missing::Malformed(path.to_path_buf());
     let value: serde_json::Value = serde_json::from_slice(&text).map_err(|_| malformed())?;
     if value["pid"].as_i64().is_some_and(|pid| !is_alive(pid)) {
         return Ok(None);
@@ -456,6 +456,21 @@ mod tests {
             assert_eq!(missing, Missing::Malformed(path), "{broken}");
             assert!(!format!("{missing} {missing:?}").contains(TOKEN));
         }
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_looked_at_is_not_a_closed_vs_code() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let code = VsCode::closed().publishing("a", 0, &editor("a"));
+        let entries = code.registry().entries;
+        let allow = |mode| {
+            fs::set_permissions(&entries, fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        allow(0o400);
+        let picked = code.picked();
+        allow(0o700);
+        let missing = picked.expect_err("not read");
+        assert!(!missing.is_closed(), "{missing}");
     }
 
     #[test]

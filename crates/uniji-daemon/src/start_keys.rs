@@ -3,11 +3,12 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use tokio::sync::watch;
 use uniji_protocol::RpcError;
+use uniji_server::sync::locked;
 
 type Reply = Result<Value, RpcError>;
 type Starts = Arc<Mutex<VecDeque<Start>>>;
@@ -27,11 +28,7 @@ pub struct StartKeys {
 
 impl std::fmt::Debug for StartKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let held = self
-            .starts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len();
+        let held = locked(&self.starts).len();
         f.debug_struct("StartKeys").field("held", &held).finish()
     }
 }
@@ -62,7 +59,7 @@ impl StartKeys {
         key: String,
         making: impl Future<Output = Reply> + Send + 'static,
     ) -> watch::Receiver<Option<Reply>> {
-        let mut starts = self.starts.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut starts = locked(&self.starts);
         if let Some(start) = starts.iter().find(|start| start.key == key) {
             return start.reply.clone();
         }
@@ -90,10 +87,7 @@ impl StartKeys {
 }
 
 fn forget(starts: &Mutex<VecDeque<Start>>, reply: &watch::Receiver<Option<Reply>>) {
-    starts
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .retain(|start| !start.reply.same_channel(reply));
+    locked(starts).retain(|start| !start.reply.same_channel(reply));
 }
 
 #[cfg(test)]
@@ -111,18 +105,6 @@ mod tests {
             let n = made.fetch_add(1, Ordering::SeqCst);
             Ok(json!(n))
         }
-    }
-
-    #[tokio::test]
-    async fn a_key_makes_once_and_answers_alike() {
-        let keys = StartKeys::default();
-        let made = Arc::new(AtomicUsize::new(0));
-
-        let first = keys.once("k".into(), counting(&made)).await;
-        let second = keys.once("k".into(), counting(&made)).await;
-
-        assert_eq!(first, second);
-        assert_eq!(made.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

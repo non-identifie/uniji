@@ -17,6 +17,10 @@ pub(crate) const ADAPTER: &str = "hermes";
 /// Where a bot row holds the headline read off its chat's rows, absent when they could not be read.
 pub(crate) const HEADLINE_KEY: &str = "headline";
 
+/// Where a bot row holds when its chat's latest shown reply was written, in epoch seconds: null
+/// for a chat that shows none, absent when its rows do not say.
+pub(crate) const REPLIED_KEY: &str = "replied_at";
+
 /// What the translator knows of a session it has resumed.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Standing {
@@ -132,6 +136,22 @@ pub(crate) fn unread_since(row: &Value) -> Option<u64> {
         .and_then(epoch_millis)
 }
 
+/// A bot's chat is unread from its latest reply, since a scheduled job the agent answered
+/// `[SILENT]` moves the row's activity and shows nothing.
+fn bot_unread_since(row: &Value) -> Option<u64> {
+    let Some(replied) = row.get(REPLIED_KEY) else {
+        return unread_since(row).or_else(|| never_read(row));
+    };
+    replied
+        .as_f64()
+        .filter(|replied| {
+            row["last_read_at"]
+                .as_f64()
+                .is_none_or(|read| *replied > read)
+        })
+        .and_then(epoch_millis)
+}
+
 /// `last_activity_at` is a heartbeat up to a minute behind the newest message, so a reply can
 /// land after the watermark with the stamp still before it.
 // The Hermes backend page § Pin and read state
@@ -150,7 +170,7 @@ fn epoch_millis(seconds: f64) -> Option<u64> {
 /// A bot's chat nobody has marked yet reads as unread: its first read is what sets the
 /// watermark, and a chat that never read as unread would never be marked.
 fn never_read(row: &Value) -> Option<u64> {
-    if !crate::bots::is_bot(row) || !row["last_read_at"].is_null() {
+    if !row["last_read_at"].is_null() {
         return None;
     }
     latest_activity(row).and_then(epoch_millis)
@@ -208,7 +228,6 @@ pub(crate) fn summary(row: &Value, standing: Option<Standing>) -> Option<Session
             adapter: crate::profiles::agent_of(row),
             created_at,
             state: Some(status(standing.as_ref())),
-            last_error: None,
             headline: crate::bots::is_bot(row)
                 .then(|| match row.get(HEADLINE_KEY) {
                     Some(read) => read.as_str().map(ToString::to_string),
@@ -222,27 +241,19 @@ pub(crate) fn summary(row: &Value, standing: Option<Standing>) -> Option<Session
             },
             prompt_capabilities: Box::new(prompt_capabilities()),
             archived_at,
-            usage: None,
-            account: None,
             settings: standing
                 .and_then(|standing| standing.settings)
                 .or_else(|| stored_settings(row))
                 .or_else(|| profile_default_settings(row)),
             checkout: Checkout::of(None, repo),
-            last_prompt_at: None,
-            turn_started_at: None,
-            agent_session_id: None,
-            background: None,
-            background_paused: None,
-            unread_since: unread_since(row).or_else(|| never_read(row)),
+            unread_since: if crate::bots::is_bot(row) {
+                bot_unread_since(row)
+            } else {
+                unread_since(row)
+            },
             mark: mark(row),
             needs_user: needs_user(None, background_ask),
-            attention: None,
-            pending_archive: None,
-            unattended: false,
-            parent: None,
-            origin: None,
-            subagent: false,
+            ..SessionInfoMeta::default()
         },
         extensions: serde_json::Map::new(),
     });
@@ -292,6 +303,28 @@ mod tests {
     fn a_watermark_of_zero_is_unread_until_marked() {
         let row = json!({"last_read_at": 0.0, "last_activity_at": 200.0});
         assert_eq!(unread_since(&row), Some(200_000));
+    }
+
+    #[test]
+    fn a_quiet_job_after_the_watermark_leaves_a_bot_read() {
+        let row = json!({"last_read_at": 100.0, "last_active": 200.0, "replied_at": 90.0});
+        assert_eq!(bot_unread_since(&row), None);
+        let never_replied = json!({"last_read_at": null, "last_active": 200.0, "replied_at": null});
+        assert_eq!(bot_unread_since(&never_replied), None);
+    }
+
+    #[test]
+    fn a_reply_the_quiet_jobs_follow_stays_unread_from_its_own_time() {
+        let row = json!({"last_read_at": 100.0, "last_active": 200.0, "replied_at": 150.0});
+        assert_eq!(bot_unread_since(&row), Some(150_000));
+        let unmarked = json!({"last_read_at": null, "last_active": 200.0, "replied_at": 150.0});
+        assert_eq!(bot_unread_since(&unmarked), Some(150_000));
+    }
+
+    #[test]
+    fn a_bot_whose_rows_do_not_say_reads_by_its_activity() {
+        let row = json!({"last_read_at": 100.0, "last_active": 200.0});
+        assert_eq!(bot_unread_since(&row), Some(200_000));
     }
 
     #[test]

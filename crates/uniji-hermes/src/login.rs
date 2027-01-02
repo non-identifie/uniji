@@ -464,10 +464,10 @@ mod tests {
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
     use uniji_server::http;
+    use uniji_server::testing::read_body;
 
     use super::*;
     use crate::snapshot;
-    use crate::testing::read_request;
 
     type Seen = Arc<Mutex<Vec<(String, Option<String>, Value)>>>;
 
@@ -481,14 +481,15 @@ mod tests {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
-                let Ok(Some(request)) = read_request(&mut stream).await else {
+                let Ok(Some(head)) = http::read_head(&mut stream).await else {
                     continue;
                 };
-                let (_, target) = request.method_and_target();
+                let body = read_body(&head, &mut stream).await;
+                let (_, target) = head.method_and_target().unwrap_or_default();
                 recorded.lock().expect("seen").push((
                     target.to_string(),
-                    request.header("cookie").map(ToString::to_string),
-                    serde_json::from_slice(&request.body).unwrap_or(Value::Null),
+                    head.header("cookie").map(ToString::to_string),
+                    serde_json::from_slice(&body).unwrap_or(Value::Null),
                 ));
                 let answer = if target == "/auth/password-login" {
                     login()
@@ -621,7 +622,9 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().expect("addr"));
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
-                let _ = read_request(&mut stream).await;
+                if let Ok(Some(head)) = http::read_head(&mut stream).await {
+                    read_body(&head, &mut stream).await;
+                }
                 let answer = http::response(200, "OK", "text/html", b"<html>proxy</html>");
                 let _ = stream.write_all(&answer).await;
             }

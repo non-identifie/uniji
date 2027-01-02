@@ -9,8 +9,7 @@ use uniji_protocol::account::{
     AccountReport, UsageWindow,
 };
 use uniji_protocol::event::Event;
-use uniji_protocol::initialize::SubscriptionsCapability;
-use uniji_protocol::sequence::{Seq, Topic};
+use uniji_protocol::sequence::Seq;
 
 use crate::backend::Emitted;
 
@@ -128,14 +127,6 @@ impl AccountsFeed {
 
     fn through(&self) -> MutexGuard<'_, Option<Seq>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// What `sh.uniji/subscriptions` declares on a server that serves the `accounts` topic alone.
-#[must_use]
-pub fn subscriptions() -> SubscriptionsCapability {
-    SubscriptionsCapability {
-        topics: vec![Topic::Accounts.to_string()],
     }
 }
 

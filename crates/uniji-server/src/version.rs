@@ -34,6 +34,15 @@ pub fn at_least(backend: &str, found: Option<&str>, minimum: &str) -> Result<(),
     }
 }
 
+/// Whether `found` reads as semver and is `since` or later: a feature a release brought is not
+/// counted on from a server whose version cannot be read.
+pub fn reaches(found: Option<&str>, since: &str) -> bool {
+    found
+        .and_then(parse)
+        .zip(parse(since))
+        .is_some_and(|(found, since)| found >= since)
+}
+
 fn parse(version: &str) -> Option<semver::Version> {
     semver::Version::parse(version.trim().trim_start_matches('v')).ok()
 }
@@ -87,6 +96,16 @@ mod tests {
     fn an_unreadable_or_absent_version_passes() {
         for found in [Some("unknown"), Some("0.21"), None] {
             assert_eq!(at_least("Backend", found, "0.9.2"), Ok(()), "{found:?}");
+        }
+    }
+
+    #[test]
+    fn a_feature_is_counted_on_only_from_a_version_that_reads_as_its_release_or_later() {
+        for found in ["2.4.0", "v2.4.0", "2.10.0", "3.0.0"] {
+            assert!(reaches(Some(found), "2.4.0"), "{found}");
+        }
+        for found in [Some("2.3.9"), Some("2.4.0-beta.1"), Some("2.4"), None] {
+            assert!(!reaches(found, "2.4.0"), "{found:?}");
         }
     }
 }

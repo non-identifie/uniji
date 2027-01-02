@@ -378,38 +378,24 @@ async fn closing_an_unknown_session_is_answered() {
 }
 
 #[tokio::test]
-async fn resuming_unarchives_the_session_and_answers_its_options() {
+async fn resuming_an_archived_session_is_refused_and_sends_no_update() {
     let (fake, hub) = connected().await;
-    let mut events = hub.events();
 
-    hub.resume(ResumeSessionRequest {
-        system_prompt: None,
-        mcp_servers: None,
-        additional_directories: None,
-        session_id: ARCHIVED.into(),
-        replay_from: None,
-        config_options: Vec::new(),
-    })
-    .await
-    .expect("resumed");
+    let refused = hub
+        .resume(ResumeSessionRequest::of(ARCHIVED))
+        .await
+        .expect_err("refused");
 
-    assert_eq!(
-        fake.updates(),
-        [(ARCHIVED.to_string(), json!({"archived": false}))]
-    );
-    let active = row(&hub, ARCHIVED).await.expect("listed");
-    assert_eq!(active.uniji.archived_at, None);
-    assert_eq!(active.archived, Some(false));
-    let (event, _) = next_list_event(&mut events).await;
-    let Event::SessionChanged(changed) = event else {
-        panic!("not a changed row");
-    };
-    assert_eq!(*changed.session.status(), SessionState::Idle);
+    assert_eq!(refused.reason(), Some("sessionArchived"));
+    assert_eq!(fake.updates(), []);
+    let row = row(&hub, ARCHIVED).await.expect("listed");
+    assert_eq!(row.archived, Some(true));
 }
 
 #[tokio::test]
-async fn unarchiving_is_a_resume() {
+async fn unarchiving_returns_the_session_to_the_list_and_announces_it() {
     let (fake, hub) = connected().await;
+    let mut events = hub.events();
 
     Backend::unarchive(
         hub.as_ref(),
@@ -422,6 +408,14 @@ async fn unarchiving_is_a_resume() {
         fake.updates(),
         [(ARCHIVED.to_string(), json!({"archived": false}))]
     );
+    let active = row(&hub, ARCHIVED).await.expect("listed");
+    assert_eq!(active.uniji.archived_at, None);
+    assert_eq!(active.archived, Some(false));
+    let (event, _) = next_list_event(&mut events).await;
+    let Event::SessionChanged(changed) = event else {
+        panic!("not a changed row");
+    };
+    assert_eq!(changed.session.archived, Some(false));
 }
 
 #[tokio::test]

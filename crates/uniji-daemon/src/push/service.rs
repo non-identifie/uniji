@@ -1,17 +1,10 @@
 //! The one request the daemon makes of the push service.
 
-use std::sync::Arc;
 use std::time::Duration;
 
-use http_body_util::Full;
-use hyper::body::Bytes;
-use hyper::{Request, StatusCode, Uri};
-use hyper_util::rt::TokioIo;
+use reqwest::StatusCode;
+use reqwest::header::CONTENT_TYPE;
 use serde::Serialize;
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
-use tokio_rustls::rustls::pki_types::ServerName;
 use uniji_protocol::push::PushEvent;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +30,7 @@ pub(super) async fn post(push_url: &str, request: &PushRequest<'_>, timeout: Dur
     match tokio::time::timeout(timeout, attempt).await {
         Ok(Ok(status)) => classify(status),
         Ok(Err(err)) => {
-            tracing::warn!(event = ?request.event, %err, "the push service could not be reached");
+            tracing::warn!(event = ?request.event, err = %format_args!("{err:#}"), "the push service could not be reached");
             Delivery::Retryable
         }
         Err(_) => {
@@ -60,53 +53,19 @@ fn classify(status: StatusCode) -> Delivery {
 }
 
 async fn send(push_url: &str, request: &PushRequest<'_>) -> anyhow::Result<StatusCode> {
-    let endpoint: Uri = format!("{}/v1/push", push_url.trim_end_matches('/')).parse()?;
-    let host = endpoint
-        .host()
-        .ok_or_else(|| anyhow::anyhow!("no host"))?
-        .to_string();
-    let secure = endpoint.scheme_str() == Some("https");
-    let port = endpoint.port_u16().unwrap_or(if secure { 443 } else { 80 });
-    let authority = endpoint
-        .authority()
-        .ok_or_else(|| anyhow::anyhow!("no authority"))?
-        .to_string();
-    let path = endpoint.path().to_string();
-    let body = Bytes::from(serde_json::to_vec(request)?);
-
-    let dial = host.trim_start_matches('[').trim_end_matches(']');
-    let stream = TcpStream::connect((dial, port)).await?;
-    if !secure {
-        return exchange(stream, &authority, &path, body).await;
-    }
-    let config = uniji_server::tls::client_config()?;
-    let name = ServerName::try_from(dial.to_string())?;
-    let stream = TlsConnector::from(Arc::new(config))
-        .connect(name, stream)
-        .await?;
-    exchange(stream, &authority, &path, body).await
-}
-
-async fn exchange<S>(
-    stream: S,
-    authority: &str,
-    path: &str,
-    body: Bytes,
-) -> anyhow::Result<StatusCode>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut sender, connection) =
-        hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-    tokio::spawn(connection);
-    let response = sender
-        .send_request(
-            Request::post(path)
-                .header(hyper::header::HOST, authority)
-                .header(hyper::header::CONTENT_TYPE, "application/json")
-                .body(Full::new(body))?,
-        )
-        .await?;
+    // A redirect would carry the send token to an address nobody registered.
+    let client = reqwest::Client::builder()
+        .tls_backend_preconfigured(uniji_server::tls::client_config()?)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()?;
+    let response = client
+        .post(format!("{}/v1/push", push_url.trim_end_matches('/')))
+        .header(CONTENT_TYPE, "application/json")
+        .body(serde_json::to_vec(request)?)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
     Ok(response.status())
 }
 
@@ -150,6 +109,12 @@ mod tests {
     async fn a_status_is_acted_on_though_its_body_never_comes() {
         let head = "HTTP/1.1 410 Gone\r\ncontent-length: 20\r\n\r\n";
         assert_eq!(answered(head, "").await, Delivery::Gone);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_dropped_rather_than_followed() {
+        let head = "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://127.0.0.1:1/\r\ncontent-length: 0\r\n\r\n";
+        assert_eq!(answered(head, "").await, Delivery::Dropped);
     }
 
     #[test]

@@ -176,10 +176,10 @@ mod tests {
 
         let mut ended = false;
         let mut found: Vec<(Seq, String)> = Vec::new();
-        for read in records(&on_disk) {
+        for (seq, read) in (1..).zip(records(&on_disk)) {
             match read.record {
                 ReadRecord::Other(Record::Rebound { acp_session_id, .. }) => {
-                    found.push((read.seq, acp_session_id));
+                    found.push((seq, acp_session_id));
                 }
                 ReadRecord::Entry { entry, .. } => {
                     ended |= matches!(&entry.body, EntryBody::TurnEnd(end) if end.stop_reason == STOP_CANCELLED);

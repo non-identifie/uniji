@@ -80,6 +80,7 @@ pub(crate) async fn rename(
         // `label_n` stays: freeing it would let `next_label` mint the label this one still shows.
         entry.label.clone_from(&label);
         entry.label_origin = origin;
+        entry.tell_agent_title();
     }
 
     // Sent after the session-list lock drops, as every other emitter on this
@@ -246,6 +247,7 @@ async fn land(
         entry.title_requests = requests;
         entry.label = title.to_string();
         entry.label_origin = origin;
+        entry.tell_agent_title();
     }
     publish_session_changed(state, session_id).await;
     encode_result(&SetSessionTitleResponse::new(title.to_string()))

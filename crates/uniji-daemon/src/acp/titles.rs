@@ -26,27 +26,21 @@ pub(super) const PROMPT_TITLE_LIMIT: usize = 80;
 /// The label a prompt gives a session that has no title yet: its first line. A hook's prompt
 /// names nothing.
 pub(super) fn title_from(prompt: &HandedPrompt) -> Option<String> {
-    if prompt.extension_meta.contains_key(crate::hooks::HOOK_META) {
+    if prompt.recording.meta.contains_key(crate::hooks::HOOK_META) {
         return None;
     }
-    prompt_title(&prompt.prompt, prompt.sender.as_ref())
+    prompt_title(&prompt.recording.of(&prompt.prompt))
 }
 
 pub(super) async fn adopt_prompt_title(session_id: &str, title: &str, state: &Arc<SharedState>) {
     adopt_title(session_id, title, state, LabelOrigin::Prompt).await;
 }
 
-pub(super) fn prompt_title(
-    prompt: &[v2::ContentBlock],
-    sender: Option<&uniji_server::sender::Sender>,
-) -> Option<String> {
+pub(super) fn prompt_title(prompt: &[v2::ContentBlock]) -> Option<String> {
     let line = prompt
         .iter()
         .filter_map(|block| match block {
-            v2::ContentBlock::Text(text) => Some(match sender {
-                Some(sender) => crate::message_hops::unframed(sender, &text.text),
-                None => text.text.as_str(),
-            }),
+            v2::ContentBlock::Text(text) => Some(text.text.as_str()),
             _ => None,
         })
         .flat_map(str::lines)

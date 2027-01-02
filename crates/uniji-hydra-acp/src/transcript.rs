@@ -117,12 +117,7 @@ mod tests {
     async fn held(bodies: Vec<EntryBody>) -> Mutex<Transcript> {
         let transcript = Mutex::new(Transcript::default());
         let (events, _) = broadcast::channel(64);
-        let sink = Sink {
-            session_id: "s1",
-            transcript: &transcript,
-            events: &events,
-            origin: Origin::default(),
-        };
+        let sink = Sink::now("s1", &transcript, &events);
         for body in bodies {
             sink.record(|_| body).await;
         }
@@ -187,12 +182,7 @@ mod tests {
             assert_eq!(transcript.entries().len(), 2);
         }
         let (events, _) = broadcast::channel(4);
-        let sink = Sink {
-            session_id: "s1",
-            transcript: &transcript,
-            events: &events,
-            origin: Origin::default(),
-        };
+        let sink = Sink::now("s1", &transcript, &events);
 
         assert_eq!(sink.record(|_| prompt("p3")).await, 5);
     }

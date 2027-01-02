@@ -6,14 +6,14 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
 use uniji_server::devices::{CODE_LIFETIME, DeviceStore};
 use uniji_server::listener_token::ListenerToken;
+use uniji_server::percent::encode;
 
 use crate::document;
-use crate::terminal::neutralize;
+use crate::terminal::{neutralize, table};
 
 #[derive(clap::Subcommand)]
 pub(crate) enum DeviceAction {
@@ -34,13 +34,6 @@ pub(crate) fn run_device(action: DeviceAction, store: &Path) -> Result<()> {
         DeviceAction::Revoke { device } => revoke_device(store, &device, out),
     }
 }
-
-/// RFC 3986's unreserved characters stay bare; everything else is escaped.
-const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'~');
 
 /// What a pairing link carries for the device to present.
 #[derive(Clone, Copy)]
@@ -64,19 +57,18 @@ impl std::fmt::Debug for Secret<'_> {
 
 /// The `uniji://server/add` link a device pairs from.
 pub fn pairing_link(address: &str, secret: Secret<'_>, name: Option<&str>) -> String {
-    let escape = |value: &str| utf8_percent_encode(value, ESCAPED).to_string();
     let (key, value) = match secret {
         Secret::Code(code) => ("code", code),
         Secret::Token(token) => ("token", token),
     };
     let mut link = format!(
         "uniji://server/add?kind=uniji&address={}&{key}={}",
-        escape(address),
-        escape(value)
+        encode(address),
+        encode(value)
     );
     if let Some(name) = name {
         link.push_str("&name=");
-        link.push_str(&escape(name));
+        link.push_str(&encode(name));
     }
     link
 }
@@ -166,29 +158,20 @@ pub fn list_devices(store: &Path, json: bool, out: &mut impl Write) -> Result<()
         writeln!(out, "no paired devices")?;
         return Ok(());
     }
-    let width = devices
-        .iter()
-        .map(|device| neutralize(&device.name).chars().count())
-        .max()
-        .unwrap_or(0)
-        .max("NAME".len());
-    writeln!(
-        out,
-        "{:<8}  {:<width$}  {:<16}  LAST SEEN",
-        "ID", "NAME", "PAIRED"
-    )?;
-    for device in devices {
-        writeln!(
-            out,
-            "{:<8}  {:<width$}  {:<16}  {}",
-            device.id,
-            neutralize(&device.name),
-            local_time(device.paired_at),
-            device
-                .last_seen
-                .map_or_else(|| "never".to_string(), local_time),
-        )?;
-    }
+    let header = ["ID", "NAME", "PAIRED", "LAST SEEN"].map(String::from);
+    let rows: Vec<_> = std::iter::once(header)
+        .chain(devices.iter().map(|device| {
+            [
+                device.id.to_string(),
+                neutralize(&device.name).into_owned(),
+                local_time(device.paired_at),
+                device
+                    .last_seen
+                    .map_or_else(|| "never".to_string(), local_time),
+            ]
+        }))
+        .collect();
+    out.write_all(table(&rows).as_bytes())?;
     Ok(())
 }
 

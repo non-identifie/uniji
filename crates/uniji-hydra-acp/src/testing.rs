@@ -3,11 +3,11 @@
 //! dropped, with every recorded frame stamped as hydra stamps it.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
@@ -16,6 +16,8 @@ use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, 
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
 use uniji_server::http;
 use uniji_server::serve::websocket_config;
+use uniji_server::sync::locked;
+use uniji_server::testing::read_body;
 
 use crate::upstream::{SUBPROTOCOL, TOKEN_PREFIX};
 
@@ -660,7 +662,7 @@ impl FakeHydra {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        locked(&self.state)
     }
 
     /// Adds a session with nothing recorded.
@@ -1148,7 +1150,7 @@ fn notification(session_id: &str, update: &Value, seq: Option<u64>) -> Message {
 #[allow(clippy::result_large_err)]
 async fn serve(listener: TcpListener, state: Arc<Mutex<State>>, hanging: Arc<Notify>) {
     while let Ok((mut stream, _)) = listener.accept().await {
-        if state.lock().unwrap_or_else(PoisonError::into_inner).down {
+        if locked(&state).down {
             continue;
         }
         let state = Arc::clone(&state);
@@ -1162,30 +1164,23 @@ async fn serve(listener: TcpListener, state: Arc<Mutex<State>>, hanging: Arc<Not
                     .method_and_target()
                     .map(|(verb, target)| (verb.to_string(), target.to_string()))
                     .unwrap_or_default();
-                let read = head.into_read_bytes();
-                let authorized = bearer(&read).is_some_and(|token| {
-                    token == state.lock().unwrap_or_else(PoisonError::into_inner).token
-                });
+                let authorized = head
+                    .header("authorization")
+                    .and_then(|value| value.strip_prefix("Bearer "))
+                    .is_some_and(|token| token == locked(&state).token);
                 let reply = if !authorized {
                     None
                 } else if verb == "PATCH" {
-                    let body = read_body(&mut stream, read).await;
-                    Some(patch(
-                        &mut state.lock().unwrap_or_else(PoisonError::into_inner),
-                        &target,
-                        &body,
-                    ))
+                    let body = read_body(&head, &mut stream).await;
+                    let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    Some(patch(&mut locked(&state), &target, &body))
                 } else {
                     let replied = {
-                        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                        let mut state = locked(&state);
                         rest(&mut state, &target)
                     };
                     let hung = target.contains("/history/page")
-                        && state
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .history_pages
-                            == HistoryPages::Hung;
+                        && locked(&state).history_pages == HistoryPages::Hung;
                     if hung {
                         std::future::pending::<()>().await;
                     }
@@ -1218,7 +1213,7 @@ async fn serve(listener: TcpListener, state: Arc<Mutex<State>>, hanging: Arc<Not
                             .collect()
                     })
                     .unwrap_or_default();
-                let mut state = checking.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut state = locked(&checking);
                 let token = format!("{TOKEN_PREFIX}{}", state.token);
                 state.subprotocols.clone_from(&offered);
                 if !offered.iter().any(|item| item == SUBPROTOCOL) || !offered.contains(&token) {
@@ -1244,34 +1239,6 @@ async fn serve(listener: TcpListener, state: Arc<Mutex<State>>, hanging: Arc<Not
             connection(socket, state, hanging).await;
         });
     }
-}
-
-/// The JSON body after the head, `Content-Length` bytes of it.
-async fn read_body<S: AsyncRead + Unpin>(stream: &mut S, read: Vec<u8>) -> Value {
-    let Some(head_end) = read.windows(4).position(|window| window == b"\r\n\r\n") else {
-        return Value::Null;
-    };
-    let length = std::str::from_utf8(&read[..head_end])
-        .ok()
-        .and_then(|head| {
-            head.lines().find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.trim()
-                    .eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse::<usize>().ok())
-                    .flatten()
-            })
-        })
-        .unwrap_or(0);
-    let mut body = read[head_end + 4..].to_vec();
-    while body.len() < length {
-        let mut chunk = vec![0; length - body.len()];
-        match stream.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(count) => body.extend_from_slice(&chunk[..count]),
-        }
-    }
-    serde_json::from_slice(&body).unwrap_or(Value::Null)
 }
 
 /// `PROTOCOL.md` § `PATCH /v1/sessions/:id`: one field per call, 204 on success.
@@ -1304,22 +1271,6 @@ fn patch(state: &mut State, target: &str, body: &Value) -> Vec<u8> {
         *changed = tick;
     }
     http::response_head(204, "No Content", "application/json", 0, "no-store")
-}
-
-fn bearer(head: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(head).ok()?;
-    text.lines().find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.trim()
-            .eq_ignore_ascii_case("authorization")
-            .then(|| {
-                value
-                    .trim()
-                    .strip_prefix("Bearer ")
-                    .map(ToString::to_string)
-            })
-            .flatten()
-    })
 }
 
 /// hydra's `pageBefore`: the newest `turns` turns, each opening at its
@@ -1464,7 +1415,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
     let (mut sink, mut stream) = socket.split();
     let (out, mut out_rx) = mpsc::unbounded_channel::<Message>();
     let id = {
-        let mut held = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = locked(&state);
         let id = held.next_connection;
         held.next_connection += 1;
         held.connections.insert(
@@ -1490,7 +1441,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
         let hang = hanging.notified();
         tokio::pin!(hang);
         hang.as_mut().enable();
-        if state.lock().unwrap_or_else(PoisonError::into_inner).hung {
+        if locked(&state).hung {
             std::future::pending::<()>().await;
         }
         let message = tokio::select! {
@@ -1505,18 +1456,14 @@ async fn connection<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
         let Ok(request) = serde_json::from_str::<Value>(&text) else {
             continue;
         };
-        let mut held = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = locked(&state);
         if request.get("method").is_none() {
             held.answers.push(request);
             continue;
         }
         answer(&mut held, id, &out, &request);
     }
-    state
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .connections
-        .remove(&id);
+    locked(&state).connections.remove(&id);
     writer.abort();
 }
 
@@ -1872,7 +1819,7 @@ fn new_session(state: &mut State, connection: usize, params: &Value) -> Value {
             "sessionId": session_id,
             "agentId": params.pointer("/_meta/hydra-acp/agentId").cloned().unwrap_or(Value::Null),
             "cwd": cwd,
-            "title": "",
+            "title": params.pointer("/_meta/hydra-acp/title").and_then(Value::as_str).unwrap_or_default(),
             "status": "warm",
             "busy": false,
             "awaitingInput": false,

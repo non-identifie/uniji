@@ -1,7 +1,11 @@
 //! `uniji config`: the path, the key reference and the check of a real file.
 
+use std::path::{Path, PathBuf};
+
+use tempfile::TempDir;
 use uniji_cli::config;
 use uniji_config::BackendKind;
+use uniji_config::layers::Layered;
 
 const SERVED: &[BackendKind] = &[BackendKind::UNIJI, BackendKind::SSH];
 
@@ -9,6 +13,23 @@ fn printed(run: impl FnOnce(&mut Vec<u8>) -> anyhow::Result<()>) -> String {
     let mut out = Vec::new();
     run(&mut out).expect("prints");
     String::from_utf8(out).expect("utf-8")
+}
+
+fn file(source: &str) -> (TempDir, PathBuf) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, source).expect("writes");
+    (dir, path)
+}
+
+fn check(path: &Path, json: bool, out: &mut Vec<u8>) -> anyhow::Result<()> {
+    let instance = uniji_config::Instance::at(path.with_file_name("data"));
+    config::check(path, &instance, SERVED, json, out)
+}
+
+fn checked(source: &str) -> String {
+    let (_dir, path) = file(source);
+    printed(|out| check(&path, false, out))
 }
 
 #[test]
@@ -89,22 +110,7 @@ fn docs_name_every_key_with_its_meaning() {
 
 #[test]
 fn check_of_a_file_with_the_old_names_says_what_each_is_now() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("config.toml");
-    std::fs::write(
-        &path,
-        "[sessions]\nbackend = \"desk\"\n[adapters.claude]\ncommand = \"c\"\n",
-    )
-    .expect("writes");
-    let printed = printed(|out| {
-        config::check(
-            &path,
-            &uniji_config::Instance::at(path.with_file_name("data")),
-            SERVED,
-            false,
-            out,
-        )
-    });
+    let printed = checked("[sessions]\nbackend = \"desk\"\n[adapters.claude]\ncommand = \"c\"\n");
     assert!(
         printed.contains("agents: none, no agent is configured: `[adapters]` is now `[agents]`"),
         "{printed}"
@@ -123,15 +129,7 @@ fn check_of_a_file_with_the_old_names_says_what_each_is_now() {
 fn check_of_an_absent_file_says_no_adapter_is_configured() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("config.toml");
-    let printed = printed(|out| {
-        config::check(
-            &path,
-            &uniji_config::Instance::at(path.with_file_name("data")),
-            SERVED,
-            false,
-            out,
-        )
-    });
+    let printed = printed(|out| check(&path, false, out));
     assert!(
         printed.contains("absent, Uniji's defaults apply"),
         "{printed}"
@@ -150,23 +148,9 @@ fn check_prints_the_merged_result_of_a_file() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().join("work");
     std::fs::create_dir(&root).expect("root");
-    let path = dir.path().join("config.toml");
-    std::fs::write(
-        &path,
-        format!(
-            "[sessions]\nagent = \"mine\"\ndirectories = [\"/srv/notes\"]\n\n[files]\nroots = [{root:?}]\n\n[agents.mine]\ncommand = \"my-own-acp\"\n\n[agents.yours]\ncommand = \"your-acp\"\n\n[listener]\naddress = \"8420\"\n"
-        ),
-    )
-    .expect("writes");
-    let printed = printed(|out| {
-        config::check(
-            &path,
-            &uniji_config::Instance::at(path.with_file_name("data")),
-            SERVED,
-            false,
-            out,
-        )
-    });
+    let printed = checked(&format!(
+        "[sessions]\nagent = \"mine\"\ndirectories = [\"/srv/notes\"]\n\n[files]\nroots = [{root:?}]\n\n[agents.mine]\ncommand = \"my-own-acp\"\n\n[agents.yours]\ncommand = \"your-acp\"\n\n[listener]\naddress = \"8420\"\n"
+    ));
     assert!(printed.contains("(present)"), "{printed}");
     assert!(printed.contains("default agent: mine"), "{printed}");
     assert!(printed.contains("  mine: my-own-acp"), "{printed}");
@@ -193,15 +177,9 @@ fn check_refuses_what_the_daemon_refuses() {
     let refused = |source: &str| {
         std::fs::write(&path, source).expect("writes");
         let mut out = Vec::new();
-        config::check(
-            &path,
-            &uniji_config::Instance::at(path.with_file_name("data")),
-            SERVED,
-            false,
-            &mut out,
-        )
-        .expect_err("refused")
-        .to_string()
+        check(&path, false, &mut out)
+            .expect_err("refused")
+            .to_string()
     };
     assert!(refused("[sessions]\nagent = \"nowhere\"").contains("nowhere"));
     assert!(refused("[sessions]\nagent = 1").contains("not a valid Uniji configuration"));
@@ -214,23 +192,7 @@ fn check_refuses_what_the_daemon_refuses() {
 
 #[test]
 fn check_lists_the_keys_it_ignores() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("config.toml");
-    std::fs::write(
-        &path,
-        "default = \"a\"\n\n[agents.a]\ncommand = \"c\"\ninstall = \"x\"\n",
-    )
-    .expect("writes");
-    let mut out = Vec::new();
-    config::check(
-        &path,
-        &uniji_config::Instance::at(path.with_file_name("data")),
-        SERVED,
-        false,
-        &mut out,
-    )
-    .expect("accepted");
-    let printed = String::from_utf8(out).expect("utf8");
+    let printed = checked("default = \"a\"\n\n[agents.a]\ncommand = \"c\"\ninstall = \"x\"\n");
     assert!(
         printed.contains("ignored, unknown key: agents.a.install"),
         "{printed}"
@@ -241,21 +203,31 @@ fn check_lists_the_keys_it_ignores() {
     );
 }
 
-#[test]
-fn bare_config_prints_each_key_off_its_default_with_its_origin() {
-    let command_line = [
-        uniji_config::layers::Setting::parse("listener.address=0.0.0.0:8420").expect("a key"),
-        uniji_config::layers::Setting::parse("worktrees.exclude-from-backups=true").expect("a key"),
-    ];
-    let layered = uniji_config::layers::Layered::resolve(
-        "[agents.mine]\ncommand = \"my-acp\"\n\n[listener]\naddress = \"8420\"\n",
-        std::path::Path::new("/tmp/config.toml"),
+fn layered(source: &str, args: &[&str]) -> Layered {
+    let command_line: Vec<_> = args
+        .iter()
+        .map(|arg| uniji_config::layers::Setting::parse(arg).expect("a key"))
+        .collect();
+    Layered::resolve(
+        source,
+        Path::new("/tmp/config.toml"),
         uniji_config::layers::Layers {
             command_line: &command_line,
             ..Default::default()
         },
     )
-    .expect("resolves");
+    .expect("resolves")
+}
+
+#[test]
+fn bare_config_prints_each_key_off_its_default_with_its_origin() {
+    let layered = layered(
+        "[agents.mine]\ncommand = \"my-acp\"\n\n[listener]\naddress = \"8420\"\n",
+        &[
+            "listener.address=0.0.0.0:8420",
+            "worktrees.exclude-from-backups=true",
+        ],
+    );
     assert_eq!(
         printed(|out| config::show(&layered, false, out)),
         "agents.mine.command = \"my-acp\"  # file\n\
@@ -266,46 +238,23 @@ fn bare_config_prints_each_key_off_its_default_with_its_origin() {
 
 #[test]
 fn bare_config_over_no_file_says_every_key_is_at_its_default() {
-    let layered = uniji_config::layers::Layered::resolve(
-        "",
-        std::path::Path::new("/tmp/config.toml"),
-        uniji_config::layers::Layers::default(),
-    )
-    .expect("resolves");
+    let layered = layered("", &[]);
     assert_eq!(
         printed(|out| config::show(&layered, false, out)),
         "every key has its default value\n"
     );
 }
 
-fn layered_over(path: &std::path::Path, args: &[&str]) -> uniji_config::layers::Layered {
-    let command_line: Vec<_> = args
-        .iter()
-        .map(|arg| uniji_config::layers::Setting::parse(arg).expect("a key"))
-        .collect();
-    let source = std::fs::read_to_string(path).unwrap_or_default();
-    uniji_config::layers::Layered::resolve(
-        &source,
-        path,
-        uniji_config::layers::Layers {
-            command_line: &command_line,
-            ..Default::default()
-        },
-    )
-    .expect("resolves")
-}
-
 #[test]
 fn check_validates_the_file_with_config_applied_over_it() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("config.toml");
-    std::fs::write(&path, "[listener]\naddress = \"8420\"\n").expect("writes");
+    let source = "[listener]\naddress = \"8420\"\n";
+    let (_dir, path) = file(source);
     let instance = uniji_config::Instance::at(path.with_file_name("data"));
 
     let printed = printed(|out| {
         config::check_layered(
             &path,
-            &layered_over(&path, &["listener.address=0.0.0.0:9000"]),
+            &layered(source, &["listener.address=0.0.0.0:9000"]),
             &instance,
             SERVED,
             false,
@@ -333,30 +282,17 @@ fn check_validates_the_file_with_config_applied_over_it() {
 
 #[test]
 fn check_with_no_override_still_names_the_file() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("config.toml");
-    std::fs::write(&path, "[files]\nroots = [\"relative\"]\n").expect("writes");
-    let refused = config::check(
-        &path,
-        &uniji_config::Instance::at(path.with_file_name("data")),
-        SERVED,
-        false,
-        &mut Vec::new(),
-    )
-    .expect_err("refused")
-    .to_string();
+    let (_dir, path) = file("[files]\nroots = [\"relative\"]\n");
+    let refused = check(&path, false, &mut Vec::new())
+        .expect_err("refused")
+        .to_string();
     assert!(refused.contains(&path.display().to_string()), "{refused}");
     assert!(!refused.contains("--config"), "{refused}");
 }
 
 #[test]
 fn config_list_as_json_names_each_key_its_value_and_origin() {
-    let layered = uniji_config::layers::Layered::resolve(
-        "[agents.mine]\ncommand = \"my-acp\"\n",
-        std::path::Path::new("/tmp/config.toml"),
-        uniji_config::layers::Layers::default(),
-    )
-    .expect("resolves");
+    let layered = layered("[agents.mine]\ncommand = \"my-acp\"\n", &[]);
     let printed: serde_json::Value =
         serde_json::from_str(&printed(|out| config::show(&layered, true, out))).expect("json");
     assert_eq!(
@@ -368,18 +304,8 @@ fn config_list_as_json_names_each_key_its_value_and_origin() {
 }
 
 fn check_json(source: &str) -> (std::path::PathBuf, serde_json::Value) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("config.toml");
-    std::fs::write(&path, source).expect("writes");
-    let printed = printed(|out| {
-        config::check(
-            &path,
-            &uniji_config::Instance::at(path.with_file_name("data")),
-            SERVED,
-            true,
-            out,
-        )
-    });
+    let (_dir, path) = file(source);
+    let printed = printed(|out| check(&path, true, out));
     (path, serde_json::from_str(&printed).expect("json"))
 }
 
@@ -459,18 +385,7 @@ fn config_check_as_json_carries_every_key_the_file_accepts() {
 #[test]
 fn check_names_a_server_whose_kind_this_build_does_not_connect_to() {
     let source = "[servers.desk]\nkind = \"dashbord\"\naddress = \"desk\"\n[servers.box]\nkind = \"ssh\"\naddress = \"box\"\n";
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("config.toml");
-    std::fs::write(&path, source).expect("writes");
-    let printed = printed(|out| {
-        config::check(
-            &path,
-            &uniji_config::Instance::at(path.with_file_name("data")),
-            SERVED,
-            false,
-            out,
-        )
-    });
+    let printed = checked(source);
     assert!(
         printed.contains(
             "skipped, servers.desk: this uniji connects to uniji and ssh servers only, not dashbord"

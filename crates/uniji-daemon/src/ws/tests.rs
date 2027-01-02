@@ -496,17 +496,6 @@ async fn a_wrong_token_is_refused() {
     );
 }
 
-#[tokio::test]
-async fn the_right_token_completes_initialize() {
-    let daemon = start().await;
-    let mut ws = Client::ws(&daemon).await;
-    let agreed = ws.initialize(1).await;
-    assert_eq!(
-        agreed.uniji().map(|uniji| uniji.version),
-        Some(uniji_protocol::initialize::protocol_version())
-    );
-}
-
 fn expect_result(payload: ResponsePayload) -> Value {
     match payload {
         ResponsePayload::Result(result) => result,

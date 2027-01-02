@@ -1,39 +1,15 @@
 //! What the probes of a staged backend share, in this crate's tests and in a translator's own.
 
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use uniji_server::pipe::{Delivery, Pipe};
-
 use crate::daemon::Daemon;
-use crate::{Reading, Wire, write_jsonl};
+use crate::{Reading, write_jsonl};
 
 /// The recorded turn a backend's agent plays, among this crate's fixtures.
 pub const TAPE: &str = "upgrade-probe.tape.jsonl";
 /// The program that plays it as an ACP agent, looked up on `PATH`.
 pub const PLAYER: &str = "acp-cassette";
-
-/// A translator's in-process pipe, as a [`Wire`].
-#[derive(Debug)]
-pub struct PipeWire(pub Pipe);
-
-impl Wire for PipeWire {
-    fn send(&mut self, frame: String) -> impl Future<Output = anyhow::Result<()>> {
-        std::future::ready(
-            self.0
-                .send(frame)
-                .map_err(|_| anyhow::anyhow!("the pipe closed")),
-        )
-    }
-
-    async fn next(&mut self) -> Option<String> {
-        match self.0.next().await {
-            Delivery::Frame(frame) => Some(frame),
-            Delivery::Closed(_) => None,
-        }
-    }
-}
 
 /// The value of a variable a probe cannot run without.
 pub fn required(var: &str) -> String {
@@ -73,6 +49,20 @@ pub fn announce(daemon: &Daemon) {
 /// Writes the readings, then fails on any of `cases` that is not one that passed.
 pub fn settle(results: &str, readings: &[Reading], cases: &[&str]) {
     write_jsonl(Path::new(results), readings).expect("results written");
+    each_passed(readings, cases);
+}
+
+/// The readings of a probe whose backend was never reached.
+pub fn unreached(detail: String) -> Vec<Reading> {
+    vec![Reading {
+        case: "initialize",
+        ok: false,
+        detail,
+    }]
+}
+
+/// Fails on any of `cases` that is not one that passed.
+pub fn each_passed(readings: &[Reading], cases: &[&str]) {
     let failed: Vec<&&str> = cases
         .iter()
         .filter(|case| {

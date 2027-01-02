@@ -19,7 +19,7 @@ path = "src/lib.rs"
 
 [features]
 # Exposes `testing::FakeOpenCode`, a loopback `opencode serve`, to other crates' tests.
-testing = []
+testing = ["uniji-server/testing"]
 
 [[test]]
 name = "integration"
@@ -46,7 +46,6 @@ tracing = { workspace = true }
 data-encoding = { workspace = true }
 uniji-server = { workspace = true, features = ["testing"] }
 insta = { workspace = true }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["process", "test-util"] }
 
 [lints.rust]

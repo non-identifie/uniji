@@ -100,8 +100,9 @@ any other key of `_meta`:
 | `pendingArchive` | string | absent: none waits | `armed`, `checking` | The archive the running turn holds ([Pending archive](#pending-archive)) |
 | `unattended` | boolean | absent: `false` | | The session was started unattended ([Unattended](#unattended)) |
 | `parent` | string | absent: none | | The id of the session this one sits under ([Parent](#parent)) |
-| `origin` | `{sessionId, kind, messageId?, selection?}` | absent: made from nothing | `kind`: `started`, `forked`, `subagent`, `side_chat` | The session this one came from, and how ([Origin](#origin)) |
+| `origin` | `{sessionId, kind, messageId?, selection?, throughMessageId?}` | absent: made from nothing | `kind`: `started`, `forked`, `subagent`, `side_chat` | The session this one came from, and how ([Origin](#origin)) |
 | `subagent` | boolean | absent: `false` | | The session is an agent's own sub-agent ([Sub-agent](#sub-agent)) |
+| `sideChat` | `{detachable}` | absent: not a tied side chat | `detachable`: boolean | The session is a side chat still tied to its parent ([Side chat](#side-chat)) |
 
 Every timestamp Uniji defines is Unix epoch milliseconds. `updatedAt` is ACP's,
 and carries ACP's format.
@@ -198,11 +199,12 @@ served.
 | `steer` | [A `session/prompt` delivered as a steer](./steering.md). Uniji's own |
 | `rewind` | [`_sh.uniji/session/rewind`](./rewind.md) in each mode its `modes` lists. Uniji's own |
 | `fork` | [`session/fork`](./fork.md), carrying a kind its `history` lists, and a [side chat](./fork.md#side-chats) where its `sideChat` is `true`. ACP's draft method, extended |
+| `explain` | [`_sh.uniji/session/explain`](./tool-calls.md#explaining-a-command). Uniji's own |
 
-- Every member MUST be absent while the session is unbound, so `{}` for every
+- Every member but `explain` MUST be absent while the session is unbound, so none of them is on an
   `_sh.uniji/asleep` or `_sh.uniji/lost` session, since what the next bind serves
-  may differ.
-- A client MUST offer the stop, steer, rewind and fork actions on these members and
+  may differ. `explain` asks nothing of the session's own agent, and stays.
+- A client MUST offer the stop, steer, rewind, fork and explain actions on these members and
   nothing else, and MUST ignore a member it does not recognise.
 - A change to any member publishes `_sh.uniji/session/changed`.
 
@@ -380,14 +382,16 @@ once, at the start, and the server keeps it for as long as it keeps the session.
 
 ### Parent
 
-`parent` is the id of the session this one sits under, on the same server. A
-new session starts under its [origin](#origin), a fork included: the server sets
-`parent` when it creates the session. On a server that lists `sh.uniji/parent` in
+`parent` is the id of the session this one sits under, one the same server lists: a
+server that relays others lists theirs, so its own session MAY sit under a relayed one
+([session-setup.md](./session-setup.md#moving-a-session)). A new session starts under
+its [origin](#origin), a fork included: the server sets `parent` when it creates the session. On a server that lists `sh.uniji/parent` in
 `capabilities.session._meta`, `_sh.uniji/session/set_parent` moves it under another
 session or to the top level ([session-setup.md](./session-setup.md#moving-a-session)).
 
 - **It is information for a reader**, never a gate: it changes nothing either
-  session may do. A client MAY draw a session under its parent.
+  session may do, unless the row is a [tied side chat](#side-chat)'s. A client MAY draw a
+  session under its parent.
 - **A session outlives its parent.** A session whose parent is not in the list
   is drawn as a row of its own.
 - A server with nothing to say omits it, and its sessions are drawn flat.
@@ -413,11 +417,34 @@ session or to the top level ([session-setup.md](./session-setup.md#moving-a-sess
 - A side chat's origin also holds the `messageId` and the `selection` it was asked
   about, as the request named them, each absent when it named none. No other kind
   carries either.
+- A fork's origin also holds `throughMessageId`: the `messageId` of the last message, a
+  person's or the agent's, its transcript inherited from its source. It is where the two
+  part, so a client MAY mark it there. A server omits it where the fork inherited no
+  message, or where it does not know the point, and one that learns the point later MAY
+  add it then. No other kind carries it.
+- A rewind MAY take the message `throughMessageId` names out of the fork's transcript, and
+  leaves the origin as it is. A client that does not find the message marks nothing.
 - **It outlives the session it names.** The `sessionId` MAY name a session no
   longer listed.
 - A server omits it on a session made from nothing, and on one whose source it
   does not know, which MAY still have a `parent`.
 - A client MUST tolerate a `kind` it does not know, and reads it as no origin.
+
+### Side chat
+
+`sideChat` marks a [side chat](./fork.md#side-chats) still tied to its `parent`. It is present
+from the side chat's start until a person detaches it, and `origin.kind` stays `side_chat`
+after.
+
+- **It follows its parent**: it is archived, restored and deleted with it
+  ([session-setup.md](./session-setup.md#what-follows-the-parent)).
+- **It is not moved.** A server MUST refuse `_sh.uniji/session/set_parent` on it, and a client
+  MUST NOT offer the move.
+- **`detachable`** says `_sh.uniji/session/detach` ends the tie
+  ([session-setup.md](./session-setup.md#detaching-a-side-chat)). A client offers it only where
+  it is `true`.
+- A server that ties no side chat to its parent omits it, and a client reads its side chats as
+  sessions like any other.
 
 ### Sub-agent
 
@@ -721,11 +748,10 @@ session's `state`, `title`, `lastError`, `archivedAt`, `mark`,
 - the agent starts or ends a turn of its own;
 - `session/close` releases a bound session;
 - `session/archive` files a session, bound or not;
-- `session/resume`, `session/unarchive` or a prompt brings an archived session
-  back;
+- `session/unarchive` or a prompt brings an archived session back;
 - the connection to the session's agent ends;
 - `session/set_title`, or the adoption of a title the agent volunteered;
-- `_sh.uniji/session/set_mark`, `_sh.uniji/session/set_parent` or
+- `_sh.uniji/session/set_mark`, `_sh.uniji/session/set_parent`, `_sh.uniji/session/detach` or
   `_sh.uniji/session/mark_read` changes the row.
 
 A server MAY publish a row identical to the last one it published.

@@ -10,12 +10,13 @@ use uniji_protocol::entry::EntryBody;
 use uniji_protocol::envelope::{RpcError, error_code};
 use uniji_protocol::file::FetchFileRequest;
 use uniji_protocol::prompt::{BlobResourceContents, file_path, media_id};
-use uniji_server::backend::Reply;
+use uniji_server::backend::{Reply, encoded};
 use uniji_server::file_links::{self, FileLookup, Found, host_media_name, sniff};
+use uniji_server::percent::encode;
 use uniji_server::transcript::Sink;
 use uniji_server::upload::{MAX_UPLOAD, mime_for};
 
-use super::{Hub, gateway_failure, locked, query_escaped};
+use super::{Hub, gateway_failure, locked};
 use crate::bots;
 use crate::login::RouteAnswer;
 use crate::media;
@@ -48,12 +49,8 @@ impl TextFile {
     }
 }
 
-fn to_value(listing: DirectoryListing) -> Reply {
-    serde_json::to_value(listing).map_err(|error| RpcError::internal_error(error.to_string()))
-}
-
 fn with_path(route: &str, path: &Path) -> String {
-    format!("{route}?path={}", query_escaped(&path.to_string_lossy()))
+    format!("{route}?path={}", encode(&path.to_string_lossy()))
 }
 
 impl Hub {
@@ -101,11 +98,11 @@ impl Hub {
             return match self.root() {
                 Some(root) => match self.list_inside(&root).await {
                     Err(error) if error.code == error_code::PATH_NOT_BROWSABLE => {
-                        to_value(DirectoryListing::default())
+                        encoded(&DirectoryListing::default())
                     }
                     listed => listed,
                 },
-                None => to_value(DirectoryListing::default()),
+                None => encoded(&DirectoryListing::default()),
             };
         };
         self.list_inside(&asked).await
@@ -148,16 +145,12 @@ impl Hub {
                 .buffered(GIT_ROOT_READS)
                 .collect::<Vec<_>>()
         );
-        entries.sort_by(|a, b| {
-            b.browsable
-                .cmp(&a.browsable)
-                .then_with(|| a.name.cmp(&b.name))
-        });
+        uniji_server::directory::sort(&mut entries);
         let parent = directory
             .parent()
             .filter(|parent| self.inside(parent))
             .map(Path::to_path_buf);
-        to_value(DirectoryListing {
+        encoded(&DirectoryListing {
             path: Some(directory),
             parent,
             entries,
@@ -277,7 +270,7 @@ impl Hub {
         let not_found = || RpcError::resource_not_found(uri);
         let mut route = with_path("/api/fs/read-data-url", path);
         if let Some(profile) = profile {
-            route = format!("{route}&profile={}", query_escaped(profile));
+            route = format!("{route}&profile={}", encode(profile));
         }
         match self.signed_in(Method::GET, &route, None).await? {
             RouteAnswer::Done(body) => body["dataUrl"]
@@ -329,8 +322,7 @@ impl Hub {
             .as_str()
             .and_then(bots::data_url)
             .ok_or_else(|| RpcError::invalid_params(format!("{profile} has no avatar")))?;
-        serde_json::to_value(BlobResourceContents::new(blob, &params.uri).mime_type(mime))
-            .map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&BlobResourceContents::new(blob, &params.uri).mime_type(mime))
     }
 
     /// The protocol specification's *Files* page, § Reading a file in a browsable root
@@ -367,17 +359,11 @@ impl Hub {
         if !sniff::is_served_by_path(&mime_type) {
             return Err(not_found());
         }
-        let links = match (params.preview, std::str::from_utf8(&bytes)) {
-            (None, Ok(text)) if mime_type == "text/markdown" => {
-                let mut lookup = Lookup {
-                    hub: self,
-                    cwd: file.path.parent().map(Path::to_path_buf),
-                };
-                file_links::markdown_file_links(text, &mut lookup, file_links::DEADLINE).await
-            }
-            _ => Vec::new(),
+        let mut lookup = Lookup {
+            hub: self,
+            cwd: file.path.parent().map(Path::to_path_buf),
         };
-        uniji_server::fetch::linked(uri, bytes, mime_type, params.preview, &links).await
+        uniji_server::fetch::text(uri, bytes, mime_type, params.preview, &mut lookup).await
     }
 
     /// The bytes of a file one of the session's replies handed over, inside the root or not.

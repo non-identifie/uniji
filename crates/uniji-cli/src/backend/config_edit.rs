@@ -2,12 +2,12 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
-use toml_edit::{DocumentMut, Item, TableLike, value};
+use anyhow::Result;
+use toml_edit::{Item, TableLike, value};
 
-use uniji_config::{BackendKind, UserConfig};
+use uniji_config::BackendKind;
 
-use crate::adapter::config_edit::table_at;
+use crate::adapter::config_edit::{checked, document, table_at};
 
 pub(crate) struct NewBackend<'a> {
     pub(crate) id: &'a str,
@@ -23,18 +23,6 @@ pub(crate) struct Removed {
     pub(crate) table: bool,
     /// `sessions.server` named it, and goes with it.
     pub(crate) default: bool,
-}
-
-fn document(source: &str, path: &Path) -> Result<DocumentMut> {
-    source
-        .parse()
-        .with_context(|| format!("{} is not valid TOML", path.display()))
-}
-
-fn checked(written: String, path: &Path) -> Result<String> {
-    UserConfig::parse(&written, path)
-        .context("the file would be refused after the change, so nothing was written")?;
-    Ok(written)
 }
 
 /// Adds the table; the caller has already checked the file declares none under this id.
@@ -122,6 +110,8 @@ pub(crate) fn remove_backend(source: &str, id: &str, path: &Path) -> Result<(Str
 
 #[cfg(test)]
 mod tests {
+    use uniji_config::UserConfig;
+
     use super::*;
 
     fn path() -> &'static Path {

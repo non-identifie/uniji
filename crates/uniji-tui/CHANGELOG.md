@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A question's answer the form does not take is held with the reason: out of its bounds, too long or
+  short, of the wrong format, or too few or too many choices. `nan` is no number.
 - A turn a restart cut off reads `cancelled`; the `interrupted` stop line is gone.
 - `run`: takes the terminal, reaches the instance's own daemon over its Unix
   socket link and draws the shell until the person leaves. The terminal is given
@@ -114,6 +116,9 @@
 - **Changed**: `Capabilities` gains `clipboard`, read from the device
   attributes, and `hyperlinks`, read from two cursor position reports either
   side of an OSC 8 link. The terminal report says both.
+- References: a prompt's or a reply's external link is drawn by its label, an OSC 8 link to
+  its address, or the label then the address where the terminal takes none.
+  `Shell::hyperlinking` says which, so a scroll counts the lines a frame draws.
 - Permissions and questions: the open session's pending asks dock as a card over
   the composer, oldest first. Tab and Shift-Tab choose one of its items and Enter
   picks it, so the draft keeps the keyboard. A permission is answered with the
@@ -126,7 +131,8 @@
   is lost, the local daemon included, and starts a local daemon only in place of
   one it started. The list's header reads `Reconnecting to desk…` in the
   secondary role, and a refused link keeps its failure line. No backend is asked
-  to shut down. `sessions::Down` gains `reconnecting`.
+  to shut down. `sessions::Down` is gone, and `Reading::down` holds
+  `uniji_client::merge::Missing` (**breaking**).
 - Cancel, steer and queue: a send while a turn runs is steered into it where the
   session serves steering, and queued behind it otherwise, one queued prompt
   drawn over the draft and sent once the turn ends. A reply under a question is
@@ -179,3 +185,7 @@
 - A read-only mode, model or level is named and not offered.
 - `Shell::steered` takes what refused a steer, as `NotSteered` (**breaking**). A steer pending
   when its turn is cancelled is the server's to run, and no longer comes back into the draft.
+- A secret answer to a question is hidden: drawn as `*` while typed, `Answered, and hidden` once
+  taken, and never sent as a prompt or handed to an editor. The draft waits aside meanwhile.
+- A question that leaves while its secret is typed holds the session's composer until Esc, so the
+  secret's last keys no longer land in the draft.

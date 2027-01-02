@@ -105,6 +105,7 @@ const KEYS: &[&str] = &[
     "turn.rewind",
     "turn.fork",
     "turn.sideChat",
+    "turn.explain",
     "session.options",
     "session.follow",
     "session.delete",
@@ -115,6 +116,8 @@ const KEYS: &[&str] = &[
     "session.setParent",
     "session.dismissAttention",
     "session.disarmArchive",
+    "session.diff",
+    "session.references",
     "session.startKey",
     "session.generateTitle",
     "session.page",
@@ -143,8 +146,11 @@ pub(crate) const UNADVERTISED: &[&str] = &[
     "session.background",
     "session.unread",
     "session.origin",
+    "session.forkPoint",
     "session.subagent",
+    "session.sideChat",
     "fileLinks",
+    "externalLinks",
     "directories.isRepoRoot",
 ];
 
@@ -318,6 +324,8 @@ async fn advertised<A: Advertises>(translator: &A) -> Result<BTreeSet<String>, S
         ("setParent", session.set_parent()),
         ("dismissAttention", session.attention()),
         ("disarmArchive", session.pending_archive()),
+        ("diff", session.diff()),
+        ("references", session.references()),
         ("startKey", session.start_key()),
         ("generateTitle", session.generate_title()),
         ("page", session.page()),
@@ -364,6 +372,7 @@ async fn advertised<A: Advertises>(translator: &A) -> Result<BTreeSet<String>, S
         read("turn.fork", turn.fork.is_some());
         let side_chats = turn.fork.as_ref().is_some_and(|fork| fork.side_chat);
         read("turn.sideChat", side_chats);
+        read("turn.explain", turn.explain.is_some());
         if session.status().is_bound() {
             for (key, granted) in prompt_rows(&session.uniji.prompt_capabilities) {
                 read(key, granted);

@@ -7,8 +7,8 @@ import { type Exec, ROOT, cell, compare, required, stageFresh, tail } from "./re
 
 const REPO = "stablyai/orca";
 const CRATE = join(ROOT, "crates/uniji-orca/src");
-/** Neither the fake host nor the live tests are what the translator sends. */
-const NOT_SENT = ["testing.rs", "live.rs"];
+/** The fake host names methods the translator may not send. */
+const FAKE_HOST = "testing.rs";
 const PROTOCOL_FILE = "src/shared/remote-runtime/protocol/protocol-version.ts";
 const CATALOG_DIR = "src/shared/rpc-contract";
 const CATALOG = `${CATALOG_DIR}/rpc-params-catalog.generated.ts`;
@@ -79,7 +79,7 @@ export function readTranslator(sources: Record<string, string>): Translator {
   const capabilities = [...(required[1] ?? "").matchAll(/\(\s*"([^"]+)",/g)].map((found) => found[1] as string);
   const methods = new Set<string>();
   for (const [file, text] of Object.entries(sources)) {
-    if (NOT_SENT.includes(file)) continue;
+    if (file === FAKE_HOST) continue;
     for (const found of text.matchAll(/"(agentSession[A-Za-z]*\.[A-Za-z]+)"/g)) methods.add(found[1] as string);
   }
   return {

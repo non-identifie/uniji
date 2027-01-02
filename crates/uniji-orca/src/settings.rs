@@ -9,11 +9,11 @@ use uniji_protocol::session_options::{
     SessionOptionsRequest, SessionOptionsResponse, SetSessionConfigOptionRequest,
     SetSessionConfigOptionResponse,
 };
-use uniji_server::backend::Reply;
+use uniji_server::backend::{Reply, encoded};
 use uniji_server::model_config::present;
 
 use crate::follow::{self, Live};
-use crate::hub::{Hub, encoded, failure};
+use crate::hub::{Hub, failure};
 use crate::list::publish;
 use crate::options::{self, EFFORT, FAST_MODE, KEYS, UNSET_EFFORT};
 use crate::write;
@@ -60,13 +60,7 @@ impl Hub {
             }
         }
         let options = options::read(&answered);
-        if transcript.config_options != options {
-            transcript.config_options.clone_from(&options);
-            let _ = self.events.send((
-                uniji_server::transcript::config_changed(live.id.clone(), &options),
-                None,
-            ));
-        }
+        transcript.offer(&live.id, options.clone(), &self.events);
         drop(transcript);
         follow::measure(&self.events, live).await;
         options
@@ -163,10 +157,7 @@ impl Hub {
                     .available_commands(commands),
             );
         }
-        let agent = match params.uniji().adapter {
-            Some(agent) => agent,
-            None => self.default_agent().await,
-        };
+        let agent = self.agent_to_start(params.uniji().adapter).await?;
         let mut asked = json!({"agent": agent});
         if let Some(cwd) = &params.cwd {
             uniji_server::check_cwd(cwd)?;

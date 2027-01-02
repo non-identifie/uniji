@@ -1,7 +1,7 @@
 //! Ending a paired device's connections once it is revoked.
 //!
 //! `uniji device revoke` edits the store from another process, so the listener
-//! learns of it by watching the file, and [`crate::ipc::serve_connection_until`]
+//! learns of it by watching the file, and [`crate::hub::serve_connection`]
 //! cuts the connection off.
 
 use std::collections::HashSet;

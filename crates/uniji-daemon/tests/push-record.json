@@ -2,10 +2,11 @@
   "uaPrivate": "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio",
   "auth": "FxcXFxcXFxcXFxcXFxcXFw",
   "p256dh": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4",
-  "ciphertext": "ZK0jWk8oDpn9as7NzBwTRAAAEABBBIQ9iqqaQqr7gUuwciyKkqXkCHHUKYEQGmIEL9U_OsyegUj_XWRxmzyfwwi9nnT-TRfcvw32sO3gWJ3v8YtUlQMh_xLy6y3glRIUpgJYhrDvtpjBW1oKBZ59QM38ZiJO_lSMuXCrOUqX0du-u8rAErQG3wZkP2FramMyCwm4QZRGoo0_C_H0yUVzOKx4M8Quui-JzH8isd8Eevtx1Q",
+  "ciphertext": "7cpHWWZ69Duhkcpk4qS3RwAAEABBBIpYCpzBsBX3GGWZ7EHR8uu45ZPfVC1byzgVwcmnAWbQ7lQBBhVmhyIYRlbnnZHxqw__b2x1nhFY-5k7ng5wV_RJmV1NPEnGK_p8fdDC4Ex4ERFwWqd7JBjn3dVWOV_nqeJ3UR-fUCmHQunlofTMz_j_f0uJgRrRVEwU2oXT8hHCIsWdvtzDHpCUtixU_g3689YPey63JUcGa45hRaf-2jwiNP6QEr0QPwon8QzKaXZxd1jHkK89Mwx-6IxCBYOWKw",
   "plaintext": {
     "sessionId": "stub:1:acp-1",
-    "title": "Session 1",
-    "body": "Write src/main.rs"
+    "title": "the session text that must stay home",
+    "body": "Write src/main.rs",
+    "ask": {}
   }
 }

@@ -18,6 +18,7 @@ mod list;
 mod new_session;
 mod reading;
 mod reconnect;
+mod references;
 mod refused;
 mod row_actions;
 mod shell;

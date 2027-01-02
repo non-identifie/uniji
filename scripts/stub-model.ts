@@ -2,20 +2,23 @@
 
 import type { Adapter } from "./adapter-check.ts";
 
-export const STEPS = ["tool", "permission", "background", "stop", "subagent", "after"] as const;
+export const STEPS = ["tool", "permission", "background", "stop", "subagent", "question", "after"] as const;
 export type Step = (typeof STEPS)[number];
 
 const MARK = "probe:";
 /** The text a prompt carries to name the step the model plays. */
 export const promptFor = (step: Step) => `${MARK}${step} Follow the script.`;
 export const CHILD_PROMPT = `${MARK}child Reply ready.`;
+/** Picked in the form, so the request that carries the answer to the model is a step of its own. */
+export const ANSWER = `${MARK}answered`;
 export const PROBE_FILE = "probe-permission.txt";
 
 export type Seen = { step: string | undefined; steps: string[]; answered: boolean; hasTools?: boolean };
 type Call = { name: string; namespace?: string; input: Record<string, unknown> };
 export type Reply = { text: string } | { call: Call };
 
-const CALLS: Record<Adapter, Record<"tool" | "permission" | "background" | "stop" | "subagent", Call>> = {
+type CalledStep = Exclude<Step, "after" | "question">;
+const CALLS: Record<Adapter, Record<CalledStep, Call> & { question?: Call }> = {
   "claude-agent-acp": {
     tool: { name: "Bash", input: { command: "echo probe-tool", description: "Echo" } },
     permission: { name: "Write", input: { file_path: `${PROBE_FILE}`, content: "probe\n" } },
@@ -32,6 +35,7 @@ const CALLS: Record<Adapter, Record<"tool" | "permission" | "background" | "stop
     background: { name: "exec_command", input: { cmd: "sleep 8; echo probe-background", yield_time_ms: 250 } },
     stop: { name: "exec_command", input: { cmd: "sleep 300; echo probe-stop", yield_time_ms: 250 } },
     subagent: { name: "spawn_agent", namespace: "multi_agent_v1", input: { message: CHILD_PROMPT } },
+    question: { name: "request_user_input_async", input: { questions: [{ title: "Which environment?", options: [ANSWER, "Neither"] }] } },
   },
 };
 

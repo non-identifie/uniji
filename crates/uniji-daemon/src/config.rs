@@ -13,20 +13,18 @@
 //! session created the SDK's way has already lost them by the time the daemon can
 //! look.
 //!
-//! `NewSessionAsDeclared` is the way through: it flattens ACP's own
-//! [`NewSessionRequest`], so the bytes on the wire are exactly the request the
-//! SDK would have sent, and pairs it with a response type of its own. The
-//! request shape stays ACP's; only the decoding of the reply becomes the daemon's.
+//! `ask_reading` is the way through: it sends ACP's own request, so the bytes on
+//! the wire are exactly the ones the SDK would have sent, and reads the reply as
+//! a type of the daemon's. The request shape stays ACP's; only the decoding of
+//! the reply becomes the daemon's.
 //!
 //! The declaration itself is read by [`uniji_server::config`], which a
 //! translator shares; `DeclaredSession` holds it raw for that reading.
 
 use agent_client_protocol::v1::schema as v1;
-use agent_client_protocol::v1::schema::{
-    ForkSessionRequest, LoadSessionRequest, NewSessionRequest, ResumeSessionRequest,
-    SessionModeState, SessionOptionsRequest,
-};
-use agent_client_protocol::{JsonRpcRequest, JsonRpcResponse};
+use agent_client_protocol::v1::schema::SessionModeState;
+use agent_client_protocol::{Agent, ConnectionTo, JsonRpcRequest, JsonRpcResponse};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -38,6 +36,7 @@ use uniji_protocol::session_options::{
 pub use uniji_server::config::MODE_CONFIG_ID;
 pub(crate) use uniji_server::config::options_from_json;
 use uniji_server::config::{Declaration, merge_keeping_unknown_shapes};
+use uniji_server::sync::locked;
 
 /// Each option as the agent sent it, or `None` when one does not read.
 pub(crate) fn decode_as_sent(values: &[Value]) -> Option<Vec<SessionConfigOption>> {
@@ -47,62 +46,18 @@ pub(crate) fn decode_as_sent(values: &[Value]) -> Option<Vec<SessionConfigOption
         .collect()
 }
 
-use crate::client_setup::Handed;
 use crate::pre_acp;
 use crate::stored::{Acp, StoredConfig};
 
-/// The daemon's `session/new`.
-///
-/// Flattens ACP's [`NewSessionRequest`] so the request is byte-identical to the
-/// one the SDK sends — the daemon is not redefining `session/new`, only declining to
-/// let the SDK decode the reply. The `InitializeProxyRequest` in ACP's own
-/// proxy protocol is built the same way, for the same reason.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
-#[request(method = "session/new", response = DeclaredSession)]
-pub(crate) struct NewSessionAsDeclared {
-    #[serde(flatten)]
-    pub(crate) inner: NewSessionRequest,
-}
-
-impl NewSessionAsDeclared {
-    #[must_use]
-    pub(crate) fn new(cwd: &std::path::Path, handed: Handed) -> Self {
-        Self {
-            inner: NewSessionRequest::new(cwd)
-                .mcp_servers(handed.servers)
-                .additional_directories(handed.roots),
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn starting_with(mut self, initial: Vec<v1::InitialSessionConfigOption>) -> Self {
-        self.inner = self.inner.config_options(initial);
-        self
-    }
-
-    #[must_use]
-    pub(crate) fn instructed(mut self, system_prompt: Option<v1::SystemPrompt>) -> Self {
-        self.inner.system_prompt = system_prompt;
-        self
-    }
-}
-
-/// The daemon's `session/options`, for [`NewSessionAsDeclared`]'s reason: the reply
-/// is read per option, so a shape ACP's v1 decoder cannot model survives.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
-#[request(method = "session/options", response = DeclaredOptions)]
-pub(crate) struct SessionOptionsAsDeclared {
-    #[serde(flatten)]
-    pub(crate) inner: SessionOptionsRequest,
-}
-
-impl SessionOptionsAsDeclared {
-    #[must_use]
-    pub(crate) fn new(cwd: &std::path::Path, roots: Vec<std::path::PathBuf>) -> Self {
-        Self {
-            inner: SessionOptionsRequest::new(cwd).additional_directories(roots),
-        }
-    }
+/// Sends one of ACP's requests and reads the reply as `R`, since ACP's v1 reply
+/// types drop the option shapes they cannot model.
+pub(crate) async fn ask_reading<R: DeserializeOwned>(
+    cx: &ConnectionTo<Agent>,
+    request: impl JsonRpcRequest,
+) -> Result<R, agent_client_protocol::Error> {
+    let request = request.to_untyped_message()?;
+    let reply = cx.send_request(request).block_task().await?;
+    agent_client_protocol::util::json_cast(reply)
 }
 
 /// `session/options`' reply: what a session in that directory would start with.
@@ -162,32 +117,6 @@ pub(crate) fn initial_options(
     initial
 }
 
-/// The daemon's `session/fork`, for [`NewSessionAsDeclared`]'s reason: the fork's
-/// reply declares its options as `session/new`'s does.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
-#[request(method = "session/fork", response = DeclaredSession)]
-pub(crate) struct ForkSessionAsDeclared {
-    #[serde(flatten)]
-    pub(crate) inner: ForkSessionRequest,
-}
-
-impl ForkSessionAsDeclared {
-    #[must_use]
-    pub(crate) fn new(acp_session_id: String, cwd: &std::path::Path, handed: Handed) -> Self {
-        Self {
-            inner: ForkSessionRequest::new(acp_session_id, cwd)
-                .mcp_servers(handed.servers)
-                .additional_directories(handed.roots),
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn instructed(mut self, system_prompt: Option<v1::SystemPrompt>) -> Self {
-        self.inner.system_prompt = system_prompt;
-        self
-    }
-}
-
 /// `session/new`'s reply, decoded into Uniji's vocabulary.
 ///
 /// Every field but the id is optional and lenient: an adapter that declares
@@ -203,59 +132,6 @@ pub(crate) struct DeclaredSession {
     /// Raw, and read per option by [`options_from_json`].
     #[serde(default)]
     pub(crate) config_options: Option<Vec<Value>>,
-}
-
-/// The daemon's `session/load`, for [`NewSessionAsDeclared`]'s reason: the reply
-/// carries the loaded session's declaration, and the SDK's typed reply would
-/// drop the option shapes ACP v1 cannot model.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
-#[request(method = "session/load", response = DeclaredLoad)]
-pub(crate) struct LoadSessionAsDeclared {
-    #[serde(flatten)]
-    pub(crate) inner: LoadSessionRequest,
-}
-
-impl LoadSessionAsDeclared {
-    #[must_use]
-    pub(crate) fn new(acp_session_id: String, cwd: std::path::PathBuf, handed: Handed) -> Self {
-        Self {
-            inner: LoadSessionRequest::new(acp_session_id, cwd)
-                .mcp_servers(handed.servers)
-                .additional_directories(handed.roots),
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn instructed(mut self, system_prompt: Option<v1::SystemPrompt>) -> Self {
-        self.inner.system_prompt = system_prompt;
-        self
-    }
-}
-
-/// The daemon's `session/resume`: `session/load` without the replay, so its reply is
-/// the same [`DeclaredLoad`].
-#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
-#[request(method = "session/resume", response = DeclaredLoad)]
-pub(crate) struct ResumeSessionAsDeclared {
-    #[serde(flatten)]
-    pub(crate) inner: ResumeSessionRequest,
-}
-
-impl ResumeSessionAsDeclared {
-    #[must_use]
-    pub(crate) fn new(acp_session_id: String, cwd: std::path::PathBuf, handed: Handed) -> Self {
-        Self {
-            inner: ResumeSessionRequest::new(acp_session_id, cwd)
-                .mcp_servers(handed.servers)
-                .additional_directories(handed.roots),
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn instructed(mut self, system_prompt: Option<v1::SystemPrompt>) -> Self {
-        self.inner.system_prompt = system_prompt;
-        self
-    }
 }
 
 /// `session/load`'s reply, and `session/resume`'s.
@@ -481,9 +357,7 @@ fn shared(options: Vec<SessionConfigOption>) -> Arc<Vec<SessionConfigOption>> {
     let Ok(key) = serde_json::to_string(&options) else {
         return Arc::new(options);
     };
-    SETS.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .share(key, options)
+    locked(&SETS).share(key, options)
 }
 
 #[derive(Default)]

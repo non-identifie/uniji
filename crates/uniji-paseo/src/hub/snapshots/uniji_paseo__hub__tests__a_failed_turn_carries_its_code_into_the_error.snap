@@ -1,5 +1,5 @@
 ---
-source: crates/uniji-paseo/src/hub.rs
+source: crates/uniji-paseo/src/hub/tests.rs
 ---
 {
   "sessionUpdate": "_sh.uniji/error",

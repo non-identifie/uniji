@@ -56,6 +56,7 @@ pub mod daemon;
 pub mod hub;
 pub mod link;
 pub mod merge;
+mod panicked;
 pub mod questions;
 mod stamp;
 pub mod transcript;
@@ -82,7 +83,8 @@ use uniji_protocol::request::ClientRequest;
 /// A backend turned this client away for a reason dialling again only repeats:
 /// a refused device token, one `ws://` would carry in cleartext, a kind this build
 /// leaves out, or a local daemon that advertises no agents.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
 pub struct Refused(pub String);
 
 impl Refused {
@@ -97,14 +99,6 @@ impl Refused {
         })
     }
 }
-
-impl std::fmt::Display for Refused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Refused {}
 
 /// A backend found by looking it up on this machine is not there. Its link is down, as after a
 /// [`Refused`] dial, and a later dial looks again.
@@ -134,37 +128,19 @@ impl std::error::Error for Away {}
 
 /// The server answered `initialize` with an error. Unlike [`Refused`], a later
 /// dial may be taken.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("daemon refused the handshake: {0}")]
 #[allow(clippy::exhaustive_structs)]
 pub struct InitializeRefused(pub String);
 
-impl std::fmt::Display for InitializeRefused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "daemon refused the handshake: {}", self.0)
-    }
-}
-
-impl std::error::Error for InitializeRefused {}
-
 /// A link that stayed open for [`HANDSHAKE_TIMEOUT`] with no answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the daemon did not answer `initialize` within {}s", HANDSHAKE_TIMEOUT.as_secs())]
 #[allow(clippy::exhaustive_structs)]
 pub struct Unanswered {
     /// The last line the program carrying the link printed, if any.
     pub last_said: Option<String>,
 }
-
-impl std::fmt::Display for Unanswered {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "the daemon did not answer `initialize` within {}s",
-            HANDSHAKE_TIMEOUT.as_secs()
-        )
-    }
-}
-
-impl std::error::Error for Unanswered {}
 
 /// Writes Uniji protocol requests onto a daemon connection, minting their ids.
 #[derive(Debug)]

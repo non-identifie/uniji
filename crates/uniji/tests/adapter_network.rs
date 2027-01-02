@@ -6,12 +6,13 @@
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use uniji_config::Instance;
-use uniji_protocol::initialize::Implementation;
+
+use crate::support::{self, Stopped, answering, configure};
 
 const REGISTRY: &str = "cdn.agentclientprotocol.com:443";
 const NPM: &str = "registry.npmjs.org:443";
@@ -61,16 +62,13 @@ impl Home {
         let npx = dir.path().join("npx");
         std::fs::write(&npx, "#!/bin/sh\nexit 1\n").expect("writes");
         std::fs::set_permissions(&npx, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        let config = dir.path().join("config/uniji/config.toml");
-        std::fs::create_dir_all(config.parent().expect("parent")).expect("dir");
-        std::fs::write(
-            &config,
-            format!(
+        configure(
+            dir.path(),
+            &format!(
                 "[agents.stub]\ncommand = \"{} -y stub-acp@1.0.0\"\n",
                 npx.display()
             ),
-        )
-        .expect("writes");
+        );
         Self {
             dir,
             proxy: Proxy::start(),
@@ -82,14 +80,10 @@ impl Home {
     }
 
     fn uniji(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_uniji"));
+        let mut command = support::uniji(self.path());
         command
             .args(args)
             .current_dir(self.path())
-            .env("HOME", self.path())
-            .env("XDG_CONFIG_HOME", self.path().join("config"))
-            .env_remove("UNIJI_INSTANCE")
-            .env_remove("RUST_LOG")
             .env_remove("NO_PROXY")
             .env_remove("no_proxy")
             .stdin(Stdio::null())
@@ -99,14 +93,6 @@ impl Home {
             command.env(name, &self.proxy.address);
         }
         command
-    }
-}
-
-struct Daemon(Child);
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        crate::support::stop(&mut self.0);
     }
 }
 
@@ -132,26 +118,13 @@ fn the_adapter_commands_reach_the_registry_and_npm_through_the_proxy() {
 async fn a_daemon_that_starts_reaches_neither() {
     let home = Home::new();
     let instance = Instance::at(home.path().join("data"));
-    let _daemon = Daemon(
+    let _daemon = Stopped(
         home.uniji(&["daemon", "--data-dir"])
             .arg(instance.data_dir())
             .spawn()
             .expect("spawns the daemon"),
     );
-    let mut up = false;
-    for _ in 0..200 {
-        if let Ok(Some(_)) = uniji_client::daemon::connect_existing(
-            &instance.socket(),
-            &Implementation::new("test", "0"),
-        )
-        .await
-        {
-            up = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(up, "no daemon came up at {}", instance.socket().display());
+    answering(&instance).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
 
     let asked = home.proxy.asked();

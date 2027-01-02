@@ -450,7 +450,7 @@ async fn resuming_a_listed_bot_lists_nothing_again() {
 }
 
 #[tokio::test]
-async fn resuming_a_row_archived_from_hermes_unarchives_it() {
+async fn resuming_a_row_archived_from_hermes_is_refused_as_archived() {
     let (fake, hub) = connected().await;
     with_roster(&fake, &[profile("default", Some("Juno"), Some(BOT))]);
     fake.answer_next(
@@ -459,19 +459,15 @@ async fn resuming_a_row_archived_from_hermes_unarchives_it() {
     );
     listed(&hub).await;
     fake.answer_next("session.list", Ok(json!({"sessions": []})));
-    fake.answer_next("session.archive", Ok(json!({})));
-    fake.answer_next(
-        "session.resume",
-        Ok(json!({"session_id": "rt-1", "messages": []})),
-    );
+    fake.session_row(json!({"id": "plain-1", "title": "Plain", "archived": 1}));
 
-    hub.resume(ResumeSessionRequest::of("plain-1"))
+    let refused = hub
+        .resume(ResumeSessionRequest::of("plain-1"))
         .await
-        .expect("resumes");
+        .expect_err("refused");
 
-    assert!(fake.requests().iter().any(|request| {
-        request["method"] == "session.archive" && request["params"]["archived"] == false
-    }));
+    assert_eq!(refused.reason(), Some("sessionArchived"));
+    assert_eq!(sent(&fake, "session.archive").len(), 0);
 }
 
 #[tokio::test]
@@ -773,7 +769,8 @@ async fn a_delivery_on_an_open_bot_joins_its_transcript() {
     assert_eq!(
         deliveries(&read),
         vec![uniji_protocol::entry::Delivery {
-            name: "Morning digest".into()
+            name: "Morning digest".into(),
+            hook: false,
         }]
     );
     assert_eq!(

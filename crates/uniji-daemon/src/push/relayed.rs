@@ -9,7 +9,7 @@ use uniji_client::merge::{BackendId, ListState, Merge};
 use uniji_protocol::initialize::AgentCapabilitiesExt as _;
 use uniji_protocol::session::{SessionId, SessionInfo, SessionMark, SessionState};
 
-use super::{Observation, Said, Waiting};
+use super::{Observation, Said, Waiting, waits_on};
 use crate::relayed_attention::RelayedAttention;
 use crate::state::SharedState;
 
@@ -184,11 +184,63 @@ fn relayed(row: &Row) -> Observation {
         needs_user: row.uniji.needs_user.clone(),
         silenced: *silenced,
         last_prompt_at: row.uniji.last_prompt_at,
+        oldest_ask: None,
         said: Said {
             title: row.title.clone(),
             headline: row.uniji.headline.clone(),
             last_error: row.uniji.last_error.clone(),
-            permission: None,
+            ask: waits_on(row, None),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use uniji_protocol::push::PushEvent;
+
+    use super::*;
+    use crate::push::detail::Detail;
+
+    fn sent(state: &str, needs_user: &str, attention: bool) -> serde_json::Value {
+        let mut session = json!({
+            "capabilities": {}, "promptCapabilities": {}, "agent": "stub", "createdAt": 0,
+            "state": state, "lastError": null, "needsUser": needs_user,
+        });
+        if attention {
+            session["attention"] = json!({});
+        }
+        let info = serde_json::from_value(json!({
+            "sessionId": "s", "title": "t", "_meta": {"sh.uniji/session": session},
+        }))
+        .expect("a row");
+        let row = Row {
+            info,
+            silenced: false,
+            unsettled: false,
+        };
+        let detail = Detail::of(&PushEvent::NeedsUser, &relayed(&row));
+        serde_json::from_slice(&detail.plaintext().expect("fits")).expect("JSON")
+    }
+
+    #[test]
+    fn a_row_waiting_on_an_ask_sends_an_empty_one() {
+        for (state, needs_user) in [
+            ("requires_action", "Blocked"),
+            ("idle", uniji_server::state::BACKGROUND_ASK),
+        ] {
+            let detail = sent(state, needs_user, false);
+            assert_eq!(detail["ask"], json!({}), "{detail}");
+            assert!(detail.get("takesPrompt").is_none(), "{detail}");
+        }
+        assert_eq!(sent("requires_action", "Look", true)["ask"], json!({}));
+    }
+
+    #[test]
+    fn a_row_carrying_attention_takes_a_prompt() {
+        let detail = sent("idle", "PR #57 is green", true);
+        assert_eq!(detail["takesPrompt"], true);
+        assert!(detail.get("ask").is_none(), "{detail}");
+        assert_eq!(detail["body"], "PR #57 is green");
     }
 }

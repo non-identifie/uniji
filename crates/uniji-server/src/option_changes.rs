@@ -6,7 +6,8 @@ use uniji_protocol::daemon::OptionChanges;
 use uniji_protocol::session_options::{
     InitialSessionConfigOption, SessionConfigId, SessionConfigKind, SessionConfigOption,
     SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelect,
-    SessionConfigSelectOption, SessionConfigSelectOptions, is_read_only,
+    SessionConfigSelectOption, SessionConfigSelectOptions, choices, is_read_only,
+    select_by_category,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,26 +193,24 @@ fn select_in<'a>(
     category: &SessionConfigOptionCategory,
     name: &str,
 ) -> Result<(&'a SessionConfigOption, &'a SessionConfigSelect), String> {
-    options
-        .iter()
-        .find_map(|option| match &option.kind {
-            SessionConfigKind::Select(select) if option.category.as_ref() == Some(category) => {
-                Some((option, select))
-            }
-            _ => None,
-        })
+    select_by_category(options, category)
         .ok_or_else(|| format!("the agent offers no {name} option"))
 }
 
 /// A value wins over an earlier choice carrying it as a name.
 fn pick(select: &SessionConfigSelect, wanted: &str) -> Result<String, String> {
-    let groups = groups_of(&select.options);
-    let all = || groups.iter().flat_map(|(_, choices)| choices.iter());
-    all()
+    let all = choices(&select.options);
+    all.iter()
         .find(|choice| *choice.value.0 == *wanted)
-        .or_else(|| all().find(|choice| choice.name.eq_ignore_ascii_case(wanted)))
+        .or_else(|| {
+            all.iter()
+                .find(|choice| choice.name.eq_ignore_ascii_case(wanted))
+        })
         .map(|choice| choice.value.0.to_string())
-        .ok_or_else(|| format!("the agent offers no {wanted}, only {}", offered(&groups)))
+        .ok_or_else(|| {
+            let groups = groups_of(&select.options);
+            format!("the agent offers no {wanted}, only {}", offered(&groups))
+        })
 }
 
 /// The choices under a group's name; `None` for an ungrouped list.

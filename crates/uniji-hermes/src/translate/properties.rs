@@ -198,7 +198,7 @@ proptest! {
         if gateway.kind == "message.complete" {
             let ends = matches!(
                 translated.last(),
-                Some(Translated::TurnEnd { .. } | Translated::Failed(_))
+                Some(Translated::TurnEnd { .. } | Translated::Failed { .. })
             );
             prop_assert!(ends);
         }

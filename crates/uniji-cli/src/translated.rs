@@ -471,7 +471,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::PathBuf;
 
-    use crate::backend::{self, AddContext, AddRequest, Pairing, SshProbe};
+    use crate::backend::{self, AddContext, AddRequest, Pairing};
     use uniji_client::merge::BackendId;
     use uniji_config::{BackendKind, CredentialStore, SecretStore, UserConfig};
 
@@ -495,12 +495,8 @@ mod tests {
         }
     }
 
-    struct NoSsh;
-
-    impl SshProbe for NoSsh {
-        fn version(&self, address: &str, _: &str) -> Result<Option<String>> {
-            panic!("no ssh expected, got one to {address}")
-        }
+    fn no_ssh(address: &str, _: &str) -> Result<Option<String>> {
+        panic!("no ssh expected, got one to {address}")
     }
 
     fn every_kind() -> Vec<ServerKind> {
@@ -586,7 +582,7 @@ mod tests {
                     translator: &self.translator,
                     ask: &ask,
                     device_name: "laptop",
-                    ssh: &NoSsh,
+                    ssh: &no_ssh,
                     kinds: &every_kind(),
                     relays_by_default: false,
                 },
@@ -1042,25 +1038,18 @@ mod tests {
         use std::net::{IpAddr, TcpListener};
         use std::time::Instant;
 
-        use crate::discover::{
-            self, FIRST_LAUNCH_LOOK, Found, Listener, Listeners, Person, Process,
-        };
+        use crate::discover::{self, FIRST_LAUNCH_LOOK, Found, Listener, Person, Process};
 
         use super::*;
 
-        struct Table(Vec<Listener>);
-
-        impl Listeners for Table {
-            fn listening(&self, _: Instant) -> Result<Vec<Listener>> {
-                Ok(self.0.clone())
-            }
+        fn table(listeners: Vec<Listener>) -> impl Fn(Instant) -> Result<Vec<Listener>> {
+            move |_| Ok(listeners.clone())
         }
 
         fn held_by(command: &str, port: u16) -> Listener {
             Listener {
                 ip: IpAddr::from([127, 0, 0, 1]),
                 port,
-                pid: 1,
                 process: Process {
                     command: command.into(),
                     args: command.into(),
@@ -1119,7 +1108,7 @@ mod tests {
         }
 
         fn looking_for(kind: ServerKind, declared: &UserConfig) -> Vec<Found> {
-            let nothing_listens = Table(Vec::new());
+            let nothing_listens = table(Vec::new());
             let within = discover::LOOK;
             discover::discover(&[kind], &nothing_listens, &declared.backends, None, within)
                 .expect("looks")
@@ -1164,7 +1153,7 @@ mod tests {
         fn the_daemon_offers_vs_code_with_a_command_that_names_no_address() {
             let offered = discover::undeclared(
                 &[vscode(|| true)],
-                &Table(Vec::new()),
+                &table(Vec::new()),
                 &BTreeMap::new(),
                 discover::LOOK,
             );
@@ -1199,7 +1188,7 @@ mod tests {
         fn found(listeners: Vec<Listener>) -> Vec<Found> {
             discover::discover(
                 &every_kind(),
-                &Table(listeners),
+                &table(listeners),
                 &BTreeMap::new(),
                 None,
                 discover::LOOK,
@@ -1265,7 +1254,7 @@ mod tests {
             .unwrap();
             let found = discover::discover(
                 &every_kind(),
-                &Table(listeners),
+                &table(listeners),
                 &config.backends,
                 None,
                 discover::LOOK,
@@ -1287,7 +1276,7 @@ mod tests {
             .unwrap();
             let offered = discover::undeclared(
                 &every_kind(),
-                &Table(vec![
+                &table(vec![
                     held_by("hydra-acp-daemon", declared_port),
                     held_by("hydra-acp-daemon", free_port),
                 ]),
@@ -1324,7 +1313,7 @@ mod tests {
             let started = Instant::now();
             let found = discover::look_at_launch(
                 &every_kind(),
-                &Table(vec![held_by("hydra-acp-daemon", never_answering())]),
+                &table(vec![held_by("hydra-acp-daemon", never_answering())]),
                 None,
             )
             .expect("looks");
@@ -1361,7 +1350,7 @@ mod tests {
         fn hydra_found(home: &std::path::Path) -> Vec<Found> {
             discover::discover(
                 &every_kind(),
-                &Table(vec![held_by(
+                &table(vec![held_by(
                     "hydra-acp-daemon",
                     serving("401 Unauthorized", HYDRA_REFUSAL),
                 )]),
@@ -1398,7 +1387,7 @@ mod tests {
                             translator: &machine.translator,
                             ask,
                             device_name: "laptop",
-                            ssh: &NoSsh,
+                            ssh: &no_ssh,
                             kinds,
                             relays_by_default: true,
                         },
@@ -1444,7 +1433,7 @@ mod tests {
             let second = serving("401 Unauthorized", HYDRA_REFUSAL);
             let found = discover::discover(
                 &every_kind(),
-                &Table(vec![
+                &table(vec![
                     held_by(
                         "hydra-acp-daemon",
                         serving("401 Unauthorized", HYDRA_REFUSAL),

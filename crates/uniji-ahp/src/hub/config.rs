@@ -8,7 +8,7 @@ use uniji_protocol::envelope::RpcError;
 use uniji_protocol::session_options::{
     SessionConfigOption, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
 };
-use uniji_server::backend::Reply;
+use uniji_server::backend::{Reply, encoded};
 
 use super::Hub;
 use crate::live::Live;
@@ -50,17 +50,10 @@ impl Hub {
     /// Re-reads the session's options, announcing them when they moved.
     pub(super) async fn reconfigured(&self, live: &Live) -> Vec<SessionConfigOption> {
         let options = live.held().options(self.agent(live).as_ref(), true);
-        {
-            let mut transcript = live.transcript.lock().await;
-            if transcript.config_options == options {
-                return options;
-            }
-            transcript.config_options.clone_from(&options);
-        }
-        let _ = self.events.send((
-            uniji_server::transcript::config_changed(live.session_id.clone(), &options),
-            None,
-        ));
+        live.transcript
+            .lock()
+            .await
+            .offer(&live.session_id, options.clone(), &self.events);
         options
     }
 
@@ -83,10 +76,9 @@ impl Hub {
             self.configure(&live, key, value).await?;
         }
         let options = self.reconfigured(&live).await;
-        serde_json::to_value(SetSessionConfigOptionResponse::new(
+        encoded(&SetSessionConfigOptionResponse::new(
             uniji_server::model_config::present(&options),
         ))
-        .map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
     /// Sets one value of the config of the session that holds `live`'s chat.

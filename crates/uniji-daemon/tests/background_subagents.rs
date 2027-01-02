@@ -4,6 +4,7 @@
 //! Agent call, and the sub-agent's later work still lands after it, as its own
 //! calls, live and on reload.
 
+use crate::calls::{acp_session_id, is_running, new_session_on, transcript};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,16 +16,13 @@ use tokio::sync::broadcast::Receiver;
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::restore::restore;
 use uniji_daemon::sequence::SequencedEvent;
-use uniji_daemon::state::{SharedState, TurnControl};
+use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{CancelLog, Gate, PromptLog, Wake, waking_stub_runner};
 use uniji_protocol::entry::TranscriptEntry;
 use uniji_protocol::{
     event::Event,
     prompt::{PromptRequest, PromptRequestExt},
     request::ClientRequest,
-    session::{
-        NewSessionRequest, NewSessionResponse, OpenSessionRequest, OpenSessionResponse, SessionId,
-    },
 };
 
 const HANG_GUARD: Duration = Duration::from_secs(120);
@@ -36,49 +34,6 @@ fn claude_code(meta: &Value) -> Map<String, Value> {
         .as_object()
         .cloned()
         .unwrap_or_default()
-}
-
-async fn new_session(state: &Arc<SharedState>) -> (SessionId, String) {
-    let result = handle_request(
-        ClientRequest::NewSession(
-            NewSessionRequest {
-                cwd: None,
-                config_options: Vec::new(),
-                ..NewSessionRequest::default()
-            }
-            .with_adapter("stub".to_string()),
-        ),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    let session_id = serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string();
-    let acp = state
-        .sessions
-        .lock()
-        .await
-        .get(&session_id)
-        .and_then(|entry| entry.acp_session_id.clone())
-        .expect("a minted session is bound");
-    (session_id, acp)
-}
-
-async fn transcript(state: &Arc<SharedState>, session_id: &str) -> Vec<TranscriptEntry> {
-    let result = handle_request(
-        ClientRequest::OpenSession(OpenSessionRequest {
-            session_id: session_id.to_string(),
-            limit: None,
-        }),
-        state,
-    )
-    .await
-    .expect("the session is in the session list");
-    serde_json::from_value::<OpenSessionResponse>(result)
-        .expect("decodes")
-        .transcript
 }
 
 fn call(entries: &[TranscriptEntry], id: &str) -> Option<Value> {
@@ -99,16 +54,6 @@ fn child_follows_its_agent_call(entries: &[TranscriptEntry]) -> bool {
         (position(entries, AGENT_CALL), position(entries, CHILD_CALL)),
         (Some(agent), Some(child)) if agent < child
     )
-}
-
-async fn is_running(state: &Arc<SharedState>, session_id: &str) -> bool {
-    state
-        .sessions
-        .lock()
-        .await
-        .get(session_id)
-        .and_then(|entry| entry.turn.as_ref())
-        .is_some_and(TurnControl::is_running)
 }
 
 async fn background(state: &Arc<SharedState>, session_id: &str) -> Option<u32> {
@@ -180,7 +125,8 @@ async fn a_turn_ends_at_its_result_while_its_background_sub_agent_runs_on() {
         dir.path().to_path_buf(),
         vec![("stub".to_string(), runner)],
     );
-    let (session_id, acp) = new_session(&state).await;
+    let session_id = new_session_on(&state, "stub").await;
+    let acp = acp_session_id(&state, &session_id).await;
 
     let prompt = {
         let state = state.clone();

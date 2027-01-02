@@ -1,7 +1,7 @@
 //! The two panes: the session list, and the open session's transcript.
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
@@ -12,6 +12,7 @@ use crate::attention;
 use crate::capabilities::Capabilities;
 use crate::commands;
 use crate::composer::{self, Draft, Starting};
+use crate::draw::put_cursor;
 use crate::items;
 use crate::landing;
 use crate::page;
@@ -345,14 +346,7 @@ impl Shell {
             let room = width.saturating_sub(label.len() + 1);
             let shown = fit(text, room);
             if keyboard {
-                let typed = u16::try_from(label.len() + cells(&shown)).unwrap_or(u16::MAX);
-                let row = u16::try_from(head.len()).unwrap_or(u16::MAX);
-                frame.set_cursor_position(Position::new(
-                    area.x
-                        .saturating_add(typed)
-                        .min(area.right().saturating_sub(1)),
-                    area.y.saturating_add(row),
-                ));
+                put_cursor(frame, area, label.len() + cells(&shown), head.len());
             }
             head.push(Line::from(vec![
                 Span::styled(label, Role::Dim.style(colour)),
@@ -496,7 +490,7 @@ impl Shell {
         let [head, body] =
             Layout::vertical([Constraint::Length(TRANSCRIPT_HEAD), Constraint::Fill(1)])
                 .areas(area);
-        let lines = self.page(body.width, capabilities.marks);
+        let lines = self.page(body.width, capabilities.marks, capabilities.hyperlinks);
         let height = usize::from(body.height);
         let top = page::top(&lines, self.held_at, height);
         let below = lines.len().saturating_sub(top + height);
@@ -569,10 +563,11 @@ fn draw_unmade(frame: &mut Frame, area: Rect, body: Vec<Line<'static>>) {
 fn draw_start(frame: &mut Frame, area: Rect, start: &Starting, capabilities: Capabilities) {
     let colour = capabilities.scheme();
     let prompt = shell::echoed(start.prompt(), false);
-    let mut body: Vec<Line> = page::lay(&prompt, usize::from(area.width), capabilities.marks)
-        .iter()
-        .map(|laid| text::line(&laid.runs, colour))
-        .collect();
+    let mut body: Vec<Line> =
+        page::lay(&prompt, usize::from(area.width), capabilities.marks, false)
+            .iter()
+            .map(|laid| text::line(&laid.runs, colour))
+            .collect();
     body.push(Line::default());
     body.push(match start.refusal() {
         Some(reason) => Line::styled(

@@ -80,16 +80,8 @@ pub enum AdapterConfigError {
         /// The repeated name.
         name: String,
     },
-    /// The configured adapters break a rule every adapter set obeys.
-    Catalog(crate::CatalogError),
     /// The user's configuration file is one Uniji refuses to start on.
     Config(crate::UserConfigError),
-}
-
-impl From<crate::CatalogError> for AdapterConfigError {
-    fn from(err: crate::CatalogError) -> Self {
-        Self::Catalog(err)
-    }
 }
 
 impl From<crate::UserConfigError> for AdapterConfigError {
@@ -117,7 +109,6 @@ impl fmt::Display for AdapterConfigError {
             Self::DuplicateName { name } => {
                 write!(f, "agent {name:?} declared more than once")
             }
-            Self::Catalog(err) => write!(f, "{err}"),
             Self::Config(err) => write!(f, "{err}"),
         }
     }

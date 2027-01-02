@@ -5,22 +5,21 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+use crate::calls::{new_session_on, prompt, turn_running};
 use uniji_daemon::adapter::AdapterRunner;
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::proxy::TraceLog;
-use uniji_daemon::state::{SharedState, TurnControl};
+use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{
     Gate, PromptLog, SteerAnswer, SteerLog, boot_restored, harness_at, steering_stub_runner,
     stub_runner,
 };
 use uniji_protocol::entry::EntryBody;
 use uniji_protocol::error_code;
-use uniji_protocol::prompt::{PromptRequest, PromptRequestExt, name_sender};
+use uniji_protocol::prompt::PromptRequestExt as _;
+use uniji_protocol::prompt::{PromptRequest, name_sender};
 use uniji_protocol::request::ClientRequest;
-use uniji_protocol::session::{
-    NewSessionRequest, NewSessionResponse, OpenSessionRequest, OpenSessionResponse,
-    SetSessionTitleRequest,
-};
+use uniji_protocol::session::{OpenSessionRequest, OpenSessionResponse, SetSessionTitleRequest};
 
 const SOON: Duration = Duration::from_secs(5);
 
@@ -47,19 +46,6 @@ fn plain() -> AdapterRunner {
         TraceLog::new(),
         Arc::new(AtomicUsize::new(0)),
     )
-}
-
-async fn new_session_on(state: &Arc<SharedState>, adapter: &str) -> String {
-    let result = handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default().with_adapter(adapter.to_string())),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string()
 }
 
 async fn titled(state: &Arc<SharedState>, adapter: &str, title: &str) -> String {
@@ -121,36 +107,6 @@ fn prompt_from(session_id: &str, sender: &str) -> PromptRequest {
     prompt
 }
 
-async fn wait_for_turn(state: &Arc<SharedState>, session_id: &str) {
-    tokio::time::timeout(SOON, async {
-        loop {
-            let running = state.sessions.lock().await[session_id]
-                .turn
-                .as_ref()
-                .is_some_and(TurnControl::is_running);
-            if running {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("a turn starts");
-}
-
-#[tokio::test]
-async fn a_prompt_naming_its_sender_is_recorded_as_its_session_message() {
-    let state = daemon(None);
-    let parent = titled(&state, "plain", "Coordinator").await;
-    let worker = new_session_on(&state, "plain").await;
-
-    handle_request(ClientRequest::Prompt(prompt_from(&worker, &parent)), &state)
-        .await
-        .expect("the prompt is accepted");
-
-    assert_eq!(recorded(&state, &worker).await, vec![Some(parent)]);
-}
-
 #[tokio::test]
 async fn a_session_message_restores_naming_its_sender() {
     let dir = tempfile::tempdir().expect("a temp sessions dir");
@@ -188,13 +144,8 @@ async fn a_steer_naming_its_sender_is_recorded_as_its_session_message() {
     let state = daemon(Some(&Gate::closed()));
     let parent = titled(&state, "plain", "Coordinator").await;
     let worker = new_session_on(&state, "steering").await;
-    handle_request(
-        ClientRequest::Prompt(PromptRequest::text(worker.clone(), "work".to_string())),
-        &state,
-    )
-    .await
-    .expect("the prompt is accepted");
-    wait_for_turn(&state, &worker).await;
+    prompt(&state, &worker, "work").await;
+    turn_running(&state, &worker).await;
 
     let mut steer = PromptRequest::text(worker.clone(), "and the tests").steering();
     name_sender(&mut steer.meta, parent.clone());

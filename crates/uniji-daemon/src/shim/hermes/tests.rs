@@ -106,6 +106,19 @@ fn a_persons_approvals_and_what_hermes_noted_of_ours_stay() {
 
     let left = unapproved(&noted, &[]).expect("takes out");
     assert_eq!(value(&left), value(&file));
+
+    for (held, left) in [
+        ("", ""),
+        ("{\"approvals\": []}", ""),
+        ("{\"other\": 1}", "{\"other\": 1, \"approvals\": []}"),
+    ] {
+        let ours = approved(held, Path::new(UNIJI)).expect("approves");
+        let taken = unapproved(&ours, &[]).expect("takes out");
+        assert_eq!(taken.is_empty(), left.is_empty());
+        if !left.is_empty() {
+            assert_eq!(value(&taken), value(left));
+        }
+    }
 }
 
 #[test]

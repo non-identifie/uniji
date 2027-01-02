@@ -10,7 +10,6 @@ mod common;
 
 mod config;
 mod connect;
-mod generate;
 mod list;
 mod pair;
 mod print;
@@ -19,6 +18,7 @@ mod relayed_ahp;
 mod relayed_vscode;
 mod session;
 mod session_answer;
+mod session_partial;
 mod session_verbs;
 mod start;
 mod tui;

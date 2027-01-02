@@ -33,8 +33,8 @@ pub(crate) async fn rewind(
     params: RewindRequest,
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {
-    if let Some(armed) = state.fixtures.rewind() {
-        return armed.serve(params, state).await;
+    if let Some(answer) = state.fixtures.rewind(&params, state).await {
+        return answer;
     }
     Box::pin(crate::rewind::serve(params, state)).await
 }
@@ -44,8 +44,8 @@ pub(crate) async fn fork(
     title: Option<String>,
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {
-    if let Some(armed) = state.fixtures.fork() {
-        return Box::pin(armed.serve(params, title, state)).await;
+    if let Some(answer) = state.fixtures.fork(&params, title.as_deref(), state).await {
+        return answer;
     }
     Box::pin(crate::fork::serve(params, title, state)).await
 }

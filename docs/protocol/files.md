@@ -5,7 +5,7 @@ reference: an ACP v2
 [`resource_link`](https://agentclientprotocol.com/protocol/v2/content#resource-link)
 whose `uri` the server minted. Two Uniji methods move the bytes behind such a
 link: `_sh.uniji/file/upload` stores what a client sends, and `_sh.uniji/file/fetch`
-returns what a link names, or a text file or an image in a browsable root. ACP has
+returns what a link names, or a text file, an image or a PDF in a browsable root. ACP has
 neither, because an ACP client hands an agent a path it can already read, and
 a client on another machine has no such path.
 
@@ -34,7 +34,7 @@ than 48 MiB.
 | --- | --- | --- | --- |
 | `uniji://upload/<id>` | `_sh.uniji/file/upload`'s result, and the transcript of the prompt that carried it | What a client uploaded | While the server holds it ([What an upload link promises](#what-an-upload-link-promises)), in a session that holds the link when the server names uploads by their content ([below](#uploading-a-file)) |
 | `uniji://media/<id>` | A transcript's [`resource_link`](./transcript.md#media), an agent's `icons` | A file the server holds, or one on its host an agent linked | A file it holds, with or without `sessionId`; a file on the host, only in the session whose transcript links it ([below](#fetching-a-file)) |
-| `uniji://file/<path>` | A [file link](./transcript.md#file-links), a location's [address](./tool-calls.md#a-locations-address) | A text file in a browsable root, or an image there when a client built the address | On a server whose `sh.uniji/fetch` has `paths`. A client MAY [build one too](#reading-a-file-in-a-browsable-root) |
+| `uniji://file/<path>` | A [file link](./transcript.md#file-links), a location's [address](./tool-calls.md#a-locations-address) | A text file in a browsable root, or an image or a PDF there when a client built the address | On a server whose `sh.uniji/fetch` has `paths`. A client MAY [build one too](#reading-a-file-in-a-browsable-root) |
 
 An address under any other scheme is not the server's: a person sent it, and
 nothing here resolves it. A client tells the two apart by these three
@@ -117,8 +117,8 @@ as it is.
 ## Fetching a file
 
 A client resolves a transcript's [`resource_link`](./transcript.md#media)
-block, or an upload's, with `_sh.uniji/file/fetch`, and reads a text file or an
-image in a browsable root the same way ([below](#reading-a-file-in-a-browsable-root)).
+block, or an upload's, with `_sh.uniji/file/fetch`, and reads a text file, an
+image or a PDF in a browsable root the same way ([below](#reading-a-file-in-a-browsable-root)).
 
 ```json
 { "jsonrpc": "2.0", "id": 22, "method": "_sh.uniji/file/fetch", "params": { "uri": "uniji://media/L3QvYS5wbmc", "sessionId": "s_7f3a", "preview": { "width": 132, "height": 132 } } }
@@ -180,7 +180,7 @@ the requested `uri`, the bytes base64 in `blob`, and their `mimeType`.
 
 ### Reading a file in a browsable root
 
-A client reads a text file or an image on the host, at read time, when it sits inside a
+A client reads a text file, an image or a PDF on the host, at read time, when it sits inside a
 [browsable root](./directories.md#browsable-roots). The `uri` is `uniji://file`
 followed by the file's absolute path, percent-encoded as in a URI path
 (everything but `/` and the unreserved characters `A-Z a-z 0-9 - . _ ~`), for
@@ -199,12 +199,12 @@ in a file link, and it is the one a client MAY also build.
   refused with `INVALID_PARAMS`, as any `uri` outside the server's schemes is.
 - The server canonicalizes the path, resolving `..` and symbolic links, and
   reads it only when the result is a file inside a root of a type a path
-  serves: text, PNG, JPEG, GIF or WebP. Any other path answers `-32002`,
+  serves: text, PNG, JPEG, GIF, WebP or PDF. Any other path answers `-32002`,
   whether it is outside every root, absent, a directory, or a file of another
   type, so the answer does not say which.
-- An image is one whose first bytes hold the signature of its format, whatever
-  its name. `mimeType` is `image/png`, `image/jpeg`, `image/gif` or
-  `image/webp`. A text file named `.png` is text, and a PNG named `.txt` an
+- An image or a PDF is one whose first bytes hold the signature of its format,
+  whatever its name. `mimeType` is `image/png`, `image/jpeg`, `image/gif`,
+  `image/webp` or `application/pdf`. An SVG is a text file. A text file named `.png` is text, and a PNG named `.txt` an
   image.
 - A text file is one whose first 8 KiB reads as UTF-8 without a NUL byte,
   whatever its name or the signatures those bytes hold
@@ -220,7 +220,7 @@ in a file link, and it is the one a client MAY also build.
   file's own directory where a transcript's resolves against the session's.
   A file that is not UTF-8 and a preview carry none, and a server whose
   filesystem does not answer promptly MAY send none.
-- A [file link](./transcript.md#file-links) still gives an image its
+- A [file link](./transcript.md#file-links) still gives an image or a PDF its
   `uniji://media/` address, never a `uniji://file/` one.
 - A `uniji://media/` link to a host file is not widened: it still resolves only
   once the named session's transcript holds it, inside a root or not.

@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::calls::{open_session, settled};
 use serde_json::{Value, json};
 use uniji_config::{Hook, UserConfig};
 use uniji_daemon::ipc::handle_request;
@@ -20,8 +21,7 @@ use uniji_protocol::entry::EntryBody;
 use uniji_protocol::prompt::{PromptRequest, PromptRequestExt as _};
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{
-    ForkSessionRequest, NewSessionRequest, NewSessionResponse, OpenSessionRequest,
-    OpenSessionResponse, RewindMode, RewindRequest,
+    ForkSessionRequest, NewSessionRequest, NewSessionResponse, RewindMode, RewindRequest,
 };
 
 const ON_CALLS: &str = "[[hooks]]\nevent = \"PreToolUse\"\ncommand = \"true\"\n";
@@ -184,16 +184,7 @@ async fn a_fork_and_a_rewind_are_refused_as_a_start_is() {
     let state = home.daemon(ON_CALLS, None, json!({}));
     let session_id = start(&state).await.expect("starts");
     prompt(&state, &session_id).await.expect("accepted");
-    let opened = handle_request(
-        ClientRequest::OpenSession(OpenSessionRequest {
-            session_id: session_id.clone(),
-            limit: None,
-        }),
-        &state,
-    )
-    .await
-    .expect("opens");
-    let opened: OpenSessionResponse = serde_json::from_value(opened).expect("decodes");
+    let opened = open_session(&state, &session_id).await;
     let message_id = opened
         .transcript
         .iter()
@@ -202,7 +193,7 @@ async fn a_fork_and_a_rewind_are_refused_as_a_start_is() {
             _ => None,
         })
         .expect("a prompt");
-    wait_for_the_turn(&state, &session_id).await;
+    settled(&state, &session_id).await;
     home.take_the_hook_out();
 
     let fork = ClientRequest::Fork(ForkSessionRequest::new(session_id.clone()));
@@ -221,21 +212,6 @@ async fn a_fork_and_a_rewind_are_refused_as_a_start_is() {
         .as_ref()
         .is_some_and(uniji_daemon::state::TurnControl::is_running);
     assert!(is_running, "a refused rewind stops nothing");
-}
-
-async fn wait_for_the_turn(state: &Arc<SharedState>, session_id: &str) {
-    let ended = async {
-        while state.sessions.lock().await[session_id]
-            .turn
-            .as_ref()
-            .is_some_and(uniji_daemon::state::TurnControl::is_running)
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(5), ended)
-        .await
-        .expect("the turn ends");
 }
 
 #[tokio::test]
@@ -271,7 +247,7 @@ async fn a_resume_is_checked_without_the_meta_it_leaves_out() {
         .await
         .expect("a new session is given the directory that has the hook");
     prompt(&before, &session_id).await.expect("accepted");
-    wait_for_the_turn(&before, &session_id).await;
+    settled(&before, &session_id).await;
     let restored = home.restored(meta).await;
     assert_refused(&prompt(&restored, &session_id).await.expect_err("refused"));
 }

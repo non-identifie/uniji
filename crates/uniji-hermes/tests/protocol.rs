@@ -96,6 +96,8 @@ impl Subject for Hermes {
     }
 
     fn before_start(&self, _agent: &str) {
+        let profiles = json!({"profiles": [{"name": "default", "is_default": true}]});
+        self.fake.answer_next("profiles.list", Ok(profiles));
         let nth = self.started.fetch_add(1, Ordering::Relaxed);
         self.fake.answer_next(
             "session.create",

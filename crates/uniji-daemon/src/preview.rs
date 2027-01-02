@@ -8,7 +8,7 @@ use std::path::Path;
 use uniji_protocol::session_options::{
     InitialSessionConfigOption, SessionConfigOption, SessionConfigOptionValue,
 };
-use uniji_protocol::session_options::{SessionConfigKind, SessionConfigSelectOptions};
+use uniji_protocol::session_options::{SessionConfigKind, choices};
 use uniji_server::recommended::{remark_recommended, selected_model};
 
 /// Which record a session fills and a preview reads.
@@ -117,16 +117,9 @@ pub(crate) fn start_at_each(
 pub(crate) fn start_at(option: &mut SessionConfigOption, value: &SessionConfigOptionValue) {
     match (&mut option.kind, value) {
         (SessionConfigKind::Select(select), SessionConfigOptionValue::Id { value }) => {
-            let listed = match &select.options {
-                SessionConfigSelectOptions::Ungrouped(choices) => {
-                    choices.iter().any(|choice| choice.value == *value)
-                }
-                SessionConfigSelectOptions::Grouped(groups) => groups
-                    .iter()
-                    .flat_map(|group| &group.options)
-                    .any(|choice| choice.value == *value),
-                _ => false,
-            };
+            let listed = choices(&select.options)
+                .iter()
+                .any(|choice| choice.value == *value);
             if listed {
                 select.current_value = value.clone();
             }
@@ -184,8 +177,8 @@ mod tests {
     #[test]
     fn a_chosen_model_moves_the_recommended_level_to_its_own() {
         use uniji_protocol::session_options::{
-            SessionConfigOptionCategory, SessionConfigSelectOption, is_recommended,
-            marked_recommended,
+            SessionConfigOptionCategory, SessionConfigSelectOption, SessionConfigSelectOptions,
+            is_recommended, marked_recommended,
         };
         let models = vec![
             SessionConfigSelectOption::new("opus", "Opus 5.5"),
@@ -242,6 +235,26 @@ mod tests {
 
         previews.record(key("codex", "/b"), options("new"));
         assert_eq!(previews.answer(&key("codex", "/a")), options("new"));
+    }
+
+    #[test]
+    fn a_starting_value_listed_in_a_group_is_taken() {
+        use uniji_protocol::session_options::{
+            SessionConfigSelectGroup, SessionConfigSelectOption,
+        };
+        let groups = vec![SessionConfigSelectGroup::new(
+            "older",
+            "Older",
+            vec![SessionConfigSelectOption::new("fable", "Fable 5.1")],
+        )];
+        let mut option = SessionConfigOption::select("model", "Model", "opus", groups);
+
+        start_at(&mut option, &SessionConfigOptionValue::id("fable"));
+
+        let SessionConfigKind::Select(select) = &option.kind else {
+            panic!("a select")
+        };
+        assert_eq!(&*select.current_value.0, "fable");
     }
 
     #[test]

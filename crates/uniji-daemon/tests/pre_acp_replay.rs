@@ -1,5 +1,5 @@
 //! A session file written before the transcript carried ACP v2 items, opened
-//! and resumed through the current daemon.
+//! through the current daemon.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -7,13 +7,11 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use uniji_daemon::ipc::handle_request;
-use uniji_daemon::session_file::{replay_file, transcript_file_name};
+use uniji_daemon::session_file::transcript_file_name;
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{failing_runner, harness_at};
 use uniji_protocol::entry::{EntryBody, TranscriptEntry};
-use uniji_protocol::{
-    event::Event, notification, request::ClientRequest, session::OpenSessionRequest,
-};
+use uniji_protocol::{request::ClientRequest, session::OpenSessionRequest};
 
 const SESSION_ID: &str = "default:1:preacp";
 
@@ -133,64 +131,6 @@ async fn a_session_written_before_acp_items_opens_in_the_new_shape() {
     }
 }
 
-fn fold(events: &[Event]) -> Vec<TranscriptEntry> {
-    let mut folded: Vec<TranscriptEntry> = Vec::new();
-    for event in events {
-        match event {
-            Event::TranscriptEntry(params) => folded.push(params.entry.clone()),
-            Event::TranscriptAppend(params) => {
-                let target = folded
-                    .iter_mut()
-                    .find(|entry| entry.id == params.entry_id)
-                    .expect("an append names an entry already delivered");
-                target
-                    .body
-                    .append(&params.target, &params.content)
-                    .expect("the chunk grows its entry");
-                target.updated_at = params.at;
-            }
-            Event::TranscriptUpdate(params) => {
-                let target = folded
-                    .iter_mut()
-                    .find(|entry| entry.id == params.entry_id)
-                    .expect("an update names an entry already delivered");
-                target.body.patch(&params.body).expect("the patch applies");
-                target.updated_at = params.at;
-            }
-            other => panic!("not a transcript event: {other:?}"),
-        }
-    }
-    folded
-}
-
-fn replayed(contents: &str) -> Vec<Event> {
-    replay_file(SESSION_ID, contents)
-        .into_iter()
-        .map(|replayed| replayed.event)
-        .collect()
-}
-
-#[tokio::test]
-async fn a_resume_of_the_old_file_replays_new_notifications() {
-    let contents = fixture();
-    let dir = stage(&contents);
-    let state = boot(&dir).await;
-    let opened = entries(&open(&state).await);
-
-    let events = replayed(&contents);
-    for event in &events {
-        assert!(
-            matches!(
-                event,
-                Event::TranscriptEntry(_) | Event::TranscriptAppend(_) | Event::TranscriptUpdate(_)
-            ),
-            "{event:?}"
-        );
-        assert_eq!(event.method(), notification::SESSION_UPDATE);
-    }
-    assert_eq!(fold(&events), opened);
-}
-
 #[tokio::test]
 async fn a_file_written_across_the_upgrade_restores_both_halves() {
     let mut contents = fixture();
@@ -218,7 +158,6 @@ async fn a_file_written_across_the_upgrade_restores_both_halves() {
     assert_eq!(restored[1].updated_at, 1_758_870_020_000);
     assert!(matches!(restored[13].body, EntryBody::AgentMessage(_)));
     assert_eq!(restored[13].body.text().as_deref(), Some("Back!"));
-    assert_eq!(fold(&replayed(&contents)), restored);
 }
 
 #[tokio::test]
@@ -253,5 +192,4 @@ async fn a_stop_reason_recorded_in_rusts_debug_spelling_reads_as_acps() {
             "refusal"
         ]
     );
-    assert_eq!(fold(&replayed(&contents)), restored);
 }

@@ -116,14 +116,44 @@ impl Home {
         }
     }
 
-    /// Runs what the settings file has on `event`, as Claude Code does.
-    fn fire(&self, event: &str, payload: &str) -> Output {
+    /// `uniji hooks install`, finding no Codex but the one in this home.
+    fn install(&self, agents: &[&str]) -> Output {
+        let path = format!("{}:/usr/bin:/bin", self.path("bin").display());
+        self.command(env!("CARGO_BIN_EXE_uniji"))
+            .env("PATH", path)
+            .args(["hooks", "install"])
+            .args(agents)
+            .output()
+            .expect("the binary runs")
+    }
+
+    fn put_codex(&self, script: &str) {
+        let codex = self.path("bin/codex");
+        std::fs::create_dir_all(self.path("bin")).expect("creates");
+        std::fs::write(&codex, format!("#!/bin/sh\n{script}\n")).expect("writes");
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// What the settings file runs on `event`.
+    fn entry(&self, event: &str) -> String {
         let settings: Value =
             serde_json::from_slice(&std::fs::read(self.settings()).expect("reads")).expect("JSON");
-        let command = settings["hooks"][event][0]["hooks"][0]["command"]
-            .as_str()
-            .expect("a command");
-        self.run(self.command("sh").args(["-c", command]), payload)
+        let command = settings["hooks"][event][0]["hooks"][0]["command"].as_str();
+        command.expect("a command").to_string()
+    }
+
+    /// Leaves [`HOOKED_AGENT`] the entry and the payload of `event`.
+    fn raises(&self, event: &str, payload: &Value) {
+        let script = self.path(&format!("{event}.sh"));
+        std::fs::write(script, self.entry(event)).expect("writes");
+        let input = self.path(&format!("{event}.json"));
+        std::fs::write(input, payload.to_string()).expect("writes");
+    }
+
+    /// Runs what the settings file has on `event`, as Claude Code does.
+    fn fire(&self, event: &str, payload: &str) -> Output {
+        let command = self.entry(event);
+        self.run(self.command("sh").args(["-c", &command]), payload)
     }
 
     /// Runs `command` as an agent's hook, with `payload` on its standard input.
@@ -161,6 +191,21 @@ impl Home {
     fn logged(&self) -> Vec<Value> {
         logged_in(&self.path("log"))
     }
+}
+
+const FAKE_CODEX: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../uniji-daemon/src/shim/fake-codex.sh"
+);
+
+/// A home whose only declared agent is a codex-acp that brings the fake Codex.
+fn with_codex_acp() -> Home {
+    let command = Value::from(format!("sh '{FAKE_CODEX}'"));
+    Home::new(&format!("[agents.codex-acp]\ncommand = {command}\n"))
+}
+
+fn policy() -> Value {
+    json!({"decision": "deny", "reason": "policy"})
 }
 
 /// The hook inputs logged in `file`, none when no hook made it.
@@ -297,8 +342,7 @@ fn an_install_says_what_it_wrote_and_a_second_changes_nothing() {
     assert_eq!(std::fs::read(home.settings()).expect("reads"), written);
 
     home.uniji(&["hooks", "uninstall"]);
-    let left = std::fs::read_to_string(home.settings()).expect("reads");
-    assert_eq!(left.trim(), "{}");
+    assert!(!home.settings().exists());
 }
 
 #[test]
@@ -671,10 +715,7 @@ fn a_daemon_that_never_greets_counts_as_none_for_a_guard_that_needs_it() {
 
 #[test]
 fn an_mcp_tool_is_skipped_aloud_without_a_daemon() {
-    let home = Home::installed(
-        "[tools.gate]\ncommand = \"/nonexistent/gate\"\n\
-         [[hooks]]\nevent = \"SessionStart\"\nmcp-tool = { server = \"gate\", tool = \"check\" }\n",
-    );
+    let home = Home::installed(&guard("SessionStart", MCP_TOOL, ""));
     let ran = home.fire("SessionStart", &started("startup").to_string());
     assert_eq!(ran.stdout, [] as [u8; 0], "{ran:?}");
     let error = String::from_utf8_lossy(&ran.stderr);
@@ -724,18 +765,13 @@ fn in_a_session_uniji_hosts_the_daemon_runs_the_hooks_and_the_shim_says_nothing(
         format!("[agents.claude]\ncommand = {command}\n{config}"),
     )
     .expect("writes");
-    let settings: Value =
-        serde_json::from_slice(&std::fs::read(home.settings()).expect("reads")).expect("JSON");
     let mut start = started("startup");
     start["cwd"] = home.dir.path().to_str().expect("UTF-8").into();
     for (event, payload) in [
         ("SessionStart", start.clone()),
         ("UserPromptSubmit", prompted("go")),
     ] {
-        let command = settings["hooks"][event][0]["hooks"][0]["command"].as_str();
-        std::fs::write(home.path(&format!("{event}.sh")), command.expect("ours")).expect("writes");
-        let payload = payload.to_string();
-        std::fs::write(home.path(&format!("{event}.json")), payload).expect("writes");
+        home.raises(event, &payload);
     }
     start["session_id"] = "standalone".into();
     std::fs::write(home.path("standalone.json"), start.to_string()).expect("writes");
@@ -829,13 +865,9 @@ fn an_ephemeral_run_whose_agent_runs_the_hooks_runs_each_once() {
     let config: String = events.map(|event| hook(event, LOG, "")).concat();
     let home = Home::installed(&config);
     declare_agent(&home, &config);
-    let settings: Value =
-        serde_json::from_slice(&std::fs::read(home.settings()).expect("reads")).expect("JSON");
     let payloads = [started("startup"), prompted("go"), shell_call()];
     for (event, payload) in events.into_iter().zip(payloads) {
-        let command = settings["hooks"][event][0]["hooks"][0]["command"].as_str();
-        std::fs::write(home.path(&format!("{event}.sh")), command.expect("ours")).expect("writes");
-        std::fs::write(home.path(&format!("{event}.json")), payload.to_string()).expect("writes");
+        home.raises(event, &payload);
     }
 
     let ran = run_in(&home, &["--ephemeral"]);
@@ -853,12 +885,7 @@ fn an_ephemeral_run_whose_agent_runs_the_hooks_runs_each_once() {
 
 #[test]
 fn an_ephemeral_run_is_refused_under_a_guard_only_a_daemon_runs() {
-    let on = |event: &str| {
-        format!(
-            "[tools.gate]\ncommand = \"/nonexistent/gate\"\n\
-             [[hooks]]\nevent = \"{event}\"\nmcp-tool = {{ server = \"gate\", tool = \"check\" }}\n"
-        )
-    };
+    let on = |event| guard(event, MCP_TOOL, "");
     let home = Home::installed(&on("PreToolUse"));
     declare_agent(&home, &on("PreToolUse"));
     let refused = run_in(&home, &["--ephemeral"]);
@@ -897,15 +924,6 @@ fn an_agent_whose_daemon_is_away_leaves_its_events_to_it() {
     answers_both(&home);
 }
 
-/// Runs `uniji hooks install` with the fake Codex a declared codex-acp brings, and none on `PATH`.
-fn install_codex(home: &Home, agent: &str) -> Output {
-    home.command(env!("CARGO_BIN_EXE_uniji"))
-        .env("PATH", "/usr/bin:/bin")
-        .args(["hooks", "install", agent])
-        .output()
-        .expect("the binary runs")
-}
-
 fn codex_reads(home: &Home, payload: &Value) -> Value {
     agent_reads(home, "codex", payload)
 }
@@ -913,18 +931,9 @@ fn codex_reads(home: &Home, payload: &Value) -> Value {
 /// What `uniji hook` prints for `agent` on `payload`, having gone well.
 fn agent_reads(home: &Home, agent: &str, payload: &Value) -> Value {
     let event = payload["hook_event_name"].as_str().expect("an event");
-    let mut child = home
-        .command(env!("CARGO_BIN_EXE_uniji"))
-        .envs(home.adapter.map(|name| ("UNIJI_ADAPTER", name)))
-        .args(["hook", event, "--agent", agent])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("the binary runs");
-    let mut input = child.stdin.take().expect("stdin");
-    write!(input, "{payload}").expect("writes");
-    drop(input);
-    let ran = child.wait_with_output().expect("ends");
+    let mut shim = home.command(env!("CARGO_BIN_EXE_uniji"));
+    shim.args(["hook", event, "--agent", agent]);
+    let ran = home.run(&mut shim, &payload.to_string());
     assert!(ran.status.success(), "{ran:?}");
     if ran.stdout.is_empty() {
         return Value::Null;
@@ -972,47 +981,48 @@ fn a_thread_codex_acp_keeps_to_itself_runs_no_hook() {
 
 #[test]
 fn an_install_asks_the_adapters_codex_where_the_one_on_path_does_not_answer() {
-    let fake = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../uniji-daemon/src/shim/fake-codex.sh"
-    );
-    let command = Value::from(format!("sh '{fake}'"));
-    let home = Home::new(&format!("[agents.codex-acp]\ncommand = {command}\n"));
-    let codex = home.path("bin/codex");
-    std::fs::create_dir_all(home.path("bin")).expect("creates");
-    std::fs::write(&codex, "#!/bin/sh\nexit 1\n").expect("writes");
-    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    let ran = home
-        .command(env!("CARGO_BIN_EXE_uniji"))
-        .env(
-            "PATH",
-            format!("{}:/usr/bin:/bin", home.path("bin").display()),
-        )
-        .args(["hooks", "install", "codex"])
-        .output()
-        .expect("the binary runs");
+    let home = with_codex_acp();
+    home.put_codex("exit 1");
+    let ran = home.install(&["codex"]);
     assert!(ran.status.success(), "{ran:?}");
 }
 
 #[test]
-fn codex_is_brought_to_trust_the_hook_and_an_untrusted_one_is_said() {
-    let fake = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../uniji-daemon/src/shim/fake-codex.sh"
+fn an_uninstall_says_what_codex_keeps_when_there_is_no_codex_to_ask() {
+    let home = with_codex_acp();
+    assert!(home.install(&["codex"]).status.success());
+    std::fs::write(home.config(), "").expect("writes");
+    let uninstall = || {
+        home.command(env!("CARGO_BIN_EXE_uniji"))
+            .env("PATH", "/usr/bin:/bin")
+            .args(["hooks", "uninstall", "codex"])
+            .output()
+            .expect("the binary runs")
+    };
+    let ran = uninstall();
+    assert!(ran.status.success(), "{ran:?}");
+    let said = String::from_utf8_lossy(&ran.stdout);
+    assert!(
+        said.contains("may still hold Codex's trust in that hook: there is no `codex`"),
+        "{said}"
     );
-    let command = Value::from(format!("sh '{fake}'"));
-    let home = Home::new(&format!("[agents.codex-acp]\ncommand = {command}\n"));
+    assert!(!home.path(".codex/hooks.json").exists());
+}
+
+#[test]
+fn codex_is_brought_to_trust_the_hook_and_an_untrusted_one_is_said() {
+    let home = with_codex_acp();
     let stubborn = home.path(".codex/stubborn");
     std::fs::create_dir_all(home.path(".codex")).expect("creates");
     std::fs::write(&stubborn, "").expect("writes");
 
-    let ran = install_codex(&home, "codex");
+    let ran = home.install(&["codex"]);
     assert!(!ran.status.success(), "{ran:?}");
     let error = String::from_utf8_lossy(&ran.stderr);
     assert!(error.contains("skips it until it is trusted"), "{error}");
 
     std::fs::remove_file(stubborn).expect("removes");
-    let ran = install_codex(&home, "codex-acp");
+    let ran = home.install(&["codex-acp"]);
     assert!(ran.status.success(), "{ran:?}");
     let said = String::from_utf8_lossy(&ran.stdout);
     assert!(said.contains(".codex/config.toml: Codex's trust"), "{said}");
@@ -1030,7 +1040,7 @@ fn codex_is_brought_to_trust_the_hook_and_an_untrusted_one_is_said() {
 #[test]
 fn a_config_that_does_not_parse_is_what_an_install_of_codex_reports() {
     let home = Home::new("agents = [\n");
-    let ran = install_codex(&home, "codex");
+    let ran = home.install(&["codex"]);
     assert!(!ran.status.success(), "{ran:?}");
     let error = String::from_utf8_lossy(&ran.stderr);
     let file = home.config().display().to_string();
@@ -1045,21 +1055,8 @@ fn a_config_that_does_not_parse_stops_nothing_that_does_without_it() {
     home.uniji(&["hooks", "install", "claude"]);
     home.uniji(&["hooks", "uninstall", "claude", "codex"]);
 
-    let fake = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../uniji-daemon/src/shim/fake-codex.sh"
-    );
-    let codex = home.path("bin/codex");
-    std::fs::create_dir_all(home.path("bin")).expect("creates");
-    std::fs::write(&codex, format!("#!/bin/sh\nexec sh '{fake}' cli \"$@\"\n")).expect("writes");
-    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    let path = format!("{}:/usr/bin:/bin", home.path("bin").display());
-    let ran = home
-        .command(env!("CARGO_BIN_EXE_uniji"))
-        .env("PATH", path)
-        .args(["hooks", "install", "codex"])
-        .output()
-        .expect("the binary runs");
+    home.put_codex(&format!("exec sh '{FAKE_CODEX}' cli \"$@\""));
+    let ran = home.install(&["codex"]);
     assert!(ran.status.success(), "{ran:?}");
 }
 
@@ -1068,12 +1065,7 @@ fn an_agent_that_cannot_be_installed_leaves_the_others_theirs() {
     let home = Home::new("");
     std::fs::create_dir_all(home.path(".claude")).expect("creates");
     std::fs::write(home.settings(), "[]").expect("writes");
-    let ran = home
-        .command(env!("CARGO_BIN_EXE_uniji"))
-        .env("PATH", "/usr/bin:/bin")
-        .args(["hooks", "install", "claude", "codex"])
-        .output()
-        .expect("the binary runs");
+    let ran = home.install(&["claude", "codex"]);
     let error = String::from_utf8_lossy(&ran.stderr);
     assert!(error.contains("claude: "), "{error}");
     assert!(error.contains("codex: "), "{error}");
@@ -1314,11 +1306,10 @@ fn plugins_log(home: &Home) -> Vec<Value> {
 fn a_plugin_in_the_default_folder_fires_once_a_daemon_running_or_not() {
     let mut home = Home::installed(&hook("PreToolUse", LOG, ""));
     let context = json!({"additional_context": "rules"});
-    let deny = json!({"decision": "deny", "reason": "policy"});
     put_a_plugin(
         &home,
         &[
-            ("PreToolUse", deny),
+            ("PreToolUse", policy()),
             ("SessionStart", context.clone()),
             ("UserPromptSubmit", context),
         ],
@@ -1362,13 +1353,7 @@ fn a_broken_plugin_is_said_with_no_daemon_to_log_it() {
 #[test]
 fn a_plugin_is_told_where_hermes_runs_when_hermes_names_no_directory() {
     let mut home = Home::new("");
-    put_a_plugin(
-        &home,
-        &[(
-            "PreToolUse",
-            json!({"decision": "deny", "reason": "policy"}),
-        )],
-    );
+    put_a_plugin(&home, &[("PreToolUse", policy())]);
     let payload = json!({
         "hook_event_name": "pre_tool_call", "tool_name": "terminal",
         "tool_input": {"command": "ls"}, "session_id": "h1", "cwd": "/elsewhere",
@@ -1397,13 +1382,7 @@ fn a_plugin_is_told_where_hermes_runs_when_hermes_names_no_directory() {
 #[test]
 fn plugins_folder_false_runs_none_and_config_check_lists_those_that_run() {
     let home = Home::installed("[plugins]\nfolder = false\n");
-    put_a_plugin(
-        &home,
-        &[(
-            "PreToolUse",
-            json!({"decision": "deny", "reason": "policy"}),
-        )],
-    );
+    put_a_plugin(&home, &[("PreToolUse", policy())]);
     assert_eq!(home.before(), Value::Null);
     let said = home.uniji(&["config", "check"]);
     assert!(said.contains("plugins.folder: false"), "{said}");

@@ -444,3 +444,22 @@ async fn a_relative_location_leaves_the_default_cwd_out() {
 
     assert_eq!(advertised(&fake).await, None);
 }
+
+#[tokio::test]
+async fn a_title_given_at_the_start_is_the_sessions() {
+    let (fake, hub) = connected().await;
+    let request =
+        uniji_protocol::daemon::titled(in_directory("/Users/demo/Code/app"), Some("é".repeat(201)));
+
+    let created = started(&hub, request).await;
+
+    let cut = "é".repeat(200);
+    assert_eq!(fake.creates()[0]["title"], cut);
+    let listed = list_all(&hub).await;
+    let row = listed
+        .sessions
+        .iter()
+        .find(|row| row.id == created.session_id.to_string())
+        .expect("the new session");
+    assert_eq!(row.title, cut);
+}

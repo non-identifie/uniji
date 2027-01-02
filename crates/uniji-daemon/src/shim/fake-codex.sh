@@ -1,5 +1,5 @@
 # Answers as codex-acp's `cli app-server` does, for the hooks of its home: each
-# is trusted once its hash is in config.toml, which a file named `stubborn` keeps it out of.
+# is trusted once its hash is in config.toml, which a file named `stubborn` keeps as it is.
 [ "$*" = "cli app-server" ] || exit 1
 cd "$CODEX_HOME" || exit 1
 
@@ -9,10 +9,25 @@ list() {
     hash="sha256:$(printf '%s' "$command" | cksum | tr -d ' ')"
     trust=untrusted
     grep -qF "$hash" config.toml 2>/dev/null && trust=trusted
-    printf '%s{"key":"%s","source":"user","sourcePath":"%s/hooks.json","enabled":true,"command":"%s","currentHash":"%s","trustStatus":"%s"}' \
-      "$between" "$hash" "$(pwd -P)" "$command" "$hash" "$trust"
+    printf '%s{"key":"%s/hooks.json:%s","source":"user","sourcePath":"%s/hooks.json","enabled":true,"command":"%s","currentHash":"%s","trustStatus":"%s"}' \
+      "$between" "$(pwd -P)" "$hash" "$(pwd -P)" "$command" "$hash" "$trust"
     between=,
   done
+}
+
+write() {
+  printf '%s\n' "$1" | tr '{' '\n' | sed -n 's/^"keyPath":"\(.*\)","value":\(.*\),"mergeStrategy".*/\1 \2/p' \
+    | sed 's/\\"/"/g' | while IFS= read -r edit; do
+      table="[${edit% *}]"
+      case "$edit" in
+        *' null')
+          awk -v table="$table" '$0 == table { skip = 2 } skip-- > 0 { next } { print }' config.toml > cleared
+          cat cleared > config.toml
+          rm cleared
+          ;;
+        *) printf '%s\ntrusted_hash = %s\n' "$(printf '%s' "$table" | sed 's/\.trusted_hash]$/]/')" "${edit##* }" >> config.toml ;;
+      esac
+    done
 }
 
 while IFS= read -r line; do
@@ -20,7 +35,7 @@ while IFS= read -r line; do
     *'"method":"initialize"'*) result='{}' ;;
     *'"method":"hooks/list"'*) result="{\"data\":[{\"hooks\":[$(list)]}]}" ;;
     *'"method":"config/batchWrite"'*)
-      [ -e stubborn ] || printf '%s\n' "$line" >> config.toml
+      [ -e stubborn ] || write "$line"
       result='{}'
       ;;
     *) continue ;;

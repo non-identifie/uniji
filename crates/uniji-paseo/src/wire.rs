@@ -478,6 +478,9 @@ pub(crate) struct CheckoutStatus {
     pub is_dirty: Option<bool>,
     #[serde(default)]
     pub base_ref: Option<String>,
+    /// The ref a diff since the base is read against, e.g. `refs/remotes/origin/main`.
+    #[serde(default)]
+    pub comparison_base_ref: Option<String>,
     #[serde(default)]
     pub ahead_behind: Option<AheadBehind>,
     /// Full, e.g. `refs/remotes/origin/main`; the origin counts are against it.
@@ -487,6 +490,73 @@ pub(crate) struct CheckoutStatus {
     pub ahead_of_origin: Option<u64>,
     #[serde(default)]
     pub behind_of_origin: Option<u64>,
+    #[serde(default)]
+    pub error: Option<CheckoutError>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct CheckoutError {
+    pub code: String,
+    pub message: String,
+}
+
+/// A `checkout.diff.get.response` payload, as of Paseo v0.23.2.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CheckoutDiff {
+    pub files: Vec<DiffFile>,
+    #[serde(default)]
+    pub error: Option<CheckoutError>,
+    #[serde(default)]
+    pub diff_too_large: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DiffFile {
+    pub path: String,
+    #[serde(default)]
+    pub old_path: Option<String>,
+    pub is_new: bool,
+    pub is_deleted: bool,
+    pub additions: u64,
+    pub deletions: u64,
+    #[serde(default)]
+    pub hunks: Vec<DiffHunk>,
+    #[serde(default)]
+    pub status: DiffFileStatus,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DiffFileStatus {
+    #[default]
+    Ok,
+    Binary,
+    /// `too_large`, and any reason a later Paseo gives for leaving the changes out.
+    #[serde(other)]
+    LeftOut,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct DiffHunk {
+    pub lines: Vec<DiffLine>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct DiffLine {
+    #[serde(rename = "type")]
+    pub kind: DiffLineKind,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DiffLineKind {
+    Header,
+    Add,
+    Remove,
+    Context,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

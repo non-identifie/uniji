@@ -1,13 +1,15 @@
-//! A session the connection stops following: closed, removed or failed to be made, and a chat
-//! the host renames.
+//! A session the connection stops following: closed, archived, removed or failed to be made, and
+//! a chat the host renames.
 
 use ahp_types::state::ErrorInfo;
 use uniji_protocol::entry::v2;
-use uniji_protocol::envelope::RpcError;
 use uniji_protocol::event::Event;
 use uniji_protocol::prompt::{CancelSessionNotification, SessionNoticeNotification};
-use uniji_protocol::session::{CloseSessionRequest, CloseSessionResponse};
-use uniji_server::backend::Reply;
+use uniji_protocol::session::{
+    ArchiveSessionRequest, ArchiveSessionResponse, CloseSessionRequest, CloseSessionResponse,
+    ListSessionsRequest,
+};
+use uniji_server::backend::{Reply, encoded};
 
 use super::registry::Forgotten;
 use super::{Hub, locked};
@@ -72,8 +74,52 @@ impl Hub {
             self.forget_session(&session_id).await;
             self.announce(&session_id);
         }
-        serde_json::to_value(CloseSessionResponse::new())
-            .map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&CloseSessionResponse::new())
+    }
+
+    /// Serves `session/archive`: the work of the session and of the side chats tied to it is
+    /// stopped before the host is told, since a host may read whether the session is idle when the
+    /// flag arrives. The session is then no longer followed; a side chat is left to the close of
+    /// its session. An archived one is left as it is, so a session not listed yet is looked up.
+    ///
+    /// # Errors
+    ///
+    /// For a sub-agent or a chat beside the main one, a session that cannot be opened, or a
+    /// change the host rejects or does not confirm, which leaves the turn cancelled and the
+    /// session followed.
+    pub async fn archive(&self, params: ArchiveSessionRequest) -> Reply {
+        let session_id = params.session_id.0.to_string();
+        if !self.lists(&session_id) {
+            self.list_sessions(ListSessionsRequest::default()).await?;
+        }
+        if !self.reads_archived(&session_id) {
+            let is_side_chat = self.is_side_chat(&session_id);
+            if !is_side_chat {
+                self.refuse_worker(&session_id)?;
+            }
+            self.live(&session_id).await?;
+            self.stop_work(&session_id).await;
+            self.set_archived(&session_id, true).await?;
+            if !is_side_chat {
+                self.forget_session(&session_id).await;
+                self.announce(&session_id);
+            }
+        }
+        encoded(&ArchiveSessionResponse::new())
+    }
+
+    /// Withdraws the prompts queued from here, which the host would start once the turn ends, and
+    /// cancels the running turn, in the open chat `session_id` and in each side chat tied to it.
+    async fn stop_work(&self, session_id: &str) {
+        if let Some(live) = self.open.get(session_id) {
+            while let Some(key) = live.discard_oldest() {
+                let _ = self.remove_queued(&live, &key).await;
+            }
+        }
+        self.stop_turn(session_id).await;
+        for tied in self.side_chats_under(session_id) {
+            Box::pin(self.stop_work(&tied)).await;
+        }
     }
 
     /// Cancels the running turn of a chat open here.

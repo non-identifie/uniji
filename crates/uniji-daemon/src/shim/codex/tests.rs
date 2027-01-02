@@ -270,6 +270,15 @@ fn a_patch_is_a_change_to_each_file_it_names() {
 }
 
 #[test]
+fn a_patch_that_names_no_file_has_no_profile() {
+    let empty = payload(
+        "apply_patch",
+        &json!({"command": "*** Begin Patch\n*** End Patch"}),
+    );
+    assert_eq!(event("PreToolUse", &empty)["tool_profile"], Value::Null);
+}
+
+#[test]
 fn the_other_tools_are_placed_by_what_they_do() {
     let mut mcp = payload("mcp__github__create_issue", &json!({"title": "t"}));
     mcp["tool_response"] = json!({"content": [{"type": "text", "text": "x"}], "isError": true});
@@ -423,4 +432,37 @@ fn an_adapter_is_codexs_by_its_name_or_its_command() {
     assert_eq!(of("mine", command), Some(Agent::Codex));
     assert_eq!(of("other", Some("other acp")), None);
     assert_eq!(of("mine", None), None);
+}
+
+#[test]
+fn trust_is_dropped_only_where_codex_lists_every_hook_of_ours() {
+    let home = tempfile::tempdir().expect("a home");
+    let codex = home.path().join(".codex");
+    std::fs::create_dir(&codex).expect("creates");
+    let installed = with(&json!({})).to_string();
+    std::fs::write(codex.join("hooks.json"), installed).expect("writes");
+    let fake = codex.join("codex");
+    std::fs::write(
+        &fake,
+        "while read -r line; do case $line in *'\"id\"'*) id=$((id + 1)); \
+         echo \"{\\\"id\\\":$id,\\\"result\\\":{}}\" ;; esac; done",
+    )
+    .expect("writes");
+    let machine = Machine {
+        home: home.path(),
+        var: &|_| None,
+        uniji: Path::new(UNIJI),
+        declared: &|_| Some(format!("sh {}", fake.display())),
+    };
+    assert_eq!(held_trust(&machine), Ok(vec![]), "no state to ask about");
+
+    let key = format!("{}:stop:0:0", hooks_file(&codex).display());
+    let config = format!("[{}]\ntrusted_hash = \"1\"\n", state_path(&key));
+    std::fs::write(codex.join("config.toml"), config).expect("writes");
+    let why = held_trust(&machine).expect_err("none is listed");
+    assert!(why.contains("does not list every hook"), "{why}");
+
+    std::fs::write(codex.join("config.toml"), "token = secret").expect("writes");
+    let why = held_trust(&machine).expect_err("unreadable");
+    assert_eq!(why, "it is not valid TOML");
 }

@@ -1,7 +1,8 @@
-//! The links a turn's text carries to files, wikilinks and vaults, resolved before the
-//! turn ends.
+//! The links a turn's text carries to files, wikilinks and vaults, and its references to other
+//! systems, marked before the turn ends.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,6 +11,7 @@ use tokio::sync::OnceCell;
 use uniji_protocol::entry::{EntryBody, v2};
 use uniji_protocol::{
     entry::EntryId,
+    external_link::{ExternalLink, message_external_links, set_message_external_links},
     file_link::{FileLink, location_uri, message_links, set_location_uri, set_message_links},
     prompt::file_uri,
     session_mention::{SessionMention, message_mentions, set_message_mentions},
@@ -19,25 +21,32 @@ use crate::session_file::{Transcript, amend_entry};
 use crate::state::SharedState;
 pub(crate) use uniji_server::file_links::DEADLINE;
 use uniji_server::file_links::{
-    FileLookup, Found, candidates, links_among, markdown_file_links, sniff::media_type_of,
+    FileLookup, Found, candidates, joined_path, links_among, markdown_file_links,
+    sniff::media_type_of,
 };
 
+use crate::external_links::{self, Unmarked};
 use crate::{session_mentions, vault};
 
-/// Runs before the `_sh.uniji/turn_end` is recorded. Only the resolving is bounded by
-/// `deadline`: an amendment cancelled mid-persist would change the body in
-/// memory and leave the log and the broadcast without it.
+/// Runs before the `_sh.uniji/turn_end` is recorded. The resolving and the external links after it
+/// each have `deadline`, but not the amending: an amendment cancelled mid-persist would change the
+/// body in memory and leave the log and the broadcast without it.
 pub async fn link_turn(
     state: &SharedState,
     session_id: &str,
     transcript: &Arc<Transcript>,
     deadline: Duration,
 ) {
+    let mut open = Vec::new();
     let mut resolved = Vec::new();
-    let resolving = resolve_open_entries(state, session_id, transcript, &mut resolved);
+    let resolving = async {
+        open = open_entries(transcript).await;
+        resolve_open_entries(state, session_id, &open, &mut resolved).await;
+    };
     if tokio::time::timeout(deadline, resolving).await.is_err() {
         tracing::warn!(%session_id, ?deadline, "file links not resolved in time");
     }
+    mark_external_links(state, &open, &mut resolved, deadline).await;
     for (entry_id, resolved) in resolved {
         amend_entry(state, session_id, transcript, entry_id, |held| {
             resolved.applied_to(held)
@@ -50,15 +59,14 @@ pub async fn link_turn(
 async fn resolve_open_entries(
     state: &SharedState,
     session_id: &str,
-    transcript: &Arc<Transcript>,
+    open: &[(EntryId, EntryBody)],
     out: &mut Vec<(EntryId, Resolved)>,
 ) {
-    let open = open_entries(transcript).await;
     if open.is_empty() {
         return;
     }
     out.extend(
-        session_mentions::named_in(state, session_id, &open)
+        session_mentions::named_in(state, session_id, open)
             .await
             .into_iter()
             .map(|(entry_id, named)| (entry_id, Resolved::from(named))),
@@ -71,12 +79,54 @@ async fn resolve_open_entries(
         .and_then(|session| session.cwd.clone());
     let mut resolver = Resolver::new(state, cwd);
     for (entry_id, body) in open {
-        let Some(entry) = resolver.resolve_entry(&body).await else {
+        let Some(entry) = resolver.resolve_entry(body).await else {
             continue;
         };
-        match out.iter_mut().find(|(held, _)| *held == entry_id) {
+        match out.iter_mut().find(|(held, _)| held == entry_id) {
             Some((_, held)) => held.take_links(entry),
-            None => out.push((entry_id, entry)),
+            None => out.push((*entry_id, entry)),
+        }
+    }
+}
+
+/// Last, over what the files and the mentions of each message left unclaimed.
+async fn mark_external_links(
+    state: &SharedState,
+    open: &[(EntryId, EntryBody)],
+    out: &mut Vec<(EntryId, Resolved)>,
+    deadline: Duration,
+) {
+    let (ids, messages): (Vec<_>, Vec<_>) = open
+        .iter()
+        .filter(|(_, body)| matches!(body, EntryBody::AgentMessage(_)))
+        .filter_map(|(entry_id, body)| {
+            let held = out.iter().find(|(held, _)| held == entry_id);
+            let claimed = held.map_or_else(Vec::new, |(_, held)| held.spans());
+            let text = body.text()?;
+            Some((*entry_id, Unmarked { text, claimed }))
+        })
+        .unzip();
+    let texts: Vec<_> = messages
+        .iter()
+        .map(|message| message.text.clone())
+        .collect();
+    let found = external_links::found_in(state.hooks.agent_plugins(), messages, deadline).await;
+    for ((entry_id, text), found) in ids.into_iter().zip(texts).zip(found) {
+        if found.is_empty() {
+            continue;
+        }
+        match out.iter_mut().find(|(held, _)| *held == entry_id) {
+            Some((_, Resolved::Message { external, .. })) => *external = found,
+            Some((_, Resolved::Call { .. })) => {}
+            None => out.push((
+                entry_id,
+                Resolved::Message {
+                    text,
+                    links: Vec::new(),
+                    mentions: Vec::new(),
+                    external: found,
+                },
+            )),
         }
     }
 }
@@ -86,6 +136,7 @@ enum Resolved {
         text: String,
         links: Vec<FileLink>,
         mentions: Vec<SessionMention>,
+        external: Vec<ExternalLink>,
     },
     Call {
         uris: HashMap<PathBuf, String>,
@@ -98,6 +149,7 @@ impl From<session_mentions::Named> for Resolved {
             text: named.text,
             links: Vec::new(),
             mentions: named.mentions,
+            external: Vec::new(),
         }
     }
 }
@@ -109,6 +161,21 @@ impl Resolved {
         }
     }
 
+    fn spans(&self) -> Vec<Range<usize>> {
+        let Self::Message {
+            links, mentions, ..
+        } = self
+        else {
+            return Vec::new();
+        };
+        let links = links.iter().map(|link| (link.start, link.end));
+        let mentions = mentions.iter().map(|named| (named.start, named.end));
+        links
+            .chain(mentions)
+            .map(|(start, end)| start as usize..end as usize)
+            .collect()
+    }
+
     fn applied_to(&self, held: &EntryBody) -> Option<EntryBody> {
         match (self, held) {
             (
@@ -116,17 +183,21 @@ impl Resolved {
                     text,
                     links,
                     mentions,
+                    external,
                 },
                 EntryBody::AgentMessage(_),
             ) => {
                 let unchanged = held.text().as_deref() == Some(text.as_str());
-                let marked = !message_links(held).is_empty() || !message_mentions(held).is_empty();
+                let marked = !message_links(held).is_empty()
+                    || !message_mentions(held).is_empty()
+                    || !message_external_links(held).is_empty();
                 if !unchanged || marked {
                     return None;
                 }
                 let mut linked = held.clone();
                 set_message_links(&mut linked, links);
                 set_message_mentions(&mut linked, mentions);
+                set_message_external_links(&mut linked, external);
                 Some(linked)
             }
             (Self::Call { uris }, EntryBody::ToolCallUpdate(call)) => {
@@ -197,6 +268,7 @@ impl<'a> Resolver<'a> {
                     text,
                     links,
                     mentions: Vec::new(),
+                    external: Vec::new(),
                 })
             }
             EntryBody::ToolCallUpdate(call) => {
@@ -221,7 +293,9 @@ impl<'a> Resolver<'a> {
     }
 
     async fn canonical_file(&self, path: &str) -> Option<Found> {
-        self.readable(&absolute(self.cwd.as_deref(), path)?).await
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        self.readable(&joined_path(path, self.cwd.as_deref(), home.as_deref())?)
+            .await
     }
 
     async fn readable(&self, absolute: &Path) -> Option<Found> {
@@ -334,32 +408,16 @@ pub(crate) async fn links_in_markdown_file(
     markdown_file_links(text, &mut resolver, deadline).await
 }
 
-fn absolute(cwd: Option<&Path>, path: &str) -> Option<PathBuf> {
-    if let Some(home_relative) = path.strip_prefix("~/") {
-        return Some(PathBuf::from(std::env::var_os("HOME")?).join(home_relative));
-    }
-    let path = Path::new(path);
-    if path.is_absolute() {
-        Some(path.to_path_buf())
-    } else {
-        Some(cwd?.join(path))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     mod deadline {
         use uniji_protocol::entry::EntryBody;
-        use uniji_protocol::{
-            file_link::message_links,
-            request::ClientRequest,
-            session::{NewSessionRequest, NewSessionResponse},
-        };
+        use uniji_protocol::{file_link::message_links, session::NewSessionRequest};
 
         use super::super::*;
-        use crate::ipc::handle_request;
         use crate::restore::restore;
         use crate::session_file::record_entry;
+        use crate::testing::requests::started_as;
         use crate::testing::{PromptLog, agent_text, harness_rooted_at, prompt_stub_runner};
 
         #[tokio::test]
@@ -377,19 +435,14 @@ mod tests {
                 )],
                 &[base.join("root")],
             );
-            let created = handle_request(
-                ClientRequest::NewSession(NewSessionRequest {
+            let session_id = started_as(
+                &state,
+                NewSessionRequest {
                     cwd: Some(base.join("root")),
                     ..NewSessionRequest::default()
-                }),
-                &state,
+                },
             )
-            .await
-            .expect("the adapter starts");
-            let session_id = serde_json::from_value::<NewSessionResponse>(created)
-                .expect("decodes")
-                .session_id
-                .to_string();
+            .await;
             let transcript = Arc::clone(
                 &state
                     .sessions

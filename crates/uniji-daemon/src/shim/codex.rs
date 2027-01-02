@@ -4,18 +4,18 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use uniji_config::{
-    FileModifyInput, FileModifyResult, FileReadInput, HookInput, ShellInput, ToolCallEnded,
-    ToolHookInput, ToolProfile,
-};
+use uniji_config::{FileModifyResult, HookInput, ToolCallEnded, ToolHookInput, ToolProfile};
 use uniji_protocol::daemon::{HookAnswer, HookDecision};
 
 use super::app_server::{AppServer, WITHIN};
 use super::format::{
-    self, AFTER, BEFORE, Entries, PROMPT, START, absolute, mcp_result, patched,
-    refused_for_approval, text,
+    self, AFTER, BEFORE, Entries, PROMPT, START, absolute, file_modify, file_read, mcp_result,
+    patched, refused_for_approval, shell, text,
 };
 use super::{Agent, Machine, ShimError, ShimFile, Written};
+
+/// What `config.toml` holds, as a person is told.
+const TRUST: &str = "Codex's trust in that hook";
 
 const ENTRIES: Entries = Entries {
     agent: Agent::Codex,
@@ -50,9 +50,106 @@ pub(super) fn trust(machine: &Machine<'_>) -> Result<Written, ShimError> {
     let changed = asking(machine, |ask| trusted(ask, &home, &commands(machine.uniji)))?;
     Ok(Written {
         path: home.join("config.toml"),
-        entry: "Codex's trust in that hook".to_string(),
+        entry: TRUST.to_string(),
         changed,
+        left: None,
     })
+}
+
+/// The keys `config.toml` keeps Codex's state of our hooks under, or why Codex did not say them.
+/// Codex is started only when there are any to ask about.
+pub(super) fn held_trust(machine: &Machine<'_>) -> Result<Vec<String>, String> {
+    let home = home(machine);
+    let held = std::fs::read_to_string(home.join("hooks.json")).unwrap_or_default();
+    let installed = ENTRIES.count(&held).unwrap_or_default();
+    if installed == 0 {
+        return Ok(Vec::new());
+    }
+    let stated = stated(&home)?;
+    if stated.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut listed = answered(machine, |ask| {
+        let file = hooks_file(&home);
+        let listing = listing(ask, &home)?;
+        let hooks = listing["hooks"].as_array().into_iter().flatten();
+        let ours = hooks.filter(|hook| is_from(hook, &file) && ENTRIES.is_ours(hook));
+        let keys: Vec<String> = ours.filter_map(|hook| text(hook, "key")).collect();
+        if keys.len() < installed {
+            return Err(format!(
+                "Codex does not list every hook of Uniji's; its hooks may be off \
+                 (`features.hooks`){}",
+                complaints(&listing)
+            ));
+        }
+        Ok(keys)
+    })?;
+    listed.retain(|key| stated.contains(key));
+    Ok(listed)
+}
+
+/// Takes what [`held_trust`] found out of `config.toml`, and the file with it when nothing is
+/// left there.
+pub(super) fn drop_trust(
+    machine: &Machine<'_>,
+    held: Result<Vec<String>, String>,
+) -> Result<Option<Written>, ShimError> {
+    if held.as_ref().is_ok_and(Vec::is_empty) {
+        return Ok(None);
+    }
+    let home = home(machine);
+    let path = home.join("config.toml");
+    let dropped = held.and_then(|keys| answered(machine, |ask| dropped(ask, &home, &keys)));
+    let is_empty = || std::fs::read_to_string(&path).is_ok_and(|text| text.trim().is_empty());
+    if dropped.is_ok() && is_empty() {
+        super::delete(&path).map_err(|source| ShimError::Io {
+            path: path.clone(),
+            source,
+        })?;
+    }
+    Ok(Some(Written {
+        path,
+        entry: TRUST.to_string(),
+        changed: dropped.is_ok(),
+        left: dropped.err(),
+    }))
+}
+
+fn dropped(ask: &mut Ask<'_>, home: &Path, keys: &[String]) -> Result<(), String> {
+    let edits: Vec<Value> = keys
+        .iter()
+        .map(|key| {
+            json!({
+                "keyPath": state_path(key),
+                "value": null,
+                "mergeStrategy": "replace",
+            })
+        })
+        .collect();
+    write(ask, &edits)?;
+    let stated = stated(home)?;
+    if keys.iter().any(|key| stated.contains(key)) {
+        return Err("Codex took the change and still holds the trust".to_string());
+    }
+    Ok(())
+}
+
+/// The hooks of its `hooks.json` Codex's `config.toml` holds a state of, by key.
+fn stated(home: &Path) -> Result<Vec<String>, String> {
+    let config = match std::fs::read_to_string(home.join("config.toml")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        read => read.map_err(|error| format!("it cannot be read: {error}"))?,
+    };
+    // The parser's own words quote the line, which may set a credential.
+    let config: Value = toml::from_str(&config).map_err(|_| "it is not valid TOML")?;
+    let of_file = format!("{}:", hooks_file(home).display());
+    let states = config["hooks"]["state"].as_object().into_iter().flatten();
+    let keys = states.map(|(key, _)| key.clone());
+    Ok(keys.filter(|key| key.starts_with(&of_file)).collect())
+}
+
+fn state_path(key: &str) -> String {
+    format!("hooks.state.{}", Value::from(key))
 }
 
 /// What Codex's answer on that trust changes with.
@@ -110,6 +207,16 @@ fn asking<T>(
     machine: &Machine<'_>,
     act: impl Fn(&mut Ask<'_>) -> Result<T, String>,
 ) -> Result<T, ShimError> {
+    answered(machine, act).map_err(|detail| ShimError::Untrusted {
+        path: hooks_path(machine),
+        detail,
+    })
+}
+
+fn answered<T>(
+    machine: &Machine<'_>,
+    act: impl Fn(&mut Ask<'_>) -> Result<T, String>,
+) -> Result<T, String> {
     let mut said = Vec::new();
     for program in programs(machine) {
         let done = AppServer::start(&program, &home(machine), WITHIN)
@@ -123,13 +230,10 @@ fn asking<T>(
             }
         }
     }
-    Err(ShimError::Untrusted {
-        path: hooks_path(machine),
-        detail: if said.is_empty() {
-            "there is no `codex` on PATH and no codex-acp agent declared to ask".to_string()
-        } else {
-            said.join("; ")
-        },
+    Err(if said.is_empty() {
+        "there is no `codex` on PATH and no codex-acp agent declared to ask".to_string()
+    } else {
+        said.join("; ")
     })
 }
 
@@ -159,34 +263,52 @@ struct Listed {
     trusted: bool,
 }
 
+/// Its `hooks.json`, by the path Codex lists it under.
+fn hooks_file(home: &Path) -> PathBuf {
+    let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    home.join("hooks.json")
+}
+
+fn listing(ask: &mut Ask<'_>, home: &Path) -> Result<Value, String> {
+    let answer = ask("hooks/list", json!({"cwds": [home]}))?;
+    Ok(answer["data"][0].clone())
+}
+
+fn is_from(hook: &Value, file: &Path) -> bool {
+    hook["sourcePath"].as_str().map(Path::new) == Some(file)
+}
+
+/// What a listing says went wrong, to end a message with.
+fn complaints(listing: &Value) -> String {
+    let said = [&listing["warnings"], &listing["errors"]];
+    let said = said.map(|said| match said.as_array() {
+        Some(some) if !some.is_empty() => format!("; it says {}", Value::from(some.clone())),
+        _ => String::new(),
+    });
+    said.concat()
+}
+
+fn write(ask: &mut Ask<'_>, edits: &[Value]) -> Result<(), String> {
+    let edits = json!({"edits": edits, "reloadUserConfig": true});
+    ask("config/batchWrite", edits).map(drop)
+}
+
 /// The hooks Codex lists from its `hooks.json` for exactly these commands; an error when it would not run one of them
 /// even trusted.
 fn ours(ask: &mut Ask<'_>, home: &Path, commands: &[String]) -> Result<Vec<Listed>, String> {
-    let listing = ask("hooks/list", json!({"cwds": [home]}))?;
-    let listing = &listing["data"][0];
+    let listing = listing(ask, home)?;
     let hooks = listing["hooks"].as_array().map_or(&[][..], Vec::as_slice);
-    let file = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-    let file = file.join("hooks.json");
+    let file = hooks_file(home);
     let mut found = Vec::new();
     for command in commands {
         let mut held = hooks
             .iter()
-            .filter(|hook| {
-                let from = hook["sourcePath"].as_str().map(Path::new);
-                from == Some(file.as_path()) && hook["command"] == command.as_str()
-            })
+            .filter(|hook| is_from(hook, &file) && hook["command"] == command.as_str())
             .peekable();
         if held.peek().is_none() {
-            let said = [&listing["warnings"], &listing["errors"]];
-            let said = said.map(|said| match said.as_array() {
-                Some(some) if !some.is_empty() => {
-                    format!("; it says {}", Value::from(some.clone()))
-                }
-                _ => String::new(),
-            });
             return Err(format!(
                 "Codex does not list `{command}`; its hooks may be off (`features.hooks`){}",
-                said.concat()
+                complaints(&listing)
             ));
         }
         for hook in held {
@@ -212,7 +334,7 @@ fn trusted(ask: &mut Ask<'_>, home: &Path, commands: &[String]) -> Result<bool, 
         .filter(|hook| !hook.trusted)
         .map(|hook| {
             json!({
-                "keyPath": format!("hooks.state.{}.trusted_hash", Value::from(hook.key)),
+                "keyPath": format!("{}.trusted_hash", state_path(&hook.key)),
                 "value": hook.hash,
                 "mergeStrategy": "replace",
             })
@@ -221,10 +343,7 @@ fn trusted(ask: &mut Ask<'_>, home: &Path, commands: &[String]) -> Result<bool, 
     if edits.is_empty() {
         return Ok(false);
     }
-    ask(
-        "config/batchWrite",
-        json!({"edits": edits, "reloadUserConfig": true}),
-    )?;
+    write(ask, &edits)?;
     if ours(ask, home, commands)?.iter().all(|hook| hook.trusted) {
         Ok(true)
     } else {
@@ -271,25 +390,9 @@ fn read_call(event: &str, payload: &Value) -> Result<ToolHookInput, String> {
 /// The portable view of a call, by what the call does. Every way Codex runs a command is `Bash`.
 fn profile(tool: &str, input: &Value, cwd: &str) -> Option<ToolProfile> {
     Some(match tool {
-        "Bash" => ToolProfile::Shell {
-            input: ShellInput {
-                command: text(input, "command")?,
-            },
-            result: None,
-        },
-        "apply_patch" => ToolProfile::FileModify {
-            input: FileModifyInput {
-                operations: Some(patched(&text(input, "command")?, cwd))
-                    .filter(|operations| !operations.is_empty())?,
-            },
-            result: None,
-        },
-        "view_image" => ToolProfile::FileRead {
-            input: FileReadInput {
-                path: absolute(cwd, input.get("path")?.as_str()?),
-            },
-            result: None,
-        },
+        "Bash" => shell(input)?,
+        "apply_patch" => file_modify(patched(&text(input, "command")?, cwd))?,
+        "view_image" => file_read(absolute(cwd, input.get("path")?.as_str()?)),
         _ => return None,
     })
 }

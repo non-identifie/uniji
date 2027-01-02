@@ -37,17 +37,11 @@ impl BackendArg {
     ) -> Result<Server> {
         let config = server_kind::load_settled(&[], instance, kinds)?;
         match backend::select(&config, self.backend.as_deref(), &instance.credentials())? {
-            backend::Selection::Local => Ok(Server::Local),
-            backend::Selection::Remote(remote)
-                if remote.backend.kind == uniji_config::BackendKind::SSH =>
-            {
-                Ok(Server::Ssh(Box::new(uniji_client::backends::Declared {
-                    id: uniji_client::merge::BackendId(remote.id),
-                    backend: remote.backend,
-                    credential: remote.credential,
-                })))
+            None => Ok(Server::Local),
+            Some(remote) if remote.backend.kind == uniji_config::BackendKind::SSH => {
+                Ok(Server::Ssh(Box::new(remote)))
             }
-            backend::Selection::Remote(remote) => Err(not_built(&remote.id)),
+            Some(remote) => Err(not_built(&remote.id.0)),
         }
     }
 }

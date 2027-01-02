@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use uniji_client::merge::{
-    BackendId, Capability, LinkState, ListState, Merge, MergedSession, SessionKey,
+    BackendId, Capability, LinkState, ListState, Merge, MergedSession, Missing, SessionKey,
 };
 use uniji_protocol::account::Account;
 use uniji_protocol::initialize::AgentCapabilitiesExt as _;
@@ -16,43 +16,15 @@ use crate::markdown;
 use crate::new_session::Backend;
 use crate::text::Ink;
 
-/// A backend whose link is down, or a server it relays that is not live.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Down {
-    /// The backend, as the merge names it.
-    pub backend: BackendId,
-    /// The name of the server the backend relays, when it is that one that is down.
-    pub relayed: Option<String>,
-    /// The agents that relayed server runs; none for a backend.
-    pub agents: Vec<String>,
-    /// Why, when the link did not end in order.
-    pub reason: Option<String>,
-    /// The merge is dialling it again.
-    pub reconnecting: bool,
-    /// It is being dialled again after it said it was stopping.
-    pub restarting: bool,
-    /// It is closed, and nothing is wrong: no line names it.
-    pub away: bool,
-}
-
-impl Down {
-    /// What a person is shown for it.
-    pub fn name(&self) -> &str {
-        self.relayed.as_deref().unwrap_or(&self.backend.0)
-    }
-
-    fn holds(&self, row: &MergedSession) -> bool {
-        self.backend == row.key.backend
-            && (self.relayed.is_none() || self.agents.contains(&row.info.uniji.adapter))
-    }
-}
-
 /// What a prompt kept on a row drawn as last known says: the server it waits for.
-pub(crate) fn unreached_words(down: &[Down], row: &MergedSession) -> String {
+pub(crate) fn unreached_words(down: &[Missing], row: &MergedSession) -> String {
     let server = down
         .iter()
-        .find(|down| down.holds(row))
-        .map_or(row.key.backend.0.as_str(), Down::name);
+        .find(|down| {
+            down.backend == row.key.backend
+                && (down.relayed.is_none() || down.agents.contains(&row.info.uniji.adapter))
+        })
+        .map_or(row.key.backend.0.as_str(), Missing::name);
     format!("{server} is not reached: send once it is")
 }
 
@@ -62,7 +34,7 @@ pub struct Reading {
     /// Loading until any backend has answered, and failed once every one has.
     pub list: ListState,
     /// The backends whose link is down, in declared order.
-    pub down: Vec<Down>,
+    pub down: Vec<Missing>,
     /// When it was read, in Unix epoch milliseconds: what a row's age counts to.
     pub now: u64,
     /// What each backend offers a new session, in declared order.
@@ -101,27 +73,7 @@ impl Default for Reading {
 impl Reading {
     /// Reads `merge` as it stands, on this machine's clock.
     pub fn of(merge: &Merge) -> Self {
-        let down = merge
-            .down()
-            .into_iter()
-            .map(|missing| {
-                let (reason, reconnecting, restarting) = match missing.link {
-                    LinkState::Reconnecting { reason } => (reason, true, false),
-                    LinkState::Restarting { .. } => (None, true, true),
-                    LinkState::Down { reason } => (reason, false, false),
-                    _ => (None, false, false),
-                };
-                Down {
-                    backend: missing.backend,
-                    relayed: missing.relayed,
-                    agents: missing.agents,
-                    reason,
-                    reconnecting,
-                    restarting,
-                    away: missing.away,
-                }
-            })
-            .collect();
+        let down = merge.down();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| {
@@ -463,9 +415,15 @@ pub(crate) fn waiting_words(waiting: usize) -> Option<String> {
 
 /// The links being dialled again: one or two by name, more by count. They are
 /// restarting only when every one of them is.
-pub(crate) fn reconnecting_words(down: &[Down]) -> Option<String> {
-    let reconnecting: Vec<&Down> = down.iter().filter(|down| down.reconnecting).collect();
-    let doing = if reconnecting.iter().all(|down| down.restarting) {
+pub(crate) fn reconnecting_words(down: &[Missing]) -> Option<String> {
+    let reconnecting: Vec<&Missing> = down
+        .iter()
+        .filter(|down| down.link.is_redialled())
+        .collect();
+    let doing = if reconnecting
+        .iter()
+        .all(|down| matches!(down.link, LinkState::Restarting { .. }))
+    {
         "Restarting"
     } else {
         "Reconnecting to"
@@ -486,16 +444,18 @@ pub(crate) fn unapplied_words(unapplied: bool) -> Option<String> {
 }
 
 /// The links not dialled again: one with its reason, two by name, more by count.
-pub(crate) fn down_words(down: &[Down]) -> Option<String> {
-    let down: Vec<&Down> = down
+pub(crate) fn down_words(down: &[Missing]) -> Option<String> {
+    let down: Vec<&Missing> = down
         .iter()
-        .filter(|down| !down.reconnecting && !down.away)
+        .filter(|down| !down.link.is_redialled() && !down.away)
         .collect();
     match down.as_slice() {
         [] => None,
-        [one] => Some(match &one.reason {
-            Some(reason) => format!("{}: link down, {reason}", one.name()),
-            None => format!("{}: link down", one.name()),
+        [one] => Some(match &one.link {
+            LinkState::Down {
+                reason: Some(reason),
+            } => format!("{}: link down, {reason}", one.name()),
+            _ => format!("{}: link down", one.name()),
         }),
         [first, second] => Some(format!(
             "{} and {}: links down",
@@ -936,13 +896,13 @@ pub(crate) mod tests {
 
     #[test]
     fn down_links_are_named_then_counted() {
-        let down = |backend: &str, reason: Option<&str>| Down {
+        let down = |backend: &str, reason: Option<&str>| Missing {
             backend: backend.into(),
             relayed: None,
             agents: Vec::new(),
-            reason: reason.map(str::to_string),
-            reconnecting: false,
-            restarting: false,
+            link: LinkState::Down {
+                reason: reason.map(str::to_string),
+            },
             away: false,
         };
         assert_eq!(down_words(&[]), None);
@@ -971,13 +931,13 @@ pub(crate) mod tests {
 
     #[test]
     fn a_closed_server_is_no_failure_and_its_rows_still_wait_for_it() {
-        let editor = Down {
+        let editor = Missing {
             backend: LOCAL.into(),
             relayed: Some("VS Code".to_string()),
             agents: vec!["vscode/claude".to_string()],
-            reason: Some("VS Code is not running".to_string()),
-            reconnecting: false,
-            restarting: false,
+            link: LinkState::Down {
+                reason: Some("VS Code is not running".to_string()),
+            },
             away: true,
         };
         assert_eq!(down_words(std::slice::from_ref(&editor)), None);
@@ -990,13 +950,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_prompt_kept_on_a_relayed_servers_row_names_that_server() {
-        let lean = Down {
+        let lean = Missing {
             backend: LOCAL.into(),
             relayed: Some("Lean".to_string()),
             agents: vec!["lean/claude".to_string()],
-            reason: None,
-            reconnecting: true,
-            restarting: false,
+            link: LinkState::Reconnecting { reason: None },
             away: false,
         };
         let relayed = row("s", &json!({"agent": "lean/claude"}));
@@ -1013,14 +971,19 @@ pub(crate) mod tests {
 
     #[test]
     fn a_relayed_server_is_named_by_its_own_name() {
-        let relayed = |reconnecting| Down {
-            backend: LOCAL.into(),
-            relayed: Some("Build host".to_string()),
-            agents: Vec::new(),
-            reason: Some("the connection closed".to_string()),
-            reconnecting,
-            restarting: false,
-            away: false,
+        let relayed = |reconnecting| {
+            let reason = Some("the connection closed".to_string());
+            Missing {
+                backend: LOCAL.into(),
+                relayed: Some("Build host".to_string()),
+                agents: Vec::new(),
+                link: if reconnecting {
+                    LinkState::Reconnecting { reason }
+                } else {
+                    LinkState::Down { reason }
+                },
+                away: false,
+            }
         };
         assert_eq!(
             down_words(&[relayed(false)]).as_deref(),
@@ -1034,14 +997,19 @@ pub(crate) mod tests {
 
     #[test]
     fn reconnecting_links_are_named_then_counted_apart_from_down_ones() {
-        let link = |backend: &str, reconnecting: bool| Down {
-            backend: backend.into(),
-            relayed: None,
-            agents: Vec::new(),
-            reason: Some("connection refused".to_string()),
-            reconnecting,
-            restarting: false,
-            away: false,
+        let link = |backend: &str, reconnecting: bool| {
+            let reason = Some("connection refused".to_string());
+            Missing {
+                backend: backend.into(),
+                relayed: None,
+                agents: Vec::new(),
+                link: if reconnecting {
+                    LinkState::Reconnecting { reason }
+                } else {
+                    LinkState::Down { reason }
+                },
+                away: false,
+            }
         };
         let refused = link("attic", false);
         assert_eq!(reconnecting_words(std::slice::from_ref(&refused)), None);
@@ -1070,13 +1038,11 @@ pub(crate) mod tests {
 
     #[test]
     fn restarting_links_are_named_then_counted() {
-        let link = |backend: &str| Down {
+        let link = |backend: &str| Missing {
             backend: backend.into(),
             relayed: None,
             agents: Vec::new(),
-            reason: None,
-            reconnecting: true,
-            restarting: true,
+            link: LinkState::Restarting { said: true },
             away: false,
         };
         for (down, said) in [
@@ -1096,13 +1062,15 @@ pub(crate) mod tests {
 
     #[test]
     fn one_link_lost_unannounced_keeps_the_reconnecting_words() {
-        let link = |backend: &str, restarting: bool| Down {
+        let link = |backend: &str, restarting: bool| Missing {
             backend: backend.into(),
             relayed: None,
             agents: Vec::new(),
-            reason: None,
-            reconnecting: true,
-            restarting,
+            link: if restarting {
+                LinkState::Restarting { said: true }
+            } else {
+                LinkState::Reconnecting { reason: None }
+            },
             away: false,
         };
         assert_eq!(

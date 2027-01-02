@@ -126,8 +126,10 @@ pub struct Written {
     pub path: PathBuf,
     /// What the hook's entry in it is.
     pub entry: String,
-    /// False when the file was already as asked, and was left alone.
+    /// False when the file was already as asked, or could not be made so, and was left alone.
     pub changed: bool,
+    /// Why the entry an uninstall was to take out may still be there.
+    pub left: Option<String>,
 }
 
 /// Why an install or an uninstall did not finish. An untrusted hook is already in its file.
@@ -337,17 +339,28 @@ impl Agent {
         Ok(written)
     }
 
-    /// Takes the hook out of the agent's configuration, whichever `uniji` wrote it. Codex keeps
-    /// its trust in the hash, which only the same hook in the same place meets again.
+    /// Takes the hook out of the agent's configuration, whichever `uniji` wrote it, with the
+    /// agent's trust in it and each file that leaves with nothing in it. Codex's trust goes
+    /// through Codex; where it cannot, the hook still goes, and [`Written::left`] says why.
     ///
     /// # Errors
     ///
     /// As [`Self::install`].
     pub fn uninstall(self, machine: &Machine<'_>) -> Result<Vec<Written>, ShimError> {
-        self.files(machine)
+        // Codex lists a hook's trust only while the hook is in its file.
+        let trust = (self == Self::Codex).then(|| codex::held_trust(machine));
+        let mut written = self
+            .files(machine)
             .into_iter()
             .map(|file| file.rewritten(&file.without))
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(trust) = trust {
+            written.extend(codex::drop_trust(machine, trust)?);
+        }
+        if self == Self::OpenCode && written.iter().any(|file| file.changed) {
+            opencode::drop_empty_folder(machine);
+        }
+        Ok(written)
     }
 }
 
@@ -389,6 +402,7 @@ impl ShimFile {
                     path: self.path.clone(),
                     entry: self.entry.clone(),
                     changed,
+                    left: None,
                 });
             }
         }
@@ -404,9 +418,7 @@ impl ShimFile {
             if self.read()? != held {
                 return Ok(false);
             }
-            linked(&self.path)
-                .and_then(std::fs::remove_file)
-                .map_err(|error| self.failed(error))?;
+            delete(&self.path).map_err(|error| self.failed(error))?;
             return Ok(true);
         }
         let staged = stage(&self.path, wanted).map_err(|error| self.failed(error))?;
@@ -448,6 +460,11 @@ fn linked(path: &Path) -> std::io::Result<PathBuf> {
     } else {
         Err(error)
     }
+}
+
+/// Deletes the file `path` names, through links.
+fn delete(path: &Path) -> std::io::Result<()> {
+    linked(path).and_then(std::fs::remove_file)
 }
 
 /// Writes `text` beside the file, to be swapped in whole with the file's permissions. A link is
@@ -559,6 +576,7 @@ mod tests {
         Agent::OpenCode.uninstall(&here).expect("uninstalls");
         assert!(!plugin.exists());
 
+        std::fs::create_dir(plugin.parent().expect("a folder")).expect("creates");
         std::fs::write(&plugin, "export default {}").expect("writes");
         let saved_meanwhile = &Agent::OpenCode.files(&here)[0];
         assert!(!saved_meanwhile.replaced(&text, "").expect("reads"));
@@ -567,6 +585,140 @@ mod tests {
         assert!(matches!(error, ShimError::Unreadable { .. }), "{error}");
         assert!(!Agent::OpenCode.uninstall(&here).expect("leaves it")[0].changed);
         assert!(plugin.exists());
+    }
+
+    fn left_in(dir: &Path) -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(dir).expect("lists");
+        entries
+            .map(|entry| entry.expect("an entry").path())
+            .flat_map(|path| {
+                let below = if path.is_dir() {
+                    left_in(&path)
+                } else {
+                    vec![]
+                };
+                let is_kept = path.is_file() || path.ends_with("plugins");
+                below.into_iter().chain(is_kept.then_some(path))
+            })
+            .collect()
+    }
+
+    fn nothing_is_left_of(agent: Agent) {
+        let home = tempfile::tempdir().expect("a home");
+        let here = machine(home.path(), Path::new("/opt/uniji"));
+        let written = agent.install(&here).expect("installs");
+        assert!(written.iter().all(|file| file.path.is_file()));
+
+        let done = agent.uninstall(&here).expect("uninstalls");
+
+        assert!(done.iter().all(|file| file.changed && file.left.is_none()));
+        assert_eq!(left_in(home.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn nothing_is_left_of_claudes_hook() {
+        nothing_is_left_of(Agent::Claude);
+    }
+
+    #[test]
+    fn nothing_is_left_of_codexs_hook_nor_of_its_trust() {
+        nothing_is_left_of(Agent::Codex);
+    }
+
+    #[test]
+    fn nothing_is_left_of_opencodes_hook_nor_of_its_folder() {
+        nothing_is_left_of(Agent::OpenCode);
+    }
+
+    #[test]
+    fn nothing_is_left_of_hermes_hook_nor_of_its_approvals() {
+        nothing_is_left_of(Agent::Hermes);
+    }
+
+    #[test]
+    fn a_plugins_folder_with_a_persons_own_plugin_stays() {
+        let home = tempfile::tempdir().expect("a home");
+        let here = machine(home.path(), Path::new("/opt/uniji"));
+        Agent::OpenCode.install(&here).expect("installs");
+        let plugins = home.path().join(".config/opencode/plugins");
+        std::fs::write(plugins.join("mine.js"), "").expect("writes");
+        Agent::OpenCode.uninstall(&here).expect("uninstalls");
+        assert_eq!(left_in(&plugins), [plugins.join("mine.js")]);
+    }
+
+    #[test]
+    fn an_uninstall_takes_codexs_trust_in_our_hook_alone_whichever_uniji_wrote_it() {
+        let home = tempfile::tempdir().expect("a home");
+        let codex = home.path().join(".codex");
+        std::fs::create_dir(&codex).expect("creates");
+        let config = codex.join("config.toml");
+        let hooks = codex.join("hooks.json");
+        let mine = "{\"hooks\": {\"Stop\": [{\"hooks\": [{\n\"command\": \"mine\"\n}]}]}}";
+        std::fs::write(&hooks, mine).expect("writes");
+        // The fake Codex's key and hash of the command `mine`.
+        let hash = "sha256:18586810464";
+        let hooks = std::fs::canonicalize(hooks).expect("resolves");
+        let key = format!("{}:{hash}", hooks.display());
+        let theirs =
+            format!("model = \"x\"\n\n[hooks.state.\"{key}\"]\ntrusted_hash = \"{hash}\"\n");
+        std::fs::write(&config, &theirs).expect("writes");
+        let read = || std::fs::read_to_string(&config).expect("reads");
+        let here = machine(home.path(), Path::new("/opt/uniji"));
+        Agent::Codex.install(&here).expect("installs");
+        assert_ne!(read(), theirs);
+
+        let moved = machine(home.path(), Path::new("/usr/bin/uniji"));
+        let done = Agent::Codex.uninstall(&moved).expect("uninstalls");
+
+        assert_eq!(read(), theirs);
+        assert_eq!(done[1].path, config);
+        assert!(done[1].changed);
+    }
+
+    #[test]
+    fn a_refused_uninstall_leaves_codex_trusting_the_hook() {
+        let home = tempfile::tempdir().expect("a home");
+        let here = machine(home.path(), Path::new("/opt/uniji"));
+        let hooks = home.path().join(".codex/hooks.json");
+        Agent::Codex.install(&here).expect("installs");
+        let mut file: Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks).expect("reads")).expect("JSON");
+        let group = file["hooks"]["PreToolUse"][0]["hooks"].as_array_mut();
+        group
+            .expect("a list")
+            .push(serde_json::json!({"type": "command", "command": "mine"}));
+        std::fs::write(&hooks, format!("{file:#}")).expect("writes");
+
+        Agent::Codex.uninstall(&here).expect_err("mine would move");
+
+        let commands = codex::commands(here.uniji);
+        assert!(codex::trusts(&here, &commands).expect("asks"));
+    }
+
+    #[test]
+    fn a_trust_codex_cannot_be_asked_to_drop_is_said_and_the_hook_still_goes() {
+        let home = tempfile::tempdir().expect("a home");
+        let here = machine(home.path(), Path::new("/opt/uniji"));
+        let codex = home.path().join(".codex");
+        let uninstalled = |machine: &Machine<'_>| {
+            Agent::Codex.install(&here).expect("installs");
+            let done = Agent::Codex.uninstall(machine).expect("uninstalls");
+            assert!(done[0].changed);
+            assert!(!codex.join("hooks.json").exists());
+            assert!(!done[1].changed);
+            assert!(codex.join("config.toml").exists());
+            done[1].left.clone().expect("says why")
+        };
+        let why = uninstalled(&Machine {
+            declared: &|_| None,
+            ..machine(home.path(), Path::new("/opt/uniji"))
+        });
+        assert!(why.contains("no `codex` on PATH"), "{why}");
+
+        Agent::Codex.install(&here).expect("installs");
+        std::fs::write(codex.join("stubborn"), "").expect("writes");
+        let why = uninstalled(&here);
+        assert!(why.contains("still holds"), "{why}");
     }
 
     #[test]

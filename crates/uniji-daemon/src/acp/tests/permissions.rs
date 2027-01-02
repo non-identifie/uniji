@@ -1,5 +1,6 @@
 use super::*;
-use crate::asks::Kind;
+use crate::acp::asks::runs_in_a_shell;
+use crate::asks::{Arrival, Kind};
 use crate::permission::Permission;
 use uniji_protocol::entry::EntryBody;
 
@@ -180,7 +181,15 @@ async fn a_request_with_no_options_is_refused_unraised() {
         let _ = told.send(answer);
         Ok(())
     }));
-    await_permission(state.clone(), "stub".to_string(), 1, request, open).await;
+    await_permission(
+        state.clone(),
+        "stub".to_string(),
+        1,
+        request,
+        open,
+        Arrival::next(),
+    )
+    .await;
     assert_eq!(
         agent.try_recv(),
         Ok(Err(agent_client_protocol::Error::invalid_params()))
@@ -220,4 +229,21 @@ async fn a_form_is_raised_in_the_order_its_agent_asks() {
             json!({"order": order})
         );
     }
+}
+
+#[test]
+fn an_mcp_call_an_agent_reports_as_execute_runs_in_no_shell() {
+    let held = |source: &str| -> v2::ToolCallUpdate {
+        serde_json::from_value(json!({
+            "toolCallId": "call_1", "kind": "execute",
+            "_meta": {"sh.uniji/toolCall": {
+                "source": {"type": source, "server": "db", "tool": "run"},
+            }},
+        }))
+        .expect("a call")
+    };
+    let request = ToolCallUpdate::new("call_1", ToolCallUpdateFields::new());
+    assert!(!runs_in_a_shell(&request, Some(&held("mcp"))));
+    assert!(runs_in_a_shell(&request, Some(&held("builtin"))));
+    assert!(!runs_in_a_shell(&request, None));
 }

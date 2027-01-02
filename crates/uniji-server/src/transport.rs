@@ -21,17 +21,15 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
 use anyhow::{Result, bail};
 use futures::{SinkExt, StreamExt};
-use tokio::io::{
-    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
-};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Notify};
-use tokio::task::JoinHandle;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_util::io::InspectReader;
+use tokio_util::task::AbortOnDropHandle;
 use uniji_protocol::envelope::{Envelope, ResponsePayload, RpcError};
 
 /// The largest message either side may send, on either transport.
@@ -197,72 +195,30 @@ where
 /// How many inbound bytes a server reads between two unsolicited pongs.
 pub(crate) const ACK_EVERY: u64 = 64 * 1024;
 
-/// A server's byte stream, counting what its reader takes off the socket.
+/// Raised once per 64 KiB a [`landed`] stream reads.
+#[derive(Debug, Clone)]
+pub struct Landings(Arc<Notify>);
+
+/// Counts what a server's reader takes off `inner`, raising the returned [`Landings`].
 ///
 /// Wraps the stream before the upgrade, so it counts the bytes of every frame
 /// rather than whole messages: a 12 MiB upload is acknowledged as it lands, not
 /// once it is complete.
-#[derive(Debug)]
-pub struct Landed<S> {
-    inner: S,
-    read: u64,
-    next_ack: u64,
-    landings: Arc<Notify>,
-}
-
-/// Raised once per 64 KiB a [`Landed`] stream reads.
-#[derive(Debug, Clone)]
-pub struct Landings(Arc<Notify>);
-
-impl<S> Landed<S> {
-    /// Counts what is read from `inner`, raising the returned [`Landings`].
-    pub fn new(inner: S) -> (Self, Landings) {
-        let landings = Arc::new(Notify::new());
-        let landed = Self {
-            inner,
-            read: 0,
-            next_ack: ACK_EVERY,
-            landings: Arc::clone(&landings),
-        };
-        (landed, Landings(landings))
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for Landed<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let before = buf.filled().len();
-        let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
-        self.read += (buf.filled().len() - before) as u64;
-        if self.read >= self.next_ack {
-            self.next_ack = (self.read / ACK_EVERY + 1) * ACK_EVERY;
+pub fn landed<S: AsyncRead>(inner: S) -> (InspectReader<S, impl FnMut(&[u8])>, Landings) {
+    let landings = Arc::new(Notify::new());
+    let raised = Arc::clone(&landings);
+    let mut read = 0;
+    let mut next_ack = ACK_EVERY;
+    let counted = InspectReader::new(inner, move |bytes| {
+        read += bytes.len() as u64;
+        if read >= next_ack {
+            next_ack = (read / ACK_EVERY + 1) * ACK_EVERY;
             // A stored permit coalesces landings the acking task has not yet
             // answered: a pong says the server is reading, not how much.
-            self.landings.notify_one();
+            raised.notify_one();
         }
-        polled
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for Landed<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
+    });
+    (counted, Landings(landings))
 }
 
 type SharedSink<S> = Arc<Mutex<futures::stream::SplitSink<WebSocketStream<S>, Message>>>;
@@ -275,14 +231,8 @@ type SharedSink<S> = Arc<Mutex<futures::stream::SplitSink<WebSocketStream<S>, Me
 /// what keeps a slow upload's link from reading as silent.
 #[derive(Debug)]
 pub struct AckedWsSink<S> {
+    acking: AbortOnDropHandle<()>,
     sink: SharedSink<S>,
-    acking: JoinHandle<()>,
-}
-
-impl<S> Drop for AckedWsSink<S> {
-    fn drop(&mut self) {
-        self.acking.abort();
-    }
 }
 
 impl<S> LineSink for AckedWsSink<S>
@@ -312,7 +262,7 @@ where
     let (sink, source) = socket.split();
     let sink: SharedSink<S> = Arc::new(Mutex::new(sink));
     let acks = Arc::clone(&sink);
-    let acking = tokio::spawn(async move {
+    let acking = AbortOnDropHandle::new(tokio::spawn(async move {
         loop {
             landings.0.notified().await;
             if acks
@@ -325,8 +275,8 @@ where
                 return;
             }
         }
-    });
-    (WsStream(source), AckedWsSink { sink, acking })
+    }));
+    (WsStream(source), AckedWsSink { acking, sink })
 }
 
 #[cfg(test)]
@@ -339,11 +289,11 @@ mod tests {
 
     async fn acked_pair() -> (
         WebSocketStream<tokio::io::DuplexStream>,
-        WsStream<Landed<tokio::io::DuplexStream>>,
-        AckedWsSink<Landed<tokio::io::DuplexStream>>,
+        impl LineStream,
+        impl LineSink,
     ) {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let (server_io, landings) = Landed::new(server_io);
+        let (server_io, landings) = landed(server_io);
         let (client, server) = tokio::join!(
             tokio_tungstenite::client_async("ws://localhost/", client_io),
             tokio_tungstenite::accept_async(server_io),

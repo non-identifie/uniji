@@ -641,10 +641,6 @@ mod tests {
     use std::time::Duration;
 
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use uniji_protocol::{
-        request::ClientRequest,
-        session::{NewSessionRequest, NewSessionResponse},
-    };
 
     use super::*;
 
@@ -665,7 +661,7 @@ mod tests {
         );
     }
     use crate::adapter::running_sender;
-    use crate::ipc::handle_request;
+    use crate::testing::requests::started;
     use crate::testing::{Gate, HostedStub, harness, plain_stub_runner};
     use uniji_adapter_host::hosted::host_paths;
 
@@ -678,21 +674,6 @@ mod tests {
         std::fs::create_dir_all(hosts_dir).expect("the hosts dir");
         let socket = host_paths(hosts_dir, "stub", generation).socket;
         std::os::unix::net::UnixListener::bind(socket).expect("bind")
-    }
-
-    async fn new_session(state: &Arc<SharedState>) -> String {
-        let created = handle_request(
-            ClientRequest::NewSession(
-                NewSessionRequest::default().with_adapter("stub".to_string()),
-            ),
-            state,
-        )
-        .await
-        .expect("a created session");
-        serde_json::from_value::<NewSessionResponse>(created)
-            .expect("decodes")
-            .session_id
-            .to_string()
     }
 
     /// Leaves a prompt the gated stub never answers outstanding on `socket`,
@@ -840,7 +821,7 @@ mod tests {
         let report = reattach(&state, &hosts, Unsettled::new()).await;
         assert_eq!(report.adopted, vec![("stub".to_string(), 4)]);
         assert!(running_sender(&state, "stub").await.is_some());
-        let session = new_session(&state).await;
+        let session = started(&state, Some("stub")).await;
         assert!(session.starts_with("stub:4:hosted"), "{session}");
         assert_eq!(host.agents_started(), 1);
     }

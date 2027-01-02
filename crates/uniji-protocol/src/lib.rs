@@ -11,7 +11,7 @@
 //!
 //! # Versions
 //!
-//! This release holds wire version **0.1.2** of the Uniji protocol, the version a peer
+//! This release holds wire version **0.1.3** of the Uniji protocol, the version a peer
 //! reads from `initialize` ([`initialize::protocol_version`]), and the crate's version is
 //! that wire version. While it is 0.1, a wire break moves only the patch, and a release
 //! that only changes the Rust API keeps the version it had.
@@ -52,6 +52,7 @@ pub mod elicitation;
 pub mod entry;
 pub mod envelope;
 pub mod event;
+pub mod external_link;
 pub mod file;
 pub mod file_link;
 pub mod initialize;

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use uniji_ahp::Hub;
 use uniji_ahp::testing::FakeHost;
-use uniji_server::testing::cases::{Because, Known, Stage, Subject};
+use uniji_server::testing::cases::{Known, Stage, Subject};
 
 use crate::common::{CHAT, SESSION, chat_state, hub, message, session_state, summary};
 
@@ -61,18 +61,7 @@ fn form() -> Value {
 impl Subject for Ahp {
     type Hub = Hub;
 
-    const KNOWN: &'static [Known] = &[
-        Known {
-            case: "archiving_stops_the_running_turn",
-            fails_with: "was not told to stop the turn",
-            because: Because::Task("uniji-ahp-archive-stops-turn"),
-        },
-        Known {
-            case: "archiving_files_the_session_asleep",
-            fails_with: "no row was pushed archived and asleep",
-            because: Because::Task("uniji-ahp-archive-stops-turn"),
-        },
-    ];
+    const KNOWN: &'static [Known] = &[];
 
     async fn at(stage: Stage) -> Self {
         let active = match stage {

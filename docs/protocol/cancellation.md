@@ -166,6 +166,10 @@ of one elicitation stops no turn ([elicitation.md](./elicitation.md#cancelling))
   request belongs to is read as [session-state.md](./session-state.md#state)
   says. Closing or deleting the session resolves them, since no agent is left
   to act on an answer.
+- An elicitation its agent marks as one the turn does not wait for is background
+  work's, even when it is raised while a turn runs. It stays pending through both
+  sweeps, until it is answered or a person types a message
+  ([elicitation.md](./elicitation.md#a-question-the-turn-does-not-wait-for)).
 
 > **Divergence.** A server whose agent records
 > its own answer to a permission its turn left pending resolves it with that

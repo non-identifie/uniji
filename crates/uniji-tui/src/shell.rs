@@ -22,7 +22,7 @@ use crate::controls::{self, Chooser, Control};
 use crate::draw::FLOOR;
 use crate::keymap::{self, Action};
 use crate::marks::Marks;
-use crate::new_session::{self, NewSession, Opening, Start};
+use crate::new_session::{NewSession, Opening, Start};
 use crate::option_set::Unconfirmed;
 use crate::page::{self, Anchor, Laid, Rest};
 use crate::palette::{Outcome, Palette};
@@ -33,6 +33,7 @@ pub use crate::requests::Request;
 use crate::background::{self, Work};
 use crate::row_actions::Rename;
 use crate::rows::{self, Kind, Level, Live, Row, Slot};
+use crate::secret;
 use crate::sessions::{self, Filed, Reading};
 use crate::stage::Stage;
 use crate::usage;
@@ -99,6 +100,7 @@ pub struct Shell {
     /// the newest line.
     pub(crate) held_at: Option<Anchor>,
     window: Option<Size>,
+    pub(crate) hyperlinks: bool,
     pub(crate) front: Pane,
     /// The list stays beside the transcript wherever the window holds both.
     pub(crate) pinned: bool,
@@ -155,7 +157,11 @@ pub struct Shell {
     asks: Vec<Ask>,
     /// The asks answered here, left off the card until they leave.
     answered_here: HashSet<String>,
-    forms: HashMap<String, Form>,
+    pub(crate) forms: HashMap<String, Form>,
+    /// The sessions whose question left while its secret was typed, until Escape.
+    pub(crate) held: HashSet<SessionKey>,
+    /// The same, of a session that left the list along with its question.
+    pub(crate) held_with_no_session: bool,
     /// The docked ask, and which of its items Tab last chose.
     choosing: Option<(String, usize)>,
     /// What the card says over an ask: why an answer did not go, or was refused.
@@ -245,7 +251,7 @@ impl Shell {
             match palette.press(key, &offered) {
                 Outcome::Stay => {}
                 Outcome::Close => self.palette = None,
-                Outcome::Run(action) => {
+                Outcome::Take(action) => {
                     self.palette = None;
                     self.run(action);
                 }
@@ -254,9 +260,9 @@ impl Shell {
         }
         if let Some(chooser) = &mut self.chooser {
             match chooser.press(key) {
-                controls::Outcome::Stay => {}
-                controls::Outcome::Close => self.chooser = None,
-                controls::Outcome::Set(option, value) => {
+                Outcome::Stay => {}
+                Outcome::Close => self.chooser = None,
+                Outcome::Take((option, value)) => {
                     self.chooser = None;
                     if let Some(row) = self.open() {
                         let session = row.key.clone();
@@ -268,22 +274,22 @@ impl Shell {
         }
         if let Some(view) = &mut self.usage {
             let drawn = usage::drawn(self.reading.accounts.as_deref());
-            if view.press(key, &drawn, self.reading.now) == usage::Outcome::Close {
+            if view.press(key, &drawn, self.reading.now) == Outcome::Close {
                 self.usage = None;
             }
             return;
         }
         if let Some(view) = &mut self.background {
-            if view.press(key) == background::Outcome::Close {
+            if view.press(key) == Outcome::Close {
                 self.background = None;
             }
             return;
         }
         if let Some(picker) = &mut self.new_session {
             match picker.press(key) {
-                new_session::Outcome::Stay => {}
-                new_session::Outcome::Close => self.new_session = None,
-                new_session::Outcome::Chosen(chosen) => self.draft_on(*chosen),
+                Outcome::Stay => {}
+                Outcome::Close => self.new_session = None,
+                Outcome::Take(chosen) => self.draft_on(*chosen),
             }
             return;
         }
@@ -305,24 +311,21 @@ impl Shell {
             self.cursor = None;
             return;
         }
-        let Some(body) = self.transcript_lines(self.window_area()) else {
+        let Some(window) = self.window() else {
             return;
         };
-        let lines = self.page(body.width, Marks::Plain);
-        let height = usize::from(body.height);
-        let bottom = lines.len().saturating_sub(height);
-        let top = page::top(&lines, self.held_at, height);
-        let page = height.saturating_sub(2).max(1);
+        let top = window.top;
+        let page = window.height.saturating_sub(2).max(1);
         let next = match key.code {
             KeyCode::Up => top.saturating_sub(1),
             KeyCode::Down => top + 1,
             KeyCode::PageUp => top.saturating_sub(page),
             KeyCode::PageDown => top + page,
             KeyCode::Home => 0,
-            KeyCode::End => bottom,
+            KeyCode::End => window.bottom(),
             _ => return,
         };
-        self.held_at = lines.get(next).filter(|_| next < bottom).map(Anchor::of);
+        self.held_at = window.held_at(next);
     }
 
     fn next_waiting(&self) -> Option<SessionKey> {
@@ -352,6 +355,9 @@ impl Shell {
     }
 
     fn press_in_the_list(&mut self, key: KeyEvent) {
+        if self.held_with_no_session && self.press_during_the_hold(key) {
+            return;
+        }
         self.list_said = None;
         if self.rename.is_some() {
             return self.press_in_the_rename(key);
@@ -368,10 +374,10 @@ impl Shell {
         }
         let typing = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
         let Some(query) = &mut self.search else {
-            if let KeyCode::Char(typed) = key.code
-                && typing
-            {
-                self.write(typed.encode_utf8(&mut [0; 4]));
+            match key.code {
+                KeyCode::Char(typed) if typing => self.write(typed.encode_utf8(&mut [0; 4])),
+                KeyCode::Esc => self.release_the_composer(),
+                _ => {}
             }
             return;
         };
@@ -440,7 +446,12 @@ impl Shell {
                     self.opening(),
                 ));
             }
+            Action::EditDraft if self.composer_held() => {}
             Action::EditDraft => {
+                if self.secret_page().is_some() {
+                    self.say_of_the_secret("A secret answer is not handed to an editor");
+                    return;
+                }
                 self.to_edit = self.draft_mut().map(|draft| draft.text().to_string());
                 self.tidy();
             }
@@ -572,6 +583,7 @@ impl Shell {
             self.usage = None;
         }
         if self.open.is_some() && self.open().is_none() {
+            self.hold_what_the_session_leaves();
             self.open = None;
             self.transcript = None;
             self.held_at = None;
@@ -650,6 +662,12 @@ impl Shell {
         self.window = Some(window);
     }
 
+    /// Whether the terminal draws hyperlinks, which makes the page's lines
+    /// shorter: a scroll counts them as [`Self::draw`] lays them.
+    pub fn hyperlinking(&mut self, hyperlinks: bool) {
+        self.hyperlinks = hyperlinks;
+    }
+
     /// Whether something on screen moves: the open session's working line
     /// while its turn runs, or the wordmark's one sweep.
     pub fn beating(&self) -> bool {
@@ -705,7 +723,7 @@ impl Shell {
     /// Every line of the open transcript at the level in force, laid out for
     /// `width` cells and with no colour: what the window scrolls over.
     pub fn transcript_text(&self, width: u16) -> Vec<String> {
-        self.page(width, Marks::Plain)
+        self.page(width, Marks::Plain, self.hyperlinks)
             .iter()
             .map(|laid| laid.runs.iter().map(|run| run.text.as_str()).collect())
             .collect()
@@ -713,14 +731,14 @@ impl Shell {
 
     /// A mark is one cell in either set, so where a line falls is read the
     /// same with the plain marks as with those a frame draws.
-    pub(crate) fn page(&self, pane: u16, marks: Marks) -> Vec<Laid> {
-        let mut lines = page::lay(&self.rows(self.level), usize::from(pane), marks);
+    pub(crate) fn page(&self, pane: u16, marks: Marks, hyperlinks: bool) -> Vec<Laid> {
+        let mut lines = page::lay(&self.rows(self.level), usize::from(pane), marks, hyperlinks);
         if self
             .open()
             .is_none_or(|open| open.key.backend.0 != crate::LOCAL)
         {
             for laid in &mut lines {
-                laid.link = None;
+                laid.links.retain(|link| !link.is_to_a_file());
             }
         }
         lines
@@ -760,10 +778,8 @@ impl Shell {
     }
 
     fn top_line(&self) -> Option<Anchor> {
-        let body = self.transcript_lines(self.window_area())?;
-        let lines = self.page(body.width, Marks::Plain);
-        let top = page::top(&lines, self.held_at, usize::from(body.height));
-        lines.get(top).map(Anchor::of)
+        let window = self.window()?;
+        window.lines.get(window.top).map(Anchor::of)
     }
 
     /// What the merge last read.
@@ -863,18 +879,7 @@ impl Shell {
             backend: made.chosen.backend,
             id,
         };
-        self.sending.insert(
-            key.clone(),
-            Echo {
-                text: made.prompt.clone(),
-                prompts_before: 0,
-                held: None,
-            },
-        );
-        self.requests.push(Request::Prompt {
-            session: key.clone(),
-            text: made.prompt,
-        });
+        self.prompt(key.clone(), made.prompt, 0);
         if self.watching == Some(start.token) && self.open.is_none() {
             self.watching = None;
             self.search = None;
@@ -951,7 +956,7 @@ impl Shell {
     /// Takes what the editor saved in place of the draft, or says why the
     /// editor did not run and keeps the draft.
     pub fn edited(&mut self, saved: Result<String, String>) {
-        if let Some(draft) = self.draft_mut() {
+        if let Some(draft) = self.prompt_mut() {
             match saved {
                 Ok(text) => draft.set(text),
                 Err(reason) => {
@@ -973,9 +978,7 @@ impl Shell {
         if self.usage.is_some() || self.background.is_some() {
             return;
         }
-        let field = self.palette.is_some()
-            || self.chooser.is_some()
-            || self.new_session.is_some()
+        let field = self.an_overlay_has_the_keyboard()
             || self.search_has_the_keyboard()
             || self.find_has_the_keyboard()
             || self.rename_has_the_keyboard();
@@ -991,18 +994,31 @@ impl Shell {
     /// composer: with no session open, no new session drafted and no start
     /// drawn.
     pub fn draft(&self) -> Option<Draft> {
-        match self.shown() {
+        let held = self.composer_held();
+        let mut draft = match self.shown() {
             Shown::Session(row) => {
                 let mut draft = self.drafts.get(&row.key).cloned().unwrap_or_default();
-                if draft.said.is_none() {
+                if draft.said.is_none() && !held {
                     draft.said = self.staged_says(&row.key);
                 }
-                Some(draft)
+                if let Some((ask, page)) = self.secret_page() {
+                    let said = draft.said;
+                    draft = self
+                        .forms
+                        .get(&ask)
+                        .map_or_else(|| Form::default().secret(&page), |form| form.secret(&page));
+                    draft.said = draft.said.or(said);
+                }
+                draft
             }
-            Shown::Fresh(fresh) => Some(fresh.draft.clone()),
-            Shown::Start(_) => Some(Draft::default()),
-            Shown::Nothing => None,
+            Shown::Fresh(fresh) => fresh.draft.clone(),
+            Shown::Start(_) => Draft::default(),
+            Shown::Nothing => return None,
+        };
+        if held {
+            draft.said = Some(secret::question_left(draft.said));
         }
+        Some(draft)
     }
 
     /// What the composer says over the draft it kept.
@@ -1038,6 +1054,7 @@ impl Shell {
 
     fn offer_commands(&mut self) {
         let draft = match self.shown() {
+            _ if self.offers_nothing() => None,
             Shown::Session(row) => self.drafts.get(&row.key).cloned(),
             _ => None,
         };
@@ -1111,7 +1128,16 @@ impl Shell {
         }
     }
 
+    /// Where a letter typed in the composer goes.
     pub(crate) fn draft_mut(&mut self) -> Option<&mut Draft> {
+        if let Some((ask, page)) = self.secret_page() {
+            return Some(self.forms.entry(ask).or_default().secret_mut(page));
+        }
+        self.prompt_mut()
+    }
+
+    /// The draft of the next prompt, also while a secret answer is typed.
+    fn prompt_mut(&mut self) -> Option<&mut Draft> {
         match self.shown() {
             Shown::Session(row) => {
                 let key = row.key.clone();
@@ -1197,12 +1223,24 @@ impl Shell {
     }
 
     fn write(&mut self, typed: &str) {
+        if self.composer_held() {
+            if !self.held_with_no_session {
+                self.front = Pane::Transcript;
+            }
+            return;
+        }
         if self.draft_mut().is_none() && !self.draft_a_session() {
             return;
         }
         self.front = Pane::Transcript;
         if let Some(draft) = self.draft_mut() {
             draft.insert(typed);
+        }
+        if self.secret_page().is_some()
+            && let Some(prompt) = self.prompt_mut()
+        {
+            prompt.said = None;
+            self.tidy();
         }
         self.complete();
     }
@@ -1220,6 +1258,9 @@ impl Shell {
     fn complete(&mut self) {
         self.offer_commands();
         let held = self.completion.take();
+        if self.offers_nothing() {
+            return;
+        }
         let base = match self.shown() {
             Shown::Session(row) => row.info.cwd.clone().map(|cwd| {
                 let agent = row.info.uniji.adapter.clone();
@@ -1268,6 +1309,9 @@ impl Shell {
     /// The composer's own keys. `false` for a key it has no use for, which is
     /// then the transcript's.
     fn press_in_the_composer(&mut self, key: KeyEvent) -> bool {
+        if self.composer_held() && self.press_during_the_hold(key) {
+            return true;
+        }
         let typing = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
         let breaks = key
             .modifiers
@@ -1327,6 +1371,10 @@ impl Shell {
     fn send(&mut self) {
         self.completion = None;
         self.menu = None;
+        if self.secret_page().is_some() {
+            self.say_of_the_secret("A secret answers the question alone: tab to choose it");
+            return;
+        }
         if self.send_staged() {
             return;
         }
@@ -1540,15 +1588,7 @@ impl Shell {
                 continue;
             };
             let prompts_before = self.prompts_in(&session);
-            self.sending.insert(
-                session.clone(),
-                Echo {
-                    text: text.clone(),
-                    prompts_before,
-                    held: None,
-                },
-            );
-            self.requests.push(Request::Prompt { session, text });
+            self.prompt(session, text, prompts_before);
         }
     }
 
@@ -1584,13 +1624,18 @@ impl Shell {
     /// Takes the asks the merge holds for the open session. An ask that left
     /// takes what was answered or typed for it along.
     pub fn read_asks(&mut self, asks: Option<(SessionKey, Asks)>) {
+        let typed = self.secrets_being_typed();
         self.asks = asks
             .filter(|(session, _)| Some(session) == self.open.as_ref())
             .map(|(_, asks)| asks.pending().to_vec())
             .unwrap_or_default();
         let pending: HashSet<String> = self.asks.iter().map(Ask::id).collect();
+        if !typed.is_subset(&pending) {
+            self.hold_the_composer();
+        }
         self.answered_here.retain(|id| pending.contains(id));
         self.forms.retain(|id, _| pending.contains(id));
+        self.withdraw_what_is_offered();
         if self
             .card_said
             .as_ref()
@@ -1645,7 +1690,7 @@ impl Shell {
         &self.asks
     }
 
-    fn unanswered(&self) -> impl Iterator<Item = &Ask> {
+    pub(crate) fn unanswered(&self) -> impl Iterator<Item = &Ask> {
         self.asks
             .iter()
             .filter(|ask| !self.answered_here.contains(&ask.id()))
@@ -1725,6 +1770,7 @@ impl Shell {
             }
             Ask::Question(asked) => {
                 let draft = self.draft().map(|draft| draft.text().to_string());
+                let secret = self.secret_page().is_some();
                 let form = self.forms.entry(id.clone()).or_default();
                 let page = form.shown();
                 let picked = form.pick(asked, item, draft.as_deref().unwrap_or_default());
@@ -1742,17 +1788,19 @@ impl Shell {
                         return;
                     }
                     Picked::TookDraft => {
-                        if let Some(draft) = self.draft_mut() {
+                        if !secret && let Some(draft) = self.prompt_mut() {
                             draft.take();
                         }
                         self.tidy();
                         self.choosing = None;
+                        self.withdraw_what_is_offered();
                         return;
                     }
                     Picked::Moved => {
                         if turned {
                             self.choosing = None;
                         }
+                        self.withdraw_what_is_offered();
                         return;
                     }
                 }
@@ -1773,30 +1821,14 @@ impl Shell {
     /// goes back into its draft. A prompt held behind a decline that went is
     /// steered into the turn, where the turn still runs and takes one.
     pub fn replied(&mut self, ask: &str, answer: Result<(), String>) {
-        if answer.is_ok() {
-            let declined = self
-                .sending
-                .iter()
-                .find(|(_, echo)| echo.held.as_deref() == Some(ask))
-                .map(|(session, _)| session.clone())
-                .filter(|session| self.steerable(session));
-            if let Some(session) = declined
-                && let Some(echo) = self.sending.get_mut(&session)
-            {
-                echo.held = None;
-                self.requests.push(Request::Steer {
-                    session,
-                    text: echo.text.clone(),
-                });
-            }
-        }
+        let declined = self
+            .sending
+            .iter()
+            .find(|(_, echo)| echo.held.as_deref() == Some(ask))
+            .map(|(session, _)| session.clone());
         if let Err(reason) = answer {
             self.answered_here.remove(ask);
-            let declined = self
-                .sending
-                .iter()
-                .find(|(_, echo)| echo.held.as_deref() == Some(ask))
-                .map(|(session, _)| session.clone());
+            self.withdraw_what_is_offered();
             if let Some(session) = declined
                 && let Some(echo) = self.sending.remove(&session)
             {
@@ -1811,6 +1843,14 @@ impl Shell {
                     failed: true,
                 },
             ));
+        } else if let Some(session) = declined.filter(|session| self.steerable(session))
+            && let Some(echo) = self.sending.get_mut(&session)
+        {
+            echo.held = None;
+            self.requests.push(Request::Steer {
+                session,
+                text: echo.text.clone(),
+            });
         }
     }
 
@@ -1877,6 +1917,7 @@ pub(crate) fn echoed(text: &str, spaced: bool) -> Vec<Row> {
         Kind::Prompt {
             text: text.to_string(),
             from: None,
+            references: Vec::new(),
         },
     ));
     rows
@@ -1887,6 +1928,7 @@ pub(crate) mod tests {
     use uniji_client::transcript::Transcript;
 
     use super::*;
+    use crate::new_session;
     use crate::option_set::NotSet;
 
     pub(crate) fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
@@ -1964,7 +2006,7 @@ pub(crate) mod tests {
     }
 
     /// A shell whose one listed session, `row`, is open.
-    fn opened(row: MergedSession) -> (Shell, SessionKey) {
+    pub(crate) fn opened(row: MergedSession) -> (Shell, SessionKey) {
         let mut shell = Shell::new();
         shell.read(reading(vec![row], false, false));
         shell.press(key(KeyCode::Enter, KeyModifiers::NONE));
@@ -1988,7 +2030,12 @@ pub(crate) mod tests {
     }
 
     /// The open session read as `read`, with `pending` waiting on it.
-    fn ask(shell: &mut Shell, open: &SessionKey, read: &Transcript, pending: &serde_json::Value) {
+    pub(crate) fn ask(
+        shell: &mut Shell,
+        open: &SessionKey,
+        read: &Transcript,
+        pending: &serde_json::Value,
+    ) {
         shell.read_open(Some((open.clone(), Opened::Loaded(read.clone().into()))));
         let asks = Asks::opened(&open.id, pending, read);
         shell.read_asks(Some((open.clone(), asks)));
@@ -2349,7 +2396,7 @@ pub(crate) mod tests {
     }
 
     /// The open session `turn`, its turn in `status` and serving `capabilities`.
-    fn open_turn(status: &str, capabilities: &serde_json::Value) -> (Shell, SessionKey) {
+    pub(crate) fn open_turn(status: &str, capabilities: &serde_json::Value) -> (Shell, SessionKey) {
         let mut turn = row("turn", false, false);
         turn.info.uniji.state =
             serde_json::from_value(serde_json::json!(status)).expect("a status");

@@ -10,7 +10,7 @@ use futures::StreamExt as _;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, watch};
 use uniji_protocol::elicitation::CreateElicitationResponse;
-use uniji_protocol::entry::{EntryBody, EntryId, TranscriptReplacedNotification, v2};
+use uniji_protocol::entry::{EntryBody, EntryId, v2};
 use uniji_protocol::event::Event;
 use uniji_protocol::file_link::{message_links, set_message_links};
 use uniji_protocol::prompt::{
@@ -25,7 +25,8 @@ use uniji_server::list_feed::ListFeed;
 use uniji_server::questions::Pending;
 use uniji_server::sink::{SessionChange, TranscriptSink as _};
 use uniji_server::suggestions;
-use uniji_server::transcript::{Origin, Sink, Transcript, end_turn};
+use uniji_server::sync::locked;
+use uniji_server::transcript::{Sink, Transcript, end_turn, transcript_replaced};
 use uniji_server::{elicitation, permission, question_id};
 
 use crate::asks::{self, Asked, Questioning, Resolution, Waiting, Waits};
@@ -33,7 +34,6 @@ use crate::calls::{self, Calls};
 use crate::commands;
 use crate::context;
 use crate::files::Linking;
-use crate::hub::locked;
 use crate::journal::{self, Mapped};
 use crate::link::Link;
 use crate::list::{Sessions, publish, publish_in};
@@ -173,11 +173,15 @@ impl Fold {
         }
     }
 
+    fn is_inherited(&self, item_id: &str) -> bool {
+        let said = self.said.get(item_id);
+        said.is_some_and(|said| said.sequence <= self.inherited)
+    }
+
     /// The chat the message `item_id` was inherited from.
     pub(crate) fn inherited_from(&self, item_id: &str) -> Option<&str> {
-        let said = self.said.get(item_id)?;
         let original = self.original.as_deref()?;
-        (said.sequence <= self.inherited).then_some(original)
+        self.is_inherited(item_id).then_some(original)
     }
 
     pub(crate) fn has_ended(&self, turn: &str) -> bool {
@@ -275,13 +279,23 @@ impl Live {
         }
     }
 
-    fn sink<'a>(&'a self, events: &'a broadcast::Sender<Emitted>) -> Sink<'a, Fold> {
-        Sink {
-            session_id: &self.id,
-            transcript: &self.transcript,
-            events,
-            origin: Origin::default(),
+    /// Puts on a fork's row the last message its transcript inherited. A page that does not reach
+    /// back to it leaves what an earlier one said.
+    async fn mark_fork_point(&self) {
+        if self.sessions.lock().fork_point(&self.id).is_some() {
+            return;
         }
+        let Some(point) = fork_point(&*self.transcript.lock().await) else {
+            return;
+        };
+        let mut rows = self.sessions.lock();
+        if rows.fork_point(&self.id).is_none() {
+            publish_in(&mut rows, |rows| rows.set_fork_point(&self.id, point));
+        }
+    }
+
+    fn sink<'a>(&'a self, events: &'a broadcast::Sender<Emitted>) -> Sink<'a, Fold> {
+        Sink::now(&self.id, &self.transcript, events)
     }
 
     /// Takes what a frame says of the queue, waking the prompts that wait on a card.
@@ -515,6 +529,21 @@ fn newest_prompt(transcript: &Transcript<Fold>) -> Option<String> {
     })
 }
 
+/// The last message a fork's transcript inherited.
+fn fork_point(transcript: &Transcript<Fold>) -> Option<String> {
+    if transcript.own.inherited == 0 {
+        return None;
+    }
+    let mut entries = transcript.entries().iter().rev();
+    entries.find_map(|entry| {
+        let id = match &entry.body {
+            EntryBody::AgentMessage(message) => &message.message_id,
+            body => body.prompt_message_id()?,
+        };
+        transcript.own.is_inherited(&id.0).then(|| id.to_string())
+    })
+}
+
 async fn follow(
     link: Arc<Link>,
     events: broadcast::Sender<Emitted>,
@@ -605,6 +634,7 @@ async fn beside(
     suggested: &[PromptSuggestion],
 ) {
     live.stand();
+    live.mark_fork_point().await;
     offer(link, events, live, event).await;
     let suggestions = {
         let mut transcript = live.transcript.lock().await;
@@ -685,12 +715,7 @@ async fn offer(link: &Link, events: &broadcast::Sender<Emitted>, live: &Live, ev
 }
 
 pub(crate) fn announce_replaced(events: &broadcast::Sender<Emitted>, session_id: &str) {
-    let _ = events.send((
-        Event::TranscriptReplaced(TranscriptReplacedNotification {
-            session_id: session_id.to_string(),
-        }),
-        None,
-    ));
+    let _ = events.send((transcript_replaced(session_id), None));
 }
 
 /// Drops the suggestion and the context facts of a turn a rewind cut. A prompt removed for its own

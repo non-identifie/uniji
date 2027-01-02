@@ -171,11 +171,11 @@ async fn a_path_fetch_reads_a_text_file_in_a_project_with_its_links() {
 #[tokio::test]
 async fn a_path_fetch_refuses_other_media_a_missing_file_and_one_outside_every_project() {
     let (fake, hub) = project_with_files().await;
-    fake.set_file(&at("paper.pdf"), b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n");
+    fake.set_file(&at("bundle.zip"), b"PK\x03\x04\x14\0\0\0");
     fake.set_file("/etc/shot.png", &png());
 
     for path in [
-        at("paper.pdf"),
+        at("bundle.zip"),
         at("gone.md"),
         "/etc/hosts".to_string(),
         "/etc/shot.png".to_string(),
@@ -188,15 +188,18 @@ async fn a_path_fetch_refuses_other_media_a_missing_file_and_one_outside_every_p
 }
 
 #[tokio::test]
-async fn a_path_fetch_serves_an_image_by_its_bytes() {
+async fn a_path_fetch_serves_an_image_or_a_pdf_by_its_bytes() {
+    const PDF: &[u8] = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n";
     const JPEG: &[u8] = b"\xff\xd8\xff\xe0\0\x10JFIF";
     let (fake, hub) = project_with_files().await;
     fake.set_file(&at("photo.jpg"), JPEG);
+    fake.set_file(&at("paper.pdf"), PDF);
     fake.set_file(&at("notes.png"), b"plain words");
 
     for (name, bytes, mime_type) in [
         ("shot.png", png(), "image/png"),
         ("photo.jpg", JPEG.to_vec(), "image/jpeg"),
+        ("paper.pdf", PDF.to_vec(), "application/pdf"),
         ("notes.png", b"plain words".to_vec(), "text/plain"),
     ] {
         let read = fetch(&hub, &file_uri(Path::new(&at(name))), None)

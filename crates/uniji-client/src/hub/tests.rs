@@ -56,6 +56,9 @@ const LATE_BY: Duration = Duration::from_secs(20);
 /// A server that answers its first `session/list` once [`SLOW_BY`] has passed.
 const SLOW: &str = "slow";
 
+/// A server whose sessions are archived once it is dialled again, until one is unarchived.
+const FILED: &str = "filed";
+
 /// Past a connection's first-list wait, inside a later list's.
 const SLOW_BY: Duration = Duration::from_secs(5);
 
@@ -106,6 +109,7 @@ const HOLDS_NONE: &str = "holds-none";
 mod attention;
 mod daemons;
 mod lookup;
+mod parents;
 mod partial;
 mod prompts;
 mod redial;
@@ -172,6 +176,16 @@ async fn hangs_up(
     frame["params"]["title"] == STOP
 }
 
+fn refused(name: &str, method: &str, frame: &Value, received: &Received) -> Option<RpcError> {
+    let archived = name == FILED
+        && sent_to(received, method::INITIALIZE) > 1
+        && sent_to(received, method::UNARCHIVE) == 0;
+    if archived && method == method::RESUME {
+        return Some(RpcError::session_archived("archived"));
+    }
+    refusal(name, method, frame).map(|(code, message)| RpcError::new(code, message))
+}
+
 fn stays_silent(name: &str, method: &str) -> bool {
     matches!(
         (name, method),
@@ -230,9 +244,8 @@ fn server(name: &'static str, sessions: &[&str], received: Received) -> ChannelL
             if hangs_up(name, &frame, &received, &mut sink).await {
                 return;
             }
-            if let Some((code, message)) = refusal(name, method, &frame) {
-                let refused = json!({"jsonrpc": "2.0", "id": id,
-                    "error": {"code": code, "message": message}});
+            if let Some(error) = refused(name, method, &frame, &received) {
+                let refused = json!({"jsonrpc": "2.0", "id": id, "error": error});
                 sink.send_line(&refused.to_string()).await.unwrap();
                 continue;
             }
@@ -277,7 +290,7 @@ fn server(name: &'static str, sessions: &[&str], received: Received) -> ChannelL
                 method::LIST_ACCOUNTS => {
                     answered(json!({"accounts": [account()], "seq": accounted}))
                 }
-                method::NEW_SESSION | method::SET_TITLE => {
+                method::NEW_SESSION | method::SET_TITLE | method::UNARCHIVE => {
                     let session = frame["params"]["sessionId"]
                         .as_str()
                         .map_or_else(|| format!("{name}-new"), str::to_string);

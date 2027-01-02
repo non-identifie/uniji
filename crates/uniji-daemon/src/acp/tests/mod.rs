@@ -13,7 +13,6 @@ use serde_json::{Value, json};
 
 use super::{asks::*, sink::*, titles::*, turn::*};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use agent_client_protocol::v1::schema::{self as v1, ContentBlock, RequestPermissionRequest};
 use anyhow::Result;
@@ -21,7 +20,10 @@ use futures::future::BoxFuture;
 use tokio::sync::mpsc;
 
 use uniji_protocol::entry::{self, TranscriptEntry, v2};
-use uniji_protocol::{event::Event, permission::PermissionRequestedNotification};
+use uniji_protocol::session::NewSessionRequest;
+use uniji_protocol::{
+    event::Event, permission::PermissionRequestedNotification, request::ClientRequest,
+};
 use uniji_server::fold::{TurnState, handle_update};
 use uniji_server::own_turn::{OwnTurns, ends_unprompted_turn};
 
@@ -30,7 +32,7 @@ use crate::channel::{SessionChannel, TurnUpdate};
 use crate::elicitation::OrderedForm;
 use crate::pending_steers::PendingSteers;
 use crate::session_file::Transcript;
-use crate::state::{Handoff, PromptAnswer, QueuedReply};
+use crate::state::{SharedState, TurnControl};
 
 mod chunks;
 mod message_ids;
@@ -42,7 +44,8 @@ mod updates;
 fn no_steers() -> PendingSteers {
     PendingSteers::new(mpsc::unbounded_channel().1)
 }
-use crate::testing::{failing_runner, harness, said};
+use crate::proxy::TraceLog;
+use crate::testing::{failing_runner, harness, said, stub_runner};
 
 fn agent(message_id: &str, text: &str) -> entry::EntryBody {
     entry::EntryBody::AgentMessage(v2::AgentMessage::new(message_id).content(vec![text.into()]))
@@ -216,42 +219,27 @@ impl SessionChannel for HungUp {
     }
 }
 
-/// A turn no cancel stops and whose agent never goes away, noting whether it was answered.
-#[derive(Default)]
-struct Answering(std::sync::atomic::AtomicBool);
-
-impl TurnGate for Answering {
-    fn hand_over_then(
-        &self,
-        send: &mut dyn FnMut() -> Result<(), agent_client_protocol::Error>,
-    ) -> Result<Handoff, agent_client_protocol::Error> {
-        send().map(|()| Handoff::Sent)
-    }
-
-    fn gone(&self) -> BoxFuture<'_, ()> {
-        Box::pin(std::future::pending())
-    }
-
-    fn answered(&self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-
-    fn hand_steer(&self, _: &QueuedReply) -> Option<PromptAnswer> {
-        None
-    }
-
-    fn steer_settled(&self) -> bool {
-        true
-    }
-
-    fn steer_handed_back(&self, _: &QueuedReply, _: PromptAnswer) -> bool {
-        false
-    }
+/// The control of a session's turns, with the daemon that holds it.
+async fn live_turn() -> (Arc<SharedState>, TurnControl) {
+    let runner = stub_runner("stub", None, TraceLog::new(), Arc::default());
+    let (state, _events) = harness(vec![("stub".to_string(), runner)]);
+    let request = ClientRequest::NewSession(NewSessionRequest::default());
+    crate::ipc::handle_request(request, &state)
+        .await
+        .expect("the stub starts a session");
+    let turn = state
+        .sessions
+        .lock()
+        .await
+        .values()
+        .find_map(|entry| entry.turn.clone())
+        .expect("the session has a turn control");
+    (state, turn)
 }
 
 /// Runs one prompted turn per `Ended` in the script, through `run_turn`.
 async fn turns(script: Vec<TurnUpdate>) -> Vec<TranscriptEntry> {
-    let (state, _events) = harness(vec![("stub".to_string(), failing_runner())]);
+    let (state, turn) = live_turn().await;
     let transcript = Arc::new(Transcript::held(Vec::new()));
     let count = script
         .iter()
@@ -269,7 +257,7 @@ async fn turns(script: Vec<TurnUpdate>) -> Vec<TranscriptEntry> {
             &[v2::ContentBlock::from("go")],
             &mut no_steers(),
             &mut OwnTurns::default(),
-            &Answering::default(),
+            &turn,
             state.shutdown.admitting(),
         )
         .await

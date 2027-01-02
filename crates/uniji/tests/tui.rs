@@ -11,8 +11,7 @@ use std::io::{Read as _, Write as _};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::AtomicUsize;
+use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,16 +20,10 @@ use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{LocalModes, Winsize, tcgetattr, tcsetwinsize};
 use tokio::net::UnixStream;
 
-use uniji_daemon::adapter::AdapterRunner;
-use uniji_daemon::ipc::{self, handle_request};
-use uniji_daemon::proxy::TraceLog;
-use uniji_daemon::state::SharedState;
-use uniji_daemon::testing::{harness_with_specs, named_failing_runner, stub_runner};
-use uniji_protocol::initialize::AdvertisedAgent;
-use uniji_protocol::request::ClientRequest;
-use uniji_protocol::session::{NewSessionRequest, NewSessionResponse, SetSessionTitleRequest};
+use uniji_daemon::testing::named_failing_runner;
 
-const ADAPTER_COMMAND: &str = "stub-command";
+use crate::support::{self, ADAPTER_COMMAND, Stopped, configure, serve_holding};
+
 const ENTER_ALTERNATE_SCREEN: &str = "\x1b[?1049h";
 const LEAVE_ALTERNATE_SCREEN: &str = "\x1b[?1049l";
 const DEVICE_ATTRIBUTES_QUERY: &str = "\x1b[c";
@@ -107,11 +100,11 @@ impl Terminal {
         self.drawn.lock().expect("the screen").clone()
     }
 
-    fn await_drawn(&self, text: &str, client: &mut Client) {
+    fn await_drawn(&self, text: &str, client: &mut Stopped) {
         self.await_drawn_times(text, 1, client);
     }
 
-    fn await_drawn_times(&self, text: &str, times: usize, client: &mut Client) {
+    fn await_drawn_times(&self, text: &str, times: usize, client: &mut Stopped) {
         let deadline = Instant::now() + Duration::from_secs(30);
         while self.drawn().matches(text).count() < times {
             assert!(
@@ -132,15 +125,13 @@ impl Terminal {
         self.main.write_all(keys).expect("types");
     }
 
-    fn uniji_tui(&self, home: &Path) -> Client {
+    fn uniji_tui(&self, home: &Path) -> Stopped {
         let config = format!("[agents.default]\ncommand = \"{ADAPTER_COMMAND}\"\n");
         self.uniji_tui_with(home, &config, &[])
     }
 
-    fn uniji_tui_with(&self, home: &Path, config: &str, args: &[&str]) -> Client {
-        let dir = home.join("config").join("uniji");
-        std::fs::create_dir_all(&dir).expect("a config dir");
-        std::fs::write(dir.join("config.toml"), config).expect("writes the config");
+    fn uniji_tui_with(&self, home: &Path, config: &str, args: &[&str]) -> Stopped {
+        configure(home, config);
         // With no server declared, the first launch asks about the ones this machine runs.
         let data = home.join("data");
         uniji_config::create_private_dir(&data).expect("a data directory");
@@ -150,15 +141,12 @@ impl Terminal {
             home.join("bin").display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        Command::new(env!("CARGO_BIN_EXE_uniji"))
+        support::uniji(home)
             .arg("--data-dir")
             .arg(home.join("data"))
             .args(args)
             .current_dir(home)
             .env("PATH", path)
-            .env("HOME", home)
-            .env("XDG_CONFIG_HOME", home.join("config"))
-            .env_remove("UNIJI_INSTANCE")
             .env_remove("NO_COLOR")
             .env_remove("VISUAL")
             .env("EDITOR", EDITOR)
@@ -166,72 +154,18 @@ impl Terminal {
             .stdout(Stdio::from(self.side.try_clone().expect("dup")))
             .stderr(Stdio::from(self.side.try_clone().expect("dup")))
             .spawn()
-            .map(Client)
+            .map(Stopped)
             .expect("spawns uniji")
-    }
-}
-
-/// The running `uniji`, killed when a test ends without it having exited:
-/// a failed case then reads as one, and leaves no client behind.
-struct Client(Child);
-
-impl Drop for Client {
-    fn drop(&mut self) {
-        crate::support::stop(&mut self.0);
     }
 }
 
 /// A daemon in this process on the instance's socket under `home`, whose
 /// adapter never starts.
-async fn start_daemon(home: &Path) {
-    serve(home, named_failing_runner("never started")).await;
+fn start_daemon(home: &Path) {
+    support::serve(&home.join("data"), named_failing_runner("never started"));
 }
 
-async fn serve(home: &Path, runner: AdapterRunner) -> Arc<SharedState> {
-    let instance = uniji_config::Instance::at(home.join("data"));
-    let specs = vec![AdvertisedAgent::new("default", ADAPTER_COMMAND)];
-    let adapters = vec![("default".to_string(), runner)];
-    let (state, _events) = harness_with_specs(adapters, specs);
-    std::fs::create_dir_all(instance.data_dir()).expect("a data dir");
-    let socket = instance.socket();
-    let path = socket.clone();
-    let served = Arc::clone(&state);
-    tokio::spawn(async move {
-        let _ = ipc::serve(path, served).await;
-    });
-    for _ in 0..100 {
-        if UnixStream::connect(&socket).await.is_ok() {
-            return state;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("the daemon did not bind {}", socket.display());
-}
-
-/// A daemon whose adapter answers, holding one session titled `title`.
-async fn start_daemon_holding(home: &Path, title: &str) {
-    let runner = stub_runner("stub", None, TraceLog::new(), Arc::new(AtomicUsize::new(0)));
-    let state = serve(home, runner).await;
-    let request = NewSessionRequest {
-        cwd: Some(home.to_path_buf()),
-        ..NewSessionRequest::default()
-    };
-    let made = handle_request(ClientRequest::NewSession(request), &state)
-        .await
-        .expect("the adapter starts a session");
-    let id = serde_json::from_value::<NewSessionResponse>(made)
-        .expect("decodes")
-        .session_id
-        .to_string();
-    handle_request(
-        ClientRequest::SetTitle(SetSessionTitleRequest::new(id, title.to_string())),
-        &state,
-    )
-    .await
-    .expect("the daemon titles it");
-}
-
-async fn exited(client: &mut Client) -> ExitStatus {
+async fn exited(client: &mut Stopped) -> ExitStatus {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(status) = client.0.try_wait().expect("polls") {
@@ -257,7 +191,7 @@ fn assert_restored(terminal: &Terminal) {
 #[tokio::test(flavor = "multi_thread")]
 async fn bare_uniji_opens_and_restores_the_screen() {
     let home = tempfile::tempdir().expect("tempdir");
-    start_daemon(home.path()).await;
+    start_daemon(home.path());
     let mut terminal = Terminal::open();
     assert!(terminal.cooked());
 
@@ -278,7 +212,7 @@ async fn bare_uniji_opens_and_restores_the_screen() {
 #[tokio::test(flavor = "multi_thread")]
 async fn bare_uniji_lists_the_daemons_sessions() {
     let home = tempfile::tempdir().expect("tempdir");
-    start_daemon_holding(home.path(), "Golden files").await;
+    serve_holding(&home.path().join("data"), home.path(), "Golden files").await;
     let mut terminal = Terminal::open();
 
     let mut client = terminal.uniji_tui(home.path());
@@ -344,7 +278,7 @@ const DECLARED: &str = "[sessions]\nserver = \"attic\"\n\
 #[tokio::test(flavor = "multi_thread")]
 async fn a_host_is_reached_over_ssh_alone_and_with_no_configuration() {
     let remote = tempfile::tempdir().expect("tempdir");
-    start_daemon_holding(remote.path(), "Over SSH").await;
+    serve_holding(&remote.path().join("data"), remote.path(), "Over SSH").await;
 
     for host in ["ssh://user@host:2222", "user@host", "server"] {
         let home = tempfile::tempdir().expect("tempdir");
@@ -431,7 +365,7 @@ async fn a_host_that_cannot_be_reached_says_why_and_leaves_the_terminal_alone() 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pasted_draft_goes_through_the_editor_and_is_sent() {
     let home = tempfile::tempdir().expect("tempdir");
-    start_daemon_holding(home.path(), "Golden files").await;
+    serve_holding(&home.path().join("data"), home.path(), "Golden files").await;
     let mut terminal = Terminal::open();
 
     let mut client = terminal.uniji_tui(home.path());
@@ -467,7 +401,7 @@ async fn a_pasted_draft_goes_through_the_editor_and_is_sent() {
 #[tokio::test(flavor = "multi_thread")]
 async fn bare_uniji_quits_from_the_palette() {
     let home = tempfile::tempdir().expect("tempdir");
-    start_daemon(home.path()).await;
+    start_daemon(home.path());
     let mut terminal = Terminal::open();
 
     let mut client = terminal.uniji_tui(home.path());
@@ -484,7 +418,7 @@ async fn bare_uniji_quits_from_the_palette() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_typed_before_the_terminal_answers_is_kept() {
     let home = tempfile::tempdir().expect("tempdir");
-    start_daemon(home.path()).await;
+    start_daemon(home.path());
     let terminal = Terminal::answering(b"\x03\x1b[?62c");
 
     let mut client = terminal.uniji_tui(home.path());
@@ -497,7 +431,7 @@ async fn a_key_typed_before_the_terminal_answers_is_kept() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_terminated_client_restores_the_screen() {
     let home = tempfile::tempdir().expect("tempdir");
-    start_daemon(home.path()).await;
+    start_daemon(home.path());
     let terminal = Terminal::open();
 
     let mut client = terminal.uniji_tui(home.path());
@@ -511,12 +445,9 @@ async fn a_terminated_client_restores_the_screen() {
 #[tokio::test(flavor = "multi_thread")]
 async fn bare_uniji_without_a_terminal_says_so_and_starts_no_daemon() {
     let home = tempfile::tempdir().expect("tempdir");
-    let output = Command::new(env!("CARGO_BIN_EXE_uniji"))
+    let output = support::uniji(home.path())
         .arg("--data-dir")
         .arg(home.path().join("data"))
-        .env("HOME", home.path())
-        .env("XDG_CONFIG_HOME", home.path().join("config"))
-        .env_remove("UNIJI_INSTANCE")
         .stdin(Stdio::null())
         .output()
         .expect("runs uniji");
@@ -530,7 +461,7 @@ async fn bare_uniji_without_a_terminal_says_so_and_starts_no_daemon() {
 #[tokio::test(flavor = "multi_thread")]
 async fn bare_uniji_titles_the_window_and_puts_its_title_back() {
     let home = tempfile::tempdir().expect("tempdir");
-    start_daemon_holding(home.path(), "Golden files").await;
+    serve_holding(&home.path().join("data"), home.path(), "Golden files").await;
     let mut terminal = Terminal::open();
 
     let mut client = terminal.uniji_tui(home.path());

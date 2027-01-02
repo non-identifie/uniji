@@ -3,11 +3,11 @@
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import type { Adapter, Reading } from "./adapter-check.ts";
+import { type Adapter, type Reading, liveCases } from "./adapter-check.ts";
 import { scratchEnvironment } from "./adapter-probe.ts";
 import { exec, onInterrupt, tail } from "./release-check.ts";
 import { Client, Daemon, type Frame, ROOT, message, pair, scratch } from "./scratch-daemon.ts";
-import { PROBE_FILE, type Seen, type Step, type StubModel, promptFor, startStubModel } from "./stub-model.ts";
+import { ANSWER, PROBE_FILE, type Seen, type Step, type StubModel, promptFor, startStubModel } from "./stub-model.ts";
 
 /** Requests to the scripted model. A run makes about twenty; past this it is looping. */
 const REQUEST_BUDGET = 80;
@@ -124,6 +124,21 @@ function cutBeforePermission(seen: Seen[], what: string): [boolean, string][] {
   ];
 }
 
+/** The form has to be read as open after the turn's end, and the model has to be sent what was picked in it. */
+export function judgeAsyncQuestion(frames: Frame[], seen: Seen[]): Judged {
+  const at = (is: (frame: Frame) => boolean) => frames.findIndex(is);
+  const end = at((frame) => updateOf(frame).sessionUpdate === "_sh.uniji/turn_end");
+  const resolved = frames.filter((frame) => frame.method === "_sh.uniji/elicitation/resolved");
+  const action = (resolved[0]?.params?.response as { action?: string } | undefined)?.action;
+  return all([
+    [at((frame) => frame.method === "_sh.uniji/elicitation/requested") >= 0, "a question was asked"],
+    [end >= 0 && resolved.length === 1 && frames.indexOf(resolved[0]!) > end, "it stayed open past its turn's end"],
+    [action === "accept", "the answer was accepted"],
+    [seen.some((request) => request.step === "answered"), "and reached the model"],
+    ended(frames),
+  ]);
+}
+
 export function judgeStop(frames: Frame[], stoppedCall: string | undefined): Judged {
   const statuses = (stoppedCall === undefined ? undefined : readRows(frames).get(stoppedCall))?.statuses ?? [];
   const later = statuses.slice(statuses.indexOf("cancelled") + 1);
@@ -191,6 +206,29 @@ class Turn {
     throw new Error(`the session was not idle with no background work ${SETTLE_MS / 1000}s after its prompt`);
   }
 
+  /** Answers the question the turn asked, once that turn has ended, and waits for `reached`. */
+  async answerLate(reached: () => boolean): Promise<void> {
+    await this.until("the turn asked no question before it ended", (frames) => turnEnd(frames) !== undefined && this.question() !== undefined);
+    await this.client.call("_sh.uniji/elicitation/respond", {
+      elicitationId: this.question(),
+      response: { action: "accept", content: { question_0: ANSWER } },
+    });
+    await this.until("the answer never reached the model", reached);
+  }
+
+  private question(): string | undefined {
+    return this.frames().find((frame) => frame.method === "_sh.uniji/elicitation/requested")?.params?.elicitationId as string | undefined;
+  }
+
+  private async until(failure: string, holds: (frames: Frame[]) => boolean): Promise<void> {
+    const deadline = Date.now() + SETTLE_MS;
+    while (!holds(this.frames())) {
+      this.client.failIfClosed();
+      if (Date.now() >= deadline) throw new Error(failure);
+      await Bun.sleep(50);
+    }
+  }
+
   /** Stops the first task the adapter offers to stop, and returns its call. */
   async stopTask(): Promise<string> {
     const deadline = Date.now() + SETTLE_MS;
@@ -208,7 +246,7 @@ class Turn {
   }
 }
 
-type Run = { client: Client; sessionId: string; workspace: string; stub: StubModel; readings: Reading[] };
+type Run = { adapter: Adapter; client: Client; sessionId: string; workspace: string; stub: StubModel; readings: Reading[] };
 
 async function record(readings: Reading[], name: string, judge: () => Promise<Judged>): Promise<void> {
   try {
@@ -221,7 +259,7 @@ async function record(readings: Reading[], name: string, judge: () => Promise<Ju
 /** Long enough for a background task's own wake-up turn to begin. */
 const WAKE_MS = 3_000;
 
-async function play({ client, sessionId, workspace, stub, readings }: Run): Promise<void> {
+async function play({ adapter, client, sessionId, workspace, stub, readings }: Run): Promise<void> {
   const step = async (name: Step, quietMs = 0) => (await Turn.prompt(client, sessionId, name)).settle(quietMs);
   await record(readings, "tool", async () => judgeTool(await step("tool")));
   await record(readings, "permission", async () =>
@@ -251,6 +289,12 @@ async function play({ client, sessionId, workspace, stub, readings }: Run): Prom
     await client.call("session/rewind", { sessionId, cursorId: cursor.cursorId });
     const turn = await Turn.prompt(client, sessionId, "after");
     return judgeRewind(await turn.settle(0), stub.seen.slice(asked));
+  });
+  if (!liveCases(adapter).includes("async-question")) return;
+  await record(readings, "async-question", async () => {
+    const turn = await Turn.prompt(client, sessionId, "question");
+    await turn.answerLate(() => stub.seen.some((request) => request.step === "answered"));
+    return judgeAsyncQuestion(await turn.settle(WAKE_MS), stub.seen);
   });
 }
 
@@ -302,7 +346,7 @@ export async function liveTurn(bin: string, adapter: Adapter, outDir: string): P
     const mode = opened.configOptions?.find((option: { category?: string }) => option.category === "mode");
     if (!mode) throw new Error("the session declares no mode");
     await client.call("session/set_config_option", { sessionId, configId: mode.configId, type: "id", value: ASKING_MODE[adapter] });
-    await play({ client, sessionId, workspace, stub, readings });
+    await play({ adapter, client, sessionId, workspace, stub, readings });
     if (stub.overBudget()) readings.push({ case: "budget", ok: false, detail: `more than ${REQUEST_BUDGET} model requests` });
   } catch (error) {
     readings.push({ case: "run", ok: false, detail: `${message(error)}\n${tail(daemon.log, 10)}` });

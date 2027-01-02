@@ -1,6 +1,7 @@
 //! An adapter's background shell, read through AIR's `asyncTasks`, holds an
 //! idle session in background work and its call in progress until it ends.
 
+use crate::calls::{acp_session_id, is_running, new_session_on, transcript, until};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,15 +17,13 @@ use uniji_daemon::ipc::handle_request;
 use uniji_daemon::sequence::SequencedEvent;
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{CancelLog, Gate, PromptLog, Wake, waking_stub_runner};
-use uniji_protocol::entry::{EntryBody, TranscriptEntry};
+use uniji_protocol::entry::EntryBody;
 use uniji_protocol::{
     RpcError, error_code,
     event::Event,
     prompt::{CancelToolCallRequest, PromptRequest, PromptRequestExt},
     request::ClientRequest,
-    session::{
-        NewSessionRequest, NewSessionResponse, OpenSessionRequest, OpenSessionResponse, SessionId,
-    },
+    session::SessionId,
 };
 
 const SOON: Duration = Duration::from_secs(20);
@@ -51,49 +50,6 @@ fn setup_gated(gate: Option<Gate>) -> (Arc<SharedState>, Receiver<SequencedEvent
     (state, events, wake)
 }
 
-async fn new_session(state: &Arc<SharedState>) -> (SessionId, String) {
-    let result = handle_request(
-        ClientRequest::NewSession(
-            NewSessionRequest {
-                cwd: None,
-                config_options: Vec::new(),
-                ..NewSessionRequest::default()
-            }
-            .with_adapter("stub".to_string()),
-        ),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    let session_id = serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string();
-    let acp = state
-        .sessions
-        .lock()
-        .await
-        .get(&session_id)
-        .and_then(|entry| entry.acp_session_id.clone())
-        .expect("a minted session is bound");
-    (session_id, acp)
-}
-
-async fn transcript(state: &Arc<SharedState>, session_id: &str) -> Vec<TranscriptEntry> {
-    let result = handle_request(
-        ClientRequest::OpenSession(OpenSessionRequest {
-            session_id: session_id.to_string(),
-            limit: None,
-        }),
-        state,
-    )
-    .await
-    .expect("the session is in the session list");
-    serde_json::from_value::<OpenSessionResponse>(result)
-        .expect("decodes")
-        .transcript
-}
-
 async fn call_status(state: &Arc<SharedState>, session_id: &str) -> Option<String> {
     transcript(state, session_id)
         .await
@@ -102,16 +58,6 @@ async fn call_status(state: &Arc<SharedState>, session_id: &str) -> Option<Strin
             let body = serde_json::to_value(&entry.body).ok()?;
             (body["toolCallId"] == CALL).then(|| body["status"].as_str().unwrap_or("").to_string())
         })
-}
-
-async fn until(what: &str, mut ready: impl AsyncFnMut() -> bool) {
-    tokio::time::timeout(SOON, async {
-        while !ready().await {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
 async fn background_pushed(
@@ -163,7 +109,8 @@ fn task_state(state: &str) -> Value {
 #[tokio::test]
 async fn an_idle_session_with_a_running_task_reads_as_background_work() {
     let (state, mut events, wake) = setup();
-    let (session_id, acp) = new_session(&state).await;
+    let session_id = new_session_on(&state, "stub").await;
+    let acp = acp_session_id(&state, &session_id).await;
 
     wake.say(
         &acp,
@@ -232,7 +179,8 @@ async fn an_idle_session_with_a_running_task_reads_as_background_work() {
 #[tokio::test]
 async fn an_archived_session_leaves_no_background_work() {
     let (state, mut events, wake) = setup();
-    let (session_id, acp) = new_session(&state).await;
+    let session_id = new_session_on(&state, "stub").await;
+    let acp = acp_session_id(&state, &session_id).await;
     wake.raw(
         &acp,
         &json!({
@@ -257,7 +205,8 @@ async fn an_archived_session_leaves_no_background_work() {
 #[tokio::test]
 async fn a_closed_session_leaves_no_background_work_though_it_stays_listed() {
     let (state, mut events, wake) = setup();
-    let (session_id, acp) = new_session(&state).await;
+    let session_id = new_session_on(&state, "stub").await;
+    let acp = acp_session_id(&state, &session_id).await;
     wake.raw(
         &acp,
         &json!({
@@ -307,7 +256,8 @@ async fn start_task(
     wake: &Wake,
     can_stop: bool,
 ) -> (SessionId, String) {
-    let (session_id, acp) = new_session(state).await;
+    let session_id = new_session_on(state, "stub").await;
+    let acp = acp_session_id(state, &session_id).await;
     wake.say(
         &acp,
         SessionUpdate::ToolCall(ToolCall::new(CALL, "sleep 60 &")),
@@ -398,7 +348,8 @@ async fn a_paused_call_says_so_and_a_cancel_stops_its_task() {
 async fn a_prompted_turns_call_pauses_and_cancels_while_the_turn_runs() {
     let gate = Gate::closed();
     let (state, mut events, wake) = setup_gated(Some(gate.clone()));
-    let (session_id, acp) = new_session(&state).await;
+    let session_id = new_session_on(&state, "stub").await;
+    let acp = acp_session_id(&state, &session_id).await;
     let prompted = tokio::spawn({
         let state = Arc::clone(&state);
         let request = PromptRequest::text(session_id.clone(), "run the suite");
@@ -606,7 +557,8 @@ async fn a_background_shells_output_streams_into_its_calls_terminal_while_it_run
     let output = dir.path().join("task_bg.output");
     std::fs::write(&output, "one\n").expect("the output file is written");
     let (state, _events, wake) = setup();
-    let (session_id, acp) = new_session(&state).await;
+    let session_id = new_session_on(&state, "stub").await;
+    let acp = acp_session_id(&state, &session_id).await;
 
     wake.say(
         &acp,
@@ -681,7 +633,8 @@ const CAP: usize = 1 << 20;
 const CUT_MARK: &str = "[output cut at 1 MiB]\n";
 
 async fn follow_output(state: &Arc<SharedState>, wake: &Wake, output: &Path) -> SessionId {
-    let (session_id, acp) = new_session(state).await;
+    let session_id = new_session_on(state, "stub").await;
+    let acp = acp_session_id(state, &session_id).await;
     wake.say(
         &acp,
         SessionUpdate::ToolCall(ToolCall::new(CALL, "make watch")),
@@ -758,16 +711,6 @@ async fn a_background_shells_output_of_exactly_a_mebibyte_is_marked_once_more_fo
     until_held(&state, &session_id, "the mark", &cut).await;
 }
 
-async fn is_running(state: &Arc<SharedState>, session_id: &str) -> bool {
-    state
-        .sessions
-        .lock()
-        .await
-        .get(session_id)
-        .and_then(|entry| entry.turn.as_ref())
-        .is_some_and(uniji_daemon::state::TurnControl::is_running)
-}
-
 async fn read_idle(state: &Arc<SharedState>, session_id: &str) {
     until("the session to read idle", async || {
         !is_running(state, session_id).await
@@ -812,23 +755,6 @@ fn pushed_running(events: &mut Receiver<SequencedEvent>, session_id: &str) -> bo
 }
 
 #[tokio::test]
-async fn codex_acps_failed_for_the_process_it_stopped_leaves_the_call_cancelled() {
-    let (state, mut events, wake) = setup();
-    let (session_id, acp) = stopped_by_cancel(&state, &mut events, &wake).await;
-
-    wake.say(&acp, reports(ToolCallStatus::Failed, "exited"))
-        .expect("the stub is up");
-    until("the late update to fold", async || {
-        call_body(&state, &session_id).await["title"] == "exited"
-    })
-    .await;
-    assert_eq!(
-        call_status(&state, &session_id).await.as_deref(),
-        Some("cancelled")
-    );
-}
-
-#[tokio::test]
 async fn a_late_status_on_an_ended_tasks_call_opens_no_turn() {
     let (state, mut events, wake) = setup();
     let (session_id, acp) = stopped_by_cancel(&state, &mut events, &wake).await;
@@ -840,6 +766,10 @@ async fn a_late_status_on_an_ended_tasks_call_opens_no_turn() {
         call_body(&state, &session_id).await["title"] == "exited"
     })
     .await;
+    assert_eq!(
+        call_status(&state, &session_id).await.as_deref(),
+        Some("cancelled")
+    );
     assert!(!is_running(&state, &session_id).await);
     assert!(
         !pushed_running(&mut events, &session_id),
@@ -1035,7 +965,8 @@ async fn cancelled_before_turn_end(events: &mut Receiver<SequencedEvent>) -> usi
 #[tokio::test]
 async fn a_live_close_cancels_the_open_calls_before_the_turn_end() {
     let (state, mut events, wake) = setup();
-    let (session_id, acp) = new_session(&state).await;
+    let session_id = new_session_on(&state, "stub").await;
+    let acp = acp_session_id(&state, &session_id).await;
     say_call(&wake, &acp, "running", ToolCallStatus::InProgress);
     say_call(&wake, &acp, "waiting", ToolCallStatus::Pending);
 
@@ -1054,7 +985,8 @@ async fn a_live_close_cancels_the_open_calls_before_the_turn_end() {
 #[tokio::test]
 async fn a_live_close_leaves_the_calls_background_tasks_hold() {
     let (state, mut events, wake) = setup();
-    let (session_id, acp) = new_session(&state).await;
+    let session_id = new_session_on(&state, "stub").await;
+    let acp = acp_session_id(&state, &session_id).await;
     for (call, task) in [(CALL, TASK), ("call_paused", "task_paused")] {
         say_call(&wake, &acp, call, ToolCallStatus::InProgress);
         wake.raw(

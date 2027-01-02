@@ -9,14 +9,15 @@ use std::time::Duration;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use uniji_config::{
-    FileModifyInput, FileModifyResult, FileOperation, FileReadInput, FileReadResult, HookInput,
-    PromptInput, RaisedEnvelope, SessionStartInput, ShellInput, ShellResult, StartSource, ToolCall,
-    ToolCallEnded, ToolHookInput, ToolProfile, WebFetchInput, WebSearchItem, WebSearchResult,
+    FileModifyResult, FileOperation, FileReadResult, HookInput, PromptInput, RaisedEnvelope,
+    SessionStartInput, ShellResult, StartSource, ToolCall, ToolCallEnded, ToolHookInput,
+    ToolProfile, WebFetchInput, WebSearchItem, WebSearchResult,
 };
 use uniji_protocol::daemon::{HookAnswer, HookDecision};
 
 use super::format::{
-    self, Entries, mcp, mcp_result, needed, prompt_refusal, refused_with_input, text, web_search,
+    self, Entries, file_modify, file_read, mcp, mcp_result, needed, prompt_refusal,
+    refused_with_input, shell, text, web_search,
 };
 use super::yaml::{self, Entry, Node};
 use super::{Agent, Held, Machine, OnCalls, ShimError, ShimFile, Written};
@@ -278,7 +279,7 @@ fn approved(text: &str, uniji: &Path) -> Result<String, String> {
     format::print(&file, text)
 }
 
-/// The allowlist without our approvals but those of `kept`.
+/// The allowlist without our approvals but those of `kept`; no text when that leaves nothing in it.
 fn unapproved(text: &str, kept: &[(&'static str, String)]) -> Result<String, String> {
     let mut file = format::parse(text)?;
     let held = approvals(&mut file)?;
@@ -286,6 +287,9 @@ fn unapproved(text: &str, kept: &[(&'static str, String)]) -> Result<String, Str
     held.retain(|one| !approves_ours(one) || kept.iter().any(|pair| is_pair(one, pair)));
     if held.len() == before {
         return Ok(text.to_string());
+    }
+    if held.is_empty() && file.len() == 1 {
+        return Ok(String::new());
     }
     format::print(&file, text)
 }
@@ -348,26 +352,12 @@ fn call(payload: &Value) -> Result<ToolCall, String> {
 /// The portable view of a call, by what the call does. A relative path stays as the agent said
 /// it, since the payload does not say what it is relative to.
 fn profile(tool: &str, input: &Value) -> Option<ToolProfile> {
-    let modify = |operations: Vec<FileOperation>| {
-        (!operations.is_empty()).then_some(ToolProfile::FileModify {
-            input: FileModifyInput { operations },
-            result: None,
-        })
-    };
     let path = || text(input, "path");
     Some(match tool {
-        "terminal" => ToolProfile::Shell {
-            input: ShellInput {
-                command: text(input, "command")?,
-            },
-            result: None,
-        },
-        "read_file" => ToolProfile::FileRead {
-            input: FileReadInput { path: path()? },
-            result: None,
-        },
-        "write_file" => modify(vec![FileOperation::Write { path: path()? }])?,
-        "patch" => modify(patched(input))?,
+        "terminal" => shell(input)?,
+        "read_file" => file_read(path()?),
+        "write_file" => file_modify(vec![FileOperation::Write { path: path()? }])?,
+        "patch" => file_modify(patched(input))?,
         "web_search" => web_search(input)?,
         "web_extract" => match input["urls"].as_array()?.as_slice() {
             [Value::String(url)] => ToolProfile::WebFetch {

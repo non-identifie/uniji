@@ -19,8 +19,8 @@ use uniji_protocol::entry::{EntryBody, TranscriptEntry, v2};
 use uniji_protocol::{
     RpcError,
     file::{FetchFileRequest, UploadFileRequest},
-    file_link::{FileLink, message_links, set_blob_links},
-    prompt::{BlobResourceContents, file_path, media_id, media_uri, upload_id, upload_uri},
+    file_link::{FileLink, message_links},
+    prompt::{file_path, media_id, media_uri, upload_id, upload_uri},
 };
 use uniji_server::file_links::{host_media_id, sniff, sniff::media_type_of};
 use uniji_server::{fetch, upload};
@@ -626,13 +626,7 @@ pub(crate) async fn fetch(
         }
         _ => Vec::new(),
     };
-    let uri = params.uri.clone();
-    let mut blob: BlobResourceContents =
-        tokio::task::spawn_blocking(move || fetch::blob(&uri, bytes, mime_type, params.preview))
-            .await
-            .map_err(|error| RpcError::internal_error(error.to_string()))??;
-    set_blob_links(&mut blob, &links);
-    serde_json::to_value(blob).map_err(|error| RpcError::internal_error(error.to_string()))
+    fetch::linked(uri, bytes, mime_type, params.preview, &links).await
 }
 
 async fn markdown_links(state: &SharedState, path: &Path, bytes: &[u8]) -> Vec<FileLink> {

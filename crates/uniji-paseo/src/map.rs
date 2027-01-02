@@ -37,7 +37,6 @@ use uniji_server::state::{bound_status, needs_user};
 use uniji_server::upload::check_image_type;
 
 use crate::fold::{absolute, millis};
-use crate::upstream::Features;
 use crate::wire::{
     AgentCommand, AgentFeature, AgentMode, AgentProfile, AgentSnapshot, CheckoutStatus,
     ExplorerDirectory, ModelDefinition, PermissionRequest, ProfileLaunch, Project, ProviderEntry,
@@ -48,6 +47,10 @@ pub(crate) const MODE: &str = "mode";
 pub(crate) const MODEL: &str = "model";
 pub(crate) const THINKING: &str = "thinking";
 const FEATURE_PREFIX: &str = "feature:";
+
+pub(crate) fn lists_an_archived_session(event: &uniji_protocol::event::Event) -> bool {
+    matches!(event, uniji_protocol::event::Event::SessionChanged(changed) if changed.session.uniji.archived_at.is_some())
+}
 
 /// Paseo loads an archived agent to serve its history (`purpose: "history"`)
 /// and reports it loaded, but a closed session stays `asleep`.
@@ -125,24 +128,19 @@ pub(crate) fn rewind_capability(
     })
 }
 
-pub(crate) fn fork_capability(features: Features) -> Option<ForkCapability> {
-    features
-        .fork_context
-        .then(|| ForkCapability::carrying(vec![ForkHistory::Context]))
+pub(crate) fn fork_capability() -> ForkCapability {
+    ForkCapability::carrying(vec![ForkHistory::Context])
 }
 
 /// The `agent.fork_context.request` members cutting the history at the row
-/// before prompt `message_id`; `None` when no row precedes it. Paseo matches
-/// a message id only against an `assistant_message` (`activity-curator.ts`
-/// `selectForkContextRows`). An id the fold minted names no row, so the
-/// prompt is then found by `ordinal`, its place among the fold's prompts.
+/// before prompt `message_id`; `None` when no row precedes it. An id the fold
+/// minted names no row, so the prompt is then found by `ordinal`, its place
+/// among the fold's prompts.
 pub(crate) fn fork_boundary(
     entries: &[TimelineEntry],
     epoch: Option<&str>,
-    session_id: &str,
     message_id: &str,
     ordinal: Option<usize>,
-    cursor: bool,
 ) -> Result<Option<Value>, RpcError> {
     let prompt = entries
         .iter()
@@ -169,28 +167,9 @@ pub(crate) fn fork_boundary(
     let Some(before) = prompt.checked_sub(1).map(|index| &entries[index]) else {
         return Ok(None);
     };
-    if cursor && let Some(epoch) = epoch {
-        return Ok(Some(
-            json!({ "boundaryCursor": { "epoch": epoch, "seq": before.seq_end } }),
-        ));
-    }
-    entries[..prompt]
-        .iter()
-        .rev()
-        .find_map(|entry| match &entry.item {
-            TimelineItem::AssistantMessage {
-                message_id: Some(id),
-                ..
-            } => Some(json!({ "boundaryMessageId": id })),
-            _ => None,
-        })
-        .map(Some)
-        .ok_or_else(|| {
-            RpcError::fork_unsupported(
-                session_id,
-                "this Paseo cuts a history only after an agent message",
-            )
-        })
+    Ok(Some(
+        json!({ "boundaryCursor": { "epoch": epoch, "seq": before.seq_end } }),
+    ))
 }
 
 /// What Paseo's app carries over from a source agent into its fork's draft
@@ -287,7 +266,6 @@ pub(crate) fn summary(
             prompt_capabilities: Box::new(prompt_capabilities()),
             archived_at: agent.archived_at.as_deref().map(millis),
             usage,
-            account: None,
             settings: Some(uniji_protocol::session_options::readings(config)),
             checkout: checkout_status.and_then(checkout).map(Box::new),
             last_prompt_at: agent.last_user_message_at.as_deref().map(millis),
@@ -297,17 +275,9 @@ pub(crate) fn summary(
                 .and_then(|turn| turn["startedAt"].as_str())
                 .map(millis),
             agent_session_id: agent.persistence.as_ref().map(|p| p.session_id.clone()),
-            background: None,
-            background_paused: None,
             unread_since: unread_since(agent),
-            mark: uniji_protocol::session::SessionMark::Unmarked,
             needs_user: needs_user(None, asks(agent) && !turn_running(agent)),
-            attention: None,
-            pending_archive: None,
-            unattended: false,
-            parent: None,
-            origin: None,
-            subagent: false,
+            ..SessionInfoMeta::default()
         },
         extensions: serde_json::Map::new(),
     });
@@ -800,10 +770,10 @@ pub(crate) fn provider_for(
     requested: Option<&str>,
     adapters: &[AdvertisedAgent],
 ) -> Result<String, RpcError> {
-    let runnable = || adapters.iter().filter(|adapter| adapter.available);
+    let (runnable, blocked): (Vec<_>, Vec<_>) =
+        adapters.iter().partition(|adapter| adapter.available);
     match requested {
-        Some(name) => match adapters.iter().find(|adapter| adapter.name == name) {
-            Some(adapter) if adapter.available => Ok(name.to_string()),
+        Some(name) => match blocked.iter().find(|adapter| adapter.name == name) {
             Some(adapter) => Err(RpcError::cannot_run(
                 name,
                 match &adapter.remedy {
@@ -812,18 +782,11 @@ pub(crate) fn provider_for(
                 },
                 adapter.remedy.as_deref(),
             )),
-            None => {
-                let available: Vec<String> =
-                    runnable().map(|adapter| adapter.name.clone()).collect();
-                Err(RpcError::unknown_agent(
-                    name,
-                    format!("unknown agent {name}; available: {}", available.join(", ")),
-                    Some(&available),
-                ))
-            }
+            None => uniji_server::offered(&runnable, name, |adapter| adapter.name.clone())
+                .map(|adapter| adapter.name.clone()),
         },
-        None => runnable()
-            .next()
+        None => runnable
+            .first()
             .map(|adapter| adapter.name.clone())
             .ok_or_else(|| RpcError::no_provider("Paseo has no provider that can run")),
     }
@@ -833,6 +796,15 @@ pub(crate) fn provider_for(
 /// its own app sends the chosen profile's values instead.
 pub(crate) fn create_agent(provider: &str, cwd: &Path, launch: &ProfileLaunch) -> Value {
     json!({ "config": draft_config(provider, cwd, launch), "labels": {} })
+}
+
+/// Paseo titles an agent from its first message only while it has none
+/// (`session.ts` `setProvisionalTitle`).
+pub(crate) fn titled(mut create: Value, title: Option<&str>) -> Value {
+    if let Some(title) = title {
+        create["config"]["title"] = json!(title);
+    }
+    create
 }
 
 /// Paseo 0.13 refuses the `git` placement that let it mint the name
@@ -938,14 +910,7 @@ pub(crate) fn checkout(status: &CheckoutStatus) -> Option<Checkout> {
     if !status.is_git? {
         return Some(Checkout {
             is_git: false,
-            repo: None,
-            branch: None,
-            dirty: None,
-            worktree: None,
-            main_checkout: None,
-            base: None,
-            upstream: None,
-            kept: None,
+            ..Checkout::default()
         });
     }
     let linked = status
@@ -1015,7 +980,7 @@ pub(crate) fn root_set(projects: &[Project]) -> DirectoryListing {
             is_repo_root: None,
         })
         .collect();
-    sort_entries(&mut entries);
+    uniji_server::directory::sort(&mut entries);
     entries.dedup_by(|a, b| a.path == b.path);
     DirectoryListing {
         path: None,
@@ -1038,7 +1003,7 @@ pub(crate) fn listing(root: &Path, directory: &ExplorerDirectory) -> DirectoryLi
             is_repo_root: None,
         })
         .collect();
-    sort_entries(&mut entries);
+    uniji_server::directory::sort(&mut entries);
     let parent = if here == root {
         None
     } else {
@@ -1059,14 +1024,6 @@ fn under(root: &Path, relative: &str) -> PathBuf {
     } else {
         root.join(relative)
     }
-}
-
-fn sort_entries(entries: &mut [DirectoryEntry]) {
-    entries.sort_by(|a, b| {
-        b.browsable
-            .cmp(&a.browsable)
-            .then_with(|| a.name.cmp(&b.name))
-    });
 }
 
 const ALLOW: &str = "allow";
@@ -1912,14 +1869,7 @@ mod tests {
             checkout_of(not_git()),
             Some(uniji_protocol::session::Checkout {
                 is_git: false,
-                repo: None,
-                branch: None,
-                dirty: None,
-                worktree: None,
-                main_checkout: None,
-                base: None,
-                upstream: None,
-                kept: None,
+                ..uniji_protocol::session::Checkout::default()
             })
         );
     }

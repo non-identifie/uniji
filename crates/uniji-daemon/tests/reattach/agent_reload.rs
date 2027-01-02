@@ -128,10 +128,7 @@ fn a_turn_running_during_a_reload_finishes_on_the_old_host() {
         let busy = new_session(&state).await;
         let old = host_socket(&restart);
         prompt_unanswered(&state, &busy).await;
-        until("the stub has the prompt", async || {
-            restart.kit.prompts.prompts().len() == 1
-        })
-        .await;
+        restart.stub_has_the_prompt().await;
 
         write(&file, Ok(NEW));
         reload(&state).await.expect("reloads");
@@ -142,10 +139,7 @@ fn a_turn_running_during_a_reload_finishes_on_the_old_host() {
         assert!(old.exists(), "the turn keeps its host");
 
         restart.open_gate();
-        until("the turn ends", async || {
-            last_stop_reason(&state, &busy).await.is_some()
-        })
-        .await;
+        turn_over(&state, &busy).await;
         assert_eq!(
             last_stop_reason(&state, &busy).await.as_deref(),
             Some("end_turn")
@@ -339,10 +333,7 @@ fn a_removed_agent_takes_no_new_session_and_finishes_its_turn() {
             .to_string();
         let host = uniji_adapter_host::hosted::host_paths(&restart.hosts_dir, "other", 1).socket;
         prompt_unanswered(&state, &busy).await;
-        until("the stub has the prompt", async || {
-            restart.kit.prompts.prompts().len() == 1
-        })
-        .await;
+        restart.stub_has_the_prompt().await;
 
         declare(&file, &[("stub", OLD)]);
         let reloaded = reload(&state).await.expect("reloads");
@@ -357,10 +348,7 @@ fn a_removed_agent_takes_no_new_session_and_finishes_its_turn() {
         assert!(host.exists(), "the turn keeps its host");
 
         restart.open_gate();
-        until("the turn ends", async || {
-            last_stop_reason(&state, &busy).await.is_some()
-        })
-        .await;
+        turn_over(&state, &busy).await;
         assert_eq!(
             last_stop_reason(&state, &busy).await.as_deref(),
             Some("end_turn")

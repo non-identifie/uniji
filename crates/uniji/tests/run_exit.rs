@@ -11,23 +11,19 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
-use tokio::net::UnixStream;
 use tokio::sync::broadcast;
 
 use uniji_daemon::adapter::AdapterRunner;
-use uniji_daemon::ipc;
 use uniji_daemon::proxy::TraceLog;
 use uniji_daemon::sequence::SequencedEvent;
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{
     CHUNKS, CancelLog, Gate, PermissionLog, asking_stub_runner, cancellable_stub_runner,
-    erroring_stub_runner, harness_with_specs, named_failing_runner, said, stub_runner,
-    writing_main,
+    erroring_stub_runner, named_failing_runner, said, stub_runner, writing_main,
 };
 use uniji_protocol::event::Event;
-use uniji_protocol::initialize::AdvertisedAgent;
 
-const ADAPTER_COMMAND: &str = "stub-command";
+use crate::support::{self, ADAPTER_COMMAND, configure};
 
 struct Daemon {
     home: tempfile::TempDir,
@@ -72,52 +68,30 @@ impl Daemon {
 /// The binary with an isolated home whose configuration declares the one
 /// adapter the in-process daemon advertises.
 fn uniji(home: &Path, data_dir: &Path, args: &[&str]) -> Command {
-    let config = home.join("config").join("uniji");
-    std::fs::create_dir_all(&config).expect("a config dir");
-    std::fs::write(
-        config.join("config.toml"),
-        format!("[agents.default]\ncommand = \"{ADAPTER_COMMAND}\"\n"),
-    )
-    .expect("writes the config");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_uniji"));
+    configure(
+        home,
+        &format!("[agents.default]\ncommand = \"{ADAPTER_COMMAND}\"\n"),
+    );
+    let mut command = support::uniji(home);
     command
         .args(args)
         .arg("--data-dir")
         .arg(data_dir)
         .current_dir(home)
-        .env("HOME", home)
-        .env("XDG_CONFIG_HOME", home.join("config"))
-        .env_remove("UNIJI_INSTANCE")
-        .env_remove("RUST_LOG")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command
 }
 
-async fn start(runner: AdapterRunner) -> Daemon {
+fn start(runner: AdapterRunner) -> Daemon {
     let home = tempfile::tempdir().expect("tempdir");
-    let instance = uniji_config::Instance::at(home.path().join("data"));
-    let specs = vec![AdvertisedAgent::new("default", ADAPTER_COMMAND)];
-    let (state, events) = harness_with_specs(vec![("default".to_string(), runner)], specs);
-    let socket = instance.socket();
-    std::fs::create_dir_all(instance.data_dir()).expect("a data dir");
-    let serving = state.clone();
-    let path = socket.clone();
-    tokio::spawn(async move {
-        let _ = ipc::serve(path, serving).await;
-    });
-    for _ in 0..100 {
-        if UnixStream::connect(&socket).await.is_ok() {
-            return Daemon {
-                home,
-                state,
-                events,
-            };
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    let (state, events) = support::serve(&home.path().join("data"), runner);
+    Daemon {
+        home,
+        state,
+        events,
     }
-    panic!("the daemon did not bind {}", socket.display());
 }
 
 async fn finished(child: Child) -> Output {
@@ -171,7 +145,7 @@ async fn a_socket_that_is_not_a_daemon_is_three() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_that_cannot_start_is_four() {
-    let daemon = start(named_failing_runner("node is not installed")).await;
+    let daemon = start(named_failing_runner("node is not installed"));
     let (code, stderr) = exit_of(&mut daemon.run(&["run", "hi"])).await;
     assert_eq!(code, 4, "{stderr}");
     assert!(stderr.contains("node is not installed"), "{stderr}");
@@ -179,7 +153,7 @@ async fn an_agent_that_cannot_start_is_four() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unknown_agent_is_four() {
-    let daemon = start(named_failing_runner("never started")).await;
+    let daemon = start(named_failing_runner("never started"));
     let (code, stderr) = exit_of(&mut daemon.run(&["run", "--agent", "nonesuch", "hi"])).await;
     assert_eq!(code, 4, "{stderr}");
     assert!(stderr.contains("no agent named nonesuch"), "{stderr}");
@@ -187,7 +161,7 @@ async fn an_unknown_agent_is_four() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_turn_is_five() {
-    let daemon = start(erroring_stub_runner("stub", "the credential expired")).await;
+    let daemon = start(erroring_stub_runner("stub", "the credential expired"));
     let (code, stderr) = exit_of(&mut daemon.run(&["run", "hi"])).await;
     assert_eq!(code, 5, "{stderr}");
     assert!(stderr.contains("the credential expired"), "{stderr}");
@@ -196,7 +170,7 @@ async fn a_failed_turn_is_five() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_permission_nobody_answers_is_six() {
     let asked = PermissionLog::new();
-    let daemon = start(asking_stub_runner("stub", asked.clone(), writing_main())).await;
+    let daemon = start(asking_stub_runner("stub", asked.clone(), writing_main()));
     let (code, stderr) = exit_of(&mut daemon.run(&["run", "write it"])).await;
     assert_eq!(code, 6, "{stderr}");
     assert_eq!(
@@ -213,8 +187,7 @@ async fn a_busy_session_is_seven() {
         "stub",
         Some(held.clone()),
         CancelLog::new(),
-    ))
-    .await;
+    ));
     let first = daemon.run(&["run", "first"]).spawn().expect("spawns uniji");
     daemon.await_prompt("first").await;
     let [session] = daemon.session_ids().await.try_into().expect("one session");
@@ -232,8 +205,7 @@ async fn interrupted(signal: rustix::process::Signal) {
         "stub",
         Some(Gate::closed()),
         cancels.clone(),
-    ))
-    .await;
+    ));
     let child = daemon.run(&["run", "hello"]).spawn().expect("spawns uniji");
     tokio::time::timeout(Duration::from_secs(20), cancels.holding())
         .await
@@ -282,7 +254,7 @@ fn answering_runner() -> AdapterRunner {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_json_run_prints_the_reply_and_its_stop_reason() {
-    let daemon = start(answering_runner()).await;
+    let daemon = start(answering_runner());
     let (code, document, stderr) = document_of(&mut daemon.run(&["run", "--json", "hi"])).await;
     assert_eq!(code, 0, "{stderr}");
     let session = daemon.session_ids().await.pop().expect("a session");
@@ -299,7 +271,7 @@ async fn a_json_run_prints_the_reply_and_its_stop_reason() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_json_run_still_prints_its_document_and_exit_code() {
-    let daemon = start(erroring_stub_runner("stub", "the credential expired")).await;
+    let daemon = start(erroring_stub_runner("stub", "the credential expired"));
     let (code, document, stderr) = document_of(&mut daemon.run(&["run", "--json", "hi"])).await;
     assert_eq!(code, 5, "{stderr}");
     assert!(stderr.contains("the credential expired"), "{stderr}");
@@ -312,7 +284,7 @@ async fn a_failed_json_run_still_prints_its_document_and_exit_code() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_json_run_that_never_had_a_session_names_none() {
-    let daemon = start(named_failing_runner("never started")).await;
+    let daemon = start(named_failing_runner("never started"));
     let (code, document, stderr) =
         document_of(&mut daemon.run(&["run", "--json", "--agent", "nonesuch", "hi"])).await;
     assert_eq!(code, 4, "{stderr}");
@@ -323,7 +295,7 @@ async fn a_json_run_that_never_had_a_session_names_none() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_the_daemon_lacks_is_ten() {
-    let daemon = start(answering_runner()).await;
+    let daemon = start(answering_runner());
     let (code, document, stderr) =
         document_of(&mut daemon.run(&["run", "--json", "--session", "no-such-session", "hi"]))
             .await;
@@ -334,7 +306,7 @@ async fn a_session_the_daemon_lacks_is_ten() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_detached_json_run_prints_the_session_id_alone() {
-    let mut daemon = start(answering_runner()).await;
+    let mut daemon = start(answering_runner());
     let (code, document, stderr) =
         document_of(&mut daemon.run(&["run", "--json", "--detach", "hi"])).await;
     assert_eq!(code, 0, "{stderr}");
@@ -350,8 +322,7 @@ async fn a_busy_json_run_still_names_the_session() {
         "stub",
         Some(held.clone()),
         CancelLog::new(),
-    ))
-    .await;
+    ));
     let first = daemon.run(&["run", "first"]).spawn().expect("spawns uniji");
     daemon.await_prompt("first").await;
     let [session] = daemon.session_ids().await.try_into().expect("one session");
@@ -372,8 +343,7 @@ async fn a_json_run_past_its_timeout_is_eight_and_says_so() {
         "stub",
         Some(Gate::closed()),
         CancelLog::new(),
-    ))
-    .await;
+    ));
     let (code, document, stderr) =
         document_of(&mut daemon.run(&["run", "--json", "--timeout", "1", "hi"])).await;
     assert_eq!(code, 8, "{stderr}");

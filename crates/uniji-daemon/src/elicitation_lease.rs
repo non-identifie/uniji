@@ -43,6 +43,7 @@ pub struct Elicitation;
 impl Kind for Elicitation {
     type Asked = Asked;
     type Params = ElicitationRequestedNotification;
+    type Unsent = ();
     type Answer = CreateElicitationResponse;
     type Resolved = ElicitationResolvedNotification;
     type Refusal = Unfit;
@@ -70,6 +71,8 @@ impl Kind for Elicitation {
             meta: asked.meta,
         }
     }
+
+    fn unsent(_asked: &Asked) {}
 
     fn id(params: &Self::Params) -> String {
         params.elicitation_id.to_string()
@@ -134,7 +137,7 @@ fn without_secrets(
     if let ElicitationAction::Accept(accepted) = &mut answer.action
         && let Some(content) = &mut accepted.content
     {
-        content.retain(|key, _| !schema.properties.get(key).is_some_and(is_secret));
+        content.retain(|key, _| !is_secret(schema, key));
     }
     answer
 }

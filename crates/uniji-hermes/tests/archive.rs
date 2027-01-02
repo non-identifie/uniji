@@ -307,19 +307,19 @@ async fn a_prompt_hermes_will_not_unarchive_for_is_refused_and_not_sent() {
 }
 
 #[tokio::test]
-async fn a_resume_of_an_opened_archived_chat_brings_it_back() {
+async fn a_resume_of_an_opened_archived_chat_is_refused_and_leaves_it_archived() {
     let (fake, hub) = recorded_archived_in("default").await;
     list(&fake, &hub, Some(SessionArchiveFilter::Only)).await;
     common::opened(&hub).await;
     next_list_is_relayed(&fake);
-    next_list_is_relayed(&fake);
-    fake.answer_next("session.archive", Ok(json!({"archived": false})));
 
-    hub.resume(ResumeSessionRequest::of(session()))
+    let refused = hub
+        .resume(ResumeSessionRequest::of(session()))
         .await
-        .expect("resumes");
+        .expect_err("refused");
 
-    assert_eq!(sent(&fake, "session.archive")[0]["archived"], false);
+    assert_eq!(refused.reason(), Some("sessionArchived"));
+    assert_eq!(sent(&fake, "session.archive"), Vec::<Value>::new());
 }
 
 #[tokio::test]

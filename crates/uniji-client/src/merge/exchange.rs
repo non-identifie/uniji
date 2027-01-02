@@ -9,30 +9,16 @@ use uniji_protocol::active;
 use uniji_protocol::envelope::{RequestId, ResponsePayload};
 use uniji_protocol::request::ClientRequest;
 
-use super::{BackendId, LinkState, Refusal, Settle, Shared, Writer, with_backend};
+use super::{BackendId, LinkState, Reader, Refusal, Settle, Shared, with_backend};
 
-/// One backend's link, as a request is sent on it.
-pub(super) struct Link<'a> {
-    pub(super) shared: &'a Shared,
-    pub(super) at: usize,
-    pub(super) writer: &'a Writer,
-    pub(super) backend: &'a BackendId,
-}
-
-impl Link<'_> {
+impl Reader {
     /// Sends `request` and waits for its answer, noting what the answer did to the sessions
     /// active on the link.
     pub(super) async fn exchange(&self, request: ClientRequest) -> Result<Value> {
-        self.send(request).await?.answer_from(self.backend).await
+        self.send(request).await?.answer_from(&self.id).await
     }
 
     pub(super) async fn send(&self, request: ClientRequest) -> Result<Sent> {
-        let Self {
-            shared,
-            at,
-            writer,
-            backend,
-        } = *self;
         let method = request.method();
         let settle = active::changes_activity(method).then(|| Settle {
             method,
@@ -45,13 +31,13 @@ impl Link<'_> {
             ClientRequest::SetConfigOption(set) => Some(set.session_id.0.to_string()),
             _ => None,
         };
-        let mut writer = writer.lock().await;
+        let mut writer = self.writer.lock().await;
         let Some(writer) = writer.as_mut() else {
-            bail!("the link to {backend} is down");
+            bail!("the link to {} is down", self.id);
         };
         let id = writer.next_id();
         let (sent, answered) = oneshot::channel();
-        let live = with_backend(shared, at, |held| {
+        let live = with_backend(&self.shared, self.at, |held| {
             let live = held.link == LinkState::Live;
             if live {
                 held.waiting.insert(id.clone(), sent);
@@ -65,11 +51,11 @@ impl Link<'_> {
             live
         });
         if live != Some(true) {
-            bail!("the link to {backend} is down");
+            bail!("the link to {} is down", self.id);
         }
         let sent = Sent {
-            shared: Arc::clone(shared),
-            at,
+            shared: Arc::clone(&self.shared),
+            at: self.at,
             id,
             answered,
         };

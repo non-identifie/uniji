@@ -12,7 +12,7 @@ session each time the daemon starts or resumes its agent.
 
 | Tool | What the agent does with it |
 | --- | --- |
-| `attach_file` | Puts a file it made or found in the turn, for you to open |
+| `attach_file` | Puts a file it made or found in the turn, for you to open; an HTML page runs its script, with no network |
 | `request_attention` | Marks the session as waiting on you, with a one-line reason and, optionally, details in Markdown; the agent is told when you dismissed that reason |
 | `rename_session` | Titles its session; with no title, has one generated, which leaves a title of yours alone |
 | `archive_session` | Archives its session when the turn ends, or another one at once |

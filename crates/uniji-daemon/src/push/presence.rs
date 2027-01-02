@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 use uniji_protocol::push::{ClientPresenceNotification, MAX_PRESENCE_INTERVAL};
+use uniji_server::sync::locked;
 
 const ACTIVE_WITHIN: Duration = Duration::from_secs(3 * 60);
 
@@ -55,9 +56,7 @@ impl Presence {
     }
 
     fn locked(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Reported>> {
-        self.connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        locked(&self.connections)
     }
 }
 

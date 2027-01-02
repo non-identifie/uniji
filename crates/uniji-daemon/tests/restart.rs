@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+use crate::calls::{new_session, prompt};
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::proxy::TraceLog;
 use uniji_daemon::restart::{leave, watch_binary};
@@ -15,7 +16,6 @@ use uniji_protocol::{
     error_code,
     prompt::{PromptRequest, PromptRequestExt},
     request::ClientRequest,
-    session::{NewSessionRequest, NewSessionResponse, SessionId},
 };
 
 const SOON: Duration = Duration::from_secs(5);
@@ -35,28 +35,10 @@ fn daemon(gate: &Gate) -> Arc<SharedState> {
     state
 }
 
-async fn new_session(state: &Arc<SharedState>) -> SessionId {
-    let result = handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default().with_adapter("stub".to_string())),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string()
-}
-
 /// Returns once the prompt is admitted; the closed gate keeps its turn running.
 async fn running_turn(state: &Arc<SharedState>) {
     let session_id = new_session(state).await;
-    handle_request(
-        ClientRequest::Prompt(PromptRequest::text(session_id, "work".to_string())),
-        state,
-    )
-    .await
-    .expect("the prompt is accepted");
+    prompt(state, &session_id, "work").await;
 }
 
 fn binary_in(dir: &tempfile::TempDir) -> std::path::PathBuf {

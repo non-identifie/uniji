@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::listener_token::{constant_time_eq, mint};
+use crate::sync::locked;
 
 /// The store's file name, in the directory that holds the listener's state.
 pub const DEVICES_FILE: &str = "devices.json";
@@ -316,9 +317,7 @@ impl DeviceStore {
     }
 
     fn refusals(&self) -> std::sync::MutexGuard<'_, Refusals> {
-        self.refusals
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        locked(&self.refusals)
     }
 
     /// Records when the device was last seen. A store that cannot be read admits

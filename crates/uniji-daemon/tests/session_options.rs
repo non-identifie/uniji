@@ -4,22 +4,16 @@
 //!
 //! The protocol's session-config-options page § Before a session exists, § Starting values.
 
+use crate::session_config::{new_session_starting_at, preview};
 use std::sync::Arc;
 
-use uniji_daemon::ipc::handle_request;
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{
     CONFIG_MODELS, ConfigOptionsStub, SessionOptionsLog, config_options_stub_runner, harness,
     session_options_stub_runner,
 };
-use uniji_protocol::session_options::{SessionConfigKind, SessionConfigOptionValue};
-use uniji_protocol::{
-    request::ClientRequest,
-    session::{NewSessionRequest, NewSessionResponse},
-    session_options::{
-        InitialSessionConfigOption, SessionConfigOption, SessionOptionsRequest,
-        SessionOptionsResponse,
-    },
+use uniji_protocol::session_options::{
+    InitialSessionConfigOption, SessionConfigKind, SessionConfigOption, SessionConfigOptionValue,
 };
 
 fn advertising_daemon() -> (Arc<SharedState>, SessionOptionsLog) {
@@ -41,42 +35,6 @@ fn silent_daemon() -> Arc<SharedState> {
 
 fn starting(config_id: &str, value: SessionConfigOptionValue) -> InitialSessionConfigOption {
     InitialSessionConfigOption::new(config_id, value)
-}
-
-async fn preview(
-    state: &Arc<SharedState>,
-    config: Vec<InitialSessionConfigOption>,
-) -> Vec<SessionConfigOption> {
-    let result = handle_request(
-        ClientRequest::SessionOptions(
-            SessionOptionsRequest {
-                ..SessionOptionsRequest::default()
-            }
-            .with_starting_values(config),
-        ),
-        state,
-    )
-    .await
-    .expect("the daemon serves session/options");
-    serde_json::from_value::<SessionOptionsResponse>(result)
-        .expect("decodes")
-        .config_options
-}
-
-async fn new_session_starting_at(
-    state: &Arc<SharedState>,
-    config: Vec<InitialSessionConfigOption>,
-) -> NewSessionResponse {
-    let result = handle_request(
-        ClientRequest::NewSession(NewSessionRequest {
-            config_options: config,
-            ..NewSessionRequest::default()
-        }),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    serde_json::from_value(result).expect("decodes")
 }
 
 fn select_value<'a>(options: &'a [SessionConfigOption], config_id: &str) -> &'a str {

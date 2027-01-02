@@ -1,19 +1,25 @@
 //! A real daemon on a real Unix socket, backed by in-process stub adapters —
 //! shared by every suite that drives a CLI verb end to end.
 
+use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use tokio::net::UnixStream;
 use tokio::sync::broadcast;
 
+use uniji_cli::session::{self, Filters, Which};
 use uniji_daemon::adapter::AdapterRunner;
 use uniji_daemon::ipc;
+use uniji_daemon::proxy::TraceLog;
 use uniji_daemon::sequence::SequencedEvent;
 use uniji_daemon::state::SharedState;
-use uniji_daemon::testing::{harness_at, harness_hooked, harness_with_specs};
+use uniji_daemon::testing::{
+    Gate, fixture_git, harness_at, harness_hooked, harness_with_specs, stub_runner,
+};
 use uniji_protocol::initialize::AdvertisedAgent;
-use uniji_protocol::session::SessionId;
+use uniji_protocol::session::{SessionId, SessionInfo};
 
 /// What every fixture adapter advertises.
 pub(crate) const ADAPTER_COMMAND: &str = "stub-command";
@@ -129,4 +135,67 @@ async fn wait_for_socket(path: &std::path::Path) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("daemon did not bind {} in time", path.display());
+}
+
+pub(crate) fn stub(id_prefix: &'static str, gate: Option<Gate>) -> AdapterRunner {
+    stub_runner(
+        id_prefix,
+        gate,
+        TraceLog::new(),
+        Arc::new(AtomicUsize::new(0)),
+    )
+}
+
+/// The environment the daemon gives an agent hosting `row`.
+pub(crate) fn inside(row: &SessionInfo) -> impl Fn(&str) -> Option<String> + Sync + use<> {
+    let adapter = row.uniji.adapter.clone();
+    let agent = row.uniji.agent_session_id.clone();
+    move |name| match name {
+        "UNIJI_ADAPTER" => Some(adapter.clone()),
+        "UNIJI_GENERATION" => Some("1".to_string()),
+        "CLAUDE_CODE_SESSION_ID" => agent.clone(),
+        _ => None,
+    }
+}
+
+pub(crate) async fn row_of(daemon: &TestDaemon, id: &str) -> SessionInfo {
+    let mut out = Vec::new();
+    session::show(
+        &daemon.instance.socket(),
+        &Which::Id(id.to_string()),
+        &|_| None,
+        true,
+        &mut out,
+    )
+    .await
+    .expect("shown");
+    serde_json::from_slice(&out).expect("the wire's row")
+}
+
+pub(crate) async fn listed(daemon: &TestDaemon, filters: &Filters) -> Vec<String> {
+    let mut out = Vec::new();
+    session::list(
+        &daemon.instance.socket(),
+        filters,
+        true,
+        &mut out,
+        &mut Vec::new(),
+    )
+    .await
+    .expect("listed");
+    let printed: serde_json::Value = serde_json::from_slice(&out).expect("json");
+    let rows: Vec<SessionInfo> = serde_json::from_value(printed["sessions"].clone()).expect("rows");
+    rows.into_iter().map(|row| row.id).collect()
+}
+
+/// A repository at `at`, which must not exist yet, holding one commit.
+pub(crate) fn repository(at: &Path) {
+    std::fs::create_dir(at).expect("repo dir");
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["commit", "-q", "--allow-empty", "-m", "first"][..],
+    ] {
+        let ran = fixture_git(at).args(args).output().expect("git runs");
+        assert!(ran.status.success(), "{ran:?}");
+    }
 }

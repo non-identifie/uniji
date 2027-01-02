@@ -2,6 +2,7 @@
 //! announced, so a client can offer `/` before the first prompt
 //! (the protocol's session-config-options page § Before a session exists).
 
+use crate::calls::{acp_session_id, start};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +16,7 @@ use uniji_protocol::entry::v2::AvailableCommand;
 use uniji_protocol::{
     event::Event,
     request::ClientRequest,
-    session::{NewSessionRequest, NewSessionResponse},
+    session::NewSessionRequest,
     session_options::{SessionOptionsRequest, SessionOptionsResponse},
 };
 
@@ -42,29 +43,13 @@ async fn announce(
     cwd: Option<&Path>,
     names: &[&str],
 ) {
-    let result = handle_request(
-        ClientRequest::NewSession(
-            NewSessionRequest {
-                cwd: cwd.map(Path::to_path_buf),
-                ..NewSessionRequest::default()
-            }
-            .with_adapter("stub".to_string()),
-        ),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    let session_id = serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string();
-    let acp = state
-        .sessions
-        .lock()
-        .await
-        .get(&session_id)
-        .and_then(|entry| entry.acp_session_id.clone())
-        .expect("a minted session is bound");
+    let request = NewSessionRequest {
+        cwd: cwd.map(Path::to_path_buf),
+        ..NewSessionRequest::default()
+    }
+    .with_adapter("stub".to_string());
+    let session_id = start(state, request).await;
+    let acp = acp_session_id(state, &session_id).await;
     wake.commands(&acp, names).expect("the stub is up");
     tokio::time::timeout(SOON, async {
         loop {

@@ -201,12 +201,6 @@ impl Delivery {
         }
     }
 
-    /// The topics other than a session's the connection named; `None` while it receives every one.
-    #[must_use]
-    pub fn topics(&self) -> Option<&HashMap<Topic, Seq>> {
-        self.topics.as_ref()
-    }
-
     /// The sessions active on the connection, whose events it receives.
     #[must_use]
     pub fn active(&self) -> &ActiveSessions {
@@ -255,12 +249,6 @@ impl Delivery {
             SetUpVerb::Ended(session_id) if ends_activity(result) => self.active.end(session_id),
             SetUpVerb::Ended(_) => {}
         }
-    }
-
-    /// Whether the connection's `initialize` declared no `sh.uniji/initialize`.
-    #[must_use]
-    pub fn is_acp(&self) -> bool {
-        self.acp
     }
 }
 

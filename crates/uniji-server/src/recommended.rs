@@ -8,9 +8,8 @@ use std::sync::LazyLock;
 use serde::Deserialize;
 
 use uniji_protocol::session_options::{
-    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelect,
-    SessionConfigSelectOption, SessionConfigSelectOptions, is_recommended, marked_recommended,
-    unmarked_recommended,
+    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, choices, choices_mut,
+    is_recommended, marked_recommended, unmarked_recommended,
 };
 
 const RECOMMENDED_LEVELS_TOML: &str = include_str!("recommended_levels.toml");
@@ -72,7 +71,8 @@ pub fn selected_model(options: &[SessionConfigOption]) -> Option<String> {
     if recommended_level(current).is_some() {
         return Some(current.to_string());
     }
-    let labelled = choices(select)
+    let labelled = choices(&select.options)
+        .into_iter()
         .find(|choice| *choice.value.0 == *current)
         .and_then(|choice| labelled_level(&choice.name));
     Some(labelled.map_or_else(|| current.to_string(), |entry| entry.id.clone()))
@@ -118,10 +118,13 @@ pub fn mark_recommended(options: &mut [SessionConfigOption], model: &str) {
         let SessionConfigKind::Select(select) = &mut option.kind else {
             continue;
         };
-        if choices(select).any(is_recommended) {
+        if choices(&select.options).into_iter().any(is_recommended) {
             continue;
         }
-        if let Some(choice) = choices_mut(select).find(|choice| *choice.value.0 == *entry.level) {
+        if let Some(choice) = choices_mut(&mut select.options)
+            .into_iter()
+            .find(|choice| *choice.value.0 == *entry.level)
+        {
             *choice = marked_recommended(choice.clone());
         }
     }
@@ -136,7 +139,7 @@ pub fn remark_recommended(options: &mut [SessionConfigOption]) {
             continue;
         }
         if let SessionConfigKind::Select(select) = &mut option.kind {
-            for choice in choices_mut(select) {
+            for choice in choices_mut(&mut select.options) {
                 if is_recommended(choice) {
                     *choice = unmarked_recommended(choice.clone());
                 }
@@ -148,34 +151,10 @@ pub fn remark_recommended(options: &mut [SessionConfigOption]) {
     }
 }
 
-fn choices(
-    select: &SessionConfigSelect,
-) -> Box<dyn Iterator<Item = &SessionConfigSelectOption> + '_> {
-    match &select.options {
-        SessionConfigSelectOptions::Ungrouped(choices) => Box::new(choices.iter()),
-        SessionConfigSelectOptions::Grouped(groups) => {
-            Box::new(groups.iter().flat_map(|group| &group.options))
-        }
-        _ => Box::new(std::iter::empty()),
-    }
-}
-
-fn choices_mut(
-    select: &mut SessionConfigSelect,
-) -> Box<dyn Iterator<Item = &mut SessionConfigSelectOption> + '_> {
-    match &mut select.options {
-        SessionConfigSelectOptions::Ungrouped(choices) => Box::new(choices.iter_mut()),
-        SessionConfigSelectOptions::Grouped(groups) => {
-            Box::new(groups.iter_mut().flat_map(|group| &mut group.options))
-        }
-        _ => Box::new(std::iter::empty()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uniji_protocol::session_options::marked_default;
+    use uniji_protocol::session_options::{SessionConfigSelectOption, marked_default};
 
     fn level(value: &str) -> SessionConfigSelectOption {
         SessionConfigSelectOption::new(value.to_string(), value.to_string())
@@ -193,7 +172,8 @@ mod tests {
                 SessionConfigKind::Select(select) => Some(select),
                 _ => None,
             })
-            .flat_map(|select| choices(select).filter(|choice| is_recommended(choice)))
+            .flat_map(|select| choices(&select.options))
+            .filter(|choice| is_recommended(choice))
             .map(|choice| choice.value.0.to_string())
             .collect()
     }
@@ -308,7 +288,7 @@ mod tests {
         let SessionConfigKind::Select(select) = &options[0].kind else {
             panic!("a select");
         };
-        let medium = choices(select).nth(1).expect("medium");
+        let medium = choices(&select.options)[1];
         assert!(uniji_protocol::session_options::is_default(medium) && is_recommended(medium));
     }
 

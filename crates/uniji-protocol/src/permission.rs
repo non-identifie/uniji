@@ -38,16 +38,6 @@ pub struct PermissionRequestedNotification {
     pub meta: Option<Meta>,
 }
 
-/// Whether picking an option of this kind lets the tool run. A kind this build
-/// does not know is never allow-shaped.
-#[must_use]
-pub fn permission_allows(kind: &v2::PermissionOptionKind) -> bool {
-    matches!(
-        kind,
-        v2::PermissionOptionKind::AllowOnce | v2::PermissionOptionKind::AllowAlways
-    )
-}
-
 /// Answer one pending permission. No `sessionId`: the permission id alone names the request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -206,7 +196,7 @@ mod tests {
     }
 
     /// A kind or an outcome ACP adds later decodes rather than failing the
-    /// whole notification, and the kind is never allow-shaped.
+    /// whole notification.
     #[test]
     fn an_unknown_kind_and_outcome_decode() {
         let option: v2::PermissionOption =
@@ -216,8 +206,6 @@ mod tests {
             option.kind,
             v2::PermissionOptionKind::Other("_later".to_string())
         );
-        assert!(!permission_allows(&option.kind));
-        assert!(permission_allows(&v2::PermissionOptionKind::AllowAlways));
 
         let resolved: PermissionResolvedNotification = serde_json::from_value(json!({
             "sessionId": "s", "permissionId": "p1", "outcome": {"outcome": "_later"},

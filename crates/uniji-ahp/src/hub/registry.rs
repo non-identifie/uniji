@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use super::locked;
+use uniji_server::sync::locked;
+
 use crate::live::Live;
 
 /// Every chat held open: each session's main one, and those followed as sessions of their own.

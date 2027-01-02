@@ -9,13 +9,13 @@ use serde_json::{Value, json};
 use uniji_protocol::directory::{DirectoryEntry, DirectoryListing, ListDirectoryRequest};
 use uniji_protocol::envelope::RpcError;
 use uniji_protocol::file::{FetchFileRequest, PreviewSize};
-use uniji_server::backend::Reply;
+use uniji_server::backend::{Reply, encoded};
 use uniji_server::file_links::sniff::{self, SNIFF_BYTES, media_type};
-use uniji_server::file_links::{self, FileLookup, Found, absolute_path, lexical};
+use uniji_server::file_links::{FileLookup, Found, absolute_path, lexical};
 use uniji_server::list_feed::ListFeed;
 use uniji_server::upload::MAX_UPLOAD;
 
-use crate::hub::{Hub, encoded, failure, read_workspaces};
+use crate::hub::{Hub, failure, read_workspaces};
 use crate::link::{Link, LinkError};
 use crate::list::Sessions;
 use crate::media;
@@ -63,11 +63,7 @@ fn listing(answer: &Value) -> Option<DirectoryListing> {
             })
         })
         .collect();
-    entries.sort_by(|a, b| {
-        b.browsable
-            .cmp(&a.browsable)
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    uniji_server::directory::sort(&mut entries);
     Some(DirectoryListing {
         parent: directory.parent().map(Path::to_path_buf),
         path: Some(directory),
@@ -320,19 +316,13 @@ impl Hub {
         let file = workspaces.file(&self.link, &path).ok_or_else(not_found)?;
         let (bytes, mime_type) =
             read_file(&file, &path, uri, params.preview, Wanted::ServedByPath).await?;
-        let links = match (&params.preview, std::str::from_utf8(&bytes)) {
-            (None, Ok(text)) if mime_type == "text/markdown" => {
-                let mut lookup = Lookup {
-                    link: &self.link,
-                    workspaces,
-                    cwd: path.parent().map(Path::to_path_buf),
-                    home: self.home.as_deref().map(Path::new),
-                };
-                file_links::markdown_file_links(text, &mut lookup, file_links::DEADLINE).await
-            }
-            _ => Vec::new(),
+        let mut lookup = Lookup {
+            link: &self.link,
+            workspaces,
+            cwd: path.parent().map(Path::to_path_buf),
+            home: self.home.as_deref().map(Path::new),
         };
-        uniji_server::fetch::linked(uri, bytes, mime_type, params.preview, &links).await
+        uniji_server::fetch::text(uri, bytes, mime_type, params.preview, &mut lookup).await
     }
 
     /// A file a message of the session links, read in the workspace holding it.

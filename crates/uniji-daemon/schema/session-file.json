@@ -989,6 +989,13 @@
     },
     "Delivery": {
       "properties": {
+        "hook": {
+          "description": "Absent on a scheduled job's output, and on every delivery a build before it wrote.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "name": {
           "type": "string"
         }
@@ -1726,6 +1733,146 @@
       },
       "type": "object"
     },
+    "Explanation": {
+      "description": "Where a model's account of a shell command stands.",
+      "oneOf": [
+        {
+          "properties": {
+            "scripts": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "running",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "changesOutside": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "couldNotTell": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "deletes": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "leavesMachine": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "scripts": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "summary": {
+              "type": "string"
+            },
+            "type": {
+              "const": "done",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "summary"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ExternalLink": {
+      "properties": {
+        "end": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "glyph": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "rule": {
+          "type": "string"
+        },
+        "start": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "start",
+        "end",
+        "url",
+        "label",
+        "glyph",
+        "rule"
+      ],
+      "type": "object"
+    },
     "FileLink": {
       "properties": {
         "end": {
@@ -2132,6 +2279,12 @@
             "null"
           ]
         },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "width": {
           "format": "uint32",
           "minimum": 0,
@@ -2161,6 +2314,15 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "externalLinks": {
+          "items": {
+            "$ref": "#/$defs/ExternalLink"
+          },
+          "type": [
+            "array",
+            "null"
           ]
         },
         "links": {
@@ -3812,6 +3974,19 @@
           "type": "object"
         },
         {
+          "description": "A person ended a side chat's tie to its parent.",
+          "properties": {
+            "kind": {
+              "const": "detached",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
           "description": "What a person is awaited for, or `None` once that is over. Replay keeps\nthe last, and a later `archived` clears its request but not its dismissal.",
           "properties": {
             "details": {
@@ -4939,6 +5114,13 @@
         "sessionId": {
           "description": "Its id, which the server may no longer list.",
           "type": "string"
+        },
+        "throughMessageId": {
+          "description": "The last message a fork's transcript inherited, a person's or the agent's. Absent where it\ninherited none, or where the server does not know.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -6317,6 +6499,22 @@
     },
     "ToolCallMeta": {
       "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "explanation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Explanation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "lastLine": {
           "format": "uint64",
           "minimum": 0,

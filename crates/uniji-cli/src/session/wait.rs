@@ -12,9 +12,11 @@ use uniji_protocol::envelope::Envelope;
 use uniji_protocol::event::Event;
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::sequence::SeqMeta;
-use uniji_protocol::session::{ListSessionsResponse, SessionInfo, SessionState};
+use uniji_protocol::session::{
+    ListSessionsRequestExt as _, ListSessionsResponse, SessionInfo, SessionState,
+};
 
-use super::{connect, has_turn_in_flight, write};
+use super::{connect, listing, write};
 use crate::document;
 use crate::exit::{ExitKind, Failure, classify, exit_kind};
 
@@ -50,7 +52,7 @@ fn reached(row: &SessionInfo, until: Until) -> Option<Reached> {
     if until == Until::RequiresAction && (asking || awaited) {
         return Some(Reached::NeedsUser);
     }
-    if has_turn_in_flight(row) {
+    if row.status().has_turn() {
         return None;
     }
     Some(if awaited {
@@ -87,16 +89,36 @@ fn change_of(line: &str, id: &str) -> Option<(Option<u64>, Change)> {
 /// The session's row, with the changes pushed while the list was read applied
 /// when the list does not reflect them yet.
 async fn snapshot(connection: &mut Connection, id: &str) -> Result<(SessionInfo, bool)> {
+    let mut pushed = Vec::new();
+    let mut listed = read_list(connection, id, false, &mut pushed).await?;
+    if listed.partial() && !listed.sessions.iter().any(|row| row.id == id) {
+        let reread = read_list(connection, id, true, &mut pushed);
+        let next = tokio::time::timeout(listing::REREAD_WITHIN, reread).await;
+        listed = listing::completed(&connection.initialized, listed, next)?;
+    }
+    let reflected = listed.seq();
+    let Some(at) = listed.sessions.iter().position(|row| row.id == id) else {
+        return Err(listing::not_found_in(&listed, crate::exit::no_session(id)));
+    };
+    let current = listed.sessions.swap_remove(at);
+    Ok(reconcile(current, reflected, pushed))
+}
+
+/// The session list, keeping in `pushed` each change to session `id` that arrives before it.
+async fn read_list(
+    connection: &mut Connection,
+    id: &str,
+    reread: bool,
+    pushed: &mut Vec<(Option<u64>, Change)>,
+) -> Result<ListSessionsResponse> {
     let lost_link = |error: anyhow::Error| classify(ExitKind::NoDaemon, error);
+    let every = super::every_session(&connection.initialized).with_reread(reread);
     let (asked, _) = connection
         .writer
-        .send(ClientRequest::ListSessions(super::every_session(
-            &connection.initialized,
-        )))
+        .send(ClientRequest::ListSessions(every))
         .await
         .map_err(lost_link)?;
-    let mut pushed = Vec::new();
-    let listed = loop {
+    loop {
         let Some(line) = connection
             .lines
             .next_line()
@@ -119,17 +141,9 @@ async fn snapshot(connection: &mut Connection, id: &str) -> Result<(SessionInfo,
             && answered == asked
         {
             let listed = super::answered(&connection.initialized, "wait", payload)?;
-            break serde_json::from_value::<ListSessionsResponse>(listed)
-                .context("reading the daemon's session list")?;
+            return serde_json::from_value(listed).context("reading the daemon's session list");
         }
-    };
-    let reflected = listed.seq();
-    let current = listed
-        .sessions
-        .into_iter()
-        .find(|row| row.id == id)
-        .ok_or_else(|| crate::exit::no_session(id))?;
-    Ok(reconcile(current, reflected, pushed))
+    }
 }
 
 /// A change the list already reflects is older than the list, and left out.

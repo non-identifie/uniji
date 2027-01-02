@@ -528,6 +528,128 @@ async fn a_rename_pushed_while_the_list_is_read_is_not_undone_by_the_older_page(
     assert_eq!(next_changed(&mut events).await.title, "Renamed meanwhile");
 }
 
+/// A `mark_read` whose row was read, and that waits on the projects before it is sent.
+async fn read_marked_and_held_back(
+    fake: &FakeOpenCode,
+    hub: &std::sync::Arc<uniji_opencode::Hub>,
+) -> tokio::task::JoinHandle<()> {
+    fake.hold_next_project_read();
+    let hub = std::sync::Arc::clone(hub);
+    let marking = tokio::spawn(async move {
+        let marked = uniji_protocol::session::MarkReadRequest {
+            session_id: ROOT.into(),
+        };
+        hub.mark_read(marked).await.expect("marked");
+    });
+    until("the parked row", || fake.parked_project_reads() == 1).await;
+    marking
+}
+
+fn last_changed(events: &mut Events) -> SessionInfo {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|(event, _)| match event {
+            uniji_protocol::event::Event::SessionChanged(changed) => Some(changed.session),
+            _ => None,
+        })
+        .last()
+        .expect("a row was sent")
+}
+
+#[tokio::test]
+async fn a_row_read_before_the_one_sent_last_is_not_sent_over_it() {
+    let (fake, hub) = connected().await;
+    let listed = list_all(&hub).await.sessions;
+    let unread = listed.iter().find(|row| row.id == ROOT);
+    assert!(unread.expect("listed").uniji.unread_since.is_some());
+    let mut events = hub.events();
+    let marking = read_marked_and_held_back(&fake, &hub).await;
+
+    hub.archive(uniji_protocol::session::ArchiveSessionRequest::new(ROOT))
+        .await
+        .expect("archived");
+    fake.release_project_read();
+    marking.await.expect("joined");
+
+    let last = last_changed(&mut events);
+    assert_eq!(last.archived, Some(true));
+    assert_eq!(last.uniji.unread_since, None);
+}
+
+#[tokio::test]
+async fn a_rename_pushed_while_a_row_is_read_is_sent_with_what_the_read_brought() {
+    let (fake, hub) = connected().await;
+    streaming(&fake).await;
+    list_all(&hub).await;
+    let mut events = hub.events();
+    let marking = read_marked_and_held_back(&fake, &hub).await;
+
+    let renamed = json!({"sessionID": ROOT, "title": "Renamed meanwhile"});
+    fake.emit("session.renamed", renamed);
+    assert_eq!(next_changed(&mut events).await.title, "Renamed meanwhile");
+    fake.release_project_read();
+    marking.await.expect("joined");
+
+    let last = last_changed(&mut events);
+    assert_eq!(last.title, "Renamed meanwhile");
+    assert_eq!(last.uniji.unread_since, None);
+}
+
+#[tokio::test]
+async fn a_row_read_before_a_listing_is_sent_as_the_listing_read_it() {
+    let (fake, hub) = connected().await;
+    let mut events = hub.events();
+    let marking = read_marked_and_held_back(&fake, &hub).await;
+
+    fake.retitle(ROOT, "Renamed elsewhere");
+    list_all(&hub).await;
+    fake.release_project_read();
+    marking.await.expect("joined");
+
+    let last = last_changed(&mut events);
+    assert_eq!(last.title, "Renamed elsewhere");
+    assert_eq!(last.uniji.unread_since, None);
+}
+
+#[tokio::test]
+async fn a_running_session_opened_while_its_row_is_read_is_not_sent_as_asleep() {
+    const MODELS: &str = "GET /api/model";
+    let messages = format!("GET /api/session/{ROOT}/message");
+    let (fake, hub) = connected().await;
+    streaming(&fake).await;
+    fake.fail_catalogue_reads(1_000);
+    fake.emit("session.execution.started", json!({"sessionID": ROOT}));
+    until_status(&hub, ROOT, "the running status", |status| {
+        status == SessionState::Running
+    })
+    .await;
+    fake.hold(&messages);
+    let opening = tokio::spawn({
+        let hub = std::sync::Arc::clone(&hub);
+        async move { open(&hub, ROOT).await }
+    });
+    until("the parked open", || fake.parked(&messages) == 1).await;
+    fake.fail_catalogue_reads(0);
+    fake.hold(MODELS);
+    let mut events = hub.events();
+    let marking = tokio::spawn({
+        let hub = std::sync::Arc::clone(&hub);
+        async move {
+            let marked = uniji_protocol::session::MarkReadRequest {
+                session_id: ROOT.into(),
+            };
+            hub.mark_read(marked).await.expect("marked");
+        }
+    });
+    until("the parked row", || fake.parked(MODELS) == 1).await;
+
+    fake.release(&messages);
+    opening.await.expect("opened");
+    fake.release(MODELS);
+    marking.await.expect("joined");
+
+    assert_eq!(*last_changed(&mut events).status(), SessionState::Running);
+}
+
 #[tokio::test]
 async fn a_session_deleted_while_the_list_is_read_is_not_listed_by_the_older_page() {
     let (fake, hub) = connected().await;
@@ -627,6 +749,39 @@ async fn an_unopened_row_carries_its_models_name() {
         model("ses_01JCCCCCCCCCCCCCCCCCCCCCCC").as_deref(),
         Some("Opus")
     );
+}
+
+#[tokio::test]
+async fn an_unopened_row_on_a_speed_reads_as_its_base_model_at_that_speed() {
+    let (fake, hub) = connected().await;
+    stocked(&fake);
+    fake.set_models(vec![
+        json!({"id": "opus", "providerID": "anthropic", "name": "Opus", "enabled": true, "variants": []}),
+        json!({"id": "opus-fast", "providerID": "anthropic", "name": "Opus Fast", "enabled": true,
+               "variants": [], "experimental": {"speed": {"base": "opus", "id": "fast", "faster": true}}}),
+    ]);
+    fake.choose(
+        ROOT,
+        Some(json!({"providerID": "anthropic", "id": "opus-fast"})),
+        None,
+    );
+
+    let result = list_all(&hub).await;
+
+    let row = result
+        .sessions
+        .iter()
+        .find(|session| session.id == ROOT)
+        .expect("listed");
+    assert_eq!(model_reading(row).as_deref(), Some("Opus"));
+    let speed = row
+        .uniji
+        .settings
+        .iter()
+        .flatten()
+        .find(|reading| reading.category == Some(SessionConfigOptionCategory::ModelConfig))
+        .expect("the speed");
+    assert!(matches!(&speed.value, SettingValue::Label(name) if name == "Fast"));
 }
 
 /// A model chosen elsewhere for a listed session nobody has opened republishes its row.

@@ -147,6 +147,6 @@ impl Backend for Hub {
     uniji_server::answer_with! {
         Hub: pending_questions, current_state, known_session, list_sessions, open_session, rewind, fork, cancel,
         rename, respond_permission, set_config_option, new_session, session_options, close,
-        archive, resume, delete, mark_read,
+        archive, unarchive, resume, delete, mark_read,
     }
 }

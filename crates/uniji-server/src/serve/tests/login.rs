@@ -65,10 +65,16 @@ async fn the_requests_after_a_login_are_answered_before_it() {
 }
 
 #[tokio::test]
-async fn an_agent_slow_to_answer_holds_no_other_request_and_can_be_cancelled() {
-    for slow in [method::AUTH_STATUS, method::AUTH_LOGOUT] {
+async fn a_request_slow_to_answer_holds_no_other_request_and_can_be_cancelled() {
+    for slow in [
+        method::AUTH_STATUS,
+        method::AUTH_LOGOUT,
+        method::DIFF,
+        method::REFERENCES,
+    ] {
         let (mut peer, _login, _logins) = logging_in(true).await;
-        peer.send(json!({"jsonrpc": "2.0", "id": 8, "method": slow, "params": {"agent": "a"}}))
+        peer.send(json!({"jsonrpc": "2.0", "id": 8, "method": slow,
+            "params": {"agent": "a", "sessionId": "a1"}}))
             .await;
         peer.send(json!({"jsonrpc": "2.0", "id": 9, "method": method::ARCHIVE,
             "params": {"sessionId": "a1"}}))

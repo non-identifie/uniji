@@ -4,8 +4,7 @@
 //! what happens in them. This crate reads that API with a pairing token, folds what it
 //! sends into Uniji transcripts, and answers through `uniji-server`'s `Backend`, so a
 //! Uniji client reaches `OpenCode`'s sessions. [`open_pipe`] runs the translator in the
-//! caller's process, serving one client over a pair of channels; [`run`] serves it over a
-//! socket.
+//! caller's process, serving one client over a pair of channels.
 //!
 //! It is not built by the `OpenCode` team and is not affiliated with them in any way.
 //!
@@ -41,14 +40,11 @@ mod pipe;
 mod shell;
 #[cfg(test)]
 mod snapshot;
+mod subagent;
 mod turns;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
-
-use std::net::SocketAddr;
-
-use uniji_server::listener_token::ListenerToken;
 
 pub use client::{
     Client, Error, EventStream, Info, KNOWN_MAJOR, KNOWN_VERSION, Login, MINIMUM_VERSION, Read,
@@ -86,26 +82,6 @@ pub fn server_url(address: &str) -> String {
     } else {
         format!("http://{host}")
     }
-}
-
-/// Where to listen, which server to read and what clients present.
-#[derive(Debug)]
-pub struct Config {
-    /// The address the Uniji protocol is served on.
-    pub listen: SocketAddr,
-    /// The `opencode serve` the protocol is served from.
-    pub login: Login,
-    /// What a client presents to connect.
-    pub token: ListenerToken,
-}
-
-/// Serves the Uniji protocol on `config.listen` until the listener fails.
-///
-/// # Errors
-/// Fails when the server cannot be reached or refuses the login, or when the listener fails.
-pub async fn run(config: Config) -> anyhow::Result<()> {
-    let hub = Hub::connect(config.login).await?;
-    uniji_server::serve::serve(config.listen, hub, Some(config.token)).await
 }
 
 #[cfg(test)]

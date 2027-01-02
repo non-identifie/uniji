@@ -6,15 +6,23 @@ use ahp_types::state::{SessionStatus, SessionSummary};
 use uniji_protocol::prompt::{PromptCapabilities, PromptImageCapabilities};
 use uniji_protocol::session::{
     RewindCapability, RewindDuringTurn, RewindMode, SessionInfo, SessionInfoCapabilities,
-    SessionInfoMeta, SessionMark,
+    SessionInfoMeta, SessionState,
 };
 use uniji_protocol::time::millis;
+use uniji_server::percent::encode;
 use uniji_server::state::bound_status;
 
 pub(crate) fn row(summary: &SessionSummary) -> SessionInfo {
     let status = SessionStatus::from_bits(summary.status);
-    let archived = has(status, SessionStatus::IsArchived);
+    let archived = is_archived(summary);
     let modified_at = millis(&summary.modified_at);
+    let state = match bound_status(
+        has(status, SessionStatus::InputNeeded),
+        has(status, SessionStatus::InProgress),
+    ) {
+        SessionState::Idle if archived => SessionState::Asleep,
+        state => state,
+    };
     uniji_server::grants::bound_only(SessionInfo {
         id: summary.resource.clone(),
         title: summary.title.clone(),
@@ -37,11 +45,7 @@ pub(crate) fn row(summary: &SessionSummary) -> SessionInfo {
             created_at: millis(&summary.created_at)
                 .or(modified_at)
                 .unwrap_or_default(),
-            state: Some(bound_status(
-                has(status, SessionStatus::InputNeeded),
-                has(status, SessionStatus::InProgress),
-            )),
-            last_error: None,
+            state: Some(state),
             headline: summary.activity.clone(),
             capabilities: SessionInfoCapabilities {
                 rewind: Some(rewind_capability()),
@@ -49,29 +53,29 @@ pub(crate) fn row(summary: &SessionSummary) -> SessionInfo {
             },
             prompt_capabilities: Box::new(prompt_capabilities()),
             archived_at: archived.then_some(modified_at).flatten(),
-            usage: None,
-            account: None,
-            settings: None,
-            checkout: None,
-            last_prompt_at: None,
-            turn_started_at: None,
-            agent_session_id: None,
-            background: None,
-            background_paused: None,
             unread_since: (!has(status, SessionStatus::IsRead))
                 .then_some(modified_at)
                 .flatten(),
-            mark: SessionMark::Unmarked,
-            needs_user: None,
-            attention: None,
-            pending_archive: None,
-            unattended: false,
-            parent: None,
-            origin: None,
-            subagent: false,
+            ..SessionInfoMeta::default()
         },
         extensions: serde_json::Map::new(),
     })
+}
+
+pub(crate) fn is_archived(summary: &SessionSummary) -> bool {
+    has(
+        SessionStatus::from_bits(summary.status),
+        SessionStatus::IsArchived,
+    )
+}
+
+pub(crate) fn set_archived(summary: &mut SessionSummary, is_archived: bool) {
+    let flag = SessionStatus::IsArchived.bits();
+    if is_archived {
+        summary.status |= flag;
+    } else {
+        summary.status &= !flag;
+    }
 }
 
 /// AHP truncates the conversation alone, and drops a running turn as it does.
@@ -88,16 +92,9 @@ fn has(status: SessionStatus, flag: SessionStatus) -> bool {
 
 /// `path` as a `file://` URI, every byte but the unreserved ones and `/` percent-encoded.
 pub(crate) fn file_uri(path: &std::path::Path) -> String {
-    use std::fmt::Write;
-    let mut uri = String::from("file://");
-    for byte in path.to_string_lossy().bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
-            uri.push(char::from(byte));
-        } else {
-            let _ = write!(uri, "%{byte:02X}");
-        }
-    }
-    uri
+    let path = path.to_string_lossy();
+    let segments: Vec<String> = path.split('/').map(encode).collect();
+    format!("file://{}", segments.join("/"))
 }
 
 /// A `file://` URI's path, percent-decoded; any other scheme names no local path.

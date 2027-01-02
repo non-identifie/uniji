@@ -1,0 +1,246 @@
+{
+  "sessionId": "20260101_020000_69949b",
+  "cases": [
+    {
+      "name": "an approval of a command",
+      "request": {
+        "id": "relay-prompt-3a55d5963c414813b9a99238cb09970c",
+        "method": "approval",
+        "params": {
+          "request_id": "3a55d5963c414813b9a99238cb09970c",
+          "command": "rm -rf build",
+          "description": "delete build",
+          "choices": [
+            "once",
+            "deny",
+            "session",
+            "always"
+          ]
+        }
+      },
+      "hook": {
+        "kind": "approval",
+        "prompt_id": "3a55d5963c414813b9a99238cb09970c",
+        "params": {
+          "kind": "approval",
+          "prompt_id": "3a55d5963c414813b9a99238cb09970c",
+          "execution_generation": 3,
+          "command": "rm -rf build",
+          "description": "delete build",
+          "choices": [
+            "once",
+            "deny",
+            "session",
+            "always"
+          ]
+        }
+      },
+      "call": {
+        "tool_name": "terminal",
+        "args": {
+          "command": "rm -rf build"
+        }
+      },
+      "body": "rm -rf build",
+      "ask": {
+        "permissionId": "20260101_020000_69949b/hermes-3a55d5963c414813b9a99238cb09970c",
+        "command": "rm -rf build",
+        "options": [
+          {
+            "optionId": "once",
+            "kind": "allow_once"
+          },
+          {
+            "optionId": "deny",
+            "kind": "reject_once"
+          },
+          {
+            "optionId": "session",
+            "kind": "allow_always"
+          },
+          {
+            "optionId": "always",
+            "kind": "allow_always"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a question of one choice",
+      "request": {
+        "id": "relay-prompt-9f3c01ab77",
+        "method": "clarify",
+        "params": {
+          "questions": [
+            {
+              "qid": "9f3c01ab77",
+              "question": "Which colour?",
+              "choices": [
+                "red (Recommended)",
+                "blue"
+              ],
+              "multi_select": false
+            }
+          ]
+        }
+      },
+      "hook": {
+        "kind": "clarify",
+        "prompt_id": "9f3c01ab77",
+        "params": {
+          "kind": "clarify",
+          "prompt_id": "9f3c01ab77",
+          "execution_generation": 3,
+          "question": "Which colour?",
+          "choices": [
+            "red (Recommended)",
+            "blue"
+          ],
+          "multi_select": false
+        }
+      },
+      "call": {
+        "tool_name": "clarify",
+        "args": {
+          "questions": [
+            {
+              "question": "Which colour?",
+              "choices": [
+                "red",
+                "blue"
+              ]
+            }
+          ]
+        }
+      },
+      "body": "Which colour?",
+      "ask": {
+        "elicitationId": "20260101_020000_69949b/hermes-9f3c01ab77",
+        "property": "9f3c01ab77",
+        "choices": [
+          {
+            "value": "red (Recommended)",
+            "title": "red (Recommended)"
+          },
+          {
+            "value": "blue",
+            "title": "blue"
+          }
+        ],
+        "textProperty": "9f3c01ab77_other"
+      }
+    },
+    {
+      "name": "a question of one text field",
+      "request": {
+        "id": "relay-prompt-5d20aa4e18",
+        "method": "clarify",
+        "params": {
+          "questions": [
+            {
+              "qid": "5d20aa4e18",
+              "question": "Which branch?",
+              "choices": null,
+              "multi_select": false
+            }
+          ]
+        }
+      },
+      "hook": {
+        "kind": "clarify",
+        "prompt_id": "5d20aa4e18",
+        "params": {
+          "kind": "clarify",
+          "prompt_id": "5d20aa4e18",
+          "execution_generation": 3,
+          "question": "Which branch?",
+          "choices": [],
+          "multi_select": false
+        }
+      },
+      "call": {
+        "tool_name": "clarify",
+        "args": {
+          "questions": [
+            {
+              "question": "Which branch?",
+              "choices": null
+            }
+          ]
+        }
+      },
+      "body": "Which branch?",
+      "ask": {
+        "elicitationId": "20260101_020000_69949b/hermes-5d20aa4e18",
+        "textProperty": "5d20aa4e18"
+      }
+    },
+    {
+      "name": "a question asked as a request frame",
+      "request": {
+        "id": "srq-da3293311d70",
+        "method": "clarify",
+        "params": {
+          "questions": [
+            {
+              "qid": "q0",
+              "question": "Which colour?",
+              "choices": [
+                "red (Recommended)",
+                "blue"
+              ],
+              "multi_select": false
+            }
+          ]
+        }
+      },
+      "hook": {
+        "kind": "clarify",
+        "prompt_id": "srq-da3293311d70",
+        "params": {
+          "questions": [
+            {
+              "qid": "q0",
+              "question": "Which colour?",
+              "choices": [
+                "red (Recommended)",
+                "blue"
+              ],
+              "multi_select": false
+            }
+          ]
+        }
+      },
+      "call": {
+        "tool_name": "clarify",
+        "args": {
+          "questions": [
+            {
+              "question": "Which colour?",
+              "choices": [
+                "red",
+                "blue"
+              ]
+            }
+          ]
+        }
+      },
+      "body": "Which colour?",
+      "ask": {
+        "elicitationId": "20260101_020000_69949b/hermes-srq-da3293311d70",
+        "property": "q0",
+        "choices": [
+          {
+            "value": "red (Recommended)",
+            "title": "red (Recommended)"
+          },
+          {
+            "value": "blue",
+            "title": "blue"
+          }
+        ],
+        "textProperty": "q0_other"
+      }
+    }
+  ]
+}

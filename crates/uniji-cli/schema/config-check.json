@@ -29,6 +29,14 @@
       },
       "default": {}
     },
+    "explain": {
+      "description": "The model that explains a shell command when a person asks what it does.",
+      "$ref": "#/$defs/Explain",
+      "default": {
+        "agent": null,
+        "model": null
+      }
+    },
     "files": {
       "description": "What the daemon lets a client browse and fetch.",
       "$ref": "#/$defs/Files",
@@ -251,6 +259,30 @@
         }
       },
       "additionalProperties": false
+    },
+    "Explain": {
+      "description": "`[explain]`: the model that explains a shell command when a person asks what it does.",
+      "type": "object",
+      "properties": {
+        "agent": {
+          "description": "The agent that explains every session's commands. Absent, a command is explained by its\nown session's agent, and goes to no other. One Uniji cannot start without tools explains\nnothing.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "x-read-by": "daemon"
+        },
+        "model": {
+          "description": "The model that agent answers with, by the id its model option takes. Absent, the newest\nmodel of its cheapest family.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "x-read-by": "daemon"
+        }
+      }
     },
     "Files": {
       "description": "`[files]`: what the daemon lets a client browse and fetch.",

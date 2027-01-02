@@ -28,14 +28,15 @@ ratatui = { workspace = true }
 rustix = { workspace = true, features = ["event"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "signal", "sync", "time"] }
 uniji-client = { workspace = true }
 uniji-config = { workspace = true }
 uniji-protocol = { workspace = true }
+uniji-server = { workspace = true }
 
 [dev-dependencies]
 rustix = { workspace = true, features = ["pty", "termios"] }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "net"] }
 uniji-daemon = { workspace = true, features = ["testing"] }
 uniji-usage = { workspace = true, features = ["testing"] }

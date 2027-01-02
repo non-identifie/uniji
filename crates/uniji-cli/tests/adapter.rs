@@ -17,11 +17,9 @@ use uniji_protocol::daemon::ReloadAgentsResponse;
 const FIXTURE: &str = include_str!("fixtures/registry.json");
 const CLAUDE_LINUX: &str = "https://example.com/claude-linux-x64.tar.gz";
 
-struct Fake(HashMap<String, Vec<u8>>);
-
-impl Fetch for Fake {
-    fn get(&self, url: &str) -> Result<Vec<u8>, FetchError> {
-        self.0
+fn fake(answers: HashMap<String, Vec<u8>>) -> impl Fn(&str) -> Result<Vec<u8>, FetchError> {
+    move |url| {
+        answers
             .get(url)
             .cloned()
             .ok_or_else(|| FetchError(format!("unexpected fetch of {url}")))
@@ -51,6 +49,13 @@ pub(crate) fn sha(bytes: &[u8]) -> String {
             let _ = write!(out, "{byte:02x}");
             out
         })
+}
+
+/// An archive for `claude-acp`, and a fetch serving it at [`CLAUDE_LINUX`].
+fn claude_archive() -> (Vec<u8>, impl Fn(&str) -> Result<Vec<u8>, FetchError>) {
+    let archive = tar_gz(b"#!/bin/sh\n");
+    let fetch = fake(HashMap::from([(CLAUDE_LINUX.to_string(), archive.clone())]));
+    (archive, fetch)
 }
 
 /// The fixture with `claude-acp`'s linux-x86_64 binary pointed at `archive`.
@@ -105,7 +110,7 @@ impl Setup {
 fn run(
     setup: &Setup,
     registry: &Registry,
-    fetch: &dyn Fetch,
+    fetch: Fetch<'_>,
     id: &str,
     command: Option<&str>,
     on_path: &dyn Fn(&str) -> Option<PathBuf>,
@@ -113,10 +118,27 @@ fn run(
     run_checked(setup, registry, fetch, id, command, on_path, None)
 }
 
+/// [`run`] against the fixture registry, with nothing to fetch.
+fn plainly(
+    setup: &Setup,
+    id: &str,
+    command: Option<&str>,
+    on_path: &dyn Fn(&str) -> Option<PathBuf>,
+) -> anyhow::Result<String> {
+    run(
+        setup,
+        &registry("0.107.0", b"", None),
+        &fake(HashMap::new()),
+        id,
+        command,
+        on_path,
+    )
+}
+
 fn run_checked(
     setup: &Setup,
     registry: &Registry,
-    fetch: &dyn Fetch,
+    fetch: Fetch<'_>,
     id: &str,
     command: Option<&str>,
     on_path: &dyn Fn(&str) -> Option<PathBuf>,
@@ -157,6 +179,10 @@ fn npx_only(program: &str) -> Option<PathBuf> {
     (program == "npx").then(|| PathBuf::from("/usr/local/bin/npx"))
 }
 
+fn kimi_on_path(program: &str) -> Option<PathBuf> {
+    (program == "kimi").then(|| PathBuf::from("/opt/bin/kimi"))
+}
+
 fn adapters(path: &Path) -> Vec<(String, String)> {
     UserConfig::load_from(path)
         .expect("loads")
@@ -169,8 +195,7 @@ fn adapters(path: &Path) -> Vec<(String, String)> {
 #[test]
 fn add_with_no_node_installs_the_binary_and_writes_an_absolute_command() {
     let setup = Setup::new();
-    let archive = tar_gz(b"#!/bin/sh\n");
-    let fake = Fake(HashMap::from([(CLAUDE_LINUX.to_string(), archive.clone())]));
+    let (archive, fake) = claude_archive();
 
     let printed = run(
         &setup,
@@ -198,14 +223,7 @@ fn add_with_no_node_installs_the_binary_and_writes_an_absolute_command() {
 }
 
 fn add_kimi(setup: &Setup) -> anyhow::Result<String> {
-    run(
-        setup,
-        &registry("0.107.0", b"", None),
-        &Fake(HashMap::new()),
-        "kimi",
-        None,
-        &|program| (program == "kimi").then(|| PathBuf::from("/opt/bin/kimi")),
-    )
+    plainly(setup, "kimi", None, &kimi_on_path)
 }
 
 #[test]
@@ -242,8 +260,7 @@ fn add_on_a_daemon_that_does_not_take_the_agent_asks_for_a_restart() {
 #[test]
 fn add_with_a_checksum_mismatch_writes_nothing() {
     let setup = Setup::new();
-    let archive = tar_gz(b"#!/bin/sh\n");
-    let fake = Fake(HashMap::from([(CLAUDE_LINUX.to_string(), archive.clone())]));
+    let (archive, fake) = claude_archive();
 
     let err = run(
         &setup,
@@ -265,8 +282,7 @@ fn a_refused_config_stops_add_before_anything_is_downloaded() {
     let setup = Setup::new();
     std::fs::create_dir_all(setup.config().parent().expect("parent")).expect("dir");
     std::fs::write(setup.config(), "[sessions]\nagent = 1\n").expect("writes");
-    let archive = tar_gz(b"#!/bin/sh\n");
-    let fake = Fake(HashMap::from([(CLAUDE_LINUX.to_string(), archive.clone())]));
+    let (archive, fake) = claude_archive();
 
     run(
         &setup,
@@ -295,7 +311,7 @@ fn an_entry_with_a_blank_description_can_still_be_added() {
     run(
         &setup,
         &registry,
-        &Fake(HashMap::new()),
+        &fake(HashMap::new()),
         "kimi-code",
         None,
         &npx_only,
@@ -306,37 +322,11 @@ fn an_entry_with_a_blank_description_can_still_be_added() {
 }
 
 #[test]
-fn add_with_kimi_on_path_writes_that_program_and_downloads_nothing() {
-    let setup = Setup::new();
-    let fake = Fake(HashMap::new());
-
-    run(
-        &setup,
-        &registry("0.107.0", b"", None),
-        &fake,
-        "kimi",
-        None,
-        &|program| (program == "kimi").then(|| PathBuf::from("/opt/bin/kimi")),
-    )
-    .expect("adds");
-
-    assert_eq!(
-        adapters(&setup.config()),
-        [("kimi".to_string(), "/opt/bin/kimi acp".to_string())]
-    );
-}
-
-#[test]
 fn a_bare_command_program_is_written_by_its_absolute_path() {
     let setup = Setup::new();
-    run(
-        &setup,
-        &registry("0.107.0", b"", None),
-        &Fake(HashMap::new()),
-        "kimi-code",
-        Some("kimi acp"),
-        &|program| (program == "kimi").then(|| PathBuf::from("/home/u/.kimi-code/bin/kimi")),
-    )
+    plainly(&setup, "kimi-code", Some("kimi acp"), &|program| {
+        (program == "kimi").then(|| PathBuf::from("/home/u/.kimi-code/bin/kimi"))
+    })
     .expect("adds");
 
     assert_eq!(
@@ -351,15 +341,7 @@ fn a_bare_command_program_is_written_by_its_absolute_path() {
 #[test]
 fn a_relative_command_program_is_written_by_its_absolute_path() {
     let setup = Setup::new();
-    run(
-        &setup,
-        &registry("0.107.0", b"", None),
-        &Fake(HashMap::new()),
-        "kimi-code",
-        Some("./bin/agent acp"),
-        &|_| None,
-    )
-    .expect("adds");
+    plainly(&setup, "kimi-code", Some("./bin/agent acp"), &|_| None).expect("adds");
 
     let expected = std::env::current_dir()
         .expect("cwd")
@@ -372,15 +354,7 @@ fn a_relative_command_program_is_written_by_its_absolute_path() {
 #[test]
 fn a_command_whose_program_is_not_on_path_writes_nothing() {
     let setup = Setup::new();
-    let err = run(
-        &setup,
-        &registry("0.107.0", b"", None),
-        &Fake(HashMap::new()),
-        "kimi-code",
-        Some("kimi acp"),
-        &|_| None,
-    )
-    .expect_err("refused");
+    let err = plainly(&setup, "kimi-code", Some("kimi acp"), &|_| None).expect_err("refused");
 
     assert!(err.to_string().contains("--command"), "{err}");
     assert!(!setup.config().exists());
@@ -389,15 +363,7 @@ fn a_command_whose_program_is_not_on_path_writes_nothing() {
 #[test]
 fn an_npx_entry_is_written_with_npx_by_its_absolute_path() {
     let setup = Setup::new();
-    run(
-        &setup,
-        &registry("0.107.0", b"", None),
-        &Fake(HashMap::new()),
-        "kimi-code",
-        None,
-        &npx_only,
-    )
-    .expect("adds");
+    plainly(&setup, "kimi-code", None, &npx_only).expect("adds");
 
     let found = adapters(&setup.config());
     assert!(
@@ -412,7 +378,7 @@ fn a_command_that_fails_its_check_writes_nothing() {
     let err = run_checked(
         &setup,
         &registry("0.107.0", b"", None),
-        &Fake(HashMap::new()),
+        &fake(HashMap::new()),
         "kimi-code",
         Some("/opt/kimi acp"),
         &|_| None,
@@ -438,7 +404,7 @@ fn a_checked_command_names_the_agent_and_its_sign_in() {
     let printed = run_checked(
         &setup,
         &registry("0.107.0", b"", None),
-        &Fake(HashMap::new()),
+        &fake(HashMap::new()),
         "kimi-code",
         Some("/opt/kimi acp"),
         &|_| None,
@@ -454,7 +420,7 @@ fn a_checked_command_names_the_agent_and_its_sign_in() {
 #[test]
 fn add_an_unknown_id_or_an_unsupported_platform_writes_nothing() {
     let setup = Setup::new();
-    let fake = Fake(HashMap::new());
+    let fake = fake(HashMap::new());
     let registry = registry("0.107.0", b"", None);
 
     run(&setup, &registry, &fake, "nope", None, &|_| None).expect_err("unknown id");
@@ -493,7 +459,7 @@ fn add_on_a_configured_id_writes_nothing_without_replace() {
     std::fs::create_dir_all(setup.config().parent().expect("parent")).expect("dir");
     std::fs::write(setup.config(), before).expect("writes");
     let registry = registry("0.107.0", b"", None);
-    let fake = Fake(HashMap::new());
+    let fake = fake(HashMap::new());
 
     let err = run(&setup, &registry, &fake, "kimi-code", None, &npx_only).expect_err("refused");
 
@@ -534,15 +500,7 @@ fn add_on_a_configured_id_writes_nothing_without_replace() {
 #[test]
 fn a_dropped_env_is_reported() {
     let setup = Setup::new();
-    let printed = run(
-        &setup,
-        &registry("0.107.0", b"", None),
-        &Fake(HashMap::new()),
-        "auggie",
-        None,
-        &npx_only,
-    )
-    .expect("adds");
+    let printed = plainly(&setup, "auggie", None, &npx_only).expect("adds");
     assert!(printed.contains("AUGMENT_DISABLE_AUTO_UPDATE"), "{printed}");
 }
 
@@ -627,7 +585,7 @@ fn an_edit_finished_during_the_check_survives_the_add() {
             run_checked(
                 &setup,
                 &registry("0.107.0", b"", None),
-                &Fake(HashMap::new()),
+                &fake(HashMap::new()),
                 "kimi-code",
                 Some("/opt/kimi-code acp"),
                 &|_| None,
@@ -638,14 +596,7 @@ fn an_edit_finished_during_the_check_survives_the_add() {
         let (sent, second) = std::sync::mpsc::channel();
         let shared = &setup;
         scope.spawn(move || {
-            let _ = sent.send(run(
-                shared,
-                &registry("0.107.0", b"", None),
-                &Fake(HashMap::new()),
-                "kimi",
-                Some("/opt/kimi acp"),
-                &|_| None,
-            ));
+            let _ = sent.send(plainly(shared, "kimi", Some("/opt/kimi acp"), &|_| None));
         });
         let second = second.recv_timeout(std::time::Duration::from_secs(30));
         released.wait();
@@ -732,7 +683,7 @@ fn a_program_on_path_keeps_every_argument_boundary() {
     run(
         &setup,
         &awkward_registry(b"", true),
-        &Fake(HashMap::new()),
+        &fake(HashMap::new()),
         "claude-acp",
         None,
         &on_path,
@@ -748,8 +699,7 @@ fn a_program_on_path_keeps_every_argument_boundary() {
 #[test]
 fn a_downloaded_binary_keeps_every_argument_boundary() {
     let setup = spaced_setup();
-    let archive = tar_gz(b"#!/bin/sh\n");
-    let fake = Fake(HashMap::from([(CLAUDE_LINUX.to_string(), archive.clone())]));
+    let (archive, fake) = claude_archive();
     run(
         &setup,
         &awkward_registry(&archive, true),
@@ -777,7 +727,7 @@ fn a_package_runner_keeps_every_argument_boundary() {
     run(
         &setup,
         &awkward_registry(b"", false),
-        &Fake(HashMap::new()),
+        &fake(HashMap::new()),
         "claude-acp",
         None,
         &on_path,
@@ -808,11 +758,11 @@ fn replace_kimi(setup: &Setup) -> anyhow::Result<String> {
             ..AddRequest::default()
         },
         &AdapterContext {
-            fetch: &Fake(HashMap::new()),
+            fetch: &fake(HashMap::new()),
             config_path: &setup.config(),
             instance: &uniji_config::Instance::at(setup.data()),
             platform: &["linux-x86_64".to_string()],
-            on_path: &|program| (program == "kimi").then(|| PathBuf::from("/opt/bin/kimi")),
+            on_path: &kimi_on_path,
             check: &unchecked,
             reload: &|| Ok(setup.daemon.clone()),
             install_hooks: &|_| Ok(None),
@@ -862,11 +812,11 @@ fn add_hooked(
             ..AddRequest::default()
         },
         &AdapterContext {
-            fetch: &Fake(HashMap::new()),
+            fetch: &fake(HashMap::new()),
             config_path: &setup.config(),
             instance: &uniji_config::Instance::at(setup.data()),
             platform: &["linux-x86_64".to_string()],
-            on_path: &|program| (program == "kimi").then(|| PathBuf::from("/opt/bin/kimi")),
+            on_path: &kimi_on_path,
             check: &unchecked,
             reload: &|| Ok(None),
             install_hooks: installed,
@@ -884,6 +834,7 @@ fn add_installs_the_hook_unless_told_not_to() {
             path: PathBuf::from("/Users/demo/settings.json"),
             entry: "the entry".to_string(),
             changed: true,
+            left: None,
         };
         Ok(Some((Agent::Claude, vec![file])))
     };

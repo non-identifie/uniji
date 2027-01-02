@@ -1,4 +1,4 @@
-//! `session.options`: the model, the agent and the variant of an `OpenCode` session.
+//! `session.options`: the model, the agent, the speed and the variant of an `OpenCode` session.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -901,5 +901,303 @@ async fn a_fork_takes_its_starting_values_and_answers_what_it_runs_on() {
     assert_eq!(
         current(&forked["configOptions"], "agent").as_deref(),
         Some("plan")
+    );
+}
+
+fn speed(provider: &str, base: &str, speed: &str, variants: &[&str]) -> Value {
+    let mut row = model(provider, &format!("{base}-{speed}"), variants);
+    row["experimental"] = json!({"speed": {"base": base, "id": speed, "faster": speed == "fast"}});
+    row
+}
+
+fn speedy(fake: &FakeOpenCode) {
+    stocked(fake);
+    fake.set_models(vec![
+        model("openai", "gpt", &["low", "high"]),
+        speed("openai", "gpt", "fast", &["low", "high"]),
+        speed("openai", "gpt", "flex", &["low"]),
+        model("openai", "mini", &["low"]),
+        speed("openai", "mini", "fast", &["low"]),
+        model("local", "tiny", &[]),
+        speed("local", "gone", "fast", &[]),
+    ]);
+    fake.set_default_model(Some(json!({"providerID": "openai", "id": "gpt"})));
+}
+
+fn sent_models(fake: &FakeOpenCode) -> Vec<Value> {
+    fake.choices()
+        .into_iter()
+        .map(|(_, _, body)| body["model"].clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_models_speeds_are_one_select_of_their_base_model() {
+    let (fake, hub) = connected().await;
+    speedy(&fake);
+    let id = created(&hub).await;
+
+    let options = opened(&hub, &id).await;
+
+    let mut models = offered(&options, "model");
+    models.sort();
+    assert_eq!(
+        models,
+        ["local:gone-fast", "local:tiny", "openai:gpt", "openai:mini"]
+    );
+    assert_eq!(
+        option(&options, "speed"),
+        Some(&json!({
+            "configId": "speed", "name": "Speed", "category": "model_config", "type": "select",
+            "currentValue": "standard",
+            "options": [
+                {"value": "standard", "name": "Standard"},
+                {"value": "fast", "name": "Fast"},
+                {"value": "flex", "name": "Flex"},
+            ],
+        }))
+    );
+}
+
+#[tokio::test]
+async fn a_model_without_speeds_has_no_speed_select() {
+    let (fake, hub) = connected().await;
+    speedy(&fake);
+    for chosen in ["tiny", "gone-fast"] {
+        let id = created(&hub).await;
+        fake.choose(
+            &id,
+            Some(json!({"providerID": "local", "id": chosen})),
+            None,
+        );
+
+        let options = opened(&hub, &id).await;
+
+        assert!(option(&options, "speed").is_none(), "{chosen}");
+        assert_eq!(current(&options, "model"), Some(format!("local:{chosen}")));
+    }
+}
+
+#[tokio::test]
+async fn choosing_a_speed_sends_its_model_and_keeps_a_variant_it_has() {
+    let (fake, hub) = connected().await;
+    speedy(&fake);
+    let id = created(&hub).await;
+    opened(&hub, &id).await;
+
+    for (config, value) in [
+        ("variant", "high"),
+        ("speed", "fast"),
+        ("speed", "standard"),
+        ("speed", "flex"),
+    ] {
+        let reply = hub
+            .set_config_option(set(&id, config, value))
+            .await
+            .expect("set");
+        let options = &reply["configOptions"];
+        assert_eq!(current(options, config).as_deref(), Some(value));
+        assert_eq!(current(options, "model").as_deref(), Some("openai:gpt"));
+    }
+
+    assert_eq!(
+        sent_models(&fake),
+        [
+            json!({"providerID": "openai", "id": "gpt", "variant": "high"}),
+            json!({"providerID": "openai", "id": "gpt-fast", "variant": "high"}),
+            json!({"providerID": "openai", "id": "gpt", "variant": "high"}),
+            json!({"providerID": "openai", "id": "gpt-flex"}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_model_switch_keeps_the_speed_the_new_model_has() {
+    let (fake, hub) = connected().await;
+    speedy(&fake);
+    let id = created(&hub).await;
+    opened(&hub, &id).await;
+
+    for (config, value) in [
+        ("speed", "fast"),
+        ("model", "openai:gpt"),
+        ("model", "openai:mini"),
+        ("model", "local:tiny"),
+    ] {
+        hub.set_config_option(set(&id, config, value))
+            .await
+            .expect("set");
+    }
+
+    assert_eq!(
+        sent_models(&fake),
+        [
+            json!({"providerID": "openai", "id": "gpt-fast"}),
+            json!({"providerID": "openai", "id": "mini-fast"}),
+            json!({"providerID": "local", "id": "tiny"}),
+        ],
+        "the model already shown is no change"
+    );
+}
+
+#[tokio::test]
+async fn a_speed_the_model_does_not_have_is_refused_before_anything_is_sent() {
+    let (fake, hub) = connected().await;
+    speedy(&fake);
+    let id = created(&hub).await;
+    fake.choose(
+        &id,
+        Some(json!({"providerID": "openai", "id": "mini"})),
+        None,
+    );
+    opened(&hub, &id).await;
+
+    let refused = hub
+        .set_config_option(set(&id, "speed", "flex"))
+        .await
+        .expect_err("refused");
+
+    assert_eq!(refused.reason(), Some("optionRefused"));
+    assert_eq!(fake.choices(), Vec::new());
+}
+
+#[tokio::test]
+async fn a_session_on_a_speed_reads_as_its_base_model_at_that_speed() {
+    let (fake, hub) = connected().await;
+    speedy(&fake);
+    let id = created(&hub).await;
+    fake.choose(
+        &id,
+        Some(json!({"providerID": "openai", "id": "gpt-fast", "variant": "high"})),
+        None,
+    );
+
+    let options = opened(&hub, &id).await;
+
+    assert_eq!(current(&options, "model").as_deref(), Some("openai:gpt"));
+    assert_eq!(current(&options, "speed").as_deref(), Some("fast"));
+    assert_eq!(current(&options, "variant").as_deref(), Some("high"));
+    assert!(!offered(&options, "model").contains(&"openai:gpt-fast".to_string()));
+}
+
+#[tokio::test]
+async fn a_session_starts_at_the_speed_chosen() {
+    let (fake, hub) = connected().await;
+    speedy(&fake);
+    let chosen = vec![
+        starting("model", "openai:gpt"),
+        starting("speed", "fast"),
+        starting("variant", "high"),
+    ];
+
+    let preview = hub
+        .session_options(SessionOptionsRequest::default().with_starting_values(chosen.clone()))
+        .await
+        .expect("previewed");
+    let reply = hub.new_session(choosing(chosen)).await.expect("started");
+
+    for options in [&preview["configOptions"], &reply["configOptions"]] {
+        assert_eq!(current(options, "model").as_deref(), Some("openai:gpt"));
+        assert_eq!(current(options, "speed").as_deref(), Some("fast"));
+        assert_eq!(current(options, "variant").as_deref(), Some("high"));
+    }
+    assert_eq!(
+        fake.creates(),
+        [json!({
+            "location": {"directory": CWD},
+            "model": {"providerID": "openai", "id": "gpt-fast", "variant": "high"},
+        })]
+    );
+}
+
+#[tokio::test]
+async fn a_new_session_on_a_cold_location_waits_for_the_speed_it_names() {
+    let (fake, hub) = connected().await;
+    until_followed(&fake).await;
+    speedy(&fake);
+    fake.set_models(vec![model("openai", "gpt", &[])]);
+    let starting_session = tokio::spawn({
+        let hub = std::sync::Arc::clone(&hub);
+        async move {
+            hub.new_session(choosing(vec![
+                starting("model", "openai:gpt"),
+                starting("speed", "fast"),
+            ]))
+            .await
+        }
+    });
+    until("the cold read", || model_reads(&fake) > 0).await;
+
+    speedy(&fake);
+    fake.emit_in(CWD, "model.updated");
+
+    starting_session.await.expect("joined").expect("started");
+    assert_eq!(
+        fake.creates(),
+        [json!({
+            "location": {"directory": CWD},
+            "model": {"providerID": "openai", "id": "gpt-fast"},
+        })]
+    );
+}
+
+#[tokio::test]
+async fn a_new_session_naming_a_speed_never_listed_starts_at_the_standard_one() {
+    let (fake, hub) = connected().await;
+    hub.set_starting_wait(Duration::from_millis(50));
+    speedy(&fake);
+
+    let reply = hub
+        .new_session(choosing(vec![
+            starting("model", "openai:mini"),
+            starting("speed", "flex"),
+        ]))
+        .await
+        .expect("started");
+
+    assert_eq!(
+        current(&reply["configOptions"], "speed").as_deref(),
+        Some("standard")
+    );
+}
+
+#[tokio::test]
+async fn a_default_models_speed_is_not_kept_for_a_model_named_without_one() {
+    let (fake, hub) = connected().await;
+    speedy(&fake);
+    fake.set_default_model(Some(json!({"providerID": "openai", "id": "gpt-fast"})));
+    let id = created(&hub).await;
+    assert_eq!(
+        current(&opened(&hub, &id).await, "speed").as_deref(),
+        Some("fast")
+    );
+
+    hub.set_config_option(set(&id, "model", "openai:gpt"))
+        .await
+        .expect("set");
+
+    assert_eq!(
+        sent_models(&fake),
+        [json!({"providerID": "openai", "id": "gpt"})]
+    );
+}
+
+#[tokio::test]
+async fn choosing_the_speed_that_is_the_default_is_sent() {
+    let (fake, hub) = connected().await;
+    speedy(&fake);
+    let id = created(&hub).await;
+    opened(&hub, &id).await;
+
+    for _ in 0..2 {
+        hub.set_config_option(set(&id, "speed", "standard"))
+            .await
+            .expect("set");
+    }
+
+    assert_eq!(
+        sent_models(&fake),
+        [json!({"providerID": "openai", "id": "gpt"})],
+        "sent once"
     );
 }

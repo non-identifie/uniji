@@ -17,6 +17,7 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::{self, Message};
 use uniji_protocol::envelope::error_code;
 use uniji_server::serve::websocket_config;
+use uniji_server::sync::locked;
 
 use crate::login::Origin;
 
@@ -192,9 +193,7 @@ impl Gateway {
     }
 
     fn routes(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
-        self.routes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        locked(&self.routes)
     }
 
     pub(crate) async fn call(&self, method: &str, params: Value) -> Result<Value, GatewayError> {
@@ -217,7 +216,7 @@ impl Gateway {
         }
         let (reply, answered) = oneshot::channel();
         let id = {
-            let mut pending = lock(&self.pending);
+            let mut pending = locked(&self.pending);
             if !self.open.load(Ordering::Acquire) {
                 return Err(GatewayError::Closed);
             }
@@ -225,20 +224,22 @@ impl Gateway {
             pending.insert(id, reply);
             id
         };
-        let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        if self
-            .outbound
-            .send(Message::text(frame.to_string()))
-            .is_err()
-        {
-            lock(&self.pending).remove(&id);
+        // An attached file is megabytes of `params`, so it is moved here and gone before the wait:
+        // iOS gives a share extension 120 MB.
+        let frame = {
+            let mut frame = json!({"jsonrpc": "2.0", "id": id, "method": method});
+            frame["params"] = params;
+            frame.to_string()
+        };
+        if self.outbound.send(Message::text(frame)).is_err() {
+            locked(&self.pending).remove(&id);
             return Err(GatewayError::Closed);
         }
         match tokio::time::timeout(deadline, answered).await {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(_)) => Err(GatewayError::Closed),
             Err(_) => {
-                lock(&self.pending).remove(&id);
+                locked(&self.pending).remove(&id);
                 Err(GatewayError::Unreachable(anyhow!(
                     "Hermes did not answer {method} within {deadline:?}"
                 )))
@@ -275,7 +276,7 @@ impl Gateway {
 
     /// Closed here and now, so a caller reopens without waiting for the reader to notice.
     pub(crate) fn abandon(&self) {
-        let mut waiting = lock(&self.pending);
+        let mut waiting = locked(&self.pending);
         self.open.store(false, Ordering::Release);
         waiting.clear();
         drop(waiting);
@@ -302,12 +303,6 @@ impl Gateway {
         frame[key] = value;
         self.outbound.send(Message::text(frame.to_string())).is_ok()
     }
-}
-
-fn lock(pending: &Mutex<HashMap<u64, Waiter>>) -> std::sync::MutexGuard<'_, HashMap<u64, Waiter>> {
-    pending
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Ends with the reader, even mid-send: a socket given up for silence is still open, and a
@@ -387,7 +382,7 @@ async fn read<R: Stream<Item = Result<Message, tungstenite::Error>> + Unpin>(
         };
         match decode(&text) {
             Some(Decoded::Reply(id, outcome)) => {
-                if let Some(waiter) = lock(&pending).remove(&id) {
+                if let Some(waiter) = locked(&pending).remove(&id) {
                     let _ = waiter.send(outcome);
                 }
             }
@@ -399,7 +394,7 @@ async fn read<R: Stream<Item = Result<Message, tungstenite::Error>> + Unpin>(
             None => {}
         }
     }
-    let mut waiting = lock(&pending);
+    let mut waiting = locked(&pending);
     open.store(false, Ordering::Release);
     waiting.clear();
     drop(waiting);

@@ -8,7 +8,7 @@ use uniji_config::UserConfig;
 use uniji_daemon::probe::Answer;
 
 use super::command::{Binary, CommandEdit, Install, Own, Package, read};
-use super::config_edit::{edit_command, lock_config, write_config};
+use super::config_edit::{edit_command, lock, replace};
 use super::install::{install_binary, install_root};
 use super::latest::{Latest, compare};
 use super::registry::platform_binary;
@@ -353,13 +353,11 @@ fn upgrade_one(
     })?;
     let answer = (ctx.check)(&edit.after)
         .map_err(|error| anyhow!("{error:#}\nchecked {new}; nothing was written"))?;
-    let _lock = lock_config(ctx.config_path)
-        .with_context(|| format!("locking {}", ctx.config_path.display()))?;
+    let _lock = lock(ctx.config_path)?;
     let source = std::fs::read_to_string(ctx.config_path)
         .with_context(|| format!("reading {}", ctx.config_path.display()))?;
     let edited = edit_command(&source, id, &edit, ctx.config_path)?;
-    write_config(ctx.config_path, &edited)
-        .with_context(|| format!("writing {}", ctx.config_path.display()))?;
+    replace(ctx.config_path, &edited)?;
     writeln!(out, "{id}: {old} -> {new}; {}", describe(&answer))?;
     Ok(true)
 }

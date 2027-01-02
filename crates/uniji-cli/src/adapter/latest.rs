@@ -15,7 +15,7 @@ use super::registry::{Agent, Registry};
 pub const NPM_REGISTRY_URL: &str = "https://registry.npmjs.org";
 
 pub(crate) struct Latest<'a> {
-    fetch: &'a dyn Fetch,
+    fetch: Fetch<'a>,
     registry: OnceCell<Result<Registry, String>>,
 }
 
@@ -25,7 +25,7 @@ struct NpmLatest {
 }
 
 impl<'a> Latest<'a> {
-    pub(crate) fn new(fetch: &'a dyn Fetch) -> Self {
+    pub(crate) fn new(fetch: Fetch<'a>) -> Self {
         Self {
             fetch,
             registry: OnceCell::new(),
@@ -80,10 +80,7 @@ impl<'a> Latest<'a> {
             bail!("{name:?} is not an npm package name");
         }
         let url = format!("{NPM_REGISTRY_URL}/{name}/latest");
-        let bytes = self
-            .fetch
-            .get(&url)
-            .with_context(|| format!("asking npm for {name}"))?;
+        let bytes = (self.fetch)(&url).with_context(|| format!("asking npm for {name}"))?;
         let latest: NpmLatest = serde_json::from_slice(&bytes)
             .with_context(|| format!("npm's answer for {name} is not the shape expected"))?;
         if !is_npm_version(&latest.version) {

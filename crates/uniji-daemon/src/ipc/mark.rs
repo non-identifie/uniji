@@ -30,7 +30,7 @@ pub(crate) async fn set_mark(
         };
         if entry.archived_at.is_some() {
             return Err(RpcError::session_archived(
-                "an archived session carries no mark; resume it first",
+                "an archived session carries no mark; unarchive it first",
             ));
         }
         let changed = entry.mark != params.mark;

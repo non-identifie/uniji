@@ -70,6 +70,33 @@ fn stops(choices: &[SessionConfigSelectOption]) -> Vec<usize> {
     }
 }
 
+/// The newest model of the cheapest ranked family a `model` select offers. Between vendors, the
+/// first the ladder table names wins a tie.
+#[must_use]
+pub fn cheapest(select: &SessionConfigSelect) -> Option<&SessionConfigSelectOption> {
+    let choices: Vec<&SessionConfigSelectOption> = match &select.options {
+        SessionConfigSelectOptions::Ungrouped(choices) => choices.iter().collect(),
+        SessionConfigSelectOptions::Grouped(groups) => {
+            groups.iter().flat_map(|group| &group.options).collect()
+        }
+        _ => Vec::new(),
+    };
+    let mut best: Option<((usize, usize), Vec<u32>, &SessionConfigSelectOption)> = None;
+    for choice in choices {
+        let Some(name) = parsed(choice) else { continue };
+        let Some(rank) = rank(&name) else { continue };
+        let vendor = RANKS.iter().position(|(vendor, _)| *vendor == name.vendor);
+        let place = (rank, vendor.unwrap_or(RANKS.len()));
+        let better = best.as_ref().is_none_or(|(held, version, _)| {
+            place < *held || (place == *held && name.version > *version)
+        });
+        if better {
+            best = Some((place, name.version, choice));
+        }
+    }
+    best.map(|(_, _, choice)| choice)
+}
+
 /// `choices` with its stops first and marked, and the rest after them.
 fn laddered(
     choices: Vec<SessionConfigSelectOption>,
@@ -413,7 +440,34 @@ mod tests {
         is_default, ladder_stop, marked_default,
     };
 
-    use super::arrange;
+    use super::{arrange, cheapest};
+
+    #[test]
+    fn the_cheapest_model_is_the_newest_of_the_lowest_ranked_family() {
+        let select = |choices: &[(&str, &str)]| {
+            let choices: Vec<_> = choices
+                .iter()
+                .map(|(value, name)| {
+                    SessionConfigSelectOption::new(value.to_string(), name.to_string())
+                })
+                .collect();
+            SessionConfigSelect::new("default", choices)
+        };
+        let claude = select(&[
+            ("default", "Default (recommended)"),
+            ("opus", "Opus 5.5"),
+            ("claude-haiku-4-5-20251001", "Haiku 4.5"),
+            ("haiku", "Haiku 5.5"),
+            ("sonnet", "Sonnet 5.5"),
+        ]);
+        let picked = |select: &SessionConfigSelect| {
+            cheapest(select).map(|choice| choice.value.0.to_string())
+        };
+        assert_eq!(picked(&claude).as_deref(), Some("haiku"));
+        let single = select(&[("sonnet", "Sonnet 5.5"), ("custom", "Custom")]);
+        assert_eq!(picked(&single).as_deref(), Some("sonnet"));
+        assert_eq!(picked(&select(&[("a", "A"), ("b", "B")])), None);
+    }
 
     fn codex_capture() -> SessionConfigSelect {
         let capture: serde_json::Value = serde_json::from_str(include_str!(

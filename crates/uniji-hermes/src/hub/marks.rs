@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use uniji_protocol::envelope::RpcError;
 use uniji_protocol::session::{MarkReadRequest, MarkReadResponse, SessionMark, SetMarkRequest};
-use uniji_server::backend::Reply;
+use uniji_server::backend::{Reply, encoded};
 use uuid::Uuid;
 
 use super::{Hub, list, locked, row_path};
@@ -41,8 +41,7 @@ impl Hub {
     pub async fn mark_read(&self, params: MarkReadRequest) -> Reply {
         self.write_flags(&params.session_id, json!({"unread": false}))
             .await?;
-        serde_json::to_value(MarkReadResponse::default())
-            .map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&MarkReadResponse::default())
     }
 
     /// A fenced write of the row's flags, then the row as it reads now:

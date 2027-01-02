@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `CatalogError` is gone, with the `Catalog` variant of `UserConfigError` and of
+  `AdapterConfigError`: parsing already refuses what it re-checked, and `UserConfig::resolve`
+  no longer checks a hand-built configuration's adapters (**breaking**).
+- `UserConfig::is_empty` is gone (**breaking**).
+- `UserConfig::explain`, an `Explain`: the agent and the model that explain a shell command.
+  `UserConfigError` gains `UnknownExplainer` and `BlankKey` (**breaking**: a match names them).
 - `BackendKind::VSCODE`, a server with neither an address nor a credential, and
   `BackendKind::needs_address`. `UserBackend::address` is empty on one, and a file that gives one is
   refused (`UserConfigError::AddressOfKind`).

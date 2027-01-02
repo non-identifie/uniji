@@ -7,12 +7,16 @@ mod acp_coverage;
 mod agent_auth;
 mod agent_error;
 mod agent_plugin_hooks;
+#[cfg(feature = "testing")]
+mod agent_title;
 mod air_names;
 mod archive_guard;
 mod archive_tool;
+mod async_questions;
 mod async_tasks;
 mod auth_status;
 mod background_subagents;
+mod calls;
 mod cancel;
 mod cancel_forms;
 mod client_setup;
@@ -29,6 +33,8 @@ mod directory_listing;
 mod effect_order;
 #[cfg(feature = "testing")]
 mod elicitations;
+mod explain;
+mod external_links;
 #[cfg(feature = "testing")]
 mod fetch;
 #[cfg(feature = "testing")]
@@ -86,6 +92,7 @@ mod session_activity;
 #[cfg(feature = "testing")]
 mod session_config;
 mod session_cwd;
+mod session_diff;
 mod session_failure;
 mod session_mentions;
 mod session_meta;
@@ -93,12 +100,15 @@ mod session_meta;
 mod session_options;
 mod session_parent;
 #[cfg(feature = "testing")]
+mod session_references;
+#[cfg(feature = "testing")]
 mod session_repo;
 mod session_restore;
 mod session_title;
 mod set_parent;
 mod shim_check;
 mod side_chat;
+mod side_chat_tie;
 mod socket_handshake;
 mod stalled_client;
 mod start_self;

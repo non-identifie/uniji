@@ -42,6 +42,8 @@ async fn initialize_declares_a_baseline_prompt_delete_archive_titles_system_prom
             .with(key::PARENT)
             .with(key::ATTENTION)
             .with(key::PENDING_ARCHIVE)
+            .with(key::DIFF)
+            .with(key::REFERENCES)
             .with_marks(&[
                 uniji_protocol::initialize::MarkKind::Pinned,
                 uniji_protocol::initialize::MarkKind::SetAside
@@ -59,6 +61,8 @@ async fn initialize_declares_a_baseline_prompt_delete_archive_titles_system_prom
             "sh.uniji/parent": {},
             "sh.uniji/attention": {},
             "sh.uniji/pendingArchive": {},
+            "sh.uniji/diff": {},
+            "sh.uniji/references": {},
             "sh.uniji/mark": {"marks": ["pinned", "set_aside"]},
         }})
     );
@@ -83,17 +87,12 @@ fn subscribed_topics(result: &uniji_protocol::initialize::InitializeResponse) ->
 #[tokio::test]
 async fn subscribing_to_accounts_is_refused_where_none_are_advertised() {
     let state = test_state();
-    let mut promoted = None;
-    initialize(&mut promoted, &state).await;
+    let mut wire = Wire::open(&state).await;
 
-    let error = dispatch(
-        method::SUBSCRIBE,
-        json!({"topic": "accounts"}),
-        &mut promoted,
-        &state,
-    )
-    .await
-    .expect_err("a topic this daemon does not serve is refused");
+    let error = wire
+        .call(method::SUBSCRIBE, json!({"topic": "accounts"}))
+        .await
+        .expect_err("a topic this daemon does not serve is refused");
     assert_eq!(error.code, error_code::INVALID_PARAMS);
 }
 
@@ -102,8 +101,7 @@ async fn a_daemon_reading_usage_advertises_it_and_lists_it() {
     let state = test_state();
     let account = uniji_usage::source::fake::account("claude:openusage", "claude");
     crate::usage::serving(&state, vec![account.clone()]);
-    let mut promoted = None;
-    initialize(&mut promoted, &state).await;
+    let mut wire = Wire::open(&state).await;
     let result = initialize_result_from(&state).await;
     assert_eq!(
         serde_json::to_value(&result.capabilities).unwrap_or_default()["_meta"]
@@ -111,18 +109,15 @@ async fn a_daemon_reading_usage_advertises_it_and_lists_it() {
         json!({"role": "usage"})
     );
     assert_eq!(subscribed_topics(&result), ["sessions", "auth", "accounts"]);
-    let listed = dispatch(method::LIST_ACCOUNTS, json!(null), &mut promoted, &state)
+    let listed = wire
+        .call(method::LIST_ACCOUNTS, json!(null))
         .await
         .expect("listed");
     assert_eq!(listed, json!({"accounts": [account], "seq": 1}));
-    let subscribed = dispatch(
-        method::SUBSCRIBE,
-        json!({"topic": "accounts"}),
-        &mut promoted,
-        &state,
-    )
-    .await
-    .expect("an advertised topic is served");
+    let subscribed = wire
+        .call(method::SUBSCRIBE, json!({"topic": "accounts"}))
+        .await
+        .expect("an advertised topic is served");
     assert_eq!(subscribed, json!({"topic": "accounts", "seq": 1}));
 }
 
@@ -130,16 +125,13 @@ async fn a_daemon_reading_usage_advertises_it_and_lists_it() {
 async fn a_trusted_connection_neither_lists_accounts_nor_hears_of_them() {
     let state = test_state();
     crate::usage::serving(&state, Vec::new());
-    let mut promoted = None;
-    initialize_as(Profile::Trusted, &mut promoted, &state).await;
+    let mut wire = Wire::greeted(Profile::Trusted, &state).await;
 
     for (name, params) in [
         (method::LIST_ACCOUNTS, json!(null)),
         (method::SUBSCRIBE, json!({"topic": "accounts"})),
     ] {
-        let error = dispatch(name, params, &mut promoted, &state)
-            .await
-            .expect_err("withheld");
+        let error = wire.call(name, params).await.expect_err("withheld");
         assert_eq!(error.code, error_code::METHOD_NOT_GRANTED, "{name}");
     }
 }
@@ -147,10 +139,10 @@ async fn a_trusted_connection_neither_lists_accounts_nor_hears_of_them() {
 #[tokio::test]
 async fn a_daemon_reading_no_usage_serves_no_account_list() {
     let state = test_state();
-    let mut promoted = None;
-    initialize(&mut promoted, &state).await;
+    let mut wire = Wire::open(&state).await;
 
-    let error = dispatch(method::LIST_ACCOUNTS, json!(null), &mut promoted, &state)
+    let error = wire
+        .call(method::LIST_ACCOUNTS, json!(null))
         .await
         .expect_err("not served");
     assert_eq!(error.code, error_code::METHOD_NOT_FOUND);

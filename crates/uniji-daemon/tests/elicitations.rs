@@ -1,6 +1,7 @@
 //! Elicitations, driven end to end against an in-process ACP adapter that
 //! raises `elicitation/create` on every prompt.
 
+use crate::calls::{new_session, open_session, prompt, row};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,18 +24,14 @@ use uniji_protocol::{
     RpcError,
     elicitation::{
         CreateElicitationResponse, ElicitationAction, ElicitationCompleteNotification,
-        ElicitationId, ElicitationPropertySchema, ElicitationRequestedNotification,
-        ElicitationResolvedNotification, RaisedMode, RespondElicitationRequest, free_text_for,
+        ElicitationId, ElicitationPropertySchema, ElicitationRequestedNotification, RaisedMode,
+        RespondElicitationRequest, free_text_for,
     },
     entry::ElicitationBody,
     error_code,
     event::Event,
-    prompt::{PromptRequest, PromptRequestExt},
     request::ClientRequest,
-    session::{
-        ListSessionsResponse, NewSessionRequest, NewSessionResponse, OpenSessionRequest,
-        OpenSessionResponse, SessionId, SessionState,
-    },
+    session::SessionState,
 };
 
 const SOON: Duration = Duration::from_secs(5);
@@ -52,31 +49,6 @@ fn eliciting_daemon(
         eliciting_stub_runner("acp", asked.clone(), shape, Duration::ZERO),
     )]);
     (state, events, asked)
-}
-
-async fn new_session(state: &Arc<SharedState>) -> SessionId {
-    let result = handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default()),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string()
-}
-
-async fn prompt(state: &Arc<SharedState>, session_id: &str) {
-    handle_request(
-        ClientRequest::Prompt(PromptRequest::text(
-            session_id.to_string(),
-            "pick a store".to_string(),
-        )),
-        state,
-    )
-    .await
-    .expect("the prompt is accepted");
 }
 
 fn response(value: Value) -> CreateElicitationResponse {
@@ -134,16 +106,6 @@ async fn next_elicitation(
 ) -> ElicitationRequestedNotification {
     next_event(events, |event| match event {
         Event::ElicitationRequested(params) => Some(params),
-        _ => None,
-    })
-    .await
-}
-
-async fn next_resolved(
-    events: &mut broadcast::Receiver<SequencedEvent>,
-) -> ElicitationResolvedNotification {
-    next_event(events, |event| match event {
-        Event::ElicitationResolved(params) => Some(params),
         _ => None,
     })
     .await
@@ -229,7 +191,7 @@ fn property<'a>(
 async fn the_call_an_elicitation_is_scoped_to_is_recorded() {
     let (state, mut events, _asked) = eliciting_daemon(ElicitationShape::Claude);
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "pick a store").await;
     next_elicitation(&mut events).await;
 
     let transcript = {
@@ -323,7 +285,7 @@ async fn initialize_advertises_form_and_url_elicitation_compaction_notices_plans
 async fn a_clients_answer_is_what_reaches_the_agent() {
     let (state, mut events, asked) = eliciting_daemon(ElicitationShape::Claude);
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "pick a store").await;
 
     let raised = next_elicitation(&mut events).await;
     assert_eq!(raised.session_id, session_id);
@@ -381,7 +343,7 @@ async fn a_clients_answer_is_what_reaches_the_agent() {
 async fn a_number_an_integer_and_a_boolean_field_are_raised() {
     let (state, mut events, asked) = eliciting_daemon(ElicitationShape::Typed);
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "pick a store").await;
 
     let raised = next_elicitation(&mut events).await;
     assert!(matches!(
@@ -415,7 +377,7 @@ async fn a_number_an_integer_and_a_boolean_field_are_raised() {
 async fn a_companion_is_marked_for_its_property() {
     let (state, mut events, _asked) = eliciting_daemon(ElicitationShape::Claude);
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "pick a store").await;
 
     let raised = next_elicitation(&mut events).await;
     for (companion, target) in [
@@ -442,7 +404,7 @@ async fn a_companion_is_marked_for_its_property() {
 async fn a_typed_answer_with_no_pick_is_accepted() {
     let (state, mut events, asked) = eliciting_daemon(ElicitationShape::Claude);
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "pick a store").await;
     let raised = next_elicitation(&mut events).await;
 
     let typed = json!({"question_0_custom": "DuckDB"});
@@ -460,7 +422,7 @@ async fn a_typed_answer_with_no_pick_is_accepted() {
 async fn an_empty_accept_on_an_optional_form_is_relayed() {
     let (state, mut events, asked) = eliciting_daemon(ElicitationShape::Claude);
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "pick a store").await;
     let raised = next_elicitation(&mut events).await;
     assert!(
         raised
@@ -486,7 +448,7 @@ async fn an_empty_accept_on_an_optional_form_is_relayed() {
 async fn a_codex_form_carries_its_deadline_and_note() {
     let (state, mut events, asked) = eliciting_daemon(ElicitationShape::Codex);
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "pick a store").await;
 
     let raised = next_elicitation(&mut events).await;
     let now = u64::try_from(
@@ -526,7 +488,7 @@ async fn decline_keeps_the_turn_and_cancel_aborts_the_call() {
     let (state, mut events, asked) = eliciting_daemon(ElicitationShape::Claude);
     let session_id = new_session(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "pick a store").await;
     let declined = next_elicitation(&mut events).await;
     respond(&state, &declined.elicitation_id, decline())
         .await
@@ -538,7 +500,7 @@ async fn decline_keeps_the_turn_and_cancel_aborts_the_call() {
         Some(decline())
     );
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "pick a store").await;
     let cancelled = next_elicitation(&mut events).await;
     respond(&state, &cancelled.elicitation_id, cancel())
         .await
@@ -558,7 +520,7 @@ async fn decline_keeps_the_turn_and_cancel_aborts_the_call() {
 async fn the_agent_abandoning_the_request_withdraws_it() {
     let (state, mut events, asked) = eliciting_daemon(ElicitationShape::Abandoning);
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "pick a store").await;
 
     let raised = next_elicitation(&mut events).await;
     let first = next_event(&mut events, |event| match event {
@@ -609,7 +571,7 @@ async fn the_agent_abandoning_the_request_withdraws_it() {
 async fn the_second_answer_is_unknown() {
     let (state, mut events, _asked) = eliciting_daemon(ElicitationShape::Claude);
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "pick a store").await;
     let raised = next_elicitation(&mut events).await;
 
     let (first, second) = tokio::join!(
@@ -629,61 +591,16 @@ async fn the_second_answer_is_unknown() {
 }
 
 #[tokio::test]
-async fn cancelling_the_turn_withdraws_the_elicitation() {
-    let (state, mut events, asked) = eliciting_daemon(ElicitationShape::Claude);
-    let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
-    let raised = next_elicitation(&mut events).await;
-
-    uniji_daemon::ipc::cancel_session(
-        uniji_protocol::prompt::CancelSessionNotification::new(session_id.clone()),
-        &state,
-    )
-    .await
-    .expect("a running turn may be cancelled");
-
-    let resolved = next_resolved(&mut events).await;
-    assert_eq!(resolved.elicitation_id, raised.elicitation_id);
-    assert_eq!(resolved.response, cancel());
-    turn_ends(&mut events, &session_id).await;
-    assert_eq!(responses(&asked), [json!({"action": "cancel"})]);
-}
-
-#[tokio::test]
 async fn reopening_seeds_the_pending_elicitation_and_reads_blocked() {
     let (state, mut events, asked) = eliciting_daemon(ElicitationShape::Claude);
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "pick a store").await;
     let raised = next_elicitation(&mut events).await;
 
-    let opened: OpenSessionResponse = serde_json::from_value(
-        handle_request(
-            ClientRequest::OpenSession(OpenSessionRequest {
-                session_id: session_id.clone(),
-                limit: None,
-            }),
-            &state,
-        )
-        .await
-        .expect("the session opens"),
-    )
-    .expect("decodes");
+    let opened = open_session(&state, &session_id).await;
     assert_eq!(opened.pending_elicitations, std::slice::from_ref(&raised));
 
-    let listed: ListSessionsResponse = serde_json::from_value(
-        handle_request(
-            ClientRequest::ListSessions(uniji_protocol::session::ListSessionsRequest::default()),
-            &state,
-        )
-        .await
-        .expect("sessions list"),
-    )
-    .expect("decodes");
-    let row = listed
-        .sessions
-        .iter()
-        .find(|row| row.id == session_id)
-        .expect("the session is listed");
+    let row = row(&state, &session_id).await;
     assert_eq!(*row.status(), SessionState::RequiresAction);
 
     respond(
@@ -707,55 +624,42 @@ fn refusals(asked: &ElicitationLog) -> Vec<(i64, Option<Value>)> {
 }
 
 #[tokio::test]
-async fn an_unrepresentable_form_is_refused_invalid_params_without_a_push() {
-    let (state, mut events, asked) = eliciting_daemon(ElicitationShape::Unrepresentable);
-    let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+async fn a_form_the_daemon_cannot_raise_is_refused_invalid_params_unraised() {
+    for (shape, reason) in [
+        (
+            ElicitationShape::Unrepresentable,
+            "the form cannot be shown: property `where`",
+        ),
+        (
+            ElicitationShape::DanglingCompanion,
+            "the form cannot be shown: property `question_9_custom`",
+        ),
+        (
+            ElicitationShape::RequestScoped,
+            "elicitation scoped by `requestId` is not supported; only a session's is",
+        ),
+    ] {
+        let (state, mut events, asked) = eliciting_daemon(shape);
+        let session_id = new_session(&state).await;
+        prompt(&state, &session_id, "pick a store").await;
 
-    assert_eq!(
-        raised_before_turn_end(&mut events, &session_id).await,
-        None,
-        "nothing is raised for a form the daemon cannot show"
-    );
-    assert_eq!(responses(&asked), [] as [Value; 0]);
-    assert_eq!(
-        refusals(&asked),
-        [(
-            error_code::INVALID_PARAMS,
-            Some(json!("the form cannot be shown: property `where`"))
-        )]
-    );
-    assert_eq!(
-        elicitation_entries(&state, &session_id).await,
-        [] as [uniji_protocol::entry::ElicitationBody; 0]
-    );
-}
-
-#[tokio::test]
-async fn a_dangling_companion_is_refused_invalid_params_unraised() {
-    let (state, mut events, asked) = eliciting_daemon(ElicitationShape::DanglingCompanion);
-    let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
-
-    assert_eq!(
-        raised_before_turn_end(&mut events, &session_id).await,
-        None,
-        "a companion naming no property is not raised"
-    );
-    assert_eq!(responses(&asked), [] as [Value; 0]);
-    assert_eq!(
-        refusals(&asked),
-        [(
-            error_code::INVALID_PARAMS,
-            Some(json!(
-                "the form cannot be shown: property `question_9_custom`"
-            ))
-        )]
-    );
-    assert_eq!(
-        elicitation_entries(&state, &session_id).await,
-        [] as [uniji_protocol::entry::ElicitationBody; 0]
-    );
+        assert_eq!(
+            raised_before_turn_end(&mut events, &session_id).await,
+            None,
+            "{reason}"
+        );
+        assert_eq!(responses(&asked), [] as [Value; 0], "{reason}");
+        assert_eq!(
+            refusals(&asked),
+            [(error_code::INVALID_PARAMS, Some(json!(reason)))],
+            "{reason}"
+        );
+        assert_eq!(
+            elicitation_entries(&state, &session_id).await,
+            [] as [ElicitationBody; 0],
+            "{reason}"
+        );
+    }
 }
 
 /// The elicitation protocol page, § URL mode: raised as a form is, answered with no content, and
@@ -764,7 +668,7 @@ async fn a_dangling_companion_is_refused_invalid_params_unraised() {
 async fn a_url_elicitation_is_raised_answered_and_completed_under_the_daemons_id() {
     let (state, mut events, asked) = eliciting_daemon(ElicitationShape::Url);
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "pick a store").await;
 
     let raised = next_elicitation(&mut events).await;
     assert_eq!(raised.mode, RaisedMode::Url);
@@ -824,29 +728,10 @@ async fn a_url_elicitation_is_raised_answered_and_completed_under_the_daemons_id
 }
 
 #[tokio::test]
-async fn a_request_scoped_form_is_refused_invalid_params_unraised() {
-    let (state, mut events, asked) = eliciting_daemon(ElicitationShape::RequestScoped);
-    let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
-
-    assert_eq!(raised_before_turn_end(&mut events, &session_id).await, None);
-    assert_eq!(responses(&asked), [] as [Value; 0]);
-    assert_eq!(
-        refusals(&asked),
-        [(
-            error_code::INVALID_PARAMS,
-            Some(json!(
-                "elicitation scoped by `requestId` is not supported; only a session's is"
-            ))
-        )]
-    );
-}
-
-#[tokio::test]
 async fn unknown_option_is_invalid_params() {
     let (state, mut events, asked) = eliciting_daemon(ElicitationShape::Claude);
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "pick a store").await;
     let raised = next_elicitation(&mut events).await;
 
     for content in [
@@ -881,7 +766,7 @@ async fn unknown_option_is_invalid_params() {
 async fn an_unknown_action_is_relayed_and_resolves() {
     let (state, mut events, asked) = eliciting_daemon(ElicitationShape::Claude);
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "pick a store").await;
     let raised = next_elicitation(&mut events).await;
     let sent = json!({"action": "defer", "until": "later", "_meta": {"vendor": 1}});
 
@@ -958,7 +843,7 @@ async fn resolution_and_entry_update(
 async fn the_resolution_is_published_before_the_entry_takes_the_response() {
     let (state, mut events, _asked) = eliciting_daemon(ElicitationShape::Claude);
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "pick a store").await;
     let raised = next_elicitation(&mut events).await;
 
     respond(&state, &raised.elicitation_id, decline())
@@ -977,9 +862,9 @@ async fn the_resolution_is_published_before_the_entry_takes_the_response() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelling_publishes_the_resolution_before_the_entry_update() {
-    let (state, mut events, _asked) = eliciting_daemon(ElicitationShape::Claude);
+    let (state, mut events, asked) = eliciting_daemon(ElicitationShape::Claude);
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "pick a store").await;
     let raised = next_elicitation(&mut events).await;
 
     uniji_daemon::ipc::cancel_session(
@@ -993,6 +878,8 @@ async fn cancelling_publishes_the_resolution_before_the_entry_update() {
         resolution_and_entry_update(&state, &mut events, &session_id, &raised.elicitation_id).await;
     let updated = updated.expect("the entry takes the cancel");
     assert_eq!(resolved.len(), 1, "resolved once");
+    assert_eq!(resolved[0].1, cancel());
+    assert_eq!(responses(&asked), [json!({"action": "cancel"})]);
     assert!(
         resolved[0].0 < updated,
         "resolved at {resolved:?}, entry updated at {updated}"
@@ -1009,7 +896,7 @@ async fn cancelling_publishes_the_resolution_before_the_entry_update() {
 async fn an_answer_racing_the_agents_cancel_resolves_once_as_recorded() {
     let (state, mut events, _asked) = eliciting_daemon(ElicitationShape::Abandoning);
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "pick a store").await;
     let raised = next_elicitation(&mut events).await;
 
     let _ = respond(&state, &raised.elicitation_id, decline()).await;
@@ -1055,7 +942,7 @@ async fn an_elicitation_pending_when_its_adapter_exits_is_recorded_cancelled() {
         exiting_eliciting_runner("acp", ElicitationLog::new()),
     )]);
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "pick a store").await;
     let first = next_elicitation(&mut events).await;
     let second = next_elicitation(&mut events).await;
     assert_ne!(first.elicitation_id, second.elicitation_id);
@@ -1149,7 +1036,7 @@ async fn a_pending_elicitation_restores_cancelled() {
             )],
         );
         let session_id = new_session(&state).await;
-        prompt(&state, &session_id).await;
+        prompt(&state, &session_id, "pick a store").await;
         next_elicitation(&mut events).await;
         let requested_at = elicitation_entries(&state, &session_id).await[0].requested_at;
         (session_id, requested_at)
@@ -1177,6 +1064,70 @@ async fn a_pending_elicitation_restores_cancelled() {
     assert_eq!(bodies[0].decided_at, None);
 }
 
+/// `docs/protocol/elicitation.md` § `_sh.uniji/elicitation/resolved`.
+#[tokio::test]
+async fn the_typed_answer_of_a_secret_choice_reaches_the_agent_alone() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let asked = ElicitationLog::new();
+    let kept = accept(json!({"region_custom": "eu-west"}));
+    let session_id = {
+        let runner = eliciting_stub_runner(
+            "acp",
+            asked.clone(),
+            ElicitationShape::SecretChoice,
+            Duration::ZERO,
+        );
+        let (state, mut events) = harness_at(
+            dir.path().to_path_buf(),
+            vec![("claude".to_string(), runner)],
+        );
+        let session_id = new_session(&state).await;
+        prompt(&state, &session_id, "pick a key").await;
+        let raised = next_elicitation(&mut events).await;
+
+        let sent = json!({"key_note": "hunter2", "region_custom": "eu-west"});
+        respond(&state, &raised.elicitation_id, accept(sent.clone()))
+            .await
+            .expect("a client may answer");
+        let resolved = next_event(&mut events, |event| match event {
+            Event::ElicitationResolved(resolved) => Some(resolved.response),
+            _ => None,
+        })
+        .await;
+        turn_ends(&mut events, &session_id).await;
+
+        assert_eq!(
+            responses(&asked),
+            [json!({"action": "accept", "content": sent})]
+        );
+        assert_eq!(resolved, kept, "the resolved event");
+        assert_eq!(
+            response_of(&state, &session_id, &raised.elicitation_id).await,
+            Some(kept.clone()),
+            "the entry"
+        );
+        let late = respond(&state, &raised.elicitation_id, decline())
+            .await
+            .expect_err("resolved");
+        assert_eq!(late.code, error_code::UNKNOWN_ELICITATION);
+        assert_eq!(
+            late.data.expect("what it ended with")["response"],
+            serde_json::to_value(&kept).expect("serialises"),
+            "a late answer's refusal"
+        );
+        session_id
+    };
+
+    let (state, _events) = harness_at(dir.path().to_path_buf(), vec![]);
+    let restored = restore(dir.path()).await;
+    state.sessions.lock().await.extend(restored.sessions);
+    let [entry] = elicitation_entries(&state, &session_id)
+        .await
+        .try_into()
+        .expect("one entry");
+    assert_eq!(entry.response, Some(kept), "the session file");
+}
+
 /// A client reads whether an ask is settled off the entry its id names, so a restored
 /// session's next one must not take an answered one's.
 #[tokio::test]
@@ -1197,7 +1148,7 @@ async fn a_restored_session_asks_again_under_an_id_of_its_own() {
     let (session_id, answered) = {
         let (state, mut events) = daemon();
         let session_id = new_session(&state).await;
-        prompt(&state, &session_id).await;
+        prompt(&state, &session_id, "pick a store").await;
         let asked = next_elicitation(&mut events).await.elicitation_id;
         respond(&state, &asked, decline())
             .await
@@ -1209,7 +1160,7 @@ async fn a_restored_session_asks_again_under_an_id_of_its_own() {
     let (state, mut events) = daemon();
     let restored = restore(dir.path()).await;
     state.sessions.lock().await.extend(restored.sessions);
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "pick a store").await;
     let again = next_elicitation(&mut events).await.elicitation_id;
 
     assert_ne!(again, answered);
@@ -1251,7 +1202,7 @@ async fn an_elicitation_is_asked_as_acps_request_and_answered_by_its_response() 
             .await
             .expect("writes");
     }
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "pick a store").await;
     let raised = next_elicitation(&mut events).await;
     let request = tokio::time::timeout(SOON, async {
         loop {

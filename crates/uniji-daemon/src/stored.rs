@@ -584,15 +584,10 @@ impl StoredPatch {
         BodyPatch(members)
     }
 
-    /// Patches the stored entry's `body`, and answers the patch as the wire carries it.
+    /// Patches the stored entry's `body`.
     /// A plan's written before 2026-11-25 can lack the `plan` the wire requires.
-    pub(crate) fn apply(
-        self,
-        body: &mut EntryBody,
-        version: u32,
-    ) -> Result<BodyPatch, MutationRefused> {
+    pub(crate) fn apply(self, body: &mut EntryBody, version: u32) -> Result<(), MutationRefused> {
         let mut patch = self.read(version);
-        let before = body.clone();
         meta_replaced_whole(&mut patch, body)?;
         if let EntryBody::PlanUpdate(held) = &*body
             && !patch.0.contains_key("plan")
@@ -601,14 +596,7 @@ impl StoredPatch {
                 .0
                 .insert("plan".to_string(), serde_json::to_value(&held.plan)?);
         }
-        body.patch(&patch)?;
-        if patch.0.contains_key(META_KEY) {
-            match BodyPatch::between(&before, body).and_then(|mut wire| wire.0.remove(META_KEY)) {
-                Some(changed) => patch.0.insert(META_KEY.to_string(), changed),
-                None => patch.0.remove(META_KEY),
-            };
-        }
-        Ok(patch)
+        body.patch(&patch)
     }
 
     /// The patch as the file stores it: a changed `_meta` as the entry holds it after.

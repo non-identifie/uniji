@@ -135,6 +135,17 @@ impl Info {
     }
 }
 
+/// Whether a server of `version` sends `experimental.job.updated` when a job moves to the
+/// background or ends: the `OpenCode` backend page § Background jobs.
+pub(crate) fn sends_job_events(version: Option<&str>) -> bool {
+    uniji_server::version::reaches(version, "2.4.0")
+}
+
+/// Whether a server of `version` serves `POST /api/experimental/job/{id}/cancel`.
+pub(crate) fn cancels_jobs(version: Option<&str>) -> bool {
+    uniji_server::version::reaches(version, "2.4.0")
+}
+
 /// Whether `version` is a release of [`KNOWN_MAJOR`].
 #[must_use]
 pub fn in_known_major(version: &str) -> bool {

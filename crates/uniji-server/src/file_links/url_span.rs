@@ -80,7 +80,7 @@ fn first_url(text: &str, scheme: &str) -> Option<usize> {
     })
 }
 
-fn inline_destination(
+pub(crate) fn inline_destination(
     text: &str,
     scheme: &str,
     label_end: usize,

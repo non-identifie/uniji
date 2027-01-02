@@ -8,10 +8,10 @@ use uniji_server::fold::{
     TurnState, amend_held_call, append_capped_output, cancellable, fold_terminal_update,
     holds_terminal, open_call_terminal, output_can_grow, show_terminal,
 };
+use uniji_server::percent::encode;
 use uniji_server::transcript::Sink;
 
 use crate::client::{Client, Error};
-use crate::hub::encode;
 
 const PAGE: u64 = 64 * 1024;
 

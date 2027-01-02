@@ -13,7 +13,7 @@ mod scan;
 pub mod sniff;
 mod step;
 mod turn;
-mod url_span;
+pub(crate) mod url_span;
 mod vault_link;
 pub mod wikilink;
 

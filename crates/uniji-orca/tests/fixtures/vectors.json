@@ -68,12 +68,6 @@
       "counter": 0,
       "plaintext": "{\"type\":\"e2ee_authenticated\",\"v\":2,\"transcriptHashB64\":\"UdlSYIx+Jo9WJ2EwDiVkJiSXqU5T7RSlitVKmOr81BA=\"}",
       "frame": "F9SojPxz3JL7IyyBAgEAAAAAAAAAAAAAOHfKipN6iWI4DmjSfMx2w8ixQc4an7FOyIxPV9g1a4HHgVxzgjS0VAF2fBbSK/cyYgVOSrMKZuq/K64XlisX1VWfVyRGrjIKEwpYOpMqfcTOq4/VGeLGIEsQGSxbG+oADPjNPIfollBOrlFT6rEJLjNUehIamWOkkMGFL2/jsj34RP0vIyTuveTy8o3lQ+hK+JAfUZZ0BSvTEmOV04nrKw=="
-    },
-    {
-      "kind": "binary",
-      "counter": 1,
-      "payloadHex": "00010203",
-      "frameHex": "17d4a88cfc73dc92fb232c81020101000000000000000001cac4c3d0c899d47b1e0a194146100c15c2502d7aa1a10c089408f3b37fda62d33192546758c912e00e389400d60c369ac6798394e15463bb6309ca720ef2"
     }
   ]
 }

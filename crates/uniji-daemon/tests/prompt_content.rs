@@ -1,12 +1,14 @@
 //! A prompt's content blocks reach the adapter whole, and a session reports
 //! which blocks its adapter accepts (the protocol's prompt-turn page).
 
+use crate::calls::user_messages;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::calls::{close, new_session, row};
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::state::SharedState;
-use uniji_daemon::testing::{Gate, PromptLog, harness, harness_at, prompt_stub_runner, said};
+use uniji_daemon::testing::{Gate, PromptLog, harness, harness_at, prompt_stub_runner};
 use uniji_protocol::entry::lift_v1;
 use uniji_protocol::{
     RpcError, error_code,
@@ -16,10 +18,6 @@ use uniji_protocol::{
         upload_uri,
     },
     request::ClientRequest,
-    session::{
-        CloseSessionRequest, ListSessionsResponse, NewSessionRequest, NewSessionResponse,
-        OpenSessionRequest, OpenSessionResponse, SessionId, SessionInfo,
-    },
 };
 
 const SOON: Duration = Duration::from_secs(5);
@@ -56,59 +54,10 @@ fn stored_state(prompts: &PromptLog) -> (Arc<SharedState>, tempfile::TempDir) {
     (state, dir)
 }
 
-async fn new_session(state: &Arc<SharedState>) -> SessionId {
-    let result = handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default()),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string()
-}
-
 async fn prompt(state: &Arc<SharedState>, params: PromptRequest) -> Result<(), RpcError> {
     handle_request(ClientRequest::Prompt(params), state)
         .await
         .map(|_| ())
-}
-
-async fn summary(state: &Arc<SharedState>, session_id: &str) -> SessionInfo {
-    let result = handle_request(
-        ClientRequest::ListSessions(uniji_protocol::session::ListSessionsRequest::default()),
-        state,
-    )
-    .await
-    .expect("lists");
-    serde_json::from_value::<ListSessionsResponse>(result)
-        .expect("decodes")
-        .sessions
-        .into_iter()
-        .find(|summary| summary.id == session_id)
-        .expect("the session is listed")
-}
-
-async fn user_messages(state: &Arc<SharedState>, session_id: &str) -> Vec<String> {
-    let result = handle_request(
-        ClientRequest::OpenSession(OpenSessionRequest {
-            session_id: session_id.to_string(),
-            limit: None,
-        }),
-        state,
-    )
-    .await
-    .expect("opens");
-    serde_json::from_value::<OpenSessionResponse>(result)
-        .expect("decodes")
-        .transcript
-        .into_iter()
-        .filter_map(|entry| match said(&entry) {
-            Some(("user_message", text)) => Some(text),
-            _ => None,
-        })
-        .collect()
 }
 
 fn received(prompts: &PromptLog) -> Vec<Vec<ContentBlock>> {
@@ -139,7 +88,7 @@ async fn a_session_reports_its_adapters_prompt_capabilities() {
     let state = state_with(None, &PromptLog::new());
     let session_id = new_session(&state).await;
 
-    let capabilities = summary(&state, &session_id).await.uniji.prompt_capabilities;
+    let capabilities = row(&state, &session_id).await.uniji.prompt_capabilities;
     assert!(capabilities.image.is_some());
     assert!(capabilities.embedded_context.is_some());
     assert!(capabilities.audio.is_none());
@@ -151,7 +100,7 @@ async fn a_session_whose_adapter_declares_no_image_reports_it() {
     let session_id = new_session(&state).await;
 
     assert!(
-        summary(&state, &session_id)
+        row(&state, &session_id)
             .await
             .uniji
             .prompt_capabilities
@@ -435,14 +384,9 @@ async fn an_image_prompt_to_an_asleep_session_is_checked_after_the_bind() {
     let prompts = PromptLog::imageless();
     let state = state_with(None, &prompts);
     let session_id = new_session(&state).await;
-    handle_request(
-        ClientRequest::Close(CloseSessionRequest::new(session_id.clone())),
-        &state,
-    )
-    .await
-    .expect("closes");
+    close(&state, &session_id).await;
     assert!(
-        summary(&state, &session_id)
+        row(&state, &session_id)
             .await
             .uniji
             .prompt_capabilities
@@ -462,18 +406,13 @@ async fn an_image_prompt_to_an_asleep_session_whose_adapter_takes_images_is_acce
     let prompts = PromptLog::new();
     let state = state_with(None, &prompts);
     let session_id = new_session(&state).await;
-    handle_request(
-        ClientRequest::Close(CloseSessionRequest::new(session_id.clone())),
-        &state,
-    )
-    .await
-    .expect("closes");
+    close(&state, &session_id).await;
 
     prompt(&state, with_image(&session_id, "what is this?"))
         .await
         .expect("the bind declares image before the check");
     assert!(
-        summary(&state, &session_id)
+        row(&state, &session_id)
             .await
             .uniji
             .prompt_capabilities

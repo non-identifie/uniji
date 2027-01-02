@@ -1,9 +1,12 @@
 //! Markdown an agent wrote, read into the blocks a page lays out: prose that
 //! wraps, and the blocks that keep their own lines.
 
+use std::ops::Range;
+
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::Modifier;
 
+use crate::references::{self, Reference};
 use crate::text::{Ink, Run, cells, printable};
 use crate::theme::Role;
 
@@ -33,45 +36,74 @@ enum Container {
     Item { marker: String, led: bool },
 }
 
+#[derive(Debug)]
+struct OpenLink {
+    address: String,
+    /// How many runs came before its words.
+    after: usize,
+    /// The reference the message marks on its destination.
+    reference: Option<usize>,
+}
+
 #[derive(Debug, Default)]
-struct Reader {
+struct Reader<'r> {
     blocks: Vec<Block>,
     containers: Vec<Container>,
     runs: Vec<Run>,
     inks: Vec<Ink>,
     /// Whether each open strikethrough was written with a doubled tilde.
     strikes: Vec<bool>,
-    links: Vec<String>,
+    links: Vec<OpenLink>,
     code: Option<String>,
     row: Vec<Vec<Run>>,
     head: Vec<Vec<Run>>,
     rows: Vec<Vec<Vec<Run>>>,
     gap_owed: bool,
     names_addresses: bool,
+    references: &'r [Reference],
+    /// The reference whose label was said last, which the rest of its span adds nothing to.
+    labelled: Option<usize>,
+    hyperlinks: bool,
 }
 
 /// Reads `source` as Markdown, in `ink` where the text asks for nothing else.
 pub(crate) fn blocks(source: &str, ink: Ink) -> Vec<Block> {
-    read_blocks(source, ink, false)
+    referring(source, ink, &[], false)
+}
+
+/// [`blocks`], each of `references` by its label in place of its address, which
+/// follows it where `hyperlinks` are not drawn.
+pub(crate) fn referring(
+    source: &str,
+    ink: Ink,
+    references: &[Reference],
+    hyperlinks: bool,
+) -> Vec<Block> {
+    let reader = Reader {
+        references,
+        hyperlinks,
+        ..Reader::default()
+    };
+    read_blocks(source, ink, reader)
 }
 
 /// [`blocks`], a link and an image drawn with their address, whatever its scheme.
 pub(crate) fn naming_addresses(source: &str, ink: Ink) -> Vec<Block> {
-    read_blocks(source, ink, true)
-}
-
-fn read_blocks(source: &str, ink: Ink, names_addresses: bool) -> Vec<Block> {
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    let mut reader = Reader {
-        inks: vec![ink],
-        names_addresses,
+    let reader = Reader {
+        names_addresses: true,
         ..Reader::default()
     };
+    read_blocks(source, ink, reader)
+}
+
+fn read_blocks(source: &str, ink: Ink, mut reader: Reader<'_>) -> Vec<Block> {
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    reader.inks = vec![ink];
     // Before it is parsed: a parser may part an escape from the sequence it opens.
     let source = printable(source);
     for (event, span) in Parser::new_ext(&source, options).into_offset_iter() {
-        reader.take(event, &source[span]);
+        reader.read(event, &source, span);
     }
     reader.end_text();
     reader.blocks
@@ -89,7 +121,72 @@ pub(crate) fn inline(source: &str, ink: Ink) -> Vec<Run> {
         .unwrap_or_else(|| vec![Run::new(printable(line), ink)])
 }
 
-impl Reader {
+impl Reader<'_> {
+    /// Takes an event of `source`, drawing the references in its span.
+    fn read(&mut self, event: Event<'_>, source: &str, span: Range<usize>) {
+        let written = &source[span.clone()];
+        match &event {
+            Event::Text(text)
+                if self.code.is_none() && self.links.is_empty() && **text == *written =>
+            {
+                self.say_referring(source, span);
+            }
+            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough)
+            | Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough)
+                if self
+                    .labelled
+                    .is_some_and(|at| holds(&self.references[at].span, &span)) => {}
+            Event::Start(Tag::Link { .. }) | Event::End(TagEnd::Link)
+                if written.starts_with('<')
+                    && self
+                        .references
+                        .iter()
+                        .any(|reference| holds(&span, &reference.span)) => {}
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                let target = references::target(dest_url);
+                let reference = self.references.iter().position(|reference| {
+                    holds(&span, &reference.span) && Some(&reference.target) == target.as_ref()
+                });
+                self.open_link(dest_url, reference);
+            }
+            _ => self.take(event, written),
+        }
+    }
+
+    fn say_referring(&mut self, source: &str, span: Range<usize>) {
+        let references = self.references;
+        let mut at = span.start;
+        for (index, reference) in references.iter().enumerate() {
+            let marked = &reference.span;
+            if marked.start >= span.end || marked.end <= at {
+                continue;
+            }
+            if marked.start >= at {
+                self.say(&source[at..marked.start]);
+                self.say_label(reference, index);
+            } else if self.labelled != Some(index) {
+                continue;
+            }
+            at = marked.end.min(span.end);
+        }
+        self.say(&source[at..span.end]);
+    }
+
+    fn say_label(&mut self, reference: &Reference, index: usize) {
+        self.labelled = Some(index);
+        let label = references::label(reference, index, self.ink());
+        self.runs.push(label);
+        if !self.hyperlinks {
+            self.say_address(&reference.target);
+        }
+    }
+
+    fn say_address(&mut self, address: &str) {
+        let ghost = Ink::of(Role::Ghost);
+        let address = printable(address);
+        self.runs.push(Run::new(format!(" ({address})"), ghost));
+    }
+
     fn ink(&self) -> Ink {
         self.inks.last().copied().unwrap_or_default()
     }
@@ -99,9 +196,14 @@ impl Reader {
             code.push_str(text);
             return;
         }
+        // An entity may spell a control character the source was cleaned of.
+        let text = printable(text);
+        if text.is_empty() {
+            return;
+        }
         let ink = self.ink();
         match self.runs.last_mut() {
-            Some(run) if run.ink == ink => run.text.push_str(text),
+            Some(run) if run.ink == ink => run.text.push_str(&text),
             _ => self.runs.push(Run::new(text, ink)),
         }
     }
@@ -225,7 +327,7 @@ impl Reader {
                     .map_or_else(|| "• ".to_string(), |at| format!("{at}. "));
                 self.containers.push(Container::Item { marker, led: false });
             }
-            Tag::Image { dest_url, .. } if self.names_addresses => self.open_link(&dest_url),
+            Tag::Image { dest_url, .. } if self.names_addresses => self.open_link(&dest_url, None),
             Tag::Emphasis | Tag::Image { .. } => self.open(Modifier::ITALIC),
             Tag::Strong => self.open(Modifier::BOLD),
             Tag::Strikethrough => {
@@ -237,27 +339,53 @@ impl Reader {
                     self.say("~");
                 }
             }
-            Tag::Link { dest_url, .. } => self.open_link(&dest_url),
             _ => self.end_text(),
         }
     }
 
-    fn open_link(&mut self, address: &str) {
-        self.links.push(address.to_string());
-        self.open(Modifier::UNDERLINED);
+    fn open_link(&mut self, address: &str, reference: Option<usize>) {
+        self.links.push(OpenLink {
+            address: address.to_string(),
+            after: self.runs.len(),
+            reference,
+        });
+        let mut ink = self.ink().with(Modifier::UNDERLINED);
+        ink.link = reference;
+        self.inks.push(ink);
     }
 
     fn close_link(&mut self) {
         self.close();
-        let address = self.links.pop().unwrap_or_default();
+        let Some(OpenLink {
+            address,
+            after,
+            reference,
+        }) = self.links.pop()
+        else {
+            return;
+        };
+        let wordless = self
+            .runs
+            .iter()
+            .skip(after)
+            .all(|run| run.text.trim().is_empty());
+        if let Some(index) = reference
+            && wordless
+        {
+            let references = self.references;
+            self.say_label(&references[index], index);
+            return;
+        }
         let named = self
             .runs
             .last()
             .is_some_and(|run| run.text.ends_with(&address));
-        let shown = self.names_addresses || address.starts_with("http");
+        let shown = match reference {
+            Some(_) => !self.hyperlinks,
+            None => self.names_addresses || address.starts_with("http"),
+        };
         if shown && !address.is_empty() && !named {
-            let ghost = Ink::of(Role::Ghost);
-            self.runs.push(Run::new(format!(" ({address})"), ghost));
+            self.say_address(&address);
         }
     }
 
@@ -322,6 +450,10 @@ impl Reader {
             _ => self.end_text(),
         }
     }
+}
+
+fn holds(outer: &Range<usize>, inner: &Range<usize>) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
 }
 
 #[cfg(test)]
@@ -484,6 +616,84 @@ mod tests {
         assert_eq!(
             said(&format!("see [the page]({PAGE}) and <{PAGE}>")),
             format!("see the page ({PAGE}) and {PAGE}")
+        );
+    }
+
+    fn referred(source: &str, named: &[(&str, &str)], hyperlinks: bool) -> String {
+        let references = crate::references::tests::naming(source, named);
+        referring(source, Ink::PROSE, &references, hyperlinks)
+            .iter()
+            .map(text)
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    #[test]
+    fn an_address_markdown_reads_in_parts_is_one_label() {
+        for address in [
+            "https://github.com/acme/app/blob/main/__init__.py",
+            "https://github.com/acme/app/issues/7?a=1&b=*2*&c=3",
+        ] {
+            for source in [
+                address.to_string(),
+                format!("a **{address}** b"),
+                format!("<{address}>, *then*"),
+                format!("# {address}"),
+                format!("- {address}\n- next"),
+            ] {
+                let drawn = referred(&source, &[(address, "LABEL")], true);
+                let unmarked = referred(&source.replace(address, "LABEL"), &[], true)
+                    .replace("<LABEL>", "LABEL");
+                assert_eq!(drawn, unmarked, "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_escape_spelled_as_an_entity_is_not_drawn() {
+        let source = format!("[run&#27;&#91;2J]({PAGE}) &#7;&#x9b;and");
+        for hyperlinks in [true, false] {
+            let drawn = referred(&source, &[(PAGE, "page")], hyperlinks);
+            assert!(!drawn.contains(char::is_control), "{drawn:?}");
+        }
+    }
+
+    #[test]
+    fn a_marked_link_shows_its_address_whatever_the_case_of_its_scheme() {
+        let address = "HTTPS://example.com/a";
+        let source = format!("[the run]({address})");
+        assert_eq!(
+            referred(&source, &[(address, "page")], false),
+            format!("the run ({address})")
+        );
+        assert_eq!(referred(&source, &[(address, "page")], true), "the run");
+    }
+
+    #[test]
+    fn a_marked_link_with_no_words_is_its_label() {
+        for source in [
+            format!("[]({PAGE})"),
+            format!("[![](https://example.com/b.svg)]({PAGE})"),
+        ] {
+            assert_eq!(referred(&source, &[(PAGE, "page")], true), "page");
+            assert_eq!(
+                referred(&source, &[(PAGE, "page")], false),
+                format!("page ({PAGE})")
+            );
+        }
+    }
+
+    #[test]
+    fn a_reference_in_a_table_is_its_label() {
+        let source = format!("| Run |\n|---|\n| {PAGE} |");
+        let references = crate::references::tests::naming(&source, &[(PAGE, "page")]);
+        let read = referring(&source, Ink::PROSE, &references, true);
+        let [Block::Table { rows, .. }] = read.as_slice() else {
+            panic!("one table: {read:?}");
+        };
+        assert_eq!(
+            (rows[0][0][0].text.as_str(), rows[0][0][0].ink.link),
+            ("page", Some(0))
         );
     }
 

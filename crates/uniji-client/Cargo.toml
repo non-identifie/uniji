@@ -17,11 +17,14 @@ anyhow = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+thiserror = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "time", "sync", "process"] }
 tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-webpki-roots"] }
+tokio-util = { workspace = true }
 uniji-config = { workspace = true }
 uniji-protocol = { workspace = true }
+uniji-server = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

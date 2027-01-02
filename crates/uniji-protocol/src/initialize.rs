@@ -6,8 +6,6 @@
 //! Uniji adds sits in their `_meta` under [`key::INITIALIZE`], and Uniji's
 //! capabilities in `capabilities._meta`.
 
-use std::fmt;
-
 pub use agent_client_protocol_schema::ProtocolVersion;
 #[cfg(test)]
 use agent_client_protocol_schema::v2::PromptCapabilities;
@@ -34,7 +32,7 @@ pub use crate::version::UnijiVersion;
 /// The Uniji protocol version this build speaks; while it is 0.1, a break moves only the patch.
 #[must_use]
 pub const fn protocol_version() -> UnijiVersion {
-    UnijiVersion::new(0, 1, 2)
+    UnijiVersion::new(0, 1, 3)
 }
 
 /// The ACP protocol version a server answers.
@@ -198,25 +196,14 @@ impl InitializeResponseExt for InitializeResponse {
 }
 
 /// A caller declared a Uniji protocol version this build cannot speak.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("incompatible protocol version: caller speaks {caller}, this server speaks {server}")]
 pub struct VersionMismatch {
     /// The caller's version.
     pub caller: UnijiVersion,
     /// This build's.
     pub server: UnijiVersion,
 }
-
-impl fmt::Display for VersionMismatch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "incompatible protocol version: caller speaks {}, this server speaks {}",
-            self.caller, self.server
-        )
-    }
-}
-
-impl std::error::Error for VersionMismatch {}
 
 impl From<VersionMismatch> for RpcError {
     fn from(mismatch: VersionMismatch) -> Self {
@@ -546,56 +533,86 @@ pub trait AgentCapabilitiesExt: CapabilitiesExt {
 
     /// The adapters under [`key::AGENTS`]; absent or undecodable reads as none.
     #[must_use]
-    fn adapters(&self) -> Vec<AdvertisedAgent>;
+    fn adapters(&self) -> Vec<AdvertisedAgent> {
+        self.capability(key::AGENTS).unwrap_or_default()
+    }
 
     /// The backends under [`key::BACKENDS`]; absent or undecodable reads as none.
     #[must_use]
-    fn backends(&self) -> Vec<AdvertisedBackend>;
+    fn backends(&self) -> Vec<AdvertisedBackend> {
+        self.capability(key::BACKENDS).unwrap_or_default()
+    }
 
     /// The server host's home, under [`key::HOME`].
     #[must_use]
-    fn home(&self) -> Option<String>;
+    fn home(&self) -> Option<String> {
+        self.capability(key::HOME)
+    }
 
     /// Where a `session/new` naming no `cwd` runs, under [`key::DEFAULT_CWD`].
     #[must_use]
-    fn default_cwd(&self) -> Option<String>;
+    fn default_cwd(&self) -> Option<String> {
+        self.capability(key::DEFAULT_CWD)
+    }
 
     /// What `_sh.uniji/subscribe` serves; `None` means broadcast only.
     #[must_use]
-    fn subscriptions(&self) -> Option<SubscriptionsCapability>;
+    fn subscriptions(&self) -> Option<SubscriptionsCapability> {
+        self.capability(key::SUBSCRIPTIONS)
+    }
 
     /// Whether and how much the server stores.
     #[must_use]
-    fn upload(&self) -> Option<UploadCapability>;
+    fn upload(&self) -> Option<UploadCapability> {
+        self.capability(key::UPLOAD)
+    }
 
     /// What the server's upstream said it is.
     #[must_use]
-    fn upstream(&self) -> Option<UpstreamCapability>;
+    fn upstream(&self) -> Option<UpstreamCapability> {
+        self.capability(key::UPSTREAM)
+    }
 
     /// Whether and how much the server returns.
     #[must_use]
-    fn fetch(&self) -> Option<FetchCapability>;
+    fn fetch(&self) -> Option<FetchCapability> {
+        self.capability(key::FETCH)
+    }
 
     /// Whether the server reports accounts.
     #[must_use]
-    fn accounts(&self) -> Option<AccountsCapability>;
+    fn accounts(&self) -> Option<AccountsCapability> {
+        self.capability(key::ACCOUNTS)
+    }
 
     /// What the server serves of `session/options`.
     #[must_use]
-    fn session_options(&self) -> SessionOptionsSupport;
+    fn session_options(&self) -> SessionOptionsSupport {
+        let session = self.session_capabilities();
+        SessionOptionsSupport {
+            preview: session.options.is_some(),
+            starting_values: session.declares(key::SESSION_OPTIONS),
+        }
+    }
 
     /// Whether the server serves `_sh.uniji/directory/list`.
     #[must_use]
-    fn directories(&self) -> bool;
+    fn directories(&self) -> bool {
+        self.declared(key::DIRECTORIES)
+    }
 
     /// Whether the server serves `_sh.uniji/agent/list`.
     #[must_use]
-    fn adapter_list(&self) -> bool;
+    fn adapter_list(&self) -> bool {
+        self.declared(key::AGENT_LIST)
+    }
 
     /// Whether the server serves `_sh.uniji/push/register` and `_sh.uniji/client/presence`, and
     /// what it bounds.
     #[must_use]
-    fn push(&self) -> Option<PushCapability>;
+    fn push(&self) -> Option<PushCapability> {
+        self.capability(key::PUSH)
+    }
 
     /// ACP's session capabilities; absent or undecodable reads as none.
     #[must_use]
@@ -615,62 +632,6 @@ impl AgentCapabilitiesExt for AgentCapabilities {
         }
     }
 
-    fn adapters(&self) -> Vec<AdvertisedAgent> {
-        self.capability(key::AGENTS).unwrap_or_default()
-    }
-
-    fn backends(&self) -> Vec<AdvertisedBackend> {
-        self.capability(key::BACKENDS).unwrap_or_default()
-    }
-
-    fn home(&self) -> Option<String> {
-        self.capability(key::HOME)
-    }
-
-    fn default_cwd(&self) -> Option<String> {
-        self.capability(key::DEFAULT_CWD)
-    }
-
-    fn subscriptions(&self) -> Option<SubscriptionsCapability> {
-        self.capability(key::SUBSCRIPTIONS)
-    }
-
-    fn upload(&self) -> Option<UploadCapability> {
-        self.capability(key::UPLOAD)
-    }
-
-    fn upstream(&self) -> Option<UpstreamCapability> {
-        self.capability(key::UPSTREAM)
-    }
-
-    fn fetch(&self) -> Option<FetchCapability> {
-        self.capability(key::FETCH)
-    }
-
-    fn accounts(&self) -> Option<AccountsCapability> {
-        self.capability(key::ACCOUNTS)
-    }
-
-    fn session_options(&self) -> SessionOptionsSupport {
-        let session = self.session_capabilities();
-        SessionOptionsSupport {
-            preview: session.options.is_some(),
-            starting_values: session.declares(key::SESSION_OPTIONS),
-        }
-    }
-
-    fn directories(&self) -> bool {
-        self.declared(key::DIRECTORIES)
-    }
-
-    fn adapter_list(&self) -> bool {
-        self.declared(key::AGENT_LIST)
-    }
-
-    fn push(&self) -> Option<PushCapability> {
-        self.capability(key::PUSH)
-    }
-
     fn session_capabilities(&self) -> SessionCapabilities {
         self.session.clone().unwrap_or_default()
     }
@@ -678,7 +639,7 @@ impl AgentCapabilitiesExt for AgentCapabilities {
 
 /// Uniji's members of ACP's session capabilities, in their `_meta`: [`key::WORKTREE`],
 /// [`key::START_KEY`], [`key::PAGE`], [`key::MARK`], [`key::ATTENTION`],
-/// [`key::PENDING_ARCHIVE`] and [`key::SESSION_OPTIONS`].
+/// [`key::PENDING_ARCHIVE`], [`key::DIFF`], [`key::REFERENCES`] and [`key::SESSION_OPTIONS`].
 pub trait SessionCapabilitiesExt {
     /// Declares one of Uniji's parameterless session capabilities.
     #[must_use]
@@ -694,36 +655,57 @@ pub trait SessionCapabilitiesExt {
 
     /// `session/new` takes a worktree.
     #[must_use]
-    fn worktree(&self) -> bool;
+    fn worktree(&self) -> bool {
+        self.declares(key::WORKTREE)
+    }
 
     /// `session/new` reclaims a start.
     #[must_use]
-    fn start_key(&self) -> bool;
+    fn start_key(&self) -> bool {
+        self.declares(key::START_KEY)
+    }
 
     /// `_sh.uniji/session/open` takes a `limit` and `_sh.uniji/session/page` is served.
     #[must_use]
-    fn page(&self) -> bool;
-
-    /// `session/archive` takes `force`, and the server runs the guards of
-    /// `PreArchive`.
-    #[must_use]
-    fn archive_force(&self) -> bool;
+    fn page(&self) -> bool {
+        self.declares(key::PAGE)
+    }
 
     /// `session/set_title` with no `title` generates one.
     #[must_use]
-    fn generate_title(&self) -> bool;
+    fn generate_title(&self) -> bool {
+        self.declares(key::GENERATE_TITLE)
+    }
 
     /// `_sh.uniji/session/set_parent` is served.
     #[must_use]
-    fn set_parent(&self) -> bool;
+    fn set_parent(&self) -> bool {
+        self.declares(key::PARENT)
+    }
 
     /// `_sh.uniji/session/dismiss_attention` is served.
     #[must_use]
-    fn attention(&self) -> bool;
+    fn attention(&self) -> bool {
+        self.declares(key::ATTENTION)
+    }
 
     /// A row carries `pendingArchive`, and `_sh.uniji/session/disarm_archive` is served.
     #[must_use]
-    fn pending_archive(&self) -> bool;
+    fn pending_archive(&self) -> bool {
+        self.declares(key::PENDING_ARCHIVE)
+    }
+
+    /// `_sh.uniji/session/diff` is served.
+    #[must_use]
+    fn diff(&self) -> bool {
+        self.declares(key::DIFF)
+    }
+
+    /// `_sh.uniji/session/references` is served.
+    #[must_use]
+    fn references(&self) -> bool {
+        self.declares(key::REFERENCES)
+    }
 
     /// The known marks `_sh.uniji/session/set_mark` takes.
     #[must_use]
@@ -747,38 +729,6 @@ impl SessionCapabilitiesExt for SessionCapabilities {
 
     fn declares(&self, name: &str) -> bool {
         meta::get::<Value>(self.meta.as_ref(), name).is_some_and(|value| value.is_object())
-    }
-
-    fn worktree(&self) -> bool {
-        self.declares(key::WORKTREE)
-    }
-
-    fn start_key(&self) -> bool {
-        self.declares(key::START_KEY)
-    }
-
-    fn page(&self) -> bool {
-        self.declares(key::PAGE)
-    }
-
-    fn archive_force(&self) -> bool {
-        self.declares(key::ARCHIVE_FORCE)
-    }
-
-    fn generate_title(&self) -> bool {
-        self.declares(key::GENERATE_TITLE)
-    }
-
-    fn set_parent(&self) -> bool {
-        self.declares(key::PARENT)
-    }
-
-    fn attention(&self) -> bool {
-        self.declares(key::ATTENTION)
-    }
-
-    fn pending_archive(&self) -> bool {
-        self.declares(key::PENDING_ARCHIVE)
     }
 
     fn marks(&self) -> Vec<MarkKind> {
@@ -817,6 +767,8 @@ mod tests {
             .with(key::ARCHIVE_FORCE)
             .with(key::ATTENTION)
             .with(key::PENDING_ARCHIVE)
+            .with(key::DIFF)
+            .with(key::REFERENCES)
             .with(key::GENERATE_TITLE)
             .with_marks(&[MarkKind::Pinned, MarkKind::SetAside]);
         let mut capabilities = AgentCapabilities::new().session(session);
@@ -896,8 +848,8 @@ mod tests {
     }
 
     #[test]
-    fn the_protocol_version_is_the_0_1_2_draft() {
-        assert_eq!(protocol_version(), v(0, 1, 2));
+    fn the_protocol_version_is_the_0_1_3_draft() {
+        assert_eq!(protocol_version(), v(0, 1, 3));
         assert!(protocol_version().is_draft());
     }
 
@@ -1346,6 +1298,8 @@ mod tests {
             .with(key::PAGE)
             .with(key::ATTENTION)
             .with(key::PENDING_ARCHIVE)
+            .with(key::DIFF)
+            .with(key::REFERENCES)
             .with_marks(&[MarkKind::Pinned, MarkKind::SetAside]);
         let value = serde_json::to_value(&declared).unwrap_or_default();
         assert_eq!(
@@ -1362,6 +1316,8 @@ mod tests {
                     "sh.uniji/page": {},
                     "sh.uniji/attention": {},
                     "sh.uniji/pendingArchive": {},
+                    "sh.uniji/diff": {},
+                    "sh.uniji/references": {},
                     "sh.uniji/mark": {"marks": ["pinned", "set_aside"]},
                 },
             })

@@ -1,7 +1,6 @@
 //! hydra's REST surface on the `/acp` origin: one request per call, over the
 //! rustls stack the WebSocket already uses.
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
+use uniji_server::percent::encode;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -60,7 +60,7 @@ impl Rest {
     }
 
     pub(crate) async fn patch_session(&self, session_id: &str, body: &Value) -> Result<()> {
-        let path = format!("/v1/sessions/{}", path_segment(session_id));
+        let path = format!("/v1/sessions/{}", encode(session_id));
         self.request(Method::PATCH, &path, Some(body))
             .await
             .map(|_| ())
@@ -148,18 +148,6 @@ impl Rest {
         }
         parsed.with_context(|| format!("hydra's answer to {path} is not JSON"))
     }
-}
-
-pub(crate) fn path_segment(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
 }
 
 #[cfg(test)]

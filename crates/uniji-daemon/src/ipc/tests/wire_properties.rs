@@ -57,8 +57,12 @@ const VERBS: &[&str] = &[
     method::MARK_READ,
     method::SET_MARK,
     method::SET_PARENT,
+    method::DETACH,
     method::DISMISS_ATTENTION,
     method::DISARM_ARCHIVE,
+    method::DIFF,
+    method::REFERENCES,
+    method::EXPLAIN,
     method::PUSH_REGISTER,
     method::SET_CONFIG_OPTION,
     method::SUBSCRIBE,
@@ -84,14 +88,13 @@ fn runtime() -> tokio::runtime::Runtime {
 fn serve(rt: &tokio::runtime::Runtime, stage: Stage, line: &str) -> Answer {
     rt.block_on(async {
         let daemon = test_state();
-        let mut promoted = None;
-        match stage {
-            Stage::BeforeHandshake => {}
-            Stage::Client => initialize_as(Profile::Client, &mut promoted, &daemon).await,
-            Stage::Trusted => initialize_as(Profile::Trusted, &mut promoted, &daemon).await,
-        }
+        let mut wire = match stage {
+            Stage::BeforeHandshake => Wire::raw(&daemon),
+            Stage::Client => Wire::open(&daemon).await,
+            Stage::Trusted => Wire::greeted(Profile::Trusted, &daemon).await,
+        };
         Answer {
-            response: handle_line(line, &mut promoted, &daemon).await,
+            response: wire.reply_to(line).await,
             deferred: None,
         }
     })

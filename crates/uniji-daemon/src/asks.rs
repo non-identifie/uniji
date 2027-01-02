@@ -17,12 +17,27 @@ use uniji_protocol::entry::{EntryBody, EntryId};
 use uniji_protocol::event::Event;
 use uniji_protocol::session::SessionId;
 
+use uniji_protocol::elicitation::ElicitationRequestedNotification;
+use uniji_protocol::permission::PermissionRequestedNotification;
 pub use uniji_server::asks::AskScope;
 
 use crate::elicitation_lease::Elicitation;
 use crate::permission::Permission;
 use crate::session_file::Transcript;
 use crate::state::SharedState;
+
+static ARRIVED: AtomicU64 = AtomicU64::new(0);
+
+/// When an ask reached the daemon: one order over both registries, which number their ids apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Arrival(pub(crate) u64);
+
+impl Arrival {
+    /// Taken as the agent's request is read: a later one may be registered first.
+    pub(crate) fn next() -> Self {
+        Self(ARRIVED.fetch_add(1, Ordering::SeqCst))
+    }
+}
 
 /// The agent's connection did not take an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +53,8 @@ pub trait Kind: Sized + 'static {
     type Asked;
     /// What is broadcast when it is raised, and what `session/open` lists.
     type Params: Clone + Send;
+    /// What is kept of `Asked` for the push alone, on no other part of the wire.
+    type Unsent: Clone + Send;
     /// What it ends with.
     type Answer: Clone + Send + 'static;
     /// What is broadcast when it ends.
@@ -53,6 +70,8 @@ pub trait Kind: Sized + 'static {
     fn of(asks: &Asks) -> &Registry<Self>;
     /// The params broadcast for `asked`, raised on `session_id` under `id`.
     fn params(id: String, session_id: SessionId, asked: Self::Asked) -> Self::Params;
+    /// What of `asked` is kept beside its params.
+    fn unsent(asked: &Self::Asked) -> Self::Unsent;
     /// Its id, as the registry keys it.
     fn id(params: &Self::Params) -> String;
     /// The session that raised it.
@@ -94,26 +113,55 @@ pub enum AnswerError<A, F> {
     Refused(F),
 }
 
+/// What an ask stays open for, beside the scope it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tenure {
+    /// Its scope's work. A turn opening adopts a background one.
+    Scope,
+    /// The sub-agent that asked, whatever the root's turns do.
+    Subagent,
+    /// An answer or the person's next message, whatever turns do.
+    Message,
+}
+
 /// How an ask is held: the work it belongs to, and whether a turn opening may adopt it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AskHold {
     scope: AskScope,
-    pinned: bool,
+    tenure: Tenure,
+    arrival: Arrival,
 }
 
 impl AskHold {
     /// A sub-agent's ask on its root: background work's for good.
-    pub const SUBAGENT: Self = Self {
-        scope: AskScope::Background,
-        pinned: true,
-    };
+    pub(crate) fn subagent() -> Self {
+        Self::background(Tenure::Subagent)
+    }
+
+    /// A question no turn waits for, which a message a person types answers as well.
+    pub(crate) fn until_message() -> Self {
+        Self::background(Tenure::Message)
+    }
+
+    fn background(tenure: Tenure) -> Self {
+        Self {
+            scope: AskScope::Background,
+            tenure,
+            arrival: Arrival::next(),
+        }
+    }
+
+    pub(crate) fn arrived(self, arrival: Arrival) -> Self {
+        Self { arrival, ..self }
+    }
 }
 
 impl From<AskScope> for AskHold {
     fn from(scope: AskScope) -> Self {
         Self {
             scope,
-            pinned: false,
+            tenure: Tenure::Scope,
+            arrival: Arrival::next(),
         }
     }
 }
@@ -121,10 +169,12 @@ impl From<AskScope> for AskHold {
 struct Pending<K: Kind> {
     /// Kept verbatim, so a client attaching later is handed what was broadcast.
     params: K::Params,
+    unsent: K::Unsent,
     deliver: Deliver<K::Answer>,
     /// Wakes the ACP handler holding the agent's request open.
     wake: oneshot::Sender<K::Answer>,
-    pinned: bool,
+    arrival: Arrival,
+    tenure: Tenure,
     /// Each sub-agent's session it is also shown on, from the one that asked up.
     children: Vec<SessionId>,
 }
@@ -204,14 +254,21 @@ impl<K: Kind> Registry<K> {
                 &format!("{}-{}-{seq}", K::PREFIX, self.boot),
             )
         });
+        let unsent = K::unsent(&asked);
         let params = K::params(id.clone(), session_id, asked);
         let (wake, woken) = oneshot::channel();
-        let AskHold { scope, pinned } = hold.into();
+        let AskHold {
+            scope,
+            tenure,
+            arrival,
+        } = hold.into();
         let pending = Pending {
             params: params.clone(),
+            unsent,
             deliver: Box::new(deliver),
             wake,
-            pinned,
+            arrival,
+            tenure,
             children: Vec::new(),
         };
         self.asks.hold(&id, pending, scope);
@@ -301,19 +358,48 @@ impl<K: Kind> Registry<K> {
         );
     }
 
+    /// [`Self::withdraw_session`] for what a person's message answers.
+    /// Answers whether there was any.
+    fn withdraw_until_message(
+        &self,
+        session_id: &str,
+        mut announce: impl FnMut(K::Resolved),
+    ) -> bool {
+        let released_once_all_are_announced = self.asks.settle_each(
+            |pending, _| {
+                K::session(&pending.params) == session_id && pending.tenure == Tenure::Message
+            },
+            |pending| pending.cancel(&mut announce),
+        );
+        !released_once_all_are_announced.is_empty()
+    }
+
     /// The asks shown on this session, oldest first: what `session/open` carries, so a client
     /// that missed the broadcast finds them.
     pub fn pending_for(&self, session_id: &str) -> Vec<K::Params> {
+        let mut pending = self.arrived_for(session_id);
+        pending.sort_by_key(|(arrival, ..)| *arrival);
+        pending.into_iter().map(|(_, params, _)| params).collect()
+    }
+
+    fn oldest_for(&self, session_id: &str) -> Option<(Arrival, K::Params, K::Unsent)> {
+        self.arrived_for(session_id)
+            .into_iter()
+            .min_by_key(|(arrival, ..)| *arrival)
+    }
+
+    fn arrived_for(&self, session_id: &str) -> Vec<(Arrival, K::Params, K::Unsent)> {
         self.asks.waiting(|pending| {
-            pending
-                .shown_on(session_id)
-                .then(|| K::on(&pending.params, session_id))
+            pending.shown_on(session_id).then(|| {
+                let params = K::on(&pending.params, session_id);
+                (pending.arrival, params, pending.unsent.clone())
+            })
         })
     }
 
     pub(crate) fn adopt_into_turn(&self, session_id: &str) {
         self.asks.rescope(AskScope::Turn, |pending| {
-            K::session(&pending.params) == session_id && !pending.pinned
+            K::session(&pending.params) == session_id && pending.tenure == Tenure::Scope
         });
     }
 
@@ -346,7 +432,37 @@ pub struct Asks {
     pub elicitations: Registry<Elicitation>,
 }
 
+/// An ask of either kind, as the session it is shown on reads it.
+#[derive(Debug, Clone)]
+pub(crate) enum PendingAsk {
+    Permission {
+        params: Box<PermissionRequestedNotification>,
+        /// As [`crate::permission::RequestedPermission::command`].
+        command: Option<String>,
+    },
+    Question(Box<ElicitationRequestedNotification>),
+}
+
 impl Asks {
+    /// The ask that has waited longest on this session.
+    pub(crate) fn oldest_for(&self, session_id: &str) -> Option<(Arrival, PendingAsk)> {
+        let permission =
+            self.permissions
+                .oldest_for(session_id)
+                .map(|(arrival, params, command)| {
+                    let params = Box::new(params);
+                    (arrival, PendingAsk::Permission { params, command })
+                });
+        let question = self
+            .elicitations
+            .oldest_for(session_id)
+            .map(|(arrival, params, ())| (arrival, PendingAsk::Question(Box::new(params))));
+        permission
+            .into_iter()
+            .chain(question)
+            .min_by_key(|(arrival, _)| *arrival)
+    }
+
     pub(crate) fn adopt_into_turn(&self, session_id: &str) {
         self.permissions.adopt_into_turn(session_id);
         self.elicitations.adopt_into_turn(session_id);
@@ -372,6 +488,15 @@ impl Asks {
             .withdraw_session(session_id, only, |resolved| {
                 publish(Elicitation::resolved_event(resolved));
             });
+    }
+
+    /// Closes the questions no turn waits for, as a person types a message to `session_id`.
+    /// Answers whether there was any.
+    pub(crate) fn close_for_message(&self, session_id: &str, publish: impl Fn(Event)) -> bool {
+        self.elicitations
+            .withdraw_until_message(session_id, |resolved| {
+                publish(Elicitation::resolved_event(resolved));
+            })
     }
 }
 
@@ -511,7 +636,7 @@ mod tests {
             params.permission_id
         };
         let background = held(AskScope::Background.into());
-        let subagent = held(AskHold::SUBAGENT);
+        let subagent = held(AskHold::subagent());
 
         registry.adopt_into_turn("s1");
 
@@ -646,6 +771,24 @@ mod tests {
         assert_ne!(ours, theirs, "ids are unique across sessions");
     }
 
+    #[test]
+    fn the_oldest_ask_is_the_next_once_it_is_answered() {
+        let asks = Asks::default();
+        let (first, _a) = register(&asks.permissions, "s1");
+        let (second, _b) = register(&asks.permissions, "s1");
+        let oldest = || match asks.oldest_for("s1") {
+            Some((_, PendingAsk::Permission { params, .. })) => Some(params.permission_id),
+            _ => None,
+        };
+
+        assert_eq!(oldest(), Some(first.clone()));
+        asks.permissions
+            .answer(&first, selected("allow"), |_| {})
+            .expect("pending");
+        assert_eq!(oldest(), Some(second));
+        assert!(asks.oldest_for("s2").is_none());
+    }
+
     /// The permissions protocol page, § A question's id: two daemons behind one relay mint
     /// the same sequence, so only the session tells their questions apart.
     #[test]
@@ -663,6 +806,24 @@ mod tests {
         let (first, _a) = register(&before, "s1");
         let (second, _b) = register(&after, "s1");
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn pending_lists_an_ask_registered_late_where_it_arrived() {
+        let registry = Permissions::default();
+        let arrived = |arrival| {
+            let hold = AskHold::from(AskScope::Turn).arrived(Arrival(arrival));
+            let (params, _) =
+                registry.register(None, "s1".to_string(), requested(), hold, |_| Ok(()));
+            params.permission_id
+        };
+        let (second, first) = (arrived(2), arrived(1));
+        let listed: Vec<String> = registry
+            .pending_for("s1")
+            .into_iter()
+            .map(|params| params.permission_id)
+            .collect();
+        assert_eq!(listed, [first, second]);
     }
 
     /// D30: oldest first, past the point where string order and age disagree.

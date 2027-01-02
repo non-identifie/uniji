@@ -112,7 +112,7 @@ mod tests {
         assert_eq!(seq, Some(2));
         let on_disk = tokio::fs::read_to_string(&path).await.expect("reads");
         let last = records(&on_disk).last().expect("a record");
-        assert_eq!(last.seq, 2);
+        assert_eq!(last.line, 2);
         assert!(matches!(
             last.record,
             ReadRecord::Other(Record::Rebound { acp_session_id, .. }) if acp_session_id == "acp-2"

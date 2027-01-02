@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use uniji_protocol::elicitation::{CreateElicitationResponse, ElicitationId, Meta};
 use uniji_protocol::question;
 
-use super::{Arc, Outbox, RequestId, lock, oneshot, questions, send, send_all};
+use super::{Arc, Outbox, RequestId, oneshot, questions, send, send_all};
+use crate::sync::locked;
 
 /// Asks the client that sent one request, and no other, while that request is answered.
 #[derive(Clone)]
@@ -36,7 +37,7 @@ impl Drop for Ending {
             outbound,
             ended,
         } = &*self.0.0;
-        let mut asked = lock(asked);
+        let mut asked = locked(asked);
         ended.store(true, Ordering::Relaxed);
         send_all(outbound, asked.request_ended(request));
     }
@@ -84,7 +85,7 @@ impl RequestAsks {
     pub fn open_page(&self, message: String, url: String, meta: Option<&Meta>) -> Option<OpenPage> {
         static MINTED: AtomicU64 = AtomicU64::new(1);
         let asking = &*self.0;
-        let mut asked = lock(&asking.asked);
+        let mut asked = locked(&asking.asked);
         if asking.ended.load(Ordering::Relaxed) {
             return None;
         }
@@ -103,14 +104,14 @@ impl RequestAsks {
     /// Says the page `elicitation_id` opened is done with, once.
     pub fn complete(&self, elicitation_id: &ElicitationId) {
         let asking = &*self.0;
-        let completed = lock(&asking.asked).page_completed(elicitation_id);
+        let completed = locked(&asking.asked).page_completed(elicitation_id);
         send_all(&asking.outbound, completed);
     }
 
     /// Takes back the page `elicitation_id`, which the request no longer needs opened.
     pub fn withdraw(&self, elicitation_id: &ElicitationId) {
         let asking = &*self.0;
-        let withdrawn = lock(&asking.asked).page_withdrawn(elicitation_id);
+        let withdrawn = locked(&asking.asked).page_withdrawn(elicitation_id);
         send_all(&asking.outbound, withdrawn);
     }
 }

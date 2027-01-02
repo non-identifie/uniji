@@ -3,27 +3,17 @@
 
 use crate::common;
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use uniji_daemon::proxy::TraceLog;
-use uniji_daemon::testing::stub_runner;
 use uniji_protocol::initialize::{Implementation, InitializeRequest, InitializeRequestExt as _};
 
 const WITHIN: Duration = Duration::from_secs(10);
 
 #[tokio::test]
 async fn the_far_clients_initialize_reaches_the_daemon_through_it() {
-    let daemon = common::start_daemon(stub_runner(
-        "stub-session",
-        None,
-        TraceLog::new(),
-        Arc::new(AtomicUsize::new(0)),
-    ))
-    .await;
+    let daemon = common::start_daemon(common::stub("stub-session", None)).await;
     let (client_out, splice_in) = tokio::io::duplex(64);
     let (splice_out, client_in) = tokio::io::duplex(64);
     let instance = daemon.instance.clone();

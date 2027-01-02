@@ -42,16 +42,22 @@ use crate::session_options::{InitialSessionConfigOption, SessionConfigOption};
 
 mod attention;
 mod cursor;
+mod diff;
+mod explain;
 mod origin;
 mod pending_archive;
 mod placement;
+mod references;
 mod title;
 
 pub use attention::*;
 pub use cursor::*;
+pub use diff::*;
+pub use explain::*;
 pub use origin::*;
 pub use pending_archive::*;
 pub use placement::*;
+pub use references::*;
 pub use title::*;
 
 /// A session's id, minted by the server and opaque to a client.
@@ -199,7 +205,7 @@ pub struct SessionInfo {
 }
 
 /// What Uniji adds to `SessionInfo`, under `sh.uniji/session`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfoMeta {
     /// The name of the agent the session runs on.
@@ -297,6 +303,10 @@ pub struct SessionInfoMeta {
     /// mark or archive. Absent when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub subagent: bool,
+    /// A side chat tied to its `parent`: archived, restored and deleted with it, and not moved.
+    /// Absent on every other session, a detached side chat included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_chat: Option<SideChat>,
 }
 
 /// The schema of a member that is always sent, as `null` when it has no value.
@@ -453,6 +463,9 @@ pub struct SessionInfoCapabilities {
     /// `session/fork` is served, with these histories.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork: Option<ForkCapability>,
+    /// `_sh.uniji/session/explain` is served for the session's shell commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explain: Option<ExplainCapability>,
 }
 
 impl SessionInfoCapabilities {
@@ -463,6 +476,7 @@ impl SessionInfoCapabilities {
             steer: steer.then_some(SteerCapability {}),
             rewind: None,
             fork: None,
+            explain: None,
         }
     }
 }
@@ -549,7 +563,7 @@ pub enum SettingValue {
 }
 
 /// The git checkout a session's `cwd` is in.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Checkout {
     /// Whether `cwd` is in a git repository.
@@ -588,13 +602,7 @@ impl Checkout {
         Self {
             is_git: true,
             repo: Some(repo),
-            branch: None,
-            dirty: None,
-            worktree: None,
-            main_checkout: None,
-            base: None,
-            upstream: None,
-            kept: None,
+            ..Self::default()
         }
     }
 
@@ -1482,8 +1490,8 @@ impl ForkSessionRequest {
     }
 }
 
-/// `session/resume`'s params: restore a session's context and return it to the
-/// active list.
+/// `session/resume`'s params: make a session active on the connection. An
+/// archived one is refused and stays archived.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ResumeSessionRequest {

@@ -1,5 +1,7 @@
 //! What a server does with `_sh.uniji/file/fetch`, whatever backs it.
 
+use crate::backend::encoded;
+use crate::file_links::{DEADLINE, FileLookup, markdown_file_links};
 use std::io::Cursor;
 
 use image::{ImageFormat, ImageReader, Limits};
@@ -50,7 +52,28 @@ pub async fn linked(
         .await
         .map_err(|error| RpcError::internal_error(error.to_string()))??;
     set_blob_links(&mut drawn, links);
-    serde_json::to_value(drawn).map_err(|error| RpcError::internal_error(error.to_string()))
+    encoded(&drawn)
+}
+
+/// [`linked`] for a text file, with the links `lookup` resolves when it is Markdown fetched whole.
+///
+/// # Errors
+///
+/// What [`linked`] refuses.
+pub async fn text<L: FileLookup + Send>(
+    uri: &str,
+    bytes: Vec<u8>,
+    mime_type: String,
+    preview: Option<PreviewSize>,
+    lookup: &mut L,
+) -> Result<serde_json::Value, RpcError> {
+    let links = match (preview, std::str::from_utf8(&bytes)) {
+        (None, Ok(text)) if mime_type == "text/markdown" => {
+            markdown_file_links(text, lookup, DEADLINE).await
+        }
+        _ => Vec::new(),
+    };
+    linked(uri, bytes, mime_type, preview, &links).await
 }
 
 /// A whole fetch past the advertised `maxSize` is refused, as a preview is not.

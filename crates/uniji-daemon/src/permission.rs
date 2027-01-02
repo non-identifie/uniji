@@ -28,6 +28,9 @@ pub struct RequestedPermission {
     pub options: Vec<v2::PermissionOption>,
     /// The agent's own `_meta`, passed through.
     pub meta: Option<v2::Meta>,
+    /// The shell command the request's call would run, where its `rawInput` says. For the push
+    /// alone: the daemon drops a call's `rawInput` from the rest of the wire.
+    pub command: Option<String>,
 }
 
 /// An agent asking to run a tool, answered with an option it offered.
@@ -37,6 +40,7 @@ pub struct Permission;
 impl Kind for Permission {
     type Asked = RequestedPermission;
     type Params = PermissionRequestedNotification;
+    type Unsent = Option<String>;
     type Answer = v2::RequestPermissionOutcome;
     type Resolved = PermissionResolvedNotification;
     /// The option ids the agent did offer.
@@ -58,6 +62,10 @@ impl Kind for Permission {
             options: asked.options,
             meta: asked.meta,
         }
+    }
+
+    fn unsent(asked: &RequestedPermission) -> Option<String> {
+        asked.command.clone()
     }
 
     fn id(params: &Self::Params) -> String {

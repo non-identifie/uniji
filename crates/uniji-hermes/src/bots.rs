@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uniji_server::bot::{Bot, avatar_uri};
 
+use crate::list::{HEADLINE_KEY, REPLIED_KEY};
 use crate::translate::{self, Reading};
 
 const CANONICAL_TITLE: &str = "Bot Chat";
@@ -164,18 +165,86 @@ pub(crate) fn avatar_stamp(data_url: &str) -> String {
         })
 }
 
-/// The latest row the transcript shows, read as the transcript reads it: a message or a reply,
-/// or a delivery's job until its reply lands.
-pub(crate) fn headline(rows: &[Value]) -> Option<String> {
-    rows.iter()
+/// What a chat's latest rows say of it on the session list.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Latest {
+    /// The latest row the transcript shows, read as the transcript reads it: a message or a
+    /// reply, or a delivery's job until its reply lands. A quiet delivery leaves the one before.
+    pub(crate) headline: Option<String>,
+    pub(crate) reply: Option<Reply>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct Reply {
+    /// In epoch seconds, as Hermes stamps the row.
+    pub(crate) at: Option<f64>,
+}
+
+pub(crate) fn latest(rows: &[Value]) -> Latest {
+    let mut rows: Vec<(u64, Value)> = rows
+        .iter()
         .map(translate::resumed)
         .filter(|row| row["active"] != 0)
-        .filter_map(|row| {
-            let at = row["row_id"].as_u64()?;
-            Some((at, phrase(translate::reading(&row)?)?))
-        })
-        .max_by_key(|(at, _)| *at)
-        .map(|(_, phrase)| phrase)
+        .filter_map(|row| Some((row["row_id"].as_u64()?, row)))
+        .collect();
+    rows.sort_by_key(|(at, _)| *at);
+    let rows: Vec<Value> = rows.into_iter().map(|(_, row)| row).collect();
+    let heard: Vec<&Value> = rows
+        .chunk_by(|_, next| !translate::opens_turn(next))
+        .filter(|turn| !is_quiet_delivery(turn))
+        .flatten()
+        .collect();
+    Latest {
+        headline: heard
+            .iter()
+            .rev()
+            .find_map(|row| said(row))
+            .or_else(|| rows.iter().rev().find_map(said)),
+        reply: heard
+            .iter()
+            .rev()
+            .find(|row| row["role"] == "assistant" && said(row).is_some())
+            .map(|row| Reply {
+                at: row["timestamp"].as_f64(),
+            }),
+    }
+}
+
+/// Writes what `page`, the chat's latest `limit` rows, says onto its bot row. What it does not
+/// say is left out: `profiles.list`'s preview reads for the headline then, and `held`, the last
+/// reply known, for the reply.
+pub(crate) fn place_latest(
+    row: &mut Value,
+    page: Option<&[Value]>,
+    limit: usize,
+    held: Option<Value>,
+) {
+    let whole = page.is_some_and(|page| page.len() < limit);
+    let read = page.map(latest).unwrap_or_default();
+    if read.headline.is_some() || whole {
+        row[HEADLINE_KEY] = json!(read.headline);
+    }
+    let replied = match read.reply {
+        Some(reply) => reply.at.map(|at| json!(at)),
+        None if whole => Some(Value::Null),
+        None => held,
+    };
+    if let Some(replied) = replied {
+        row[REPLIED_KEY] = replied;
+    }
+}
+
+/// A scheduled job's turn the agent ended on `[SILENT]`, which Hermes stores as a hidden reply.
+fn is_quiet_delivery(turn: &[Value]) -> bool {
+    turn.first().and_then(translate::delivery_of).is_some()
+        && turn
+            .iter()
+            .rfind(|row| row["role"] == "assistant")
+            .is_some_and(|row| row["display_kind"] == "hidden")
+}
+
+fn said(row: &Value) -> Option<String> {
+    phrase(translate::reading(row)?)
 }
 
 /// A thought or a tool call says nothing.
@@ -203,6 +272,85 @@ pub(crate) fn data_url(url: &str) -> Option<(&str, &str)> {
 mod tests {
     use super::*;
 
+    fn headline_of(rows: &[Value]) -> Option<String> {
+        latest(rows).headline
+    }
+
+    fn delivery(id: u64) -> Value {
+        json!({
+            "id": id,
+            "role": "user",
+            "timestamp": id,
+            "display_kind": "internal_notification",
+            "content": format!("[Cronjob \"job {id}\" output \u{2014} scheduled job.]\n\nout"),
+        })
+    }
+
+    fn reply(id: u64, text: &str) -> Value {
+        json!({"id": id, "role": "assistant", "timestamp": id, "content": text})
+    }
+
+    fn silence(id: u64) -> Value {
+        json!({
+            "id": id,
+            "role": "assistant",
+            "timestamp": id,
+            "display_kind": "hidden",
+            "content": "[SILENT]",
+        })
+    }
+
+    #[test]
+    fn a_quiet_delivery_leaves_the_reply_before_it() {
+        let rows = [
+            delivery(1),
+            reply(2, "Disk is filling up."),
+            delivery(3),
+            reply(4, "Checking."),
+            silence(5),
+        ];
+        let read = latest(&rows);
+        assert_eq!(read.headline.as_deref(), Some("Disk is filling up."));
+        assert_eq!(read.reply, Some(Reply { at: Some(2.0) }));
+    }
+
+    #[test]
+    fn a_chat_of_quiet_deliveries_reads_as_its_latest_job_and_no_reply() {
+        let rows = [delivery(1), silence(2), delivery(3), silence(4)];
+        let read = latest(&rows);
+        assert_eq!(read.headline.as_deref(), Some("job 3"));
+        assert_eq!(read.reply, None);
+    }
+
+    #[test]
+    fn a_page_of_quiet_deliveries_keeps_the_reply_already_known() {
+        let page = [delivery(8), silence(9)];
+        let placed = |limit, held| {
+            let mut row = json!({});
+            place_latest(&mut row, Some(&page), limit, held);
+            row.get(REPLIED_KEY).cloned()
+        };
+        assert_eq!(placed(2, Some(json!(5.0))), Some(json!(5.0)));
+        assert_eq!(placed(2, None), None);
+        assert_eq!(placed(3, Some(json!(5.0))), Some(Value::Null));
+    }
+
+    #[test]
+    fn a_delivery_still_running_is_no_reply_yet() {
+        let read = latest(&[reply(1, "Before."), delivery(2)]);
+        assert_eq!(read.headline.as_deref(), Some("job 2"));
+        assert_eq!(read.reply, Some(Reply { at: Some(1.0) }));
+    }
+
+    #[test]
+    fn a_typed_prompt_answered_silently_keeps_its_words() {
+        let typed = json!({"id": 1, "role": "user", "content": "Keep an eye on it."});
+        assert_eq!(
+            headline_of(&[typed, silence(2)]).as_deref(),
+            Some("Keep an eye on it.")
+        );
+    }
+
     #[test]
     fn the_stamp_follows_the_bytes() {
         let first = avatar_stamp("data:image/png;base64,iVBOR");
@@ -220,8 +368,11 @@ mod tests {
             json!({"id": 3, "role": "tool", "content": ""}),
             json!({"id": 4, "role": "user", "display_kind": "model_switch", "content": marker}),
         ];
-        assert_eq!(headline(&rows).as_deref(), Some("Everything checks out."));
-        assert_eq!(headline(&rows[3..]), None);
+        assert_eq!(
+            headline_of(&rows).as_deref(),
+            Some("Everything checks out.")
+        );
+        assert_eq!(headline_of(&rows[3..]), None);
     }
 
     #[test]
@@ -234,11 +385,11 @@ mod tests {
         });
         let reply = json!({"id": 2, "role": "assistant", "content": "All quiet overnight."});
         assert_eq!(
-            headline(std::slice::from_ref(&delivery)).as_deref(),
+            headline_of(std::slice::from_ref(&delivery)).as_deref(),
             Some("Morning digest")
         );
         assert_eq!(
-            headline(&[delivery, reply]).as_deref(),
+            headline_of(&[delivery, reply]).as_deref(),
             Some("All quiet overnight.")
         );
     }
@@ -249,14 +400,14 @@ mod tests {
             json!({"id": 1, "role": "assistant", "content": "MEDIA:/a.png\nHere it is."}),
             json!({"id": 2, "role": "assistant", "content": "MEDIA:/b.png"}),
         ];
-        assert_eq!(headline(&rows).as_deref(), Some("Here it is."));
+        assert_eq!(headline_of(&rows).as_deref(), Some("Here it is."));
     }
 
     #[test]
     fn a_long_message_is_sent_whole() {
         let long = "word ".repeat(40);
         let rows = [json!({"id": 1, "role": "assistant", "content": long})];
-        assert_eq!(headline(&rows).as_deref(), Some(long.trim()));
+        assert_eq!(headline_of(&rows).as_deref(), Some(long.trim()));
     }
 
     mod agrees_with_the_transcript {
@@ -319,7 +470,7 @@ mod tests {
                     .map(|(kind, n)| stored(*kind, n))
                     .collect();
                 let shown = shown(&rows);
-                match headline(&rows) {
+                match headline_of(&rows) {
                     Some(headline) => prop_assert!(
                         shown.contains(&headline),
                         "{headline:?} is not among {shown:?}"

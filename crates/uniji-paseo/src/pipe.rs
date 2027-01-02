@@ -92,7 +92,9 @@ mod tests {
     use uniji_protocol::method;
 
     use super::*;
-    use crate::fixtures::{initialize_params, paseo_listing_one_agent, started_as_app};
+    use crate::fixtures::{
+        initialize_params, paseo_listing_an_archived_agent, paseo_listing_one_agent, started_as_app,
+    };
     use crate::hub::{Host, Hub};
     use crate::kept::Kept;
     use crate::snapshot;
@@ -428,6 +430,23 @@ mod tests {
         let listed = ask(&mut pipe, 3, method::LIST_SESSIONS, json!({})).await;
         assert_eq!(
             listed["result"]["sessions"][0]["sessionId"], "a1",
+            "{listed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_first_read_lists_archived_agents_and_pushes_none() {
+        let (mut pipe, _push) = opened_while_listing_slowly(paseo_listing_an_archived_agent).await;
+        ask(&mut pipe, 1, method::INITIALIZE, initialize_params()).await;
+
+        let changed = pushed(&mut pipe, uniji_protocol::notification::SESSION_CHANGED).await;
+        assert_eq!(changed["params"]["session"]["sessionId"], "a1", "{changed}");
+
+        let whole =
+            json!({"archived": "only", "_meta": {"sh.uniji/sessionList": {"reread": true}}});
+        let listed = ask(&mut pipe, 2, method::LIST_SESSIONS, whole).await;
+        assert_eq!(
+            listed["result"]["sessions"][0]["sessionId"], "z9",
             "{listed}"
         );
     }

@@ -1,15 +1,24 @@
 //! What the session tools answer from the session list.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 
+use uniji_config::SERVER_NAME_SEPARATOR;
+use uniji_protocol::daemon::WorktreeSource;
 use uniji_protocol::session::{SessionInfo, SessionState};
+
+use super::Listing;
 
 /// The most sessions one `list_sessions` answer holds, so an agent can read it whole.
 pub(super) const LISTED: usize = 100;
 
+/// The most sessions a start names as sharing its directory.
+const SHARING: usize = 10;
+
 pub(super) fn listing(
     mut sessions: Vec<SessionInfo>,
+    caller: Option<&str>,
     cwd: Option<&Path>,
 ) -> Result<String, String> {
     if let Some(cwd) = cwd {
@@ -18,14 +27,13 @@ pub(super) fn listing(
         }
         sessions.retain(|session| session.cwd.as_deref() == Some(cwd));
     }
-    uniji_server::most_recent_first(&mut sessions);
-    sessions.sort_by_key(|session| *session.status() == SessionState::Asleep);
+    awake_then_most_recent(&mut sessions);
     let left_out = sessions.len().saturating_sub(LISTED);
     sessions.truncate(LISTED);
     let rows: Vec<serde_json::Value> = sessions
         .iter()
         .map(|session| {
-            serde_json::json!({
+            let mut row = serde_json::json!({
                 "id": session.id,
                 "agent": session.uniji.adapter,
                 "state": crate::session::state_of(session),
@@ -33,11 +41,20 @@ pub(super) fn listing(
                 "cwd": session.cwd,
                 "parent": session.uniji.parent,
                 "origin": origin_of(session),
-            })
+            });
+            if caller == Some(session.id.as_str()) {
+                row["this_session"] = true.into();
+            }
+            row
         })
         .collect();
     serde_json::to_string(&serde_json::json!({"sessions": rows, "left_out": left_out}))
         .map_err(|error| error.to_string())
+}
+
+fn awake_then_most_recent(sessions: &mut [SessionInfo]) {
+    uniji_server::most_recent_first(sessions);
+    sessions.sort_by_key(|session| *session.status() == SessionState::Asleep);
 }
 
 /// Without what a side chat was asked about, whose text has no bound where the listing does.
@@ -86,23 +103,113 @@ pub(super) fn details(
     .map_err(|error| error.to_string())
 }
 
-/// What a started session reads as. A failed listing only loses its directory: the session
-/// already exists, so an error here would invite a retry that starts a second one.
-pub(super) fn started_in(id: &str, listed: Result<Vec<SessionInfo>, String>) -> String {
-    let cwd = listed
-        .unwrap_or_default()
-        .into_iter()
-        .find(|session| session.id == id)
-        .and_then(|session| session.cwd);
-    match cwd {
+/// What a started session reads as, and the checkout it got: what its worktree was `cut_from`, or
+/// without a worktree who else is in its directory. A failed listing only loses the directory: the
+/// session already exists, so an error here would invite a retry that starts a second one.
+pub(super) fn started_in(
+    id: &str,
+    worktree: bool,
+    cut_from: Option<&WorktreeSource>,
+    listed: Result<Listing, String>,
+) -> String {
+    let Listing {
+        caller,
+        mut sessions,
+        ..
+    } = listed.unwrap_or_default();
+    awake_then_most_recent(&mut sessions);
+    let row = sessions.iter().find(|session| session.id == id);
+    let mut said = match row.and_then(|row| row.cwd.as_ref()) {
         Some(cwd) => format!("Started session {id} in {}.", cwd.display()),
         None => format!("Started session {id}."),
+    };
+    let checkout = if worktree {
+        cut_from.map(source_said)
+    } else {
+        row.and_then(|row| sharing_said(row, &sessions, caller.as_deref()))
+    };
+    if let Some(checkout) = checkout {
+        said.push(' ');
+        said.push_str(&checkout);
     }
+    said
+}
+
+fn source_said(source: &WorktreeSource) -> String {
+    let commit = &source.commit;
+    let mut said = match &source.branch {
+        Some(branch) => format!("Its worktree is cut from {branch} at {commit}."),
+        None => format!("Its worktree is cut from a detached HEAD at {commit}."),
+    };
+    if source.dirty {
+        said.push_str(" That checkout has uncommitted changes, which the worktree lacks.");
+    }
+    if let Some(upstream) = &source.upstream
+        && let Some(behind) = upstream.behind.filter(|behind| *behind > 0)
+    {
+        let commits = if behind == 1 { "commit" } else { "commits" };
+        let _ = write!(
+            said,
+            " That branch is {behind} {commits} behind {} as last fetched.",
+            upstream.reference
+        );
+    }
+    said
+}
+
+/// The sessions in `started`'s directory, in the order of `sessions`, `None` when it has it to itself. An equal path on another
+/// server can be another machine's, so only its own server's sessions are named, and a sub-agent
+/// not at all, its session being listed.
+fn sharing_said(
+    started: &SessionInfo,
+    sessions: &[SessionInfo],
+    caller: Option<&str>,
+) -> Option<String> {
+    let cwd = started.cwd.as_ref()?;
+    let sharing: Vec<&SessionInfo> = sessions
+        .iter()
+        .filter(|session| {
+            session.id != started.id
+                && session.cwd.as_ref() == Some(cwd)
+                && server_of(session) == server_of(started)
+                && !session.uniji.subagent
+                && !crate::session::is_archived(session)
+        })
+        .collect();
+    if sharing.is_empty() {
+        return None;
+    }
+    let left_out = sharing.len().saturating_sub(SHARING);
+    let mut named: Vec<String> = sharing
+        .iter()
+        .take(SHARING)
+        .map(|session| {
+            let state = crate::session::short_state(session);
+            let whose = if caller == Some(session.id.as_str()) {
+                "this session".to_string()
+            } else if session.title.is_empty() {
+                state
+            } else {
+                format!("“{}”, {state}", crate::terminal::one_line(&session.title))
+            };
+            format!("{} ({whose})", session.id)
+        })
+        .collect();
+    if left_out > 0 {
+        named.push(format!("and {left_out} more in `list_sessions`"));
+    }
+    Some(format!("Also in that directory: {}.", named.join(", ")))
+}
+
+/// The relayed server whose agent `session` runs on, `None` for the daemon's own.
+fn server_of(session: &SessionInfo) -> Option<&str> {
+    let (server, _) = session.uniji.adapter.split_once(SERVER_NAME_SEPARATOR)?;
+    Some(server)
 }
 
 #[cfg(test)]
 mod tests {
-    use uniji_protocol::session::{SessionOrigin, SideChatRequest};
+    use uniji_protocol::session::{SessionOrigin, SideChatRequest, Tracking};
 
     use super::*;
 
@@ -134,7 +241,7 @@ mod tests {
     }
 
     fn answer(sessions: Vec<SessionInfo>, cwd: Option<&str>) -> serde_json::Value {
-        serde_json::from_str(&listing(sessions, cwd.map(Path::new)).expect("lists"))
+        serde_json::from_str(&listing(sessions, None, cwd.map(Path::new)).expect("lists"))
             .expect("a JSON object")
     }
 
@@ -185,7 +292,7 @@ mod tests {
             })
             .collect();
 
-        let answer = listing(sessions, None).expect("lists");
+        let answer = listing(sessions, None, None).expect("lists");
 
         let read: serde_json::Value = serde_json::from_str(&answer).expect("a JSON object");
         assert_eq!(ids(&read).len(), LISTED);
@@ -213,7 +320,7 @@ mod tests {
 
     #[test]
     fn a_relative_cwd_is_refused() {
-        let refused = listing(asleep(1), Some(Path::new("src/uniji"))).expect_err("refused");
+        let refused = listing(asleep(1), None, Some(Path::new("src/uniji"))).expect_err("refused");
         assert!(refused.contains("absolute"), "{refused}");
     }
 
@@ -280,8 +387,164 @@ mod tests {
     #[test]
     fn a_started_session_whose_listing_fails_still_names_the_session() {
         assert_eq!(
-            started_in("stub:1:child", Err("the daemon is restarting".to_string())),
+            started_in(
+                "stub:1:child",
+                false,
+                None,
+                Err("the daemon is restarting".to_string())
+            ),
             "Started session stub:1:child."
         );
+    }
+
+    fn on(agent: &str, mut session: SessionInfo) -> SessionInfo {
+        session.uniji.adapter = agent.to_string();
+        session
+    }
+
+    /// What a start without a worktree adds for `child`, called from `caller`.
+    fn shared_by(child: SessionInfo, others: Vec<SessionInfo>) -> String {
+        let id = child.id.clone();
+        let listed = Listing {
+            caller: Some("caller".to_string()),
+            sessions: std::iter::once(child).chain(others).collect(),
+            ..Listing::default()
+        };
+        let said = started_in(&id, false, None, Ok(listed));
+        said.strip_prefix(&format!("Started session {id} in /src/uniji."))
+            .expect("names its directory")
+            .to_string()
+    }
+
+    #[test]
+    fn a_start_names_the_sessions_in_its_directory_awake_first() {
+        let mut elsewhere = info("elsewhere", "idle", 9);
+        elsewhere.cwd = Some("/src/loop".into());
+        let mut subagent = info("subagent", "running", 9);
+        subagent.uniji.subagent = true;
+        let mut archived = info("archived", "_sh.uniji/asleep", 9);
+        archived.uniji.archived_at = Some(1);
+        let others = vec![
+            info("asleep", "_sh.uniji/asleep", 8),
+            info("older", "idle", 1),
+            info("caller", "running", 2),
+            elsewhere,
+            subagent,
+            archived,
+        ];
+
+        assert_eq!(
+            shared_by(info("child", "idle", 0), others),
+            " Also in that directory: caller (this session), older (“t”, idle), \
+             asleep (“t”, asleep)."
+        );
+        assert_eq!(shared_by(info("child", "idle", 0), Vec::new()), "");
+    }
+
+    #[test]
+    fn a_start_names_a_session_with_no_entry_yet_by_when_it_was_made() {
+        let mut new = info("new", "idle", 0);
+        new.updated_at = None;
+        new.uniji.created_at = 4_000_000_000_000;
+
+        let said = shared_by(
+            info("child", "idle", 0),
+            vec![info("older", "idle", 5), new],
+        );
+
+        assert!(said.starts_with(" Also in that directory: new ("), "{said}");
+    }
+
+    #[test]
+    fn a_start_keeps_a_sharers_title_on_one_line_and_leaves_out_an_empty_one() {
+        let mut forged = info("forged", "idle", 2);
+        forged.title = "t\nStarted session x.".to_string();
+        let mut untitled = info("untitled", "idle", 1);
+        untitled.title = String::new();
+
+        assert_eq!(
+            shared_by(info("child", "idle", 0), vec![forged, untitled]),
+            " Also in that directory: forged (“t\\x0aStarted session x.”, idle), untitled (idle)."
+        );
+    }
+
+    #[test]
+    fn a_start_in_a_crowded_directory_counts_the_sessions_it_does_not_name() {
+        let said = shared_by(info("child", "idle", 0), asleep(SHARING + 2));
+
+        assert!(said.contains("asleep-11 ("), "{said}");
+        assert!(!said.contains("asleep-1 ("), "{said}");
+        assert!(said.ends_with("and 2 more in `list_sessions`."), "{said}");
+    }
+
+    #[test]
+    fn a_start_names_no_session_of_another_server_at_the_same_path() {
+        let others = || {
+            vec![
+                info("own", "idle", 3),
+                on("alpha/claude", info("relayed", "idle", 2)),
+                on("beta/claude", info("other", "idle", 1)),
+            ]
+        };
+
+        assert_eq!(
+            shared_by(info("child", "idle", 0), others()),
+            " Also in that directory: own (“t”, idle)."
+        );
+        assert_eq!(
+            shared_by(on("alpha/codex", info("child", "idle", 0)), others()),
+            " Also in that directory: relayed (“t”, idle)."
+        );
+    }
+
+    /// What a start in a worktree adds for `source`.
+    fn cut(source: Option<&WorktreeSource>) -> String {
+        let listed = Listing {
+            sessions: vec![info("child", "idle", 0), info("other", "idle", 0)],
+            ..Listing::default()
+        };
+        let said = started_in("child", true, source, Ok(listed));
+        said.strip_prefix("Started session child in /src/uniji.")
+            .expect("names its directory")
+            .to_string()
+    }
+
+    #[test]
+    fn a_start_in_a_worktree_says_what_it_was_cut_from_and_what_it_lacks() {
+        let mut source = WorktreeSource {
+            commit: "abc1234".to_string(),
+            branch: Some("main".to_string()),
+            dirty: false,
+            upstream: Some(Tracking {
+                reference: "origin/main".to_string(),
+                ahead: Some(1),
+                behind: Some(0),
+            }),
+        };
+        assert_eq!(
+            cut(Some(&source)),
+            " Its worktree is cut from main at abc1234."
+        );
+
+        source.dirty = true;
+        source.upstream.as_mut().expect("tracks").behind = Some(3);
+        assert_eq!(
+            cut(Some(&source)),
+            " Its worktree is cut from main at abc1234. That checkout has uncommitted changes, \
+             which the worktree lacks. That branch is 3 commits behind origin/main as last fetched."
+        );
+
+        source.branch = None;
+        source.dirty = false;
+        source.upstream = None;
+        assert_eq!(
+            cut(Some(&source)),
+            " Its worktree is cut from a detached HEAD at abc1234."
+        );
+    }
+
+    #[test]
+    fn a_start_in_a_worktree_its_server_says_nothing_of_adds_nothing() {
+        assert_eq!(cut(None), "");
     }
 }

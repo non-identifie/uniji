@@ -534,13 +534,25 @@ impl Bridge {
         }
     }
 
+    /// Resumes a session the editor opens, taking it out of the archive first where the daemon
+    /// refuses the resume for that.
+    async fn resume(&self, params: Value) -> Result<Value, agent_client_protocol::Error> {
+        let session = params["sessionId"].clone();
+        match self.request("session/resume", params.clone()).await {
+            Err(refused) if is_archived(&refused) => {
+                self.request("session/unarchive", json!({"sessionId": session}))
+                    .await?;
+                self.request("session/resume", params).await
+            }
+            resumed => resumed,
+        }
+    }
+
     async fn resume_and_open(
         &self,
         session: &str,
     ) -> Result<(Value, OpenSessionResponse), agent_client_protocol::Error> {
-        let resumed = self
-            .request("session/resume", json!({"sessionId": session}))
-            .await?;
+        let resumed = self.resume(json!({"sessionId": session})).await?;
         Ok((resumed, self.snapshot(session).await?))
     }
 
@@ -944,10 +956,7 @@ async fn load_session(
     bridge.open(&session);
     bridge.questions.hold(&session);
     let replayed = bridge
-        .request(
-            "session/resume",
-            json!({"sessionId": session, "replayFrom": {"type": "start"}}),
-        )
+        .resume(json!({"sessionId": session, "replayFrom": {"type": "start"}}))
         .await;
     let resumed = match replayed {
         Err(refused) if i32::from(refused.code) == INVALID_PARAMS => {
@@ -979,6 +988,14 @@ async fn set_config_option(
     }
     let set = bridge.request("session/set_config_option", params).await?;
     read(json!({"configOptions": lower::config_options(&set, bridge.shows())}))
+}
+
+fn is_archived(refused: &agent_client_protocol::Error) -> bool {
+    let reason = refused
+        .data
+        .as_ref()
+        .and_then(|data| data["reason"].as_str());
+    reason == Some(uniji_protocol::RpcError::SESSION_ARCHIVED)
 }
 
 fn is_subagent(row: &Value) -> bool {

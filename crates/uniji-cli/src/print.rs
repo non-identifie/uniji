@@ -39,6 +39,7 @@ use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{
     ListSessionsRequest, ListSessionsResponse, NewSessionRequest, NewSessionResponse,
     OpenSessionRequest, ResumeSessionRequest, SessionId, SessionInfo, SessionState,
+    UnarchiveSessionRequest,
 };
 
 use crate::exit::{ExitKind, Failure, classify};
@@ -116,50 +117,26 @@ pub struct PrintRequest {
 /// the run exits anyway.
 const CANCELLED_TURN_GRACE: Duration = Duration::from_secs(10);
 
-/// Runs one prompt against `instance`'s daemon and streams the agent's reply into
-/// `out`.
-///
-/// Returns once the turn ends. Every failure carries its exit kind
-/// ([`crate::exit`]).
-///
-/// A running daemon must serve `wanted`'s adapters.
-///
-/// # Errors
-///
-/// When no daemon answers, the session cannot be opened, the prompt is refused, or the
-/// turn fails.
-pub async fn run(
-    instance: &uniji_config::Instance,
-    wanted: &daemon::Wanted,
-    request: PrintRequest,
-    out: &mut impl Output,
-) -> Result<()> {
-    run_reporting(instance, wanted, request, out, &mut Seen::default()).await
-}
-
 /// What a run learned of its session, filled as it goes so a failed run still has it.
 #[derive(Debug, Default)]
-pub(crate) struct Seen {
+pub struct Seen {
     pub(crate) session_id: Option<SessionId>,
     pub(crate) stop_reason: Option<String>,
     /// The reply's last newline came from the run, not the agent.
     pub(crate) appended_newline: bool,
 }
 
-/// [`run`], also filling `seen`.
-pub(crate) async fn run_reporting(
-    instance: &uniji_config::Instance,
-    wanted: &daemon::Wanted,
-    request: PrintRequest,
-    out: &mut impl Output,
-    seen: &mut Seen,
-) -> Result<()> {
-    run_reporting_on(connect(instance, wanted), request, out, seen).await
-}
-
-/// [`run_reporting`] over whatever `connection` resolves to, such as an
-/// in-process core's.
-pub(crate) async fn run_reporting_on(
+/// Runs one prompt over what `connection` resolves to, streaming the agent's reply into `out`
+/// and filling `seen`.
+///
+/// Returns once the turn ends. Every failure carries its exit kind
+/// ([`crate::exit`]).
+///
+/// # Errors
+///
+/// When no daemon answers, the session cannot be opened, the prompt is refused, or the
+/// turn fails.
+pub async fn run(
     connection: impl Future<Output = Result<Connection>>,
     request: PrintRequest,
     out: &mut impl Output,
@@ -238,7 +215,7 @@ async fn open_target(
     let mut questions = Questions::default();
     let reading = (&mut lines, &mut questions);
     let row = session_row(&mut writer, reading, every, &session_id).await?;
-    if continuing && row.as_ref().is_some_and(has_turn_in_flight) {
+    if continuing && row.as_ref().is_some_and(|row| row.status().has_turn()) {
         return Err(Failure::error(
             ExitKind::SessionBusy,
             format!("session {session_id} has a turn in flight"),
@@ -247,17 +224,19 @@ async fn open_target(
     Ok((writer, lines, session_id, row, questions))
 }
 
-pub(crate) async fn connect(
+/// Connects to `instance`'s daemon, starting one when nothing listens. A running daemon must
+/// serve `wanted`'s adapters.
+///
+/// # Errors
+///
+/// When no daemon answers.
+pub async fn connect(
     instance: &uniji_config::Instance,
     wanted: &daemon::Wanted,
 ) -> Result<Connection> {
     daemon::connect_or_spawn(instance, wanted)
         .await
         .map_err(|error| classify(ExitKind::NoDaemon, error))
-}
-
-fn has_turn_in_flight(row: &SessionInfo) -> bool {
-    row.status().has_turn()
 }
 
 /// Read after the resume, so the session's pending questions may arrive first: each is held for
@@ -398,16 +377,39 @@ pub(crate) async fn attach_session(
         }
         _ => bail!("the daemon answered `session/open` with an unknown payload"),
     };
-    let (id, _) = writer
-        .send(ClientRequest::Resume(ResumeSessionRequest::of(
-            session_id.clone(),
-        )))
-        .await?;
-    match await_response(lines, &id).await? {
+    match resume_to_prompt(writer, lines, &session_id).await? {
         ResponsePayload::Result(_) => Ok(session_id),
         ResponsePayload::Error(error) => Err(refusal(&error, "could not resume that session")),
         _ => bail!("the daemon answered `session/resume` with an unknown payload"),
     }
+}
+
+/// Resumes a session about to be prompted, taking it out of the archive first where the server
+/// refuses the resume for that.
+pub(crate) async fn resume_to_prompt(
+    writer: &mut DaemonWriter,
+    lines: &mut Reader,
+    session_id: &str,
+) -> Result<ResponsePayload> {
+    let resume = || ClientRequest::Resume(ResumeSessionRequest::of(session_id));
+    let (id, _) = writer.send(resume()).await?;
+    let resumed = await_response(lines, &id).await?;
+    if !is_archived(&resumed) {
+        return Ok(resumed);
+    }
+    let unarchive = UnarchiveSessionRequest::new(session_id.to_string());
+    let (id, _) = writer.send(ClientRequest::Unarchive(unarchive)).await?;
+    let unarchived = await_response(lines, &id).await?;
+    if matches!(unarchived, ResponsePayload::Error(_)) {
+        return Ok(unarchived);
+    }
+    let (id, _) = writer.send(resume()).await?;
+    await_response(lines, &id).await
+}
+
+pub(crate) fn is_archived(answer: &ResponsePayload) -> bool {
+    matches!(answer, ResponsePayload::Error(error)
+        if error.reason() == Some(RpcError::SESSION_ARCHIVED))
 }
 
 /// Reads only the id, so an entry the transcript holds that this build cannot
@@ -1221,102 +1223,57 @@ mod tests {
         assert_eq!(printed, format!("{CLIPBOARD_WRITE}\n"));
     }
 
-    #[tokio::test]
-    async fn a_turn_ending_is_the_only_success_outcome() {
-        let mut sink = Vec::new();
-        let mut printer = TurnPrinter::new("s1".to_string(), &mut sink, Permissions::Fail);
-
-        let outcome = printer
-            .absorb(Event::StateUpdate(StateUpdateNotification::turn_ended(
-                "s1".to_string(),
-                "end_turn".to_string(),
-                None,
-            )))
-            .await
-            .expect("absorbs");
-        assert!(matches!(outcome, Absorbed::Done(Outcome::Ended)));
+    fn turn_ended(session: &str, stop_reason: &str, error: Option<RpcError>) -> Event {
+        Event::StateUpdate(StateUpdateNotification::turn_ended(
+            session.to_string(),
+            stop_reason.to_string(),
+            error,
+        ))
     }
 
-    /// ...but not every turn ending is one. A turn the adapter's death closed
-    /// carries a reply that never arrived, and a run that reported it as a
-    /// clean finish would exit 0 on a truncated answer.
+    /// A failure reported as a clean finish would exit 0 on a truncated answer, and
+    /// another session's turn must not end ours.
     #[tokio::test]
-    async fn a_turn_closed_by_the_adapter_dying_fails_the_run() {
-        let mut sink = Vec::new();
-        let mut printer = TurnPrinter::new("s1".to_string(), &mut sink, Permissions::Fail);
-
-        let outcome = printer
-            .absorb(Event::StateUpdate(StateUpdateNotification::turn_ended(
-                "s1".to_string(),
-                STOP_ERROR.to_string(),
-                Some(RpcError::agent_unavailable("adapter exited")),
-            )))
-            .await
-            .expect("absorbs");
-        assert!(matches!(outcome, Absorbed::Done(Outcome::AdapterExited)));
-    }
-
-    /// ...and another session ending its turn must not end ours.
-    #[tokio::test]
-    async fn another_sessions_turn_ending_is_ignored() {
-        let mut sink = Vec::new();
-        let mut printer = TurnPrinter::new("s1".to_string(), &mut sink, Permissions::Fail);
-
-        let outcome = printer
-            .absorb(Event::StateUpdate(StateUpdateNotification::turn_ended(
-                "s2".to_string(),
-                "end_turn".to_string(),
-                None,
-            )))
-            .await
-            .expect("absorbs");
-        assert_eq!(outcome, Absorbed::Continue);
-    }
-
-    /// An agent's generic message keeps the reason it put in `data`.
-    #[tokio::test]
-    async fn a_failed_turn_reports_the_agents_error_detail() {
-        let mut sink = Vec::new();
-        let mut printer = TurnPrinter::new("s1".to_string(), &mut sink, Permissions::Fail);
-
-        let outcome = printer
-            .absorb(Event::StateUpdate(StateUpdateNotification::turn_ended(
-                "s1".to_string(),
-                STOP_ERROR.to_string(),
-                Some(
-                    RpcError::internal_error("Internal error")
-                        .with_data("the credential expired".into()),
+    async fn only_this_sessions_clean_end_is_a_success() {
+        let failed = |message: &str| Absorbed::Done(Outcome::Failed(message.to_string()));
+        for (why, event, expected) in [
+            (
+                "our clean end",
+                turn_ended("s1", "end_turn", None),
+                Absorbed::Done(Outcome::Ended),
+            ),
+            (
+                "an error keeps the reason the agent put in `data`",
+                turn_ended(
+                    "s1",
+                    STOP_ERROR,
+                    Some(
+                        RpcError::internal_error("Internal error")
+                            .with_data("the credential expired".into()),
+                    ),
                 ),
-            )))
-            .await
-            .expect("absorbs");
-        assert_eq!(
-            outcome,
-            Absorbed::Done(Outcome::Failed(
-                "Internal error: the credential expired".to_string()
-            ))
-        );
-    }
-
-    #[tokio::test]
-    async fn a_failed_turn_and_a_dead_adapter_both_fail_the_run() {
-        for event in [
-            Event::StateUpdate(StateUpdateNotification::turn_ended(
-                "s1".to_string(),
-                STOP_ERROR.to_string(),
-                Some(RpcError::new(-32603, "turn failed")),
-            )),
-            lost("s1"),
+                failed("Internal error: the credential expired"),
+            ),
+            (
+                "an error without data",
+                turn_ended("s1", STOP_ERROR, Some(RpcError::new(-32603, "turn failed"))),
+                failed("turn failed"),
+            ),
+            (
+                "another session's clean end",
+                turn_ended("s2", "end_turn", None),
+                Absorbed::Continue,
+            ),
+            (
+                "another session's failure",
+                turn_ended("s2", STOP_ERROR, Some(RpcError::new(-32603, "not ours"))),
+                Absorbed::Continue,
+            ),
         ] {
-            let mut sink = Vec::new();
-            let mut printer = TurnPrinter::new("s1".to_string(), &mut sink, Permissions::Fail);
-            let outcome = printer.absorb(event).await.expect("absorbs");
-            assert!(
-                matches!(
-                    outcome,
-                    Absorbed::Done(Outcome::Failed(_) | Outcome::AdapterExited)
-                ),
-                "a failure must not be reported as a completed turn"
+            assert_eq!(
+                absorbed(Permissions::Fail, "s1", event).await,
+                expected,
+                "{why}"
             );
         }
     }
@@ -1324,17 +1281,17 @@ mod tests {
     #[tokio::test]
     async fn an_adapter_exit_reads_the_same_whichever_frame_arrives_first() {
         let exited = || lost("s1");
-        let turn_ended = || {
-            Event::StateUpdate(StateUpdateNotification::turn_ended(
-                "s1".to_string(),
-                STOP_ERROR.to_string(),
+        let ended = || {
+            turn_ended(
+                "s1",
+                STOP_ERROR,
                 Some(RpcError::agent_unavailable(
                     "the agent went away before the prompt reached it",
                 )),
-            ))
+            )
         };
         let expected = Absorbed::Done(Outcome::AdapterExited);
-        for (first, second) in [(exited(), turn_ended()), (turn_ended(), exited())] {
+        for (first, second) in [(exited(), ended()), (ended(), exited())] {
             let mut sink = Vec::new();
             let mut printer = TurnPrinter::new("s1".to_string(), &mut sink, Permissions::Fail);
             assert_eq!(printer.absorb(first).await.expect("absorbs"), expected);
@@ -1506,22 +1463,5 @@ mod tests {
             absorbed(Permissions::Fail, "s1", elicited("s2")).await,
             Absorbed::Continue
         );
-    }
-
-    /// ...but somebody else's failed turn does not.
-    #[tokio::test]
-    async fn another_sessions_failed_turn_is_ignored() {
-        let mut sink = Vec::new();
-        let mut printer = TurnPrinter::new("s1".to_string(), &mut sink, Permissions::Fail);
-
-        let outcome = printer
-            .absorb(Event::StateUpdate(StateUpdateNotification::turn_ended(
-                "s2".to_string(),
-                STOP_ERROR.to_string(),
-                Some(RpcError::new(-32603, "not ours")),
-            )))
-            .await
-            .expect("absorbs");
-        assert_eq!(outcome, Absorbed::Continue);
     }
 }

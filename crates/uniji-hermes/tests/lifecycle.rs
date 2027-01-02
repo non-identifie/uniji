@@ -231,7 +231,7 @@ async fn a_session_unarchived_while_hermes_is_asked_about_it_stays_listed() {
 }
 
 #[tokio::test]
-async fn a_held_session_archived_by_another_client_is_unarchived_by_a_resume() {
+async fn a_resume_of_a_held_session_another_client_archived_is_refused_as_archived() {
     let (fake, hub) = connected().await;
     listed(&hub).await;
     opened(&hub).await;
@@ -243,13 +243,14 @@ async fn a_held_session_archived_by_another_client_is_unarchived_by_a_resume() {
         changed_row(event, &session()).filter(|row| row.uniji.archived_at.is_some())
     })
     .await;
-    fake.answer_next("session.archive", Ok(json!({"archived": false})));
 
-    hub.resume(ResumeSessionRequest::of(session()))
+    let refused = hub
+        .resume(ResumeSessionRequest::of(session()))
         .await
-        .expect("resumes");
+        .expect_err("refused");
 
-    assert_eq!(sent(&fake, "session.archive")[0]["archived"], false);
+    assert_eq!(refused.reason(), Some("sessionArchived"));
+    assert_eq!(sent(&fake, "session.archive"), Vec::<Value>::new());
 }
 
 #[tokio::test]
@@ -725,4 +726,51 @@ async fn a_title_hermes_announces_for_a_new_session_survives_the_next_list() {
         .find(|row| row.id == DRAFT)
         .expect("listed");
     assert_eq!(row.title, "Named upstream");
+}
+
+fn titled_in_work(title: &str) -> NewSessionRequest {
+    uniji_protocol::daemon::titled(
+        NewSessionRequest {
+            cwd: Some("/tmp/work".into()),
+            ..NewSessionRequest::default()
+        },
+        Some(title.to_string()),
+    )
+}
+
+async fn draft_title(hub: &Hub) -> String {
+    let rows = listed(hub).await;
+    let row = rows.into_iter().find(|row| row.id == DRAFT);
+    row.expect("the new session is listed").title
+}
+
+#[tokio::test]
+async fn a_title_given_at_the_start_is_the_sessions() {
+    let (fake, hub) = connected().await;
+    let cut = "é".repeat(100);
+    fake.answer_next("session.create", Ok(created("/tmp/work")));
+    fake.answer_next("session.title", Ok(json!({"pending": false, "title": cut})));
+
+    hub.new_session(titled_in_work(&"é".repeat(201)))
+        .await
+        .expect("created");
+
+    assert_eq!(
+        sent(&fake, "session.title"),
+        [json!({"session_id": DRAFT_RUNTIME, "title": cut})]
+    );
+    assert_eq!(draft_title(&hub).await, cut);
+}
+
+#[tokio::test]
+async fn a_title_hermes_refuses_at_the_start_leaves_the_session_started() {
+    let (fake, hub) = connected().await;
+    fake.answer_next("session.create", Ok(created("/tmp/work")));
+    fake.answer_next("session.title", Err((4022, "title already in use")));
+
+    hub.new_session(titled_in_work("Taken"))
+        .await
+        .expect("created");
+
+    assert_eq!(draft_title(&hub).await, "");
 }

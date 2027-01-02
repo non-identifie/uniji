@@ -17,6 +17,7 @@ use uniji_protocol::prompt::{PromptRequest, PromptRequestExt};
 use uniji_protocol::session::{
     ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, ListSessionsRequest,
     ListSessionsResponse, OpenSessionRequest, ResumeSessionRequest, SessionArchiveFilter,
+    UnarchiveSessionRequest,
 };
 use uniji_server::backend::Emitted;
 use uniji_server::snapshot::SnapshotHold;
@@ -246,12 +247,29 @@ async fn a_session_closed_after_opening_is_attached_again_before_its_next_prompt
 }
 
 #[tokio::test]
-async fn resuming_a_closed_session_returns_it_to_the_active_list_without_starting_it() {
+async fn resuming_an_archived_session_is_refused_and_leaves_it_archived() {
     let (hydra, hub) = connected("cold").await;
 
-    hub.resume(params::<ResumeSessionRequest>(SESSION))
+    let refused = hub
+        .resume(params::<ResumeSessionRequest>(SESSION))
         .await
-        .expect("resumes");
+        .expect_err("refused");
+
+    assert_eq!(refused.reason(), Some("sessionArchived"));
+    assert_eq!(
+        listed(&hub, SessionArchiveFilter::Only).await,
+        vec![SESSION]
+    );
+    assert!(readonly(&hydra.attaches()[0]), "no agent is started");
+}
+
+#[tokio::test]
+async fn unarchiving_a_closed_session_returns_it_to_the_active_list_without_starting_it() {
+    let (hydra, hub) = connected("cold").await;
+
+    hub.unarchive(params::<UnarchiveSessionRequest>(SESSION))
+        .await
+        .expect("unarchives");
 
     assert_eq!(
         listed(&hub, SessionArchiveFilter::Exclude).await,

@@ -22,6 +22,7 @@ use uniji_protocol::entry::{EntryBody, v2};
 use uniji_protocol::event::Event;
 use uniji_protocol::prompt::SessionNoticeNotification;
 use uniji_protocol::session::SessionId;
+use uniji_server::sync::locked;
 
 use crate::agent_plugins::{AgentPlugins, Found, Problem};
 use crate::declared_setup::DeclaredSetup;
@@ -228,13 +229,15 @@ impl Hooks {
         Self { plugins, ..self }
     }
 
+    /// Where the plugins are read.
+    pub(crate) fn agent_plugins(&self) -> &AgentPlugins {
+        &self.plugins
+    }
+
     /// The plugins there now, logging what is newly wrong with them.
     fn installed(&self) -> Found {
         let found = self.plugins.read();
-        let mut known = self
-            .plugin_problems
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut known = locked(&self.plugin_problems);
         if *known != found.problems {
             for problem in found.problems.iter().filter(|one| !known.contains(one)) {
                 tracing::warn!(plugin = problem.of, "agent plugin: {}", problem.detail);
@@ -332,12 +335,7 @@ impl Hooks {
         let session_id = &ask.envelope.session_id;
         let failed = |step: &Step<'_>, failure: &Failure| {
             let spelled = step.spelling();
-            tracing::warn!(
-                %event,
-                hook = spelled,
-                session = session_id,
-                "a hook {failure}"
-            );
+            step.warn(Some(session_id), failure);
             if step.hook.failure() != OnFailure::Deny {
                 let failed = Failed {
                     event,
@@ -547,12 +545,7 @@ impl Hooks {
             }),
             Ok(None) => {}
             Err(failure) => {
-                tracing::warn!(
-                    event = %step.hook.event,
-                    hook = step.spelling(),
-                    session = turn.envelope.session_id,
-                    "a hook {failure}"
-                );
+                step.warn(Some(&turn.envelope.session_id), &failure);
                 if step.hook.failure() == OnFailure::Deny {
                     said.holder.get_or_insert(said.failures.len());
                 }
@@ -651,11 +644,7 @@ impl Hooks {
         failed: usize,
         holding: bool,
     ) {
-        let unseen = self
-            .failed_in
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert((session_id.clone(), first.event));
+        let unseen = locked(&self.failed_in).insert((session_id.clone(), first.event));
         if !unseen && !holding {
             return;
         }

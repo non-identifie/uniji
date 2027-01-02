@@ -4,14 +4,14 @@ use std::fmt::Write as _;
 
 use uniji_protocol::elicitation::{
     ElicitationPropertySchema, ElicitationRequestedNotification, ElicitationSchema, RaisedMode,
-    free_text_for, in_order,
+    choices, format_words, free_text_for, in_order, title_and_description,
 };
 use uniji_protocol::entry::{EntryBody, TranscriptEntry, v2};
 use uniji_protocol::permission::PermissionRequestedNotification;
 use uniji_protocol::session::OpenSessionResponse;
 use uniji_server::elicitation::is_secret;
 
-use super::form::{SECRET, choices, shape_of};
+use super::form::SECRET;
 use crate::terminal::neutralize;
 
 const NAMES_NOTHING: &str = "The agent asks to go on, and names nothing";
@@ -202,15 +202,7 @@ fn field(
     key: &str,
     property: &ElicitationPropertySchema,
 ) {
-    let (title, description) = match property {
-        ElicitationPropertySchema::String(p) => (&p.title, &p.description),
-        ElicitationPropertySchema::Number(p) => (&p.title, &p.description),
-        ElicitationPropertySchema::Integer(p) => (&p.title, &p.description),
-        ElicitationPropertySchema::Boolean(p) => (&p.title, &p.description),
-        ElicitationPropertySchema::Array(p) => (&p.title, &p.description),
-        _ => (&None, &None),
-    };
-    let mut takes = if is_secret(property) {
+    let mut takes = if is_secret(schema, key) {
         vec![SECRET.to_string()]
     } else {
         takes(property)
@@ -227,9 +219,10 @@ fn field(
         1,
         &format!("--field {}=  {}", shell_words::quote(key), takes.join(", ")),
     );
+    let (title, description) = title_and_description(property);
     let asks: Vec<&str> = [title, description]
         .into_iter()
-        .filter_map(Option::as_deref)
+        .flatten()
         .filter(|said| !said.trim().is_empty())
         .collect();
     if !asks.is_empty() {
@@ -251,12 +244,12 @@ fn takes(property: &ElicitationPropertySchema) -> Vec<String> {
     let mut takes = Vec::new();
     match property {
         ElicitationPropertySchema::String(string) => {
-            let format = string.format.as_ref().and_then(shape_of);
+            let format = string.format.as_ref().and_then(format_words);
             if string.one_of.is_some() || string.enum_values.is_some() {
                 takes.push("one of the values below".to_string());
-                takes.extend(format.map(|shape| shape.named.to_string()));
+                takes.extend(format.map(str::to_string));
             } else {
-                takes.push(format.map_or("text", |shape| shape.named).to_string());
+                takes.push(format.unwrap_or("text").to_string());
             }
             bounds(
                 &mut takes,
@@ -382,5 +375,30 @@ mod tests {
         let mut printed = String::new();
         field(&mut printed, &schema, "token", &schema.properties["token"]);
         assert_eq!(printed, format!("  --field token=  {SECRET}\n"));
+    }
+
+    #[test]
+    fn the_typed_answer_of_a_secret_choice_says_where_to_answer_it() {
+        let schema: ElicitationSchema = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "key": {"type": "string", "enum": ["none"],
+                    "_meta": {"codex": {"isSecret": true}}},
+                "key_note": {"type": "string",
+                    "_meta": {"sh.uniji/property": {"freeTextFor": "key"}}},
+            },
+        }))
+        .expect("a form");
+        let mut printed = String::new();
+        field(
+            &mut printed,
+            &schema,
+            "key_note",
+            &schema.properties["key_note"],
+        );
+        assert_eq!(
+            printed,
+            format!("  --field key_note=  {SECRET}, your own answer to key\n")
+        );
     }
 }

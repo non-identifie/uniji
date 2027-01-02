@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
-use uniji_protocol::entry::{EntryBody, v2};
+use uniji_protocol::entry::{EntryBody, MediaMeta, v2};
+use uniji_protocol::meta::{self, key};
 use uniji_protocol::prompt::media_uri;
 use uniji_protocol::{RpcError, TooLarge, TooLargeOf, error_code};
 use uniji_server::file_links::sniff::media_type_of;
@@ -104,12 +105,11 @@ async fn readable(state: &SharedState, path: &Path) -> Result<Readable, RpcError
             "{shown} is not a regular file"
         )));
     }
-    let canonical = state.roots.file(path).await.map_err(|_| {
+    let canonical = state.roots.attachable(path).await.map_err(|_| {
         let roots: Vec<String> = state
             .roots
-            .as_slice()
-            .iter()
-            .map(|root| root.display().to_string())
+            .attachable_dirs()
+            .map(|dir| dir.display().to_string())
             .collect();
         RpcError::invalid_params(format!(
             "{shown} is outside the directories this daemon reads ({}); move or copy it into one",
@@ -194,7 +194,14 @@ async fn stored_link(
         .keep(bytes, &mime_type)
         .await
         .map_err(|error| RpcError::internal_error(error.to_string()))?;
+    let mut meta = None;
+    let media = MediaMeta {
+        path: Some(path.to_path_buf()),
+        ..MediaMeta::default()
+    };
+    meta::put(&mut meta, key::MEDIA, &media);
     Ok(v2::ResourceLink::new(name_of(path), media_uri(&id))
         .mime_type(mime_type)
-        .size(u64::try_from(bytes.len()).unwrap_or(u64::MAX)))
+        .size(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+        .meta(meta))
 }

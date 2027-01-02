@@ -19,8 +19,7 @@ fn counting_state() -> (Arc<SharedState>, Arc<AtomicUsize>) {
 
 async fn refused_on_both_sides(params: Value) {
     let (state, spawns) = counting_state();
-    let mut promoted = None;
-    initialize(&mut promoted, &state).await;
+    let mut wire = Wire::open(&state).await;
 
     let through_the_seam = handle_request(
         ClientRequest::NewSession(serde_json::from_value(params.clone()).expect("decodes")),
@@ -28,10 +27,10 @@ async fn refused_on_both_sides(params: Value) {
     )
     .await
     .expect_err("the seam refuses it");
-    let through_a_connection =
-        support::dispatch(method::NEW_SESSION, params, &mut promoted, &state)
-            .await
-            .expect_err("a connection refuses it");
+    let through_a_connection = wire
+        .call(method::NEW_SESSION, params)
+        .await
+        .expect_err("a connection refuses it");
 
     assert_eq!(through_the_seam, through_a_connection);
     assert_eq!(

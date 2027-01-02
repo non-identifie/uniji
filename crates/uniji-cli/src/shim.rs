@@ -137,6 +137,10 @@ pub(crate) fn report(
 ) -> Result<()> {
     for file in written {
         let (agent, path) = (agent.name(), file.path.display());
+        if let Some(why) = &file.left {
+            writeln!(out, "{agent}: {path} may still hold {}: {why}", file.entry)?;
+            continue;
+        }
         match (installed, file.changed) {
             (true, true) => writeln!(out, "{agent}: wrote {path}: {}", file.entry)?,
             (true, false) => writeln!(out, "{agent}: {path} already has {}", file.entry)?,

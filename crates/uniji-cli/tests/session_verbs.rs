@@ -1,22 +1,21 @@
 //! `uniji session` verbs end to end, each against a daemon of in-process stub agents.
 
-use crate::common::{self, TestDaemon};
+use crate::common::{self, TestDaemon, inside, listed, repository, row_of, stub};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use uniji_cli::exit::code_of;
 use uniji_cli::session::{self, Filters, StartRequest, Until, Which};
-use uniji_daemon::proxy::TraceLog;
 use uniji_daemon::state::TurnControl;
 use uniji_daemon::testing::{
     Altered, CancelLog, ConfigOptionsStub, ForkLog, Gate, LifecycleLog, PermissionLog, PromptLog,
     SteerAnswer, SteerLog, UNPROMPTED_CHUNK, Wake, asking_stub_runner, cancellable_stub_runner,
     config_options_stub_runner, cut_reader_packages, fixture_git, forking_stub_runner,
-    lifecycle_stub_runner, prompt_stub_runner, relay_daemons_altered, session_options_stub_runner,
-    steering_stub_runner, stoppable_runner, stub_runner, waking_stub_runner, writing_main,
+    lifecycle_stub_runner, prompt_stub_runner, relay_daemons, relay_daemons_altered,
+    session_options_stub_runner, steering_stub_runner, stoppable_runner, waking_stub_runner,
+    writing_main,
 };
 use uniji_protocol::daemon::OptionChanges;
 use uniji_protocol::entry::{self, EntryBody};
@@ -24,24 +23,8 @@ use uniji_protocol::session::{SessionInfo, SettingValue};
 
 const SOON: Duration = Duration::from_secs(5);
 
-fn plain(gate: Option<Gate>) -> uniji_daemon::adapter::AdapterRunner {
-    stub_runner("stub", gate, TraceLog::new(), Arc::new(AtomicUsize::new(0)))
-}
-
 fn outside(_: &str) -> Option<String> {
     None
-}
-
-/// The environment the daemon gives an agent hosting `row`.
-fn inside(row: &SessionInfo) -> impl Fn(&str) -> Option<String> + Sync + use<> {
-    let adapter = row.uniji.adapter.clone();
-    let agent = row.uniji.agent_session_id.clone();
-    move |name| match name {
-        "UNIJI_ADAPTER" => Some(adapter.clone()),
-        "UNIJI_GENERATION" => Some("1".to_string()),
-        "CLAUDE_CODE_SESSION_ID" => agent.clone(),
-        _ => None,
-    }
 }
 
 async fn start_with(daemon: &TestDaemon, request: StartRequest) -> serde_json::Value {
@@ -72,28 +55,28 @@ async fn start_in(daemon: &TestDaemon, cwd: &Path, prompt: Option<&str>) -> Stri
     started["sessionId"].as_str().expect("an id").to_string()
 }
 
-async fn row_of(daemon: &TestDaemon, id: &str) -> SessionInfo {
-    let mut out = Vec::new();
-    session::show(
-        &daemon.instance.socket(),
-        &Which::Id(id.to_string()),
+async fn refused_start(daemon: &TestDaemon, request: StartRequest) -> String {
+    let error = session::start(
+        &daemon.instance,
+        &daemon.wanted,
+        request,
         &outside,
-        true,
-        &mut out,
+        false,
+        &mut Vec::new(),
     )
     .await
-    .expect("shown");
-    serde_json::from_slice(&out).expect("the wire's row")
+    .expect_err("the start is refused");
+    format!("{error:#}")
 }
 
-async fn listed(daemon: &TestDaemon, filters: &Filters) -> Vec<String> {
-    let mut out = Vec::new();
-    session::list(&daemon.instance.socket(), filters, true, &mut out)
-        .await
-        .expect("listed");
-    let printed: serde_json::Value = serde_json::from_slice(&out).expect("json");
-    let rows: Vec<SessionInfo> = serde_json::from_value(printed["sessions"].clone()).expect("rows");
-    rows.into_iter().map(|row| row.id).collect()
+async fn until(what: &str, met: impl Fn() -> bool) {
+    tokio::time::timeout(SOON, async {
+        while !met() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect(what);
 }
 
 async fn running(daemon: &TestDaemon, id: &str) -> bool {
@@ -155,7 +138,7 @@ async fn transcript(daemon: &TestDaemon, id: &str) -> Vec<entry::TranscriptEntry
 async fn start_runs_on_the_agent_in_the_directory_with_its_title_and_first_prompt() {
     let prompts = PromptLog::new();
     let daemon = common::start_daemon_with(vec![
-        ("default".to_string(), plain(None)),
+        ("default".to_string(), stub("stub", None)),
         (
             "other".to_string(),
             prompt_stub_runner("other", None, prompts.clone()),
@@ -183,13 +166,10 @@ async fn start_runs_on_the_agent_in_the_directory_with_its_title_and_first_promp
     assert_eq!(row.title, "Worker");
     assert_eq!(row.cwd.as_deref(), Some(dir.path()));
     assert!(uniji_protocol::daemon::is_scripted(&row));
-    tokio::time::timeout(SOON, async {
-        while prompts.prompts().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    until("the first prompt reaches the agent", || {
+        !prompts.prompts().is_empty()
     })
-    .await
-    .expect("the first prompt reaches the agent");
+    .await;
 }
 
 #[tokio::test]
@@ -231,8 +211,54 @@ async fn start_inside_a_session_lists_under_it_and_names_it_on_the_first_prompt(
 }
 
 #[tokio::test]
+async fn start_inside_a_session_on_a_relayed_daemon_names_it_in_the_first_prompts_text() {
+    let prompts = PromptLog::new();
+    let remote = common::start_daemon_with(vec![(
+        "worker".to_string(),
+        prompt_stub_runner("w", None, prompts.clone()),
+    )])
+    .await;
+    let daemon = common::start_daemon(stub("stub", None)).await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    relay_daemons(
+        &daemon.state,
+        &[("remote", None, Arc::clone(&remote.state))],
+        &dir.path().join("tokens.json"),
+    );
+    let caller = start_in(&daemon, dir.path(), None).await;
+    let caller_row = row_of(&daemon, &caller).await;
+
+    let mut out = Vec::new();
+    session::start(
+        &daemon.instance,
+        &daemon.wanted,
+        StartRequest {
+            agent: Some("remote/worker".to_string()),
+            cwd: dir.path().to_path_buf(),
+            prompt: Some("go".to_string()),
+            ..StartRequest::default()
+        },
+        &inside(&caller_row),
+        true,
+        &mut out,
+    )
+    .await
+    .expect("the session starts");
+
+    let started: serde_json::Value = serde_json::from_slice(&out).expect("json");
+    let id = started["sessionId"].as_str().expect("an id");
+    assert_eq!(row_of(&remote, id).await.uniji.parent, None);
+    until("the first prompt reaches the agent", || {
+        !prompts.prompts().is_empty()
+    })
+    .await;
+    let said = format!("{:?}", prompts.prompts());
+    assert!(said.contains(&caller) && said.contains("go"), "{said}");
+}
+
+#[tokio::test]
 async fn start_reads_a_relative_cwd_against_the_current_directory() {
-    let daemon = common::start_daemon(plain(None)).await;
+    let daemon = common::start_daemon(stub("stub", None)).await;
     let dir = tempfile::tempdir().expect("temp dir");
     std::fs::create_dir(dir.path().join("repo")).expect("repo dir");
     let context = uniji_cli::SessionContext {
@@ -286,7 +312,7 @@ async fn a_session_verb_run_as_a_call_refuses_config_it_would_not_read() {
 
 #[tokio::test]
 async fn start_takes_the_running_daemon_whatever_agents_this_command_would_declare() {
-    let daemon = common::start_daemon(plain(None)).await;
+    let daemon = common::start_daemon(stub("stub", None)).await;
     let dir = tempfile::tempdir().expect("temp dir");
     let mut elsewhere = daemon.wanted.clone();
     elsewhere.adapters[0].command = "another-command".to_string();
@@ -310,7 +336,7 @@ async fn start_takes_the_running_daemon_whatever_agents_this_command_would_decla
 
 #[tokio::test]
 async fn an_unattended_start_reads_unattended_on_its_row() {
-    let daemon = common::start_daemon(plain(None)).await;
+    let daemon = common::start_daemon(stub("stub", None)).await;
     let dir = tempfile::tempdir().expect("temp dir");
     let unattended = start_with(
         &daemon,
@@ -330,17 +356,11 @@ async fn an_unattended_start_reads_unattended_on_its_row() {
 
 #[tokio::test]
 async fn start_with_a_worktree_prints_the_worktrees_directory() {
-    let daemon = common::start_daemon_keeping(vec![("default".to_string(), plain(None))]).await;
+    let daemon =
+        common::start_daemon_keeping(vec![("default".to_string(), stub("stub", None))]).await;
     let tmp = tempfile::tempdir().expect("temp dir");
     let repo = tmp.path().join("project");
-    std::fs::create_dir(&repo).expect("repo dir");
-    for args in [
-        &["init", "-q", "-b", "main"][..],
-        &["commit", "-q", "--allow-empty", "-m", "first"][..],
-    ] {
-        let ran = fixture_git(&repo).args(args).output().expect("git runs");
-        assert!(ran.status.success(), "{ran:?}");
-    }
+    repository(&repo);
 
     let started = start_with(
         &daemon,
@@ -366,18 +386,10 @@ async fn a_refused_start_in_a_worktree_removes_the_worktree_and_its_branch() {
     .await;
     let tmp = tempfile::tempdir().expect("temp dir");
     let repo = tmp.path().join("project");
-    std::fs::create_dir(&repo).expect("repo dir");
-    for args in [
-        &["init", "-q", "-b", "main"][..],
-        &["commit", "-q", "--allow-empty", "-m", "first"][..],
-    ] {
-        let ran = fixture_git(&repo).args(args).output().expect("git runs");
-        assert!(ran.status.success(), "{ran:?}");
-    }
+    repository(&repo);
 
-    let error = session::start(
-        &daemon.instance,
-        &daemon.wanted,
+    let error = refused_start(
+        &daemon,
         StartRequest {
             cwd: repo.clone(),
             worktree: true,
@@ -385,17 +397,10 @@ async fn a_refused_start_in_a_worktree_removes_the_worktree_and_its_branch() {
             prompt: Some("hello".to_string()),
             ..StartRequest::default()
         },
-        &outside,
-        false,
-        &mut Vec::new(),
     )
-    .await
-    .expect_err("a model the agent does not offer is refused");
+    .await;
 
-    assert!(
-        format!("{error:#}").contains("with its worktree"),
-        "{error:#}"
-    );
+    assert!(error.contains("with its worktree"), "{error}");
     let listed = fixture_git(&repo)
         .args(["worktree", "list", "--porcelain"])
         .output()
@@ -455,21 +460,16 @@ async fn start_sets_the_model_the_effort_and_the_mode() {
         Some(SettingValue::Label("Read-only".to_string()))
     );
 
-    let error = session::start(
-        &daemon.instance,
-        &daemon.wanted,
+    let error = refused_start(
+        &daemon,
         StartRequest {
             cwd: dir.path().to_path_buf(),
             model: Some("enormous".to_string()),
             ..StartRequest::default()
         },
-        &outside,
-        false,
-        &mut Vec::new(),
     )
-    .await
-    .expect_err("a model the agent does not offer is refused");
-    assert!(format!("{error:#}").contains("standard"), "{error:#}");
+    .await;
+    assert!(error.contains("standard"), "{error}");
     assert_eq!(daemon.state.sessions.lock().await.len(), 1);
 }
 
@@ -478,23 +478,18 @@ async fn start_refuses_a_mode_the_agent_does_not_offer_and_starts_nothing() {
     let daemon = common::start_daemon(mode_declaring_stub()).await;
     let dir = tempfile::tempdir().expect("temp dir");
 
-    let error = session::start(
-        &daemon.instance,
-        &daemon.wanted,
+    let error = refused_start(
+        &daemon,
         StartRequest {
             cwd: dir.path().to_path_buf(),
             mode: Some("read-olny".to_string()),
             prompt: Some("hello".to_string()),
             ..StartRequest::default()
         },
-        &outside,
-        false,
-        &mut Vec::new(),
     )
-    .await
-    .expect_err("a mode the agent does not offer is refused");
+    .await;
 
-    assert!(format!("{error:#}").contains("read-only"), "{error:#}");
+    assert!(error.contains("read-only"), "{error}");
     assert!(daemon.state.sessions.lock().await.is_empty());
 }
 
@@ -503,49 +498,39 @@ async fn start_with_no_preview_deletes_the_session_a_refused_model_made() {
     let daemon = common::start_daemon(config_options_stub_runner("conf")).await;
     let dir = tempfile::tempdir().expect("temp dir");
 
-    let error = session::start(
-        &daemon.instance,
-        &daemon.wanted,
+    let error = refused_start(
+        &daemon,
         StartRequest {
             cwd: dir.path().to_path_buf(),
             model: Some("enormous".to_string()),
             prompt: Some("hello".to_string()),
             ..StartRequest::default()
         },
-        &outside,
-        false,
-        &mut Vec::new(),
     )
-    .await
-    .expect_err("a model the agent does not offer is refused");
+    .await;
 
-    assert!(format!("{error:#}").contains("standard"), "{error:#}");
-    assert!(format!("{error:#}").contains("was deleted"), "{error:#}");
+    assert!(error.contains("standard"), "{error}");
+    assert!(error.contains("was deleted"), "{error}");
     assert!(daemon.state.sessions.lock().await.is_empty());
 }
 
 #[tokio::test]
 async fn start_refuses_an_empty_title_before_making_the_session() {
-    let daemon = common::start_daemon(plain(None)).await;
+    let daemon = common::start_daemon(stub("stub", None)).await;
     let dir = tempfile::tempdir().expect("temp dir");
 
-    let error = session::start(
-        &daemon.instance,
-        &daemon.wanted,
+    let error = refused_start(
+        &daemon,
         StartRequest {
             cwd: dir.path().to_path_buf(),
             title: Some("  ".to_string()),
             prompt: Some("hello".to_string()),
             ..StartRequest::default()
         },
-        &outside,
-        false,
-        &mut Vec::new(),
     )
-    .await
-    .expect_err("an empty title is refused");
+    .await;
 
-    assert!(format!("{error:#}").contains("title"), "{error:#}");
+    assert!(error.contains("title"), "{error}");
     assert!(daemon.state.sessions.lock().await.is_empty());
 }
 
@@ -555,23 +540,18 @@ async fn start_refuses_a_model_the_preview_lacks_and_creates_nothing() {
     let daemon = common::start_daemon(session_options_stub_runner("conf", config)).await;
     let dir = tempfile::tempdir().expect("temp dir");
 
-    let error = session::start(
-        &daemon.instance,
-        &daemon.wanted,
+    let error = refused_start(
+        &daemon,
         StartRequest {
             cwd: dir.path().to_path_buf(),
             model: Some("enormous".to_string()),
             prompt: Some("hello".to_string()),
             ..StartRequest::default()
         },
-        &outside,
-        false,
-        &mut Vec::new(),
     )
-    .await
-    .expect_err("a model the agent does not offer is refused");
+    .await;
 
-    assert!(format!("{error:#}").contains("standard"), "{error:#}");
+    assert!(error.contains("standard"), "{error}");
     assert!(!previews.previews().is_empty(), "the preview was asked");
     assert!(daemon.state.sessions.lock().await.is_empty());
 }
@@ -595,20 +575,17 @@ async fn a_resent_first_prompt_is_inserted_once() {
         .expect("the resend is answered");
 
     assert_eq!(sent, resent);
-    tokio::time::timeout(SOON, async {
-        while prompts.prompts().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    until("the prompt reaches the agent", || {
+        !prompts.prompts().is_empty()
     })
-    .await
-    .expect("the prompt reaches the agent");
+    .await;
     assert_eq!(user_senders(&transcript(&daemon, &id).await).len(), 1);
     assert_eq!(prompts.prompts().len(), 1);
 }
 
 #[tokio::test]
 async fn rename_by_id_and_from_inside_both_replace_a_persons_title() {
-    let daemon = common::start_daemon(plain(None)).await;
+    let daemon = common::start_daemon(stub("stub", None)).await;
     let dir = tempfile::tempdir().expect("temp dir");
     let socket = daemon.instance.socket();
     let started = start_with(
@@ -637,7 +614,7 @@ async fn rename_by_id_and_from_inside_both_replace_a_persons_title() {
 
 #[tokio::test]
 async fn show_inside_a_session_reports_it_and_outside_refuses_an_omitted_id() {
-    let daemon = common::start_daemon(plain(None)).await;
+    let daemon = common::start_daemon(stub("stub", None)).await;
     let dir = tempfile::tempdir().expect("temp dir");
     let socket = daemon.instance.socket();
     let id = start_in(&daemon, dir.path(), None).await;
@@ -670,7 +647,7 @@ async fn show_inside_a_session_reports_it_and_outside_refuses_an_omitted_id() {
 
 #[tokio::test]
 async fn every_verb_naming_a_session_the_daemon_lacks_exits_ten() {
-    let daemon = common::start_daemon(plain(None)).await;
+    let daemon = common::start_daemon(stub("stub", None)).await;
     let socket = daemon.instance.socket();
     let ghost = "no-such-session";
     let named = Which::Id(ghost.to_string());
@@ -688,7 +665,10 @@ async fn every_verb_naming_a_session_the_daemon_lacks_exits_ten() {
             "archive",
             session::archive(&socket, &named, &outside, &mut Vec::new()).await,
         ),
-        ("cancel", session::cancel(&socket, ghost).await),
+        (
+            "cancel",
+            session::cancel(&socket, ghost, &mut Vec::new()).await,
+        ),
         ("close", session::close(&socket, ghost).await),
         (
             "send",
@@ -727,7 +707,7 @@ async fn every_verb_naming_a_session_the_daemon_lacks_exits_ten() {
 
 #[tokio::test]
 async fn archive_by_id_and_from_inside() {
-    let daemon = common::start_daemon(plain(None)).await;
+    let daemon = common::start_daemon(stub("stub", None)).await;
     let dir = tempfile::tempdir().expect("temp dir");
     let socket = daemon.instance.socket();
     let by_id = start_in(&daemon, dir.path(), None).await;
@@ -765,7 +745,7 @@ async fn an_archive_a_hook_holds_says_the_session_is_not_archived_yet() {
         timeout: None,
         on_failure: None,
     };
-    let daemon = common::start_daemon_hooked(plain(None), vec![guard]).await;
+    let daemon = common::start_daemon_hooked(stub("stub", None), vec![guard]).await;
     let dir = tempfile::tempdir().expect("temp dir");
     let id = start_in(&daemon, dir.path(), None).await;
 
@@ -908,7 +888,7 @@ async fn set_reports_a_value_a_person_has_to_confirm_and_confirms_nothing() {
     let remote = common::start_daemon(mode_declaring_stub()).await;
     let dir = tempfile::tempdir().expect("temp dir");
     let id = start_in(&remote, dir.path(), None).await;
-    let hub = common::start_daemon(plain(None)).await;
+    let hub = common::start_daemon(stub("stub", None)).await;
     relay_daemons_altered(
         &hub.state,
         &[("remote", None, Arc::clone(&remote.state))],
@@ -942,7 +922,7 @@ async fn cancel_ends_the_running_turn() {
     let id = start_in(&daemon, dir.path(), Some("take a while")).await;
     until_running(&daemon, &id).await;
 
-    session::cancel(&daemon.instance.socket(), &id)
+    session::cancel(&daemon.instance.socket(), &id, &mut Vec::new())
         .await
         .expect("cancelled");
 
@@ -957,13 +937,55 @@ async fn cancel_ends_the_running_turn() {
 
 #[tokio::test]
 async fn cancel_with_no_turn_running_is_not_refused() {
-    let daemon = common::start_daemon(plain(None)).await;
+    let daemon = common::start_daemon(stub("stub", None)).await;
     let dir = tempfile::tempdir().expect("temp dir");
     let id = start_in(&daemon, dir.path(), None).await;
 
-    session::cancel(&daemon.instance.socket(), &id)
+    session::cancel(&daemon.instance.socket(), &id, &mut Vec::new())
         .await
         .expect("a cancel is never answered, so never refused");
+}
+
+async fn archived_in(daemon: &TestDaemon, cwd: &Path) -> String {
+    let id = start_in(daemon, cwd, None).await;
+    let which = Which::Id(id.clone());
+    session::archive(&daemon.instance.socket(), &which, &outside, &mut Vec::new())
+        .await
+        .expect("archived");
+    id
+}
+
+#[tokio::test]
+async fn cancel_leaves_an_archived_session_archived_and_says_so() {
+    let daemon = common::start_daemon(stub("stub", None)).await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let id = archived_in(&daemon, dir.path()).await;
+
+    let mut said = Vec::new();
+    session::cancel(&daemon.instance.socket(), &id, &mut said)
+        .await
+        .expect("not a failure");
+
+    assert_eq!(
+        String::from_utf8_lossy(&said),
+        format!("session {id} is archived, so no turn runs in it\n")
+    );
+    assert_eq!(row_of(&daemon, &id).await.archived, Some(true));
+}
+
+#[tokio::test]
+async fn send_brings_an_archived_session_back() {
+    let prompts = PromptLog::new();
+    let daemon = common::start_daemon(prompt_stub_runner("q", None, prompts.clone())).await;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let id = archived_in(&daemon, dir.path()).await;
+
+    session::send(&daemon.instance.socket(), &id, "again", false, &outside)
+        .await
+        .expect("the prompt is taken");
+
+    until("the prompt runs", || !prompts.prompts().is_empty()).await;
+    assert_eq!(row_of(&daemon, &id).await.archived, Some(false));
 }
 
 #[tokio::test]
@@ -977,13 +999,7 @@ async fn close_stops_the_sessions_agent() {
         .await
         .expect("closed");
 
-    tokio::time::timeout(SOON, async {
-        while closes.closed().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the agent is sent close");
+    until("the agent is sent close", || !closes.closed().is_empty()).await;
     assert!(!row_of(&daemon, &id).await.status().is_bound());
 }
 
@@ -1042,13 +1058,10 @@ async fn send_queues_behind_a_running_turn_and_names_its_sender() {
     );
 
     gate.open();
-    tokio::time::timeout(SOON, async {
-        while prompts.prompts().len() < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    until("the queued prompt runs once the turn ends", || {
+        prompts.prompts().len() >= 2
     })
-    .await
-    .expect("the queued prompt runs once the turn ends");
+    .await;
     let senders = user_senders(&transcript(&daemon, &worker).await);
     assert_eq!(senders.len(), 2);
     assert_eq!(senders[0], None);
@@ -1089,7 +1102,7 @@ async fn send_steer_joins_the_running_turn_and_opens_one_on_an_idle_session() {
 
 #[tokio::test]
 async fn send_steer_to_a_turn_that_takes_no_message_is_refused() {
-    let daemon = common::start_daemon(plain(Some(Gate::closed()))).await;
+    let daemon = common::start_daemon(stub("stub", Some(Gate::closed()))).await;
     let dir = tempfile::tempdir().expect("temp dir");
     let busy = start_in(&daemon, dir.path(), Some("work")).await;
     until_running(&daemon, &busy).await;
@@ -1113,7 +1126,7 @@ async fn send_steer_to_a_turn_that_takes_no_message_is_refused() {
 #[tokio::test]
 async fn wait_returns_on_the_turns_end() {
     let gate = Gate::closed();
-    let daemon = common::start_daemon(plain(Some(gate.clone()))).await;
+    let daemon = common::start_daemon(stub("stub", Some(gate.clone()))).await;
     let dir = tempfile::tempdir().expect("temp dir");
     let id = start_in(&daemon, dir.path(), Some("take a while")).await;
     until_running(&daemon, &id).await;
@@ -1169,7 +1182,7 @@ async fn wait_exits_4_when_the_adapter_dies_mid_turn() {
 #[tokio::test]
 async fn wait_holds_across_a_row_pushed_mid_turn() {
     let gate = Gate::closed();
-    let daemon = common::start_daemon(plain(Some(gate.clone()))).await;
+    let daemon = common::start_daemon(stub("stub", Some(gate.clone()))).await;
     let dir = tempfile::tempdir().expect("temp dir");
     let id = start_in(&daemon, dir.path(), Some("take a while")).await;
     until_running(&daemon, &id).await;
@@ -1279,7 +1292,7 @@ impl Restartable {
 #[tokio::test]
 async fn wait_redials_a_daemon_that_restarts_mid_turn() {
     let gate = Gate::closed();
-    let daemon = common::start_daemon(plain(Some(gate.clone()))).await;
+    let daemon = common::start_daemon(stub("stub", Some(gate.clone()))).await;
     let dir = tempfile::tempdir().expect("temp dir");
     let id = start_in(&daemon, dir.path(), Some("take a while")).await;
     until_running(&daemon, &id).await;
@@ -1348,7 +1361,7 @@ async fn wait_exits_6_when_the_session_needs_the_person_and_8_on_the_timeout() {
 
 #[tokio::test]
 async fn tail_prints_the_last_agent_reply() {
-    let daemon = common::start_daemon(plain(None)).await;
+    let daemon = common::start_daemon(stub("stub", None)).await;
     let dir = tempfile::tempdir().expect("temp dir");
     let id = start_in(&daemon, dir.path(), Some("hello")).await;
     wait_idle(&daemon, &id).await;
@@ -1507,7 +1520,7 @@ hello from the stub
 
 #[tokio::test]
 async fn tail_turns_prints_every_turn_of_a_session_holding_fewer() {
-    let daemon = common::start_daemon(plain(None)).await;
+    let daemon = common::start_daemon(stub("stub", None)).await;
     let dir = tempfile::tempdir().expect("temp dir");
     let id = start_in(&daemon, dir.path(), Some("first")).await;
     wait_idle(&daemon, &id).await;
@@ -1541,7 +1554,7 @@ async fn tail_turns_prints_every_turn_of_a_session_holding_fewer() {
 
 #[tokio::test]
 async fn tail_turns_reads_turns_a_page_does_not_hold() {
-    let daemon = common::start_daemon(plain(None)).await;
+    let daemon = common::start_daemon(stub("stub", None)).await;
     let dir = tempfile::tempdir().expect("temp dir");
     let id = start_in(&daemon, dir.path(), Some("before")).await;
     wait_idle(&daemon, &id).await;
@@ -1574,7 +1587,7 @@ async fn tail_turns_reads_turns_a_page_does_not_hold() {
 #[tokio::test]
 async fn tail_turns_marks_the_running_turn_and_lists_its_calls() {
     let gate = Gate::closed();
-    let daemon = common::start_daemon(plain(Some(gate.clone()))).await;
+    let daemon = common::start_daemon(stub("stub", Some(gate.clone()))).await;
     let dir = tempfile::tempdir().expect("temp dir");
     let id = start_in(&daemon, dir.path(), Some("take a while")).await;
     until_running(&daemon, &id).await;
@@ -1605,7 +1618,7 @@ async fn tail_turns_marks_the_running_turn_and_lists_its_calls() {
 
 #[tokio::test]
 async fn tail_turns_says_a_session_holds_none() {
-    let daemon = common::start_daemon(plain(None)).await;
+    let daemon = common::start_daemon(stub("stub", None)).await;
     let dir = tempfile::tempdir().expect("temp dir");
     let id = start_in(&daemon, dir.path(), None).await;
 

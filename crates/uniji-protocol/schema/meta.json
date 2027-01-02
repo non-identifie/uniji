@@ -133,6 +133,17 @@
       }
     },
     {
+      "at": "capabilities.session._meta",
+      "name": "sh.uniji/diff",
+      "on": [
+        "acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "maxProperties": 0,
+        "type": "object"
+      }
+    },
+    {
       "at": "_meta",
       "name": "sh.uniji/diffChange",
       "on": [
@@ -368,6 +379,17 @@
       ],
       "value": {
         "$ref": "#/$defs/PushCapability"
+      }
+    },
+    {
+      "at": "capabilities.session._meta",
+      "name": "sh.uniji/references",
+      "on": [
+        "acp.json#/$defs/InitializeResponse"
+      ],
+      "value": {
+        "maxProperties": 0,
+        "type": "object"
       }
     },
     {
@@ -652,6 +674,14 @@
       "params": "#/$defs/PushRegisterRequest",
       "result": "#/$defs/PushRegisterResponse"
     },
+    "_sh.uniji/session/detach": {
+      "params": "#/$defs/DetachRequest",
+      "result": "#/$defs/DetachResponse"
+    },
+    "_sh.uniji/session/diff": {
+      "params": "#/$defs/SessionDiffRequest",
+      "result": "#/$defs/SessionDiffResponse"
+    },
     "_sh.uniji/session/disarm_archive": {
       "params": "#/$defs/DisarmArchiveRequest",
       "result": "#/$defs/DisarmArchiveResponse"
@@ -659,6 +689,10 @@
     "_sh.uniji/session/dismiss_attention": {
       "params": "#/$defs/DismissAttentionRequest",
       "result": "#/$defs/DismissAttentionResponse"
+    },
+    "_sh.uniji/session/explain": {
+      "params": "#/$defs/ExplainRequest",
+      "result": "#/$defs/ExplainResponse"
     },
     "_sh.uniji/session/mark_read": {
       "params": "#/$defs/MarkReadRequest",
@@ -671,6 +705,10 @@
     "_sh.uniji/session/page": {
       "params": "#/$defs/PageRequest",
       "result": "#/$defs/PageResponse"
+    },
+    "_sh.uniji/session/references": {
+      "params": "#/$defs/SessionReferencesRequest",
+      "result": "#/$defs/SessionReferencesResponse"
     },
     "_sh.uniji/session/rewind": {
       "params": "#/$defs/RewindRequest",
@@ -814,5 +852,5 @@
       "params": "#/$defs/SessionUpdateNotification"
     }
   },
-  "protocol_version": "0.1.2"
+  "protocol_version": "0.1.3"
 }

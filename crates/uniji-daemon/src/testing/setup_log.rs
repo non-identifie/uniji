@@ -1,12 +1,13 @@
 //! What a stub agent was handed at each bind.
 
 use std::path::PathBuf;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 
 use agent_client_protocol::v1::schema::{
     ForkSessionRequest, McpServer, NewSessionRequest, SessionAdditionalDirectoriesCapabilities,
     SessionCapabilities,
 };
+use uniji_server::sync::locked;
 
 /// What a stub agent takes of a client's servers and roots, and each bind's.
 #[derive(Clone, Debug, Default)]
@@ -41,9 +42,7 @@ impl SetupLog {
     /// Each bind and `session/options` the stub was asked for, in arrival order.
     #[must_use]
     pub fn sent(&self) -> Vec<SentSetup> {
-        self.sent
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        locked(&self.sent)
             .iter()
             .map(|(method, servers, roots)| (*method, names(servers), roots.clone()))
             .collect()
@@ -52,19 +51,14 @@ impl SetupLog {
     /// The servers of each entry of [`Self::sent`], whole.
     #[must_use]
     pub fn servers(&self) -> Vec<Vec<McpServer>> {
-        self.sent
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        locked(&self.sent)
             .iter()
             .map(|(_, servers, _)| servers.clone())
             .collect()
     }
 
     pub(super) fn record(&self, method: &'static str, servers: &[McpServer], roots: &[PathBuf]) {
-        self.sent
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((method, servers.to_vec(), roots.to_vec()));
+        locked(&self.sent).push((method, servers.to_vec(), roots.to_vec()));
     }
 
     pub(super) fn record_new(&self, request: &NewSessionRequest) {
@@ -125,7 +119,8 @@ impl super::ForkLog {
     }
 
     pub(super) fn offering(&self, sessions: SessionCapabilities) -> SessionCapabilities {
-        self.setups.offering(self.system_prompts.offering(sessions))
+        self.titles
+            .offering(self.setups.offering(self.system_prompts.offering(sessions)))
     }
 
     /// The `mcpServers` each `session/new` and `session/fork` carried, in

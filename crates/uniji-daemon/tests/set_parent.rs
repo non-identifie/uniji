@@ -1,5 +1,6 @@
 //! Moving a session under another one: the protocol's session-setup page § Moving a session.
 
+use crate::calls::{row, start};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -16,8 +17,7 @@ use uniji_protocol::{
     meta::{self, key},
     request::ClientRequest,
     session::{
-        ArchiveSessionRequest, ListSessionsRequest, ListSessionsResponse, NewSessionRequest,
-        NewSessionResponse, SessionId, SessionInfo, SessionNewMeta, SessionOrigin,
+        ArchiveSessionRequest, NewSessionRequest, SessionId, SessionNewMeta, SessionOrigin,
         SetParentRequest,
     },
 };
@@ -46,13 +46,7 @@ async fn started(state: &Arc<SharedState>, parent: Option<&str>) -> SessionId {
             |held: &mut SessionNewMeta| held.parent = Some(parent.to_string()),
         );
     }
-    let created = handle_request(ClientRequest::NewSession(request), state)
-        .await
-        .expect("starts");
-    serde_json::from_value::<NewSessionResponse>(created)
-        .expect("decodes")
-        .session_id
-        .to_string()
+    start(state, request).await
 }
 
 async fn set_parent(
@@ -68,21 +62,6 @@ async fn set_parent(
         state,
     )
     .await
-}
-
-async fn row(state: &Arc<SharedState>, session: &str) -> SessionInfo {
-    let listed = handle_request(
-        ClientRequest::ListSessions(ListSessionsRequest::default()),
-        state,
-    )
-    .await
-    .expect("lists");
-    serde_json::from_value::<ListSessionsResponse>(listed)
-        .expect("decodes")
-        .sessions
-        .into_iter()
-        .find(|row| row.id == session)
-        .expect("listed")
 }
 
 #[tokio::test]

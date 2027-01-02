@@ -6,12 +6,11 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use uniji_daemon::ipc::handle_request;
-use uniji_daemon::session_file::{record_entry, replay_file, transcript_file_name};
+use uniji_daemon::session_file::{record_entry, transcript_file_name};
 use uniji_daemon::state::SharedState;
 use uniji_daemon::stored::FORMAT_VERSION;
 use uniji_daemon::testing::{agent_text, failing_runner, harness_at};
 use uniji_protocol::entry::{EntryBody, TranscriptEntry};
-use uniji_protocol::event::Event;
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::OpenSessionRequest;
 
@@ -77,48 +76,12 @@ fn at_version(version: u32) -> String {
     )
 }
 
-fn held(folded: &mut [TranscriptEntry], id: u64) -> &mut TranscriptEntry {
-    folded
-        .iter_mut()
-        .find(|entry| entry.id == id)
-        .expect("held")
-}
-
-fn resumed(contents: &str) -> Value {
-    let mut folded: Vec<TranscriptEntry> = Vec::new();
-    for replayed in replay_file(SESSION_ID, contents) {
-        match replayed.event {
-            Event::TranscriptEntry(added) => folded.push(added.entry),
-            Event::TranscriptAppend(grown) => {
-                let entry = held(&mut folded, grown.entry_id);
-                entry
-                    .body
-                    .append(&grown.target, &grown.content)
-                    .expect("grows");
-                entry.updated_at = grown.at;
-            }
-            Event::TranscriptUpdate(patched) => {
-                let entry = held(&mut folded, patched.entry_id);
-                entry.body.patch(&patched.body).expect("applies");
-                entry.updated_at = patched.at;
-            }
-            _ => {}
-        }
-    }
-    serde_json::to_value(folded).expect("serializes")
-}
-
 #[tokio::test]
 async fn a_file_without_a_version_restores_as_what_it_recorded() {
     let staged = Staged::boot(VERSION_0).await;
     let transcript = staged.transcript().await;
     assert_eq!(transcript, pinned());
     assert_eq!(staged.contents(), VERSION_0, "the file is never rewritten");
-}
-
-#[tokio::test]
-async fn a_resume_of_a_file_without_a_version_replays_what_a_restore_holds() {
-    assert_eq!(resumed(VERSION_0), pinned());
 }
 
 #[tokio::test]
@@ -179,7 +142,6 @@ async fn a_cancelled_turn_on_disk_reaches_a_client_in_the_wires_spelling() {
             json!({"sessionUpdate": "_sh.uniji/turn_end", "stopReason": "cancelled"}),
             "{header}"
         );
-        assert_eq!(resumed(&contents), restored, "{header}");
         assert_eq!(staged.contents(), contents, "the file is never rewritten");
     }
 }
@@ -231,7 +193,6 @@ async fn a_tool_call_on_disk_reaches_a_client_in_the_wires_spelling() {
             json!({"sh.uniji/toolCall": {"role": {"type": "task_report", "origin": "edit"}}}),
             "{header}"
         );
-        assert_eq!(resumed(&contents), restored, "{header}");
         assert_eq!(staged.contents(), contents, "the file is never rewritten");
     }
 }

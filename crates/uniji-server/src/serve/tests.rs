@@ -6,7 +6,7 @@ use tokio::io::AsyncReadExt as _;
 use uniji_protocol::directory::ListDirectoryRequest;
 use uniji_protocol::elicitation::RespondElicitationRequest;
 use uniji_protocol::file::{FetchFileRequest, UploadFileRequest};
-use uniji_protocol::initialize::{InitializeRequest, UpstreamCapability};
+use uniji_protocol::initialize::{AccountsCapability, InitializeRequest, UpstreamCapability};
 use uniji_protocol::permission::RespondPermissionRequest;
 use uniji_protocol::prompt::{CancelSessionNotification, PromptDelivery};
 use uniji_protocol::session::{
@@ -17,6 +17,7 @@ use uniji_protocol::session::{
 use uniji_protocol::session_options::{SessionOptionsRequest, SetSessionConfigOptionRequest};
 
 use super::*;
+use crate::accounts;
 use crate::backend::{Emitted, History, Replayed, Withdraw};
 use crate::devices::DeviceId;
 use crate::submissions::Submissions;
@@ -360,6 +361,18 @@ impl Backend for Stub {
             None => Err(RpcError::method_not_found(method::AUTH_LOGOUT)),
         }
     }
+    async fn diff(&self, _: uniji_protocol::session::SessionDiffRequest) -> Reply {
+        match &self.logins {
+            Some(_) => std::future::pending().await,
+            None => Err(RpcError::method_not_found(method::DIFF)),
+        }
+    }
+    async fn references(&self, _: uniji_protocol::session::SessionReferencesRequest) -> Reply {
+        match &self.logins {
+            Some(_) => std::future::pending().await,
+            None => Err(RpcError::method_not_found(method::REFERENCES)),
+        }
+    }
     async fn delete(&self, _: DeleteSessionRequest) -> Reply {
         if self.delete_awaits_answer {
             self.answered.notified().await;
@@ -455,6 +468,12 @@ impl Backend for Stub {
         _: uniji_protocol::session::ArchiveSessionRequest,
     ) -> impl Future<Output = Reply> + Send {
         self.archived.fetch_add(1, Ordering::SeqCst);
+        ready(Ok(json!({})))
+    }
+    fn unarchive(
+        &self,
+        _: uniji_protocol::session::UnarchiveSessionRequest,
+    ) -> impl Future<Output = Reply> + Send {
         ready(Ok(json!({})))
     }
     fn new_session(&self, _: NewSessionRequest) -> impl Future<Output = Reply> + Send {
@@ -617,7 +636,11 @@ async fn a_translator_closes_by_cancelling_and_files_only_on_archive() {
     assert_eq!(archived.expect("archived"), json!({}));
     assert_eq!(unarchived.expect("unarchived"), json!({}));
     assert_eq!(stub.archived.load(Ordering::SeqCst), 1);
-    assert_eq!(stub.resumed.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        stub.resumed.load(Ordering::SeqCst),
+        0,
+        "an unarchive binds nothing"
+    );
 }
 
 #[tokio::test]

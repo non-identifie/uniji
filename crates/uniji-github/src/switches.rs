@@ -40,6 +40,12 @@ struct Turned {
     at: u64,
 }
 
+/// What a kind with no setting reads as.
+const ON_BY_DEFAULT: Turned = Turned {
+    on: true,
+    at: BY_DEFAULT,
+};
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct Switch {
@@ -61,8 +67,8 @@ impl Switch {
     }
 }
 
-/// The settings: one for every pull request, and those that differ from it. With no `all`,
-/// everything is on. A kind that `all` leaves out is off, as before anything was on by default.
+/// The settings: one for every pull request, and those that differ from it. A kind with no setting
+/// is on.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Settings {
@@ -96,29 +102,10 @@ impl On {
 }
 
 impl Settings {
-    /// Fills in what was left out. With no `all`, everything is on by default, except the kind a
-    /// pull request's own `watch --only` left out when nothing was.
+    /// Fills in what is on by default, for `date` to date.
     fn complete(&mut self) {
-        let by_default = self.all == Switch::default();
         for kind in Kind::ALL {
-            self.all.of(kind).get_or_insert(Turned {
-                on: by_default,
-                at: BY_DEFAULT,
-            });
-        }
-        if !by_default {
-            return;
-        }
-        for own in self.pull_requests.values_mut() {
-            if [own.checks, own.comments]
-                .iter()
-                .flatten()
-                .any(|own| own.on)
-            {
-                for kind in Kind::ALL {
-                    own.of(kind).get_or_insert(Turned { on: false, at: 0 });
-                }
-            }
+            self.all.of(kind).get_or_insert(ON_BY_DEFAULT);
         }
     }
 
@@ -154,9 +141,10 @@ impl Settings {
                 .filter(|turned| turned.on)
                 .map(|turned| turned.at)
         };
+        let all = |held: Option<Turned>| Some(held.unwrap_or(ON_BY_DEFAULT));
         On {
-            checks: since(own.checks, self.all.checks),
-            comments: since(own.comments, self.all.comments),
+            checks: since(own.checks, all(self.all.checks)),
+            comments: since(own.comments, all(self.all.comments)),
             merge: since(own.merge, None),
         }
     }
@@ -178,7 +166,7 @@ impl Settings {
             let on = on && named;
             let Some(pull_request) = which else {
                 let all = self.all.of(*kind);
-                if all.is_none_or(|held| held.on != on) {
+                if all.unwrap_or(ON_BY_DEFAULT).on != on {
                     *all = Some(Turned { on, at: now });
                 }
                 if named && !on {
@@ -204,25 +192,14 @@ impl Settings {
 impl Settings {
     /// Turns `kind` on or off for one pull request, and leaves its other kind as it is.
     fn set(&mut self, pull_request: &PullRequest, kind: Kind, on: bool, now: u64) {
-        let by_default = self.all == Switch::default();
-        self.complete();
         let mut all = self.all;
         let own = self.pull_requests.entry(pull_request.clone()).or_default();
-        if own.of(kind).or(*all.of(kind)).map(|held| held.on) != Some(on) {
+        let held = own.of(kind).or(*all.of(kind)).unwrap_or(ON_BY_DEFAULT);
+        if held.on != on {
             *own.of(kind) = Some(Turned { on, at: now });
         }
-        // An own setting that is on and names one kind reads as that kind alone.
-        if by_default && on {
-            for other in Kind::ALL {
-                own.of(other).get_or_insert(Turned {
-                    on: true,
-                    at: BY_DEFAULT,
-                });
-            }
-        }
-        if by_default {
-            self.all = Switch::default();
-        }
+        self.pull_requests
+            .retain(|_, own| *own != Switch::default());
     }
 }
 
@@ -277,12 +254,7 @@ impl Switches {
     ) -> Result<(), StoreError> {
         self.store.update(|held| {
             let written = held.clone();
-            held.complete();
-            let all = held.all;
             held.turn(which, kinds, on, now);
-            if held.all == all {
-                held.all = written.all;
-            }
             *held != written
         })?;
         Ok(())
@@ -371,31 +343,26 @@ mod tests {
     }
 
     #[test]
-    fn checks_alone_from_before_the_default_stay_alone() {
+    fn a_kind_with_no_setting_is_on_whatever_else_the_file_holds() {
         let (dir, switches) = switches();
-        let before = r#"{"all":{"checks":{"on":true,"at":3}},"pull_requests":{}}"#;
-        std::fs::write(dir.path().join("watch.json"), before).expect("writes");
+        let held = r#"{"all":{"checks":{"on":false,"at":3}},"pull_requests":
+            {"https://github.com/o/r/pull/1":{"checks":{"on":true,"at":4}}}}"#;
+        std::fs::write(dir.path().join("watch.json"), held).expect("writes");
         switches.start(5).expect("writes");
-        let on = || switches.settings().expect("reads").on(&pull(1));
-        assert_eq!((on().checks, on().comments), (Some(3), None));
-        switches.turn(None, &Kind::ALL, true, 9).expect("turns");
-        assert_eq!((on().checks, on().comments), (Some(3), Some(9)));
+        let on = |of: u64| switches.settings().expect("reads").on(&pull(of));
+        assert_eq!((on(1).checks, on(1).comments), (Some(4), Some(5)));
+        assert_eq!((on(2).checks, on(2).comments), (None, Some(5)));
     }
 
     #[test]
-    fn one_pull_requests_checks_alone_from_before_the_default_stay_alone() {
+    fn both_on_for_all_reads_as_written() {
         let (dir, switches) = switches();
-        let before = r#"{"all":{},"pull_requests":{"https://github.com/o/r/pull/1":
-            {"checks":{"on":true,"at":3}}}}"#;
-        std::fs::write(dir.path().join("watch.json"), before).expect("writes");
-        let kinds = |of: u64| switches.settings().expect("reads").on(&pull(of)).kinds();
-        assert_eq!(kinds(1), ["checks"]);
-        assert_eq!(kinds(2), ["checks", "comments"]);
-        switches
-            .turn(None, &[Kind::Checks], false, 9)
-            .expect("turns");
-        switches.turn(None, &Kind::ALL, true, 9).expect("turns");
-        assert_eq!(kinds(1), ["checks"]);
+        let held = r#"{"all":{"checks":{"on":true,"at":3},"comments":{"on":true,"at":4}},
+            "pull_requests":{}}"#;
+        std::fs::write(dir.path().join("watch.json"), held).expect("writes");
+        switches.start(5).expect("writes");
+        let on = switches.settings().expect("reads").on(&pull(1));
+        assert_eq!((on.checks, on.comments, on.merge), (Some(3), Some(4), None));
     }
 
     #[test]
@@ -494,7 +461,7 @@ mod tests {
 
     #[test]
     fn turning_on_what_is_on_keeps_since_when() {
-        let mut held = Settings::default();
+        let mut held = off();
         held.turn(None, &Kind::ALL, true, 5);
         held.turn(None, &Kind::ALL, true, 9);
         held.turn(Some(&pull(1)), &Kind::ALL, true, 10);

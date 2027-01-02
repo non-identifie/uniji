@@ -7,16 +7,17 @@ use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, UnarchiveSessionRequest,
 };
+use tokio::sync::oneshot;
 
 use uniji_adapter_host::attach::RESUME_METHOD;
 use uniji_protocol::RpcError;
 
-use super::agent_session::{ResumeTarget, bind_refusal, fetch_session_options};
-use super::bind::{BindAsk, Origin, resume_session, spawn_session_task};
+use super::agent_session::{bind_refusal, fetch_session_options};
+use super::bind::{resume_session, spawn_session_task};
 use super::offers::{Offers, Rebind};
 use super::rewind::spawn_rebind_rewound;
 use crate::client_setup::ClientSetup;
-use crate::state::{DaemonCommand, SharedState};
+use crate::state::{DaemonCommand, OpenAsk, OpenOrigin, PromptTx, ResumeTarget, SharedState};
 
 /// Fire-and-forget: the client's close, delete or archive already happened in
 /// the daemon, so an agent refusing it is only logged.
@@ -96,103 +97,37 @@ pub(super) fn spawn_command(
                 let _ = reply.send(answer);
             });
         }
-        DaemonCommand::ForkSession { from, reply, .. } if !offers.verbs.fork => {
+        DaemonCommand::OpenSession {
+            ask:
+                OpenAsk {
+                    origin: OpenOrigin::Fork { from, .. },
+                    ..
+                },
+            reply,
+        } if !offers.verbs.fork => {
             let _ = reply.send(Err(RpcError::fork_unsupported(
                 &from.origin.session_id,
                 "the agent serves no fork",
             )));
         }
-        ask @ (DaemonCommand::NewSession { .. } | DaemonCommand::ForkSession { .. }) => {
-            spawn_new_or_fork(ask, cx, state, adapter, generation, offers);
+        DaemonCommand::OpenSession { ask, reply } => {
+            spawn_session_task(ask, reply, cx, state, adapter, generation, offers);
         }
-        rewound @ DaemonCommand::RebindRewound { .. } => {
-            spawn_rebind_rewound(rewound, cx, state, adapter, generation, offers);
+        DaemonCommand::RebindRewound { target, reply } => {
+            spawn_rebind_rewound(target, reply, cx, state, adapter, generation, offers);
         }
-        resume @ DaemonCommand::ResumeSession { .. } => {
-            spawn_resume(resume, cx, state, adapter, generation, rebind, offers);
+        DaemonCommand::ResumeSession { target, reply } => {
+            spawn_resume(
+                target, reply, cx, state, adapter, generation, rebind, offers,
+            );
         }
     }
 }
 
-fn spawn_new_or_fork(
-    command: DaemonCommand,
-    cx: &ConnectionTo<Agent>,
-    state: &Arc<SharedState>,
-    adapter: &str,
-    generation: u64,
-    offers: Offers,
-) {
-    let (origin, cwd, worktree, title, asked, reply) = match command {
-        DaemonCommand::ForkSession {
-            from,
-            acp_session_id,
-            cwd,
-            cut,
-            seed,
-            title,
-            system_prompt,
-            setup,
-            side_chat,
-            reply,
-        } => (
-            Origin::Fork {
-                from,
-                acp_session_id,
-                cut,
-                seed,
-            },
-            Some(cwd),
-            None,
-            title,
-            BindAsk {
-                system_prompt,
-                setup,
-                side_chat,
-            },
-            reply,
-        ),
-        DaemonCommand::NewSession {
-            cwd,
-            worktree,
-            notify,
-            scripted,
-            unattended,
-            side_chat,
-            source,
-            from,
-            title,
-            config,
-            system_prompt,
-            setup,
-            reply,
-        } => (
-            Origin::New {
-                notify,
-                scripted,
-                unattended,
-                source,
-                from,
-                config,
-            },
-            cwd,
-            worktree,
-            title,
-            BindAsk {
-                system_prompt,
-                setup,
-                side_chat,
-            },
-            reply,
-        ),
-        _ => return,
-    };
-    spawn_session_task(
-        origin, cwd, worktree, title, asked, reply, cx, state, adapter, generation, offers,
-    );
-}
-
+#[allow(clippy::too_many_arguments)]
 fn spawn_resume(
-    command: DaemonCommand,
+    target: ResumeTarget,
+    reply: oneshot::Sender<Result<PromptTx, RpcError>>,
     cx: &ConnectionTo<Agent>,
     state: &Arc<SharedState>,
     adapter: &str,
@@ -200,30 +135,6 @@ fn spawn_resume(
     rebind: Option<Rebind>,
     offers: Offers,
 ) {
-    let DaemonCommand::ResumeSession {
-        session_id,
-        acp_session_id,
-        cwd,
-        worktree,
-        transcript,
-        inherited_turn,
-        system_prompt,
-        setup,
-        reply,
-    } = command
-    else {
-        return;
-    };
-    let target = ResumeTarget {
-        session_id,
-        acp_session_id,
-        cwd,
-        worktree,
-        transcript,
-        inherited_turn,
-        system_prompt,
-        setup,
-    };
     let held = state.adapters.hold(adapter, generation);
     let adapter = adapter.to_string();
     let cx = cx.clone();

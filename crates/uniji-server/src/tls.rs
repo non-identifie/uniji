@@ -1,4 +1,5 @@
-//! The TLS configuration a translator dials its backend with.
+//! The TLS configuration every outgoing connection is dialled with. A binary may link two crypto
+//! providers, and rustls panics when left to pick one of them.
 
 use std::sync::Arc;
 
@@ -33,5 +34,13 @@ mod tests {
         let config = client_config().expect("config");
 
         assert_eq!(config.alpn_protocols, Vec::<Vec<u8>>::new());
+    }
+
+    #[test]
+    fn a_client_config_encrypts_with_ring() {
+        let config = client_config().expect("config");
+
+        let provider = format!("{:?}", config.crypto_provider().key_provider);
+        assert_eq!(provider, "Ring");
     }
 }

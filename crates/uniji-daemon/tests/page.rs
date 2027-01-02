@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
+use crate::calls::new_session;
 use uniji_daemon::adapter::AdapterRunner;
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::proxy::TraceLog;
@@ -14,10 +15,7 @@ use uniji_protocol::{
     entry::EntryId,
     error_code,
     request::ClientRequest,
-    session::{
-        NewSessionRequest, NewSessionResponse, OpenSessionRequest, OpenSessionResponse,
-        PageRequest, PageResponse, SessionId,
-    },
+    session::{OpenSessionRequest, OpenSessionResponse, PageRequest, PageResponse, SessionId},
 };
 
 fn daemon() -> Arc<SharedState> {
@@ -30,16 +28,7 @@ fn daemon() -> Arc<SharedState> {
 
 /// A session whose transcript holds `count` entries, numbered from 1.
 async fn session_with(state: &Arc<SharedState>, count: EntryId) -> SessionId {
-    let created = handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default()),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    let session_id = serde_json::from_value::<NewSessionResponse>(created)
-        .expect("decodes")
-        .session_id
-        .to_string();
+    let session_id = new_session(state).await;
     let sessions = state.sessions.lock().await;
     let entry = sessions.get(&session_id).expect("listed");
     let mut transcript = entry.transcript.lock().await;

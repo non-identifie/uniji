@@ -8,3 +8,5 @@ mod listener_token;
 mod pipe_direct;
 #[cfg(feature = "testing")]
 mod relay;
+#[cfg(feature = "testing")]
+mod session_diff;

@@ -7,7 +7,6 @@
 //! *Elicitation* page states the rules.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 
 use crate::RpcError;
 use crate::meta::{self, key};
@@ -23,6 +22,10 @@ pub use agent_client_protocol_schema::v2::{
     NumberPropertySchema, OtherElicitationAction, StringMultiSelectItems, StringPropertySchema,
     TitledMultiSelectItems,
 };
+
+mod typed;
+
+pub use typed::{Misfit, format_words, read_answer, read_picks};
 
 /// What Uniji marks on a form, under `sh.uniji/form`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -164,27 +167,122 @@ pub fn mark_option_preview(option: &mut EnumOption, preview: &str) {
     });
 }
 
-/// What a one-line reading of a form leads with: its first property's
-/// `title`, or that property's `description` when it has none.
+/// A value a property offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Choice<'a> {
+    /// What an answer holds for it.
+    pub value: &'a str,
+    /// What a person reads: its value, where the agent gave no title.
+    pub title: &'a str,
+    /// What the agent says of it.
+    pub description: Option<&'a str>,
+    /// The preview a server marked on it, as [`option_preview`] reads it.
+    pub preview: Option<&'a str>,
+}
+
+impl<'a> Choice<'a> {
+    fn plain(value: &'a String) -> Self {
+        Self {
+            value,
+            title: value,
+            description: None,
+            preview: None,
+        }
+    }
+
+    fn titled(option: &'a EnumOption) -> Self {
+        Self {
+            value: &option.value,
+            title: &option.title,
+            description: option.description.as_deref(),
+            preview: option_preview(option),
+        }
+    }
+}
+
+/// The values `property` picks from, in the form's order; `None` when it takes a typed one, or a
+/// boolean.
 #[must_use]
-pub fn heading(schema: &ElicitationSchema) -> Option<&str> {
-    let (title, description) = match in_order(schema).first()?.1 {
+pub fn choices(property: &ElicitationPropertySchema) -> Option<Vec<Choice<'_>>> {
+    match property {
+        ElicitationPropertySchema::String(string) => string_choices(string),
+        ElicitationPropertySchema::Array(multi) => {
+            Some(item_choices(&multi.items).unwrap_or_default())
+        }
+        _ => None,
+    }
+}
+
+fn string_choices(string: &StringPropertySchema) -> Option<Vec<Choice<'_>>> {
+    if let Some(titled) = &string.one_of {
+        return Some(titled.iter().map(Choice::titled).collect());
+    }
+    let values = string.enum_values.as_ref()?;
+    Some(values.iter().map(Choice::plain).collect())
+}
+
+/// `None` for items this build cannot read.
+fn item_choices(items: &MultiSelectItems) -> Option<Vec<Choice<'_>>> {
+    match items {
+        MultiSelectItems::Titled(titled) => {
+            Some(titled.options.iter().map(Choice::titled).collect())
+        }
+        MultiSelectItems::String(plain) => Some(plain.values.iter().map(Choice::plain).collect()),
+        _ => None,
+    }
+}
+
+/// A property's `title` and `description`, as the agent wrote them.
+#[must_use]
+pub fn title_and_description(property: &ElicitationPropertySchema) -> (Option<&str>, Option<&str>) {
+    let (title, description) = match property {
         ElicitationPropertySchema::String(p) => (&p.title, &p.description),
         ElicitationPropertySchema::Number(p) => (&p.title, &p.description),
         ElicitationPropertySchema::Integer(p) => (&p.title, &p.description),
         ElicitationPropertySchema::Boolean(p) => (&p.title, &p.description),
         ElicitationPropertySchema::Array(p) => (&p.title, &p.description),
-        _ => return None,
+        _ => return (None, None),
     };
+    (title.as_deref(), description.as_deref())
+}
+
+/// The required properties with no answer, in the form's order. `given` says whether a key has
+/// one; a property is answered too by its "type your own" field.
+pub fn unanswered(
+    schema: &ElicitationSchema,
+    given: impl Fn(&str) -> bool,
+) -> impl Iterator<Item = &str> {
+    let required = schema.required.as_deref().unwrap_or_default();
+    in_order(schema)
+        .into_iter()
+        .map(|(key, _)| key)
+        .filter(move |key| {
+            let typed_instead = || {
+                schema
+                    .properties
+                    .iter()
+                    .any(|(own, property)| free_text_for(property) == Some(*key) && given(own))
+            };
+            required.iter().any(|required| required == key) && !given(key) && !typed_instead()
+        })
+}
+
+/// What a one-line reading of a form leads with: its first property's
+/// `title`, or that property's `description` when it has none.
+#[must_use]
+pub fn heading(schema: &ElicitationSchema) -> Option<&str> {
+    let (title, description) = title_and_description(in_order(schema).first()?.1);
     [title, description]
         .into_iter()
         .flatten()
-        .map(|text| text.trim())
+        .map(str::trim)
         .find(|text| !text.is_empty())
 }
 
 /// Why a response does not fit the form it answers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{reason}")]
 #[non_exhaustive]
 pub struct Unfit {
     /// The content key at fault.
@@ -206,12 +304,6 @@ impl Unfit {
     pub fn refusal(&self, elicitation_id: &str) -> RpcError {
         RpcError::answer_refused(format!("elicitation {elicitation_id}: {self}"), None)
             .with_member("key", &self.key)
-    }
-}
-
-impl fmt::Display for Unfit {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.reason)
     }
 }
 
@@ -266,7 +358,7 @@ fn check_value(
     let mismatch = || Err(format!("{key:?} does not take {value:?}"));
     match (property, value) {
         (ElicitationPropertySchema::String(string), ElicitationContentValue::String(text)) => {
-            if offered(string).is_some_and(|offered| !offered.contains(&text.as_str())) {
+            if string_choices(string).is_some_and(|offered| !offers(&offered, text)) {
                 return Err(format!("{text:?} is not an option of {key:?}"));
             }
             Ok(())
@@ -278,9 +370,9 @@ fn check_value(
         | (ElicitationPropertySchema::Integer(_), ElicitationContentValue::Integer(_))
         | (ElicitationPropertySchema::Boolean(_), ElicitationContentValue::Boolean(_)) => Ok(()),
         (ElicitationPropertySchema::Array(multi), ElicitationContentValue::StringArray(picks)) => {
-            let items = items_of(&multi.items)
+            let items = item_choices(&multi.items)
                 .ok_or_else(|| format!("{key:?} offers items this build cannot read"))?;
-            match picks.iter().find(|pick| !items.contains(&pick.as_str())) {
+            match picks.iter().find(|pick| !offers(&items, pick)) {
                 Some(pick) => Err(format!("{pick:?} is not an option of {key:?}")),
                 None => Ok(()),
             }
@@ -289,28 +381,8 @@ fn check_value(
     }
 }
 
-fn offered(string: &StringPropertySchema) -> Option<Vec<&str>> {
-    if let Some(titled) = &string.one_of {
-        return Some(titled.iter().map(|option| option.value.as_str()).collect());
-    }
-    string
-        .enum_values
-        .as_ref()
-        .map(|values| values.iter().map(String::as_str).collect())
-}
-
-fn items_of(items: &MultiSelectItems) -> Option<Vec<&str>> {
-    match items {
-        MultiSelectItems::Titled(titled) => Some(
-            titled
-                .options
-                .iter()
-                .map(|option| option.value.as_str())
-                .collect(),
-        ),
-        MultiSelectItems::String(plain) => Some(plain.values.iter().map(String::as_str).collect()),
-        _ => None,
-    }
+fn offers(choices: &[Choice<'_>], value: &str) -> bool {
+    choices.iter().any(|choice| choice.value == value)
 }
 
 /// An agent asking a person to fill in a form or open a page. The turn behind it is blocked
@@ -483,6 +555,50 @@ mod tests {
             serde_json::to_value(&schema.meta).expect("encodes"),
             json!({"vendor": 1})
         );
+    }
+
+    #[test]
+    fn a_propertys_choices_read_the_same_titled_or_plain() {
+        let of = |schema: Value| -> ElicitationPropertySchema {
+            serde_json::from_value(schema).expect("a property")
+        };
+        let titled = json!([{"const": "pg", "title": "Postgres", "description": "Shared",
+            "_meta": {"sh.uniji/enumOption": {"preview": "port 5432"}}}]);
+        let postgres = Choice {
+            value: "pg",
+            title: "Postgres",
+            description: Some("Shared"),
+            preview: Some("port 5432"),
+        };
+        for property in [
+            of(json!({"type": "string", "oneOf": titled})),
+            of(json!({"type": "array", "items": {"anyOf": titled}})),
+        ] {
+            assert_eq!(choices(&property), Some(vec![postgres]));
+        }
+        for property in [
+            of(json!({"type": "string", "enum": ["pg"]})),
+            of(json!({"type": "array", "items": {"type": "string", "enum": ["pg"]}})),
+        ] {
+            assert_eq!(
+                choices(&property),
+                Some(vec![Choice::plain(&"pg".to_string())])
+            );
+        }
+        for typed in ["string", "number", "boolean"] {
+            assert_eq!(choices(&of(json!({"type": typed}))), None);
+        }
+    }
+
+    #[test]
+    fn a_required_property_is_answered_by_its_own_value_or_its_typed_one() {
+        let mut schema = form();
+        schema.required = Some(vec!["n".to_string(), "mode".to_string()]);
+        let left =
+            |given: &[&str]| unanswered(&schema, |key| given.contains(&key)).collect::<Vec<_>>();
+        assert_eq!(left(&["ok"]), ["mode", "n"], "in the form's order");
+        assert_eq!(left(&["mode"]), ["n"]);
+        assert_eq!(left(&["mode_other", "n"]), [""; 0]);
     }
 
     #[test]

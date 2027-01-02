@@ -7,6 +7,7 @@ use anyhow::{Result, bail};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
+use tokio_util::task::AbortOnDrop;
 
 use crate::backend::Backend;
 use crate::credential::CleartextCredential;
@@ -117,9 +118,10 @@ impl From<anyhow::Error> for OpenError {
 /// translator behind it.
 #[derive(Debug)]
 pub struct Pipe {
+    // First, so the tasks are aborted before the channels close.
+    tasks: Vec<AbortOnDrop>,
     to_hub: mpsc::UnboundedSender<String>,
     from_hub: mpsc::Receiver<Delivery>,
-    tasks: Vec<AbortHandle>,
 }
 
 /// The translator's end of a [`Pipe`].
@@ -158,7 +160,7 @@ impl Pipe {
 
     /// Ties `task` to the pipe, so dropping the pipe aborts it.
     pub fn abort_on_drop(&mut self, task: AbortHandle) {
-        self.tasks.push(task);
+        self.tasks.push(AbortOnDrop::new(task));
     }
 
     /// Sends one message to the translator.
@@ -170,17 +172,15 @@ impl Pipe {
         self.to_hub.send(text).map_err(|_| PipeClosed)
     }
 
+    /// A sender of its own, for a client that sends and reads from different tasks.
+    #[must_use]
+    pub fn sender(&self) -> mpsc::UnboundedSender<String> {
+        self.to_hub.clone()
+    }
+
     /// The next delivery, [`Delivery::Closed`] once the translator has gone.
     pub async fn next(&mut self) -> Delivery {
         self.from_hub.recv().await.unwrap_or(Delivery::Closed(None))
-    }
-}
-
-impl Drop for Pipe {
-    fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
-        }
     }
 }
 

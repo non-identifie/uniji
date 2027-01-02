@@ -23,10 +23,10 @@ use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
-use uniji_paseo::{Delivery, Endpoint, Pipe, open_pipe};
+use uniji_paseo::{Endpoint, open_pipe};
 use uniji_probe::daemon::{Daemon, free_port};
 use uniji_probe::staged::{TAPE, player};
-use uniji_probe::{CASES, Expect, Wire, run, within};
+use uniji_probe::{CASES, Expect, run, within};
 
 const READY_WITHIN: Duration = Duration::from_secs(30);
 const ATTEMPT_WITHIN: Duration = Duration::from_secs(5);
@@ -39,25 +39,6 @@ const RESET_STAND_IN: &str = "2026-01-01T00:00:00.000Z";
 const EMAIL_STAND_IN: &str = "demo@example.com";
 
 type Recording = Arc<Mutex<Vec<Value>>>;
-
-struct PipeWire(Pipe);
-
-impl Wire for PipeWire {
-    fn send(&mut self, frame: String) -> impl Future<Output = anyhow::Result<()>> {
-        std::future::ready(
-            self.0
-                .send(frame)
-                .map_err(|_| anyhow::anyhow!("the pipe closed")),
-        )
-    }
-
-    async fn next(&mut self) -> Option<String> {
-        match self.0.next().await {
-            Delivery::Frame(frame) => Some(frame),
-            Delivery::Closed(_) => None,
-        }
-    }
-}
 
 fn endpoint(port: u16, client_id: String) -> Endpoint {
     Endpoint::Direct {
@@ -120,7 +101,6 @@ async fn main() -> Result<()> {
             opened += 1;
             open_pipe(endpoint(proxy, format!("paseo-record-{opened}")))
                 .await
-                .map(PipeWire)
                 .map_err(|error| anyhow::anyhow!("{error:?}"))
         },
         &expect,

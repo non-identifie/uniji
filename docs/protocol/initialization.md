@@ -237,6 +237,8 @@ always present:
 | `sh.uniji/page` | `{}`, under `_meta` | absent: not served | | The server [pages a transcript](./session-setup.md#paging-a-transcript) |
 | `sh.uniji/archiveForce` | `{}`, under `_meta` | absent: `force` is ignored | | `session/archive` takes `force`, and the server [runs the archive guards](./session-setup.md#a-guarded-archive) |
 | `sh.uniji/pendingArchive` | `{}`, under `_meta` | absent: not served | | A row says its [`pendingArchive`](./session-state.md#pending-archive), and `_sh.uniji/session/disarm_archive` [keeps an armed session](./session-setup.md#keeping-an-armed-session) |
+| `sh.uniji/diff` | `{}`, under `_meta` | absent: not served | | `_sh.uniji/session/diff` answers [what a session's worktree changed](./session-diff.md) |
+| `sh.uniji/references` | `{}`, under `_meta` | absent: not served | | `_sh.uniji/session/references` answers [what a session's transcript names or holds](./session-references.md) |
 | `sh.uniji/generateTitle` | `{}`, under `_meta` | absent: a `title` is required | | `session/set_title` with no `title` [generates one](./session-setup.md#asking-for-a-title) |
 
 `session/list`, `session/resume` and `session/close` are baseline in v2, and

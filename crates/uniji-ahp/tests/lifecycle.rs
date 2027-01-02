@@ -212,7 +212,7 @@ async fn resumed(hub: &uniji_ahp::Hub) -> Value {
 }
 
 #[tokio::test]
-async fn resuming_an_archived_session_unarchives_it_on_the_host() {
+async fn resuming_an_archived_session_is_refused_and_tells_the_host_nothing() {
     let mut row = summary(SESSION, "Work", "2026-12-11T10:00:00Z");
     row["status"] = json!(1 | 64);
     let host = host().with_session_pages(vec![vec![row]]);
@@ -224,14 +224,15 @@ async fn resuming_an_archived_session_unarchives_it_on_the_host() {
     .await
     .expect("listed");
 
-    let answer = resumed(&hub).await;
+    let refused = Backend::resume(
+        hub.as_ref(),
+        serde_json::from_value(json!({ "sessionId": SESSION })).expect("a resume"),
+    )
+    .await
+    .expect_err("refused");
 
-    let unarchived = host
-        .dispatched("session/isArchivedChanged")
-        .await
-        .expect("an unarchive");
-    assert_eq!(unarchived["action"]["isArchived"], false);
-    assert!(answer.is_object(), "{answer:#}");
+    assert_eq!(refused.reason(), Some("sessionArchived"));
+    assert_eq!(host.requests("dispatchAction"), Vec::<Value>::new());
 }
 
 #[tokio::test]

@@ -15,10 +15,10 @@ use uniji_plugins::wire::{
     self as plugin, CommandInvokedNotification, CommandsChangedNotification, ControlInvokedRequest,
     ControlInvokedResponse, HookEventNotification, HookEventRequest, HookEventResponse,
     InvokeCommandRequest, InvokeCommandResponse, InvokeControlRequest, InvokeControlResponse,
-    ListCommandsResponse, PublishItemsRequest, PublishItemsResponse, PushInstallCapability,
-    PushInstallRequest, PushInstallResponse, RegisterCommandsRequest, RegisterCommandsResponse,
-    RegisterHooksRequest, RegisterHooksResponse, RequestAttentionRequest, RequestAttentionResponse,
-    SessionItems, SubscribeHooksRequest, SubscribeHooksResponse,
+    ItemReference, ListCommandsResponse, PublishItemsRequest, PublishItemsResponse,
+    PushInstallCapability, PushInstallRequest, PushInstallResponse, RegisterCommandsRequest,
+    RegisterCommandsResponse, RegisterHooksRequest, RegisterHooksResponse, RequestAttentionRequest,
+    RequestAttentionResponse, SessionItems, SubscribeHooksRequest, SubscribeHooksResponse,
 };
 
 const REGENERATE: &str = "UPDATE_SCHEMA=1 cargo test -p uniji-plugins --test integration schema::";
@@ -77,6 +77,7 @@ fn generate() -> (Value, Value) {
     let meta_keys = vec![
         empty_object(PLUGINS_KEY, &["InitializeResponse"], "capabilities._meta"),
         meta_key::<SessionItems>(&mut g, plugin::ITEMS_KEY, &["SessionInfo"], "_meta"),
+        meta_key::<ItemReference>(&mut g, plugin::ITEM_KEY, &["Reference"], "_meta"),
         meta_key::<PushInstallCapability>(
             &mut g,
             plugin::PUSH_INSTALL_KEY,

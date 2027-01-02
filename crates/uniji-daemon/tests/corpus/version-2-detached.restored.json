@@ -1,0 +1,33 @@
+{
+  "session": {
+    "title": "Session 1",
+    "cwd": "/w",
+    "archived": false,
+    "archivedAt": null,
+    "agent": "stub",
+    "createdAt": 5,
+    "updatedAt": null,
+    "agentSessionId": "detached",
+    "checkout": {
+      "isGit": true,
+      "repo": "r"
+    },
+    "unreadSince": null,
+    "mark": null,
+    "needsUser": null,
+    "parent": "stub:1:asked",
+    "origin": {
+      "sessionId": "stub:1:asked",
+      "kind": "side_chat"
+    },
+    "sideChat": null,
+    "scripted": null
+  },
+  "notify": true,
+  "archiveArmed": false,
+  "sourceWorktree": null,
+  "background": null,
+  "seq": 2,
+  "configOptions": null,
+  "transcript": []
+}

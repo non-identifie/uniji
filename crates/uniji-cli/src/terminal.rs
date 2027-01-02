@@ -71,13 +71,34 @@ pub fn on_stderr(text: &str) -> Cow<'_, str> {
     shown(text, std::io::stderr().is_terminal())
 }
 
+/// `rows` as lines, each column as wide as its widest cell and two spaces from the next.
+pub(crate) fn table<const N: usize>(rows: &[[String; N]]) -> String {
+    let mut widths = [0; N];
+    for row in rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    let mut text = String::new();
+    for row in rows {
+        let cells: Vec<String> = row
+            .iter()
+            .zip(widths)
+            .map(|(cell, width)| format!("{cell:width$}"))
+            .collect();
+        text.push_str(cells.join("  ").trim_end());
+        text.push('\n');
+    }
+    text
+}
+
 fn is_control(c: char) -> bool {
     c.is_control() && c != '\n' && c != '\t'
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{neutralize, shown};
+    use super::{neutralize, shown, table};
 
     #[test]
     fn plain_text_is_borrowed_untouched() {
@@ -96,6 +117,19 @@ mod tests {
     #[test]
     fn del_c1_and_carriage_return_are_shown() {
         assert_eq!(neutralize("a\u{7f}b\u{9b}2Jc\rd"), "a\\x7fb\\x9b2Jc\\x0dd");
+    }
+
+    #[test]
+    fn a_table_pads_each_column_to_its_widest_cell_and_leaves_no_trailing_space() {
+        let rows = [
+            ["ID", "NAME", "SEEN"],
+            ["1", "é日本语x", ""],
+            ["22", "b", "no"],
+        ];
+        assert_eq!(
+            table(&rows.map(|row| row.map(String::from))),
+            "ID  NAME   SEEN\n1   é日本语x\n22  b      no\n"
+        );
     }
 
     #[test]

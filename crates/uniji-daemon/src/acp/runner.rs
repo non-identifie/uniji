@@ -18,6 +18,7 @@ use anyhow::{Context, Result, anyhow};
 use futures::future::BoxFuture;
 use tokio::sync::mpsc;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+use uniji_server::sync::locked;
 
 use uniji_adapter_host::attach::{ADAPTER_ENV, GENERATION_ENV, HostExit};
 use uniji_adapter_host::host_ack::HostAcks;
@@ -31,6 +32,7 @@ use crate::adapter::{AdapterCtx, AdapterRunner, ReadySignal};
 use crate::adapter_env::AdapterEnv;
 use crate::adapter_exit::AdapterExit;
 use crate::agent_auth::{AuthOffer, answer_login_page};
+use crate::asks::Arrival;
 use crate::chain::agent_chain;
 use crate::elicitation::{Eliciting, OrderedForm};
 use crate::extension::SOCKET_ENV;
@@ -230,10 +232,7 @@ struct StderrTail(Arc<std::sync::Mutex<VecDeque<String>>>);
 
 impl StderrTail {
     fn push(&self, line: &str) {
-        let mut lines = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut lines = locked(&self.0);
         if lines.len() == STDERR_TAIL_LINES {
             lines.pop_front();
         }
@@ -241,10 +240,7 @@ impl StderrTail {
     }
 
     fn text(&self) -> String {
-        let lines = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lines = locked(&self.0);
         lines
             .iter()
             .map(String::as_str)
@@ -270,7 +266,7 @@ pub(crate) fn agent_config(mut parts: Vec<String>) -> Result<AcpAgentConfig> {
 }
 
 /// Drives one named adapter's connection, creating one ACP session per
-/// `NewSession` command routed to it.
+/// `OpenSession` command routed to it.
 ///
 /// Generic over the agent component rather than taking a command line: the
 /// daemon passes a spawned subprocess, tests pass an in-process stub, and
@@ -291,6 +287,25 @@ pub async fn run_agent_connection(
     // Built per connection so every adapter gets its own proxy chain, not only the first.
     let chain = agent_chain(agent, trace);
     drive_connection(adapter, generation, chain, cmd_rx, state, ready).await
+}
+
+/// Its page is opened and its arrival read before it returns, so an `elicitation/complete`
+/// behind it finds the page.
+fn answer_elicitation(
+    eliciting: Eliciting,
+    generation: u64,
+    request: OrderedForm,
+    responder: Responder<CreateElicitationResponse>,
+) -> impl Future<Output = Result<(), agent_client_protocol::Error>> + Send + 'static {
+    let arrival = Arrival::next();
+    let page = eliciting.logins.opened(&request.request);
+    async move {
+        match page {
+            Some(page) => answer_login_page(page, responder).await,
+            None => await_elicitation(eliciting, generation, request, responder, arrival).await,
+        }
+        Ok(())
+    }
 }
 
 /// Not generic over the agent: the handlers' types would hold its type, and each
@@ -329,9 +344,10 @@ async fn drive_connection(
                         connection: ConnectionTo<Agent>| {
                 let state = asking_state.clone();
                 let adapter = asking_adapter.clone();
+                let arrival = Arrival::next();
                 connection.spawn(async move {
                     let open = OpenRequest::of(responder);
-                    await_permission(state, adapter, generation, request, open).await;
+                    await_permission(state, adapter, generation, request, open, arrival).await;
                     Ok(())
                 })
             },
@@ -343,15 +359,9 @@ async fn drive_connection(
                         responder: Responder<CreateElicitationResponse>,
                         connection: ConnectionTo<Agent>| {
                 let eliciting = eliciting.clone();
-                // Opened before the spawn, so an `elicitation/complete` behind it finds the page.
-                let page = eliciting.logins.opened(&request.request);
-                connection.spawn(async move {
-                    match page {
-                        Some(page) => answer_login_page(page, responder).await,
-                        None => await_elicitation(eliciting, generation, request, responder).await,
-                    }
-                    Ok(())
-                })
+                connection.spawn(answer_elicitation(
+                    eliciting, generation, request, responder,
+                ))
             },
             agent_client_protocol::on_receive_request!(),
         )

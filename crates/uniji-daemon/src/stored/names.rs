@@ -42,13 +42,23 @@ const FILE_LINK: &[Name] = &[
 
 const SESSION_MENTION: &[Name] = &[alike("start"), alike("end"), alike("sessionId")];
 
+const EXTERNAL_LINK: &[Name] = &[
+    alike("start"),
+    alike("end"),
+    alike("url"),
+    alike("label"),
+    alike("glyph"),
+    alike("rule"),
+];
+
 pub(super) const META: &[Name] = &[
     alike_with(
         key::MESSAGE,
         &[
-            alike_with("delivery", &[alike("name")]),
+            alike_with("delivery", &[alike("name"), alike("hook")]),
             alike_with("links", FILE_LINK),
             alike_with("sessionLinks", SESSION_MENTION),
+            alike_with("externalLinks", EXTERNAL_LINK),
             alike("progressUpdate"),
         ],
     ),
@@ -61,6 +71,8 @@ pub(super) const META: &[Name] = &[
             alike("query"),
             alike("url"),
             alike("lastLine"),
+            alike("description"),
+            alike("explanation"),
         ],
     ),
     alike_with(key::RESOURCE, &[alike_with("links", FILE_LINK)]),
@@ -73,7 +85,10 @@ pub(super) const META: &[Name] = &[
         &[alike("default"), alike("recommended"), alike("ladder")],
     ),
     alike_with(key::OPTION, &[alike("readOnly")]),
-    alike_with(key::MEDIA, &[alike("width"), alike("height")]),
+    alike_with(
+        key::MEDIA,
+        &[alike("width"), alike("height"), alike("path")],
+    ),
     alike_with(REVIEW_KEY, &[]),
 ];
 

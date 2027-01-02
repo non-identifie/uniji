@@ -2,7 +2,7 @@
 //! answered by the daemon's handlers in [`crate::ipc`].
 
 use std::future::{Future, ready};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -25,11 +25,12 @@ use uniji_protocol::prompt::{
 use uniji_protocol::push::{ClientPresenceNotification, PushRegisterRequest, PushRegisterResponse};
 use uniji_protocol::sequence::{SubscribeRequest, Topic};
 use uniji_protocol::session::{
-    ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, DisarmArchiveRequest,
-    DismissAttentionRequest, ForkCapability, ForkSessionRequest, GenerateTitleRequest,
-    ListSessionsRequest, MarkReadRequest, NewSessionRequest, OpenSessionRequest, PageRequest,
-    ResumeSessionRequest, RewindRequest, SetMarkRequest, SetParentRequest, SetSessionTitleRequest,
-    UnarchiveSessionRequest,
+    ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, DetachRequest,
+    DisarmArchiveRequest, DismissAttentionRequest, ExplainRequest, ForkCapability,
+    ForkSessionRequest, GenerateTitleRequest, ListSessionsRequest, MarkReadRequest,
+    NewSessionRequest, OpenSessionRequest, PageRequest, ResumeSessionRequest, RewindRequest,
+    SessionDiffRequest, SessionReferencesRequest, SetMarkRequest, SetParentRequest,
+    SetSessionTitleRequest, UnarchiveSessionRequest,
 };
 use uniji_protocol::session_options::{SessionOptionsRequest, SetSessionConfigOptionRequest};
 use uniji_protocol::{
@@ -43,6 +44,7 @@ use uniji_server::questions::Pending;
 use uniji_server::serve::{Origin, RequestAsks};
 use uniji_server::snapshot::SnapshotHold;
 use uniji_server::submissions::Submissions;
+use uniji_server::sync::locked;
 
 use crate::extension::Peer;
 use crate::ipc;
@@ -139,10 +141,6 @@ impl DaemonClient {
             requests: Arc::clone(&self.requests),
         })
     }
-}
-
-fn locked<T>(held: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    held.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn subscribes_to_sign_ins(params: &Value) -> bool {
@@ -499,6 +497,10 @@ impl Backend for DaemonBackend {
         ipc::set_parent(params, &self.state)
     }
 
+    fn detach(&self, params: DetachRequest) -> impl Future<Output = Reply> + Send {
+        ipc::detach(params, &self.state)
+    }
+
     fn dismiss_attention(
         &self,
         params: DismissAttentionRequest,
@@ -508,6 +510,18 @@ impl Backend for DaemonBackend {
 
     fn disarm_archive(&self, params: DisarmArchiveRequest) -> impl Future<Output = Reply> + Send {
         crate::archive_tool::keep(params, &self.state)
+    }
+
+    fn diff(&self, params: SessionDiffRequest) -> impl Future<Output = Reply> + Send {
+        crate::session_diff::answer(params, &self.state)
+    }
+
+    fn references(&self, params: SessionReferencesRequest) -> impl Future<Output = Reply> + Send {
+        crate::session_references::answer(params, &self.state)
+    }
+
+    fn explain(&self, params: ExplainRequest) -> impl Future<Output = Reply> + Send {
+        crate::explain::answer(params, &self.state)
     }
 
     async fn auth_status(&self, params: AgentAuthStatusRequest) -> Reply {

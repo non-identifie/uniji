@@ -7,8 +7,8 @@ use std::time::Duration;
 use serde_json::json;
 use uniji_paseo::{Endpoint, open_pipe};
 use uniji_probe::daemon::{Daemon, free_port};
-use uniji_probe::staged::{PipeWire, announce, player, required, settle, tape};
-use uniji_probe::{CASES, Expect, Reading, run, within};
+use uniji_probe::staged::{announce, player, required, settle, tape, unreached};
+use uniji_probe::{CASES, Expect, run, within};
 
 /// Paseo loads its plugins one by one before it serves, past 30 s on a busy machine (0.21.4, macOS).
 const READY_WITHIN: Duration = Duration::from_secs(120);
@@ -91,18 +91,13 @@ async fn paseo_upgrade_probe() {
                     opened += 1;
                     open_pipe(endpoint(port, format!("uniji-probe-{opened}")))
                         .await
-                        .map(PipeWire)
                         .map_err(|error| anyhow::anyhow!("{error:?}"))
                 },
                 &expect,
             )
             .await
         }
-        Err(detail) => vec![Reading {
-            case: "initialize",
-            ok: false,
-            detail,
-        }],
+        Err(detail) => unreached(detail),
     };
     drop(daemon);
     settle(&results, &readings, &CASES);

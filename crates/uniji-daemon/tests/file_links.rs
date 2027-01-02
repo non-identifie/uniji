@@ -1,6 +1,7 @@
 //! The file links a settled turn carries (the protocol's file-links page),
 //! and those a fetched Markdown file carries (the protocol's files page).
 
+use crate::calls::{new_session_in, row};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,10 +25,7 @@ use uniji_protocol::{
     file_link::{FileLink, blob_links, location_uri, message_links},
     prompt::{BlobResourceContents, PromptRequest, PromptRequestExt, file_uri, media_uri},
     request::ClientRequest,
-    session::{
-        ListSessionsRequest, ListSessionsResponse, NewSessionRequest, NewSessionResponse,
-        SessionState,
-    },
+    session::SessionState,
 };
 
 type Transcript = Arc<uniji_daemon::session_file::Transcript>;
@@ -93,19 +91,7 @@ impl Daemon {
     }
 
     async fn session_in(&self, cwd: PathBuf) -> Session {
-        let created = handle_request(
-            ClientRequest::NewSession(NewSessionRequest {
-                cwd: Some(cwd),
-                ..NewSessionRequest::default()
-            }),
-            &self.state,
-        )
-        .await
-        .expect("the adapter starts");
-        let id = serde_json::from_value::<NewSessionResponse>(created)
-            .expect("decodes")
-            .session_id
-            .to_string();
+        let id = new_session_in(&self.state, &cwd).await;
         let transcript = Arc::clone(
             &self
                 .state
@@ -147,20 +133,7 @@ impl Daemon {
     }
 
     async fn status(&self, session: &Session) -> SessionState {
-        let listed = handle_request(
-            ClientRequest::ListSessions(ListSessionsRequest::default()),
-            &self.state,
-        )
-        .await
-        .expect("a session list");
-        serde_json::from_value::<ListSessionsResponse>(listed)
-            .expect("decodes")
-            .sessions
-            .into_iter()
-            .find(|listed| listed.id == session.id)
-            .expect("listed")
-            .status()
-            .clone()
+        row(&self.state, &session.id).await.status().clone()
     }
 
     async fn settle(&self, session: &Session) {

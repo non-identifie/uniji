@@ -32,7 +32,6 @@ pub use runner::{command_runner, command_runners, run_agent_connection, runner_b
 pub(crate) use sink::DaemonSink;
 #[cfg(test)]
 pub(crate) use turn::Inbox;
-pub(crate) use turn::TurnGate;
 
 #[cfg(test)]
 mod tests;

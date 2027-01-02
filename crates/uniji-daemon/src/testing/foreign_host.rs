@@ -1,8 +1,10 @@
 //! A host on another wire version, for the tests of waiting one out.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, PoisonError};
+
+use uniji_server::sync::locked;
 
 /// A host on another wire version that speaks only the frames frozen across
 /// versions: it answers `_sh.uniji/attach`, replays the turn ends it holds on
@@ -92,10 +94,7 @@ impl ForeignHost {
     /// Ends `acp_session_id`'s turn. Its end stays held and listed in `turns`,
     /// as a host keeps an end nobody acknowledged.
     pub fn end_turn(&self, acp_session_id: &str) {
-        self.ended
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(acp_session_id.to_string());
+        locked(&self.ended).push(acp_session_id.to_string());
         let _ = self.live.send(turn_ended(acp_session_id));
     }
 

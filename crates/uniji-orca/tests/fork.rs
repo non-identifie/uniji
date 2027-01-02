@@ -147,7 +147,87 @@ async fn a_whole_session_forks_through_its_last_reply() {
     assert_eq!(forked.uniji.parent, Some(session_id()));
     assert_eq!(
         forked.uniji.origin,
-        Some(Box::new(SessionOrigin::forked(session_id())))
+        Some(Box::new(SessionOrigin::forked_through(session_id(), "a2")))
+    );
+}
+
+#[tokio::test]
+async fn a_forks_point_is_the_last_message_before_orcas_row() {
+    let (fake, hub) = chat_on(checkpoint(), two_turns()).await;
+    fake.echo_sends();
+
+    let forked = fork(&hub, whole().with_message_id("u2").with_prompt(go()))
+        .await
+        .expect("forks");
+
+    let id = forked["sessionId"].as_str().expect("an id");
+    assert!(
+        transcript(&hub, id)
+            .await
+            .contains(&("user_message".to_string(), "Go on".to_string()))
+    );
+    let listed = rows(&hub).await;
+    let origin = |id: &str| {
+        let row = listed.iter().find(|row| row.id == id).expect("listed");
+        row.uniji.origin.as_deref().cloned()
+    };
+    assert_eq!(
+        origin(id),
+        Some(SessionOrigin::forked_through(session_id(), "a1"))
+    );
+    assert_eq!(origin(&session_id()), None, "the source says nothing");
+}
+
+#[tokio::test]
+async fn a_fork_found_in_the_list_says_its_point_once_opened() {
+    let mut fork = row("fork", "claude", Some("s2"));
+    fork["forkedFrom"] = json!({"sessionId": "original"});
+    let mut journal = inherited("claude:s1:a1");
+    journal.extend([
+        message("u2", "user", "Mine"),
+        turn("t2", "completed"),
+        reply("a2", "t2", "Two"),
+    ]);
+    let (_fake, hub) = host_of(vec![
+        (fork, journal),
+        (
+            row("original", "claude", Some("s1")),
+            answered("claude:s1:a1"),
+        ),
+    ])
+    .await;
+    let origin = async || {
+        let listed = rows(&hub).await;
+        let row = listed.into_iter().find(|row| row.id == "fork");
+        row.expect("listed").uniji.origin.map(|origin| *origin)
+    };
+    assert_eq!(origin().await, Some(SessionOrigin::forked("original")));
+
+    transcript(&hub, "fork").await;
+
+    assert_eq!(
+        origin().await,
+        Some(SessionOrigin::forked_through("original", "claude:s1:a1"))
+    );
+}
+
+#[tokio::test]
+async fn a_marker_that_names_no_chat_still_gives_the_point() {
+    let mut fork = row("fork", "claude", Some("s2"));
+    fork["forkedFrom"] = json!({"sessionId": "original"});
+    let mut journal = answered("a1");
+    journal.push(
+        json!({"itemId": "orca:forked-from", "body": {"kind": "status",
+        "presentation": "forked-from", "text": "Forked from it"}}),
+    );
+    let (_fake, hub) = host_of(vec![(fork, journal)]).await;
+
+    transcript(&hub, "fork").await;
+
+    let listed = rows(&hub).await;
+    assert_eq!(
+        listed[0].uniji.origin.as_deref(),
+        Some(&SessionOrigin::forked_through("original", "a1"))
     );
 }
 

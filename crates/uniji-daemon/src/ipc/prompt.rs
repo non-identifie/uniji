@@ -22,8 +22,9 @@ use super::bind::bind_session;
 use super::close::reopen_unless;
 use super::dispatch::encode_result;
 use crate::hooks::PromptPlace;
+use crate::recording::Recording;
 use crate::session_view::publish_session_changed;
-use crate::state::{HandedPrompt, QueuedReply, SharedState, TurnControl, Withdrawal};
+use crate::state::{HandedPrompt, PromptTx, QueuedReply, SharedState, TurnControl, Withdrawal};
 use crate::unanswered::{never_sent, no_agent_answered};
 
 /// The sender a client names, with the title this daemon holds for it; a
@@ -128,7 +129,7 @@ pub(crate) async fn served_prompt(
     }
     let session_id = params.session_id.to_string();
     let sender = prompt_sender(&params, state).await?;
-    let mut insertion = accept_prompt(params, sender, serde_json::Map::new(), state).await?;
+    let mut insertion = accept_prompt(params, sender, Recording::default(), state).await?;
     let queued = insertion.withdrawal.take().filter(|_| insertion.queued);
     if queued.is_some()
         && let Some(signal) = withdrawal.queued()
@@ -177,7 +178,7 @@ async fn inserted(insertion: Insertion) -> Result<v2::MessageId, RpcError> {
 pub(crate) async fn accept_prompt(
     params: PromptRequest,
     sender: Option<Sender>,
-    extension_meta: serde_json::Map<String, serde_json::Value>,
+    recording: Recording,
     state: &Arc<SharedState>,
 ) -> Result<Insertion, RpcError> {
     let uploader = params.session_id.0.to_string();
@@ -185,7 +186,7 @@ pub(crate) async fn accept_prompt(
         params,
         &uploader,
         sender,
-        extension_meta,
+        recording,
         Revive::Yes,
         Origin::Caller,
         state,
@@ -205,7 +206,7 @@ pub(crate) async fn prompt_fork(
         params,
         source,
         sender,
-        serde_json::Map::new(),
+        Recording::default(),
         Revive::Yes,
         Origin::Caller,
         state,
@@ -215,7 +216,7 @@ pub(crate) async fn prompt_fork(
 }
 
 pub(super) fn archived(session_id: &str) -> RpcError {
-    RpcError::invalid_params(format!("session {session_id} is archived"))
+    uniji_server::placement::archived(session_id)
 }
 
 /// Who a prompt speaks for.
@@ -284,6 +285,9 @@ impl Origin {
                     .is_some()
                 {
                     publish_session_changed(state, session_id).await;
+                }
+                if self != Self::Check {
+                    crate::archive_tool::forget_check(state, session_id).await;
                 }
                 if by_a_person {
                     note_a_person_wrote(state, session_id).await;
@@ -358,7 +362,7 @@ pub(crate) async fn send_hook_prompt(
         params,
         session_id,
         None,
-        marked,
+        Recording::marked(marked).by_a_hook(format!("{} hook", event.as_str())),
         Revive::No,
         Origin::Hook,
         state,
@@ -406,22 +410,34 @@ impl Revive {
     }
 }
 
+fn takes_messages(steered: Option<&TurnControl>, prompts: &PromptTx) -> bool {
+    steered.map_or_else(|| !prompts.is_closed(), TurnControl::takes_steers)
+}
+
 /// Sends a prompt with the session list locked, so the agent cannot repeat a dismissed reason
-/// before the dismissal ends. One that was not sent ends none.
+/// before the dismissal ends. One that was not sent ends none, and closes no question.
 async fn hand_over(
-    state: &SharedState,
-    session_id: &str,
-    ends_dismissal: bool,
+    state: &Arc<SharedState>,
+    session_id: &SessionId,
+    typed: bool,
+    reachable: bool,
     deliver: impl FnOnce() -> bool,
 ) -> bool {
     let mut sessions = state.sessions.lock().await;
+    // Before the send: codex-acp steers a running turn with a dismissal, which would otherwise
+    // land in the turn this message starts.
+    let closed = typed && reachable && state.close_asks_for_message(session_id);
     let sent = deliver();
     if sent
-        && ends_dismissal
+        && typed
         && let Some(entry) = sessions.get_mut(session_id)
         && entry.attention.person_wrote()
     {
         crate::session_file::record_needs_user(state, session_id, &entry.attention).await;
+    }
+    drop(sessions);
+    if closed {
+        publish_session_changed(state, session_id).await;
     }
     sent
 }
@@ -430,7 +446,7 @@ pub(crate) async fn accept_uploaded_prompt(
     mut params: PromptRequest,
     uploader: &str,
     sender: Option<Sender>,
-    extension_meta: serde_json::Map<String, serde_json::Value>,
+    recording: Recording,
     revive: Revive,
     origin: Origin,
     state: &Arc<SharedState>,
@@ -535,16 +551,17 @@ pub(crate) async fn accept_uploaded_prompt(
         key: params.idempotency_key,
         sender,
         hops,
-        extension_meta,
+        recording,
         reply,
         steer: steer_handle.filter(|_| steering),
     };
-    let ends_dismissal = by_a_person && origin == Origin::Caller;
+    let typed = by_a_person && origin == Origin::Caller;
+    let reachable = takes_messages(turn.as_ref().filter(|_| steering), &prompt_tx);
     let deliver = || match &turn {
         Some(turn) if steering => turn.steer(handed),
         _ => prompt_tx.send(handed).is_ok(),
     };
-    let sent = hand_over(state, &params.session_id.0, ends_dismissal, deliver).await;
+    let sent = hand_over(state, &session_id, typed, reachable, deliver).await;
     if !sent {
         origin.count_out(state, &session_id, turn.as_ref()).await;
         // Every path that lowers a turn count publishes the row. No turn ran, so no turn ends.
@@ -572,6 +589,7 @@ pub(crate) fn steer_failure(error: &agent_client_protocol::Error) -> RpcError {
 mod tests {
     use super::*;
     use crate::attention::{Attention, Request};
+    use crate::testing::requests::started;
 
     #[tokio::test]
     async fn only_a_prompt_that_was_sent_ends_a_dismissal() {
@@ -579,27 +597,46 @@ mod tests {
             "stub".to_string(),
             crate::testing::brief_stub_runner("acp", None),
         )]);
-        let created = crate::ipc::handle_request(
-            uniji_protocol::request::ClientRequest::NewSession(
-                uniji_protocol::session::NewSessionRequest::default(),
-            ),
-            &state,
-        )
-        .await
-        .expect("starts");
-        let id = created["sessionId"].as_str().expect("an id").to_string();
+        let id = started(&state, None).await;
         if let Some(entry) = state.sessions.lock().await.get_mut(&id) {
             entry.attention.raise(Request::new("Merge", None), 0);
             entry.attention.dismiss("Merge");
         }
 
-        assert!(!hand_over(&state, &id, true, || false).await);
+        assert!(!hand_over(&state, &id, true, false, || false).await);
         assert_eq!(
             state.sessions.lock().await[&id].attention.dismissed(),
             Some("Merge")
         );
 
-        assert!(hand_over(&state, &id, true, || true).await);
+        assert!(hand_over(&state, &id, true, true, || true).await);
         assert_eq!(state.sessions.lock().await[&id].attention, Attention::Quiet);
+    }
+    #[tokio::test]
+    async fn only_a_message_the_session_takes_closes_its_async_question() {
+        let (state, _events) = crate::testing::harness(vec![(
+            "stub".to_string(),
+            crate::testing::brief_stub_runner("acp", None),
+        )]);
+        let id = started(&state, None).await;
+        let asked = crate::elicitation_lease::Asked {
+            tool_call_id: None,
+            message: "Which store?".to_string(),
+            requested_schema: uniji_protocol::elicitation::ElicitationSchema::default(),
+            url: None,
+            deadline_at: None,
+            meta: None,
+        };
+        let hold = crate::asks::AskHold::until_message();
+        let elicitations = &state.asks.elicitations;
+        let (_params, _answer) = elicitations.register(None, id.clone(), asked, hold, |_| Ok(()));
+
+        assert!(!hand_over(&state, &id, true, false, || false).await);
+        assert!(elicitations.has_pending_for(&id, None), "refused");
+        assert!(hand_over(&state, &id, false, true, || true).await);
+        assert!(elicitations.has_pending_for(&id, None), "not typed");
+
+        assert!(hand_over(&state, &id, true, true, || true).await);
+        assert!(!elicitations.has_pending_for(&id, None));
     }
 }

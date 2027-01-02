@@ -2,12 +2,14 @@
 //! on a session in a managed worktree.
 
 use std::collections::HashSet;
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt as _;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 
 use data_encoding::HEXLOWER;
+use tokio::io::AsyncWriteExt as _;
+use tokio::process::Command;
 
 use uniji_server::repo::detached_git;
 
@@ -26,6 +28,25 @@ fn ref_name(session_id: &str, message_id: &str) -> String {
 #[must_use]
 pub(crate) fn scratch_dir(sessions_dir: &Path) -> PathBuf {
     sessions_dir.with_file_name("checkpoints")
+}
+
+const SCRATCH_PREFIX: &str = "checkpoint-";
+
+/// Removes what a daemon killed mid-reading left in `scratch`. Only for the daemon that holds the
+/// instance, before it reads anything itself.
+pub(crate) fn clear_scratch(scratch: &Path) {
+    let Ok(entries) = std::fs::read_dir(scratch) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let ours = entry
+            .file_name()
+            .as_bytes()
+            .starts_with(SCRATCH_PREFIX.as_bytes());
+        if ours && let Err(error) = std::fs::remove_dir_all(entry.path()) {
+            tracing::warn!(path = %entry.path().display(), %error, "a temporary index was left behind");
+        }
+    }
 }
 
 /// Snapshots `worktree` under the prompt `message_id` names.
@@ -79,7 +100,20 @@ pub(crate) async fn tree_of(
     scratch: &Path,
     carried: &[String],
 ) -> Result<String, String> {
-    let index = TempIndex::new(scratch)?;
+    tree_in(worktree, &TempIndex::new(scratch)?, carried).await
+}
+
+/// [`tree_of`], built in `index`. One made [`TempIndex::apart`] leaves out what git cannot read
+/// rather than fail.
+///
+/// # Errors
+///
+/// As [`tree_of`].
+pub(crate) async fn tree_in(
+    worktree: &Path,
+    index: &TempIndex,
+    carried: &[String],
+) -> Result<String, String> {
     let own = git(
         worktree,
         &["rev-parse", "--path-format=absolute", "--git-path", "index"],
@@ -91,8 +125,8 @@ pub(crate) async fn tree_of(
     {
         return Err(format!("copying the index: {error}"));
     }
-    unflag(worktree, index.path()).await?;
-    git(worktree, &["add", "-A", "--sparse"], Some(index.path())).await?;
+    unflag(worktree, index).await?;
+    stage_all(worktree, index).await?;
     if !carried.is_empty() {
         let list = index.path().with_file_name("carried");
         let mut nul_separated = carried.join("\0");
@@ -110,18 +144,37 @@ pub(crate) async fn tree_of(
                 &from,
                 "--pathspec-file-nul",
             ],
-            Some(index.path()),
+            Some(index),
         )
         .await?;
     }
-    git(worktree, &["write-tree"], Some(index.path())).await
+    git(worktree, &["write-tree"], Some(index)).await
+}
+
+async fn stage_all(worktree: &Path, index: &TempIndex) -> Result<(), String> {
+    let mut args = vec!["add", "-A", "--sparse"];
+    if index.objects.is_none() {
+        return git(worktree, &args, Some(index)).await.map(drop);
+    }
+    args.push("--ignore-errors");
+    let output = git_output(worktree, &args, Some(index), None).await?;
+    match output.status.code() {
+        Some(0) => Ok(()),
+        // What `--ignore-errors` exits with once it has staged every other file.
+        Some(1) => {
+            let error = crate::redact::child_stderr(&output.stderr);
+            tracing::info!(worktree = %worktree.display(), %error, "a diff leaves out what git cannot read");
+            Ok(())
+        }
+        _ => Err(refusal(&args, &output)),
+    }
 }
 
 /// Clears the bits that keep `git add -A` from staging a tracked file's change:
 /// `assume-unchanged` on every entry, so a deletion is seen, and `skip-worktree` on
 /// entries whose file is on disk. A sparse checkout's absent entries keep theirs, so
 /// the tree holds them as committed rather than deleted.
-async fn unflag(worktree: &Path, index: &Path) -> Result<(), String> {
+async fn unflag(worktree: &Path, index: &TempIndex) -> Result<(), String> {
     let listed = git_bytes(worktree, &["ls-files", "-v", "-z"], Some(index), None).await?;
     let mut assumed = Vec::new();
     let mut skipped = Vec::new();
@@ -190,7 +243,7 @@ pub(crate) fn ref_component(session_id: &str) -> String {
 /// part restored.
 pub(crate) async fn restore(worktree: &Path, scratch: &Path, commit: &str) -> Result<(), String> {
     let index = TempIndex::new(scratch)?;
-    git(worktree, &["read-tree", commit], Some(index.path())).await?;
+    git(worktree, &["read-tree", commit], Some(&index)).await?;
     let names = git_bytes(
         worktree,
         &["ls-tree", "-r", "-z", "--name-only", commit],
@@ -221,7 +274,7 @@ pub(crate) async fn restore(worktree: &Path, scratch: &Path, commit: &str) -> Re
     git(
         worktree,
         &["checkout-index", "--all", "--force"],
-        Some(index.path()),
+        Some(&index),
     )
     .await
     .map(drop)
@@ -358,66 +411,126 @@ async fn passes_through_symlink(worktree: &Path, path: &Path) -> bool {
     false
 }
 
-async fn git(dir: &Path, args: &[&str], index: Option<&Path>) -> Result<String, String> {
+pub(crate) async fn git(
+    dir: &Path,
+    args: &[&str],
+    index: Option<&TempIndex>,
+) -> Result<String, String> {
     let stdout = git_bytes(dir, args, index, None).await?;
     Ok(String::from_utf8_lossy(&stdout)
         .trim_end_matches('\n')
         .to_owned())
 }
 
-async fn git_bytes(
-    dir: &Path,
-    args: &[&str],
-    index: Option<&Path>,
-    input: Option<&[u8]>,
-) -> Result<Vec<u8>, String> {
+/// What a reading that leaves the repository alone sets aside of the person's git configuration:
+/// what writes in the repository or runs a program, what refuses a file, and compression, wasted
+/// on objects deleted with the answer.
+const APART: &[&str] = &[
+    "core.splitIndex=false",
+    "core.fsmonitor=false",
+    "core.hooksPath=/dev/null",
+    "core.safecrlf=false",
+    "core.compression=0",
+    "core.looseCompression=0",
+    "diff.suppressBlankEmpty=false",
+];
+
+/// `git` with `args` in `dir`, over `index` where one is given, its output piped.
+pub(crate) fn git_command(dir: &Path, args: &[&str], index: Option<&TempIndex>) -> Command {
     let mut command = detached_git();
+    command.arg("-C").arg(dir);
+    if index.is_some_and(|index| index.objects.is_some()) {
+        for setting in APART {
+            command.args(["-c", setting]);
+        }
+    }
     command
-        .arg("-C")
-        .arg(dir)
         .args(args)
+        .env("LC_ALL", "C")
         .env("GIT_AUTHOR_NAME", "uniji")
         .env("GIT_AUTHOR_EMAIL", "uniji@localhost")
         .env("GIT_COMMITTER_NAME", "uniji")
         .env("GIT_COMMITTER_EMAIL", "uniji@localhost")
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     if let Some(index) = index {
-        command.env("GIT_INDEX_FILE", index);
+        command.env("GIT_INDEX_FILE", &index.path);
+        if let Some(objects) = &index.objects {
+            command
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_OBJECT_DIRECTORY", &objects.own)
+                .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &objects.repository);
+        }
     }
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("running git: {error}"))?;
-    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
-        tokio::io::AsyncWriteExt::write_all(&mut stdin, input)
-            .await
-            .map_err(|error| format!("writing to git: {error}"))?;
-    }
-    let output = child
-        .wait_with_output()
-        .await
-        .map_err(|error| format!("running git: {error}"))?;
+    command
+}
+
+fn refusal(args: &[&str], output: &Output) -> String {
+    format!(
+        "git {}: {}",
+        args.first().copied().unwrap_or_default(),
+        crate::redact::child_stderr(&output.stderr)
+    )
+}
+
+pub(crate) async fn git_bytes(
+    dir: &Path,
+    args: &[&str],
+    index: Option<&TempIndex>,
+    input: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    let output = git_output(dir, args, index, input).await?;
     if !output.status.success() {
-        return Err(format!(
-            "git {}: {}",
-            args.first().copied().unwrap_or_default(),
-            crate::redact::child_stderr(&output.stderr)
-        ));
+        return Err(refusal(args, &output));
     }
     Ok(output.stdout)
 }
 
+async fn git_output(
+    dir: &Path,
+    args: &[&str],
+    index: Option<&TempIndex>,
+    input: Option<&[u8]>,
+) -> Result<Output, String> {
+    let mut command = git_command(dir, args, index);
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("running git: {error}"))?;
+    let stdin = child.stdin.take();
+    let feed = async {
+        match (input, stdin) {
+            (Some(input), Some(mut stdin)) => stdin.write_all(input).await,
+            _ => Ok(()),
+        }
+    };
+    // Together: git may fill its output pipe before it has read all its input.
+    let (written, output) = tokio::join!(feed, child.wait_with_output());
+    let output = output.map_err(|error| format!("running git: {error}"))?;
+    // A git that refused may have closed its input first: its own words say more.
+    if output.status.success() {
+        written.map_err(|error| format!("writing to git: {error}"))?;
+    }
+    Ok(output)
+}
+
 /// A directory created exclusively under a random name and private to the
 /// daemon's user, so nothing can be planted at the index path inside it.
-struct TempIndex {
+pub(crate) struct TempIndex {
     _dir: tempfile::TempDir,
     path: PathBuf,
+    objects: Option<TempObjects>,
+}
+
+/// Where a [`TempIndex`]'s new objects go, and the repository's own they are read beside.
+struct TempObjects {
+    own: PathBuf,
+    /// Quoted as `GIT_ALTERNATE_OBJECT_DIRECTORIES` takes a path.
+    repository: OsString,
 }
 
 impl TempIndex {
@@ -425,7 +538,7 @@ impl TempIndex {
         uniji_config::create_private_dir(scratch)
             .map_err(|error| format!("creating {}: {error}", scratch.display()))?;
         let dir = tempfile::Builder::new()
-            .prefix("checkpoint-")
+            .prefix(SCRATCH_PREFIX)
             .tempdir_in(scratch)
             .map_err(|error| {
                 format!(
@@ -434,12 +547,63 @@ impl TempIndex {
                 )
             })?;
         let path = dir.path().join("index");
-        Ok(Self { _dir: dir, path })
+        Ok(Self {
+            _dir: dir,
+            path,
+            objects: None,
+        })
+    }
+
+    /// One whose objects go with it, so what is built in it leaves nothing in `worktree`'s
+    /// repository.
+    ///
+    /// # Errors
+    ///
+    /// What git or the file system said when a step failed.
+    pub(crate) async fn apart(worktree: &Path, scratch: &Path) -> Result<Self, String> {
+        let mut index = Self::new(scratch)?;
+        let mut repository = git_bytes(
+            worktree,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "objects",
+            ],
+            None,
+            None,
+        )
+        .await?;
+        if repository.last() == Some(&b'\n') {
+            repository.pop();
+        }
+        let own = index.path.with_file_name("objects");
+        tokio::fs::create_dir(&own)
+            .await
+            .map_err(|error| format!("creating {}: {error}", own.display()))?;
+        index.objects = Some(TempObjects {
+            own,
+            repository: quoted(&repository),
+        });
+        Ok(index)
     }
 
     fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// `path` in the double quotes git unquotes, which keep a `:` in it from splitting the list.
+fn quoted(path: &[u8]) -> OsString {
+    let mut quoted = vec![b'"'];
+    for &byte in path {
+        if matches!(byte, b'"' | b'\\') {
+            quoted.push(b'\\');
+        }
+        quoted.push(byte);
+    }
+    quoted.push(b'"');
+    OsString::from_vec(quoted)
 }
 
 #[cfg(test)]
@@ -568,5 +732,19 @@ mod tests {
         assert!(still_symlinks, "a planted symlink was replaced or removed");
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
         assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn clearing_the_scratch_takes_only_what_a_reading_left() {
+        let scratch = tempfile::tempdir().expect("temp dir");
+        let left = TempIndex::new(scratch.path()).expect("made");
+        std::fs::write(left.path(), "index").expect("written");
+        let kept = scratch.path().join("other");
+        std::fs::create_dir(&kept).expect("made");
+
+        clear_scratch(scratch.path());
+
+        assert!(!left.path().exists());
+        assert!(kept.exists());
     }
 }

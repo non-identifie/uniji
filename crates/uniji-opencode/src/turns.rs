@@ -17,6 +17,7 @@ use uniji_protocol::entry::EntryId;
 use uniji_protocol::entry::{EntryBody, v2};
 use uniji_protocol::envelope::RpcError;
 use uniji_protocol::tool_call::{AskedOption, AskedQuestion, ToolCallRole};
+use uniji_server::external_links;
 use uniji_server::fold::{self, TurnState};
 use uniji_server::held::Uploads;
 use uniji_server::sender::Sender;
@@ -48,8 +49,12 @@ pub(crate) struct Own {
     replaced_to: Option<String>,
     /// The call that started each shell, by the `shellID` its tool reports in `metadata`.
     shells: HashMap<String, String>,
-    /// The status each ended shell's call finished at, which `OpenCode` stores as `completed`.
-    ended_shells: HashMap<String, v2::ToolCallStatus>,
+    /// The calls that reported each child session, oldest first, by the `sessionID` the sub-agent
+    /// tool reports in `metadata`: a follow-up names the same child.
+    subagents: HashMap<String, Vec<String>>,
+    /// The status each ended background job's call finished at, which `OpenCode` stores as
+    /// `completed`.
+    ended_jobs: HashMap<String, v2::ToolCallStatus>,
     /// The typed prompts of commands run here, oldest first: each is the next user item `OpenCode`
     /// admits, in the order the commands were posted.
     command_echoes: VecDeque<EntryId>,
@@ -90,7 +95,8 @@ impl Own {
             idles_read: 0,
             replaced_to: None,
             shells: HashMap::new(),
-            ended_shells: HashMap::new(),
+            subagents: HashMap::new(),
+            ended_jobs: HashMap::new(),
             command_echoes: VecDeque::new(),
         }
     }
@@ -114,14 +120,32 @@ impl Own {
         self.shells.get(shell_id).map(String::as_str)
     }
 
-    pub(crate) fn shell_ended(&mut self, call_id: String, status: v2::ToolCallStatus) {
-        self.ended_shells.insert(call_id, status);
+    /// The last call that reported the child session `child_id`, unless it was stopped: a
+    /// follow-up's job starts before its own call is reported, and must not revive that one.
+    pub(crate) fn subagent_call(&self, child_id: &str) -> Option<&str> {
+        let call_id = self.subagents.get(child_id)?.last()?;
+        let stopped = self.ended_jobs.get(call_id) == Some(&v2::ToolCallStatus::Cancelled);
+        (!stopped).then_some(call_id)
+    }
+
+    pub(crate) fn job_ended(&mut self, call_id: String, status: v2::ToolCallStatus) {
+        self.ended_jobs.insert(call_id, status);
     }
 
     fn note_shell(&mut self, call_id: &str, metadata: &Value) {
         if let Some(shell_id) = metadata["shellID"].as_str() {
             self.shells
                 .insert(shell_id.to_string(), call_id.to_string());
+        }
+    }
+
+    /// A call read again keeps its place, so a history read that fails midway moves nothing.
+    fn note_subagent(&mut self, call_id: &str, metadata: &Value) {
+        if let Some(child_id) = metadata["sessionID"].as_str() {
+            let calls = self.subagents.entry(child_id.to_string()).or_default();
+            if !calls.iter().any(|held| held == call_id) {
+                calls.push(call_id.to_string());
+            }
         }
     }
 
@@ -143,6 +167,7 @@ impl Own {
         self.parts.clear();
         self.questions.clear();
         self.shells.clear();
+        self.subagents.clear();
         self.turn = TurnState::default();
         self.ended_before_read = 0;
         self.idles_read = 0;
@@ -211,10 +236,10 @@ pub(crate) async fn user(
     }
     let entry = sink
         .record(move |id| {
-            EntryBody::prompt(
+            external_links::marked(EntryBody::prompt(
                 user_message(id, text, links),
                 sender.map(|sender| sender.session_id),
-            )
+            ))
         })
         .await;
     own.turn.interpose(entry);
@@ -242,7 +267,9 @@ pub(crate) async fn command(
     links: Vec<v2::ContentBlock>,
 ) -> EntryId {
     let entry = sink
-        .record(move |id| EntryBody::UserMessage(user_message(id, text, links)))
+        .record(move |id| {
+            external_links::marked(EntryBody::UserMessage(user_message(id, text, links)))
+        })
         .await;
     own.turn.interpose(entry);
     own.command_echoes.push_back(entry);
@@ -526,6 +553,7 @@ pub(crate) async fn tool_succeeded(sink: &Sink<'_, ()>, own: &mut Own, data: &Va
         return;
     };
     own.note_shell(id, &data["metadata"]);
+    own.note_subagent(id, &data["metadata"]);
     let fields = ToolCallUpdateFields::new()
         .status(ToolCallStatus::Completed)
         .content(contents(own, sink.session_id, id, &data["content"]));
@@ -614,8 +642,8 @@ pub(crate) async fn tool_failed(sink: &Sink<'_, ()>, own: &mut Own, data: &Value
     tool(sink, own, id, fields).await;
 }
 
-/// An ended shell's stored part: a held call keeps its content, whose terminal the store lacks.
-async fn ended_shell(
+/// An ended job's stored part: a held call keeps its content, whose terminal the store lacks.
+async fn ended_job(
     sink: &Sink<'_, ()>,
     own: &mut Own,
     id: &str,
@@ -636,6 +664,9 @@ async fn stored_tool(sink: &Sink<'_, ()>, own: &mut Own, part: &Value) {
     };
     let state = &part["state"];
     own.note_shell(id, &state["metadata"]);
+    if state["status"] != "error" {
+        own.note_subagent(id, &state["metadata"]);
+    }
     let mut fields = ToolCallUpdateFields::new()
         .title(name.to_string())
         .kind(kind(name));
@@ -664,8 +695,8 @@ async fn stored_tool(sink: &Sink<'_, ()>, own: &mut Own, part: &Value) {
             .raw_input(Some(state["input"].clone())),
         _ => fields.status(ToolCallStatus::Pending),
     };
-    if let Some(status) = own.ended_shells.get(id).cloned() {
-        ended_shell(sink, own, id, fields, status).await;
+    if let Some(status) = own.ended_jobs.get(id).cloned() {
+        ended_job(sink, own, id, fields, status).await;
     } else {
         tool(sink, own, id, fields).await;
     }
@@ -754,12 +785,14 @@ pub(crate) async fn stored_message(
 
 pub(crate) async fn turn_ended(sink: &Sink<'_, ()>, stop_reason: &str, live: bool) {
     if sink.transcript.lock().await.turn_open() {
+        external_links::mark_open_turn(sink).await;
         end_turn(sink, stop_reason.to_string(), live).await;
     }
 }
 
 pub(crate) async fn turn_failed(sink: &Sink<'_, ()>, message: Option<String>, live: bool) {
     if sink.transcript.lock().await.turn_open() {
+        external_links::mark_open_turn(sink).await;
         let message = message.unwrap_or_else(|| "OpenCode ended the turn on an error".into());
         fail_turn(sink, RpcError::agent_failed(message, None), live).await;
     }

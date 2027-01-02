@@ -37,8 +37,7 @@ use uniji_protocol::{
     request::ClientRequest,
     session::{
         ArchiveSessionRequest, CloseSessionRequest, ListSessionsRequest, ListSessionsResponse,
-        NewSessionRequest, NewSessionResponse, OpenSessionRequest, OpenSessionResponse, SessionId,
-        SetSessionTitleRequest, SetSessionTitleResponse,
+        NewSessionResponse, SessionId, SetSessionTitleRequest, SetSessionTitleResponse,
     },
 };
 
@@ -57,21 +56,17 @@ use crate::testing::{
     harness_at, named_failing_runner, plain_stub_runner, said, stub_runner, user_text,
 };
 use crate::transport::{ByteLines, ByteSink};
-use crate::turn_end::clear_last_error;
 use serde_json::json;
 use std::sync::atomic::AtomicUsize;
 use support::*;
-use tokio::sync::Mutex;
 use tokio::sync::broadcast;
 use uniji_protocol::daemon::Profile;
-use uniji_protocol::entry::TranscriptEntry;
 use uniji_protocol::initialize::AgentCapabilitiesExt;
 use uniji_protocol::initialize::InitializeRequest;
 use uniji_protocol::initialize::{
     InitializeRequestExt as _, InitializeResponse, InitializeResponseExt as _,
 };
 use uniji_protocol::session::{
-    Checkout, SessionChangedNotification, SessionInfo, SessionInfoCapabilities, SessionInfoMeta,
-    SessionState,
+    Checkout, SessionChangedNotification, SessionInfo, SessionInfoMeta, SessionState,
 };
 use uniji_protocol::{Envelope, RequestId, ResponsePayload, error_code, notification};

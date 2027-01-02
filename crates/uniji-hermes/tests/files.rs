@@ -222,15 +222,18 @@ async fn a_file_over_what_hermes_returns_whole_is_refused_as_too_large() {
 }
 
 #[tokio::test]
-async fn an_image_under_the_root_is_read_by_its_path_and_typed_by_its_bytes() {
+async fn an_image_or_a_pdf_under_the_root_is_read_by_its_path_and_typed_by_its_bytes() {
     const JPEG: &[u8] = b"\xff\xd8\xff\xe0\0\x10JFIF";
+    const PDF: &[u8] = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n";
     let (fake, hub) = with_files().await;
     fake.put_binary("/w/photo.jpg", JPEG);
+    fake.put_binary("/w/paper.pdf", PDF);
     fake.put_file("/w/notes.png", "plain words");
 
     for (path, bytes, mime_type) in [
         ("/w/shot.png", PNG, "image/png"),
         ("/w/photo.jpg", JPEG, "image/jpeg"),
+        ("/w/paper.pdf", PDF, "application/pdf"),
         ("/w/notes.png", b"plain words", "text/plain"),
     ] {
         let read = fetched(&hub, path).await.expect(path);
@@ -247,9 +250,11 @@ async fn a_binary_file_too_large_to_read_is_typed_by_its_name() {
     let (fake, hub) = with_files().await;
     let huge = vec![0; 17 * 1024 * 1024];
     fake.put_binary("/w/huge.png", &huge);
+    fake.put_binary("/w/huge.pdf", &huge);
     fake.put_binary("/w/huge.mov", &huge);
 
     let image = fetched(&hub, "/w/huge.png").await.expect_err("too large");
+    let pdf = fetched(&hub, "/w/huge.pdf").await.expect_err("too large");
     let video = fetched(&hub, "/w/huge.mov").await.expect_err("not served");
     let size = PreviewSize {
         width: 64,
@@ -260,6 +265,7 @@ async fn a_binary_file_too_large_to_read_is_typed_by_its_name() {
         .expect_err("no source to draw from");
 
     assert_eq!(reason(&image), Some("tooLarge"));
+    assert_eq!(reason(&pdf), Some("tooLarge"));
     assert_eq!(reason(&still), Some("noPreview"));
     assert_eq!(video.code, error_code::RESOURCE_NOT_FOUND);
 }
@@ -357,7 +363,7 @@ async fn a_file_a_turn_names_twice_is_asked_for_once() {
 }
 
 /// The tape's resume answer, its rows followed by `rows`.
-fn resumed_with(rows: &[Value]) -> Value {
+pub(crate) fn resumed_with(rows: &[Value]) -> Value {
     let lines: Vec<Value> = common::TAPE
         .lines()
         .skip(1)

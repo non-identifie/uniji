@@ -162,6 +162,15 @@ impl Step<'_> {
         }
     }
 
+    pub(super) fn warn(&self, session: Option<&str>, failure: &Failure) {
+        tracing::warn!(
+            event = %self.hook.event,
+            hook = self.spelling(),
+            session,
+            "a hook {failure}"
+        );
+    }
+
     /// The same hook, ended before the caller stops waiting, whose answer would be lost with it.
     pub(super) fn within(&self, until: Option<Instant>) -> Self {
         let mut hook = self.hook.clone();

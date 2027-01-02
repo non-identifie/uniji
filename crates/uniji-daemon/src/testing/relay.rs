@@ -117,7 +117,7 @@ pub fn relay_servers(
 }
 
 /// A client link to `server`'s protocol, carried in memory.
-fn in_memory(server: Arc<SharedState>) -> ChannelLink {
+pub(super) fn in_memory(server: Arc<SharedState>) -> ChannelLink {
     let (client_side, server_side) = ChannelLink::pair();
     let (ours, theirs) = tokio::io::duplex(1 << 20);
     let (read, write) = tokio::io::split(theirs);
@@ -153,6 +153,10 @@ fn in_memory(server: Arc<SharedState>) -> ChannelLink {
 /// How long a late answer takes: past the ten seconds a call on a relayed server waits.
 pub const LATE: Duration = Duration::from_secs(15);
 
+/// How long a server whose lists are slow takes to open: past a connection's first list, and
+/// inside the ten seconds the next one waits.
+pub const SLOW: Duration = Duration::from_secs(5);
+
 /// What the link to a relayed daemon changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -175,6 +179,12 @@ pub enum Altered {
     ResumesLate,
     /// Its first list is partial and empty, and the whole one asked for next never comes.
     ListedInPart,
+    /// It answers no `session/list` until [`SLOW`] has passed since its link opened.
+    ListsSlow,
+    /// It never answers a `session/list`.
+    ListsUnanswered,
+    /// Its link opens, and it answers nothing, the handshake included.
+    Silent,
     /// It does not serve `session/archive`.
     NoArchive,
     /// Its rows are bots' chats, whose archive it refuses.
@@ -203,6 +213,8 @@ impl Altered {
         match self {
             Self::OpensUnanswered => method == OPEN_SESSION,
             Self::ResumesUnanswered => method == RESUME,
+            Self::ListsUnanswered => method == LIST_SESSIONS,
+            Self::Silent => true,
             _ => false,
         }
     }
@@ -221,11 +233,15 @@ fn altered_link(server: Arc<SharedState>, altered: Altered) -> ChannelLink {
     let (mut to_client, mut from_client) = Link::split(Box::new(near));
     let (mut to_server, mut from_server) = Link::split(Box::new(in_memory(server)));
     let (answers, mut answered) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let open = tokio::time::Instant::now() + SLOW;
     tokio::spawn(async move {
         while let Incoming::Line(line) = from_client.next_incoming().await {
             let request: Value = serde_json::from_str(&line).unwrap_or_default();
             if altered.is_late(&request["method"]) {
                 tokio::time::sleep(LATE).await;
+            }
+            if altered == Altered::ListsSlow && request["method"] == LIST_SESSIONS {
+                tokio::time::sleep_until(open).await;
             }
             if altered == Altered::ListedInPart {
                 if !rereads(&request) && to_server.send_line(&line).await.is_err() {

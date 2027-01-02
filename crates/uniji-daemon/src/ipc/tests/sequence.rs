@@ -1,6 +1,8 @@
 //! Sequence numbers: what a record carries and what a subscription or open reports.
 
 use super::*;
+use crate::testing::requests::opened;
+use crate::testing::stored_header;
 
 /// The claim the whole design rests on: a record's `seq` is its ordinal in
 /// the file. Asserted against the file itself rather than against a second
@@ -12,31 +14,7 @@ async fn a_records_seq_is_its_ordinal_in_the_file() {
     let session_id = "stub:1:s";
     let transcript = Arc::new(Transcript::held(Vec::new()));
 
-    crate::session_file::persist_header(
-        &state,
-        &crate::session_file::SessionHeader {
-            version: crate::stored::FORMAT_VERSION,
-            session_id: session_id.to_string(),
-            label: "Session 1".to_string(),
-            label_n: 1,
-            adapter: "stub".to_string(),
-            generation: 1,
-            created_at: 1,
-            acp_session_id: None,
-            cwd: None,
-            worktree: None,
-            repo: None,
-            notify: true,
-            scripted: false,
-            unattended: false,
-            parent: None,
-            origin: None,
-            inherits_through: None,
-            unfinished_turn: None,
-            subagent: false,
-        },
-    )
-    .await;
+    crate::session_file::persist_header(&state, &stored_header(session_id, 1)).await;
     for text in ["one", "two", "three"] {
         record_entry(&state, session_id, &transcript, user_text(text)).await;
     }
@@ -56,17 +34,12 @@ async fn a_records_seq_is_its_ordinal_in_the_file() {
 #[tokio::test]
 async fn an_unknown_topic_is_refused_rather_than_silently_accepted() {
     let state = test_state();
-    let mut promoted = None;
-    initialize(&mut promoted, &state).await;
+    let mut wire = Wire::open(&state).await;
 
-    let error = dispatch(
-        method::SUBSCRIBE,
-        json!({"topic": "readouts:usage"}),
-        &mut promoted,
-        &state,
-    )
-    .await
-    .expect_err("an unknown topic is refused");
+    let error = wire
+        .call(method::SUBSCRIBE, json!({"topic": "readouts:usage"}))
+        .await
+        .expect_err("an unknown topic is refused");
 
     assert_eq!(error.code, error_code::INVALID_PARAMS);
 }
@@ -74,17 +47,11 @@ async fn an_unknown_topic_is_refused_rather_than_silently_accepted() {
 #[tokio::test]
 async fn the_session_list_is_subscribed_as_sessions() {
     let state = test_state();
-    let mut promoted = None;
-    initialize(&mut promoted, &state).await;
+    let mut wire = Wire::open(&state).await;
 
-    dispatch(
-        method::SUBSCRIBE,
-        json!({"topic": "sessions"}),
-        &mut promoted,
-        &state,
-    )
-    .await
-    .expect("the session list's topic is `sessions`");
+    wire.call(method::SUBSCRIBE, json!({"topic": "sessions"}))
+        .await
+        .expect("the session list's topic is `sessions`");
 }
 
 /// The reply names the session list's count.
@@ -92,16 +59,11 @@ async fn the_session_list_is_subscribed_as_sessions() {
 async fn a_subscription_answers_its_topics_current_seq() {
     let state = test_state();
     state.publish(session_event_on_the_list(1));
-    let mut promoted = None;
-    initialize(&mut promoted, &state).await;
-    let result = dispatch(
-        method::SUBSCRIBE,
-        json!({"topic": "sessions"}),
-        &mut promoted,
-        &state,
-    )
-    .await
-    .expect("subscribed");
+    let mut wire = Wire::open(&state).await;
+    let result = wire
+        .call(method::SUBSCRIBE, json!({"topic": "sessions"}))
+        .await
+        .expect("subscribed");
     assert_eq!(
         result,
         json!({"topic": "sessions", "seq": state.session_list_seq()})
@@ -121,74 +83,10 @@ async fn open_session_carries_the_sequence_its_snapshot_reflects() {
     }
     state.sessions.lock().await.insert(
         session_id.to_string(),
-        SessionEntry {
-            last_prompt_at: None,
-            label_origin: LabelOrigin::Ordinal,
-            title_requests: crate::state::TitleRequests::default(),
-            label: "Session 1".to_string(),
-            label_n: 1,
-            adapter: "stub".to_string(),
-            generation: 1,
-            created_at: 1,
-            acp_session_id: None,
-            cwd: None,
-            repo: None,
-            worktree: None,
-            source_worktree: None,
-            errored: false,
-            prompt_tx: None,
-            binding: Arc::new(Mutex::new(())),
-            admission: Arc::default(),
-            turn: None,
-            transcript: Arc::clone(&transcript),
-            last_activity_at: None,
-            last_error: None,
-            config: crate::config::SessionConfig::default(),
-            config_handle: None,
-            steer_handle: None,
-            prompt_capabilities: None,
-            forks: false,
-            system_prompt: None,
-            system_prompt_offer: None,
-            client_setup: crate::client_setup::ClientSetup::default(),
-            setup_offer: uniji_protocol::session::SetupOffer::default(),
-            started_with_config: false,
-            archived_at: None,
-            usage: None,
-            available_commands: Vec::new(),
-            async_tasks: crate::air_tasks::AsyncTasks::default(),
-            prompt_suggestions: crate::air_suggestions::Predicted::default(),
-            agent_cursors: crate::agent_cursors::AgentCursors::default(),
-            message_hops: 0,
-            unread_since: None,
-            pending_context_lost: None,
-            pending_worktree_recut: None,
-            pending_worktree_unrestored: None,
-            mark: uniji_protocol::session::SessionMark::Unmarked,
-            pending_archive: None,
-            archive_arm: 0,
-            attention: crate::attention::Attention::default(),
-            finish_notice: None,
-            notify: true,
-            scripted: false,
-            unattended: false,
-            parent: None,
-            origin: None,
-            inherits_through: None,
-            unfinished_turn: None,
-        },
+        entry_for(session_id, Arc::clone(&transcript)),
     );
 
-    let opened = handle_request(
-        ClientRequest::OpenSession(OpenSessionRequest {
-            session_id: session_id.to_string(),
-            limit: None,
-        }),
-        &state,
-    )
-    .await
-    .expect("the session opens");
-    let opened: OpenSessionResponse = serde_json::from_value(opened).expect("decodes");
+    let opened = opened(&state, session_id).await;
 
     assert_eq!(opened.transcript.len(), 2);
     assert_eq!(

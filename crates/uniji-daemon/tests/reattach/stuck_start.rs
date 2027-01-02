@@ -9,11 +9,7 @@ use super::*;
 #[test]
 fn a_session_whose_agent_never_initialized_is_prompted_again_on_a_fresh_host() {
     let mut restart = Restart::new();
-    let id = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        prompt(&state, &id).await;
-        id
-    });
+    let id = restart.first_daemon_idle();
     restart.lose_hosts();
 
     let asked = Gate::closed();

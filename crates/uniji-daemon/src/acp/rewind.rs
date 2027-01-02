@@ -5,58 +5,28 @@ use std::sync::Arc;
 use agent_client_protocol::Agent;
 use agent_client_protocol::v1::ConnectionTo;
 use anyhow::Result;
+use tokio::sync::oneshot;
 
-use uniji_protocol::{RpcError, session::SessionId};
+use uniji_protocol::RpcError;
 
 use super::agent_session::{
-    Bound, adapter_session_meta, close_unused, create_session, fork_session, refusal_of,
+    Bound, NewMeta, adapter_session_meta, close_unused, create_session, fork_session, refusal_of,
 };
 use super::bind::install_bound;
 use super::offers::Offers;
 use crate::config::SessionConfig;
-use crate::fork::AgentCut;
 use crate::session_file::persist_rewound;
-use crate::state::{DaemonCommand, SharedState};
-
-/// What a rewind rebinds: the daemon session, the ACP session it forks and where,
-/// and the first entry it drops.
-struct RewoundTarget {
-    session_id: SessionId,
-    acp_session_id: String,
-    cwd: std::path::PathBuf,
-    cut: Option<AgentCut>,
-    from: uniji_protocol::entry::EntryId,
-    files: Option<crate::checkpoint::Restore>,
-}
+use crate::state::{RewoundTarget, SharedState};
 
 pub(super) fn spawn_rebind_rewound(
-    command: DaemonCommand,
+    target: RewoundTarget,
+    reply: oneshot::Sender<Result<(), RpcError>>,
     cx: &ConnectionTo<Agent>,
     state: &Arc<SharedState>,
     adapter: &str,
     generation: u64,
     offers: Offers,
 ) {
-    let DaemonCommand::RebindRewound {
-        session_id,
-        acp_session_id,
-        cwd,
-        cut,
-        from,
-        files,
-        reply,
-    } = command
-    else {
-        return;
-    };
-    let target = RewoundTarget {
-        session_id,
-        acp_session_id,
-        cwd,
-        cut,
-        from,
-        files,
-    };
     if !offers.verbs.fork {
         let _ = reply.send(Err(uniji_protocol::session::rewind_unsupported(
             &target.session_id,
@@ -110,7 +80,15 @@ async fn rebind_rewound(
         fork_session(&cx, &cwd, acp_session_id, cut, handed, instructions).await
     } else {
         let meta = adapter_session_meta(&state, &session_id).await;
-        create_session(&cx, &cwd, handed, Vec::new(), instructions, meta).await
+        create_session(
+            &cx,
+            &cwd,
+            handed,
+            Vec::new(),
+            instructions,
+            NewMeta::Wanted(meta),
+        )
+        .await
     };
     let (session, declared) = opened.map_err(|error| refusal_of(&error.into()))?;
     if let Some(files) = &files
@@ -151,6 +129,7 @@ async fn rebind_rewound(
     let bound = Bound {
         channel: Box::new(session),
         inherited_turn: None,
+        taken_back: false,
         config: Some(SessionConfig::declared(&declared)),
         rebound_to: Some(declared.session_id),
         context_lost: None,

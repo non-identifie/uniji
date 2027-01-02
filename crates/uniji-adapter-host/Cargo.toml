@@ -26,6 +26,7 @@ uniji-config = { workspace = true }
 uniji-server = { workspace = true }
 agent-client-protocol = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "sync", "fs", "process", "time", "signal"] }
+tokio-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }

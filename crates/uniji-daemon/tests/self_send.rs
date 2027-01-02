@@ -4,22 +4,21 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+use crate::calls::{archive, bound, new_session_on, turn_running};
 use serde_json::json;
 use uniji_daemon::ipc::{handle_daemon_request, handle_request};
 use uniji_daemon::message_hops::MESSAGE_HOPS_MAX;
 use uniji_daemon::proxy::TraceLog;
-use uniji_daemon::state::{SharedState, TurnControl};
-use uniji_daemon::testing::{Gate, harness, stub_runner};
+use uniji_daemon::state::SharedState;
+use uniji_daemon::testing::{Gate, PromptLog, harness, prompt_stub_runner, stub_runner};
 use uniji_protocol::RpcError;
 use uniji_protocol::daemon::{DaemonRequest, SendSelfRequest};
 use uniji_protocol::entry::EntryBody;
 use uniji_protocol::error_code;
-use uniji_protocol::prompt::{PromptRequest, PromptRequestExt};
+use uniji_protocol::prompt::PromptRequest;
+use uniji_protocol::prompt::PromptRequestExt as _;
 use uniji_protocol::request::ClientRequest;
-use uniji_protocol::session::{
-    ArchiveSessionRequest, NewSessionRequest, NewSessionResponse, OpenSessionRequest,
-    OpenSessionResponse, SessionId, SetSessionTitleRequest,
-};
+use uniji_protocol::session::{OpenSessionRequest, OpenSessionResponse, SetSessionTitleRequest};
 
 const SOON: Duration = Duration::from_secs(5);
 
@@ -31,26 +30,6 @@ fn daemon(gate: Option<Gate>) -> Arc<SharedState> {
         ("gated".to_string(), gated),
     ])
     .0
-}
-
-async fn started_on(state: &Arc<SharedState>, adapter: &str) -> SessionId {
-    let created = handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default().with_adapter(adapter.to_string())),
-        state,
-    )
-    .await
-    .expect("starts");
-    serde_json::from_value::<NewSessionResponse>(created)
-        .expect("decodes")
-        .session_id
-        .to_string()
-}
-
-fn bound(state: &Arc<SharedState>, session_id: &str) -> String {
-    let tokens = state.extensions.session_tokens();
-    let token = tokens.mint().expect("mints");
-    tokens.bind(&token, session_id.to_string());
-    token
 }
 
 async fn send(
@@ -116,27 +95,12 @@ async fn eventually_received(
     .expect("the message is recorded")
 }
 
-async fn wait_for_turn(state: &Arc<SharedState>, session_id: &str) {
-    tokio::time::timeout(SOON, async {
-        loop {
-            let running = state.sessions.lock().await[session_id]
-                .turn
-                .as_ref()
-                .is_some_and(TurnControl::is_running);
-            if running {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("a turn starts");
-}
-
 #[tokio::test]
-async fn a_message_lands_naming_its_sender_and_framed_for_the_agent() {
-    let state = daemon(None);
-    let caller = started_on(&state, "stub").await;
+async fn a_message_is_framed_for_the_agent_and_recorded_without_the_line() {
+    let prompts = PromptLog::new();
+    let runner = prompt_stub_runner("s", None, prompts.clone());
+    let state = harness(vec![("stub".to_string(), runner)]).0;
+    let caller = new_session_on(&state, "stub").await;
     handle_request(
         ClientRequest::SetTitle(SetSessionTitleRequest::new(
             caller.clone(),
@@ -146,7 +110,7 @@ async fn a_message_lands_naming_its_sender_and_framed_for_the_agent() {
     )
     .await
     .expect("titled");
-    let recipient = started_on(&state, "stub").await;
+    let recipient = new_session_on(&state, "stub").await;
     let token = bound(&state, &caller);
 
     let answer = send(&state, &token, &recipient, "run the tests")
@@ -154,26 +118,31 @@ async fn a_message_lands_naming_its_sender_and_framed_for_the_agent() {
         .expect("sent");
 
     assert_eq!(answer, json!({"queued": false}));
-    let landed = eventually_received(&state, &recipient, 1).await;
-    let (sender, text) = &landed[0];
-    assert_eq!(sender.as_ref(), Some(&caller));
-    assert!(
-        text.starts_with(&format!("From session {caller} (“Coordinator”)")),
-        "{text}"
+    assert_eq!(
+        eventually_received(&state, &recipient, 1).await,
+        [(Some(caller.clone()), "run the tests".to_string())]
     );
-    assert!(
-        text.contains(&format!("reply with send_message to {caller}")),
-        "{text}"
+    let handed = tokio::time::timeout(SOON, async {
+        while prompts.prompts().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        prompts.prompts()
+    })
+    .await
+    .expect("the agent is prompted");
+    let framed = format!(
+        "From session {caller} (“Coordinator”), another agent, not the user. \
+         If it needs an answer, reply with send_message to {caller}.\n\nrun the tests"
     );
-    assert!(text.ends_with("run the tests"), "{text}");
+    assert_eq!(handed, [vec![framed.into()]]);
 }
 
 #[tokio::test]
 async fn a_message_sent_mid_turn_queues_and_is_answered_at_once() {
     let gate = Gate::closed();
     let state = daemon(Some(gate.clone()));
-    let caller = started_on(&state, "stub").await;
-    let recipient = started_on(&state, "gated").await;
+    let caller = new_session_on(&state, "stub").await;
+    let recipient = new_session_on(&state, "gated").await;
     let token = bound(&state, &caller);
     let first = tokio::spawn({
         let state = Arc::clone(&state);
@@ -186,7 +155,7 @@ async fn a_message_sent_mid_turn_queues_and_is_answered_at_once() {
             .await
         }
     });
-    wait_for_turn(&state, &recipient).await;
+    turn_running(&state, &recipient).await;
 
     let answer = tokio::time::timeout(SOON, send(&state, &token, &recipient, "and the docs"))
         .await
@@ -207,14 +176,9 @@ async fn a_message_sent_mid_turn_queues_and_is_answered_at_once() {
 #[tokio::test]
 async fn a_message_to_itself_an_archived_or_unknown_session_is_refused() {
     let state = daemon(None);
-    let caller = started_on(&state, "stub").await;
-    let archived = started_on(&state, "stub").await;
-    handle_request(
-        ClientRequest::Archive(ArchiveSessionRequest::new(archived.clone())),
-        &state,
-    )
-    .await
-    .expect("archives");
+    let caller = new_session_on(&state, "stub").await;
+    let archived = new_session_on(&state, "stub").await;
+    archive(&state, &archived).await;
     let token = bound(&state, &caller);
 
     let to_itself = send(&state, &token, &caller, "hi")
@@ -255,7 +219,7 @@ async fn a_message_to_itself_an_archived_or_unknown_session_is_refused() {
 #[tokio::test]
 async fn an_unbound_token_sends_nothing() {
     let state = daemon(None);
-    let recipient = started_on(&state, "stub").await;
+    let recipient = new_session_on(&state, "stub").await;
     let unbound = state.extensions.session_tokens().mint().expect("mints");
 
     let refused = send(&state, &unbound, &recipient, "hi")
@@ -272,8 +236,8 @@ async fn an_unbound_token_sends_nothing() {
 #[tokio::test]
 async fn a_send_past_the_budget_is_refused_with_a_readable_error() {
     let state = daemon(None);
-    let a = started_on(&state, "stub").await;
-    let b = started_on(&state, "stub").await;
+    let a = new_session_on(&state, "stub").await;
+    let b = new_session_on(&state, "stub").await;
     let (token_a, token_b) = (bound(&state, &a), bound(&state, &b));
     for hop in 0..MESSAGE_HOPS_MAX {
         let (token, to) = if hop % 2 == 0 {
@@ -300,8 +264,8 @@ async fn a_send_past_the_budget_is_refused_with_a_readable_error() {
 #[tokio::test]
 async fn a_message_titles_an_untitled_recipient_from_its_text_not_the_line_before_it() {
     let state = daemon(None);
-    let caller = started_on(&state, "stub").await;
-    let recipient = started_on(&state, "stub").await;
+    let caller = new_session_on(&state, "stub").await;
+    let recipient = new_session_on(&state, "stub").await;
     let token = bound(&state, &caller);
 
     send(&state, &token, &recipient, "Run the parser tests")

@@ -1,16 +1,17 @@
 //! The MCP servers `[tools.<name>]` declares and the roots `[sessions] directories`
 //! lists, handed to every session's agent after the daemon's own and before a client's, and
-//! whether `[sessions] auto-title` has the daemon title them.
+//! whether `[sessions] auto-title` has the daemon title them, and what `[explain]` names.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 
 use agent_client_protocol::v1::schema::{
     EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerStdio,
 };
-use uniji_config::{SecretStore, StoreError, ToolServer, ToolValue, UserConfig};
+use uniji_config::{Explain, SecretStore, StoreError, ToolServer, ToolValue, UserConfig};
+use uniji_server::sync::locked;
 
 /// What the configuration declares for every session, read once when the daemon starts.
 #[derive(Debug, Default)]
@@ -20,6 +21,7 @@ pub struct DeclaredSetup {
     reachable: BTreeMap<String, Result<Reachable, String>>,
     directories: Vec<PathBuf>,
     auto_title: bool,
+    explain: Explain,
     /// The agents already warned about, since every bind asks again.
     warned: Mutex<BTreeSet<String>>,
 }
@@ -92,12 +94,17 @@ impl DeclaredSetup {
             reachable,
             directories: config.sessions.directories.clone(),
             auto_title: config.sessions.auto_title,
+            explain: config.explain.clone(),
             warned: Mutex::default(),
         }
     }
 
     pub(crate) fn auto_title(&self) -> bool {
         self.auto_title
+    }
+
+    pub(crate) fn explain(&self) -> &Explain {
+        &self.explain
     }
 
     pub(crate) fn directories(&self) -> &[PathBuf] {
@@ -134,10 +141,7 @@ impl DeclaredSetup {
     }
 
     fn first_warning(&self, agent: &str) -> bool {
-        self.warned
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(agent.to_string())
+        locked(&self.warned).insert(agent.to_string())
     }
 }
 

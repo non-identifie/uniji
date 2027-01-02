@@ -186,6 +186,8 @@ behaviour, the page is.
 | [Steering](./steering.md) | A prompt delivered as a steer, and `capabilities.steer` |
 | [Rewind](./rewind.md) | `_sh.uniji/session/rewind`, and `capabilities.rewind` |
 | [Fork](./fork.md) | `session/fork`, and `capabilities.fork` |
+| [Session diff](./session-diff.md) | `_sh.uniji/session/diff`: what a session's worktree changed |
+| [Session references](./session-references.md) | `_sh.uniji/session/references`: what a session's transcript names or holds |
 | [Push](./push.md) | `_sh.uniji/push/register`, what a server posts to a push service, `_sh.uniji/client/presence`, and a session's `notify` |
 
 ### Transcript
@@ -197,6 +199,7 @@ behaviour, the page is.
 | [Files](./files.md) | `_sh.uniji/file/upload` and `_sh.uniji/file/fetch` |
 | [File links](./file-links.md) | Optional. Which paths and URLs in an agent's message a server marks as links to a file |
 | [Session links](./session-links.md) | Optional. Which spans of an agent's message a server marks as naming another session |
+| [External links](./external-links.md) | Optional. Which spans of a message a server marks as referring to another system, such as an issue |
 
 ### Asking
 

@@ -39,6 +39,7 @@ fn state(sessions_dir: std::path::PathBuf, trusted_write_timeout: Duration) -> A
         sessions: Mutex::new(HashMap::new()),
         deleted: std::sync::Mutex::default(),
         side_chats: std::sync::Mutex::default(),
+        toolless: std::sync::Mutex::default(),
         events_tx,
         numbered: uniji_daemon::state::NumberedStream::with_depth(CHANNEL_DEPTH),
         lists_answered: uniji_daemon::state::ListsAnswered::default(),

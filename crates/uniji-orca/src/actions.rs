@@ -8,9 +8,9 @@ use uniji_protocol::session::{
     CloseSessionRequest, CloseSessionResponse, DeleteSessionRequest, DeleteSessionResponse,
     MarkReadRequest, MarkReadResponse, SetSessionTitleRequest, is_generated_title,
 };
-use uniji_server::backend::Reply;
+use uniji_server::backend::{Reply, encoded};
 
-use crate::hub::{Hub, encoded, failure, request_failure};
+use crate::hub::{Hub, failure, request_failure};
 use crate::list::publish;
 use crate::marks;
 

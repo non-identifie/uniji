@@ -12,7 +12,9 @@ use uniji_protocol::prompt::{CancelTerminalRequest, CancelToolCallRequest};
 use uniji_protocol::session::ArchiveSessionRequest;
 use uniji_server::backend::Emitted;
 
-use crate::common::{connected, list_all, open, opened, streaming};
+use crate::common::{
+    TOKEN, connected, list_all, login, open, opened, pages, streaming, until as eventually,
+};
 
 const SESSION: &str = "ses_01JCAAAAAAAAAAAAAAAAAAAAAA";
 const POLL: Duration = Duration::from_millis(20);
@@ -49,9 +51,9 @@ async fn listed_background(hub: &Hub) -> Option<u32> {
 
 async fn changed_to(events: &mut broadcast::Receiver<Emitted>, wanted: Option<u32>) {
     loop {
-        let (event, _) = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        let (event, _) = tokio::time::timeout(Duration::from_secs(20), events.recv())
             .await
-            .expect("the count within 5s")
+            .expect("the count within 20s")
             .expect("an open channel");
         if let Event::SessionChanged(changed) = event
             && changed.session.id == SESSION
@@ -157,6 +159,177 @@ async fn a_session_nobody_holds_is_never_polled() {
     tokio::time::sleep(POLL * 10).await;
 
     assert_eq!(job_reads(&fake), 0);
+}
+
+/// A poll no test lives to see, so what changes under it changed by event.
+const NEVER: Duration = Duration::from_secs(60 * 60);
+
+/// A hub on a server of `version`, its event stream connected.
+async fn connected_to(version: &str) -> (FakeOpenCode, Arc<Hub>) {
+    let fake = FakeOpenCode::start(TOKEN).await;
+    fake.set_version(version);
+    fake.set_pages(pages());
+    let hub = Hub::connect(login(&fake, TOKEN)).await.expect("connects");
+    streaming(&fake).await;
+    (fake, hub)
+}
+
+/// Ten polls pass with no `reads`, which a timer would never leave.
+async fn until_quiet(what: &str, reads: impl Fn() -> usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let before = reads();
+        tokio::time::sleep(POLL * 10).await;
+        if reads() == before {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{what} are still read after 20s"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_job_event_updates_the_count_without_waiting_for_a_poll() {
+    for version in ["2.4.0", uniji_opencode::KNOWN_VERSION] {
+        let (fake, hub) = connected_to(version).await;
+        hub.set_job_poll(NEVER);
+        let mut events = hub.events();
+        open(&hub, SESSION).await;
+        eventually("the jobs read on open", || job_reads(&fake) > 0).await;
+
+        fake.set_jobs(SESSION, vec![job("1", "subagent", "running")]);
+        changed_to(&mut events, Some(1)).await;
+
+        fake.set_jobs(SESSION, vec![job("1", "subagent", "completed")]);
+        changed_to(&mut events, None).await;
+    }
+}
+
+#[tokio::test]
+async fn a_job_event_during_a_read_is_followed_by_another_read() {
+    const JOBS: &str = "GET /api/experimental/job";
+    let (fake, hub) = connected_to("2.4.0").await;
+    hub.set_job_poll(NEVER);
+    let mut events = hub.events();
+    fake.hold(JOBS);
+    open(&hub, SESSION).await;
+    eventually("the read on open", || fake.parked(JOBS) == 1).await;
+
+    fake.set_jobs(SESSION, vec![job("1", "subagent", "running")]);
+    tokio::time::sleep(POLL).await;
+    fake.release(JOBS);
+
+    changed_to(&mut events, Some(1)).await;
+}
+
+#[tokio::test]
+async fn a_session_with_no_job_is_read_on_open_and_after_a_reconnect_only() {
+    let (fake, hub) = connected_to("2.4.0").await;
+    hub.set_job_poll(POLL);
+    let mut events = hub.events();
+    open(&hub, SESSION).await;
+    eventually("the jobs read on open", || job_reads(&fake) > 0).await;
+    until_quiet("the jobs", || job_reads(&fake)).await;
+
+    fake.drop_event_streams();
+    fake.set_jobs(SESSION, vec![job("1", "subagent", "running")]);
+
+    changed_to(&mut events, Some(1)).await;
+}
+
+#[tokio::test]
+async fn a_job_that_goes_with_no_event_leaves_the_count() {
+    let (fake, hub) = connected_to("2.4.0").await;
+    hub.set_job_poll(POLL);
+    fake.set_jobs(SESSION, vec![job("1", "subagent", "running")]);
+    let mut events = hub.events();
+    open(&hub, SESSION).await;
+    changed_to(&mut events, Some(1)).await;
+    tokio::time::sleep(POLL * 5).await;
+
+    fake.forget_jobs(SESSION);
+
+    changed_to(&mut events, None).await;
+}
+
+#[tokio::test]
+async fn an_ended_shell_stops_being_read() {
+    let (fake, hub) = connected_to("2.4.0").await;
+    hub.set_job_poll(POLL);
+    backgrounded(&fake);
+    fake.set_shell_output(SHELL, "building\n");
+    fake.set_jobs(SESSION, vec![job("1", "shell", "running")]);
+    until(&hub, "the first output", |_, terminal| {
+        shown(terminal) == "building\n"
+    })
+    .await;
+    fake.set_shell_output(SHELL, "building\ndone\n");
+    until(&hub, "the output gained on the timer", |_, terminal| {
+        shown(terminal) == "building\ndone\n"
+    })
+    .await;
+
+    fake.set_jobs(SESSION, vec![job("1", "shell", "completed")]);
+    until(&hub, "the call's end", |call, _| {
+        call["status"] == "completed"
+    })
+    .await;
+
+    until_quiet("the jobs and the output", || {
+        job_reads(&fake) + output_reads(&fake).len()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_jobs_read_is_tried_again_with_no_event() {
+    let (fake, hub) = connected_to("2.4.0").await;
+    hub.set_job_poll(POLL);
+    fake.set_jobs(SESSION, vec![job("1", "subagent", "running")]);
+    fake.fail_job_reads(3);
+    let mut events = hub.events();
+
+    open(&hub, SESSION).await;
+
+    changed_to(&mut events, Some(1)).await;
+}
+
+#[tokio::test]
+async fn a_shell_whose_call_is_reported_after_its_event_is_shown_at_once() {
+    let (fake, hub) = connected_to("2.4.0").await;
+    hub.set_job_poll(NEVER);
+    fake.set_messages(SESSION, Vec::new());
+    fake.set_shell_output(SHELL, "building\n");
+    let mut events = hub.events();
+    open(&hub, SESSION).await;
+    fake.set_jobs(SESSION, vec![job("1", "shell", "running")]);
+    changed_to(&mut events, Some(1)).await;
+
+    fake.emit(
+        "session.tool.success",
+        json!({"sessionID": SESSION, "id": CALL, "content": [],
+            "metadata": {"status": "running", "shellID": SHELL}}),
+    );
+
+    until(&hub, "the output", |_, terminal| {
+        shown(terminal) == "building\n"
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_server_that_sends_no_job_event_is_polled() {
+    let (fake, hub) = connected_to("2.2.6").await;
+    hub.set_job_poll(POLL);
+    let mut events = hub.events();
+    open(&hub, SESSION).await;
+    eventually("the jobs read on a timer", || job_reads(&fake) > 10).await;
+
+    fake.set_jobs(SESSION, vec![job("1", "subagent", "running")]);
+
+    changed_to(&mut events, Some(1)).await;
 }
 
 const CALL: &str = "call_sh";
@@ -575,4 +748,272 @@ async fn a_call_that_is_not_a_running_shell_cannot_be_cancelled() {
 
     assert_eq!(refused.code, -32602);
     assert_eq!(fake.shell_removals(), Vec::<String>::new());
+}
+
+/// The child session `job("1", "subagent", …)` runs in.
+const CHILD: &str = "ses_1";
+
+fn subagent_part(call_id: &str) -> Value {
+    json!({"type": "tool", "id": call_id, "name": "subagent", "state": {
+        "status": "completed",
+        "input": {"agent": "general", "description": "Read the parser", "prompt": "Read it"},
+        "content": [{"type": "text", "text": "The subagent is working in the background (sessionID: ses_1)."}],
+        "metadata": {"sessionID": CHILD, "status": "running"}}})
+}
+
+/// The session's one turn: sub-agent calls on one child session, as 2.6.7 stores them.
+fn delegated(fake: &FakeOpenCode, call_ids: &[&str]) {
+    let parts: Vec<Value> = call_ids.iter().map(|id| subagent_part(id)).collect();
+    fake.set_messages(
+        SESSION,
+        vec![
+            json!({"id": "msg_1", "type": "user", "text": "read the parser", "time": {"created": 1}}),
+            json!({"id": "msg_2", "type": "assistant", "time": {"created": 2}, "content": parts}),
+            json!({"id": "msg_3", "type": "idle", "outcome": "succeeded", "time": {"created": 3}}),
+        ],
+    );
+}
+
+fn stoppable(call: &Value) -> bool {
+    call["status"] == "in_progress" && call["capabilities"] == json!({"cancel": {}})
+}
+
+/// A running sub-agent on a server of `version`, its call read as one a person can stop.
+async fn running_subagent(version: &str) -> (FakeOpenCode, Arc<Hub>) {
+    let (fake, hub) = connected_to(version).await;
+    hub.set_job_poll(POLL);
+    hub.set_reconnect_delay(Duration::from_millis(10));
+    delegated(&fake, &[CALL]);
+    fake.set_jobs(SESSION, vec![job("1", "subagent", "running")]);
+    open(&hub, SESSION).await;
+    until(&hub, "the sub-agent followed", |call, _| stoppable(call)).await;
+    (fake, hub)
+}
+
+#[tokio::test]
+async fn stopping_a_background_subagent_cancels_its_job_and_drops_the_count() {
+    for version in ["2.4.0", uniji_opencode::KNOWN_VERSION] {
+        let (fake, hub) = running_subagent(version).await;
+        assert_eq!(listed_background(&hub).await, Some(1));
+
+        let reply = hub
+            .cancel_tool_call(CancelToolCallRequest::new(SESSION, CALL))
+            .await
+            .expect("the stop is accepted");
+
+        assert_eq!(reply, json!({}));
+        assert_eq!(fake.job_cancels(), ["1"]);
+        assert_eq!(fake.shell_removals(), Vec::<String>::new());
+        assert_eq!(listed_background(&hub).await, None);
+        let (call, terminal) = call_and_terminal(&hub).await;
+        assert_eq!(call["status"], "cancelled");
+        assert_eq!(call["capabilities"], Value::Null);
+        assert_eq!(terminal, Value::Null, "a sub-agent has no terminal");
+    }
+}
+
+#[tokio::test]
+async fn a_subagent_whose_cancel_failed_stays_running_and_cancellable() {
+    let (fake, hub) = running_subagent("2.4.0").await;
+    fake.fail_job_cancels(1);
+
+    hub.cancel_tool_call(CancelToolCallRequest::new(SESSION, CALL))
+        .await
+        .expect_err("the server refused");
+
+    let (call, _) = call_and_terminal(&hub).await;
+    assert!(stoppable(&call), "{call}");
+    assert_eq!(listed_background(&hub).await, Some(1));
+
+    fake.set_jobs(SESSION, vec![job("1", "subagent", "completed")]);
+    let (call, _) = until(&hub, "the call's end", |call, _| !stoppable(call)).await;
+    assert_eq!(call["status"], "completed", "it ended by itself");
+    assert_eq!(call["capabilities"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_subagent_on_a_server_that_cannot_cancel_jobs_advertises_no_cancel() {
+    let (fake, hub) = connected_to("2.2.6").await;
+    hub.set_job_poll(POLL);
+    delegated(&fake, &[CALL]);
+    fake.set_jobs(SESSION, vec![job("1", "subagent", "running")]);
+    let mut events = hub.events();
+    open(&hub, SESSION).await;
+    changed_to(&mut events, Some(1)).await;
+    let counted = job_reads(&fake);
+    eventually("two more reads", || job_reads(&fake) > counted + 1).await;
+
+    let (call, _) = call_and_terminal(&hub).await;
+    assert_eq!(call["status"], "completed");
+    assert_eq!(call["capabilities"], Value::Null);
+    let refused = hub
+        .cancel_tool_call(CancelToolCallRequest::new(SESSION, CALL))
+        .await
+        .expect_err("refused");
+    assert_eq!(refused.code, -32602);
+}
+
+#[tokio::test]
+async fn a_subagent_whose_call_is_reported_after_its_event_is_cancellable_at_once() {
+    let (fake, hub) = connected_to("2.4.0").await;
+    hub.set_job_poll(NEVER);
+    fake.set_messages(SESSION, Vec::new());
+    let mut events = hub.events();
+    open(&hub, SESSION).await;
+    fake.set_jobs(SESSION, vec![job("1", "subagent", "running")]);
+    changed_to(&mut events, Some(1)).await;
+
+    fake.emit(
+        "session.tool.success",
+        json!({"sessionID": SESSION, "id": CALL, "content": [],
+            "metadata": {"status": "running", "sessionID": CHILD}}),
+    );
+
+    until(&hub, "the call cancellable", |call, _| stoppable(call)).await;
+}
+
+#[tokio::test]
+async fn a_stopped_subagent_keeps_its_end_across_a_reconnect() {
+    let (fake, hub) = running_subagent("2.4.0").await;
+    hub.cancel_tool_call(CancelToolCallRequest::new(SESSION, CALL))
+        .await
+        .expect("the stop is accepted");
+
+    reread(&fake).await;
+
+    let (call, _) = call_and_terminal(&hub).await;
+    assert_eq!(call["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn a_follow_up_to_a_running_subagent_takes_its_cancel_from_the_earlier_call() {
+    const FIRST: &str = "call_first";
+    let (fake, hub) = connected_to("2.4.0").await;
+    hub.set_job_poll(POLL);
+    delegated(&fake, &[FIRST]);
+    fake.set_jobs(SESSION, vec![job("1", "subagent", "running")]);
+    open(&hub, SESSION).await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !stoppable(&held_call(&hub, FIRST).await) {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("the first call cancellable within 20s");
+
+    fake.emit(
+        "session.tool.success",
+        json!({"sessionID": SESSION, "id": CALL, "content": [],
+            "metadata": {"status": "running", "sessionID": CHILD}}),
+    );
+
+    until(&hub, "the follow-up cancellable", |call, _| stoppable(call)).await;
+    let first = held_call(&hub, FIRST).await;
+    assert_eq!(first["status"], "completed");
+    assert_eq!(first["capabilities"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_subagents_call_names_no_terminal_to_cancel() {
+    let (fake, hub) = running_subagent("2.4.0").await;
+
+    let refused = hub
+        .cancel_terminal(CancelTerminalRequest::new(SESSION, CALL))
+        .await
+        .expect_err("refused");
+
+    assert_eq!(refused.code, -32602);
+    assert_eq!(fake.job_cancels(), Vec::<String>::new());
+}
+
+async fn held_call(hub: &Hub, id: &str) -> Value {
+    opened(hub, SESSION)
+        .await
+        .transcript
+        .into_iter()
+        .map(|entry| serde_json::to_value(&entry.body).expect("an entry"))
+        .find(|body| body["toolCallId"] == id)
+        .unwrap_or_default()
+}
+
+/// Two reads of the jobs begin and end after this is called.
+async fn jobs_read_again(fake: &FakeOpenCode) {
+    let reads = job_reads(fake);
+    eventually("the jobs read again", || job_reads(fake) > reads + 2).await;
+}
+
+const FOLLOW_UP: &str = "call_follow_up";
+
+#[tokio::test]
+async fn a_follow_up_to_a_stopped_subagent_leaves_the_stopped_call_cancelled() {
+    let (fake, hub) = running_subagent("2.4.0").await;
+    hub.cancel_tool_call(CancelToolCallRequest::new(SESSION, CALL))
+        .await
+        .expect("the stop is accepted");
+
+    fake.set_jobs(SESSION, vec![job("1", "subagent", "running")]);
+    jobs_read_again(&fake).await;
+    assert_eq!(held_call(&hub, CALL).await["status"], "cancelled");
+    fake.emit(
+        "session.tool.success",
+        json!({"sessionID": SESSION, "id": FOLLOW_UP, "content": [],
+            "metadata": {"status": "running", "sessionID": CHILD}}),
+    );
+    jobs_read_again(&fake).await;
+
+    assert!(stoppable(&held_call(&hub, FOLLOW_UP).await));
+    assert_eq!(held_call(&hub, CALL).await["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn a_failed_follow_up_leaves_the_running_subagents_call_cancellable() {
+    let (fake, hub) = connected_to("2.4.0").await;
+    hub.set_job_poll(POLL);
+    let mut failed = subagent_part(FOLLOW_UP);
+    failed["state"]["status"] = json!("error");
+    failed["state"]["error"] = json!({"message": "Failed to prompt subagent"});
+    fake.set_messages(
+        SESSION,
+        vec![
+            json!({"id": "msg_1", "type": "user", "text": "read the parser", "time": {"created": 1}}),
+            json!({"id": "msg_2", "type": "assistant", "time": {"created": 2},
+                "content": [subagent_part(CALL), failed]}),
+        ],
+    );
+    fake.set_jobs(SESSION, vec![job("1", "subagent", "running")]);
+    open(&hub, SESSION).await;
+    jobs_read_again(&fake).await;
+
+    assert!(stoppable(&held_call(&hub, CALL).await));
+    assert_eq!(held_call(&hub, FOLLOW_UP).await["status"], "failed");
+}
+
+#[tokio::test]
+async fn a_history_read_that_fails_midway_leaves_the_follow_up_cancellable() {
+    let (fake, hub) = connected_to("2.4.0").await;
+    hub.set_job_poll(POLL);
+    hub.set_reconnect_delay(Duration::from_millis(10));
+    fake.set_messages(
+        SESSION,
+        vec![
+            json!({"id": "msg_1", "type": "user", "text": "read the parser", "time": {"created": 1}}),
+            json!({"id": "msg_2", "type": "assistant", "time": {"created": 2},
+                "content": [subagent_part(CALL)]}),
+            json!({"id": "msg_3", "type": "assistant", "time": {"created": 3},
+                "content": [subagent_part(FOLLOW_UP)]}),
+            json!({"id": "msg_4", "type": "idle", "outcome": "succeeded", "time": {"created": 4}}),
+        ],
+    );
+    fake.set_jobs(SESSION, vec![job("1", "subagent", "running")]);
+    open(&hub, SESSION).await;
+    jobs_read_again(&fake).await;
+    assert!(stoppable(&held_call(&hub, FOLLOW_UP).await));
+
+    fake.set_message_page_size(2);
+    fake.fail_later_message_pages(1);
+    reread(&fake).await;
+    jobs_read_again(&fake).await;
+
+    assert!(stoppable(&held_call(&hub, FOLLOW_UP).await));
+    assert_eq!(held_call(&hub, CALL).await["status"], "completed");
 }

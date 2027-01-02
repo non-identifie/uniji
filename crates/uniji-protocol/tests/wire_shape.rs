@@ -53,6 +53,13 @@ mod golden;
 #[path = "wire_shape/frames.rs"]
 mod frames;
 
+#[path = "wire_shape/changes_and_references.rs"]
+mod changes_and_references;
+
+use changes_and_references::{
+    diff_result, diff_specimens, references_result, references_specimens,
+};
+
 #[path = "wire_shape/rewind.rs"]
 mod rewind;
 
@@ -207,6 +214,8 @@ fn handshake_specimens(snap: &mut Snapshot) {
             .with(uniji_protocol::meta::key::PARENT)
             .with(uniji_protocol::meta::key::ATTENTION)
             .with(uniji_protocol::meta::key::PENDING_ARCHIVE)
+            .with(uniji_protocol::meta::key::DIFF)
+            .with(uniji_protocol::meta::key::REFERENCES)
             .with_marks(&[MarkKind::Pinned, MarkKind::SetAside]),
     );
     snap.shape("SessionOptionsRequest", &preview_params());
@@ -244,6 +253,11 @@ fn handshake_specimens(snap: &mut Snapshot) {
     snap.literal(
         "capability_key::pendingArchive",
         &uniji_protocol::meta::key::PENDING_ARCHIVE,
+    );
+    snap.literal("capability_key::diff", &uniji_protocol::meta::key::DIFF);
+    snap.literal(
+        "capability_key::references",
+        &uniji_protocol::meta::key::REFERENCES,
     );
     snap.literal("capability_key::auth", &uniji_protocol::meta::key::AUTH);
     snap.literal(
@@ -402,7 +416,7 @@ fn media_specimens(snap: &mut Snapshot) {
                 "title": "Image",
                 "mimeType": "image/png",
                 "size": 42,
-                "_meta": {"sh.uniji/media": {"width": 3, "height": 2}},
+                "_meta": {"sh.uniji/media": {"width": 3, "height": 2, "path": "/work/app/logo.png"}},
             }],
         }))
         .expect("an agent message holding a resource link"),
@@ -496,6 +510,10 @@ fn fork_specimens(snap: &mut Snapshot) {
         &SessionOrigin::side_chat(sid(), asked_about()),
     );
     snap.shape(
+        "SessionOrigin::forked_through",
+        &SessionOrigin::forked_through(sid(), "a1"),
+    );
+    snap.shape(
         "ForkSessionResponse",
         &forked("s2".to_string(), ForkHistory::Verbatim),
     );
@@ -529,6 +547,8 @@ fn mark_specimens(snap: &mut Snapshot) {
         },
     );
     snap.shape("SetParentResponse", &SetParentResponse {});
+    snap.shape("DetachRequest", &DetachRequest { session_id: sid() });
+    snap.shape("DetachResponse", &DetachResponse { session_id: sid() });
     snap.shape(
         "DismissAttentionRequest",
         &DismissAttentionRequest {
@@ -586,6 +606,8 @@ fn verb_specimens(snap: &mut Snapshot) {
     snap.shape("OpenSessionResponse", &session_opened_result());
     snap.shape("PageRequest", &page_params());
     snap.shape("PageResponse", &page_result());
+    diff_specimens(snap);
+    references_specimens(snap);
     snap.shape("ListSessionsResponse", &sessions_result());
     snap.shape("PromptRequest", &prompt_params());
     for (index, block) in prompt_params().prompt.iter().enumerate() {
@@ -852,8 +874,12 @@ fn name_specimens(snap: &mut Snapshot) {
         ("mark_read", method::MARK_READ),
         ("set_mark", method::SET_MARK),
         ("set_parent", method::SET_PARENT),
+        ("detach", method::DETACH),
         ("dismiss_attention", method::DISMISS_ATTENTION),
         ("disarm_archive", method::DISARM_ARCHIVE),
+        ("diff", method::DIFF),
+        ("references", method::REFERENCES),
+        ("explain", method::EXPLAIN),
         ("_sh.uniji/push/register", method::PUSH_REGISTER),
         ("set_config_option", method::SET_CONFIG_OPTION),
         ("_sh.uniji/directory/list", method::LIST_DIRECTORY),
@@ -1068,6 +1094,7 @@ fn session_summary() -> SessionInfo {
             parent: Some("s0".to_string()),
             origin: Some(Box::new(SessionOrigin::subagent("s0"))),
             subagent: true,
+            side_chat: Some(SideChat { detachable: true }),
         },
         extensions: serde_json::Map::new(),
     }
@@ -1253,8 +1280,8 @@ fn sessions_result() -> ListSessionsResponse {
     ListSessionsResponse::new(vec![session_summary()], 1)
 }
 
-/// A session serving side chats, and a side chat of it.
-fn side_chat_rows() -> Vec<SessionInfo> {
+/// A session serving side chats, a side chat of it, and a fork of it.
+fn linked_rows() -> Vec<SessionInfo> {
     let mut parent = SessionInfo {
         id: "s0".to_string(),
         ..session_summary()
@@ -1263,13 +1290,22 @@ fn side_chat_rows() -> Vec<SessionInfo> {
         history: vec![ForkHistory::Verbatim],
         side_chat: true,
     });
+    parent.uniji.capabilities.explain = Some(ExplainCapability {});
     parent.uniji.parent = None;
     parent.uniji.origin = None;
     parent.uniji.subagent = false;
+    parent.uniji.side_chat = None;
     let mut asked = session_summary();
     asked.uniji.origin = Some(Box::new(SessionOrigin::side_chat("s0", asked_about())));
     asked.uniji.subagent = false;
-    vec![parent, asked]
+    let mut forked = SessionInfo {
+        id: "s2".to_string(),
+        ..session_summary()
+    };
+    forked.uniji.origin = Some(Box::new(SessionOrigin::forked_through("s0", "a1")));
+    forked.uniji.subagent = false;
+    forked.uniji.side_chat = None;
+    vec![parent, asked, forked]
 }
 
 fn prompt_params() -> PromptRequest {
@@ -1859,11 +1895,15 @@ fn slice_four_methods_take_the_extension_form() {
         (method::MARK_READ, "_sh.uniji/session/mark_read"),
         (method::SET_MARK, "_sh.uniji/session/set_mark"),
         (method::SET_PARENT, "_sh.uniji/session/set_parent"),
+        (method::DETACH, "_sh.uniji/session/detach"),
         (
             method::DISMISS_ATTENTION,
             "_sh.uniji/session/dismiss_attention",
         ),
         (method::DISARM_ARCHIVE, "_sh.uniji/session/disarm_archive"),
+        (method::DIFF, "_sh.uniji/session/diff"),
+        (method::REFERENCES, "_sh.uniji/session/references"),
+        (method::EXPLAIN, "_sh.uniji/session/explain"),
         (notification::SESSION_CHANGED, "_sh.uniji/session/changed"),
         (notification::SESSION_DELETED, "_sh.uniji/session/deleted"),
         (notification::SESSION_UPDATE, "session/update"),

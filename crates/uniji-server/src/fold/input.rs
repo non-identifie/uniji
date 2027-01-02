@@ -78,6 +78,8 @@ pub struct ToolCallPatch {
     pub(crate) name: Option<String>,
     pub(crate) meta: Option<v2::Meta>,
     pub(crate) raw_output: Option<serde_json::Value>,
+    /// The `description` of the call's raw input, not yet known to be the agent's account of it.
+    pub(crate) input_description: Option<String>,
 }
 
 impl FoldUpdate {

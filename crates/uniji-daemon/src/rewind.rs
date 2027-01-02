@@ -12,10 +12,10 @@ use uniji_protocol::{
     session::{RewindMode, RewindRequest},
 };
 
-use crate::adapter::adapter_sender;
+use crate::adapter::{adapter_sender, ask};
 use crate::checkpoint::Restore;
 use crate::fork::{AgentCut, Cut, cut, prompt_position};
-use crate::state::{DaemonCommand, SharedState, TurnControl};
+use crate::state::{DaemonCommand, RewoundTarget, SharedState, TurnControl};
 
 /// How long a cancelled turn may take to end before the rewind gives up,
 /// holding the session's admission all the while.
@@ -128,12 +128,7 @@ async fn conversation(params: &RewindRequest, state: &Arc<SharedState>) -> Resul
         None
     };
 
-    let cwd = match target.cwd {
-        Some(cwd) => cwd,
-        None => std::env::current_dir().map_err(|error| {
-            RpcError::internal_error(format!("resolving the working directory: {error}"))
-        })?,
-    };
+    let cwd = crate::ipc::cwd_or_own(target.cwd)?;
     crate::shim::refuse_unhooked(state, &target.adapter, Some(&cwd), target.meta).await?;
 
     stop(params, target.turn.as_ref(), state).await?;
@@ -146,21 +141,18 @@ async fn conversation(params: &RewindRequest, state: &Arc<SharedState>) -> Resul
     let cmd_tx = adapter_sender(state, Some(&target.adapter))
         .await
         .map_err(|error| error.unavailable())?;
-    let (reply, replied) = tokio::sync::oneshot::channel();
-    cmd_tx
-        .send(DaemonCommand::RebindRewound {
+    ask(&cmd_tx, "agent", |reply| DaemonCommand::RebindRewound {
+        target: RewoundTarget {
             session_id: params.session_id.clone(),
             acp_session_id: target.acp_session_id.clone(),
             cwd,
             cut: target.cut,
             from,
             files,
-            reply,
-        })
-        .map_err(|_| RpcError::unreachable("agent connection is not running"))?;
-    replied
-        .await
-        .map_err(|_| RpcError::unreachable("agent connection dropped the reply"))??;
+        },
+        reply,
+    })
+    .await??;
 
     state.extensions.rewound(&params.session_id, from).await;
     crate::ipc::send_if_running(

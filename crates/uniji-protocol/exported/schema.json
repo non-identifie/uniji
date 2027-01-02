@@ -703,6 +703,113 @@
       "description": "`session/cancel` is served.",
       "type": "object"
     },
+    "ChangedFile": {
+      "description": "One file that changed.",
+      "properties": {
+        "additions": {
+          "description": "Lines added. Absent for a binary file, and from a server that does not count them.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "binary": {
+          "description": "It is no text, and has no `patch`.",
+          "type": "boolean"
+        },
+        "deletions": {
+          "description": "Lines removed. Absent where `additions` is.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "generated": {
+          "description": "A tool wrote it, such as a lock file.",
+          "type": "boolean"
+        },
+        "heldBack": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HeldBack"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Why a text file has no `patch`."
+        },
+        "patch": {
+          "description": "Its changes: the hunks of a unified diff, from the first `@@`, with no file header. Empty\nwhere no line changed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "Where it is, or was when it was deleted, relative to `root`.",
+          "type": "string"
+        },
+        "previousPath": {
+          "description": "Where a renamed file was.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size": {
+          "description": "A binary file's bytes, a deleted one's as it was. Absent from a server that does not\nlearn it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/ChangedFileStatus",
+          "description": "What happened to it."
+        }
+      },
+      "required": [
+        "path",
+        "status"
+      ],
+      "type": "object"
+    },
+    "ChangedFileStatus": {
+      "anyOf": [
+        {
+          "const": "added",
+          "description": "It is new.",
+          "type": "string"
+        },
+        {
+          "const": "modified",
+          "description": "It was there and differs.",
+          "type": "string"
+        },
+        {
+          "const": "deleted",
+          "description": "It is gone.",
+          "type": "string"
+        },
+        {
+          "const": "renamed",
+          "description": "It moved, whether or not it differs.",
+          "type": "string"
+        },
+        {
+          "description": "A status this build does not know, to read as `modified`.",
+          "type": "string"
+        }
+      ],
+      "description": "What happened to a file."
+    },
     "Checkout": {
       "description": "The git checkout a session's `cwd` is in.",
       "properties": {
@@ -838,6 +945,57 @@
       ],
       "type": "object"
     },
+    "Compared": {
+      "description": "What the files of an answer were compared with.",
+      "properties": {
+        "commit": {
+          "description": "The full hash of the commit. Absent where the point is no commit, and from a server that\ndoes not learn it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ComparedKind",
+          "description": "The kind of point it is."
+        },
+        "name": {
+          "description": "The branch the base was found from, such as `main`, or `origin/main` for a session on the\ndefault branch itself. Absent where no branch was.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    "ComparedKind": {
+      "anyOf": [
+        {
+          "const": "base",
+          "description": "The commit where the branch parted from another.",
+          "type": "string"
+        },
+        {
+          "const": "uncommitted",
+          "description": "The last commit, as no base was found: only what is not committed is in the answer.",
+          "type": "string"
+        },
+        {
+          "const": "last_turn",
+          "description": "The files as they were when the last prompt was sent.",
+          "type": "string"
+        },
+        {
+          "description": "A kind this build does not know.",
+          "type": "string"
+        }
+      ],
+      "description": "The kind of point an answer's files were compared with."
+    },
     "CursorRewindMeta": {
       "description": "What Uniji adds to a cursor's `capabilities.rewind`, under [`key::SESSION_REWIND`].",
       "properties": {
@@ -855,15 +1013,45 @@
       "type": "object"
     },
     "Delivery": {
-      "description": "A scheduled job's output arriving as a prompt.",
+      "description": "A prompt nobody typed: a scheduled job's output, or what a hook had the server send.",
       "properties": {
+        "hook": {
+          "description": "A hook sent it, not a scheduled job.",
+          "type": "boolean"
+        },
         "name": {
-          "description": "The job's name.",
+          "description": "The job's name, or what the hook sent it for.",
           "type": "string"
         }
       },
       "required": [
         "name"
+      ],
+      "type": "object"
+    },
+    "DetachRequest": {
+      "description": "`_sh.uniji/session/detach`'s params: the side chat to make a session of its own.",
+      "properties": {
+        "sessionId": {
+          "description": "The side chat to detach.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "DetachResponse": {
+      "description": "The answer to `_sh.uniji/session/detach`.",
+      "properties": {
+        "sessionId": {
+          "description": "The session's id from now on, which may differ from the one asked.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
       ],
       "type": "object"
     },
@@ -879,6 +1067,25 @@
         }
       },
       "type": "object"
+    },
+    "DiffComparison": {
+      "anyOf": [
+        {
+          "const": "base",
+          "description": "Where the branch parted from the repository's default one.",
+          "type": "string"
+        },
+        {
+          "const": "last_turn",
+          "description": "The files as they were when the last prompt was sent.",
+          "type": "string"
+        },
+        {
+          "description": "A comparison this build does not know.",
+          "type": "string"
+        }
+      ],
+      "description": "What a session's files can be compared with."
     },
     "DirectoryEntry": {
       "description": "One row in a listing. The protocol specification's *Directories* page, § Entries, states the\nrules.",
@@ -1463,6 +1670,74 @@
       ],
       "type": "object"
     },
+    "ExplainCapability": {
+      "description": "`_sh.uniji/session/explain` is served.",
+      "type": "object"
+    },
+    "ExplainRequest": {
+      "description": "`_sh.uniji/session/explain`'s params: the shell command to explain.",
+      "properties": {
+        "sessionId": {
+          "description": "The session whose agent ran the command, or asks to.",
+          "type": "string"
+        },
+        "toolCallId": {
+          "$ref": "acp.json#/$defs/ToolCallId",
+          "description": "The `execute` call holding the command."
+        }
+      },
+      "required": [
+        "sessionId",
+        "toolCallId"
+      ],
+      "type": "object"
+    },
+    "ExplainResponse": {
+      "description": "`_sh.uniji/session/explain`'s result. Empty: the explanation arrives as updates of the call,\nin [`crate::tool_call::ToolCallMeta::explanation`].",
+      "type": "object"
+    },
+    "ExternalLink": {
+      "description": "A span of text that refers to another system, and how to draw it.\n`start` and `end` are UTF-8 byte offsets into the message's text blocks\nconcatenated in order, `end` exclusive.",
+      "properties": {
+        "end": {
+          "description": "Where the span ends, exclusive.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "glyph": {
+          "description": "The name of the mark to draw beside it.",
+          "type": "string"
+        },
+        "label": {
+          "description": "The short form to draw.",
+          "type": "string"
+        },
+        "rule": {
+          "description": "The name of the rule that matched.",
+          "type": "string"
+        },
+        "start": {
+          "description": "Where the span starts.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "url": {
+          "description": "Where it leads, an `http` or `https` address.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "start",
+        "end",
+        "url",
+        "label",
+        "glyph",
+        "rule"
+      ],
+      "type": "object"
+    },
     "FetchCapability": {
       "description": "`_sh.uniji/file/fetch`'s limit, under [`key::FETCH`].",
       "properties": {
@@ -1739,6 +2014,25 @@
       ],
       "type": "object"
     },
+    "HeldBack": {
+      "anyOf": [
+        {
+          "const": "on_request",
+          "description": "They are long: a request naming the file's `path` answers them.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "The server cannot send them.",
+          "type": "string"
+        },
+        {
+          "description": "A reason this build does not know, to read as `unavailable`.",
+          "type": "string"
+        }
+      ],
+      "description": "Why a text file's changes were left out of an answer."
+    },
     "InitializeRequestMeta": {
       "description": "What a caller adds to `initialize`, under [`key::INITIALIZE`].",
       "properties": {
@@ -1893,6 +2187,13 @@
             "null"
           ]
         },
+        "path": {
+          "description": "Where the bytes were copied from, an absolute path on the server's machine.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "width": {
           "description": "In pixels.",
           "format": "uint32",
@@ -1917,7 +2218,17 @@
               "type": "null"
             }
           ],
-          "description": "The scheduled job a prompt is the output of."
+          "description": "The scheduled job or the hook a prompt is from."
+        },
+        "externalLinks": {
+          "description": "The references to other systems in a user's or an agent's message.",
+          "items": {
+            "$ref": "#/$defs/ExternalLink"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "links": {
           "description": "The file links in an agent message's text.",
@@ -2679,6 +2990,132 @@
         }
       ]
     },
+    "Reference": {
+      "description": "One thing a session's transcript names or holds.",
+      "properties": {
+        "_meta": {
+          "additionalProperties": true,
+          "description": "What an extension of the server says of it.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "at": {
+          "description": "When it was last named, or posted, in Unix milliseconds. Absent where the server does not\nknow.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "entryId": {
+          "description": "The transcript entry that last named it, or that holds it. Absent where none does.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "glyph": {
+          "description": "The name of the mark to draw beside it. Absent where none is known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ReferenceKind",
+          "description": "What it is."
+        },
+        "label": {
+          "description": "The words to draw it by.",
+          "type": "string"
+        },
+        "line": {
+          "description": "The 1-based line a file was last named at.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mimeType": {
+          "description": "A file's type, where the server read it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "A file's absolute path. Absent where the server does not know it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sessionId": {
+          "description": "The session a `session` is.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "size": {
+          "description": "An attached file's bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "uri": {
+          "description": "Its address: `http` or `https` for an external link, and what `_sh.uniji/file/fetch` or a\nfile link takes for a file.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "label"
+      ],
+      "type": "object"
+    },
+    "ReferenceKind": {
+      "anyOf": [
+        {
+          "const": "attached_file",
+          "description": "A file the agent handed to the user.",
+          "type": "string"
+        },
+        {
+          "const": "external_link",
+          "description": "An address in another system.",
+          "type": "string"
+        },
+        {
+          "const": "session",
+          "description": "Another session.",
+          "type": "string"
+        },
+        {
+          "const": "file",
+          "description": "A file an agent named.",
+          "type": "string"
+        },
+        {
+          "description": "A kind this build does not know, or one an extension of the server adds. A client leaves\nout a reference whose kind it does not know.",
+          "type": "string"
+        }
+      ],
+      "description": "What a reference is."
+    },
     "ResourceMeta": {
       "description": "What Uniji marks on a resource's contents, under `sh.uniji/resource`.",
       "properties": {
@@ -2740,7 +3177,7 @@
       "type": "object"
     },
     "ResumeSessionRequest": {
-      "description": "`session/resume`'s params: restore a session's context and return it to the\nactive list.",
+      "description": "`session/resume`'s params: make a session active on the connection. An\narchived one is refused and stays archived.",
       "properties": {
         "additionalDirectories": {
           "description": "ACP's roots beyond `cwd`, kept or replaced as `mcpServers` is.",
@@ -3048,6 +3485,106 @@
       ],
       "type": "object"
     },
+    "SessionDiffRequest": {
+      "description": "`_sh.uniji/session/diff`'s params: what to compare a session's files with, and how much of the\nanswer to send.",
+      "properties": {
+        "check": {
+          "description": "The `revision` of an earlier answer: say whether it is `outdated`, and send no file.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "comparison": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiffComparison"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "One of the comparisons the server `offers`; absent for `base`. One it does not offer is\nanswered as `base`, which `compared` says."
+        },
+        "path": {
+          "description": "Answer with this file alone, by its `path` in an earlier answer, with its changes even\nwhere they were held back `on_request`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sessionId": {
+          "description": "The session whose files are compared.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "SessionDiffResponse": {
+      "description": "`_sh.uniji/session/diff`'s result.",
+      "properties": {
+        "compared": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Compared"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the files were compared with."
+        },
+        "files": {
+          "description": "The files that changed, by path. Absent from the answer to a `check`.",
+          "items": {
+            "$ref": "#/$defs/ChangedFile"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "offers": {
+          "description": "The comparisons the session can be asked for now. Empty for one whose directory is in no\ngit repository, which has no diff and no other member.",
+          "items": {
+            "$ref": "#/$defs/DiffComparison"
+          },
+          "type": "array"
+        },
+        "outdated": {
+          "description": "To a `check`: whether the diff has changed since that revision.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "revision": {
+          "description": "Names this answer, for a later `check`. Opaque.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "root": {
+          "description": "The absolute path every file's `path` is relative to.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "truncated": {
+          "description": "More files changed than `files` holds.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "offers"
+      ],
+      "type": "object"
+    },
     "SessionFailure": {
       "description": "What the agent said of a failure, typed: its kind and what a person can do.",
       "properties": {
@@ -3215,6 +3752,17 @@
             }
           ],
           "description": "`session/cancel` stops the running turn."
+        },
+        "explain": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExplainCapability"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`_sh.uniji/session/explain` is served for the session's shell commands."
         },
         "fork": {
           "anyOf": [
@@ -3408,6 +3956,17 @@
             "array",
             "null"
           ]
+        },
+        "sideChat": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SideChat"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A side chat tied to its `parent`: archived, restored and deleted with it, and not moved.\nAbsent on every other session, a detached side chat included."
         },
         "state": {
           "$ref": "#/$defs/SessionState",
@@ -3709,11 +4268,72 @@
         "sessionId": {
           "description": "Its id, which the server may no longer list.",
           "type": "string"
+        },
+        "throughMessageId": {
+          "description": "The last message a fork's transcript inherited, a person's or the agent's. Absent where it\ninherited none, or where the server does not know.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
         "sessionId",
         "kind"
+      ],
+      "type": "object"
+    },
+    "SessionReferencesRequest": {
+      "description": "`_sh.uniji/session/references`'s params.",
+      "properties": {
+        "check": {
+          "description": "The `revision` of an earlier answer: say whether it is `outdated`, and send no list.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sessionId": {
+          "description": "The session whose references are listed.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "SessionReferencesResponse": {
+      "description": "`_sh.uniji/session/references`'s result.",
+      "properties": {
+        "outdated": {
+          "description": "To a `check`: whether the list has changed since that revision.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "references": {
+          "description": "One per thing, the last named first. Absent from the answer to a `check`.",
+          "items": {
+            "$ref": "#/$defs/Reference"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "revision": {
+          "description": "Names this answer, for a later `check`. Opaque.",
+          "type": "string"
+        },
+        "truncated": {
+          "description": "The oldest mentions were left out of `references`.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "revision"
       ],
       "type": "object"
     },
@@ -4009,6 +4629,19 @@
       ],
       "description": "A config option's current value, as a row shows it."
     },
+    "SideChat": {
+      "description": "What a row says of a side chat still tied to its parent.",
+      "properties": {
+        "detachable": {
+          "description": "`_sh.uniji/session/detach` is served for it.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "detachable"
+      ],
+      "type": "object"
+    },
     "SideChatRequest": {
       "description": "What a side chat is asked about.",
       "properties": {
@@ -4082,9 +4715,129 @@
       ],
       "type": "object"
     },
+    "ToolCallExplanation": {
+      "anyOf": [
+        {
+          "description": "A model is reading the command.",
+          "properties": {
+            "scripts": {
+              "description": "The scripts it was given, each as the command names it.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "running",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The model answered.",
+          "properties": {
+            "changesOutside": {
+              "description": "What else it changes outside the session's directory.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "couldNotTell": {
+              "description": "What the account leaves open: each script the model was not given whole, then what\nthe model could not settle.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "deletes": {
+              "description": "What it deletes.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "leavesMachine": {
+              "description": "What it sends off the machine.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "model": {
+              "description": "The model that answered, by its display name; absent when its agent names none.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "scripts": {
+              "description": "The scripts it was given, each as the command names it.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "summary": {
+              "description": "What the command does, in one sentence.",
+              "type": "string"
+            },
+            "type": {
+              "const": "done",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "summary"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "No answer came, or none that could be read. A client can ask again.",
+          "properties": {
+            "type": {
+              "const": "failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/OtherTagged",
+          "description": "Kept as received, and read as no explanation."
+        }
+      ],
+      "description": "Where a model's account of a shell command stands, started by\n[`crate::method::EXPLAIN`]. A list that would be empty is absent."
+    },
     "ToolCallMeta": {
       "description": "What Uniji marks on a tool call, under `sh.uniji/toolCall`.",
       "properties": {
+        "description": {
+          "description": "What the agent wrote a shell command does.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "explanation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolCallExplanation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A model's account of what a shell command does, once a client asked for one."
+        },
         "lastLine": {
           "description": "The last line a read reached.",
           "format": "uint64",

@@ -8,7 +8,35 @@
       "toolCallId": "t2",
       "title": "sleep 60",
       "kind": "execute",
-      "status": "paused"
+      "status": "paused",
+      "_meta": {
+        "sh.uniji/toolCall": {
+          "source": {
+            "type": "builtin"
+          },
+          "description": "Wait a minute",
+          "explanation": {
+            "type": "done",
+            "summary": "Waits a minute, then runs the release script.",
+            "deletes": [
+              "dist/"
+            ],
+            "leavesMachine": [
+              "Uploads dist.zip to example.com"
+            ],
+            "changesOutside": [
+              "Writes ~/.netrc"
+            ],
+            "couldNotTell": [
+              "ship.sh was not sent: it is outside the session's directory"
+            ],
+            "model": "Haiku 5.5",
+            "scripts": [
+              "./release.sh"
+            ]
+          }
+        }
+      }
     },
     "_meta": {
       "sh.uniji/seq": {

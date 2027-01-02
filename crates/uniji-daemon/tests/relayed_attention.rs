@@ -17,10 +17,11 @@ use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{ArchiveSessionRequest, DeleteSessionRequest, SessionId};
 use uniji_protocol::{RpcError, error_code, method, notification};
 
+use crate::calls::{bound, new_session_in};
 use crate::hub::Client;
 use crate::relayed_tools::{
-    CALLER_KEY, SETTLED, SOON, Working, adapter, bound, call, gated_adapter, new_session,
-    queued_behind_the_turn, send, working, working_on,
+    CALLER_KEY, SETTLED, SOON, Working, adapter, call, gated_adapter, queued_behind_the_turn, send,
+    working, working_on,
 };
 
 const REASON: &str = "Pull request ready to merge";
@@ -257,7 +258,7 @@ async fn a_dismissed_reason_stays_quiet_through_a_restart_and_another_sessions_m
     let working = working.restarted();
     let again = ask(&working.hub.state, &working.token, REASON).await;
     assert_eq!(again.expect("answered"), json!({"dismissed": true}));
-    let sender = new_session(&working.hub.state, working.hub.dir.path()).await;
+    let sender = new_session_in(&working.hub.state, working.hub.dir.path()).await;
     let message = send(bound(&working.hub.state, &sender), &working.session);
     call(&working.hub.state, message).await.expect("sent");
     let again = ask(&working.hub.state, &working.token, REASON).await;

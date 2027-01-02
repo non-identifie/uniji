@@ -380,13 +380,15 @@ pub struct ForkSelfRequest {
 }
 
 /// `_sh.uniji/self/start`'s params: the session a token is bound to starts another, recorded as
-/// its parent. Answered as `session/new` is, with the new session's id.
+/// its parent. Answered as `session/new` is, with the new session's id, plus `worktreeSource`, a
+/// [`WorktreeSource`], when the daemon cut a worktree for it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartSelfRequest {
     /// The token bound to the calling session.
     pub token: String,
-    /// The agent, by the name `sh.uniji/agents` declares; absent is the daemon's default.
+    /// The agent, by the name `sh.uniji/agents` declares; absent is the calling
+    /// session's, or the daemon's default when the caller is no session of the daemon's own.
     #[serde(default, rename = "agent", skip_serializing_if = "Option::is_none")]
     pub adapter: Option<String>,
     /// Where the session runs, or the repository a worktree is cut from; absent is the
@@ -416,8 +418,27 @@ pub struct StartSelfRequest {
     pub notify_on_finish: Option<bool>,
 }
 
+/// The checkout a started session's worktree was cut from, as it stood just before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeSource {
+    /// The commit its `HEAD` named, abbreviated as git does.
+    pub commit: String,
+    /// The branch it had checked out; absent on a detached head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// It had uncommitted changes, untracked files included, which the worktree lacks. Absent
+    /// when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dirty: bool,
+    /// How the branch stood against its upstream as last fetched; absent when it tracks nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<crate::session::Tracking>,
+}
+
 /// `_sh.uniji/self/list`'s params: every session the daemon holds, for a token still bound.
-/// Answered as `session/list` is.
+/// Answered as `session/list` is, plus `caller`, the calling session's id, and `callerAgent`, the
+/// agent a start naming none runs on, each absent when there is none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListSelfRequest {
@@ -652,7 +673,9 @@ pub struct HookFailure {
 }
 
 /// A method only the daemon serves, decoded.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+// Serializes as the params alone; `method` names the verb.
+#[serde(untagged)]
 // The daemon dispatches every request exhaustively, so a new method must break it.
 #[allow(clippy::exhaustive_enums)]
 pub enum DaemonRequest {
@@ -743,22 +766,7 @@ impl DaemonRequest {
     /// The params this request is sent with.
     #[must_use]
     pub fn params(&self) -> Value {
-        let encoded = match self {
-            Self::ArchiveSelf(params) => serde_json::to_value(params),
-            Self::NeedsUser(params) => serde_json::to_value(params),
-            Self::SetSelfTitle(params) => serde_json::to_value(params),
-            Self::ForkSelf(params) => serde_json::to_value(params),
-            Self::StartSelf(params) => serde_json::to_value(params),
-            Self::ListSelf(params) => serde_json::to_value(params),
-            Self::CloseSelf(params) => serde_json::to_value(params),
-            Self::SendSelf(params) => serde_json::to_value(params),
-            Self::AttachSelf(params) => serde_json::to_value(params),
-            Self::AskMode(params) => serde_json::to_value(params),
-            Self::ConfigureSelf(params) => serde_json::to_value(params),
-            Self::RunHooks(params) => serde_json::to_value(params),
-            Self::Shutdown | Self::ReloadAgents | Self::DiscoverServers => Ok(Value::Null),
-        };
-        encoded.unwrap_or(Value::Null)
+        serde_json::to_value(self).unwrap_or(Value::Null)
     }
 }
 
@@ -853,11 +861,15 @@ mod tests {
             protocol::AUTH_STATUS,
             protocol::CLOSE,
             protocol::DELETE,
+            protocol::DETACH,
             protocol::DISARM_ARCHIVE,
+            protocol::DIFF,
             protocol::DISMISS_ATTENTION,
+            protocol::EXPLAIN,
             protocol::LIST_ACCOUNTS,
             protocol::MARK_READ,
             protocol::PUSH_REGISTER,
+            protocol::REFERENCES,
             protocol::REWIND,
             protocol::SESSION_REWIND,
             protocol::SET_MARK,

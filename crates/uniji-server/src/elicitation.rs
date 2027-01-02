@@ -3,8 +3,9 @@
 use agent_client_protocol::v1::schema as v1;
 use tokio::sync::broadcast;
 use uniji_protocol::elicitation::{
-    CreateElicitationResponse, ElicitationAction, ElicitationPropertySchema,
-    ElicitationRequestedNotification, ElicitationResolvedNotification,
+    CreateElicitationResponse, ElicitationAction, ElicitationId, ElicitationPropertySchema,
+    ElicitationRequestedNotification, ElicitationResolvedNotification, ElicitationSchema,
+    free_text_for,
 };
 use uniji_protocol::entry::{ElicitationBody, EntryId};
 use uniji_protocol::entry::{EntryBody, TranscriptEntry};
@@ -68,8 +69,9 @@ pub fn form_mode(mode: &v1::ElicitationMode) -> Result<&v1::ElicitationFormMode,
     }
 }
 
+/// The unanswered transcript entry for an ask, requested at `at`.
 #[must_use]
-pub(crate) fn asked(params: &ElicitationRequestedNotification, at: u64) -> EntryBody {
+pub fn asked(params: &ElicitationRequestedNotification, at: u64) -> EntryBody {
     EntryBody::Elicitation(ElicitationBody {
         elicitation_id: params.elicitation_id.clone(),
         tool_call_id: params.tool_call_id.clone(),
@@ -84,19 +86,19 @@ pub(crate) fn asked(params: &ElicitationRequestedNotification, at: u64) -> Entry
     })
 }
 
-/// The answered body for `entry`, if it is the ask `params` names; a picker
+/// The answered body for `entry`, if it is the ask `elicitation_id` names; a picker
 /// for a newest-first search of the transcript.
 #[must_use]
-pub(crate) fn decided(
+pub fn decided(
     entry: &TranscriptEntry,
-    params: &ElicitationRequestedNotification,
+    elicitation_id: &ElicitationId,
     response: &CreateElicitationResponse,
     at: u64,
 ) -> Option<(EntryId, EntryBody)> {
     let EntryBody::Elicitation(body) = &entry.body else {
         return None;
     };
-    (body.elicitation_id == params.elicitation_id).then(|| {
+    (body.elicitation_id == *elicitation_id).then(|| {
         let decided = ElicitationBody {
             response: Some(response.clone()),
             decided_at: Some(at),
@@ -145,17 +147,26 @@ pub(crate) async fn decide<S: TranscriptSink>(
 ) {
     let at = now_ms();
     let held = sink
-        .find_held(|entry| decided(entry, request, response, at))
+        .find_held(|entry| decided(entry, &request.elicitation_id, response, at))
         .await;
     if let Some((entry_id, body)) = held {
         sink.update(entry_id, body).await;
     }
 }
 
-/// Whether codex marked `property` as holding a secret, in its `_meta`. Such an answer reaches the
-/// agent alone: it is recorded nowhere, and a client keeps it off the screen.
+/// Whether the answer to `key` is a secret: codex marked its property so, or the choice it is the
+/// typed answer of. Such an answer reaches the agent alone: it is recorded nowhere, and a client
+/// keeps it off the screen.
 #[must_use]
-pub fn is_secret(property: &ElicitationPropertySchema) -> bool {
+pub fn is_secret(schema: &ElicitationSchema, key: &str) -> bool {
+    let Some(property) = schema.properties.get(key) else {
+        return false;
+    };
+    let choice = free_text_for(property).and_then(|choice| schema.properties.get(choice));
+    marked_secret(property) || choice.is_some_and(marked_secret)
+}
+
+fn marked_secret(property: &ElicitationPropertySchema) -> bool {
     let meta = match property {
         ElicitationPropertySchema::String(string) => string.meta.as_ref(),
         ElicitationPropertySchema::Number(number) => number.meta.as_ref(),
@@ -170,10 +181,10 @@ pub fn is_secret(property: &ElicitationPropertySchema) -> bool {
 #[cfg(test)]
 mod tests {
     use tokio::sync::{Mutex, broadcast};
-    use uniji_protocol::elicitation::{ElicitationId, ElicitationSchema, RaisedMode};
+    use uniji_protocol::elicitation::RaisedMode;
 
     use super::*;
-    use crate::transcript::{Origin, Sink, Transcript};
+    use crate::transcript::{Sink, Transcript};
 
     fn request() -> ElicitationRequestedNotification {
         ElicitationRequestedNotification {
@@ -220,16 +231,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_typed_answer_is_a_secret_by_its_own_mark_or_its_choices() {
+        let secret = serde_json::json!({"codex": {"isSecret": true}});
+        let typed_for = |choice: &str| serde_json::json!({"freeTextFor": choice});
+        let schema: ElicitationSchema = serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "key": {"type": "string", "enum": ["none"], "_meta": secret},
+                "key_note": {"type": "string", "_meta": {"sh.uniji/property": typed_for("key")}},
+                "store": {"type": "string", "enum": ["pg"]},
+                "store_note": {"type": "string", "_meta": {
+                    "sh.uniji/property": typed_for("store"), "codex": {"isSecret": true}}},
+                "region": {"type": "string", "enum": ["eu"]},
+                "region_note": {"type": "string",
+                    "_meta": {"sh.uniji/property": typed_for("region")}},
+            }
+        }))
+        .expect("a form");
+        let secrets: Vec<&str> = schema
+            .properties
+            .keys()
+            .map(String::as_str)
+            .filter(|key| is_secret(&schema, key))
+            .collect();
+        assert_eq!(secrets, ["key", "key_note", "store_note"]);
+        assert!(!is_secret(&schema, "absent"));
+    }
+
     #[tokio::test]
     async fn a_raised_elicitation_is_an_entry_and_an_event_until_it_is_answered() {
         let transcript = Mutex::new(Transcript::<()>::default());
         let (events, mut heard) = broadcast::channel(16);
-        let sink = Sink {
-            session_id: "s1",
-            transcript: &transcript,
-            events: &events,
-            origin: Origin::default(),
-        };
+        let sink = Sink::now("s1", &transcript, &events);
 
         raise(&sink, &events, &request(), || {
             assert!(matches!(

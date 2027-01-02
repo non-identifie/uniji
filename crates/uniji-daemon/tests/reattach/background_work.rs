@@ -7,21 +7,7 @@ const BACKGROUND_CALL: &str = "call_bg";
 const BACKGROUND_TASK: &str = "task_bg";
 
 pub(super) async fn background(state: &Arc<SharedState>, session_id: &str) -> Option<u32> {
-    let listed = handle_request(
-        ClientRequest::ListSessions(
-            ListSessionsRequest::default()
-                .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-        ),
-        state,
-    )
-    .await
-    .expect("a session list");
-    serde_json::from_value::<ListSessionsResponse>(listed)
-        .expect("decodes")
-        .sessions
-        .into_iter()
-        .find(|session| session.id == session_id)
-        .and_then(|session| session.uniji.background)
+    any_row(state, session_id).await.uniji.background
 }
 
 async fn shell_call_status(state: &Arc<SharedState>, session_id: &str) -> Option<String> {
@@ -29,14 +15,7 @@ async fn shell_call_status(state: &Arc<SharedState>, session_id: &str) -> Option
 }
 
 async fn call_status(state: &Arc<SharedState>, session_id: &str, call: &str) -> Option<String> {
-    let transcript = state
-        .sessions
-        .lock()
-        .await
-        .get(session_id)
-        .map(|entry| entry.transcript.clone())
-        .expect("the session is listed");
-    let entries = transcript.lock().await;
+    let entries = entries(state, session_id).await;
     entries.iter().find_map(|entry| {
         let body = serde_json::to_value(&entry.body).ok()?;
         (body["toolCallId"] == call)
@@ -134,11 +113,7 @@ fn background_work_outlives_the_restart_that_reads_it() {
         })
         .await;
 
-        restart.wake().start(&acp).expect("the agent wakes");
-        until("the agent's own turn opens", async || {
-            status(&state, &id).await == SessionState::Running
-        })
-        .await;
+        restart.agent_starts_a_turn(&state, &id, &acp).await;
         restart.wake().end(&acp).expect("the agent's turn ends");
         until("the agent's own turn ends", async || {
             turn_ends(&state, &id).await == ended + 1
@@ -214,11 +189,7 @@ fn an_agents_own_turn_and_its_background_work_both_outlive_the_restart() {
     let (id, ended) = restart.first_daemon(async |state| {
         let id = new_session(&state).await;
         let acp = leave_background_shell(&restart, &state, &id).await;
-        restart.wake().start(&acp).expect("the agent starts a turn");
-        until("the agent's own turn opens", async || {
-            status(&state, &id).await == SessionState::Running
-        })
-        .await;
+        restart.agent_starts_a_turn(&state, &id, &acp).await;
         let ended = turn_ends(&state, &id).await;
         (id, ended)
     });
@@ -276,14 +247,7 @@ fn a_call_the_agent_opens_while_no_daemon_listens_is_left_running() {
 }
 
 async fn terminal_text(state: &Arc<SharedState>, session_id: &str) -> String {
-    let transcript = state
-        .sessions
-        .lock()
-        .await
-        .get(session_id)
-        .map(|entry| entry.transcript.clone())
-        .expect("the session is listed");
-    let entries = transcript.lock().await;
+    let entries = entries(state, session_id).await;
     entries
         .iter()
         .find_map(|entry| match &entry.body {
@@ -427,14 +391,7 @@ fn a_kept_shells_cut_output_is_unchanged_by_a_restart() {
 }
 
 async fn call_shows_its_terminal(state: &Arc<SharedState>, session_id: &str) -> bool {
-    let transcript = state
-        .sessions
-        .lock()
-        .await
-        .get(session_id)
-        .map(|entry| entry.transcript.clone())
-        .expect("the session is listed");
-    let entries = transcript.lock().await;
+    let entries = entries(state, session_id).await;
     entries.iter().any(|entry| {
         let body = serde_json::to_value(&entry.body).unwrap_or_default();
         body["toolCallId"] == BACKGROUND_CALL
@@ -589,13 +546,6 @@ fn a_sub_agent_outlives_the_restart_that_reads_it() {
         assert_eq!(status(&state, &id).await, SessionState::Idle);
         assert_eq!(child_model(&state, &id).await, "haiku");
 
-        let transcript = state
-            .sessions
-            .lock()
-            .await
-            .get(&id)
-            .map(|entry| entry.transcript.clone())
-            .expect("the session is listed");
         restart
             .wake()
             .say(
@@ -607,7 +557,7 @@ fn a_sub_agent_outlives_the_restart_that_reads_it() {
             )
             .expect("the child works on");
         until("the child's call lands as a step", async || {
-            steps(&transcript.lock().await).is_array()
+            steps(&entries(&state, &id).await).is_array()
         })
         .await;
 
@@ -828,13 +778,6 @@ fn a_sub_agents_own_child_routes_to_its_call_after_the_restart() {
     });
 
     restart.second_daemon(async |state, _| {
-        let transcript = state
-            .sessions
-            .lock()
-            .await
-            .get(&id)
-            .map(|entry| entry.transcript.clone())
-            .expect("the session is listed");
         restart
             .wake()
             .say(
@@ -846,7 +789,7 @@ fn a_sub_agents_own_child_routes_to_its_call_after_the_restart() {
             )
             .expect("the nested child works on");
         until("its call lands as a step of the top call", async || {
-            steps(&transcript.lock().await).is_array()
+            steps(&entries(&state, &id).await).is_array()
         })
         .await;
     });

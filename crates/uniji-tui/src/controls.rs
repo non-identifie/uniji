@@ -5,20 +5,22 @@
 //! in the order declared. A select of one choice is named and never offered,
 //! since no set would apply.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::KeyEvent;
 use ratatui::Frame;
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use uniji_protocol::mode_risk::ModeRisk;
 use uniji_protocol::session_options::{
-    self, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelect,
+    self, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelect,
     SessionConfigSelectOption, SessionConfigSelectOptions,
 };
 
 use crate::capabilities::Capabilities;
+use crate::draw::{dialog, put_cursor};
 use crate::keymap::Action;
+use crate::palette::{Narrowed, Outcome};
 use crate::text;
 use crate::theme::Scheme;
 use crate::theme::{self, Role};
@@ -70,14 +72,7 @@ impl Control {
         self,
         options: &[SessionConfigOption],
     ) -> Option<(&SessionConfigOption, &SessionConfigSelect)> {
-        let option = options.iter().find(|option| {
-            option.category.as_ref() == Some(&self.category())
-                && matches!(option.kind, SessionConfigKind::Select(_))
-        })?;
-        match &option.kind {
-            SessionConfigKind::Select(select) => Some((option, select)),
-            _ => None,
-        }
+        session_options::select_by_category(options, &self.category())
     }
 
     /// The option's id and the choice after its current one, in declared order,
@@ -212,14 +207,6 @@ struct Choice {
     recommended: bool,
 }
 
-/// What a press in a chooser comes to.
-pub(crate) enum Outcome {
-    Stay,
-    Close,
-    /// Set the option named first to the value named second.
-    Set(String, String),
-}
-
 /// An open chooser: one option's choices, narrowed by what is typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Chooser {
@@ -227,8 +214,7 @@ pub(crate) struct Chooser {
     config_id: String,
     title: String,
     choices: Vec<Choice>,
-    query: String,
-    selected: usize,
+    narrowed: Narrowed,
 }
 
 impl Chooser {
@@ -236,7 +222,7 @@ impl Chooser {
     /// is selected.
     pub(crate) fn open(control: Control, options: &[SessionConfigOption]) -> Option<Self> {
         let mut chooser = Self::over(control, options)?;
-        chooser.selected = chooser
+        chooser.narrowed.selected = chooser
             .choices
             .iter()
             .position(|choice| choice.current)
@@ -264,8 +250,7 @@ impl Chooser {
             config_id: option.config_id.0.to_string(),
             title: text::one_line(&option.name),
             choices,
-            query: String::new(),
-            selected: 0,
+            narrowed: Narrowed::default(),
         })
     }
 
@@ -273,12 +258,12 @@ impl Chooser {
     /// and the choice selected; `None` once its control is not settable.
     pub(crate) fn reread(&self, options: &[SessionConfigOption]) -> Option<Self> {
         let mut chooser = Self::over(self.control, options)?;
-        chooser.query.clone_from(&self.query);
+        chooser.narrowed.query.clone_from(&self.narrowed.query);
         let held = self
             .matches()
-            .get(self.selected)
+            .get(self.narrowed.selected)
             .map(|choice| choice.value.clone());
-        chooser.selected = chooser
+        chooser.narrowed.selected = chooser
             .matches()
             .iter()
             .position(|choice| Some(&choice.value) == held.as_ref())
@@ -287,41 +272,20 @@ impl Chooser {
     }
 
     fn matches(&self) -> Vec<&Choice> {
-        let query = self.query.to_lowercase();
         self.choices
             .iter()
-            .filter(|choice| choice.name.to_lowercase().contains(&query))
+            .filter(|choice| self.narrowed.holds(&choice.name))
             .collect()
     }
 
-    pub(crate) fn press(&mut self, key: KeyEvent) -> Outcome {
-        let typing = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
-        match key.code {
-            KeyCode::Esc => return Outcome::Close,
-            KeyCode::Enter => {
-                return self
-                    .matches()
-                    .get(self.selected)
-                    .map_or(Outcome::Stay, |choice| {
-                        Outcome::Set(self.config_id.clone(), choice.value.clone())
-                    });
-            }
-            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
-            KeyCode::Down => {
-                let last = self.matches().len().saturating_sub(1);
-                self.selected = (self.selected + 1).min(last);
-            }
-            KeyCode::Backspace => {
-                self.query.pop();
-                self.selected = 0;
-            }
-            KeyCode::Char(typed) if typing => {
-                self.query.push(typed);
-                self.selected = 0;
-            }
-            _ => {}
-        }
-        Outcome::Stay
+    /// Takes the picked option's id, then the value picked for it.
+    pub(crate) fn press(&mut self, key: KeyEvent) -> Outcome<(String, String)> {
+        let picks: Vec<(String, String)> = self
+            .matches()
+            .iter()
+            .map(|choice| (self.config_id.clone(), choice.value.clone()))
+            .collect();
+        self.narrowed.press(key, &picks)
     }
 
     /// Drawn over `body` as the palette is, a group's name over its first
@@ -339,28 +303,18 @@ impl Chooser {
                 group = Some(name);
                 rows.push(Err(name));
             }
-            if at == self.selected {
+            if at == self.narrowed.selected {
                 selected_row = rows.len();
             }
             rows.push(Ok(*choice));
         }
-        let width = WIDTH.min(body.width.saturating_sub(4));
-        let wanted = u16::try_from(rows.len().max(1)).unwrap_or(u16::MAX);
-        let height = wanted.saturating_add(3).min(body.height);
-        let area = Rect {
-            x: body.x + (body.width - width) / 2,
-            y: body.y + (body.height - height) / 3,
-            width,
-            height,
-        };
-        let block = Block::bordered().title(format!(" {} ", self.title));
-        let inner = block.inner(area);
-        frame.render_widget(Clear, area);
-        frame.render_widget(block, area);
+        let title = format!(" {} ", self.title);
+        let inner = dialog(frame, body, WIDTH, rows.len().max(1) + 1, title);
 
         let shown = usize::from(inner.height.saturating_sub(1)).max(1);
         let first = (selected_row + 1).saturating_sub(shown);
-        let mut lines = vec![Line::from(format!(" {}", self.query))];
+        let query = &self.narrowed.query;
+        let mut lines = vec![Line::from(format!(" {query}"))];
         if matches.is_empty() {
             lines.push(Line::styled(
                 "  no choice by that name",
@@ -377,13 +331,7 @@ impl Chooser {
         }
         frame.render_widget(Paragraph::new(lines), inner);
 
-        let typed = u16::try_from(text::cells(&self.query)).unwrap_or(u16::MAX);
-        let cursor = inner
-            .x
-            .saturating_add(1)
-            .saturating_add(typed)
-            .min(inner.right().saturating_sub(1));
-        frame.set_cursor_position(Position::new(cursor, inner.y));
+        put_cursor(frame, inner, 1 + text::cells(query), 0);
     }
 }
 
@@ -415,7 +363,8 @@ fn choice_row(choice: &Choice, selected: bool, width: usize, colour: Scheme) -> 
 
 #[cfg(test)]
 mod tests {
-    use uniji_protocol::session_options::SessionConfigSelectOption as Pick;
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use uniji_protocol::session_options::{SessionConfigKind, SessionConfigSelectOption as Pick};
 
     use super::*;
 
@@ -488,7 +437,7 @@ mod tests {
         assert_eq!(
             moved
                 .matches()
-                .get(moved.selected)
+                .get(moved.narrowed.selected)
                 .map(|choice| choice.value.as_str()),
             Some("mid"),
             "the choice selected stays selected"

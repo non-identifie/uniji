@@ -5,6 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::calls::{acp_session_id, archive, new_session, prompt};
 use serde_json::{Value, json};
 use tokio::sync::broadcast::Receiver;
 use uniji_daemon::ipc::handle_request;
@@ -14,11 +15,9 @@ use uniji_daemon::testing::{CancelLog, PromptLog, Wake, waking_stub_runner};
 use uniji_protocol::entry::v2::ContentBlock;
 use uniji_protocol::{
     event::Event,
-    prompt::{PromptRequest, PromptRequestExt, PromptSuggestion},
+    prompt::PromptSuggestion,
     request::ClientRequest,
-    session::{
-        NewSessionRequest, NewSessionResponse, OpenSessionRequest, OpenSessionResponse, SessionId,
-    },
+    session::{OpenSessionRequest, OpenSessionResponse},
 };
 
 const SOON: Duration = Duration::from_secs(5);
@@ -38,46 +37,6 @@ fn setup() -> (Arc<SharedState>, Receiver<SequencedEvent>, Wake) {
         ),
     )]);
     (state, events, wake)
-}
-
-async fn new_session(state: &Arc<SharedState>) -> (SessionId, String) {
-    let result = handle_request(
-        ClientRequest::NewSession(
-            NewSessionRequest {
-                cwd: None,
-                config_options: Vec::new(),
-                ..NewSessionRequest::default()
-            }
-            .with_adapter("stub".to_string()),
-        ),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    let session_id = serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string();
-    let acp = state
-        .sessions
-        .lock()
-        .await
-        .get(&session_id)
-        .and_then(|entry| entry.acp_session_id.clone())
-        .expect("a minted session is bound");
-    (session_id, acp)
-}
-
-async fn prompt(state: &Arc<SharedState>, session_id: &str) {
-    handle_request(
-        ClientRequest::Prompt(PromptRequest::text(
-            session_id.to_string(),
-            "go".to_string(),
-        )),
-        state,
-    )
-    .await
-    .expect("the prompt is accepted");
 }
 
 async fn opened(state: &Arc<SharedState>, session_id: &str) -> Vec<PromptSuggestion> {
@@ -149,8 +108,9 @@ async fn suggested_after_a_turn() -> (
     String,
 ) {
     let (state, mut events, wake) = setup();
-    let (session_id, acp) = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    let session_id = new_session(&state).await;
+    let acp = acp_session_id(&state, &session_id).await;
+    prompt(&state, &session_id, "go").await;
     turn_ended(&mut events, &session_id).await;
     wake.raw(&acp, &suggesting(&[NEXT]))
         .expect("the stub is up");
@@ -170,7 +130,7 @@ async fn a_suggestion_after_a_turn_reaches_clients_and_open() {
 #[tokio::test]
 async fn the_next_prompt_clears_it() {
     let (state, mut events, _wake, session_id, _acp) = suggested_after_a_turn().await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "go").await;
     assert_eq!(pushed(&mut events, &session_id).await, Vec::<String>::new());
     assert_eq!(
         opened(&state, &session_id).await,
@@ -214,14 +174,7 @@ async fn a_blank_suggestion_is_none() {
 #[tokio::test]
 async fn archiving_drops_it() {
     let (state, mut events, _wake, session_id, _acp) = suggested_after_a_turn().await;
-    handle_request(
-        ClientRequest::Archive(uniji_protocol::session::ArchiveSessionRequest::new(
-            session_id.clone(),
-        )),
-        &state,
-    )
-    .await
-    .expect("the session closes");
+    archive(&state, &session_id).await;
     assert_eq!(pushed(&mut events, &session_id).await, Vec::<String>::new());
 }
 

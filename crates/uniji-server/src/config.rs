@@ -10,6 +10,7 @@ use agent_client_protocol::v1::schema::{SessionConfigOption as AcpConfigOption, 
 use uniji_protocol::session_options::SessionConfigSelectOptions;
 use uniji_protocol::session_options::{
     SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
+    choices_mut,
 };
 use uniji_protocol::session_options::{
     is_default, is_recommended, marked_default, marked_recommended,
@@ -86,14 +87,7 @@ fn mark_air_recommendations(options: &mut [SessionConfigOption]) {
         let SessionConfigKind::Select(select) = &mut option.kind else {
             continue;
         };
-        let choices: Vec<&mut SessionConfigSelectOption> = match &mut select.options {
-            SessionConfigSelectOptions::Ungrouped(choices) => choices.iter_mut().collect(),
-            SessionConfigSelectOptions::Grouped(groups) => groups
-                .iter_mut()
-                .flat_map(|group| group.options.iter_mut())
-                .collect(),
-            _ => continue,
-        };
+        let choices = choices_mut(&mut select.options);
         if choices.iter().any(|choice| is_marked(choice)) {
             continue;
         }

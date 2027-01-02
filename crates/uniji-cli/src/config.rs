@@ -259,6 +259,7 @@ pub fn check_layered(
         }
     }
     writeln!(out, "sessions.auto-title: {}", config.sessions.auto_title)?;
+    list_explainer(config, out)?;
     list_plugins(&plugins, &found, out)?;
     writeln!(
         out,
@@ -303,6 +304,18 @@ pub fn agent_plugins(config: &UserConfig, instance: &Instance) -> AgentPlugins {
         number(env!("CARGO_PKG_VERSION_PATCH")),
     );
     AgentPlugins::configured(&config.plugins, instance, version)
+}
+
+fn list_explainer(config: &UserConfig, out: &mut impl Write) -> Result<()> {
+    for (key, value) in [
+        ("explain.agent", &config.explain.agent),
+        ("explain.model", &config.explain.model),
+    ] {
+        if let Some(value) = value {
+            writeln!(out, "{key}: {value}")?;
+        }
+    }
+    Ok(())
 }
 
 /// The plugins with hooks, listed since another tool may have put them there.

@@ -85,7 +85,10 @@
             "sessionId": "s0",
             "kind": "subagent"
           },
-          "subagent": true
+          "subagent": true,
+          "sideChat": {
+            "detachable": true
+          }
         }
       }
     },

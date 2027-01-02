@@ -1,6 +1,7 @@
 //! A session's tools starting or messaging a session in a mode that asks less than the
 //! caller's: held on the caller's permission card until the person allows it.
 
+use crate::calls::{bound, listed, new_session_on, transcript};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,8 +24,7 @@ use uniji_protocol::mode_risk::current_mode;
 use uniji_protocol::permission::{PermissionRequestedNotification, RespondPermissionRequest};
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{
-    ListSessionsRequest, ListSessionsResponse, NewSessionRequest, NewSessionResponse,
-    OpenSessionRequest, OpenSessionResponse, SessionId,
+    NewSessionRequest, NewSessionResponse, OpenSessionRequest, OpenSessionResponse, SessionId,
 };
 use uniji_protocol::session_options::{InitialSessionConfigOption, SessionConfigOptionValue};
 use uniji_protocol::{RpcError, error_code};
@@ -75,26 +75,6 @@ async fn session_in(state: &Arc<SharedState>, mode: &str) -> SessionId {
     let created = serde_json::from_value::<NewSessionResponse>(created).expect("decodes");
     assert_eq!(current_mode(&created.config_options), Some(mode));
     created.session_id.to_string()
-}
-
-fn bound(state: &Arc<SharedState>, session_id: &str) -> String {
-    let tokens = state.extensions.session_tokens();
-    let token = tokens.mint().expect("mints");
-    tokens.bind(&token, session_id.to_string());
-    token
-}
-
-async fn listed(state: &Arc<SharedState>) -> usize {
-    let listed = handle_request(
-        ClientRequest::ListSessions(ListSessionsRequest::default()),
-        state,
-    )
-    .await
-    .expect("lists");
-    serde_json::from_value::<ListSessionsResponse>(listed)
-        .expect("decodes")
-        .sessions
-        .len()
 }
 
 fn start_in(token: &str, mode: &str) -> DaemonRequest {
@@ -157,7 +137,7 @@ async fn asked_then(
     });
     let ask = asked(events).await;
     assert_eq!(ask.session_id, caller, "asked on the caller's card");
-    let before = listed(state).await;
+    let before = listed(state).await.len();
     answer(state, &ask.permission_id, option).await;
     let result = tokio::time::timeout(SOON, call)
         .await
@@ -192,7 +172,7 @@ async fn a_start_in_a_looser_mode_waits_for_the_person_and_starts_once_allowed()
     let (state, mut events) = daemon();
     let caller = session_in(&state, "default").await;
     let token = bound(&state, &caller);
-    let before = listed(&state).await;
+    let before = listed(&state).await.len();
 
     let (started, while_asked) = asked_then(
         &state,
@@ -210,7 +190,7 @@ async fn a_start_in_a_looser_mode_waits_for_the_person_and_starts_once_allowed()
         current_mode(&started.config_options),
         Some("bypassPermissions")
     );
-    assert_eq!(listed(&state).await, before + 1);
+    assert_eq!(listed(&state).await.len(), before + 1);
 }
 
 #[tokio::test]
@@ -218,7 +198,7 @@ async fn a_start_in_a_looser_mode_the_person_refuses_fails_and_starts_nothing() 
     let (state, mut events) = daemon();
     let caller = session_in(&state, "default").await;
     let token = bound(&state, &caller);
-    let before = listed(&state).await;
+    let before = listed(&state).await.len();
 
     let (refused, _) = asked_then(
         &state,
@@ -231,7 +211,7 @@ async fn a_start_in_a_looser_mode_the_person_refuses_fails_and_starts_nothing() 
 
     let refused = refused.expect_err("refused");
     assert_eq!(refused.code, error_code::INVALID_REQUEST, "{refused:?}");
-    assert_eq!(listed(&state).await, before, "nothing started");
+    assert_eq!(listed(&state).await.len(), before, "nothing started");
 }
 
 #[tokio::test]
@@ -270,7 +250,7 @@ async fn a_start_in_a_mode_the_daemon_does_not_know_waits_for_the_person() {
         let (state, mut events) = daemon();
         let caller = session_in(&state, own).await;
         let token = bound(&state, &caller);
-        let before = listed(&state).await;
+        let before = listed(&state).await.len();
 
         let (refused, _) = asked_then(
             &state,
@@ -283,7 +263,7 @@ async fn a_start_in_a_mode_the_daemon_does_not_know_waits_for_the_person() {
 
         let refused = refused.expect_err("refused");
         assert_eq!(refused.code, error_code::INVALID_REQUEST, "{refused:?}");
-        assert_eq!(listed(&state).await, before, "nothing started");
+        assert_eq!(listed(&state).await.len(), before, "nothing started");
     }
 }
 
@@ -456,18 +436,7 @@ async fn a_start_naming_only_a_model_asks_nothing_of_a_strict_caller() {
 async fn a_message_into_a_session_declaring_no_mode_asks_a_strict_caller() {
     let (state, mut events) = daemon();
     let caller = session_in(&state, "plan").await;
-    let created = handle_request(
-        ClientRequest::NewSession(
-            NewSessionRequest::default().with_adapter("modeless".to_string()),
-        ),
-        &state,
-    )
-    .await
-    .expect("starts");
-    let modeless = serde_json::from_value::<NewSessionResponse>(created)
-        .expect("decodes")
-        .session_id
-        .to_string();
+    let modeless = new_session_on(&state, "modeless").await;
     let token = bound(&state, &caller);
 
     let card = refused_card(&state, &mut events, message(token, &modeless)).await;
@@ -511,19 +480,7 @@ fn message(token: String, to: &str) -> DaemonRequest {
 }
 
 async fn received(relayed: &Arc<SharedState>, session_id: &str) -> usize {
-    let opened = handle_request(
-        ClientRequest::OpenSession(OpenSessionRequest {
-            session_id: session_id.to_string(),
-            limit: None,
-        }),
-        relayed,
-    )
-    .await
-    .expect("opens");
-    serde_json::from_value::<OpenSessionResponse>(opened)
-        .expect("decodes")
-        .transcript
-        .len()
+    transcript(relayed, session_id).await.len()
 }
 
 #[tokio::test]

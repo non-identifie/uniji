@@ -13,7 +13,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use uniji_client::asks::Asks;
-use uniji_client::merge::{ListState, MergedSession, Opened};
+use uniji_client::merge::{LinkState, ListState, MergedSession, Missing, Opened};
 use uniji_client::transcript::Transcript;
 use uniji_protocol::entry::TranscriptEntry;
 use uniji_protocol::initialize::AdvertisedAgent;
@@ -24,7 +24,7 @@ use uniji_protocol::session_options::{
 use uniji_tui::keymap::{Action, Chord, KEYMAP};
 use uniji_tui::new_session::{Backend, Served};
 use uniji_tui::rows::Level;
-use uniji_tui::sessions::{Down, Reading};
+use uniji_tui::sessions::Reading;
 use uniji_tui::{Capabilities, Colour, FLOOR, Ground, LOCAL, Marks, Pane, Request, Shell};
 
 use crate::support::{MINUTE, NOW, loaded, session};
@@ -116,7 +116,7 @@ pub(crate) fn at_every_width_and_depth(
 
 /// [`at_every_width_and_depth`] on a terminal that answered as `answered`
 /// does, but for its colour, on a dark background.
-fn at_every_width_and_depth_of(
+pub(crate) fn at_every_width_and_depth_of(
     shell: &Shell,
     height: u16,
     answered: Capabilities,
@@ -954,7 +954,7 @@ fn the_terminal_report_says_what_was_probed() {
                 " synchronized output: no",
                 " kitty keyboard: no",
                 " clipboard (OSC 52): no",
-                " paths (OSC 8): plain",
+                " paths and references (OSC 8): plain",
             ],
         ),
         (
@@ -973,7 +973,7 @@ fn the_terminal_report_says_what_was_probed() {
                 " synchronized output: yes",
                 " kitty keyboard: yes",
                 " clipboard (OSC 52): yes",
-                " paths (OSC 8): sent as links",
+                " paths and references (OSC 8): sent as links",
             ],
         ),
         (
@@ -988,7 +988,7 @@ fn the_terminal_report_says_what_was_probed() {
                 " synchronized output: no",
                 " kitty keyboard: no",
                 " clipboard (OSC 52): no",
-                " paths (OSC 8): plain",
+                " paths and references (OSC 8): plain",
             ],
         ),
         (
@@ -1003,7 +1003,7 @@ fn the_terminal_report_says_what_was_probed() {
                 " synchronized output: no",
                 " kitty keyboard: no",
                 " clipboard (OSC 52): no",
-                " paths (OSC 8): plain",
+                " paths and references (OSC 8): plain",
             ],
         ),
     ] {
@@ -1428,7 +1428,7 @@ pub(crate) fn transcript(entries: &[Value]) -> Transcript {
 }
 
 /// A shell that lists `reading` and has its first session open on `entries`.
-fn opened_on(reading: Reading, entries: &[Value]) -> Shell {
+pub(crate) fn opened_on(reading: Reading, entries: &[Value]) -> Shell {
     let mut shell = Shell::new();
     shell.read(reading);
     press(&mut shell, KeyCode::Enter);
@@ -1437,14 +1437,17 @@ fn opened_on(reading: Reading, entries: &[Value]) -> Shell {
     shell
 }
 
-fn down(backend: &str, reason: Option<&str>, reconnecting: bool) -> Down {
-    Down {
+fn down(backend: &str, reason: Option<&str>, reconnecting: bool) -> Missing {
+    let reason = reason.map(str::to_string);
+    Missing {
         backend: backend.into(),
         relayed: None,
         agents: Vec::new(),
-        reason: reason.map(str::to_string),
-        reconnecting,
-        restarting: false,
+        link: if reconnecting {
+            LinkState::Reconnecting { reason }
+        } else {
+            LinkState::Down { reason }
+        },
         away: false,
     }
 }
@@ -1458,7 +1461,7 @@ fn on_dark(colour: Colour) -> Capabilities {
 }
 
 /// One session, open on what was sent, with its transcript at the front.
-fn reading(entries: &[Value], level: Level) -> Shell {
+pub(crate) fn reading(entries: &[Value], level: Level) -> Shell {
     let list = loaded(vec![session("Terminal client brief", &json!({}))]);
     let mut shell = opened_on(list, entries);
     while shell.level() != level {
@@ -1503,7 +1506,7 @@ fn call(id: u64, turn: u64, members: &Value) -> Value {
 
 /// The transcript's lines under its title and over a composer at rest, trimmed
 /// at their end.
-fn transcript_rows(frame: &Frame) -> Vec<String> {
+pub(crate) fn transcript_rows(frame: &Frame) -> Vec<String> {
     let rows = frame.rows();
     rows[2..rows.len() - 1 - COMPOSER_AT_REST]
         .iter()
@@ -3196,6 +3199,182 @@ fn a_question() {
             toned(colour, (0xa3, 0xa3, 0xa3), 248, Color::DarkGray)
         );
     });
+}
+
+const SECRET: &str = "/Zq7@Zq7\tZq7";
+
+/// A question on a secret text, then a choice whose own typed answer is a
+/// secret, then a plain text.
+fn asking_a_secret() -> Shell {
+    let secret = json!({"codex": {"isSecret": true}});
+    let mut own = secret.clone();
+    own["sh.uniji/property"] = json!({"freeTextFor": "b"});
+    asking(&json!({"pendingElicitations": [{
+        "sessionId": "terminal-client-brief", "elicitationId": "q-1", "mode": "form",
+        "message": "Before the upload",
+        "requestedSchema": {"type": "object", "properties": {
+            "a": {"type": "string", "title": "Token", "_meta": secret},
+            "b": {"type": "string", "title": "Key",
+                  "oneOf": [{"const": "none", "title": "No key"}]},
+            "b_custom": {"type": "string", "title": "Other", "_meta": own},
+            "c": {"type": "string", "title": "Region"},
+        }, "required": ["a"]},
+    }]}))
+}
+
+#[test]
+fn a_secret_the_form_does_not_take_is_held_and_drawn_nowhere() {
+    let mut shell = asking(&json!({"pendingElicitations": [{
+        "sessionId": "terminal-client-brief", "elicitationId": "q-1", "mode": "form",
+        "message": "Before the upload",
+        "requestedSchema": {"type": "object", "properties": {
+            "a": {"type": "string", "title": "Account", "format": "email",
+                  "_meta": {"codex": {"isSecret": true}}},
+        }},
+    }]}));
+    shell.paste(SECRET);
+    press(&mut shell, KeyCode::Tab);
+    press(&mut shell, KeyCode::Enter);
+    draws_no_secret(&shell, &["Account takes an email address"]);
+    assert_eq!(shell.take_requests(), []);
+}
+
+fn draws_no_secret(shell: &Shell, said: &[&str]) {
+    at_every_width_and_depth(shell, HEIGHT, false, |width, _, frame| {
+        let text = frame.text();
+        assert!(!text.contains("Zq7"), "{width} columns: {text}");
+        for said in said {
+            assert!(text.contains(said), "{width} columns, {said}: {text}");
+        }
+    });
+}
+
+#[test]
+fn a_secret_answer_is_drawn_nowhere_and_sent_as_typed() {
+    let mut shell = asking_a_secret();
+    draws_no_secret(&shell, &["Token (1 of 3)", " › Write the secret answer"]);
+    shell.paste(SECRET);
+    let hidden = "*".repeat(SECRET.len());
+    draws_no_secret(&shell, &["Token (1 of 3)", &format!(" › {hidden}")]);
+    for code in [KeyCode::Tab, KeyCode::Enter] {
+        press(&mut shell, code);
+    }
+
+    draws_no_secret(&shell, &["Key (2 of 3)", " › Write the secret answer"]);
+    write(&mut shell, " Zq7-own ");
+    draws_no_secret(&shell, &["Key (2 of 3)", " › *********"]);
+    for code in [KeyCode::Tab, KeyCode::Tab, KeyCode::Enter] {
+        press(&mut shell, code);
+    }
+
+    draws_no_secret(&shell, &["Region (3 of 3)", " › Write a prompt"]);
+    write(&mut shell, "eu-west");
+    draws_no_secret(&shell, &["Region (3 of 3)", " › eu-west"]);
+    for code in [KeyCode::Tab, KeyCode::Enter] {
+        press(&mut shell, code);
+    }
+    draws_no_secret(&shell, &["Answered: eu-west"]);
+
+    let back = [KeyCode::Tab, KeyCode::Tab, KeyCode::Enter];
+    press_all(&mut shell, &back);
+    draws_no_secret(&shell, &["Key (2 of 3)", "Answered, and hidden"]);
+    press_all(
+        &mut shell,
+        &[KeyCode::Tab, KeyCode::Tab, KeyCode::Tab, KeyCode::Enter],
+    );
+    draws_no_secret(&shell, &["Token (1 of 3)", "Answered, and hidden"]);
+
+    let next = [KeyCode::BackTab, KeyCode::BackTab, KeyCode::Enter];
+    press_all(&mut shell, &next);
+    press_all(&mut shell, &next);
+    assert_eq!(shell.take_requests(), [], "no path of a secret is listed");
+    press_all(&mut shell, &next);
+    let requests = shell.take_requests();
+    let [Request::AnswerQuestion { reply, .. }] = requests.as_slice() else {
+        panic!("one answer, not {requests:?}");
+    };
+    assert_eq!(
+        reply.response(),
+        json!({"action": "accept", "content": {
+            "a": SECRET, "b_custom": " Zq7-own ", "c": "eu-west",
+        }})
+    );
+}
+
+#[test]
+fn a_secret_is_never_a_prompt_nor_an_editors_and_leaves_the_draft_alone() {
+    let mut shell = asking_a_secret();
+    shell.paste(SECRET);
+    press(&mut shell, KeyCode::Enter);
+    draws_no_secret(&shell, &["A secret answers the question alone"]);
+    shell.run(Action::EditDraft);
+    assert_eq!(shell.take_edit(), None);
+    draws_no_secret(&shell, &["A secret answer is not handed to an editor"]);
+    assert_eq!(shell.take_requests(), []);
+
+    press_all(&mut shell, &[KeyCode::Tab, KeyCode::Tab, KeyCode::Enter]);
+    press_all(
+        &mut shell,
+        &[
+            KeyCode::Tab,
+            KeyCode::Tab,
+            KeyCode::Tab,
+            KeyCode::Tab,
+            KeyCode::Enter,
+        ],
+    );
+    draws_no_secret(&shell, &["Region (3 of 3)", " › Write a prompt"]);
+    write(&mut shell, "a prompt");
+    press_all(&mut shell, &[KeyCode::Tab, KeyCode::Tab, KeyCode::Enter]);
+    draws_no_secret(&shell, &["Key (2 of 3)", " › Write the secret answer"]);
+    press_all(&mut shell, &[KeyCode::BackTab, KeyCode::Enter]);
+    assert_eq!(shell.docked(), None, "dismissed");
+    draws_no_secret(&shell, &[" › a prompt"]);
+}
+
+#[test]
+fn a_secret_whose_question_is_answered_elsewhere_reaches_no_draft() {
+    let mut shell = asking_a_secret();
+    let open = shell.open().expect("a session is open").key.clone();
+    write(&mut shell, "Zq7");
+    draws_no_secret(&shell, &["Token (1 of 3)", " › ***"]);
+
+    shell.read_asks(Some((open, Asks::default())));
+    let left = "The question left: Esc gives the composer back";
+    draws_no_secret(&shell, &[left, " › Write a prompt"]);
+    write(&mut shell, "Zq7");
+    shell.paste(SECRET);
+    press(&mut shell, KeyCode::Enter);
+    draws_no_secret(&shell, &[left, " › Write a prompt"]);
+    assert_eq!(shell.take_requests(), []);
+
+    press(&mut shell, KeyCode::Esc);
+    assert_eq!(shell.said(), None);
+    draws_no_secret(&shell, &[" › Write a prompt"]);
+    write(&mut shell, "a prompt");
+    draws_no_secret(&shell, &[" › a prompt"]);
+}
+
+#[test]
+fn a_secret_a_server_kept_in_the_transcript_is_hidden() {
+    let body = json!({
+        "sessionUpdate": "_sh.uniji/elicitation", "elicitationId": "q-1", "mode": "form",
+        "message": "Before the upload", "requestedAt": 1, "decidedAt": 2,
+        "requestedSchema": {"type": "object", "properties": {
+            "a": {"type": "string", "_meta": {"codex": {"isSecret": true}}},
+            "b": {"type": "string", "enum": ["none"], "_meta": {"codex": {"isSecret": true}}},
+            "b_custom": {"type": "string",
+                         "_meta": {"sh.uniji/property": {"freeTextFor": "b"}}},
+            "c": {"type": "string"},
+        }},
+        "response": {"action": "accept",
+                     "content": {"a": "Zq7", "b_custom": "Zq7", "c": "eu-west"}},
+    });
+    let shell = reading(
+        &[message(1, 0, TURN[0].0, TURN[0].1), entry(2, 0, &body)],
+        Level::Full,
+    );
+    draws_no_secret(&shell, &["a hidden answer · a hidden answer · eu-west"]);
 }
 
 fn choice(value: &str, name: &str) -> SessionConfigSelectOption {

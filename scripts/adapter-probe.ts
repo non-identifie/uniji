@@ -13,8 +13,28 @@ const AUTH_REQUIRED = -32000;
 /** Nothing listens there, so a session opens and no request leaves the machine. */
 const DEAD_PROVIDER = "http://127.0.0.1:9";
 
+/** Codex offers `request_user_input_async` only to a model whose catalog entry lists it. */
+const STUB_CATALOG = {
+  models: [
+    {
+      slug: "stub-model",
+      display_name: "Stub",
+      base_instructions: "Follow the script.",
+      supported_reasoning_levels: [{ effort: "medium", description: "Medium" }],
+      shell_type: "unified_exec",
+      visibility: "list",
+      supported_in_api: true,
+      priority: 1,
+      support_verbosity: false,
+      truncation_policy: { mode: "tokens", limit: 10_000 },
+      experimental_supported_tools: ["request_user_input_async"],
+    },
+  ],
+};
+
 /** A home of its own, so neither the installed adapters nor their configuration and sign-in are touched. */
-export function scratchEnvironment(adapter: Adapter, home: string, provider = DEAD_PROVIDER): Record<string, string> {
+export function scratchEnvironment(adapter: Adapter, home: string, scripted?: string): Record<string, string> {
+  const provider = scripted ?? DEAD_PROVIDER;
   const shared = { PATH: process.env.PATH ?? "", HOME: home, TMPDIR: process.env.TMPDIR ?? "/tmp" };
   if (adapter === "claude-agent-acp")
     return {
@@ -26,11 +46,14 @@ export function scratchEnvironment(adapter: Adapter, home: string, provider = DE
     };
   const codexHome = join(home, ".codex");
   mkdirSync(codexHome, { recursive: true });
+  const catalog = join(codexHome, "models.json");
+  if (scripted) writeFileSync(catalog, JSON.stringify(STUB_CATALOG));
   writeFileSync(
     join(codexHome, "config.toml"),
     [
       'model = "stub-model"',
       'model_provider = "stub"',
+      ...(scripted ? [`model_catalog_json = "${catalog}"`] : []),
       "[model_providers.stub]",
       'name = "Stub"',
       `base_url = "${provider}/v1"`,

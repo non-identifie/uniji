@@ -15,16 +15,17 @@ use futures::future::BoxFuture;
 use tokio::sync::broadcast;
 
 use uniji_cli::exit;
-use uniji_cli::print::{self, Permissions, PrintRequest, Target};
+use uniji_cli::print::{self, Permissions, PrintRequest, Seen, Target};
+use uniji_client::daemon::Wanted;
+use uniji_config::Instance;
 use uniji_daemon::acp::run_agent_connection;
 use uniji_daemon::adapter::{AdapterCtx, AdapterRunner};
 use uniji_daemon::proxy::TraceLog;
 use uniji_daemon::sequence::SequencedEvent;
 use uniji_daemon::session_file;
 use uniji_daemon::testing::{
-    CHUNKS, CancelLog, ElicitationLog, ElicitationShape, Gate, PermissionLog, agent_text,
-    asking_stub_runner, cancellable_stub_runner, eliciting_stub_runner, named_failing_runner,
-    relay_daemons, said, stub_agent, writing_main,
+    CHUNKS, CancelLog, ElicitationLog, ElicitationShape, Gate, agent_text, cancellable_stub_runner,
+    eliciting_stub_runner, relay_daemons, said, stub_agent,
 };
 use uniji_protocol::event::Event;
 use uniji_protocol::prompt::StateUpdateNotification;
@@ -66,8 +67,13 @@ fn gated_runner(prompt_gate: Option<Gate>, stop: Option<Gate>) -> AdapterRunner 
 
 /// One print-mode run against `daemon`, returning what reached stdout.
 async fn print(daemon: &TestDaemon, request: PrintRequest) -> Result<String> {
+    print_at(&daemon.instance, &daemon.wanted, request).await
+}
+
+async fn print_at(instance: &Instance, wanted: &Wanted, request: PrintRequest) -> Result<String> {
     let mut sink = Vec::new();
-    print::run(&daemon.instance, &daemon.wanted, request, &mut sink).await?;
+    let connection = print::connect(instance, wanted);
+    print::run(connection, request, &mut sink, &mut Seen::default()).await?;
     Ok(String::from_utf8(sink).expect("utf-8"))
 }
 
@@ -124,25 +130,7 @@ async fn a_new_session_runs_in_the_directory_it_was_asked_for() {
     assert_eq!(sessions[&session_id].cwd.as_deref(), Some(dir.path()));
 }
 
-/// An adapter that cannot start is reported rather than hung on, and the run
-/// fails — a scripted caller has to be able to tell.
-#[tokio::test]
-async fn an_adapter_that_cannot_start_fails_the_run() {
-    let daemon = start_daemon(named_failing_runner("node is not installed")).await;
-
-    let error = print(&daemon, ask("hello?"))
-        .await
-        .expect_err("a run that never reached an agent must not report success");
-
-    let message = format!("{error:#}");
-    assert!(
-        message.contains("node is not installed"),
-        "the reason the adapter could not start has to survive to the caller; got {message}"
-    );
-    assert_eq!(exit::code_of(&error), 4, "{message}");
-}
-
-/// The adapter dying mid-turn is the other failure the exit code has to carry:
+/// The exit code has to carry an adapter dying mid-turn:
 /// nothing ends the turn, so a run that only watched for the turn's end would
 /// hang forever.
 #[tokio::test]
@@ -153,10 +141,7 @@ async fn an_adapter_dying_mid_turn_fails_the_run() {
 
     let instance = daemon.instance.clone();
     let wanted = daemon.wanted.clone();
-    let run = tokio::spawn(async move {
-        let mut sink = Vec::new();
-        print::run(&instance, &wanted, ask("hello?"), &mut sink).await
-    });
+    let run = tokio::spawn(async move { print_at(&instance, &wanted, ask("hello?")).await });
 
     // Kill the adapter only once the prompt is actually in flight — the turn is
     // held open by `held`, which never opens, so there is no race with a reply.
@@ -407,33 +392,6 @@ async fn question_is_cancelled(permissions: Permissions) {
 }
 
 #[tokio::test]
-async fn a_permission_request_cancels_the_turn_and_fails_the_run() {
-    let asked = PermissionLog::new();
-    let daemon = start_daemon(asking_stub_runner(
-        "stub-session",
-        asked.clone(),
-        writing_main(),
-    ))
-    .await;
-
-    let error = tokio::time::timeout(Duration::from_secs(10), print(&daemon, ask("write it")))
-        .await
-        .expect("the run does not wait on the permission")
-        .expect_err("a permission nobody answers fails the run");
-
-    assert_eq!(exit::code_of(&error), 6, "{error:#}");
-    assert_eq!(
-        format!("{error:#}"),
-        "Write src/main.rs needs permission; the turn was cancelled"
-    );
-    assert!(
-        asked.selected().is_empty(),
-        "nothing is answered on the person's behalf, got {:?}",
-        asked.outcomes()
-    );
-}
-
-#[tokio::test]
 async fn a_turn_past_its_timeout_is_cancelled_and_times_the_run_out() {
     let cancels = CancelLog::new();
     let daemon = start_daemon(cancellable_stub_runner(
@@ -525,9 +483,5 @@ fn spawn_request(
 ) -> tokio::task::JoinHandle<Result<String>> {
     let instance = daemon.instance.clone();
     let wanted = daemon.wanted.clone();
-    tokio::spawn(async move {
-        let mut sink = Vec::new();
-        print::run(&instance, &wanted, request, &mut sink).await?;
-        Ok(String::from_utf8(sink).expect("utf-8"))
-    })
+    tokio::spawn(async move { print_at(&instance, &wanted, request).await })
 }

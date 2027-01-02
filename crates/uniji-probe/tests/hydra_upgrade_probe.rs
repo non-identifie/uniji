@@ -1,7 +1,7 @@
 //! The translator against a real, staged hydra-acp release, with
 //! a tape player as its only agent.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,8 +15,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use uniji_hydra_acp::Hub;
 use uniji_probe::daemon::{Daemon, free_port};
-use uniji_probe::staged::{player, tape};
-use uniji_probe::{CASES, Expect, Reading, Wire, run, within, write_jsonl};
+use uniji_probe::staged::{announce, player, required, settle, tape, unreached};
+use uniji_probe::{CASES, Expect, Reading, Wire, run, within};
 
 const READY_WITHIN: Duration = Duration::from_secs(30);
 
@@ -36,11 +36,6 @@ impl Wire for SocketWire {
             }
         }
     }
-}
-
-fn required(var: &str) -> String {
-    std::env::var(var)
-        .unwrap_or_else(|_| panic!("{var} is unset; run through `just backend-check`"))
 }
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -182,7 +177,7 @@ async fn missing_cwd(served: u16) -> Reading {
 async fn hydra_upgrade_probe() {
     let bin = required("UNIJI_PROBE_BIN");
     let version = required("UNIJI_PROBE_VERSION");
-    let results = PathBuf::from(required("UNIJI_PROBE_RESULTS"));
+    let results = required("UNIJI_PROBE_RESULTS");
     let player = player();
 
     let home = tempfile::tempdir().expect("a temp home");
@@ -202,11 +197,7 @@ async fn hydra_upgrade_probe() {
         .args(["daemon", "start", "--foreground"])
         .env("HYDRA_ACP_HOME", home.path());
     let daemon = Daemon::spawn(command, &home.path().join("probe.log")).expect("the daemon starts");
-    if let Some(path) = std::env::var_os("UNIJI_PROBE_PGID") {
-        daemon
-            .announce(Path::new(&path))
-            .expect("the group id is written");
-    }
+    announce(&daemon);
 
     let readings = match daemon.wait_for_port(port, READY_WITHIN) {
         Ok(()) => {
@@ -237,34 +228,12 @@ async fn hydra_upgrade_probe() {
                     };
                     probe(served, &expect).await
                 }
-                Err(error) => vec![Reading {
-                    case: "initialize",
-                    ok: false,
-                    detail: error,
-                }],
+                Err(error) => unreached(error),
             }
         }
-        Err(detail) => vec![Reading {
-            case: "initialize",
-            ok: false,
-            detail,
-        }],
+        Err(detail) => unreached(detail),
     };
-    write_jsonl(&results, &readings).expect("results written");
     drop(daemon);
-
-    let failed: Vec<&str> = CASES
-        .iter()
-        .copied()
-        .chain(["missing-cwd"])
-        .filter(|case| {
-            !readings
-                .iter()
-                .any(|reading| reading.case == *case && reading.ok)
-        })
-        .collect();
-    assert!(
-        failed.is_empty(),
-        "failed or absent: {failed:?}\n{readings:#?}"
-    );
+    let cases: Vec<&str> = CASES.iter().copied().chain(["missing-cwd"]).collect();
+    settle(&results, &readings, &cases);
 }

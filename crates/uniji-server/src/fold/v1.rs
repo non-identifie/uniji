@@ -92,6 +92,7 @@ impl From<&ToolCall> for ToolCallPatch {
             name: call.name.clone(),
             meta: call.meta.clone(),
             raw_output: call.raw_output.clone(),
+            input_description: input_description(call.raw_input.as_ref()),
         }
     }
 }
@@ -109,8 +110,20 @@ impl From<&ToolCallUpdate> for ToolCallPatch {
             name: fields.name.clone(),
             meta: update.meta.clone(),
             raw_output: fields.raw_output.clone(),
+            input_description: input_description(fields.raw_input.as_ref()),
         }
     }
+}
+
+/// Claude Code takes `command_description` for `description` since 2.1.295, and
+/// claude-agent-acp's `shellDescription` leaves the call's input as it was written.
+fn input_description(raw_input: Option<&serde_json::Value>) -> Option<String> {
+    let raw_input = raw_input?;
+    let described = ["description", "command_description"]
+        .iter()
+        .find_map(|key| raw_input.get(key)?.as_str())?
+        .trim();
+    (!described.is_empty()).then(|| described.to_string())
 }
 
 fn lifted_commands(update: &AvailableCommandsUpdate) -> v2::AvailableCommandsUpdate {

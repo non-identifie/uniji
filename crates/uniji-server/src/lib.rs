@@ -8,7 +8,7 @@
 //! ([`transport`]), device pairing and the listener's credentials ([`devices`]),
 //! the checks a server applies to a request's working directory, uploads and push
 //! URLs, how a transcript is folded from agent updates ([`fold`]), and which pieces of a
-//! message's text link to files ([`file_links`]).
+//! message's text link to files ([`file_links`]) or to another system ([`linkifiers`]).
 //!
 //! It runs no agent and keeps no session: a backend does, `uniji-daemon` being the
 //! one that runs ACP agents itself. The wire types are `uniji-protocol`'s, and the
@@ -53,6 +53,7 @@ pub mod diff;
 pub mod directory;
 pub mod effect_order;
 pub mod elicitation;
+pub mod external_links;
 pub mod features;
 pub mod fetch;
 pub mod file_links;
@@ -65,6 +66,7 @@ pub mod headline;
 pub mod held;
 pub mod http;
 pub mod levels;
+pub mod linkifiers;
 pub mod list_feed;
 pub mod list_order;
 pub mod listener_token;
@@ -72,6 +74,7 @@ pub mod model_config;
 pub mod model_ladder;
 pub mod model_name;
 pub mod models;
+pub mod offered_agent;
 #[cfg(feature = "opentunnel")]
 pub mod opentunnel;
 pub mod option_changes;
@@ -79,6 +82,7 @@ pub mod origin;
 pub mod own_turn;
 pub mod page;
 pub mod pair;
+pub mod percent;
 pub mod permission;
 pub mod pipe;
 pub mod placement;
@@ -90,12 +94,15 @@ pub mod push_url;
 pub mod question_id;
 pub mod questions;
 pub mod recommended;
+pub mod references;
 pub mod replay;
 pub mod reply_order;
 pub mod repo;
 pub mod rewind;
 pub mod sender;
 pub mod serve;
+pub mod session_diff;
+pub mod shell;
 pub mod sink;
 pub mod snapshot;
 pub mod source;
@@ -103,6 +110,7 @@ pub mod starting_values;
 pub mod state;
 pub mod submissions;
 pub mod suggestions;
+pub mod sync;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub use uniji_protocol::time;
@@ -119,6 +127,7 @@ pub mod worktree;
 
 pub use cwd::{check_cwd, check_list_sessions};
 pub use list_order::most_recent_first;
+pub use offered_agent::offered;
 pub use time::rfc3339_from_millis;
 
 /// The variable carrying the token that binds the session server to its session.

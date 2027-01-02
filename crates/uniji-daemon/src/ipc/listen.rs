@@ -10,7 +10,7 @@ use tokio::net::{UnixListener, UnixStream};
 use crate::state::SharedState;
 use crate::transport::{ByteLines, ByteSink, LineSink, LineStream};
 use uniji_server::accept::accept_surviving;
-use uniji_server::serve::Origin;
+use uniji_server::serve::{Lifetime, Origin};
 
 /// Binds the daemon's socket.
 ///
@@ -57,12 +57,7 @@ pub async fn serve_on(listener: UnixListener, state: Arc<SharedState>) -> Result
                 return Ok(());
             }
         };
-        let state = state.clone();
-        connections.spawn(async move {
-            if let Err(err) = handle_client(stream, state).await {
-                tracing::warn!(?err, "client connection ended with an error");
-            }
-        });
+        connections.spawn(handle_client(stream, state.clone()));
     }
 }
 
@@ -78,9 +73,9 @@ pub(crate) async fn until_left(mut connections: tokio::task::JoinSet<()>, state:
     }
 }
 
-async fn handle_client(stream: UnixStream, state: Arc<SharedState>) -> Result<()> {
+async fn handle_client(stream: UnixStream, state: Arc<SharedState>) {
     let (read_half, write_half) = stream.into_split();
-    serve_connection_until(
+    crate::hub::serve_connection(
         ByteLines::new(read_half),
         ByteSink(write_half),
         state,
@@ -88,10 +83,9 @@ async fn handle_client(stream: UnixStream, state: Arc<SharedState>) -> Result<()
             local: true,
             ..Origin::default()
         },
-        None,
-        std::future::pending(),
+        Lifetime::forever(),
     )
-    .await
+    .await;
 }
 
 /// Numbers each connection for the log: two clients of one build send the same handshake,
@@ -114,44 +108,12 @@ where
     // `'static`: the sink moves into a task of its own (see `crate::transport`).
     W: LineSink + 'static,
 {
-    serve_connection_until(
-        lines,
-        write_half,
-        state,
-        Origin::default(),
-        None,
-        std::future::pending(),
-    )
-    .await
-}
-
-/// [`serve_connection`] for a peer the transport admitted as `origin`, cut off once `ended` resolves or when
-/// it has not initialized within `initialize_within`.
-///
-/// # Errors
-///
-/// None, as [`serve_connection`].
-pub(crate) async fn serve_connection_until<R, W>(
-    lines: R,
-    write_half: W,
-    state: Arc<SharedState>,
-    origin: Origin,
-    initialize_within: Option<std::time::Duration>,
-    ended: impl Future<Output = ()> + Send + 'static,
-) -> Result<()>
-where
-    R: LineStream + 'static,
-    W: LineSink + 'static,
-{
     crate::hub::serve_connection(
         lines,
         write_half,
         state,
-        origin,
-        uniji_server::serve::Lifetime {
-            ended,
-            initialize_within,
-        },
+        Origin::default(),
+        Lifetime::forever(),
     )
     .await;
     Ok(())

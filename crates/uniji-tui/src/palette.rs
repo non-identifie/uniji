@@ -1,52 +1,45 @@
 //! The palette: every action by name, narrowed by what is typed.
 
+use std::convert::Infallible;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::keymap::Action;
 
-/// The open palette: what was typed, and which match has the keyboard.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Palette {
-    query: String,
-    selected: usize,
-}
-
-pub(crate) enum Outcome {
+/// What a press in a view over the panes comes to.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Outcome<T = Infallible> {
     Stay,
     Close,
-    Run(Action),
+    Take(T),
 }
 
-impl Palette {
-    /// What was typed to narrow the list.
-    pub fn query(&self) -> &str {
-        &self.query
+/// A list narrowed by what is typed, and which match has the keyboard.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Narrowed {
+    pub(crate) query: String,
+    pub(crate) selected: usize,
+}
+
+impl Narrowed {
+    /// Whether `name` holds the query, whatever its case.
+    pub(crate) fn holds(&self, name: &str) -> bool {
+        name.to_lowercase().contains(&self.query.to_lowercase())
     }
 
-    /// The `offered` actions whose name holds the query, whatever its case, in
-    /// the order given. An empty query lists every one.
-    pub fn matches(&self, offered: &[Action]) -> Vec<Action> {
-        let query = self.query.to_lowercase();
-        offered
-            .iter()
-            .copied()
-            .filter(|action| action.name().to_lowercase().contains(&query))
-            .collect()
-    }
-
-    /// The match Enter runs.
-    pub fn selected(&self, offered: &[Action]) -> Option<Action> {
-        self.matches(offered).get(self.selected).copied()
-    }
-
-    pub(crate) fn press(&mut self, key: KeyEvent, offered: &[Action]) -> Outcome {
+    pub(crate) fn press<T: Clone>(&mut self, key: KeyEvent, matches: &[T]) -> Outcome<T> {
         let typing = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
         match key.code {
             KeyCode::Esc => return Outcome::Close,
-            KeyCode::Enter => return self.selected(offered).map_or(Outcome::Stay, Outcome::Run),
+            KeyCode::Enter => {
+                return matches
+                    .get(self.selected)
+                    .cloned()
+                    .map_or(Outcome::Stay, Outcome::Take);
+            }
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => {
-                let last = self.matches(offered).len().saturating_sub(1);
+                let last = matches.len().saturating_sub(1);
                 self.selected = (self.selected + 1).min(last);
             }
             KeyCode::Backspace => {
@@ -63,11 +56,42 @@ impl Palette {
     }
 }
 
+/// The open palette: what was typed, and which match has the keyboard.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Palette(Narrowed);
+
+impl Palette {
+    /// What was typed to narrow the list.
+    pub fn query(&self) -> &str {
+        &self.0.query
+    }
+
+    /// The `offered` actions whose name holds the query, whatever its case, in
+    /// the order given. An empty query lists every one.
+    pub fn matches(&self, offered: &[Action]) -> Vec<Action> {
+        offered
+            .iter()
+            .copied()
+            .filter(|action| self.0.holds(action.name()))
+            .collect()
+    }
+
+    /// The match Enter runs.
+    pub fn selected(&self, offered: &[Action]) -> Option<Action> {
+        self.matches(offered).get(self.0.selected).copied()
+    }
+
+    pub(crate) fn press(&mut self, key: KeyEvent, offered: &[Action]) -> Outcome<Action> {
+        let matches = self.matches(offered);
+        self.0.press(key, &matches)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn press(palette: &mut Palette, code: KeyCode) -> Outcome {
+    fn press(palette: &mut Palette, code: KeyCode) -> Outcome<Action> {
         palette.press(KeyEvent::new(code, KeyModifiers::NONE), Action::ALL)
     }
 

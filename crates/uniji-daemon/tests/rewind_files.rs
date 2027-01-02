@@ -2,29 +2,26 @@
 //! from the git checkpoint it takes before each prompt on a session in a
 //! managed worktree, driven against a temporary repository.
 
+use crate::rewind::{acp_session_id, granted, replaced, rewind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
+use crate::calls::{git, open_session, settled, start, user_messages};
 use tokio::sync::broadcast::Receiver;
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::sequence::SequencedEvent;
-use uniji_daemon::state::{SharedState, TurnControl};
-use uniji_daemon::testing::{ForkLog, cut_reader_packages, fixture_git, forking_stub_runner, said};
+use uniji_daemon::state::SharedState;
+use uniji_daemon::testing::{ForkLog, cut_reader_packages, forking_stub_runner};
 use uniji_protocol::entry::EntryBody;
 use uniji_protocol::{
-    RpcError, error_code,
-    event::Event,
+    error_code,
     prompt::{PromptRequest, PromptRequestExt},
     request::ClientRequest,
     session::{
-        DeleteSessionRequest, ListSessionsRequest, ListSessionsResponse, NewSessionRequest,
-        NewSessionResponse, NewWorktree, OpenSessionRequest, OpenSessionResponse, RewindCapability,
-        RewindMode, RewindRequest, SessionId,
+        DeleteSessionRequest, NewSessionRequest, NewWorktree, RewindCapability, RewindMode,
+        SessionId,
     },
 };
-
-const SOON: Duration = Duration::from_secs(5);
 
 struct Fixture {
     _tmp: tempfile::TempDir,
@@ -63,15 +60,6 @@ fn fixture() -> Fixture {
     fixture_with(ForkLog::new())
 }
 
-fn git(dir: &Path, args: &[&str]) -> String {
-    let output = fixture_git(dir).args(args).output().expect("git runs");
-    assert!(output.status.success(), "git {args:?}: {output:?}");
-    String::from_utf8(output.stdout)
-        .expect("utf-8")
-        .trim()
-        .to_owned()
-}
-
 fn checkpoints(dir: &Path) -> Vec<String> {
     git(
         dir,
@@ -104,27 +92,19 @@ fn read(dir: &Path, path: &str) -> Option<String> {
 }
 
 async fn new_session(fixture: &Fixture, worktree: bool) -> (SessionId, PathBuf) {
-    let result = handle_request(
-        ClientRequest::NewSession({
-            let params = NewSessionRequest {
-                cwd: Some(fixture.root.clone()),
-                ..NewSessionRequest::default()
-            }
-            .with_adapter("agent".to_string());
-            if worktree {
-                params.with_worktree(NewWorktree {})
-            } else {
-                params
-            }
-        }),
-        &fixture.state,
-    )
-    .await
-    .expect("the session is made");
-    let session_id = serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string();
+    let session_id = start(&fixture.state, {
+        let params = NewSessionRequest {
+            cwd: Some(fixture.root.clone()),
+            ..NewSessionRequest::default()
+        }
+        .with_adapter("agent".to_string());
+        if worktree {
+            params.with_worktree(NewWorktree {})
+        } else {
+            params
+        }
+    })
+    .await;
     let cwd = fixture
         .state
         .sessions
@@ -134,40 +114,6 @@ async fn new_session(fixture: &Fixture, worktree: bool) -> (SessionId, PathBuf) 
         .and_then(|entry| entry.cwd.clone())
         .expect("a cwd");
     (session_id, cwd)
-}
-
-async fn granted(state: &Arc<SharedState>, session_id: &str) -> Option<RewindCapability> {
-    let result = handle_request(
-        ClientRequest::ListSessions(ListSessionsRequest::default()),
-        state,
-    )
-    .await
-    .expect("lists");
-    serde_json::from_value::<ListSessionsResponse>(result)
-        .expect("decodes")
-        .sessions
-        .into_iter()
-        .find(|session| session.id == session_id)
-        .and_then(|session| session.uniji.capabilities.rewind)
-}
-
-async fn settled(state: &Arc<SharedState>, session_id: &str) {
-    tokio::time::timeout(SOON, async {
-        loop {
-            let turn = state
-                .sessions
-                .lock()
-                .await
-                .get(session_id)
-                .and_then(|entry| entry.turn.clone());
-            if !turn.as_ref().is_some_and(TurnControl::is_running) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the turn ends");
 }
 
 async fn prompt(state: &Arc<SharedState>, session_id: &str, text: &str) -> String {
@@ -187,21 +133,8 @@ async fn prompt(state: &Arc<SharedState>, session_id: &str, text: &str) -> Strin
         .expect("the prompt is recorded")
 }
 
-async fn opened(state: &Arc<SharedState>, session_id: &str) -> OpenSessionResponse {
-    let result = handle_request(
-        ClientRequest::OpenSession(OpenSessionRequest {
-            session_id: session_id.to_string(),
-            limit: None,
-        }),
-        state,
-    )
-    .await
-    .expect("the session is in the session list");
-    serde_json::from_value(result).expect("decodes")
-}
-
 async fn prompt_ids(state: &Arc<SharedState>, session_id: &str) -> Vec<String> {
-    opened(state, session_id)
+    open_session(state, session_id)
         .await
         .transcript
         .iter()
@@ -210,54 +143,6 @@ async fn prompt_ids(state: &Arc<SharedState>, session_id: &str) -> Vec<String> {
             _ => None,
         })
         .collect()
-}
-
-async fn prompts(state: &Arc<SharedState>, session_id: &str) -> Vec<String> {
-    opened(state, session_id)
-        .await
-        .transcript
-        .iter()
-        .filter_map(|entry| match said(entry) {
-            Some(("user_message", text)) => Some(text),
-            _ => None,
-        })
-        .collect()
-}
-
-async fn acp_session_id(state: &Arc<SharedState>, session_id: &str) -> Option<String> {
-    state
-        .sessions
-        .lock()
-        .await
-        .get(session_id)
-        .and_then(|entry| entry.acp_session_id.clone())
-}
-
-async fn rewind(
-    state: &Arc<SharedState>,
-    session_id: &str,
-    message_id: &str,
-    mode: RewindMode,
-) -> Result<serde_json::Value, RpcError> {
-    handle_request(
-        ClientRequest::Rewind(RewindRequest {
-            session_id: session_id.to_string(),
-            message_id: message_id.to_string(),
-            mode,
-        }),
-        state,
-    )
-    .await
-}
-
-fn replaced(events: &mut Receiver<SequencedEvent>, session_id: &str) -> bool {
-    while let Ok(event) = events.try_recv() {
-        if matches!(&event.event, Event::TranscriptReplaced(params) if params.session_id == session_id)
-        {
-            return true;
-        }
-    }
-    false
 }
 
 #[tokio::test]
@@ -340,7 +225,7 @@ async fn a_files_rewind_restores_the_tree_from_before_its_prompt() {
     assert_eq!(read(&tree, "build/out").as_deref(), Some("ignored"));
     assert_eq!(git(&tree, &["rev-parse", "HEAD"]), head);
     assert!(!replaced(&mut fixture.events, &session));
-    assert_eq!(prompts(&fixture.state, &session).await, ["one"]);
+    assert_eq!(user_messages(&fixture.state, &session).await, ["one"]);
     assert_eq!(acp_session_id(&fixture.state, &session).await, source);
     assert_eq!(fixture.log.forks().len(), 0);
 }
@@ -377,7 +262,7 @@ async fn a_both_rewind_forks_and_restores_the_files() {
 
     assert!(replaced(&mut fixture.events, &session));
     assert_eq!(fixture.log.forks().len(), 1);
-    assert_eq!(prompts(&fixture.state, &session).await, ["one"]);
+    assert_eq!(user_messages(&fixture.state, &session).await, ["one"]);
     assert_eq!(read(&tree, "a").as_deref(), Some("before two"));
     assert_eq!(read(&tree, "b"), None);
 }
@@ -403,7 +288,10 @@ async fn a_both_rewind_whose_record_does_not_land_puts_the_files_back() {
     std::fs::set_permissions(&file, mode).expect("chmod back");
     refused.expect_err("an unrecorded rewind is refused");
     assert!(!replaced(&mut fixture.events, &session));
-    assert_eq!(prompts(&fixture.state, &session).await, ["one", "two"]);
+    assert_eq!(
+        user_messages(&fixture.state, &session).await,
+        ["one", "two"]
+    );
     assert_eq!(read(&tree, "a").as_deref(), Some("after two"));
 }
 
@@ -421,7 +309,10 @@ async fn a_both_rewind_with_no_checkpoint_is_refused_before_forking() {
 
     assert_eq!(error.code, error_code::INVALID_PARAMS);
     assert_eq!(fixture.log.forks().len(), 0);
-    assert_eq!(prompts(&fixture.state, &session).await, ["one", "two"]);
+    assert_eq!(
+        user_messages(&fixture.state, &session).await,
+        ["one", "two"]
+    );
 }
 
 #[tokio::test]
@@ -437,7 +328,10 @@ async fn a_both_rewind_the_agent_refuses_leaves_the_files_alone() {
         .expect_err("refused");
 
     assert_eq!(read(&tree, "a").as_deref(), Some("after two"));
-    assert_eq!(prompts(&fixture.state, &session).await, ["one", "two"]);
+    assert_eq!(
+        user_messages(&fixture.state, &session).await,
+        ["one", "two"]
+    );
 }
 
 #[tokio::test]
@@ -463,7 +357,10 @@ async fn a_both_rewind_whose_files_fail_closes_the_fork_and_puts_the_tree_back()
     assert_eq!(read(&tree, "b").as_deref(), Some("after two"));
     assert!(!replaced(&mut fixture.events, &session));
     assert_eq!(acp_session_id(&fixture.state, &session).await, source);
-    assert_eq!(prompts(&fixture.state, &session).await, ["one", "two"]);
+    assert_eq!(
+        user_messages(&fixture.state, &session).await,
+        ["one", "two"]
+    );
 }
 
 #[tokio::test]
@@ -552,7 +449,7 @@ async fn a_rewind_of_both_forks_even_at_an_agent_cursor() {
     let second = prompt(&fixture.state, &session, "two").await;
     write(&dir, "late.txt", "late");
 
-    let cursors = opened(&fixture.state, &session).await.cursors;
+    let cursors = open_session(&fixture.state, &session).await.cursors;
     assert_eq!(
         cursors[1],
         uniji_protocol::session::prompt_cursor(

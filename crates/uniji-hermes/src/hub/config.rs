@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use uniji_server::backend::encoded;
 
 use serde_json::json;
 use uniji_protocol::envelope::RpcError;
@@ -10,9 +11,7 @@ use uniji_protocol::session_options::{
     SetSessionConfigOptionResponse,
 };
 
-use super::{
-    GatewayError, Held, Hub, Live, Reply, catalogue, config_changed, locked, options, refusal,
-};
+use super::{GatewayError, Held, Hub, Live, Reply, catalogue, locked, options, refusal};
 
 /// `config.set`'s refusal of a value its key does not take.
 const UNKNOWN_VALUE: i64 = 4002;
@@ -57,10 +56,9 @@ impl Hub {
             }
         };
         let options = live.transcript.lock().await.config_options.clone();
-        serde_json::to_value(SetSessionConfigOptionResponse::new(
+        encoded(&SetSessionConfigOptionResponse::new(
             uniji_server::model_config::present(&options),
         ))
-        .map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
     pub(super) async fn configure(
@@ -143,17 +141,10 @@ impl Hub {
     /// Republishes `live`'s options when what it runs on changed them, saying whether it did.
     pub(super) async fn reconfigured(&self, id: &str, live: &Live) -> bool {
         let options = locked(&live.settings).options();
-        {
-            let mut transcript = live.transcript.lock().await;
-            if transcript.config_options == options {
-                return false;
-            }
-            transcript.config_options.clone_from(&options);
-        }
-        let _ = self
-            .events
-            .send((config_changed(id.to_string(), &options), None));
-        true
+        live.transcript
+            .lock()
+            .await
+            .offer(id, options, &self.events)
     }
 }
 

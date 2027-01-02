@@ -16,7 +16,7 @@ use uniji_protocol::initialize::{
 };
 use uniji_protocol::meta::key;
 use uniji_protocol::prompt::{PromptDelivery, PromptRequest};
-use uniji_protocol::session::ForkCapability;
+use uniji_protocol::session::{ForkCapability, SessionDiffRequest};
 use uniji_server::backend::{Backend, LiveEvents, Replayed, Reply, Withdraw, Withdrawal};
 use uniji_server::snapshot::SnapshotHold;
 use uniji_server::submissions::Submissions;
@@ -66,7 +66,8 @@ pub(crate) fn capabilities() -> AgentCapabilities {
             .fork(SessionForkCapabilities::new())
             .with(key::WORKTREE)
             .with(key::SESSION_OPTIONS)
-            .with(key::PAGE),
+            .with(key::PAGE)
+            .with(key::DIFF),
     );
     capabilities.declare(key::DIRECTORIES, json!({}));
     capabilities
@@ -158,6 +159,10 @@ impl Backend for Hub {
         }
     }
 
+    fn diff(&self, params: SessionDiffRequest) -> impl Future<Output = Reply> + Send {
+        Hub::diff(self, params)
+    }
+
     async fn pending_questions(&self, session_id: &str) -> uniji_server::questions::Pending {
         Hub::pending_questions(self, session_id).await
     }
@@ -165,7 +170,7 @@ impl Backend for Hub {
     uniji_server::answer_with! {
         Hub: seed_known, current_state, known_session, open_session, page, list_sessions, upload,
         fetch, rewind, cancel, rename, respond_permission, respond_elicitation, set_config_option,
-        new_session, session_options, list_directory, archive, resume, delete, mark_read, fork,
+        new_session, session_options, list_directory, archive, unarchive, resume, delete, mark_read, fork,
     }
 }
 

@@ -25,6 +25,8 @@ pub(crate) struct Ink {
     pub(crate) fill: Fill,
     /// Bold, italic, underlined or struck: what a mark in the text asked for.
     pub(crate) marks: Modifier,
+    /// The reference its cells open, by its place among its message's.
+    pub(crate) link: Option<usize>,
 }
 
 impl Ink {
@@ -35,6 +37,7 @@ impl Ink {
             role,
             fill: Fill::None,
             marks: Modifier::empty(),
+            link: None,
         }
     }
 
@@ -44,6 +47,11 @@ impl Ink {
 
     pub(crate) const fn with(mut self, mark: Modifier) -> Self {
         self.marks = self.marks.union(mark);
+        self
+    }
+
+    pub(crate) const fn leading_to(mut self, reference: usize) -> Self {
+        self.link = Some(reference);
         self
     }
 
@@ -161,6 +169,19 @@ pub(crate) fn fit(text: &str, room: usize) -> String {
         kept.push('…');
     }
     kept
+}
+
+/// As much of `text` as shows in `room` cells, and how many it takes.
+pub(crate) fn within(text: &str, room: usize) -> (&str, usize) {
+    let mut taken = 0;
+    for (at, letter) in text.char_indices() {
+        let wide = letter_cells(letter);
+        if taken + wide > room {
+            return (&text[..at], taken);
+        }
+        taken += wide;
+    }
+    (text, taken)
 }
 
 /// `text` cut to `room` cells with the ellipsis in its middle: what tells two

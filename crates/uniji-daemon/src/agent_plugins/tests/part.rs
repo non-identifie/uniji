@@ -20,6 +20,21 @@ fn hooked() -> Value {
     })
 }
 
+fn rule(name: &str) -> Value {
+    json!({
+        "name": name,
+        "glyph": "jira",
+        "url": r"https://acme\.example/browse/(?P<key>[A-Z]+-\d+)",
+        "key": r"\b(?P<key>[A-Z]+-\d+)\b",
+        "href": "https://acme.example/browse/{key}",
+        "label": "{key}",
+    })
+}
+
+fn ruled(name: &str) -> Value {
+    json!({"requires": ">=0.3.0", "linkifiers": [rule(name)]})
+}
+
 fn setting(more: &Value) -> Value {
     let mut setting = json!({"type": "string", "title": "T", "description": "D"});
     for (key, value) in more.as_object().expect("members") {
@@ -76,6 +91,14 @@ fn a_part_that_does_not_read_whole_is_left_out_and_the_standard_ones_load() {
         part
     };
     let hook = |hook: Value| with("hooks", json!([hook]));
+    let linkifier = |key: &str, value: Value| {
+        let mut wrong = rule("tracker");
+        wrong[key] = value;
+        with("linkifiers", json!([rule("right"), wrong]))
+    };
+    let on_an_address = json!({
+        "name": "r", "glyph": "g", "url": "https://a.b", "href": "https://c.d", "label": "x"
+    });
     for (part, said) in [
         (with("enable", json!({"files": ["*"]})), "enable"),
         (with("process", json!("notes run")), "process"),
@@ -92,6 +115,19 @@ fn a_part_that_does_not_read_whole_is_left_out_and_the_standard_ones_load() {
         ),
         (with("requires", json!("soon")), "range"),
         (json!({"process": {"command": "notes"}}), "requires"),
+        (json!({"linkifiers": [rule("tracker")]}), "requires"),
+        (with("linkifiers", json!({})), "sequence"),
+        (
+            linkifier("key", json!("(")),
+            "`linkifiers[1]`: `key` is no pattern: unclosed group",
+        ),
+        (linkifier("link", json!("x")), "unknown field `link`"),
+        (linkifier("href", json!("file:///x")), "http"),
+        (with("linkifiers", json!([on_an_address])), "`href`"),
+        (
+            with("linkifiers", json!(vec![rule("tracker"); 65])),
+            "at most 64",
+        ),
         (hook(json!({"event": "PostToolUse"})), "command"),
         (
             hook(json!({"event": "Nothing", "command": "notes"})),
@@ -117,6 +153,40 @@ fn a_part_that_does_not_read_whole_is_left_out_and_the_standard_ones_load() {
         assert_eq!(directories(&found), ["p"], "{part}");
         assert_eq!(found.problems.len(), 1);
     }
+}
+
+#[test]
+fn linkifier_rules_follow_the_built_in_ones_in_folder_order_and_ask_for_no_approval() {
+    let folder = Folder::new();
+    folder.part("b", "second", &ruled("second"));
+    folder.part("a", "first", &ruled("first"));
+    let rules = |found: &Found| {
+        let links = found
+            .linkifiers()
+            .links("https://github.com/a/b/issues/1 ABC-1", &[]);
+        links.into_iter().map(|link| link.rule).collect::<Vec<_>>()
+    };
+    let found = folder.plugins().read();
+    assert_eq!(rules(&found), ["github-item", "first"]);
+    let standing = Standing {
+        plugin: &found.installed[0],
+        approval: None,
+    };
+    assert_eq!(standing.components(), []);
+    assert_eq!(standing.listing(None).state, PluginState::Loaded);
+
+    folder.part("a", "first", &ruled("renamed"));
+    assert_eq!(rules(&folder.plugins().read()), ["github-item", "renamed"]);
+    let mut later = ruled("first");
+    later["requires"] = json!(">=9.0.0");
+    folder.part("a", "first", &later);
+    assert_eq!(rules(&folder.plugins().read()), ["github-item", "second"]);
+    let mut waiting = ruled("first");
+    waiting["settings"] = json!({"team": setting(&json!({"required": true}))});
+    folder.part("a", "first", &waiting);
+    let found = folder.plugins().read();
+    assert_eq!(found.installed[0].hold, Some(Hold::Setting("team".into())));
+    assert_eq!(rules(&found), ["github-item", "second"]);
 }
 
 #[test]

@@ -13,6 +13,7 @@ use uniji_protocol::daemon::ReloadAgentsResponse;
 use uniji_protocol::event::Event;
 use uniji_protocol::initialize::AdvertisedAgent;
 use uniji_protocol::session::AgentList;
+use uniji_server::sync::locked;
 
 use crate::adapter::AdapterRunner;
 use crate::state::SharedState;
@@ -41,7 +42,7 @@ impl Source {
 
     /// Starts an adapter a reload adds with what `runners` builds for it.
     pub fn start_added_with(&self, runners: Runners) {
-        *lock(&self.runners) = Some(runners);
+        *locked(&self.runners) = Some(runners);
     }
 
     fn get(&self) -> Option<Reread> {
@@ -49,17 +50,12 @@ impl Source {
     }
 
     fn runners(&self) -> Option<Runners> {
-        lock(&self.runners).clone()
+        locked(&self.runners).clone()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Reread>> {
-        lock(&self.reread)
+        locked(&self.reread)
     }
-}
-
-fn lock<T>(held: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    held.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl std::fmt::Debug for Source {

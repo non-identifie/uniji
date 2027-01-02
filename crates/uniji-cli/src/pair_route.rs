@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use serde_json::Value;
-use toml_edit::{DocumentMut, value};
+use toml_edit::value;
 use uniji_config::{Instance, UserConfig};
 
-use crate::adapter::config_edit::{lock_config, table_at, write_config};
+use crate::adapter::config_edit::{checked, document, rewrite, table_at};
 use crate::exit::{ExitKind, Failure, usage};
 
 /// The loopback port `brew services` and `uniji-service` run the daemon on.
@@ -487,22 +487,13 @@ fn forget(address_file: &Path) -> Result<()> {
 }
 
 fn keep_on(path: &Path) -> Result<()> {
-    let _lock = lock_config(path).with_context(|| format!("locking {}", path.display()))?;
-    let source = match std::fs::read_to_string(path) {
-        Ok(source) => source,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
-    };
-    let written = with_tunnel_on(&source, path)?;
-    write_config(path, &written).with_context(|| format!("writing {}", path.display()))
+    rewrite(path, |source| with_tunnel_on(source, path))
 }
 
 /// `source` with `opentunnel.on` true, keeping every other byte.
 fn with_tunnel_on(source: &str, path: &Path) -> Result<String> {
     let shown = path.display().to_string();
-    let mut document: DocumentMut = source
-        .parse()
-        .with_context(|| format!("{shown} is not valid TOML"))?;
+    let mut document = document(source, path)?;
     let (table, _) = table_at(document.as_table_mut(), false, "opentunnel", &shown)?;
     if let Some(on) = table.get_mut("on").and_then(toml_edit::Item::as_value_mut) {
         let decor = on.decor().clone();
@@ -511,10 +502,7 @@ fn with_tunnel_on(source: &str, path: &Path) -> Result<String> {
     } else {
         table.insert("on", value(true));
     }
-    let written = document.to_string();
-    UserConfig::parse(&written, path)
-        .context("the file would be refused after the change, so nothing was written")?;
-    Ok(written)
+    checked(document.to_string(), path)
 }
 
 fn server_host(server: Option<&str>) -> String {

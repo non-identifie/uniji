@@ -39,8 +39,7 @@ when it fails, and the summary names it as flaky.
 `uniji` on `PATH`, and the `uniji://server/add` link of a daemon that plays a demo session,
 read from `~/.config/uniji/demo-link` or the file `UNIJI_DEMO_LINK_FILE` names. Print a fresh
 pairing link with `uniji pair <address> --json` on the daemon's host: it expires in minutes,
-while a token link does not and shows in the process list as `uniji server add` runs. A link
-carries a credential, so it stays out of the repository.
+while a token link does not. A link carries a credential, so it stays out of the repository.
 
 ## Minimum supported Rust version
 

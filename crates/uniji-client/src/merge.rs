@@ -32,12 +32,13 @@ use serde_json::Value;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use tokio_util::task::AbortOnDropHandle;
 
 use uniji_protocol::account::{Account, AccountListResponse};
 use uniji_protocol::active::{self, ActiveSessions};
 use uniji_protocol::backend::AdvertisedBackend;
 use uniji_protocol::entry::v2::AvailableCommand;
-use uniji_protocol::envelope::{Envelope, RequestId, ResponsePayload};
+use uniji_protocol::envelope::{Envelope, RequestId, ResponsePayload, RpcError};
 use uniji_protocol::event::Event;
 use uniji_protocol::initialize::{
     AccountsRole, AgentCapabilities, AgentCapabilitiesExt as _, InitializeResponse,
@@ -54,26 +55,30 @@ use uniji_protocol::session::{
     ListSessionsRequest, ListSessionsRequestExt as _, ListSessionsResponse, OpenSessionRequest,
     ResumeSessionRequest, SessionArchiveFilter, SessionChangedNotification,
     SessionDeletedNotification, SessionId, SessionInfo, SessionListResponseMeta,
+    UnarchiveSessionRequest,
 };
 use uniji_protocol::session_options::SessionConfigOption;
+use uniji_protocol::time::now_ms;
 use uniji_protocol::update::SessionUpdateNotification;
 
 use crate::asks::Asks;
 use crate::daemon::Connection;
 use crate::link::{Incoming, LineReader};
+use crate::panicked::caught;
 use crate::questions::{self, Questions};
 use crate::transcript::Transcript;
 use crate::{DaemonWriter, Refused, stamp::stamp_of};
 
 mod changes;
 mod exchange;
+mod program;
 mod relayed;
 
 pub use changes::Changes;
-use exchange::Link;
-pub use relayed::Missing;
+use program::Program;
 pub(crate) use relayed::Reaching;
 use relayed::relayed_by;
+pub use relayed::{Missing, apply_partial};
 
 /// A backend's name, as `[servers]` declares it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -161,11 +166,17 @@ impl LinkState {
             Self::Reconnecting { .. } | Self::Down { .. } | Self::Restarting { said: true }
         )
     }
+
+    /// Whether it is being dialled again.
+    pub fn is_redialled(&self) -> bool {
+        matches!(self, Self::Reconnecting { .. } | Self::Restarting { .. })
+    }
 }
 
 /// A backend's refusal of a request: its error code, which a caller acts on,
 /// and its message, which is what the refusal displays as.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
 pub struct Refusal {
     /// The JSON-RPC error code.
     pub code: i64,
@@ -176,14 +187,6 @@ pub struct Refusal {
     /// The error's `data.confirm`: what a person's confirmation sends back.
     pub confirm: Option<String>,
 }
-
-impl fmt::Display for Refusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for Refusal {}
 
 /// What a client may offer on a session, read from what its backend advertises.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -392,6 +395,7 @@ struct Backend {
     rereading: bool,
     /// `rows` came from a whole list.
     whole: bool,
+    program: Program,
     accounts: Vec<Heard>,
     waiting: HashMap<RequestId, oneshot::Sender<ResponsePayload>>,
     /// The `session/set_config_option` requests waiting, by the session each names.
@@ -707,8 +711,8 @@ impl Backend {
     }
 
     /// Whether the live link should resume `session` before reading it: it is not active there
-    /// yet, and this link's own list holds its row unarchived. A resume undoes an archive, and
-    /// rows from an earlier link, or a list that leaves the row out, cannot rule one out.
+    /// yet, and this link's own list holds its row unarchived, since an archived session's resume is
+    /// refused. Rows from an earlier link, or a list that leaves the row out, cannot rule one out.
     fn resumes(&self, session: &str) -> bool {
         let listed_unarchived = self.rows.iter().any(|row| {
             row.id == session && row.archived != Some(true) && row.uniji.archived_at.is_none()
@@ -727,7 +731,8 @@ impl Backend {
     }
 
     /// Takes the answer to request `id`, which may change which sessions are active. A refused
-    /// resume the open session asked for fails it, since its updates would never arrive.
+    /// resume the open session asked for fails it, since its updates would never arrive, unless
+    /// the session is archived: it is then read without one, and its row says so.
     /// Returns whether what a client reads changed.
     fn settle(&mut self, id: &RequestId, settle: &Settle, payload: &ResponsePayload) -> bool {
         if let ResponsePayload::Result(result) = payload {
@@ -745,6 +750,14 @@ impl Backend {
         let ResponsePayload::Error(error) = payload else {
             return false;
         };
+        if error.reason() == Some(RpcError::SESSION_ARCHIVED) {
+            open.resume_asked = false;
+            for row in self.rows.iter_mut().filter(|row| row.id == open.session) {
+                row.archived = Some(true);
+                row.uniji.archived_at.get_or_insert_with(now_ms);
+            }
+            return true;
+        }
         open.forget();
         open.resume_asked = true;
         open.resume_refused = true;
@@ -772,7 +785,7 @@ enum Lines {
 }
 
 /// A backend's writer once made, its first lines, and how it is dialled again.
-type Reached = (Option<DaemonWriter>, Lines, Option<Redial>);
+type Reached = (BackendId, Option<DaemonWriter>, Lines, Option<Redial>);
 
 /// The wait before the `attempt`th redial since a link last listed its sessions.
 fn backoff(attempt: u32) -> Duration {
@@ -788,7 +801,7 @@ fn backoff(attempt: u32) -> Duration {
 /// no other. Dropping the merge stops the tasks and closes the links.
 pub struct Merge {
     backends: Shared,
-    writers: Vec<Writer>,
+    links: Vec<Reader>,
     notify: Arc<watch::Sender<u64>>,
     changed: watch::Receiver<u64>,
     readers: Vec<JoinHandle<()>>,
@@ -861,7 +874,7 @@ impl Merge {
                     .map(|held| relayed_by(&held.capabilities))
                     .unwrap_or_default();
                 let backend = Backend {
-                    id,
+                    id: id.clone(),
                     initialized,
                     relayed,
                     relayed_agents,
@@ -871,6 +884,7 @@ impl Merge {
                     stale: false,
                     rereading: false,
                     whole: false,
+                    program: Program::Unknown,
                     accounts: Vec::new(),
                     waiting: HashMap::new(),
                     option_sets: HashMap::new(),
@@ -878,32 +892,29 @@ impl Merge {
                     open: None,
                     active: ActiveSessions::default(),
                 };
-                (backend, (writer, lines, redial))
+                (backend, (id, writer, lines, redial))
             })
             .unzip();
         let shared: Shared = Arc::new(Mutex::new(held));
-        let (writers, readers) = reached
+        let (links, readers) = reached
             .into_iter()
             .enumerate()
-            .map(|(at, (writer, lines, redial))| {
-                let writer = Arc::new(tokio::sync::Mutex::new(writer));
-                let reader = tokio::spawn(read(
-                    Reader {
-                        at,
-                        writer: Arc::clone(&writer),
-                        shared: Arc::clone(&shared),
-                        notify: Arc::clone(&notify),
-                        arrivals: Arc::clone(&arrivals),
-                    },
-                    lines,
-                    redial,
-                ));
-                (writer, reader)
+            .map(|(at, (id, writer, lines, redial))| {
+                let link = Reader {
+                    id,
+                    at,
+                    writer: Arc::new(tokio::sync::Mutex::new(writer)),
+                    shared: Arc::clone(&shared),
+                    notify: Arc::clone(&notify),
+                    arrivals: Arc::clone(&arrivals),
+                };
+                let reader = tokio::spawn(read(link.clone(), lines, redial));
+                (link, reader)
             })
             .unzip();
         Self {
             backends: shared,
-            writers,
+            links,
             notify,
             changed,
             readers,
@@ -912,6 +923,10 @@ impl Merge {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Backend>> {
         self.backends.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn link_to(&self, backend: &BackendId) -> Option<Reader> {
+        self.links.iter().find(|link| link.id == *backend).cloned()
     }
 
     /// The merged list as it stands.
@@ -1051,25 +1066,27 @@ impl Merge {
     ) -> impl Future<Output = Result<impl Future<Output = Result<Value>> + Send + 'static>>
     + Send
     + 'static {
-        let held = self.lock().iter().position(|held| held.id == *backend);
-        let writer = held.and_then(|at| self.writers.get(at)).cloned();
-        let shared = Arc::clone(&self.backends);
+        let link = self.link_to(backend);
         let backend = backend.clone();
         async move {
-            let (Some(at), Some(writer)) = (held, writer) else {
+            let Some(link) = link else {
                 bail!("no server is named {backend}");
             };
-            let link = Link {
-                shared: &shared,
-                at,
-                writer: &writer,
-                backend: &backend,
-            };
             if let Some(session) = scoped_to(&request)
-                && with_backend(&shared, at, |held| !held.active.holds(&session)) == Some(true)
+                && with_backend(&link.shared, link.at, |held| !held.active.holds(&session))
+                    == Some(true)
             {
-                let resume = ResumeSessionRequest::of(session);
-                link.exchange(ClientRequest::Resume(resume)).await?;
+                let resume = || ClientRequest::Resume(ResumeSessionRequest::of(session.clone()));
+                match link.exchange(resume()).await {
+                    Err(error)
+                        if matches!(request, ClientRequest::Prompt(_)) && is_archived(&error) =>
+                    {
+                        let unarchive = UnarchiveSessionRequest::new(session.clone());
+                        link.exchange(ClientRequest::Unarchive(unarchive)).await?;
+                        link.exchange(resume()).await?;
+                    }
+                    resumed => drop(resumed?),
+                }
             }
             let answered = link.send(request).await?;
             Ok(async move { answered.answer_from(&backend).await })
@@ -1090,30 +1107,24 @@ impl Merge {
         backend: &BackendId,
         cancel: CancelSessionNotification,
     ) -> impl Future<Output = Result<()>> + Send + 'static {
-        let held = self.lock().iter().position(|held| held.id == *backend);
-        let writer = held.and_then(|at| self.writers.get(at)).cloned();
-        let shared = Arc::clone(&self.backends);
+        let link = self.link_to(backend);
         let backend = backend.clone();
         async move {
-            let (Some(at), Some(writer)) = (held, writer) else {
+            let Some(link) = link else {
                 bail!("no server is named {backend}");
             };
             let session = cancel.session_id.to_string();
-            if with_backend(&shared, at, |held| !held.active.holds(&session)) == Some(true) {
-                let link = Link {
-                    shared: &shared,
-                    at,
-                    writer: &writer,
-                    backend: &backend,
-                };
+            if with_backend(&link.shared, link.at, |held| !held.active.holds(&session))
+                == Some(true)
+            {
                 let resume = ResumeSessionRequest::of(session);
                 match link.exchange(ClientRequest::Resume(resume)).await {
                     Err(error) if error.is::<Refusal>() => {}
                     resumed => resumed.map(drop)?,
                 }
             }
-            let mut writer = writer.lock().await;
-            let live = with_backend(&shared, at, |held| held.link == LinkState::Live);
+            let mut writer = link.writer.lock().await;
+            let live = with_backend(&link.shared, link.at, |held| held.link == LinkState::Live);
             let (Some(writer), Some(true)) = (writer.as_mut(), live) else {
                 bail!("the link to {backend} is down");
             };
@@ -1146,15 +1157,9 @@ impl Merge {
         self.notify
             .send_modify(|count| *count = count.wrapping_add(1));
         if let Some((at, session)) = asked
-            && let Some(writer) = self.writers.get(at)
+            && let Some(link) = self.links.get(at).cloned()
         {
-            tokio::spawn(ask_to_open(
-                Arc::clone(&self.backends),
-                Arc::clone(writer),
-                Arc::clone(&self.notify),
-                at,
-                session,
-            ));
+            tokio::spawn(async move { link.ask_to_open(session).await });
         }
     }
 
@@ -1370,104 +1375,93 @@ fn commands_in(list: Option<&Value>) -> Vec<AvailableCommand> {
         .collect()
 }
 
-/// Sends the open request for `session`, unless the merge has opened another
-/// since. The id is recorded before the request is written, so its answer is
-/// never read ahead of it.
-async fn ask_to_open(
-    shared: Shared,
-    writer: Writer,
-    notify: Arc<watch::Sender<u64>>,
-    at: usize,
-    session: SessionId,
-) {
-    let mut writer = writer.lock().await;
-    let Some(writer) = writer.as_mut() else {
-        return;
-    };
-    let resumes = with_backend(&shared, at, |held| {
-        let resumes = held.resumes(&session);
-        match &mut held.open {
-            Some(open) if open.session == session && held.link == LinkState::Live => {
-                open.early.clear();
-                open.early_asks.clear();
-                let resumes = resumes && !open.resume_asked;
-                open.resume_asked |= resumes;
-                Some(resumes)
-            }
-            _ => None,
-        }
-    });
-    let Some(Some(resumes)) = resumes else {
-        return;
-    };
-    if resumes {
-        resume(&shared, at, writer, &session).await;
-    }
-    let id = writer.next_id();
-    let wanted = with_backend(&shared, at, |held| match &mut held.open {
-        Some(open)
-            if open.session == session && held.link == LinkState::Live && !open.resume_refused =>
-        {
-            open.awaited = Some(id.clone());
-            true
-        }
-        _ => false,
-    });
-    if wanted != Some(true) {
-        return;
-    }
-    let request = ClientRequest::OpenSession(OpenSessionRequest {
-        session_id: session,
-        limit: None,
-    });
-    if let Err(error) = writer.send(request).await {
-        with_backend(&shared, at, |held| {
-            if let Some(open) = held
-                .open
-                .as_mut()
-                .filter(|open| open.awaited.as_ref() == Some(&id))
-            {
-                open.awaited = None;
-                if open.state == Opened::Loading {
-                    open.state = Opened::Failed(format!("{error:#}"));
+impl Reader {
+    /// Sends the open request for `session`, unless the merge has opened another
+    /// since. The id is recorded before the request is written, so its answer is
+    /// never read ahead of it.
+    async fn ask_to_open(&self, session: SessionId) {
+        let mut writer = self.writer.lock().await;
+        let Some(writer) = writer.as_mut() else {
+            return;
+        };
+        let resumes = with_backend(&self.shared, self.at, |held| {
+            let resumes = held.resumes(&session);
+            match &mut held.open {
+                Some(open) if open.session == session && held.link == LinkState::Live => {
+                    open.early.clear();
+                    open.early_asks.clear();
+                    let resumes = resumes && !open.resume_asked;
+                    open.resume_asked |= resumes;
+                    Some(resumes)
                 }
+                _ => None,
             }
         });
-        notify.send_modify(|count| *count = count.wrapping_add(1));
-    }
-}
-
-/// Sends `session/resume` for the open `session`, so its updates reach the link from here on;
-/// the reader settles it active, or fails the open, as it takes the answer.
-async fn resume(shared: &Shared, at: usize, writer: &mut DaemonWriter, session: &str) {
-    let id = writer.next_id();
-    with_backend(shared, at, |held| {
-        if let Some(open) = held.open.as_mut().filter(|open| open.session == session) {
-            open.resuming = Some(id.clone());
+        let Some(Some(resumes)) = resumes else {
+            return;
+        };
+        if resumes {
+            self.resume(writer, &session).await;
         }
-        held.settles.insert(
-            id.clone(),
-            Settle {
-                method: uniji_protocol::method::RESUME,
-                named: Some(session.to_owned()),
-            },
-        )
-    });
-    let request = ClientRequest::Resume(ResumeSessionRequest::of(session));
-    if writer.send(request).await.is_err() {
-        with_backend(shared, at, |held| held.settles.remove(&id));
+        let id = writer.next_id();
+        let wanted = with_backend(&self.shared, self.at, |held| match &mut held.open {
+            Some(open)
+                if open.session == session
+                    && held.link == LinkState::Live
+                    && !open.resume_refused =>
+            {
+                open.awaited = Some(id.clone());
+                true
+            }
+            _ => false,
+        });
+        if wanted != Some(true) {
+            return;
+        }
+        let request = ClientRequest::OpenSession(OpenSessionRequest {
+            session_id: session,
+            limit: None,
+        });
+        if let Err(error) = writer.send(request).await {
+            with_backend(&self.shared, self.at, |held| {
+                if let Some(open) = held
+                    .open
+                    .as_mut()
+                    .filter(|open| open.awaited.as_ref() == Some(&id))
+                {
+                    open.awaited = None;
+                    if open.state == Opened::Loading {
+                        open.state = Opened::Failed(format!("{error:#}"));
+                    }
+                }
+            });
+            self.notify
+                .send_modify(|count| *count = count.wrapping_add(1));
+        }
     }
-}
 
-/// What a reader needs to read the open session's part of its link.
-struct OpenReader<'a> {
-    shared: &'a Shared,
-    writer: &'a Writer,
-    notify: &'a Arc<watch::Sender<u64>>,
-    at: usize,
-}
+    /// Sends `session/resume` for the open `session`, so its updates reach the link from here on;
+    /// the reader settles it active, or fails the open, as it takes the answer.
+    async fn resume(&self, writer: &mut DaemonWriter, session: &str) {
+        let id = writer.next_id();
+        with_backend(&self.shared, self.at, |held| {
+            if let Some(open) = held.open.as_mut().filter(|open| open.session == session) {
+                open.resuming = Some(id.clone());
+            }
+            held.settles.insert(
+                id.clone(),
+                Settle {
+                    method: uniji_protocol::method::RESUME,
+                    named: Some(session.to_owned()),
+                },
+            )
+        });
+        let request = ClientRequest::Resume(ResumeSessionRequest::of(session));
+        if writer.send(request).await.is_err() {
+            with_backend(&self.shared, self.at, |held| held.settles.remove(&id));
+        }
+    }
 
-impl OpenReader<'_> {
     /// Takes what `envelope` says of the open session or answers to a waiting
     /// request, and hands back what is left for the list.
     async fn take(&self, envelope: Envelope, asked: &Asked) -> Option<Envelope> {
@@ -1481,8 +1475,8 @@ impl OpenReader<'_> {
                 payload,
             } if !asked.holds(&id) => {
                 let opened =
-                    with_backend(self.shared, self.at, |held| held.read_open(&id, &payload));
-                if opened == Some(true) || answer(self.shared, self.at, &id, payload) {
+                    with_backend(&self.shared, self.at, |held| held.read_open(&id, &payload));
+                if opened == Some(true) || answer(&self.shared, self.at, &id, payload) {
                     wake();
                 }
                 None
@@ -1491,7 +1485,7 @@ impl OpenReader<'_> {
                 method,
                 params: Some(params),
             } if method == SESSION_UPDATE && params.pointer(ENTRY_META).is_some() => {
-                let folded = with_backend(self.shared, self.at, |held| {
+                let folded = with_backend(&self.shared, self.at, |held| {
                     SessionUpdateNotification::deserialize(&params)
                         .inspect_err(|error| {
                             tracing::warn!(
@@ -1521,7 +1515,7 @@ impl OpenReader<'_> {
             {
                 let folded = match Event::from_notification(&method, params) {
                     Some(Ok(event)) => {
-                        with_backend(self.shared, self.at, |held| held.fold_ask(event))
+                        with_backend(&self.shared, self.at, |held| held.fold_ask(event))
                     }
                     _ => None,
                 };
@@ -1539,7 +1533,7 @@ impl OpenReader<'_> {
                     Some(CONFIG_OPTION_UPDATE | AVAILABLE_COMMANDS_UPDATE)
                 ) =>
             {
-                let folded = with_backend(self.shared, self.at, |held| held.fold_listed(params));
+                let folded = with_backend(&self.shared, self.at, |held| held.fold_listed(params));
                 if folded == Some(true) {
                     wake();
                 }
@@ -1550,17 +1544,10 @@ impl OpenReader<'_> {
                 params: Some(params),
             } if method == SESSION_TRANSCRIPT_REPLACED => {
                 let open =
-                    with_backend(self.shared, self.at, |held| held.discard_replaced(&params));
+                    with_backend(&self.shared, self.at, |held| held.discard_replaced(&params));
                 if let Some(session) = open.flatten() {
                     wake();
-                    ask_to_open(
-                        Arc::clone(self.shared),
-                        Arc::clone(self.writer),
-                        Arc::clone(self.notify),
-                        self.at,
-                        session,
-                    )
-                    .await;
+                    self.ask_to_open(session).await;
                 }
                 None
             }
@@ -1569,8 +1556,10 @@ impl OpenReader<'_> {
     }
 }
 
-/// What a backend's task shares with the merge.
+/// One backend's link, as its own task and the merge each hold it.
+#[derive(Clone)]
 struct Reader {
+    id: BackendId,
     at: usize,
     writer: Writer,
     shared: Shared,
@@ -1582,6 +1571,7 @@ struct Reader {
 struct Lost {
     reason: Option<String>,
     refused: bool,
+    program: Program,
     listed: bool,
     announced: Option<Instant>,
 }
@@ -1596,6 +1586,7 @@ impl Lost {
         Self {
             reason,
             refused,
+            program: Program::Unknown,
             listed,
             announced,
         }
@@ -1605,7 +1596,7 @@ impl Lost {
 /// A restart a backend announced, whose link a task moves on as it goes unanswered.
 struct Restart {
     announced: Instant,
-    moving: JoinHandle<()>,
+    _moving: AbortOnDropHandle<()>,
 }
 
 impl Restart {
@@ -1628,7 +1619,7 @@ impl Restart {
         });
         Self {
             announced: at,
-            moving,
+            _moving: AbortOnDropHandle::new(moving),
         }
     }
 
@@ -1640,12 +1631,6 @@ impl Restart {
         LinkState::Restarting {
             said: self.announced.elapsed() >= RESTART_HOLD,
         }
-    }
-}
-
-impl Drop for Restart {
-    fn drop(&mut self) {
-        self.moving.abort();
     }
 }
 
@@ -1703,6 +1688,7 @@ impl Reader {
         let unlisted = |reason: String| Lost {
             reason: Some(reason),
             refused: false,
+            program: Program::Unknown,
             listed: false,
             announced: None,
         };
@@ -1719,14 +1705,7 @@ impl Reader {
             Err(error) => return unlisted(format!("{error:#}")),
         };
         if let Some(session) = with_backend(&self.shared, self.at, Backend::reopen).flatten() {
-            ask_to_open(
-                Arc::clone(&self.shared),
-                Arc::clone(&self.writer),
-                Arc::clone(&self.notify),
-                self.at,
-                session,
-            )
-            .await;
+            self.ask_to_open(session).await;
         }
 
         let accounts_by = Instant::now() + ACCOUNTS_WAIT;
@@ -1757,13 +1736,7 @@ impl Reader {
                         Ok(None) => continue,
                         Err(reason) => return Lost::new(Some(reason), false, listed, announced),
                     };
-                    let open = OpenReader {
-                        shared: &self.shared,
-                        writer: &self.writer,
-                        notify: &self.notify,
-                        at: self.at,
-                    };
-                    let Some(envelope) = open.take(envelope, &asked).await else {
+                    let Some(envelope) = self.take(envelope, &asked).await else {
                         continue;
                     };
                     match read_envelope(envelope, &asked, &mut ordering) {
@@ -1847,14 +1820,7 @@ impl Reader {
         if let Some(session) =
             with_backend(&self.shared, self.at, |held| held.open_to_resume()).flatten()
         {
-            ask_to_open(
-                Arc::clone(&self.shared),
-                Arc::clone(&self.writer),
-                Arc::clone(&self.notify),
-                self.at,
-                session,
-            )
-            .await;
+            self.ask_to_open(session).await;
         }
         if !rereading {
             return;
@@ -1916,6 +1882,7 @@ impl Reader {
                 }));
             }
             backend.close_link(lost.reason.as_deref(), to.clone());
+            backend.program = lost.program;
         });
     }
 }
@@ -1925,15 +1892,25 @@ async fn read(reader: Reader, first: Lines, redial: Option<Redial>) {
     let mut attempt = 0;
     let mut restart: Option<Restart> = None;
     loop {
-        let lost = match reader.connect(lines).await {
-            Ok(connected) => reader.serve(connected).await,
-            Err(error) => Lost {
-                reason: Some(format!("{error:#}")),
-                refused: Refused::within(&error),
-                listed: false,
-                announced: None,
-            },
-        };
+        let linked = caught(async {
+            match reader.connect(lines).await {
+                Ok(connected) => reader.serve(connected).await,
+                Err(error) => Lost {
+                    reason: Some(format!("{error:#}")),
+                    refused: Refused::within(&error),
+                    program: Program::behind(&error),
+                    listed: false,
+                    announced: None,
+                },
+            }
+        });
+        let lost = linked.await.unwrap_or_else(|panicked| Lost {
+            reason: Some(panicked),
+            refused: false,
+            program: Program::Unknown,
+            listed: false,
+            announced: None,
+        });
         let reason = lost.reason.clone();
         let Some(redial) = redial.as_ref().filter(|_| !lost.refused) else {
             return reader.lose(&lost, &LinkState::Down { reason });
@@ -1955,8 +1932,17 @@ async fn read(reader: Reader, first: Lines, redial: Option<Redial>) {
             backoff(attempt)
         };
         tokio::time::sleep(wait).await;
+        with_backend(&reader.shared, reader.at, |backend| {
+            backend.program = Program::Unknown;
+        });
         lines = Lines::Dialled(redial());
     }
+}
+
+fn is_archived(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<Refusal>()
+        .is_some_and(|refusal| refusal.reason.as_deref() == Some(RpcError::SESSION_ARCHIVED))
 }
 
 /// The session `request` needs active on its link, for one of ACP's session-scoped requests.
@@ -2275,6 +2261,9 @@ mod log_tests;
 mod option_tests;
 
 #[cfg(test)]
+mod redial_tests;
+
+#[cfg(test)]
 mod relay_tests;
 
 #[cfg(test)]
@@ -2405,7 +2394,7 @@ mod tests {
         });
     }
 
-    fn loaded(merge: &Merge) -> Vec<MergedSession> {
+    pub(super) fn loaded(merge: &Merge) -> Vec<MergedSession> {
         match merge.list() {
             ListState::Loaded(rows) => rows,
             other => panic!("the list is loaded; it reads {other:?}"),
@@ -2528,6 +2517,7 @@ mod tests {
             stale: false,
             rereading: false,
             whole: false,
+            program: Program::Unknown,
             accounts: Vec::new(),
             waiting: HashMap::new(),
             option_sets: HashMap::new(),
@@ -3404,32 +3394,6 @@ mod tests {
             "the list is read again on the new link"
         );
         assert!(matches!(merge.opened(), Some((_, Opened::Loaded(_)))));
-    }
-
-    #[tokio::test]
-    async fn a_refused_dial_is_not_redialled() {
-        let dials = Arc::new(AtomicU64::new(0));
-        let counted = Arc::clone(&dials);
-        let redial: Redial = Box::new(move || {
-            counted.fetch_add(1, Counted::Relaxed);
-            Box::pin(async { Err(Refused("the token is refused".to_string()).into()) })
-        });
-        let mut merge = Merge::reaching(vec![(
-            "desk".into(),
-            Reach::Redialled {
-                connected: None,
-                redial,
-            },
-        )]);
-        settle(&mut merge, |merge| merge.list() != ListState::Loading).await;
-
-        assert_eq!(
-            merge.link(&"desk".into()),
-            Some(LinkState::Down {
-                reason: Some("the token is refused".to_string())
-            })
-        );
-        assert_eq!(dials.load(Counted::Relaxed), 1);
     }
 
     pub(super) const AT_ONCE: Duration = Duration::from_millis(50);

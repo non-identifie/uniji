@@ -1,20 +1,59 @@
 //! The `app.uniji` part of a `plugin.json`: a process the daemon keeps running, hooks on its own
-//! events, and settings. A part that does not read whole is left out whole, since half of one
-//! could be missing the hook that refuses something.
+//! events, rules that mark links, and settings. A part that does not read whole is left out whole,
+//! since half of one could be missing the hook that refuses something.
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use semver::{BuildMetadata, Prerelease, Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uniji_config::{Hook, HookEvent, OnFailure, StartSource, ToolFilter};
+use uniji_server::linkifiers::Linkifier;
+use uniji_server::sync::locked;
 
 use super::program;
 use super::settings::Setting;
 
 /// The member of `extensions` that is Uniji's.
 pub(super) const NAMESPACE: &str = "app.uniji";
+
+/// The most linkifier rules one plugin brings, since each is tried on every message.
+const LINKIFIERS_LIMIT: usize = 64;
+
+type Compiled = Result<Vec<Linkifier>, String>;
+type ByRoot = HashMap<PathBuf, (Vec<Value>, Compiled)>;
+
+/// The rules each plugin's root last spelled, compiled: the folder is read again for every hook.
+static COMPILED: LazyLock<Mutex<ByRoot>> = LazyLock::new(Mutex::default);
+
+fn linkifiers(root: &Path, written: Vec<Value>) -> Compiled {
+    if written.len() > LINKIFIERS_LIMIT {
+        let count = written.len();
+        return Err(format!(
+            "`linkifiers` has {count} rules, and at most {LINKIFIERS_LIMIT} are read"
+        ));
+    }
+    if written.is_empty() {
+        locked(&COMPILED).remove(root);
+        return Ok(Vec::new());
+    }
+    if let Some((spelled, compiled)) = locked(&COMPILED).get(root)
+        && *spelled == written
+    {
+        return compiled.clone();
+    }
+    let compiled: Compiled = written
+        .iter()
+        .enumerate()
+        .map(|(index, rule)| {
+            Linkifier::deserialize(rule).map_err(|why| format!("`linkifiers[{index}]`: {why}"))
+        })
+        .collect();
+    locked(&COMPILED).insert(root.to_path_buf(), (written, compiled.clone()));
+    compiled
+}
 
 /// What a plugin asks of the daemon.
 #[derive(Debug, Clone, PartialEq)]
@@ -24,6 +63,8 @@ pub struct Part {
     pub(super) process: Option<Program>,
     /// The hooks only the daemon runs, in the file's order.
     pub(super) hooks: Vec<PartHook>,
+    /// The rules that mark its links, in the file's order.
+    pub(super) linkifiers: Vec<Linkifier>,
     pub(super) settings: BTreeMap<String, Setting>,
 }
 
@@ -61,6 +102,8 @@ struct Written {
     process: Option<Value>,
     #[serde(default)]
     hooks: Vec<Value>,
+    #[serde(default)]
+    linkifiers: Vec<Value>,
     #[serde(default)]
     settings: BTreeMap<String, Setting>,
 }
@@ -134,6 +177,7 @@ impl Part {
                 PartHook::read(root, hook).map_err(|why| format!("`hooks[{index}]`: {why}"))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let linkifiers = linkifiers(root, read.linkifiers)?;
         for (name, setting) in &read.settings {
             setting
                 .check(name)
@@ -146,13 +190,16 @@ impl Part {
                     .map_err(|error| format!("`requires` is no range: {error}"))
             })
             .transpose()?;
-        if requires.is_none() && (process.is_some() || !hooks.is_empty()) {
-            return Err("it has no `requires`, which `process` and `hooks` need".into());
+        let is_versioned = process.is_some() || !hooks.is_empty() || !linkifiers.is_empty();
+        if requires.is_none() && is_versioned {
+            let why = "it has no `requires`, which `process`, `hooks` and `linkifiers` need";
+            return Err(why.into());
         }
         Ok(Self {
             requires,
             process,
             hooks,
+            linkifiers,
             settings: read.settings,
         })
     }

@@ -455,6 +455,11 @@ pub(crate) fn holder_of(state: &SharedState, names: &[PathBuf]) -> Option<Holder
             .is_some_and(|cwd| names.iter().any(|name| cwd.starts_with(name)))
     };
     let mut unlisted = None;
+    let mut may_run_unseen = |backend: BackendId| {
+        if !merge.is_away(&backend) {
+            unlisted.get_or_insert(backend);
+        }
+    };
     for backend in merge.backends() {
         match merge.list_on(&backend) {
             ListState::Loaded(rows) => {
@@ -465,12 +470,10 @@ pub(crate) fn holder_of(state: &SharedState, names: &[PathBuf]) -> Option<Holder
                     return Some(Holder::Session(backend));
                 }
                 if merge.is_rereading(&backend) {
-                    unlisted.get_or_insert(backend);
+                    may_run_unseen(backend);
                 }
             }
-            _ => {
-                unlisted.get_or_insert(backend);
-            }
+            _ => may_run_unseen(backend),
         }
     }
     unlisted.map(Holder::Unlisted)

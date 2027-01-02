@@ -12,9 +12,12 @@ use uniji_protocol::entry::v2::{
 use uniji_protocol::entry::{
     ElicitationBody, EntryBody, EntryId, ErrorBody, PermissionBody, TranscriptEntry,
 };
+use uniji_protocol::external_link::message_external_links;
 use uniji_protocol::meta::{self, key};
+use uniji_server::elicitation::is_secret;
 
 use crate::calls::{self, Around, mark};
+use crate::references::{self, Reference};
 use crate::text::{Ink, Run, one_line, printable};
 use crate::theme::Role;
 
@@ -178,6 +181,7 @@ pub(crate) enum Kind {
     Prompt {
         text: String,
         from: Option<String>,
+        references: Vec<Reference>,
     },
     Fold {
         open: bool,
@@ -188,6 +192,7 @@ pub(crate) enum Kind {
     Prose {
         text: String,
         ink: Ink,
+        references: Vec<Reference>,
     },
     Marked(Marked),
     /// A run of calls as one: each mark with its count, in order of first appearance.
@@ -517,13 +522,17 @@ impl Reader<'_> {
                 let text = entry.body.text().unwrap_or_default();
                 if let Some(job) = uniji_protocol::entry::delivery(message) {
                     let mut row = Marked::said('↓', Role::Faint, Role::Dim, job.name);
-                    row.note = vec![Run::of(Role::Ghost, "delivery")];
+                    row.note = vec![Run::of(
+                        Role::Ghost,
+                        if job.hook { "hook" } else { "delivery" },
+                    )];
                     if full && !text.trim().is_empty() {
                         row.body = vec![Body::Log(text)];
                     }
                     push(Slot::Own, Kind::Marked(row));
                 } else {
-                    push(Slot::Own, Kind::Prompt { text, from: None });
+                    let references = referred(&entry.body, &text);
+                    push(Slot::Own, prompt(text, None, references));
                 }
             }
             EntryBody::SessionMessage(message) => {
@@ -533,18 +542,13 @@ impl Reader<'_> {
                     .value()
                     .and_then(|sender| (self.open.title)(&sender.to_string()))
                     .unwrap_or_else(|| ANOTHER_AGENT.to_string());
-                push(
-                    Slot::Own,
-                    Kind::Prompt {
-                        text,
-                        from: Some(from),
-                    },
-                );
+                push(Slot::Own, prompt(text, Some(from), Vec::new()));
             }
             EntryBody::AgentMessage(_) => {
                 let text = entry.body.text().unwrap_or_default();
                 if !text.trim().is_empty() {
-                    push(Slot::Own, Kind::Prose { text, ink });
+                    let references = referred(&entry.body, &text);
+                    push(Slot::Own, prose(text, ink, references));
                 }
             }
             EntryBody::AgentThought(_) => {
@@ -553,7 +557,7 @@ impl Reader<'_> {
                     return;
                 }
                 if is_progress(entry) {
-                    push(Slot::Own, Kind::Prose { text, ink });
+                    push(Slot::Own, prose(text, ink, Vec::new()));
                     return;
                 }
                 let mut row = thought_row(entry, &text);
@@ -579,7 +583,7 @@ impl Reader<'_> {
                     .collect();
                 if full && !summary.trim().is_empty() {
                     let ink = Ink::of(Role::Dim);
-                    push(Slot::Opened, Kind::Prose { text: summary, ink });
+                    push(Slot::Opened, prose(summary, ink, Vec::new()));
                 }
             }
             EntryBody::Permission(ask) => push(Slot::Own, Kind::Marked(permission_row(ask, full))),
@@ -602,6 +606,26 @@ impl Reader<'_> {
             }
             EntryBody::TerminalUpdate(_) | EntryBody::TurnEnd(_) => {}
         }
+    }
+}
+
+fn referred(body: &EntryBody, text: &str) -> Vec<Reference> {
+    references::read(text, &message_external_links(body))
+}
+
+fn prompt(text: String, from: Option<String>, references: Vec<Reference>) -> Kind {
+    Kind::Prompt {
+        text,
+        from,
+        references,
+    }
+}
+
+fn prose(text: String, ink: Ink, references: Vec<Reference>) -> Kind {
+    Kind::Prose {
+        text,
+        ink,
+        references,
     }
 }
 
@@ -828,7 +852,13 @@ fn elicitation_row(asked: &ElicitationBody) -> Marked {
         .and_then(Value::as_object)
         .into_iter()
         .flatten()
-        .map(|(_, answer)| answer_words(answer))
+        .map(|(key, answer)| {
+            if is_secret(&asked.requested_schema, key) {
+                "a hidden answer".to_string()
+            } else {
+                answer_words(answer)
+            }
+        })
         .collect();
     if !answers.is_empty() {
         row.answer = Some(answers.join(" · "));
@@ -990,9 +1020,14 @@ fn one_line_runs(runs: Vec<Run>) -> Vec<Run> {
 /// Prose is cleaned where its Markdown is read.
 fn drawable(kind: Kind) -> Kind {
     match kind {
-        Kind::Prompt { text, from } => Kind::Prompt {
+        Kind::Prompt {
+            text,
+            from,
+            references,
+        } => Kind::Prompt {
             text: printable(&text),
             from: from.as_deref().map(one_line),
+            references,
         },
         Kind::Marked(row) => Kind::Marked(Marked {
             source: row.source.as_deref().map(one_line),
@@ -1186,7 +1221,7 @@ mod tests {
         rows(&open)
             .into_iter()
             .filter_map(|row| match row.kind {
-                Kind::Prompt { text, from } => Some((text, from)),
+                Kind::Prompt { text, from, .. } => Some((text, from)),
                 _ => None,
             })
             .collect()
@@ -1374,7 +1409,7 @@ mod tests {
                 background: Counts::default(),
                 title: &|_| None,
             });
-            crate::page::lay(&rows, 80, crate::marks::Marks::Plain)
+            crate::page::lay(&rows, 80, crate::marks::Marks::Plain, false)
                 .iter()
                 .map(|laid| laid.runs.iter().map(|run| run.text.as_str()).collect())
                 .collect::<Vec<String>>()

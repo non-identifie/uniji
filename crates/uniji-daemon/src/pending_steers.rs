@@ -9,10 +9,10 @@ use uniji_protocol::RpcError;
 use uniji_protocol::entry::EntryId;
 use uniji_server::fold::{TurnState, minted_message_id};
 
-use crate::acp::{DaemonSink, TurnGate, lower_to_v1, record_handed};
+use crate::acp::{DaemonSink, lower_to_v1, record_handed};
 use crate::ipc::steer_failure;
 use crate::session_view::publish_session_changed;
-use crate::state::{HandedPrompt, PromptAnswer};
+use crate::state::{HandedPrompt, PromptAnswer, TurnControl};
 use crate::steer::SteeringResponse;
 
 /// How long a turn's end waits for the agent's answer to a steer sent into it.
@@ -79,7 +79,7 @@ impl PendingSteers {
         &mut self,
         progress: Progress,
         sink: &DaemonSink<'_>,
-        gate: &impl TurnGate,
+        gate: &TurnControl,
         turn: Option<&mut TurnState>,
     ) {
         match progress {
@@ -95,7 +95,7 @@ impl PendingSteers {
     }
 
     /// Asks the agent to take `steer` into its running turn.
-    fn ask(&mut self, steer: HandedPrompt, sink: &DaemonSink<'_>, gate: &impl TurnGate) {
+    fn ask(&mut self, steer: HandedPrompt, sink: &DaemonSink<'_>, gate: &TurnControl) {
         let Some(handle) = steer.steer.clone() else {
             self.missed = Some(steer);
             return;
@@ -125,7 +125,7 @@ impl PendingSteers {
         &mut self,
         reply: Result<SteeringResponse, agent_client_protocol::Error>,
         sink: &DaemonSink<'_>,
-        gate: &impl TurnGate,
+        gate: &TurnControl,
     ) -> Option<EntryId> {
         let mut asked = self.asked.take()?;
         let (steer, answer) = (asked.steer.take()?, asked.answer.take()?);
@@ -157,7 +157,7 @@ impl PendingSteers {
     pub(crate) async fn settle_before_the_end(
         &mut self,
         sink: &DaemonSink<'_>,
-        gate: &impl TurnGate,
+        gate: &TurnControl,
     ) {
         let Some(asked) = &mut self.asked else {
             return;

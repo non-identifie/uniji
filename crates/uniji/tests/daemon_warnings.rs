@@ -3,27 +3,23 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::io::Read as _;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use uniji_config::Instance;
 use uniji_protocol::initialize::Implementation;
 
+use crate::support::{self, configure};
+
 /// Starts a daemon on `config`, waits until it answers, stops it and returns its stderr.
 async fn startup_log(config: &str) -> String {
     let home = tempfile::tempdir().expect("tempdir");
-    let file = home.path().join("config/uniji/config.toml");
-    std::fs::create_dir_all(file.parent().expect("parent")).expect("dir");
-    std::fs::write(&file, config).expect("writes");
+    configure(home.path(), config);
     let instance = Instance::at(home.path().join("data"));
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_uniji"))
+    let mut daemon = support::uniji(home.path())
         .args(["daemon", "--data-dir"])
         .arg(instance.data_dir())
         .current_dir(home.path())
-        .env("HOME", home.path())
-        .env("XDG_CONFIG_HOME", home.path().join("config"))
-        .env_remove("UNIJI_INSTANCE")
-        .env_remove("RUST_LOG")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

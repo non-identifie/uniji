@@ -16,6 +16,7 @@ use uniji_config::{BackendKind, UserBackend};
 
 use crate::backend::AddRequest;
 use crate::server_kind::ServerKind;
+use crate::terminal::table;
 
 /// How long `uniji server discover` looks.
 pub const LOOK: Duration = Duration::from_secs(5);
@@ -99,64 +100,54 @@ pub struct Listener {
     pub ip: IpAddr,
     /// The TCP port.
     pub port: u16,
-    /// The process holding it.
-    pub pid: u32,
     /// What that process is.
     pub process: Process,
 }
 
-/// Reads this machine's listening sockets.
-pub trait Listeners {
-    /// Every listening TCP socket, read by `until`.
-    ///
-    /// # Errors
-    ///
-    /// When the table cannot be read in time.
-    fn listening(&self, until: Instant) -> Result<Vec<Listener>>;
-}
+/// Every listening TCP socket on this machine, read by the deadline it is given. It fails when
+/// the table cannot be read in time.
+pub type Listeners<'a> = &'a dyn Fn(Instant) -> Result<Vec<Listener>>;
 
 /// [`Listeners`] through `lsof` and `ps`.
-#[derive(Debug)]
-pub struct Lsof;
-
-impl Listeners for Lsof {
-    fn listening(&self, until: Instant) -> Result<Vec<Listener>> {
-        let table = output_until(
-            Command::new("lsof").args(["-nP", "-w", "-iTCP", "-sTCP:LISTEN", "-Fpn"]),
-            until,
-        )
-        .context("reading the listening ports needs lsof")?;
-        let sockets = sockets_in(&table);
-        let pids: BTreeSet<u32> = sockets.iter().map(|(pid, _, _)| *pid).collect();
-        if pids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let pids = pids
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let column = |field: &str| -> Result<BTreeMap<u32, String>> {
-            Ok(by_pid(&output_until(
-                Command::new("ps").args(["-ww", "-o", field, "-p", &pids]),
-                until,
-            )?))
-        };
-        let commands = column("pid=,comm=")?;
-        let args = column("pid=,args=")?;
-        Ok(sockets
-            .into_iter()
-            .map(|(pid, ip, port)| Listener {
-                ip,
-                port,
-                pid,
-                process: Process {
-                    command: commands.get(&pid).cloned().unwrap_or_default(),
-                    args: args.get(&pid).cloned().unwrap_or_default(),
-                },
-            })
-            .collect())
+///
+/// # Errors
+///
+/// When either cannot be run, or does not finish by `until`.
+pub fn lsof(until: Instant) -> Result<Vec<Listener>> {
+    let table = output_until(
+        Command::new("lsof").args(["-nP", "-w", "-iTCP", "-sTCP:LISTEN", "-Fpn"]),
+        until,
+    )
+    .context("reading the listening ports needs lsof")?;
+    let sockets = sockets_in(&table);
+    let pids: BTreeSet<u32> = sockets.iter().map(|(pid, _, _)| *pid).collect();
+    if pids.is_empty() {
+        return Ok(Vec::new());
     }
+    let pids = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let column = |field: &str| -> Result<BTreeMap<u32, String>> {
+        Ok(by_pid(&output_until(
+            Command::new("ps").args(["-ww", "-o", field, "-p", &pids]),
+            until,
+        )?))
+    };
+    let commands = column("pid=,comm=")?;
+    let args = column("pid=,args=")?;
+    Ok(sockets
+        .into_iter()
+        .map(|(pid, ip, port)| Listener {
+            ip,
+            port,
+            process: Process {
+                command: commands.get(&pid).cloned().unwrap_or_default(),
+                args: args.get(&pid).cloned().unwrap_or_default(),
+            },
+        })
+        .collect())
 }
 
 /// A program's standard output, or an error once `until` passes, the program killed.
@@ -280,7 +271,7 @@ impl Found {
 /// When the listening ports cannot be read.
 pub fn discover(
     kinds: &[ServerKind],
-    listeners: &dyn Listeners,
+    listeners: Listeners<'_>,
     declared: &BTreeMap<String, UserBackend>,
     home: Option<&Path>,
     within: Duration,
@@ -309,7 +300,7 @@ pub fn discover(
     }
     let mut seen = BTreeSet::new();
     let mut candidates = Vec::new();
-    for listener in listeners.listening(until)? {
+    for listener in listeners(until)? {
         for (kind, recognise) in &recognising {
             if (recognise.process)(&listener.process) && seen.insert((kind.name, listener.port)) {
                 let at = reached_at(listener.ip, listener.port);
@@ -366,7 +357,7 @@ pub fn discover(
 #[must_use]
 pub fn undeclared(
     kinds: &[ServerKind],
-    listeners: &dyn Listeners,
+    listeners: Listeners<'_>,
     declared: &BTreeMap<String, UserBackend>,
     within: Duration,
 ) -> Vec<uniji_protocol::daemon::DiscoveredServer> {
@@ -491,42 +482,22 @@ pub fn print(found: &[Found], json: bool, out: &mut impl Write) -> Result<()> {
         writeln!(out, "no server found on this machine")?;
         return Ok(());
     }
-    let kind = width("KIND", found.iter().map(|found| found.kind.name.len()));
-    let address = width(
-        "ADDRESS",
-        found
-            .iter()
-            .map(|found| found.address().unwrap_or("-").len()),
-    );
-    let version = width(
-        "VERSION",
-        found
-            .iter()
-            .map(|found| found.version.as_deref().unwrap_or("-").len()),
-    );
-    writeln!(
-        out,
-        "{:<kind$}  {:<address$}  {:<version$}  DECLARED",
-        "KIND", "ADDRESS", "VERSION"
-    )?;
-    for found in found {
-        writeln!(
-            out,
-            "{:<kind$}  {:<address$}  {:<version$}  {}",
-            found.kind.name,
-            found.address().unwrap_or("-"),
-            found.version.as_deref().unwrap_or("-"),
-            found
-                .declared_as
-                .as_deref()
-                .map_or_else(|| "no".to_string(), |id| format!("as {id}")),
-        )?;
-    }
+    let header = ["KIND", "ADDRESS", "VERSION", "DECLARED"].map(String::from);
+    let rows: Vec<_> = std::iter::once(header)
+        .chain(found.iter().map(|found| {
+            [
+                found.kind.name.to_string(),
+                found.address().unwrap_or("-").to_string(),
+                found.version.as_deref().unwrap_or("-").to_string(),
+                found
+                    .declared_as
+                    .as_deref()
+                    .map_or_else(|| "no".to_string(), |id| format!("as {id}")),
+            ]
+        }))
+        .collect();
+    out.write_all(table(&rows).as_bytes())?;
     Ok(())
-}
-
-fn width(header: &str, cells: impl Iterator<Item = usize>) -> usize {
-    cells.max().unwrap_or(0).max(header.len())
 }
 
 /// Who [`offer`] asks.
@@ -692,7 +663,7 @@ pub fn offered_marker(data_dir: &Path) -> PathBuf {
 /// When the listening ports cannot be read.
 pub fn look_at_launch(
     kinds: &[ServerKind],
-    listeners: &dyn Listeners,
+    listeners: Listeners<'_>,
     home: Option<&Path>,
 ) -> Result<Vec<Found>> {
     discover(kinds, listeners, &BTreeMap::new(), home, FIRST_LAUNCH_LOOK)
@@ -713,11 +684,11 @@ pub(crate) async fn offer_at_launch(
     instance: &uniji_config::Instance,
     kinds: &[ServerKind],
 ) -> bool {
-    offer_from(Lsof, config, instance, kinds).await
+    offer_from(lsof, config, instance, kinds).await
 }
 
 async fn offer_from(
-    listeners: impl Listeners + Send + 'static,
+    listeners: impl Fn(Instant) -> Result<Vec<Listener>> + Send + 'static,
     config: &uniji_config::UserConfig,
     instance: &uniji_config::Instance,
     kinds: &[ServerKind],
@@ -782,16 +753,8 @@ mod tests {
 
     const LAUNCH_DATA_DIR: &str = "UNIJI_TEST_LAUNCH_DATA_DIR";
 
-    struct Table(Vec<Listener>);
-
-    impl Listeners for Table {
-        fn listening(&self, _: Instant) -> Result<Vec<Listener>> {
-            Ok(self.0.clone())
-        }
-    }
-
     /// A kind that takes whatever answers, on one loopback port that answers.
-    fn a_server_running() -> (ServerKind, Table) {
+    fn a_server_running() -> (ServerKind, impl Fn(Instant) -> Result<Vec<Listener>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -813,16 +776,15 @@ mod tests {
             }),
             ..ServerKind::uniji()
         };
-        let table = Table(vec![Listener {
+        let listeners = vec![Listener {
             ip: IpAddr::from([127, 0, 0, 1]),
             port,
-            pid: 1,
             process: Process {
                 command: String::new(),
                 args: String::new(),
             },
-        }]);
-        (kind, table)
+        }];
+        (kind, move |_| Ok(listeners.clone()))
     }
 
     #[test]

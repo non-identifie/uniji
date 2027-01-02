@@ -32,6 +32,7 @@ uniji-config = { workspace = true }
 uniji-daemon = { workspace = true }
 uniji-plugins = { workspace = true }
 uniji-protocol = { workspace = true }
+uniji-server = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 percent-encoding = { workspace = true }

@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::calls::start;
 use serde_json::json;
 use tokio::sync::broadcast::Receiver;
 use uniji_daemon::ipc::handle_request;
@@ -14,7 +15,7 @@ use uniji_protocol::{
     event::Event,
     prompt::{PromptRequest, PromptRequestExt},
     request::ClientRequest,
-    session::{NewSessionRequest, NewSessionResponse, SetSessionTitleRequest},
+    session::{NewSessionRequest, SetSessionTitleRequest},
 };
 
 const SOON: Duration = Duration::from_secs(5);
@@ -40,16 +41,11 @@ async fn new_session() -> Session {
             None,
         ),
     )]);
-    let result = handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default().with_adapter("stub".to_string())),
+    let id = start(
         &state,
+        NewSessionRequest::default().with_adapter("stub".to_string()),
     )
-    .await
-    .expect("the adapter starts");
-    let id = serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string();
+    .await;
     let acp = state
         .sessions
         .lock()

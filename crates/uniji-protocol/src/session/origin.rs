@@ -20,6 +20,10 @@ pub struct SessionOrigin {
     /// The text a side chat was asked about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<String>,
+    /// The last message a fork's transcript inherited, a person's or the agent's. Absent where it
+    /// inherited none, or where the server does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through_message_id: Option<String>,
 }
 
 impl SessionOrigin {
@@ -31,6 +35,15 @@ impl SessionOrigin {
     /// The origin of a fork of `session_id`.
     pub fn forked(session_id: impl Into<SessionId>) -> Self {
         Self::of(session_id, OriginKind::Forked)
+    }
+
+    /// The origin of a fork of `session_id` whose transcript inherited it through the message
+    /// `message_id`.
+    pub fn forked_through(session_id: impl Into<SessionId>, message_id: impl Into<String>) -> Self {
+        Self {
+            through_message_id: Some(message_id.into()),
+            ..Self::forked(session_id)
+        }
     }
 
     /// The origin of a sub-agent of `session_id`'s agent.
@@ -54,6 +67,7 @@ impl SessionOrigin {
             kind,
             message_id: None,
             selection: None,
+            through_message_id: None,
         }
     }
 }

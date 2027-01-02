@@ -1,10 +1,12 @@
 //! The shipped daemon's `_sh.uniji/session/rewind` in `conversation` mode: a fork before
 //! the target prompt, rebound under the same Uniji session.
 
+use crate::calls::{prompt, prompted, user_messages};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::calls::{new_session, open_session, settled, transcript};
 use serde_json::json;
 use tokio::sync::broadcast::Receiver;
 use uniji_config::{Hook, HookEvent};
@@ -14,7 +16,7 @@ use uniji_daemon::ipc::handle_request;
 use uniji_daemon::permission::RequestedPermission;
 use uniji_daemon::sequence::SequencedEvent;
 use uniji_daemon::session_file::transcript_file_name;
-use uniji_daemon::state::{SharedState, TurnControl};
+use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{ForkLog, cut_reader_packages, forking_stub_runner, said};
 use uniji_protocol::entry::{EntryBody, TranscriptEntry, v2};
 use uniji_protocol::{
@@ -23,9 +25,7 @@ use uniji_protocol::{
     prompt::{CancelSessionNotification, PromptRequest, PromptRequestExt},
     request::ClientRequest,
     session::{
-        ListSessionsRequest, ListSessionsResponse, NewSessionRequest, NewSessionResponse,
-        OpenSessionRequest, OpenSessionResponse, RewindCapability, RewindMode, RewindRequest,
-        SessionId,
+        ListSessionsRequest, ListSessionsResponse, RewindCapability, RewindMode, RewindRequest,
     },
 };
 
@@ -69,35 +69,10 @@ fn persisting_daemon(sessions_dir: &std::path::Path) -> (Arc<SharedState>, ForkL
     (state, log)
 }
 
-async fn new_session(state: &Arc<SharedState>) -> SessionId {
-    let result = handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default().with_adapter("agent".to_string())),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string()
-}
-
-async fn transcript(state: &Arc<SharedState>, session_id: &str) -> Vec<TranscriptEntry> {
-    let result = handle_request(
-        ClientRequest::OpenSession(OpenSessionRequest {
-            session_id: session_id.to_string(),
-            limit: None,
-        }),
-        state,
-    )
-    .await
-    .expect("the session is in the session list");
-    serde_json::from_value::<OpenSessionResponse>(result)
-        .expect("decodes")
-        .transcript
-}
-
-async fn granted(state: &Arc<SharedState>, session_id: &str) -> Option<RewindCapability> {
+pub(crate) async fn granted(
+    state: &Arc<SharedState>,
+    session_id: &str,
+) -> Option<RewindCapability> {
     let result = handle_request(
         ClientRequest::ListSessions(ListSessionsRequest::default()),
         state,
@@ -125,45 +100,6 @@ fn running(state: &SharedState, session_id: &str) -> bool {
         .is_some_and(|turn| turn.is_running())
 }
 
-async fn settled(state: &Arc<SharedState>, session_id: &str) {
-    tokio::time::timeout(SOON, async {
-        loop {
-            let turn = state
-                .sessions
-                .lock()
-                .await
-                .get(session_id)
-                .and_then(|entry| entry.turn.clone());
-            if !turn.as_ref().is_some_and(TurnControl::is_running) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the turn ends");
-}
-
-async fn send(state: &Arc<SharedState>, session_id: &str, text: &str) {
-    handle_request(
-        ClientRequest::Prompt(PromptRequest::text(
-            session_id.to_string(),
-            text.to_string(),
-        )),
-        state,
-    )
-    .await
-    .expect("the prompt is accepted");
-}
-
-async fn prompted(state: &Arc<SharedState>, session_id: &str, texts: &[&str]) -> Vec<String> {
-    for text in texts {
-        send(state, session_id, text).await;
-        settled(state, session_id).await;
-    }
-    prompt_ids(state, session_id).await
-}
-
 async fn prompt_ids(state: &Arc<SharedState>, session_id: &str) -> Vec<String> {
     transcript(state, session_id)
         .await
@@ -185,11 +121,7 @@ fn prompts_in(entries: &[TranscriptEntry]) -> Vec<String> {
         .collect()
 }
 
-async fn prompts(state: &Arc<SharedState>, session_id: &str) -> Vec<String> {
-    prompts_in(&transcript(state, session_id).await)
-}
-
-async fn rewind(
+pub(crate) async fn rewind(
     state: &Arc<SharedState>,
     session_id: &str,
     message_id: &str,
@@ -206,7 +138,7 @@ async fn rewind(
     .await
 }
 
-async fn acp_session_id(state: &Arc<SharedState>, session_id: &str) -> Option<String> {
+pub(crate) async fn acp_session_id(state: &Arc<SharedState>, session_id: &str) -> Option<String> {
     state
         .sessions
         .lock()
@@ -236,7 +168,7 @@ async fn insert(state: &Arc<SharedState>, session_id: &str, at: usize, body: Ent
     );
 }
 
-fn replaced(events: &mut Receiver<SequencedEvent>, session_id: &str) -> bool {
+pub(crate) fn replaced(events: &mut Receiver<SequencedEvent>, session_id: &str) -> bool {
     while let Ok(event) = events.try_recv() {
         if matches!(&event.event, Event::TranscriptReplaced(params) if params.session_id == session_id)
         {
@@ -289,7 +221,7 @@ async fn a_rewind_touching_files_is_refused_with_nothing_sent() {
     }
 
     assert_eq!(log.forks(), Vec::new());
-    assert_eq!(prompts(&state, &session).await, ["one", "two"]);
+    assert_eq!(user_messages(&state, &session).await, ["one", "two"]);
 }
 
 #[tokio::test]
@@ -309,7 +241,7 @@ async fn a_rewind_forks_before_its_prompt_and_rebinds_the_session_to_the_fork() 
         acp_session_id(&state, &session).await.as_deref(),
         Some("acp-2")
     );
-    assert_eq!(prompts(&state, &session).await, ["one"]);
+    assert_eq!(user_messages(&state, &session).await, ["one"]);
     tokio::time::timeout(SOON, async {
         while log.closed().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -320,7 +252,7 @@ async fn a_rewind_forks_before_its_prompt_and_rebinds_the_session_to_the_fork() 
     assert_eq!(log.closed(), [source]);
 
     prompted(&state, &session, &["three"]).await;
-    assert_eq!(prompts(&state, &session).await, ["one", "three"]);
+    assert_eq!(user_messages(&state, &session).await, ["one", "three"]);
 }
 
 #[tokio::test]
@@ -348,7 +280,7 @@ async fn a_rewind_stops_a_running_turn_before_forking() {
     let (state, _events, log) = daemon(cut_reader());
     let session = new_session(&state).await;
     prompted(&state, &session, &["one"]).await;
-    send(&state, &session, "hold").await;
+    prompt(&state, &session, "hold").await;
     let held = prompt_ids(&state, &session).await[1].clone();
     assert!(running(&state, &session));
 
@@ -359,7 +291,7 @@ async fn a_rewind_stops_a_running_turn_before_forking() {
     assert_eq!(log.forks().len(), 1);
     assert_eq!(log.forks()[0].1, Some(air_cut("am-1")));
     assert!(!running(&state, &session));
-    assert_eq!(prompts(&state, &session).await, ["one"]);
+    assert_eq!(user_messages(&state, &session).await, ["one"]);
 }
 
 #[tokio::test]
@@ -367,7 +299,7 @@ async fn a_prompt_sent_during_a_rewind_lands_on_the_fork() {
     let (state, _events, log) = daemon(cut_reader());
     let session = new_session(&state).await;
     prompted(&state, &session, &["one"]).await;
-    send(&state, &session, "hold until released").await;
+    prompt(&state, &session, "hold until released").await;
     let held = prompt_ids(&state, &session).await[1].clone();
     let admission = {
         let sessions = state.sessions.lock().await;
@@ -389,7 +321,7 @@ async fn a_prompt_sent_during_a_rewind_lands_on_the_fork() {
     let late = {
         let state = state.clone();
         let session = session.clone();
-        tokio::spawn(async move { send(&state, &session, "late").await })
+        tokio::spawn(async move { prompt(&state, &session, "late").await })
     };
     tokio::time::sleep(Duration::from_millis(50)).await;
     log.release_held();
@@ -397,7 +329,7 @@ async fn a_prompt_sent_during_a_rewind_lands_on_the_fork() {
     late.await.expect("joins");
     settled(&state, &session).await;
 
-    assert_eq!(prompts(&state, &session).await, ["one", "late"]);
+    assert_eq!(user_messages(&state, &session).await, ["one", "late"]);
     assert_eq!(
         acp_session_id(&state, &session).await.as_deref(),
         Some("acp-2")
@@ -429,7 +361,10 @@ async fn a_fork_the_adapter_refuses_leaves_the_session_as_it_was() {
         Some("acp-1")
     );
     prompted(&state, &session, &["three"]).await;
-    assert_eq!(prompts(&state, &session).await, ["one", "two", "three"]);
+    assert_eq!(
+        user_messages(&state, &session).await,
+        ["one", "two", "three"]
+    );
     assert_eq!(log.created(), 1, "the session stayed bound");
 }
 
@@ -464,7 +399,7 @@ async fn a_rewind_to_an_unknown_prompt_is_refused() {
 
     refused(&state, &log, &session, "no-such-prompt", &mut events).await;
     prompted(&state, &session, &["two"]).await;
-    assert_eq!(prompts(&state, &session).await, ["one", "two"]);
+    assert_eq!(user_messages(&state, &session).await, ["one", "two"]);
 }
 
 #[tokio::test]
@@ -520,7 +455,7 @@ async fn a_refused_rewind_leaves_a_running_turn_running() {
     let (state, mut events, log) = daemon(cut_reader());
     let session = new_session(&state).await;
     prompted(&state, &session, &["one"]).await;
-    send(&state, &session, "hold").await;
+    prompt(&state, &session, "hold").await;
 
     refused(&state, &log, &session, "no-such-prompt", &mut events).await;
 
@@ -588,7 +523,7 @@ async fn a_rewind_whose_record_does_not_land_is_refused_and_cuts_nothing() {
     std::fs::set_permissions(&path, mode).expect("chmod back");
     refused.expect_err("an unrecorded rewind would undo itself on the next start");
     assert!(!replaced(&mut events, &session));
-    assert_eq!(prompts(&state, &session).await, ["one", "two"]);
+    assert_eq!(user_messages(&state, &session).await, ["one", "two"]);
     assert_eq!(acp_session_id(&state, &session).await, source);
 }
 
@@ -607,16 +542,7 @@ async fn a_rewind_drops_the_prompt_suggestion_of_the_turns_it_cut() {
         .await
         .expect("rewinds");
 
-    let opened = handle_request(
-        ClientRequest::OpenSession(OpenSessionRequest {
-            session_id: session.clone(),
-            limit: None,
-        }),
-        &state,
-    )
-    .await
-    .expect("opens");
-    let opened: OpenSessionResponse = serde_json::from_value(opened).expect("decodes");
+    let opened = open_session(&state, &session).await;
     assert_eq!(opened.prompt_suggestions, []);
 }
 
@@ -625,7 +551,7 @@ async fn a_rewind_that_stops_a_turn_discards_what_waited_on_it() {
     let (state, mut events, _log) = daemon(cut_reader());
     let session = new_session(&state).await;
     prompted(&state, &session, &["one"]).await;
-    send(&state, &session, "hold").await;
+    prompt(&state, &session, "hold").await;
     let held = prompt_ids(&state, &session).await[1].clone();
     let queued = {
         let state = state.clone();
@@ -650,7 +576,7 @@ async fn a_rewind_that_stops_a_turn_discards_what_waited_on_it() {
 
     let withdrawn = queued.await.expect("joins").expect_err("withdrawn");
     assert_eq!(withdrawn.code, error_code::REQUEST_CANCELLED);
-    assert_eq!(prompts(&state, &session).await, ["one"]);
+    assert_eq!(user_messages(&state, &session).await, ["one"]);
     let sessions = state.sessions.lock().await;
     let entry = sessions.get(&session).expect("listed");
     assert!(!entry.is_archive_armed());
@@ -738,7 +664,7 @@ async fn a_rewind_that_stops_a_turn_leaves_background_works_asks_pending() {
     let (state, _events, _log) = daemon(cut_reader());
     let session = new_session(&state).await;
     prompted(&state, &session, &["one"]).await;
-    send(&state, &session, "hold").await;
+    prompt(&state, &session, "hold").await;
     let held = prompt_ids(&state, &session).await[1].clone();
     let ask = |title: &str, scope| {
         state.asks.permissions.register(
@@ -774,7 +700,7 @@ async fn a_rewind_after_a_turn_stopped_mid_tool_lands_at_the_agents_cursor() {
     let (state, _events, log) = daemon_with(cut_reader(), ForkLog::with_cursors());
     let session = new_session(&state).await;
     prompted(&state, &session, &["one"]).await;
-    send(&state, &session, "hold in a tool").await;
+    prompt(&state, &session, "hold in a tool").await;
     uniji_daemon::ipc::cancel_session(CancelSessionNotification::new(session.clone()), &state)
         .await
         .expect("cancels");
@@ -791,5 +717,8 @@ async fn a_rewind_after_a_turn_stopped_mid_tool_lands_at_the_agents_cursor() {
         log.forks()[0].0,
         acp_session_id(&state, &session).await.expect("bound")
     );
-    assert_eq!(prompts(&state, &session).await, ["one", "hold in a tool"]);
+    assert_eq!(
+        user_messages(&state, &session).await,
+        ["one", "hold in a tool"]
+    );
 }

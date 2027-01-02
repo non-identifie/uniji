@@ -7,15 +7,15 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use tokio::time::Instant;
+use uniji_server::percent::encode;
+use uniji_server::sync::locked;
 
 use agent_client_protocol::v1::schema::{SessionNotification, SessionUpdate};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, broadcast, oneshot};
-use uniji_protocol::entry::TranscriptReplacedNotification;
 use uniji_protocol::entry::{EntryBody, lift_v1, v2};
 use uniji_protocol::envelope::{NoDefault, TooLarge, TooLargeOf};
 use uniji_protocol::envelope::{RpcError, error_code};
-use uniji_protocol::event::Event;
 use uniji_protocol::file::{FetchFileRequest, UploadFileRequest};
 use uniji_protocol::initialize::{AdvertisedAgent, UpstreamCapability};
 use uniji_protocol::permission::{PermissionRequestedNotification, RespondPermissionRequest};
@@ -25,7 +25,7 @@ use uniji_protocol::session::{
     DeleteSessionResponse, ForkCapability, ForkSessionRequest, ListSessionsRequest,
     ListSessionsRequestExt, MarkReadRequest, NewSessionRequest, NewSessionResponse,
     OpenSessionRequest, ResumeSessionRequest, ResumeSessionResponse, RewindRequest, SessionState,
-    SetSessionTitleRequest,
+    SetSessionTitleRequest, UnarchiveSessionRequest, UnarchiveSessionResponse,
 };
 use uniji_protocol::session_options::SessionConfigOption;
 use uniji_protocol::session_options::{
@@ -38,7 +38,7 @@ use uniji_server::fold::{self, TurnState};
 use uniji_server::questions;
 use uniji_server::sink::{SessionChange, TranscriptSink};
 
-use uniji_server::backend::{Emitted, Reply, Withdraw, Withdrawal};
+use uniji_server::backend::{Emitted, Reply, Withdraw, Withdrawal, encoded};
 use uniji_server::hand_over::HandOvers;
 use uniji_server::sender;
 use uniji_server::serve::EVENT_BACKLOG;
@@ -49,11 +49,10 @@ use crate::agents;
 use crate::archive::Archive;
 use crate::fork::{self, Cut};
 use crate::list::{self, FULL_PAGE, SessionList};
-use crate::rest::path_segment;
 use crate::rest::{Refusal, Rest};
 use crate::signal;
 use uniji_server::time::now_ms;
-use uniji_server::transcript::{END_TURN, config_changed};
+use uniji_server::transcript::{END_TURN, transcript_replaced};
 
 use crate::transcript::{Attachment, Origin, Rewind, Sink, Transcript, end_turn, fail_turn};
 use crate::upstream::{Closed, Failure, Frame, Frames, Hello, Liveness, Pending, Upstream};
@@ -410,7 +409,7 @@ impl Hub {
         for (id, ended) in unread {
             let path = format!(
                 "/v1/sessions/{}/history/page?beforeSeq={LATER_THAN_ANY_SEQ}&turns=1",
-                path_segment(&id)
+                encode(&id)
             );
             match self.rest.get(&path).await {
                 Ok(page) => {
@@ -446,7 +445,7 @@ impl Hub {
         let listed = self.rest.get("/v1/agents").await?;
         let default_agent = match self.rest.get("/v1/config").await {
             Ok(config) => {
-                *self.lock_default_cwd() = absolute_text(&config, "defaultCwd");
+                *locked(&self.default_cwd) = absolute_text(&config, "defaultCwd");
                 config
                     .get("defaultAgent")
                     .and_then(Value::as_str)
@@ -564,24 +563,12 @@ impl Hub {
             tracing::warn!("re-reading hydra's session list: {error:#}");
         }
         let listed = self.list.lock().await.listed(&params);
-        serde_json::to_value(listed).map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&listed)
     }
 
     /// The working directory hydra names for new sessions, once read.
     pub fn default_cwd(&self) -> Option<String> {
-        self.lock_default_cwd().clone()
-    }
-
-    fn lock_made_in(&self) -> std::sync::MutexGuard<'_, HashMap<String, PathBuf>> {
-        self.made_in
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn lock_default_cwd(&self) -> std::sync::MutexGuard<'_, Option<String>> {
-        self.default_cwd
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        locked(&self.default_cwd).clone()
     }
 
     /// The daemon this translator fronts, as `initialize` advertises it.
@@ -665,7 +652,7 @@ impl Hub {
             serde_json::from_value(linked["update"].take()).ok()
         });
         let dir = self.agent_dir(session_id).await;
-        let asked = PermissionRequestedNotification {
+        let mut asked = PermissionRequestedNotification {
             session_id: session_id.to_string(),
             permission_id: uniji_server::question_id::of(
                 session_id,
@@ -682,16 +669,12 @@ impl Hub {
             meta: params.get("_meta").and_then(Value::as_object).cloned(),
         };
         let scope = AskScope::arriving(transcript.lock().await.running);
-        let sink = Sink {
-            session_id,
-            transcript: &transcript,
-            events: &self.events,
-            origin: Origin::default(),
-        };
+        let sink = Sink::now(session_id, &transcript, &self.events);
         let fold = folds.entry(session_id.to_string()).or_default();
         if uniji_server::permission::subject_call(asked.subject.as_ref()).is_some() {
             fold.prompt = None;
         }
+        uniji_server::permission::describe_subject(&sink, &mut asked.subject).await;
         let asking = Asking {
             request,
             tool_call_id,
@@ -755,12 +738,7 @@ impl Hub {
         let Some(transcript) = self.sessions.lock().await.get(&asked.session_id).cloned() else {
             return;
         };
-        let sink = Sink {
-            session_id: &asked.session_id,
-            transcript: &transcript,
-            events: &self.events,
-            origin: Origin::default(),
-        };
+        let sink = Sink::now(&asked.session_id, &transcript, &self.events);
         asked.decide(&sink, outcome).await;
     }
 
@@ -785,7 +763,7 @@ impl Hub {
         if cold && opened.state == SessionState::Idle {
             opened.state = SessionState::Asleep;
         }
-        serde_json::to_value(opened).map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&opened)
     }
 
     /// Read-only on a session hydra lists cold, or Uniji closed, so that
@@ -863,10 +841,7 @@ impl Hub {
             params["_meta"] = json!({"hydra-acp": {"readonly": true}});
         }
         let pending = {
-            let mut attaching = self
-                .attaching
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut attaching = locked(&self.attaching);
             let pending = self
                 .upstream()
                 .start("session/attach", params)
@@ -905,8 +880,7 @@ impl Hub {
             tracing::warn!(session = %id, %error, "hydra did not stop the agent; closing anyway");
             self.detach(&id.0).await;
         }
-        serde_json::to_value(CloseSessionResponse::new())
-            .map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&CloseSessionResponse::new())
     }
 
     /// A close that also files the session in Uniji's own record, since hydra keeps no archive.
@@ -927,8 +901,7 @@ impl Hub {
             self.with_list(|list| list.close(&id.0, now_ms())).await;
         }
         self.uploads.forget_session(&id.0);
-        serde_json::to_value(CloseSessionResponse::new())
-            .map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&CloseSessionResponse::new())
     }
 
     async fn stop(&self, id: &str) -> Result<(), RpcError> {
@@ -943,8 +916,21 @@ impl Hub {
         Ok(())
     }
 
-    /// Out of the archive without starting the agent, unless starting values are given: each is
-    /// set as on a live session, which starts it. Otherwise the next prompt starts it.
+    /// Out of Uniji's own record of the archive, without starting the agent.
+    ///
+    /// # Errors
+    ///
+    /// The `RpcError` the client is answered with.
+    pub async fn unarchive(&self, params: UnarchiveSessionRequest) -> Reply {
+        let id = &params.session_id.0;
+        self.attached(id).await?;
+        self.with_list(|list| list.reopen(id)).await;
+        encoded(&UnarchiveSessionResponse::new())
+    }
+
+    /// Follows the session without starting the agent, unless starting values are given: each is
+    /// set as on a live session, which starts it. Otherwise the next prompt starts it. One Uniji
+    /// holds archived is refused.
     ///
     /// # Errors
     ///
@@ -952,15 +938,16 @@ impl Hub {
     pub async fn resume(&self, params: ResumeSessionRequest) -> Reply {
         let id = &params.session_id;
         let transcript = self.attached(id).await?;
-        self.with_list(|list| list.reopen(id)).await;
+        if self.list.lock().await.closed(id) == Some(true) {
+            return Err(uniji_server::placement::archived(id));
+        }
         self.take_starting_values(id, &params.config_options).await;
         let held = transcript.lock().await;
-        serde_json::to_value(
-            ResumeSessionResponse::new()
+        encoded(
+            &ResumeSessionResponse::new()
                 .config_options(uniji_server::model_config::present(&held.config_options))
                 .available_commands(held.commands.clone()),
         )
-        .map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
     /// hydra attaches the creator itself, so the session is held live with no
@@ -971,6 +958,7 @@ impl Hub {
     /// The `RpcError` the client is answered with.
     pub async fn new_session(&self, params: NewSessionRequest) -> Reply {
         let uniji = params.uniji();
+        let title = uniji_server::title::asked(&params, uniji_server::title::LIMIT)?;
         let (agent_id, cwd) = self
             .target(uniji.adapter.as_deref(), params.cwd.as_deref())
             .await?;
@@ -983,6 +971,9 @@ impl Hub {
                 "label": uniji_server::worktree::new_branch(),
                 "required": true,
             });
+        }
+        if let Some(title) = &title {
+            asked["title"] = json!(title);
         }
         let created = self
             .ask_awaiting(
@@ -998,7 +989,8 @@ impl Hub {
             .and_then(Value::as_str)
             .ok_or_else(|| RpcError::internal_error("hydra's session/new named no session"))?
             .to_string();
-        self.lock_made_in()
+        self.person_titles.started_with(&id, title).await;
+        locked(&self.made_in)
             .entry(id.clone())
             .or_insert_with(|| PathBuf::from(&cwd));
         self.with_list(|list| list.record(&id)).await;
@@ -1023,12 +1015,11 @@ impl Hub {
             )
             .await;
         }
-        serde_json::to_value(
-            NewSessionResponse::new(id)
+        encoded(
+            &NewSessionResponse::new(id)
                 .config_options(uniji_server::model_config::present(&held.config_options))
                 .available_commands(held.commands.clone()),
         )
-        .map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
     /// The configuration options a new session's agent offers. A request naming a session is
@@ -1060,11 +1051,10 @@ impl Hub {
             self.previews.lock().await.insert(key, options.clone());
             options
         };
-        serde_json::to_value(
-            SessionOptionsResponse::new()
+        encoded(
+            &SessionOptionsResponse::new()
                 .config_options(uniji_server::model_config::present(&config_options)),
         )
-        .map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
     async fn record_preview(
@@ -1088,26 +1078,15 @@ impl Hub {
         let agent_id = match adapter {
             Some(name) => {
                 let roster = self.roster().await;
-                if roster.advertised.iter().any(|adapter| adapter.name == name) {
-                    name.to_string()
-                } else if let Some(remedy) = roster.remedy(name) {
+                if let Some(remedy) = roster.remedy(name) {
                     return Err(RpcError::cannot_run(
                         name,
                         format!("{name} cannot run: {remedy}"),
                         Some(&remedy),
                     ));
-                } else {
-                    let available: Vec<String> = roster
-                        .advertised
-                        .iter()
-                        .map(|adapter| adapter.name.clone())
-                        .collect();
-                    return Err(RpcError::unknown_agent(
-                        name,
-                        format!("{name} is not one of hydra's agents"),
-                        Some(&available),
-                    ));
                 }
+                uniji_server::offered(&roster.advertised, name, |agent| agent.name.clone())?;
+                name.to_string()
             }
             None => self.config_text("defaultAgent").await?.ok_or_else(|| {
                 RpcError::no_default(NoDefault::Agent, "hydra names no default agent")
@@ -1206,12 +1185,11 @@ impl Hub {
             return Err(refusal(&id.0, &error));
         }
         self.sessions.lock().await.remove(&*id.0);
-        self.lock_made_in().remove(&*id.0);
+        locked(&self.made_in).remove(&*id.0);
         self.uploads.forget_session(&id.0);
         self.with_list(|list| list.remove(&id.0).into_iter().collect())
             .await;
-        serde_json::to_value(DeleteSessionResponse::new())
-            .map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&DeleteSessionResponse::new())
     }
 
     /// The turn ends through the paths any turn ends by: our prompt's reply,
@@ -1238,7 +1216,7 @@ impl Hub {
     /// Withdraws the oldest prompt hydra has not started, if there is one. A prompt that starts
     /// first is cancelled as it does.
     fn cancel_unstarted(&self, session_id: &str) -> bool {
-        let mut prompts = self.lock_prompts();
+        let mut prompts = locked(&self.prompts);
         let Some(request) = prompts.cancel_unstarted(session_id) else {
             return self.hand_overs.cancel(session_id);
         };
@@ -1356,12 +1334,11 @@ impl Hub {
             Err(error) => return Err(self.discard_fork(&forked, error).await),
         };
         self.refresh_list("a fork").await;
-        serde_json::to_value(
-            uniji_protocol::session::forked(forked, history)
+        encoded(
+            &uniji_protocol::session::forked(forked, history)
                 .config_options(uniji_server::model_config::present(&config_options))
                 .available_commands(commands),
         )
-        .map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
     /// `first` carries the source's uploads inline, since none can be made
@@ -1435,13 +1412,13 @@ impl Hub {
     async fn discard_fork(&self, forked: &str, refused: RpcError) -> RpcError {
         let deleted = self.delete(DeleteSessionRequest::new(forked)).await;
         if deleted.is_err() {
-            self.lock_made_in().remove(forked);
+            locked(&self.made_in).remove(forked);
         }
         uniji_server::fork::discarded(refused, forked, deleted)
     }
 
     fn rewinding(&self, session_id: &str, keep_through: Option<&str>) -> bool {
-        self.lock_awaiting().values().any(|awaiting| {
+        locked(&self.awaiting).values().any(|awaiting| {
             matches!(
                 awaiting,
                 Awaiting::Rewound { session_id: rewound, keep_through: kept }
@@ -1467,8 +1444,7 @@ impl Hub {
     /// hydra may have cut on a rewind the dropped connection never answered,
     /// so the reconnect replays the whole history in place of a guess.
     async fn forget_unanswered_rewinds(&self, folds: &mut HashMap<String, Fold>) {
-        let rewound: Vec<String> = self
-            .lock_awaiting()
+        let rewound: Vec<String> = locked(&self.awaiting)
             .values()
             .filter_map(|awaiting| match awaiting {
                 Awaiting::Rewound { session_id, .. } => Some(session_id.clone()),
@@ -1485,12 +1461,7 @@ impl Hub {
     }
 
     fn transcript_replaced(&self, session_id: &str) {
-        let _ = self.events.send((
-            Event::TranscriptReplaced(TranscriptReplacedNotification {
-                session_id: session_id.to_string(),
-            }),
-            None,
-        ));
+        let _ = self.events.send((transcript_replaced(session_id), None));
     }
 
     /// On the pump, before the reply resolves, so the agent's output after
@@ -1512,12 +1483,7 @@ impl Hub {
             return None;
         }
         let transcript = self.sessions.lock().await.get(session_id).cloned()?;
-        let sink = Sink {
-            session_id,
-            transcript: &transcript,
-            events: &self.events,
-            origin: Origin::default(),
-        };
+        let sink = Sink::now(session_id, &transcript, &self.events);
         let entry_id = sink
             .record(move |entry_id| {
                 EntryBody::UserMessage(
@@ -1539,25 +1505,13 @@ impl Hub {
         };
         let declared = declared_options(None, answered);
         let mut held = transcript.lock().await;
-        if let Some(declared) = declared
-            && declared != held.config_options
-        {
-            held.config_options = declared;
-            let _ = self.events.send((
-                config_changed(session_id.to_string(), &held.config_options),
-                None,
-            ));
+        if let Some(declared) = declared {
+            held.offer(session_id, declared, &self.events);
         }
         let declared = held.config_options.clone();
         drop(held);
         self.with_list(|list| list.declare(session_id, declared))
             .await;
-    }
-
-    fn lock_awaiting(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Awaiting>> {
-        self.awaiting
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Registered before the request can be answered, so the pump finds it.
@@ -1580,7 +1534,7 @@ impl Hub {
         params: Value,
         awaiting: Awaiting,
     ) -> Result<Pending, RpcError> {
-        let mut registered = self.lock_awaiting();
+        let mut registered = locked(&self.awaiting);
         let pending = self
             .upstream()
             .start(method, params)
@@ -1596,10 +1550,9 @@ impl Hub {
     /// The `RpcError` the client is answered with.
     pub async fn set_config_option(&self, params: SetSessionConfigOptionRequest) -> Reply {
         let config_options = self.set_option(params).await?;
-        serde_json::to_value(SetSessionConfigOptionResponse::new(
+        encoded(&SetSessionConfigOptionResponse::new(
             uniji_server::model_config::present(&config_options),
         ))
-        .map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
     async fn set_option(
@@ -1749,14 +1702,8 @@ impl Hub {
             .get("clientId")
             .and_then(Value::as_str)
             .map(ToString::to_string);
-        if let Some(declared) = declared
-            && declared.options != held.config_options
-        {
-            held.config_options = declared.options;
-            let _ = self.events.send((
-                config_changed(session_id.to_string(), &held.config_options),
-                None,
-            ));
+        if let Some(declared) = declared {
+            held.offer(session_id, declared.options, &self.events);
         }
         let declared = held.config_options.clone();
         drop(held);
@@ -1796,7 +1743,7 @@ impl Hub {
             asking["_meta"] = json!({"hydra-acp": {"sentBy": {"sessionId": sender.session_id}}});
         }
         let request = {
-            let mut prompts = self.lock_prompts();
+            let mut prompts = locked(&self.prompts);
             hand_over.send()?;
             let pending = self
                 .upstream()
@@ -1833,14 +1780,13 @@ impl Hub {
             RpcError::unreachable("the hydra connection closed before the prompt started")
         })??;
         self.uploads.sent(&uploads);
-        serde_json::to_value(PromptResponse::new(message_id))
-            .map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&PromptResponse::new(message_id))
     }
 
     /// hydra withdraws a queued prompt by the `messageId` `prompt_queue/added`
     /// names; one not yet named is withdrawn when it is.
     fn withdraw(&self, session_id: &str, request: u64) {
-        let mut prompts = self.lock_prompts();
+        let mut prompts = locked(&self.prompts);
         let named = prompts
             .named
             .iter()
@@ -1976,14 +1922,8 @@ impl Hub {
         self.uploads.fetch(params, upload::MAX_UPLOAD)
     }
 
-    fn lock_prompts(&self) -> std::sync::MutexGuard<'_, Prompts> {
-        self.prompts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     fn is_steering(&self, session_id: &str) -> bool {
-        self.lock_awaiting().values().any(
+        locked(&self.awaiting).values().any(
             |awaiting| matches!(awaiting, Awaiting::Steered { session_id: steered, .. } if steered == session_id),
         )
     }
@@ -2002,7 +1942,7 @@ impl Hub {
         }
         let amending = params.pointer("/_meta/hydra-acp/amending").is_some();
         let steering = self.is_steering(session_id);
-        let mut prompts = self.lock_prompts();
+        let mut prompts = locked(&self.prompts);
         let unnamed = prompts.unnamed.entry(session_id.to_string()).or_default();
         let same_prompt = unnamed
             .iter()
@@ -2032,19 +1972,19 @@ impl Hub {
             return;
         };
         let started = text("/reason") == Some("started");
-        if started && self.lock_prompts().named.contains_key(message_id) {
+        if started && locked(&self.prompts).named.contains_key(message_id) {
             // Ahead of the removal, so a cancel finds the prompt or its turn.
             if let Some(transcript) = self.sessions.lock().await.get(session_id).cloned() {
                 transcript.lock().await.running = true;
             }
         }
-        let Some(asked) = self.lock_prompts().named.remove(message_id) else {
+        let Some(asked) = locked(&self.prompts).named.remove(message_id) else {
             return;
         };
         if !started {
             if let Some(request) = asked.request {
                 // hydra answers the discarded prompt's request after this; it ends no turn.
-                self.lock_prompts().turns.remove(&request);
+                locked(&self.prompts).turns.remove(&request);
             }
             let reason = text("/reason").unwrap_or("removed");
             let _ = asked.accepted.send(Err(RpcError::request_cancelled(format!(
@@ -2059,12 +1999,7 @@ impl Hub {
         let Some(transcript) = self.sessions.lock().await.get(session_id).cloned() else {
             return;
         };
-        let sink = Sink {
-            session_id,
-            transcript: &transcript,
-            events: &self.events,
-            origin: Origin::default(),
-        };
+        let sink = Sink::now(session_id, &transcript, &self.events);
         let named = message_id.to_string();
         let (prompt, sender) = (asked.prompt, asked.sender);
         let entry_id = sink
@@ -2102,12 +2037,7 @@ impl Hub {
         if !transcript.lock().await.turn_open() {
             return;
         }
-        let sink = Sink {
-            session_id,
-            transcript: &transcript,
-            events: &self.events,
-            origin: Origin::default(),
-        };
+        let sink = Sink::now(session_id, &transcript, &self.events);
         match outcome {
             Ok(result) => {
                 let stop_reason = result
@@ -2146,19 +2076,13 @@ impl Hub {
                 held.running && held.turn_open()
             };
             if open {
-                self.lock_cut_off().entry(id).or_insert(now);
+                locked(&self.cut_off).entry(id).or_insert(now);
             }
         }
     }
 
-    fn lock_cut_off(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
-        self.cut_off
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     fn is_cut_off(&self, session_id: &str) -> bool {
-        self.lock_cut_off().contains_key(session_id)
+        locked(&self.cut_off).contains_key(session_id)
     }
 
     /// On the attach reply, after its replay: a `turn_complete` in it has
@@ -2169,7 +2093,7 @@ impl Hub {
         attached: bool,
         folds: &mut HashMap<String, Fold>,
     ) {
-        if self.lock_cut_off().remove(session_id).is_none() {
+        if locked(&self.cut_off).remove(session_id).is_none() {
             return;
         }
         let Some(transcript) = self.sessions.lock().await.get(session_id).cloned() else {
@@ -2187,7 +2111,7 @@ impl Hub {
     async fn end_unresumed(&self, folds: &mut HashMap<String, Fold>) {
         let bound = self.liveness.resume_within;
         let expired: Vec<String> = {
-            let mut cut_off = self.lock_cut_off();
+            let mut cut_off = locked(&self.cut_off);
             let expired = cut_off
                 .iter()
                 .filter(|(_, since)| since.elapsed() >= bound)
@@ -2210,7 +2134,7 @@ impl Hub {
 
     fn unresumed_at(&self) -> Option<Instant> {
         let bound = self.liveness.resume_within;
-        self.lock_cut_off()
+        locked(&self.cut_off)
             .values()
             .min()
             .map(|since| *since + bound)
@@ -2222,20 +2146,13 @@ impl Hub {
         transcript: &Held,
         folds: &mut HashMap<String, Fold>,
     ) {
-        let sink = Sink {
-            session_id,
-            transcript,
-            events: &self.events,
-            origin: Origin::default(),
-        };
+        let sink = Sink::now(session_id, transcript, &self.events);
         fail_turn(&sink, RpcError::agent_unavailable(UPSTREAM_LOST), true).await;
         folds.insert(session_id.to_string(), Fold::default());
     }
 
     fn replaying(&self, session_id: &str) -> bool {
-        self.attaching
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        locked(&self.attaching)
             .values()
             .any(|attaching| attaching == session_id)
     }
@@ -2246,11 +2163,7 @@ impl Hub {
         outcome: Result<Value, Failure>,
         folds: &mut HashMap<String, Fold>,
     ) {
-        let attaching = self
-            .attaching
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id);
+        let attaching = locked(&self.attaching).remove(&id);
         if let Some(session_id) = attaching {
             if let Ok(attached) = &outcome {
                 self.adopt_attach_reply(&session_id, attached).await;
@@ -2258,7 +2171,7 @@ impl Hub {
             self.settle_cut_off(&session_id, outcome.is_ok(), folds)
                 .await;
         }
-        let awaiting = self.lock_awaiting().remove(&id);
+        let awaiting = locked(&self.awaiting).remove(&id);
         if let (Some(awaiting), Ok(answered)) = (awaiting, &outcome) {
             match awaiting {
                 Awaiting::Created => self.adopt_created(answered).await,
@@ -2288,7 +2201,7 @@ impl Hub {
             }
         }
         let (turn, unstarted) = {
-            let mut prompts = self.lock_prompts();
+            let mut prompts = locked(&self.prompts);
             (prompts.turns.remove(&id), prompts.take_unstarted(id))
         };
         match (turn, unstarted) {
@@ -2333,13 +2246,12 @@ impl Hub {
     }
 
     fn made_in(&self, session_id: &str, cwd: &Path) {
-        self.lock_made_in()
-            .insert(session_id.to_string(), cwd.to_path_buf());
+        locked(&self.made_in).insert(session_id.to_string(), cwd.to_path_buf());
     }
 
     /// Where the session's agent runs: as this hub made it, else as hydra lists it.
     async fn agent_dir(&self, session_id: &str) -> Option<PathBuf> {
-        let made_in = self.lock_made_in().get(session_id).cloned();
+        let made_in = locked(&self.made_in).get(session_id).cloned();
         match made_in {
             Some(cwd) => Some(cwd),
             None => self.list.lock().await.cwd_of(session_id),
@@ -2796,13 +2708,10 @@ async fn pump(hub: Weak<Hub>, mut frames: Frames) {
             let Some(hub) = hub.upgrade() else { return };
             hub.forget_unanswered_rewinds(&mut folds).await;
             hub.upstream().abandon();
-            hub.lock_prompts().orphan();
+            locked(&hub.prompts).orphan();
             hub.forget_permissions().await;
-            hub.lock_awaiting().clear();
-            hub.attaching
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
+            locked(&hub.awaiting).clear();
+            locked(&hub.attaching).clear();
             hub.cut_off_turns().await;
             hub.upstream_link
                 .lost(BackendLink::Reconnecting, "connection to hydra closed");

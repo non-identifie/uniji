@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use crate::calls::{archive, close, listed, prompt};
 use serde_json::{Value, json};
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::state::SharedState;
@@ -11,12 +12,8 @@ use uniji_daemon::testing::{
 };
 use uniji_protocol::{
     RpcError, error_code,
-    prompt::{PromptRequest, PromptRequestExt},
     request::ClientRequest,
-    session::{
-        ArchiveSessionRequest, CloseSessionRequest, ListSessionsRequest, ListSessionsResponse,
-        NewSessionRequest, NewSessionResponse, ResumeSessionRequest, SessionId,
-    },
+    session::{NewSessionRequest, NewSessionResponse, ResumeSessionRequest, SessionId},
 };
 
 fn daemon(system_prompts: &SystemPromptLog) -> Arc<SharedState> {
@@ -61,40 +58,6 @@ async fn resume(
     handle_request(ClientRequest::Resume(params), state).await
 }
 
-async fn prompt(state: &Arc<SharedState>, session_id: &str) {
-    handle_request(
-        ClientRequest::Prompt(PromptRequest::text(
-            session_id.to_string(),
-            "go".to_string(),
-        )),
-        state,
-    )
-    .await
-    .expect("prompted");
-}
-
-async fn close(state: &Arc<SharedState>, session_id: &str) {
-    handle_request(
-        ClientRequest::Close(CloseSessionRequest::new(session_id.to_string())),
-        state,
-    )
-    .await
-    .expect("closes");
-}
-
-async fn listed(state: &Arc<SharedState>) -> usize {
-    let result = handle_request(
-        ClientRequest::ListSessions(ListSessionsRequest::default()),
-        state,
-    )
-    .await
-    .expect("lists");
-    serde_json::from_value::<ListSessionsResponse>(result)
-        .expect("decodes")
-        .sessions
-        .len()
-}
-
 fn refused_as(error: &RpcError, reason: &str) {
     assert_eq!(error.code, error_code::INVALID_PARAMS, "{error:?}");
     assert_eq!(error.reason(), Some(reason), "{error:?}");
@@ -111,7 +74,7 @@ async fn a_sessions_system_prompt_reaches_its_agent_at_creation_and_at_each_rebi
     resume(&state, &session, Value::Null)
         .await
         .expect("resumed");
-    prompt(&state, &session).await;
+    prompt(&state, &session, "go").await;
 
     assert_eq!(
         log.sent(),
@@ -134,12 +97,12 @@ async fn a_resume_naming_a_system_prompt_replaces_the_sessions_own() {
     resume(&state, &session, second.clone())
         .await
         .expect("resumed");
-    prompt(&state, &session).await;
+    prompt(&state, &session, "go").await;
     close(&state, &session).await;
     resume(&state, &session, Value::Null)
         .await
         .expect("resumed");
-    prompt(&state, &session).await;
+    prompt(&state, &session, "go").await;
 
     assert_eq!(
         log.sent(),
@@ -165,7 +128,7 @@ async fn a_system_prompt_the_agent_does_not_take_makes_no_session() {
 
         refused_as(&refused, "systemPromptUnsupported");
         assert!(log.sent().is_empty(), "{:?}", log.sent());
-        assert_eq!(listed(&state).await, 0);
+        assert_eq!(listed(&state).await.len(), 0);
     }
 }
 
@@ -198,7 +161,7 @@ async fn a_null_system_prompt_is_served_as_if_absent() {
     resume(&state, &session, Value::Null)
         .await
         .expect("resumed");
-    prompt(&state, &session).await;
+    prompt(&state, &session, "go").await;
 
     assert_eq!(log.sent(), [("session/new", None), ("session/load", None)]);
 }
@@ -224,18 +187,13 @@ async fn a_refused_resume_leaves_an_archived_session_archived() {
     let log = SystemPromptLog::default();
     let state = daemon(&log);
     let session = new_session(&state, Value::Null).await.expect("created");
-    handle_request(
-        ClientRequest::Archive(ArchiveSessionRequest::new(session.clone())),
-        &state,
-    )
-    .await
-    .expect("archives");
+    archive(&state, &session).await;
 
     let refused = resume(&state, &session, instructions("append", "be brief"))
         .await
         .expect_err("refused");
 
-    refused_as(&refused, "systemPromptUnsupported");
+    refused_as(&refused, "sessionArchived");
     let archived = state
         .sessions
         .lock()

@@ -9,15 +9,15 @@
 //! the agent's own stop reason, and a permission the agent will now never act on
 //! is **resolved** rather than left pending in every client's prompt.
 
+use crate::calls::{new_session, open_session, prompt, row, turn_ends, turn_handed};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::broadcast;
 use uniji_daemon::asks::AskScope;
-use uniji_daemon::ipc::handle_request;
 use uniji_daemon::permission::RequestedPermission;
 use uniji_daemon::sequence::SequencedEvent;
-use uniji_daemon::state::{SharedState, TurnControl};
+use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{
     CancelLog, Gate, PermissionLog, StubProposal, asking_stub_runner, cancellable_stub_runner,
     harness,
@@ -26,12 +26,8 @@ use uniji_protocol::entry::v2::{CancelledPermissionOutcome, RequestPermissionOut
 use uniji_protocol::{
     RpcError, error_code,
     event::Event,
-    prompt::{CancelSessionNotification, PromptRequest, PromptRequestExt, TurnState},
-    request::ClientRequest,
-    session::{
-        ListSessionsRequest, ListSessionsResponse, NewSessionRequest, NewSessionResponse,
-        OpenSessionRequest, OpenSessionResponse, SessionId, SessionInfo, SessionState,
-    },
+    prompt::{CancelSessionNotification, TurnState},
+    session::SessionState,
 };
 
 /// How long a test waits for something that should happen.
@@ -68,31 +64,6 @@ fn held_daemon_with_gate() -> (
     (state, events, cancels, gate)
 }
 
-async fn new_session(state: &Arc<SharedState>) -> SessionId {
-    let result = handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default()),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string()
-}
-
-async fn prompt(state: &Arc<SharedState>, session_id: &str) {
-    handle_request(
-        ClientRequest::Prompt(PromptRequest::text(
-            session_id.to_string(),
-            "take a while".to_string(),
-        )),
-        state,
-    )
-    .await
-    .expect("the prompt is accepted");
-}
-
 async fn cancel(state: &Arc<SharedState>, session_id: &str) -> Result<(), RpcError> {
     uniji_daemon::ipc::cancel_session(
         CancelSessionNotification::new(session_id.to_string()),
@@ -101,70 +72,14 @@ async fn cancel(state: &Arc<SharedState>, session_id: &str) -> Result<(), RpcErr
     .await
 }
 
-async fn open_session(state: &Arc<SharedState>, session_id: &str) -> OpenSessionResponse {
-    let result = handle_request(
-        ClientRequest::OpenSession(OpenSessionRequest {
-            session_id: session_id.to_string(),
-            limit: None,
-        }),
-        state,
-    )
-    .await
-    .expect("the session is in the session list");
-    serde_json::from_value(result).expect("decodes")
-}
-
-/// Reads the stream until this session's turn ends, and reports how.
-async fn turn_ends(events: &mut broadcast::Receiver<SequencedEvent>, session_id: &str) -> String {
-    tokio::time::timeout(SOON, async {
-        loop {
-            if let Ok(SequencedEvent {
-                event: Event::StateUpdate(params),
-                ..
-            }) = events.recv().await
-                && params.session_id == session_id
-                && let Some(stop_reason) = params.stop_reason
-            {
-                return stop_reason;
-            }
-        }
-    })
-    .await
-    .expect("a cancelled turn must still end")
-}
-
-/// Waits until the session is actually running a turn.
-///
-/// `prompt` acknowledges the *send*, not the start: the turn is driven by a task
-/// the acknowledgement does not wait for, so cancelling straight after it would
-/// race the flag rather than test it.
-async fn turn_running(state: &Arc<SharedState>, session_id: &str) {
-    tokio::time::timeout(SOON, async {
-        loop {
-            {
-                let sessions = state.sessions.lock().await;
-                let entry = sessions
-                    .get(session_id)
-                    .expect("the session is in the session list");
-                if entry.turn.as_ref().is_some_and(TurnControl::is_handed) {
-                    return;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the prompt must start a turn");
-}
-
 /// The shape the whole verb exists for: the agent is told, and the turn ends
 /// through the frame every other turn ends through.
 #[tokio::test]
 async fn a_cancelled_turn_ends_through_state_update_with_the_agents_stop_reason() {
     let (state, mut events, cancels) = held_daemon();
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
-    turn_running(&state, &session_id).await;
+    prompt(&state, &session_id, "take a while").await;
+    turn_handed(&state, &session_id).await;
 
     cancel(&state, &session_id)
         .await
@@ -198,7 +113,7 @@ async fn a_cancelled_turn_ends_through_state_update_with_the_agents_stop_reason(
 async fn a_prompt_can_be_cancelled_the_moment_it_is_accepted() {
     let (state, mut events, cancels) = held_daemon();
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "take a while").await;
 
     cancel(&state, &session_id)
         .await
@@ -220,7 +135,7 @@ async fn a_session_reports_idle_again_after_each_turn() {
     let session_id = new_session(&state).await;
 
     for _ in 0..2 {
-        prompt(&state, &session_id).await;
+        prompt(&state, &session_id, "take a while").await;
         cancel(&state, &session_id)
             .await
             .expect("it is outstanding");
@@ -284,7 +199,7 @@ async fn a_blocked_turn_reads_running_requires_action_running_idle() {
         asking_stub_runner("acp", asked, StubProposal::default()),
     )]);
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "take a while").await;
 
     assert_eq!(
         states_through_idle(&state, &mut events, &session_id).await,
@@ -308,8 +223,8 @@ async fn a_cancelled_turn_clears_the_last_error() {
         .get_mut(&session_id)
         .expect("listed")
         .last_error = Some("out of quota".to_string());
-    prompt(&state, &session_id).await;
-    turn_running(&state, &session_id).await;
+    prompt(&state, &session_id, "take a while").await;
+    turn_handed(&state, &session_id).await;
     cancel(&state, &session_id).await.expect("it is running");
     assert_eq!(turn_ends(&mut events, &session_id).await, "cancelled");
 
@@ -331,8 +246,8 @@ async fn a_cancelled_turn_clears_the_last_error() {
 async fn a_cancelled_turn_reads_idle_with_the_agents_cancelled() {
     let (state, mut events, _cancels) = held_daemon();
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
-    turn_running(&state, &session_id).await;
+    prompt(&state, &session_id, "take a while").await;
+    turn_handed(&state, &session_id).await;
     cancel(&state, &session_id)
         .await
         .expect("a running turn can be cancelled");
@@ -380,8 +295,8 @@ async fn cancelling_an_unknown_session_is_refused() {
 async fn a_turn_that_has_ended_can_no_longer_be_cancelled() {
     let (state, mut events, _cancels) = held_daemon();
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
-    turn_running(&state, &session_id).await;
+    prompt(&state, &session_id, "take a while").await;
+    turn_handed(&state, &session_id).await;
     cancel(&state, &session_id).await.expect("it is running");
     turn_ends(&mut events, &session_id).await;
 
@@ -402,7 +317,7 @@ async fn a_pending_permission_is_resolved_when_its_turn_is_cancelled() {
         asking_stub_runner("acp", asked.clone(), StubProposal::default()),
     )]);
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "take a while").await;
 
     // The turn is blocked on the request, which is the state being cancelled.
     let permission_id = tokio::time::timeout(SOON, async {
@@ -469,8 +384,8 @@ async fn a_pending_permission_is_resolved_when_its_turn_is_cancelled() {
 async fn a_permission_outliving_its_turn_is_resolved_when_the_turn_ends() {
     let (state, mut events, _cancels, gate) = held_daemon_with_gate();
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
-    turn_running(&state, &session_id).await;
+    prompt(&state, &session_id, "take a while").await;
+    turn_handed(&state, &session_id).await;
 
     // Registered behind the daemon's back: the state a request arriving after a sweep leaves,
     // without having to win a race to produce it.
@@ -540,21 +455,6 @@ fn background_permission(
     )
 }
 
-async fn listed(state: &Arc<SharedState>, session_id: &str) -> SessionInfo {
-    let result = handle_request(
-        ClientRequest::ListSessions(ListSessionsRequest::default()),
-        state,
-    )
-    .await
-    .expect("lists");
-    serde_json::from_value::<ListSessionsResponse>(result)
-        .expect("decodes")
-        .sessions
-        .into_iter()
-        .find(|session| session.id == session_id)
-        .expect("listed")
-}
-
 /// docs/protocol/session-state.md § State, rule 3
 #[tokio::test]
 async fn a_background_ask_leaves_the_session_idle_and_reads_needs_user() {
@@ -562,7 +462,7 @@ async fn a_background_ask_leaves_the_session_idle_and_reads_needs_user() {
     let session_id = new_session(&state).await;
     let (_params, _answer) = background_permission(&state, &session_id);
 
-    let row = listed(&state, &session_id).await;
+    let row = row(&state, &session_id).await;
     assert_eq!(row.uniji.state, Some(SessionState::Idle));
     assert_eq!(
         row.uniji.needs_user.as_deref(),
@@ -581,11 +481,11 @@ async fn a_background_ask_does_not_make_a_running_turn_require_action() {
     let (state, _events, _cancels) = held_daemon();
     let session_id = new_session(&state).await;
     let (_params, _answer) = background_permission(&state, &session_id);
-    prompt(&state, &session_id).await;
-    turn_running(&state, &session_id).await;
+    prompt(&state, &session_id, "take a while").await;
+    turn_handed(&state, &session_id).await;
 
     assert_eq!(
-        listed(&state, &session_id).await.uniji.state,
+        row(&state, &session_id).await.uniji.state,
         Some(SessionState::Running)
     );
 }
@@ -596,8 +496,8 @@ async fn a_cancel_leaves_background_works_asks_pending() {
     let (state, mut events, _cancels) = held_daemon();
     let session_id = new_session(&state).await;
     let (background, _background_answer) = background_permission(&state, &session_id);
-    prompt(&state, &session_id).await;
-    turn_running(&state, &session_id).await;
+    prompt(&state, &session_id, "take a while").await;
+    turn_handed(&state, &session_id).await;
     let (_turns, _turn_answer) = state.asks.permissions.register(
         None,
         session_id.clone(),
@@ -642,8 +542,8 @@ async fn opening_a_session_reports_whether_a_turn_is_running() {
         "nothing has been prompted yet"
     );
 
-    prompt(&state, &session_id).await;
-    turn_running(&state, &session_id).await;
+    prompt(&state, &session_id, "take a while").await;
+    turn_handed(&state, &session_id).await;
     assert_eq!(
         open_session(&state, &session_id).await.state,
         SessionState::Running,

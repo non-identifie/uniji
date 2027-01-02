@@ -8,28 +8,32 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use uniji_server::sync::locked;
 
 use crate::lifecycle::Lifecycle;
-use uniji_protocol::entry::{TranscriptEntry, v2};
+use uniji_protocol::entry::v2;
 use uniji_protocol::{
     RpcError,
     event::Event,
     prompt::{ContentBlock, IdempotencyKey, PromptCapabilities},
     sequence::{Seq, Topic},
     session::{PendingArchive, SessionId, SessionMark, SessionUsage},
-    session_options::{InitialSessionConfigOption, SessionConfigOption},
+    session_options::SessionConfigOption,
 };
 
 use crate::adapter::AdapterRegistry;
 use crate::asks::{AskScope, Asks};
-use crate::channel::{CallQueue, CancelHandle, ConfigHandle, SteerHandle};
+use crate::channel::{CallQueue, CancelHandle, ConfigHandle, SteerHandle, TitleHandle};
 use crate::config::SessionConfig;
 use crate::extension::ConnectionId;
 use crate::sequence::{SequencedEvent, Sequences};
 use crate::session_file::Transcript;
 
+mod marks;
+mod requests;
 mod titles;
 
+pub use requests::{OpenAsk, OpenOrigin, ResumeTarget, RewoundTarget};
 pub use titles::{LabelOrigin, TitleRequests};
 
 /// The stream every connection reads: each event numbered in send order, so
@@ -57,9 +61,7 @@ impl NumberedStream {
     }
 
     fn locked(&self) -> std::sync::MutexGuard<'_, u64> {
-        self.number
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        locked(&self.number)
     }
 
     /// A receiver of every event sent from now on.
@@ -101,6 +103,7 @@ pub(crate) const RESTORED_GENERATION: u64 = 0;
 
 /// One session in the list: what it is called, where it runs, the agent behind
 /// it when one is bound, and its transcript.
+#[derive(Default)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct SessionEntry {
     /// What the session list shows for it.
@@ -205,6 +208,9 @@ pub struct SessionEntry {
     /// presence is what [`uniji_protocol::session::SessionInfoCapabilities::steer`] reports, and
     /// there is no separate flag to drift from it.
     pub steer_handle: Option<SteerHandle>,
+    /// How the agent is told the session's title. `None` for an unbound session, and for one
+    /// whose adapter does not advertise `sessionCapabilities.title`.
+    pub title_handle: Option<TitleHandle>,
     /// `None` exactly when `steer_handle` would be for an unbound session.
     pub prompt_capabilities: Option<PromptCapabilities>,
     /// Whether the bound adapter forks verbatim (`crate::fork::reads_cut_point`).
@@ -248,6 +254,8 @@ pub struct SessionEntry {
     pub pending_archive: Option<PendingArchive>,
     /// Counts the arms, so an archive scheduled for one never settles a later one.
     pub archive_arm: u64,
+    /// How the archive was asked for. A restart forgets it.
+    pub archive_terms: crate::archive_tool::ArchiveTerms,
     /// The word the parent asked for of how the first prompt's turn ends. Persisted as a
     /// `finish_notice` record, until the parent has it.
     pub finish_notice: Option<crate::finish_notice::FinishNotice>,
@@ -265,6 +273,8 @@ pub struct SessionEntry {
     pub parent: Option<SessionId>,
     /// The session this one came from. Kept in the session's header.
     pub origin: Option<uniji_protocol::session::SessionOrigin>,
+    /// A person ended this side chat's tie to its parent. Persisted as a `detached` record.
+    pub detached: bool,
     /// `SessionHeader::inherits_through`
     pub inherits_through: Option<String>,
     /// `SessionHeader::unfinished_turn`
@@ -395,6 +405,10 @@ impl TurnControl {
     }
 
     /// Hands an accepted steer to the task driving the turns, unless it is gone.
+    pub(crate) fn takes_steers(&self) -> bool {
+        !self.steers.is_closed()
+    }
+
     pub(crate) fn steer(&self, steer: HandedPrompt) -> bool {
         self.steers.send(steer).is_ok()
     }
@@ -517,10 +531,7 @@ impl TurnControl {
     /// Answers the earliest prompt not yet inserted `-32800` and lowers the count, if there is
     /// one. Called with the phase held.
     fn withdraw_next(&self) -> bool {
-        let withdrawn = self
-            .queued
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        let withdrawn = locked(&self.queued)
             .iter()
             .filter_map(std::sync::Weak::upgrade)
             .map(|slot| withdraw(&slot))
@@ -611,12 +622,7 @@ impl TurnControl {
     /// Answers every prompt still waiting on its hand-over `-32800`, counting
     /// them. For an adapter's exit, after [`Self::abandoned`] zeroed the count.
     pub(crate) fn withdraw_queued(&self) -> usize {
-        let slots = std::mem::take(
-            &mut *self
-                .queued
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        let slots = std::mem::take(&mut *locked(&self.queued));
         slots
             .iter()
             .filter_map(std::sync::Weak::upgrade)
@@ -625,10 +631,7 @@ impl TurnControl {
     }
 
     fn track_queued(&self, slot: &Arc<ReplySlot>) {
-        let mut queued = self
-            .queued
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut queued = locked(&self.queued);
         queued.retain(|held| held.strong_count() > 0);
         queued.push(Arc::downgrade(slot));
     }
@@ -727,9 +730,7 @@ impl TurnControl {
     }
 
     fn upkeep(&self) -> std::sync::MutexGuard<'_, Option<String>> {
-        self.upkeep
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        locked(&self.upkeep)
     }
 
     /// Whether a cancel was sent to the agent for the running turn.
@@ -777,9 +778,7 @@ impl TurnControl {
     }
 
     fn phase(&self) -> std::sync::MutexGuard<'_, TurnPhase> {
-        self.phase
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        locked(&self.phase)
     }
 
     /// See [`CancelHandle::stop_async_task`].
@@ -861,11 +860,6 @@ impl QueuedReply {
     }
 }
 
-fn locked(slot: &ReplySlot) -> std::sync::MutexGuard<'_, Reply> {
-    slot.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 fn take_reply(slot: &ReplySlot) -> Option<PromptAnswer> {
     let mut slot = locked(slot);
     match std::mem::replace(&mut *slot, Reply::Taken) {
@@ -928,8 +922,7 @@ pub struct HandedPrompt {
     pub(crate) sender: Option<uniji_server::sender::Sender>,
     /// `crate::message_hops`
     pub(crate) hops: u32,
-    /// The `_meta` keys an extension marks the recorded message with, beside `sh.uniji/message`.
-    pub(crate) extension_meta: serde_json::Map<String, serde_json::Value>,
+    pub(crate) recording: crate::recording::Recording,
     pub(crate) reply: QueuedReply,
     /// How to ask the agent whether its running turn takes the message.
     pub(crate) steer: Option<SteerHandle>,
@@ -976,8 +969,22 @@ impl SessionEntry {
         self.pending_archive = None;
         self.config_handle = None;
         self.steer_handle = None;
+        self.title_handle = None;
         self.prompt_capabilities = None;
         self.prompt_tx.take().is_some()
+    }
+
+    /// Sends the agent a title a person gave or the session generated; any other is the agent's
+    /// own, or stands in for one.
+    pub(crate) fn tell_agent_title(&self) {
+        if let Some(handle) = &self.title_handle
+            && matches!(
+                self.label_origin,
+                LabelOrigin::Renamed | LabelOrigin::Generated
+            )
+        {
+            handle.send(&self.label);
+        }
     }
 
     /// The channel driving this session's turns, if it is bound to a live ACP
@@ -1148,6 +1155,8 @@ pub struct SharedState {
     /// no hooks, and are not in the session list. Never cleared, since a deleted side chat's
     /// cancelled turn still ends after its delete.
     pub side_chats: std::sync::Mutex<std::collections::HashSet<SessionId>>,
+    /// The sessions started without a tool, which a second bind would hand every one.
+    pub toolless: std::sync::Mutex<std::collections::HashSet<SessionId>>,
     /// Carries a [`SequencedEvent`] rather than a bare [`Event`]: a sequence
     /// number is minted where the record is written, and a connection reading
     /// off this channel has no way to recover it after the fact.
@@ -1429,6 +1438,7 @@ impl SharedState {
             sessions: Mutex::new(sessions),
             deleted: std::sync::Mutex::default(),
             side_chats: std::sync::Mutex::default(),
+            toolless: std::sync::Mutex::default(),
             events_tx,
             numbered: NumberedStream::default(),
             lists_answered: ListsAnswered::default(),
@@ -1471,35 +1481,12 @@ impl SharedState {
         })
     }
 
-    pub(crate) fn mark_deleted(&self, session_id: &str) {
-        self.deleted
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(session_id.to_string());
-    }
-
     /// Whether a record for `session_id` may be written.
     #[must_use]
     pub(crate) fn records(&self, session_id: &str) -> bool {
         self.persistence != Persistence::Off
             && !self.is_deleted(session_id)
             && !self.is_side_chat(session_id)
-    }
-
-    pub(crate) fn mark_side_chat(&self, session_id: &str) {
-        self.side_chats
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(session_id.to_string());
-    }
-
-    /// Whether `session_id` is the session of a hook's side chat.
-    #[must_use]
-    pub(crate) fn is_side_chat(&self, session_id: &str) -> bool {
-        self.side_chats
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(session_id)
     }
 
     fn concerns_side_chat(&self, event: &Event) -> bool {
@@ -1512,14 +1499,6 @@ impl SharedState {
         }
     }
 
-    #[must_use]
-    pub(crate) fn is_deleted(&self, session_id: &str) -> bool {
-        self.deleted
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(session_id)
-    }
-
     /// The options a set-up's result carries. Read under the session-list lock, under which
     /// every option change is published, so the number noted is exactly the last one they reflect.
     pub(crate) fn answered_options(
@@ -1527,19 +1506,13 @@ impl SharedState {
         session_id: &str,
         entry: &SessionEntry,
     ) -> Vec<uniji_protocol::session_options::SessionConfigOption> {
-        self.answered_config
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(session_id.to_owned(), self.numbered.last());
+        locked(&self.answered_config).insert(session_id.to_owned(), self.numbered.last());
         entry.config.presented()
     }
 
     /// Takes the number [`SharedState::answered_options`] noted for `session_id`.
     pub(crate) fn take_answered_config(&self, session_id: &str) -> Option<u64> {
-        self.answered_config
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(session_id)
+        locked(&self.answered_config).remove(session_id)
     }
 
     /// Broadcasts an event that is not backed by a persisted record.
@@ -1557,10 +1530,7 @@ impl SharedState {
         }
         // Held across the numbering and both sends: a session's state follows the
         // event it was read from, and `sessions` numbers go out in the order taken.
-        let mut follower = self
-            .state_follower
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut follower = locked(&self.state_follower);
         let state = follower.follow(&event);
         let via = self.subagent_root(&event);
         let sequenced = match event.topic() {
@@ -1587,19 +1557,13 @@ impl SharedState {
     /// [`Self::publish`] numbers and sends under, so no number read here is
     /// still waiting to be sent.
     pub(crate) fn session_list_seq(&self) -> Seq {
-        let _numbering = self
-            .state_follower
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _numbering = locked(&self.state_follower);
         self.sequences.session_list()
     }
 
     /// [`Self::session_list_seq`] for the `auth` topic.
     pub(crate) fn auth_seq(&self) -> Seq {
-        let _numbering = self
-            .state_follower
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _numbering = locked(&self.state_follower);
         self.sequences.auth()
     }
 
@@ -1680,6 +1644,14 @@ impl SharedState {
         self.withdraw_asks(session_id, None);
     }
 
+    /// Closes the questions a message a person typed answers
+    /// (docs/protocol/elicitation.md § A question the turn does not wait for), and answers
+    /// whether there was any, which changes the session's row.
+    pub(crate) fn close_asks_for_message(&self, session_id: &str) -> bool {
+        self.asks
+            .close_for_message(session_id, |event| self.publish(event))
+    }
+
     fn withdraw_asks(&self, session_id: &str, only: Option<AskScope>) {
         self.asks
             .withdraw_session(session_id, only, |event| self.publish(event));
@@ -1738,6 +1710,10 @@ pub enum InheritedTurn {
 // so a new one must fail its build.
 #[allow(clippy::exhaustive_enums)]
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one command per session opened or bound, moved once into its task"
+)]
 pub enum DaemonCommand {
     /// `_sh.uniji/resume` to an adapter host this daemon re-attached to, once its
     /// held sessions are bound.
@@ -1767,36 +1743,10 @@ pub enum DaemonCommand {
         /// The agent's id for the session.
         acp_session_id: String,
     },
-    /// ACP `session/new`, minting a session in the list.
-    NewSession {
-        /// Where to run the session, already validated by the caller. `None`
-        /// means the daemon's own directory — what every session got before a
-        /// client could say otherwise.
-        cwd: Option<PathBuf>,
-        /// Made for this session; `cwd` is its path.
-        worktree: Option<crate::worktree::ManagedWorktree>,
-        /// `NewSessionRequest::notify`, with its default applied.
-        notify: bool,
-        /// `NewSessionRequest::scripted`, with its default applied.
-        scripted: bool,
-        /// `NewSessionRequest::unattended`, with its default applied.
-        unattended: bool,
-        /// A hook's side chat: the session is hidden from the list, the bus and the hooks.
-        side_chat: bool,
-        /// Where the session comes from, as its hooks are told: a fork with nothing before
-        /// its cut is opened as a new one.
-        source: uniji_config::StartSource,
-        /// The session this one comes from.
-        from: Option<crate::fork::Ancestry>,
-        /// Set as a person sets it, before the session is first published.
-        title: Option<String>,
-        /// `NewSessionRequest::config`, sent as `config_options` to an adapter
-        /// that advertises `session/options`.
-        config: Vec<InitialSessionConfigOption>,
-        /// Refused unless the adapter takes it.
-        system_prompt: Option<Box<uniji_protocol::session::SystemPrompt>>,
-        /// Refused unless the adapter takes it.
-        setup: crate::client_setup::ClientSetup,
+    /// ACP `session/new` or `session/fork`, minting a session in the list.
+    OpenSession {
+        /// The session asked for.
+        ask: OpenAsk,
         /// Answered with the new session.
         reply: oneshot::Sender<Result<crate::hooks::Opened, RpcError>>,
     },
@@ -1823,46 +1773,11 @@ pub enum DaemonCommand {
             bool,
         )>,
     },
-    /// ACP `session/fork` of `acp_session_id`, cut after the agent message
-    /// `cut` names, the new session starting from `seed`.
-    ForkSession {
-        /// The session forked, and how.
-        from: crate::fork::Ancestry,
-        /// The agent's id for the session forked.
-        acp_session_id: String,
-        /// Where the fork runs.
-        cwd: PathBuf,
-        /// The id of the agent message the fork is cut after.
-        cut: String,
-        /// The entries the fork's transcript starts with.
-        seed: Vec<TranscriptEntry>,
-        /// Set as a person sets it, before the fork is first published.
-        title: Option<String>,
-        /// Refused unless the adapter takes it.
-        system_prompt: Option<Box<uniji_protocol::session::SystemPrompt>>,
-        /// Refused unless the adapter takes it.
-        setup: crate::client_setup::ClientSetup,
-        /// A hook's side chat: the fork is hidden from the list, the bus and the hooks.
-        side_chat: bool,
-        /// Answered with the fork.
-        reply: oneshot::Sender<Result<crate::hooks::Opened, RpcError>>,
-    },
-    /// Rebind `session_id` to a fork of `acp_session_id` cut at `cut`,
-    /// or to a fresh ACP session when `cut` is `None`,
-    /// dropping its transcript from entry `from` on.
+    /// Rebind a rewound session to a fork of its agent's session cut at the rewind point,
+    /// or to a fresh ACP session when there is no cut, dropping the transcript past it.
     RebindRewound {
-        /// The session rewound.
-        session_id: SessionId,
-        /// The agent's id for the session rewound.
-        acp_session_id: String,
-        /// Where the session runs.
-        cwd: PathBuf,
-        /// Where the fork is cut.
-        cut: Option<crate::fork::AgentCut>,
-        /// The first entry dropped.
-        from: uniji_protocol::entry::EntryId,
-        /// For a `both` rewind, restored once the fork is open.
-        files: Option<crate::checkpoint::Restore>,
+        /// What is rebound, and where it is cut.
+        target: RewoundTarget,
         /// Answered once the session is rebound.
         reply: oneshot::Sender<Result<(), RpcError>>,
     },
@@ -1875,29 +1790,13 @@ pub enum DaemonCommand {
     ///
     /// The ACP session behind it is the agent's own, resumed with
     /// `session/load` or else `session/resume`, whenever the adapter advertises
-    /// either and `acp_session_id` is known. Otherwise — and if the rebind fails —
+    /// either and the agent's id for the session is known. Otherwise — and if the rebind fails —
     /// a fresh ACP session is started, which is what the daemon did unconditionally
     /// before: the transcript reads continuous while the agent starts from
     /// empty context.
     ResumeSession {
-        /// The session to bind.
-        session_id: SessionId,
-        /// The agent's id for this session, if it was persisted. Carried on the
-        /// command rather than looked up on the adapter side, which holds no
-        /// session list of its own.
-        acp_session_id: Option<String>,
-        /// The directory the session was created in, for the same reason.
-        cwd: Option<PathBuf>,
-        /// The worktree the daemon made for the session.
-        worktree: Option<crate::worktree::ManagedWorktree>,
-        /// The session's entries.
-        transcript: Arc<Transcript>,
-        /// A turn the previous daemon left running, which the bind takes over.
-        inherited_turn: Option<InheritedTurn>,
-        /// Refused unless the adapter takes it.
-        system_prompt: Option<Box<uniji_protocol::session::SystemPrompt>>,
-        /// Refused unless the adapter takes it.
-        setup: crate::client_setup::ClientSetup,
+        /// The session to bind, and what is persisted about it.
+        target: ResumeTarget,
         /// Answered with the channel that drives the session's turns.
         reply: oneshot::Sender<Result<PromptTx, RpcError>>,
     },

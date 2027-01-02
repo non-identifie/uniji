@@ -340,8 +340,8 @@ fn held_entry_problem(entry: &Entry) -> Option<String> {
 /// The members of `sh.uniji/message` each kind carries.
 fn marks_of(tag: &str) -> &'static [&'static str] {
     match tag {
-        "user_message" => &["delivery"],
-        "agent_message" => &["links", "sessionLinks"],
+        "user_message" => &["delivery", "externalLinks"],
+        "agent_message" => &["links", "sessionLinks", "externalLinks"],
         "agent_thought" => &["progressUpdate"],
         _ => &[],
     }
@@ -373,7 +373,7 @@ fn mark_problems(entry: &Entry) -> Vec<String> {
         .flatten()
         .filter_map(|block| block["text"].as_str())
         .collect();
-    let links = ["links", "sessionLinks"]
+    let links = ["links", "sessionLinks", "externalLinks"]
         .into_iter()
         .flat_map(|mark| marks[mark].as_array().into_iter().flatten());
     problems.extend(
@@ -450,6 +450,8 @@ fn each_mark_is_shown_on_the_kind_that_carries_it() {
         ("user-message", "delivery"),
         ("agent-message", "links"),
         ("agent-message", "sessionLinks"),
+        ("agent-message", "externalLinks"),
+        ("user-message", "externalLinks"),
         ("agent-thought", "progressUpdate"),
     ] {
         let entry = new_entry(name);
@@ -484,6 +486,12 @@ fn each_state_the_transcript_page_forbids_is_reported() {
         ("user-message", "links", json!([])),
         ("agent-thought", "sessionLinks", json!([])),
         ("user-message", "sessionLinks", json!([])),
+        ("agent-thought", "externalLinks", json!([])),
+        (
+            "user-message",
+            "externalLinks",
+            json!([{"start": 0, "end": 9999, "url": "https://example.com"}]),
+        ),
         (
             "agent-message",
             "sessionLinks",

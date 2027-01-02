@@ -6,30 +6,18 @@ use uniji_protocol::{
     event::Event,
     prompt::{CancelSessionNotification, ContentBlock, PromptRequest, PromptRequestExt},
     request::ClientRequest,
-    session::{DeleteSessionRequest, NewSessionRequest},
+    session::DeleteSessionRequest,
 };
 
 use crate::sequence::SequencedEvent;
 use crate::state::SharedState;
+use crate::testing::requests::{opened, started};
 use crate::testing::{
     CancelLog, Gate, PromptLog, SteerAnswer, SteerLog, cancellable_stub_runner, harness,
     prompt_stub_runner, steering_stub_runner,
 };
 
 const SOON: Duration = Duration::from_secs(5);
-
-async fn new_session(state: &Arc<SharedState>) -> String {
-    let created = crate::ipc::handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default()),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    serde_json::from_value::<uniji_protocol::session::NewSessionResponse>(created)
-        .expect("decodes")
-        .session_id
-        .to_string()
-}
 
 fn prompt(state: &Arc<SharedState>, session_id: &str, text: &str) {
     let request = ClientRequest::Prompt(PromptRequest::text(session_id, text));
@@ -103,7 +91,7 @@ async fn a_cancel_before_the_hand_off_withdraws_the_prompt_and_records_nothing()
         "claude".to_string(),
         cancellable_stub_runner("acp", Some(Gate::closed()), cancels.clone()),
     )]);
-    let session_id = new_session(&state).await;
+    let session_id = started(&state, None).await;
     let held = state.stalls.hand_off.arm(&session_id);
 
     if let Some(entry) = state.sessions.lock().await.get_mut(&session_id) {
@@ -139,7 +127,7 @@ async fn a_withdrawn_prompt_leaves_the_text_of_the_start_to_the_next() {
     let prompts = PromptLog::new();
     let runner = prompt_stub_runner("acp", None, prompts.clone());
     let (state, _events) = harness(vec![("claude".to_string(), runner)]);
-    let session_id = new_session(&state).await;
+    let session_id = started(&state, None).await;
     let hooks = &state.hooks;
     hooks
         .hold_from_start(&state, &session_id, "rules".into())
@@ -170,7 +158,7 @@ async fn the_text_of_a_start_titles_no_session() {
     let prompts = PromptLog::new();
     let runner = prompt_stub_runner("acp", None, prompts.clone());
     let (state, _events) = harness(vec![("claude".to_string(), runner)]);
-    let session_id = new_session(&state).await;
+    let session_id = started(&state, None).await;
     let hooks = &state.hooks;
     hooks
         .hold_from_start(&state, &session_id, "rules".into())
@@ -202,7 +190,7 @@ async fn the_text_of_a_start_titles_no_session() {
 async fn a_deleted_session_leaves_no_text_of_its_start() {
     let runner = prompt_stub_runner("acp", None, PromptLog::new());
     let (state, _events) = harness(vec![("claude".to_string(), runner)]);
-    let session_id = new_session(&state).await;
+    let session_id = started(&state, None).await;
     let told_of = || {
         let mut told = Vec::new();
         state.hooks.tell_of_start(&session_id, &mut told);
@@ -229,7 +217,7 @@ async fn a_cancel_as_a_turn_is_ending_leaves_the_queued_prompt_alone() {
         "claude".to_string(),
         cancellable_stub_runner("acp", Some(Gate::closed()), CancelLog::new()),
     )]);
-    let session_id = new_session(&state).await;
+    let session_id = started(&state, None).await;
     let turn = turn_of(&state, &session_id).await;
     let (first, _answered) = crate::state::QueuedReply::new();
     turn.accepted_prompt(&first);
@@ -261,7 +249,7 @@ async fn a_cancel_once_an_unprompted_turn_is_ending_is_not_sent() {
         "claude".to_string(),
         cancellable_stub_runner("acp", Some(Gate::closed()), cancels.clone()),
     )]);
-    let session_id = new_session(&state).await;
+    let session_id = started(&state, None).await;
     let turn = turn_of(&state, &session_id).await;
     turn.agent_started_alone();
     turn.cancel().expect("sent");
@@ -291,17 +279,8 @@ async fn entries(state: &Arc<SharedState>, session_id: &str) -> usize {
 }
 
 async fn user_messages(state: &Arc<SharedState>, session_id: &str) -> usize {
-    let opened = crate::ipc::handle_request(
-        ClientRequest::OpenSession(uniji_protocol::session::OpenSessionRequest {
-            session_id: session_id.to_string(),
-            limit: None,
-        }),
-        state,
-    )
-    .await
-    .expect("the session is listed");
-    serde_json::from_value::<uniji_protocol::session::OpenSessionResponse>(opened)
-        .expect("decodes")
+    opened(state, session_id)
+        .await
         .transcript
         .iter()
         .filter(|entry| matches!(crate::testing::said(entry), Some(("user_message", _))))
@@ -314,7 +293,7 @@ async fn a_prompt_is_recorded_and_answered_only_once_its_turn_takes_it() {
         "claude".to_string(),
         cancellable_stub_runner("acp", Some(Gate::closed()), CancelLog::new()),
     )]);
-    let session_id = new_session(&state).await;
+    let session_id = started(&state, None).await;
     let held = state.stalls.hand_off.arm(&session_id);
 
     let request = ClientRequest::Prompt(PromptRequest::text(session_id.clone(), "hi"));
@@ -341,7 +320,7 @@ async fn a_steer_sent_before_the_hand_off_joins_the_turn_it_was_sent_behind() {
         "claude".to_string(),
         steering_stub_runner("acp", Some(Gate::closed()), steers, PromptLog::new()),
     )]);
-    let session_id = new_session(&state).await;
+    let session_id = started(&state, None).await;
     let held = state.stalls.hand_off.arm(&session_id);
     let first = prompting(&state, &session_id, "first");
     held.reached().await;
@@ -390,7 +369,7 @@ async fn a_steer_waiting_on_a_turn_cancelled_before_its_hand_off_still_passes_th
         "claude".to_string(),
         steering_stub_runner("acp", Some(Gate::closed()), steers, PromptLog::new()),
     )]);
-    let session_id = new_session(&state).await;
+    let session_id = started(&state, None).await;
     prompting(&state, &session_id, "first")
         .await
         .expect("joins")
@@ -443,7 +422,7 @@ async fn a_cancel_that_lands_after_its_turn_ended_leaves_the_next_prompt_alone()
         "claude".to_string(),
         cancellable_stub_runner("acp", Some(gate), CancelLog::new()),
     )]);
-    let session_id = new_session(&state).await;
+    let session_id = started(&state, None).await;
     prompt(&state, &session_id, "first");
     assert_eq!(turn_ends(&mut events).await, "end_turn");
 
@@ -466,7 +445,7 @@ async fn an_adapter_exit_between_turns_answers_every_queued_prompt_request_cance
         "claude".to_string(),
         cancellable_stub_runner("acp", Some(Gate::closed()), CancelLog::new()),
     )]);
-    let session_id = new_session(&state).await;
+    let session_id = started(&state, None).await;
     let held = state.stalls.hand_off.arm(&session_id);
     let first = {
         let request = ClientRequest::Prompt(PromptRequest::text(session_id.clone(), "a"));
@@ -512,7 +491,7 @@ async fn a_cancel_just_before_the_send_never_reaches_the_agent() {
         "claude".to_string(),
         cancellable_stub_runner("acp", Some(Gate::closed()), cancels.clone()),
     )]);
-    let session_id = new_session(&state).await;
+    let session_id = started(&state, None).await;
     let held = state.stalls.send.arm(&session_id);
 
     prompt(&state, &session_id, "never sent");
@@ -530,7 +509,7 @@ async fn leaving_waits_for_an_acknowledged_prompt_to_reach_the_host() {
         "claude".to_string(),
         cancellable_stub_runner("acp", Some(Gate::closed()), CancelLog::new()),
     )]);
-    let session_id = new_session(&state).await;
+    let session_id = started(&state, None).await;
     let held = state.stalls.send.arm(&session_id);
     prompt(&state, &session_id, "acknowledged, not yet sent");
     held.reached().await;
@@ -559,7 +538,7 @@ async fn a_prompt_picked_up_once_leaving_began_is_refused_unrecorded() {
         "claude".to_string(),
         cancellable_stub_runner("acp", Some(Gate::closed()), CancelLog::new()),
     )]);
-    let session_id = new_session(&state).await;
+    let session_id = started(&state, None).await;
     let held = state.stalls.hand_off.arm(&session_id);
     let answer = tokio::spawn({
         let state = Arc::clone(&state);
@@ -585,7 +564,7 @@ async fn an_adapter_exit_after_a_prompt_is_recorded_still_ends_its_turn() {
         "claude".to_string(),
         cancellable_stub_runner("acp", Some(Gate::closed()), CancelLog::new()),
     )]);
-    let session_id = new_session(&state).await;
+    let session_id = started(&state, None).await;
     let held = state.stalls.send.arm(&session_id);
     prompt(&state, &session_id, "recorded, never sent");
     held.reached().await;
@@ -609,7 +588,7 @@ async fn a_cancel_before_the_hand_off_leaves_the_queued_prompt_to_run() {
         "claude".to_string(),
         cancellable_stub_runner("acp", Some(Gate::closed()), cancels.clone()),
     )]);
-    let session_id = new_session(&state).await;
+    let session_id = started(&state, None).await;
     let held = state.stalls.hand_off.arm(&session_id);
 
     let first = prompting(&state, &session_id, "never sent");

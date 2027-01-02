@@ -15,10 +15,11 @@ use uniji_protocol::{
 };
 
 use super::bind::bind_session;
-use super::close::reopen;
+use super::close::reopen_unless;
 use super::create::validated_cwd;
 use super::dispatch::encode_result;
-use crate::adapter::adapter_sender;
+use super::prompt::Revive;
+use crate::adapter::{adapter_sender, ask};
 use crate::config;
 use crate::preview::PreviewKey;
 use crate::session_file::record_config;
@@ -69,16 +70,11 @@ pub(crate) async fn session_options(
         .map(|(adapter, record)| record.answer(&adapter, cwd.as_deref()))
         .unwrap_or_default();
     if !params.additional_directories.is_empty() {
-        let (reply, replied) = tokio::sync::oneshot::channel();
-        cmd_tx
-            .send(DaemonCommand::BindOffer {
-                acp_session_id: None,
-                reply,
-            })
-            .map_err(|_| RpcError::unreachable("adapter connection is not running"))?;
-        let (_, offered, _) = replied
-            .await
-            .map_err(|_| RpcError::unreachable("adapter connection dropped the reply"))?;
+        let (_, offered, _) = ask(&cmd_tx, "adapter", |reply| DaemonCommand::BindOffer {
+            acp_session_id: None,
+            reply,
+        })
+        .await?;
         uniji_protocol::session::check_additional_directories(
             &params.additional_directories,
             offered,
@@ -190,7 +186,7 @@ pub(crate) async fn take_starting_values(
             starting.config_id.clone(),
             starting.value.clone(),
         );
-        if let Err(error) = set_config_option(set, state).await {
+        if let Err(error) = set_option(set, Revive::No, state).await {
             tracing::info!(%session_id, ?error, "a starting value was not taken");
         }
     }
@@ -213,9 +209,17 @@ pub(crate) async fn set_config_option(
     params: SetSessionConfigOptionRequest,
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {
+    set_option(params, Revive::Yes, state).await
+}
+
+async fn set_option(
+    params: SetSessionConfigOptionRequest,
+    revive: Revive,
+    state: &Arc<SharedState>,
+) -> Result<Value, RpcError> {
     let session_id = params.session_id.0.to_string();
     let config_id = &*params.config_id.0;
-    bind(&session_id, state).await?;
+    bind(&session_id, revive, state).await?;
 
     // Read after the bind, which may have replaced the declared set.
     let (handle, is_legacy_mode, value) = {
@@ -288,10 +292,15 @@ pub(crate) async fn set_config_option(
     encode_result(&SetSessionConfigOptionResponse::new(options))
 }
 
-/// Starts the agent of a session that has none running, an archived one brought back first.
-pub(super) async fn bind(session_id: &SessionId, state: &Arc<SharedState>) -> Result<(), RpcError> {
+/// Starts the agent of a session that has none running, an archived one brought back first or
+/// refused, as `revive` says.
+pub(super) async fn bind(
+    session_id: &SessionId,
+    revive: Revive,
+    state: &Arc<SharedState>,
+) -> Result<(), RpcError> {
     crate::subagent_sessions::refuse(state, session_id, "configuration change")?;
-    reopen(session_id, "set_config_option", state).await?;
+    reopen_unless(session_id, revive, "set_config_option", state).await?;
     let unbound = {
         let sessions = state.sessions.lock().await;
         let Some(entry) = sessions.get(session_id) else {

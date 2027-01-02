@@ -1,7 +1,7 @@
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
-use uniji_protocol::{request::ClientRequest, session::NewSessionRequest};
+use uniji_protocol::session::NewSessionRequest;
 
 use std::sync::Arc;
 
@@ -23,6 +23,7 @@ use crate::permission::RequestedPermission;
 use crate::proxy::TraceLog;
 use crate::session_file::{Transcript, record_entry};
 use crate::state::{HandedPrompt, InheritedTurn, SharedState, TurnControl};
+use crate::testing::requests::{started, started_as};
 use crate::testing::{harness, stub_runner};
 
 /// What a host hands over, fed one update at a time; silent in between.
@@ -75,14 +76,7 @@ async fn inherit_from(
     request: NewSessionRequest,
     kind: InheritedTurn,
 ) -> Inherited {
-    let created = crate::ipc::handle_request(ClientRequest::NewSession(request), &state)
-        .await
-        .expect("the adapter starts");
-    let session_id: SessionId =
-        serde_json::from_value::<uniji_protocol::session::NewSessionResponse>(created)
-            .expect("decodes")
-            .session_id
-            .to_string();
+    let session_id = started_as(&state, request).await;
     let (turns, transcript) = {
         let sessions = state.sessions.lock().await;
         let entry = sessions.get(&session_id).expect("listed");
@@ -297,16 +291,7 @@ fn asked(decided_at: Option<u64>) -> entry::PermissionBody {
 }
 
 async fn session(state: &Arc<SharedState>) -> (String, Arc<Transcript>) {
-    let created = crate::ipc::handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default()),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    let session_id = serde_json::from_value::<uniji_protocol::session::NewSessionResponse>(created)
-        .expect("decodes")
-        .session_id
-        .to_string();
+    let session_id = started(state, None).await;
     let transcript = transcript_of(state, &session_id)
         .await
         .expect("a transcript");
@@ -333,6 +318,7 @@ async fn permissions_after(
         subject: again.subject,
         options: again.options,
         meta: again.meta,
+        command: None,
     };
     let (params, _answer, _recorded) =
         raise_permission(&state, session_id, AskScope::Background, requested, |_| {

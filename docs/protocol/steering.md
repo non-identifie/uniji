@@ -53,7 +53,9 @@ answer and its withdrawal are `session/prompt`'s
   that turn, without cancelling a tool call the turn already started. A steer
   sent while a prompt waits for its turn to begin joins that prompt's turn.
 - **While a permission or an elicitation is pending**, a server MUST accept the
-  steer, which answers neither.
+  steer, which answers neither. The exception is
+  [a question the turn does not wait for](./elicitation.md#a-question-the-turn-does-not-wait-for),
+  which a person's steer closes.
 - **When the turn ends first**, for any reason, the steer MUST run next: it
   opens the next turn, ahead of every queued prompt. Steers that miss the same
   turn keep the order they were accepted in, and one still waiting when that

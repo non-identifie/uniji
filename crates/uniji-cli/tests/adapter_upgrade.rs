@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use anyhow::anyhow;
 use serde_json::{Value, json};
-use uniji_cli::adapter::install::{Fetch, FetchError};
+use uniji_cli::adapter::install::FetchError;
 use uniji_cli::adapter::latest::NPM_REGISTRY_URL;
 use uniji_cli::adapter::upgrade::{outdated, upgrade};
 use uniji_cli::adapter::{AdapterContext, REGISTRY_URL};
@@ -23,7 +23,7 @@ struct Net {
     asked: Mutex<Vec<String>>,
 }
 
-impl Fetch for Net {
+impl Net {
     fn get(&self, url: &str) -> Result<Vec<u8>, FetchError> {
         self.asked.lock().expect("lock").push(url.to_string());
         self.answers
@@ -168,7 +168,7 @@ impl Setup {
             }
         };
         run(&AdapterContext {
-            fetch: &self.net,
+            fetch: &|url| self.net.get(url),
             config_path: &self.config(),
             instance: &Instance::at(self.data()),
             platform: &["linux-x86_64".to_string()],

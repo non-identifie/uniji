@@ -102,6 +102,10 @@ impl Terminal {
         self.focus
     }
 
+    pub(crate) fn hyperlinks(&self) -> bool {
+        self.capabilities.hyperlinks
+    }
+
     /// Rings the bell, and raises the ring's notification over OSC 9.
     pub(crate) fn ring(&mut self, ring: &Ring) -> io::Result<()> {
         let out = self.screen.backend_mut();

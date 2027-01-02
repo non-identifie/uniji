@@ -465,42 +465,22 @@ mod tests {
     use std::time::Duration;
 
     use agent_client_protocol::v1::schema::StopReason;
-    use serde::de::DeserializeOwned;
     use serde_json::{Value, json};
     use uniji_protocol::entry::EntryBody;
     use uniji_protocol::event::Event;
-    use uniji_protocol::prompt::{PromptRequest, PromptRequestExt, TurnState};
-    use uniji_protocol::request::ClientRequest;
-    use uniji_protocol::session::{
-        ListSessionsRequest, ListSessionsResponse, NewSessionRequest, NewSessionResponse,
-        NewWorktree, OpenSessionRequest, OpenSessionResponse, SessionState,
-    };
+    use uniji_protocol::prompt::TurnState;
+    use uniji_protocol::session::{NewSessionRequest, NewWorktree, SessionState};
 
     use super::Ending;
     use crate::adapter::AdapterRunner;
-    use crate::ipc::handle_request;
     use crate::state::SharedState;
+    use crate::testing::requests::{listed, opened, prompted, started_as, until};
     use crate::testing::{
         CancelLog, Gate, PromptLog, Wake, erroring_stub_runner, exiting_runner,
         gated_erroring_stub_runner, harness, harness_at, waking_stub_runner,
     };
 
     const SOON: Duration = Duration::from_secs(5);
-
-    async fn until(what: &str, mut ready: impl AsyncFnMut() -> bool) {
-        tokio::time::timeout(SOON, async {
-            while !ready().await {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
-    }
-
-    async fn call<T: DeserializeOwned>(state: &Arc<SharedState>, request: ClientRequest) -> T {
-        let result = handle_request(request, state).await.expect("served");
-        serde_json::from_value(result).expect("decodes")
-    }
 
     /// The stub agent; with `hold`, it keeps every prompt it is handed.
     fn stub(wake: &Wake, prompts: &PromptLog, hold: bool) -> AdapterRunner {
@@ -517,8 +497,7 @@ mod tests {
 
     /// The session's id and the one its agent minted.
     async fn open(state: &Arc<SharedState>, request: NewSessionRequest) -> (String, String) {
-        let created: NewSessionResponse = call(state, ClientRequest::NewSession(request)).await;
-        let id = created.session_id.to_string();
+        let id = started_as(state, request).await;
         let acp = state.sessions.lock().await[&id].acp_session_id.clone();
         (id, acp.expect("bound"))
     }
@@ -531,14 +510,9 @@ mod tests {
         .await
     }
 
-    async fn prompt(state: &Arc<SharedState>, id: &str) {
-        let request = PromptRequest::text(id.to_string(), "ping".to_string());
-        call::<Value>(state, ClientRequest::Prompt(request)).await;
-    }
-
     /// Prompts `id` and waits until the agent holds the turn.
     async fn handed(state: &Arc<SharedState>, id: &str, prompts: &PromptLog) {
-        prompt(state, id).await;
+        prompted(state, id, "ping").await;
         until("the agent to hold the turn", async || {
             !prompts.prompts().is_empty()
         })
@@ -568,21 +542,12 @@ mod tests {
     }
 
     async fn reading(state: &Arc<SharedState>, id: &str) -> Reading {
-        let rows: ListSessionsResponse = call(
-            state,
-            ClientRequest::ListSessions(ListSessionsRequest::default()),
-        )
-        .await;
-        let row = rows
-            .sessions
+        let row = listed(state)
+            .await
             .into_iter()
             .find(|row| row.id == id)
             .expect("listed");
-        let open = OpenSessionRequest {
-            session_id: id.to_string(),
-            limit: None,
-        };
-        let opened: OpenSessionResponse = call(state, ClientRequest::OpenSession(open)).await;
+        let opened = opened(state, id).await;
         let mut tail: Vec<String> = opened
             .transcript
             .iter()
@@ -626,15 +591,15 @@ mod tests {
         let wake = Wake::new();
         let (state, _events) =
             harness(vec![("stub".into(), stub(&wake, &PromptLog::new(), false))]);
-        let (prompted, _) = session(&state, "stub").await;
+        let (asked, _) = session(&state, "stub").await;
         let (own, acp) = session(&state, "stub").await;
 
-        prompt(&state, &prompted).await;
+        prompted(&state, &asked, "ping").await;
         wake.start(&acp).expect("the stub is up");
         wake.end(&acp).expect("the stub is up");
 
         let expected = row(SessionState::Idle, true, false, &["end_turn"]);
-        reads(&state, &prompted, &expected).await;
+        reads(&state, &asked, &expected).await;
         reads(&state, &own, &expected).await;
     }
 
@@ -648,10 +613,10 @@ mod tests {
                 erroring_stub_runner("erroring", "the agent failed"),
             ),
         ]);
-        let (prompted, _) = session(&state, "erroring").await;
+        let (asked, _) = session(&state, "erroring").await;
         let (own, acp) = session(&state, "stub").await;
 
-        prompt(&state, &prompted).await;
+        prompted(&state, &asked, "ping").await;
         wake.raw(&acp, &state_update("running", "end_turn"))
             .expect("the stub is up");
         wake.start(&acp).expect("the stub is up");
@@ -659,7 +624,7 @@ mod tests {
             .expect("the stub is up");
 
         let expected = row(SessionState::Idle, true, true, &["error entry", "error"]);
-        reads(&state, &prompted, &expected).await;
+        reads(&state, &asked, &expected).await;
         reads(&state, &own, &expected).await;
     }
 
@@ -668,16 +633,16 @@ mod tests {
         let (wake, prompts, stop) = (Wake::new(), PromptLog::new(), Gate::closed());
         let runner = exiting_runner(stub(&wake, &prompts, true), stop.clone());
         let (state, _events) = harness(vec![("stub".into(), runner)]);
-        let (prompted, _) = session(&state, "stub").await;
+        let (asked, _) = session(&state, "stub").await;
         let (own, acp) = session(&state, "stub").await;
 
-        handed(&state, &prompted, &prompts).await;
+        handed(&state, &asked, &prompts).await;
         wake.start(&acp).expect("the stub is up");
         reads(&state, &own, &row(SessionState::Running, false, false, &[])).await;
         stop.open();
 
         let expected = row(SessionState::Lost, true, true, &["error entry", "error"]);
-        reads(&state, &prompted, &expected).await;
+        reads(&state, &asked, &expected).await;
         reads(&state, &own, &expected).await;
     }
 
@@ -715,7 +680,7 @@ mod tests {
         let runner = gated_erroring_stub_runner("erroring", "the agent failed", gate.clone());
         let (state, _events) = harness(vec![("erroring".into(), runner)]);
         let (id, _) = session(&state, "erroring").await;
-        prompt(&state, &id).await;
+        prompted(&state, &id, "ping").await;
         until("the driver to take the prompt", async || {
             !state.sessions.lock().await[&id]
                 .transcript

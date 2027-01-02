@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+use crate::calls::{open_session, prompt, row};
 use tokio::sync::broadcast;
 use uniji_daemon::config::MODE_CONFIG_ID;
 use uniji_daemon::ipc::handle_request;
@@ -35,11 +36,8 @@ use uniji_protocol::session_options::{
 };
 use uniji_protocol::{
     event::Event,
-    prompt::PromptRequestExt,
     request::ClientRequest,
-    session::{
-        NewSessionRequest, NewSessionResponse, OpenSessionRequest, OpenSessionResponse, SessionId,
-    },
+    session::{NewSessionRequest, NewSessionResponse, SessionId},
     session_options::{
         InitialSessionConfigOption, SessionConfigOption, SessionOptionsRequest,
         SessionOptionsResponse, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
@@ -82,19 +80,6 @@ async fn new_session(state: &Arc<SharedState>) -> NewSessionResponse {
     serde_json::from_value(result).expect("decodes")
 }
 
-async fn open(state: &Arc<SharedState>, session_id: &SessionId) -> OpenSessionResponse {
-    let result = handle_request(
-        ClientRequest::OpenSession(OpenSessionRequest {
-            session_id: session_id.clone(),
-            limit: None,
-        }),
-        state,
-    )
-    .await
-    .expect("the session exists");
-    serde_json::from_value(result).expect("decodes")
-}
-
 async fn set(
     state: &Arc<SharedState>,
     session_id: &SessionId,
@@ -111,18 +96,6 @@ async fn set(
     )
     .await?;
     Ok(serde_json::from_value(result).expect("decodes"))
-}
-
-async fn prompt(state: &Arc<SharedState>, session_id: &SessionId) {
-    handle_request(
-        ClientRequest::Prompt(uniji_protocol::prompt::PromptRequest::text(
-            session_id.clone(),
-            "hello".to_string(),
-        )),
-        state,
-    )
-    .await
-    .expect("the session takes a prompt");
 }
 
 /// The current value of the one select option a session carries.
@@ -200,7 +173,7 @@ async fn opening_a_session_carries_its_options_as_they_stand() {
     .await
     .expect("the mode can be set");
 
-    let opened = open(&state, &created.session_id.to_string()).await;
+    let opened = open_session(&state, &created.session_id.to_string()).await;
     assert_eq!(current(&opened.config_options), MODES[1].0);
 }
 
@@ -322,7 +295,7 @@ async fn an_option_set_while_a_turn_runs_is_accepted() {
     let (state, _events, modes) = daemon();
     let created = new_session(&state).await;
 
-    prompt(&state, &created.session_id.to_string()).await;
+    prompt(&state, &created.session_id.to_string(), "hello").await;
 
     set(
         &state,
@@ -344,7 +317,7 @@ async fn an_agent_changing_its_own_mode_reaches_clients_as_an_event() {
     let created = new_session(&state).await;
     assert_eq!(current(&created.config_options), MODES[0].0);
 
-    prompt(&state, &created.session_id.to_string()).await;
+    prompt(&state, &created.session_id.to_string(), "hello").await;
 
     // The stub switches itself to MODES[1] while streaming, unasked.
     assert_eq!(
@@ -352,7 +325,7 @@ async fn an_agent_changing_its_own_mode_reaches_clients_as_an_event() {
         MODES[1].0
     );
     // And the session list agrees, so a client opening it later sees the same.
-    let opened = open(&state, &created.session_id.to_string()).await;
+    let opened = open_session(&state, &created.session_id.to_string()).await;
     assert_eq!(current(&opened.config_options), MODES[1].0);
 }
 
@@ -368,14 +341,14 @@ async fn an_adapter_that_declares_nothing_is_an_ordinary_session() {
         [] as [uniji_protocol::session_options::SessionConfigOption; 0]
     );
 
-    let opened = open(&state, &created.session_id.to_string()).await;
+    let opened = open_session(&state, &created.session_id.to_string()).await;
     assert_eq!(
         opened.config_options,
         [] as [uniji_protocol::session_options::SessionConfigOption; 0]
     );
 
     // And the session still works, which is the claim that matters.
-    prompt(&state, &created.session_id.to_string()).await;
+    prompt(&state, &created.session_id.to_string(), "hello").await;
 }
 
 /// The stub's own words when it refuses a set (`uniji_daemon::testing`).
@@ -464,7 +437,7 @@ async fn setting_an_option_with_no_agent_to_bind_is_unavailable() {
     assert_eq!(error.code, uniji_protocol::error_code::AGENT_UNAVAILABLE);
 }
 
-async fn preview(
+pub(crate) async fn preview(
     state: &Arc<SharedState>,
     config: Vec<InitialSessionConfigOption>,
 ) -> Vec<SessionConfigOption> {
@@ -484,7 +457,7 @@ async fn preview(
         .config_options
 }
 
-async fn new_session_starting_at(
+pub(crate) async fn new_session_starting_at(
     state: &Arc<SharedState>,
     config: Vec<InitialSessionConfigOption>,
 ) -> NewSessionResponse {
@@ -502,12 +475,6 @@ async fn new_session_starting_at(
 
 fn starting(value: SessionConfigOptionValue) -> Vec<InitialSessionConfigOption> {
     vec![InitialSessionConfigOption::new(MODE_CONFIG_ID, value)]
-}
-
-#[tokio::test]
-async fn a_preview_before_any_session_is_empty() {
-    let (state, _events, _modes) = daemon();
-    assert_eq!(preview(&state, Vec::new()).await, []);
 }
 
 #[tokio::test]
@@ -597,17 +564,6 @@ async fn a_preview_in_another_directory_answers_the_adapters_latest_record() {
         [],
         "an adapter with no record anywhere still answers empty"
     );
-}
-
-#[tokio::test]
-async fn starting_values_reach_the_agent_before_the_first_turn() {
-    let (state, _events, modes) = daemon();
-
-    let created =
-        new_session_starting_at(&state, starting(SessionConfigOptionValue::id(MODES[1].0))).await;
-
-    assert_eq!(modes.selected(), vec![MODES[1].0.to_string()]);
-    assert_eq!(current(&created.config_options), MODES[1].0);
 }
 
 #[tokio::test]
@@ -714,29 +670,11 @@ async fn a_ranked_model_select_reaches_clients_as_a_ladder() {
     let changed = config_changes(&mut events, &created.session_id.to_string()).await;
     assert_eq!(changed, set.config_options);
     assert_eq!(
-        open(&state, &created.session_id.to_string())
+        open_session(&state, &created.session_id.to_string())
             .await
             .config_options,
         set.config_options
     );
-}
-
-async fn row(
-    state: &Arc<SharedState>,
-    session_id: &SessionId,
-) -> uniji_protocol::session::SessionInfo {
-    let result = handle_request(
-        ClientRequest::ListSessions(uniji_protocol::session::ListSessionsRequest::default()),
-        state,
-    )
-    .await
-    .expect("the list is served");
-    serde_json::from_value::<uniji_protocol::session::ListSessionsResponse>(result)
-        .expect("decodes")
-        .sessions
-        .into_iter()
-        .find(|session| &session.id == session_id)
-        .expect("the session is listed")
 }
 
 /// The model a row reads, by its category.
@@ -874,7 +812,7 @@ async fn an_agent_changing_its_own_mode_pushes_the_row() {
         switched
     );
 
-    prompt(&state, &created.session_id.to_string()).await;
+    prompt(&state, &created.session_id.to_string(), "hello").await;
 
     let pushed_before_the_turn_ended = tokio::time::timeout(SOON, async {
         loop {

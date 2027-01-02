@@ -1,6 +1,6 @@
 //! The sessions active on one connection, with what resumes each on a server dialled again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
@@ -48,6 +48,9 @@ fn resuming(params: Option<&Value>) -> Value {
 pub(super) struct Activity {
     active: ActiveSessions,
     resumes: HashMap<String, Value>,
+    /// The sessions a server dialled again refused to resume as archived, which the client still
+    /// reads as active.
+    owed: HashSet<String>,
 }
 
 impl Activity {
@@ -61,6 +64,7 @@ impl Activity {
             _ => asked.session,
         };
         let Some(session) = session else { return };
+        self.owed.remove(&session);
         if self.active.holds(&session) {
             let mut resumes = asked.resumes;
             resumes["sessionId"] = json!(session);
@@ -73,6 +77,24 @@ impl Activity {
     pub(super) fn end(&mut self, session: &str) {
         self.active.end(session);
         self.resumes.remove(session);
+        self.owed.remove(session);
+    }
+
+    /// Keeps the resume of `session` owed, while the client still reads it as active.
+    pub(super) fn owe(&mut self, session: String) {
+        if self.resumes.contains_key(&session) {
+            self.owed.insert(session);
+        }
+    }
+
+    pub(super) fn owes(&self, session: &str) -> bool {
+        self.owed.contains(session)
+    }
+
+    /// The params that resume `session` again, which is owed no more.
+    pub(super) fn repeats(&mut self, session: &str) -> Option<Value> {
+        self.owed.remove(session);
+        self.resumes.get(session).cloned()
     }
 
     /// Each active session with the params that resume it.

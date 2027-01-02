@@ -19,7 +19,7 @@ use uniji_daemon::shim::{Agent, Written};
 use uniji_protocol::daemon::ReloadAgentsResponse;
 
 use crate::document::{self, AdapterSource};
-use config_edit::{NewAdapter, lock_config, upsert_adapter, write_config};
+use config_edit::{NewAdapter, lock, read_source, replace, upsert_adapter};
 use install::{Fetch, install_binary, install_root};
 use registry::{Registry, Resolution, resolve};
 
@@ -42,7 +42,7 @@ pub type InstallHooks<'a> = &'a (dyn Fn(&str) -> Result<Option<(Agent, Vec<Writt
 /// instance, this machine's platform and `PATH`, and the adapter check.
 pub struct AdapterContext<'a> {
     /// Fetches the registry, npm's answers and a binary target's archive.
-    pub fetch: &'a dyn Fetch,
+    pub fetch: Fetch<'a>,
     /// The configuration file the adapter is written to.
     pub config_path: &'a Path,
     /// The instance whose adapters directory a binary is unpacked into.
@@ -83,9 +83,8 @@ pub struct AddRequest<'a> {
     pub no_hooks: bool,
 }
 
-pub(crate) fn fetch_registry(fetch: &dyn Fetch) -> Result<Registry> {
-    let bytes = fetch
-        .get(REGISTRY_URL)
+pub(crate) fn fetch_registry(fetch: Fetch<'_>) -> Result<Registry> {
+    let bytes = fetch(REGISTRY_URL)
         .with_context(|| format!("reading the ACP registry at {REGISTRY_URL}"))?;
     serde_json::from_slice(&bytes)
         .with_context(|| format!("the ACP registry at {REGISTRY_URL} is not the shape expected"))
@@ -205,14 +204,12 @@ pub fn add(
         }
     }
 
-    let lock = lock_config(ctx.config_path)
-        .with_context(|| format!("locking {}", ctx.config_path.display()))?;
+    let lock = lock(ctx.config_path)?;
     let current = read_for_add(request, ctx.config_path)?;
     let unchanged =
         declared_command(&current, ctx.config_path, &agent.id).as_ref() == Some(&command);
     let written = upsert_adapter(&current, &entry(&command), ctx.config_path)?;
-    write_config(ctx.config_path, &written)
-        .with_context(|| format!("writing {}", ctx.config_path.display()))?;
+    replace(ctx.config_path, &written)?;
     drop(lock);
 
     writeln!(out, "added {}: {command}", agent.id)?;
@@ -294,11 +291,7 @@ fn apply_added(
 /// and `--replace` was not asked for.
 fn read_for_add(request: &AddRequest<'_>, path: &std::path::Path) -> Result<String> {
     let id = request.id;
-    let current = match std::fs::read_to_string(path) {
-        Ok(source) => source,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
-    };
+    let current = read_source(path)?;
     if !request.replace && declares(&current, path, id) {
         bail!(
             "{id:?} is already configured: `{}` upgrades it as it is installed, and `--replace` writes it anew",

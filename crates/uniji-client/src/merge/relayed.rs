@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use uniji_protocol::backend::{AdvertisedBackend, BackendLink};
 use uniji_protocol::initialize::{AgentCapabilities, AgentCapabilitiesExt as _};
-use uniji_protocol::session::SessionInfo;
+use uniji_protocol::session::{ListSessionsResponse, SessionInfo};
 
 use super::{Backend, BackendId, LinkState, Listing, Merge};
 
@@ -225,6 +225,40 @@ impl Backend {
     }
 }
 
+/// Applies the partial list `part` to the rows `held` of the server whose handshake gave
+/// `capabilities`, by the protocol's *Session setup* page, § Applying a result.
+pub fn apply_partial(
+    capabilities: &AgentCapabilities,
+    held: &mut Vec<SessionInfo>,
+    part: &ListSessionsResponse,
+) {
+    let partial_backends = part.list_meta().partial_backends;
+    merge_part(
+        &Reaching::of(capabilities),
+        held,
+        &part.sessions,
+        partial_backends.as_deref(),
+    );
+}
+
+fn merge_part(
+    reaching: &Reaching,
+    held: &mut Vec<SessionInfo>,
+    rows: &[SessionInfo],
+    partial_backends: Option<&[String]>,
+) {
+    held.retain(|held| {
+        rows.iter().any(|row| row.id == held.id)
+            || reaching.may_yet_arrive(&held.uniji.adapter, partial_backends)
+    });
+    for row in rows {
+        match held.iter_mut().find(|held| held.id == row.id) {
+            Some(held) => *held = row.clone(),
+            None => held.push(row.clone()),
+        }
+    }
+}
+
 impl Backend {
     /// The protocol's *Session setup* page, § Applying a result: a partial one.
     pub(super) fn listed_in_part(
@@ -237,16 +271,7 @@ impl Backend {
             .as_ref()
             .map(|initialized| Reaching::of(&initialized.capabilities))
             .unwrap_or_default();
-        self.rows.retain(|held| {
-            rows.iter().any(|row| row.id == held.id)
-                || reaching.may_yet_arrive(&held.uniji.adapter, partial_backends)
-        });
-        for row in rows {
-            match self.rows.iter_mut().find(|held| held.id == row.id) {
-                Some(held) => *held = row.clone(),
-                None => self.rows.push(row.clone()),
-            }
-        }
+        merge_part(&reaching, &mut self.rows, rows, partial_backends);
         self.listing = Listing::Loaded;
         self.stale = false;
         self.whole = false;

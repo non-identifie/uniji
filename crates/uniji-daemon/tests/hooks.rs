@@ -1,5 +1,6 @@
 //! `[[hooks]]` as the daemon runs them at a turn's end.
 
+use crate::calls::{listed, prompt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,7 +22,7 @@ use uniji_daemon::testing::{
 use uniji_protocol::daemon::{ArchiveSelfOutcome, ArchiveSelfRequest, DaemonRequest};
 use uniji_protocol::entry::v2;
 use uniji_protocol::event::Event;
-use uniji_protocol::prompt::{CancelSessionNotification, PromptRequest, PromptRequestExt};
+use uniji_protocol::prompt::CancelSessionNotification;
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::ArchiveSessionRequest;
 
@@ -135,18 +136,6 @@ fn open_daemon(
     daemon(dir, &gate, hooks)
 }
 
-async fn prompt(state: &Arc<SharedState>, session_id: &str) {
-    handle_request(
-        ClientRequest::Prompt(PromptRequest::text(
-            session_id.to_string(),
-            "work".to_string(),
-        )),
-        state,
-    )
-    .await
-    .expect("accepted");
-}
-
 async fn arm(state: &Arc<SharedState>, token: &str) {
     let armed = handle_daemon_request(
         DaemonRequest::ArchiveSelf(ArchiveSelfRequest {
@@ -211,7 +200,7 @@ async fn a_turn_end_hook_reads_the_envelope_and_the_turn() {
     );
     let (session_id, _token) = started(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     let input: Value = serde_json::from_str(&until_exists(&file).await).expect("a JSON object");
     assert_eq!(input["hook_event_name"], "Stop");
@@ -239,7 +228,7 @@ async fn hooks_run_in_file_order_each_awaited() {
     );
     let (session_id, _token) = started(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     tokio::time::timeout(SOON, async {
         while std::fs::read_to_string(&file).is_ok_and(|text| text.lines().count() < 2)
@@ -267,7 +256,7 @@ async fn a_cancelled_turn_runs_no_hook() {
         ))],
     );
     let (session_id, _token) = started(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     uniji_daemon::ipc::cancel_session(CancelSessionNotification::new(session_id.clone()), &state)
         .await
@@ -294,7 +283,7 @@ async fn a_failed_turn_runs_no_hook() {
         ))],
     );
     let (session_id, _token) = started(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     gate.open();
 
@@ -336,7 +325,7 @@ async fn a_turn_cut_short_runs_the_hook_with_its_stop_reason() {
         );
         let (session_id, _token) = started(&state).await;
 
-        prompt(&state, &session_id).await;
+        prompt(&state, &session_id, "work").await;
 
         let input: Value = serde_json::from_str(&until_exists(&file).await).expect("a JSON object");
         assert_eq!(input["stop_reason"], name);
@@ -359,7 +348,7 @@ async fn a_max_tokens_turn_runs_the_hook_and_archives_nothing() {
         ))],
     );
     let (session_id, token) = started(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
     arm(&state, &token).await;
 
     gate.open();
@@ -384,7 +373,7 @@ async fn a_hooks_continue_after_a_max_tokens_turn_is_sent_and_the_arm_stays_drop
         vec![answering_prompt(&log, "go on")],
     );
     let (session_id, token) = started(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
     arm(&state, &token).await;
 
     gate.open();
@@ -417,7 +406,7 @@ async fn a_crash_a_timeout_and_bad_output_each_reach_the_client_as_a_notice() {
         let (state, mut events) = open_daemon(dir.path(), vec![failing]);
         let (session_id, _token) = started(&state).await;
 
-        prompt(&state, &session_id).await;
+        prompt(&state, &session_id, "work").await;
 
         assert_eq!(notice(&mut events).await.title, "A hook failed", "{script}");
     }
@@ -431,10 +420,10 @@ async fn a_failure_is_shown_once_per_session() {
     let failing = hook(&format!("echo ran >> {quoted}; exit 1"));
     let (state, mut events) = open_daemon(dir.path(), vec![failing]);
     let (session_id, _token) = started(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
     notice(&mut events).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     tokio::time::timeout(SOON, async {
         while std::fs::read_to_string(&ran).unwrap().lines().count() < 2 {
@@ -455,7 +444,7 @@ async fn a_failing_guard_is_shown_after_a_failing_turn_end_hook() {
     guard.on_failure = Some(OnFailure::Allow);
     let (state, mut events) = open_daemon(dir.path(), vec![hook("exit 1"), guard]);
     let (session_id, _token) = started(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
     notice(&mut events).await;
 
     handle_request(
@@ -477,7 +466,7 @@ async fn a_silent_or_allowing_hook_raises_no_notice() {
     );
     let (session_id, _token) = started(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     let notice = tokio::time::timeout(Duration::from_millis(700), notice(&mut events)).await;
     assert!(notice.is_err(), "{notice:?}");
@@ -491,7 +480,7 @@ async fn a_held_archive_names_the_hook_that_holds_it() {
     holding.on_failure = Some(OnFailure::Deny);
     let (state, mut events) = daemon(dir.path(), &gate, vec![hook("exit 1"), holding]);
     let (session_id, token) = started(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
     arm(&state, &token).await;
 
     gate.open();
@@ -511,11 +500,11 @@ async fn a_held_archive_is_shown_after_an_earlier_failure_in_the_session() {
     failing.on_failure = Some(OnFailure::Deny);
     let (state, mut events) = daemon(dir.path(), &gate, vec![failing]);
     let (session_id, token) = started(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
     let first = notice(&mut events).await.description.unwrap_or_default();
     assert!(!first.contains("held"), "{first}");
     gate.close();
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
     arm(&state, &token).await;
 
     gate.open();
@@ -534,7 +523,7 @@ async fn archive_after_a_failing_hook(on_failure: Option<OnFailure>) -> bool {
     failing.on_failure = on_failure;
     let (state, mut events) = daemon(dir.path(), &gate, vec![failing]);
     let (session_id, token) = started(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
     arm(&state, &token).await;
 
     gate.open();
@@ -568,7 +557,7 @@ async fn an_armed_archive_fires_after_the_hooks_and_the_hook_reads_armed() {
         ))],
     );
     let (session_id, token) = started(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
     arm(&state, &token).await;
 
     gate.open();
@@ -597,7 +586,7 @@ async fn an_oversized_answer_fails_the_hook_without_stalling_it() {
     );
     let (session_id, _token) = started(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     let notice = tokio::time::timeout(Duration::from_secs(3), notice(&mut events)).await;
     assert_eq!(
@@ -618,7 +607,7 @@ async fn a_timeout_ends_the_commands_own_children() {
     let (state, mut events) = open_daemon(dir.path(), vec![slow]);
     let (session_id, _token) = started(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     notice(&mut events).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -638,7 +627,7 @@ async fn a_command_answering_prompt_sends_it_and_cannot_loop_the_agent() {
     );
     let (session_id, _token) = started(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     until_prompts(&prompts, 2).await;
     tokio::time::timeout(SOON, async {
@@ -650,6 +639,10 @@ async fn a_command_answering_prompt_sends_it_and_cannot_loop_the_agent() {
     .expect("both turns ran the hook");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(texts(&prompts), ["work", "verify it"]);
+    assert_eq!(
+        crate::support::sent_by_hooks(&state, &session_id).await,
+        [("Stop hook".to_string(), "verify it".to_string())]
+    );
     let chain: Vec<_> = lines(&log)
         .iter()
         .map(|line| line["continuation_active"].clone())
@@ -668,7 +661,7 @@ async fn a_followup_and_a_skill_handler_send_their_text_once_per_chain() {
         let (state, _events) = watched(dir.path(), None, &prompts, vec![handler]);
         let (session_id, _token) = started(&state).await;
 
-        prompt(&state, &session_id).await;
+        prompt(&state, &session_id, "work").await;
 
         until_prompts(&prompts, 2).await;
         tokio::time::sleep(Duration::from_millis(800)).await;
@@ -683,7 +676,7 @@ async fn a_skill_handler_asks_for_the_skill() {
     let (state, _events) = watched(dir.path(), None, &prompts, vec![skilled("verification")]);
     let (session_id, _token) = started(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     until_prompts(&prompts, 2).await;
     assert_eq!(texts(&prompts), ["work", "Use the verification skill."]);
@@ -702,7 +695,7 @@ async fn the_first_prompt_wins_and_a_later_command_prompt_is_dropped() {
     );
     let (session_id, _token) = started(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     until_prompts(&prompts, 2).await;
     tokio::time::timeout(SOON, async {
@@ -729,7 +722,7 @@ async fn an_armed_archive_stays_armed_through_a_hook_prompt_and_fires_at_the_cha
         vec![answering_prompt(&log, "verify it")],
     );
     let (session_id, token) = started(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
     arm(&state, &token).await;
 
     gate.open();
@@ -762,7 +755,7 @@ async fn a_follow_up_that_fails_sends_no_prompt_and_an_armed_archive_fires() {
         vec![hook(r#"echo '{"decision":"continue"}'"#)],
     );
     let (session_id, token) = started(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
     arm(&state, &token).await;
 
     gate.open();
@@ -792,7 +785,7 @@ async fn a_hook_failing_under_deny_drops_no_prompt_when_nothing_is_armed() {
     );
     let (session_id, _token) = started(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     until_prompts(&prompts, 2).await;
     assert_eq!(texts(&prompts), ["work", "check it"]);
@@ -814,7 +807,7 @@ async fn the_arm_a_hook_prompt_carries_is_recorded_after_the_turn_end_it_outlive
     let gate = Gate::closed();
     let (state, mut events) = watched(dir.path(), Some(gate.clone()), &prompts, vec![once]);
     let (session_id, token) = started(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
     arm(&state, &token).await;
 
     gate.open();
@@ -903,16 +896,6 @@ async fn side_chats_gone(state: &Arc<SharedState>, session_id: &str) {
     .expect("the side chat's session is deleted");
 }
 
-async fn listed(state: &Arc<SharedState>) -> usize {
-    let listed = handle_request(
-        ClientRequest::ListSessions(uniji_protocol::session::ListSessionsRequest::default()),
-        state,
-    )
-    .await
-    .expect("lists");
-    listed["sessions"].as_array().expect("a list").len()
-}
-
 #[tokio::test]
 async fn a_side_chat_forks_where_the_backend_forks_and_raises_no_hook() {
     let dir = tempfile::tempdir().unwrap();
@@ -932,7 +915,7 @@ async fn a_side_chat_forks_where_the_backend_forks_and_raises_no_hook() {
     );
     let (session_id, _token) = started(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     tokio::time::timeout(SOON, async {
         while log.forks().is_empty() || log.closed().is_empty() {
@@ -947,7 +930,7 @@ async fn a_side_chat_forks_where_the_backend_forks_and_raises_no_hook() {
     assert_eq!(log.created(), 1, "the source is the only fresh session");
     assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n");
     assert_eq!(a_notice(&mut events), None);
-    assert_eq!(listed(&state).await, 1);
+    assert_eq!(listed(&state).await.len(), 1);
 }
 
 #[tokio::test]
@@ -964,7 +947,7 @@ async fn a_side_chat_on_a_backend_without_fork_is_handed_the_tail() {
     );
     let (session_id, _token) = started(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     tokio::time::timeout(SOON, async {
         while prompts.prompts().len() < 2 {
@@ -996,7 +979,7 @@ async fn a_side_chat_with_no_context_is_handed_its_prompt_alone() {
     );
     let (session_id, _token) = started(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     tokio::time::timeout(SOON, async {
         while prompts.prompts().len() < 2 {
@@ -1027,12 +1010,12 @@ async fn a_side_chat_that_cannot_run_fails_under_the_policy_and_leaves_nothing()
     );
     let (session_id, _token) = started(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     let said = notice(&mut events).await.title;
     assert_eq!(said, "A hook failed");
     side_chats_gone(&state, &session_id).await;
-    assert_eq!(listed(&state).await, 1);
+    assert_eq!(listed(&state).await.len(), 1);
 }
 
 #[tokio::test]
@@ -1051,7 +1034,7 @@ async fn a_running_side_chat_is_not_listed_and_a_timeout_deletes_it() {
     );
     let (session_id, _token) = started(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     tokio::time::timeout(SOON, async {
         while state.sessions.lock().await.len() < 2 {
@@ -1061,7 +1044,7 @@ async fn a_running_side_chat_is_not_listed_and_a_timeout_deletes_it() {
     .await
     .expect("the side chat forked");
     assert_eq!(log.forks().len(), 1);
-    assert_eq!(listed(&state).await, 1);
+    assert_eq!(listed(&state).await.len(), 1);
     assert_eq!(notice(&mut events).await.title, "A hook failed");
     side_chats_gone(&state, &session_id).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1097,7 +1080,7 @@ async fn a_side_chat_with_a_timeout_the_clock_cannot_hold_still_runs() {
     );
     let (session_id, _token) = started(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     tokio::time::timeout(SOON, async {
         while prompts.prompts().len() < 2 {
@@ -1129,7 +1112,7 @@ async fn a_side_chat_turn_that_does_not_end_cleanly_fails_the_hook() {
     );
     let (session_id, _token) = started(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     let said = notice(&mut events).await.description.unwrap_or_default();
     assert!(said.contains("ended its turn: error"), "{said}");
@@ -1154,10 +1137,38 @@ async fn a_side_chat_whose_agent_keeps_its_mode_is_not_asked() {
     );
     let (session_id, _token) = started(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     let said = notice(&mut events).await.description.unwrap_or_default();
     assert!(said.contains("did not take the mode read-only"), "{said}");
+    side_chats_gone(&state, &session_id).await;
+    assert_eq!(stub.turns().len(), 1, "only the session's own turn ran");
+}
+
+#[tokio::test]
+async fn a_side_chat_whose_agent_keeps_its_model_is_not_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = ConfigOptionsStub::new()
+        .declaring_a_mode()
+        .ignoring_sets_to("large");
+    let (state, mut events) = harness_hooked(
+        dir.path().join("sessions"),
+        vec![(
+            "claude".to_string(),
+            session_options_stub_runner("acp", stub.clone()),
+        )],
+        vec![side_chat_with(
+            "Is this done?",
+            SideChatContext::None,
+            Some("large"),
+        )],
+    );
+    let (session_id, _token) = started(&state).await;
+
+    prompt(&state, &session_id, "work").await;
+
+    let said = notice(&mut events).await.description.unwrap_or_default();
+    assert!(said.contains("did not take the model large"), "{said}");
     side_chats_gone(&state, &session_id).await;
     assert_eq!(stub.turns().len(), 1, "only the session's own turn ran");
 }
@@ -1188,7 +1199,7 @@ async fn a_fresh_side_chat_runs_on_the_sessions_model() {
     .await
     .expect("the source takes the model");
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     tokio::time::timeout(SOON, async {
         while stub.turns().len() < 2 {
@@ -1256,7 +1267,7 @@ async fn side_chat_mode(mode: SideChatMode) -> String {
     .await
     .expect("the source takes the mode");
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     tokio::time::timeout(SOON, async {
         while stub.turns().len() < 2 {
@@ -1293,7 +1304,7 @@ async fn a_side_chat_on_an_agent_with_no_read_only_preset_fails_unless_named_a_m
     );
     let (session_id, _token) = started(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     let said = notice(&mut events).await.description.unwrap_or_default();
     assert!(said.contains("no read-only preset"), "{said}");
@@ -1325,7 +1336,7 @@ async fn a_side_chats_permission_ask_is_cancelled_at_once() {
     );
     let (session_id, _token) = started(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "work").await;
 
     let said = notice(&mut events).await.description.unwrap_or_default();
     assert!(!said.contains("did not finish"), "{said}");

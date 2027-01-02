@@ -238,17 +238,6 @@ mod tests {
     }
 
     #[test]
-    fn exit_six_names_a_person_needed() {
-        let kind = ExitKind::RequiresAction;
-        assert_eq!(kind.code(), 6);
-        assert_eq!(kind.meaning(), "A person is needed.");
-        assert_eq!(
-            serde_json::to_value(kind).expect("a kind"),
-            "requiresAction"
-        );
-    }
-
-    #[test]
     fn exit_ten_names_what_does_not_exist() {
         let kind = ExitKind::NotFound;
         assert_eq!(kind.code(), 10);

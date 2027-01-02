@@ -10,9 +10,9 @@ use std::collections::HashMap;
 
 use ahp_types::state::{
     ChatInputAnswer, ChatInputRequest, ChatInputResponseKind, ChatState, ConfirmationOption,
-    ConfirmationOptionKind, ContentRef, ErrorInfo, MessageAttachment, ResponsePart,
-    TerminalCommandResult, ToolCallCancellationReason, ToolCallState, ToolInput, ToolResultContent,
-    ToolResultFileEditContent, ToolResultTerminalContent, TurnState,
+    ConfirmationOptionKind, ErrorInfo, MessageAttachment, ResponsePart, TerminalCommandResult,
+    ToolCallCancellationReason, ToolCallState, ToolInput, ToolResultContent,
+    ToolResultFileEditContent, TurnState,
 };
 use uniji_protocol::elicitation::{CreateElicitationResponse, ElicitationRequestedNotification};
 use uniji_protocol::entry::{EntryBody, EntryId, v2};
@@ -172,19 +172,7 @@ enum PartSaid {
         id: String,
         len: usize,
     },
-    Call {
-        id: String,
-        input: Option<serde_json::Value>,
-        input_ref: Option<Box<(String, Option<String>)>>,
-        status: ToolCallStatus,
-        cancelled: bool,
-        asking: Option<Vec<ConfirmationOption>>,
-        result: bool,
-        title: String,
-        content: Option<Vec<Block>>,
-        /// Each terminal's result, which the call's content does not carry.
-        terminals: Vec<Option<TerminalCommandResult>>,
-    },
+    Call(Box<CallReading>),
     Input {
         id: String,
         resolved: bool,
@@ -415,31 +403,32 @@ fn chunk(message_id: &str, text: &str, thought: bool) -> SessionUpdate {
     }
 }
 
-struct CallReading<'a> {
-    id: &'a str,
-    name: &'a str,
+#[derive(Debug, PartialEq)]
+struct CallReading {
+    id: String,
+    name: String,
     title: String,
     /// The input the call was given, once whole: streamed partial input is not the payload.
     input: Option<serde_json::Value>,
     /// The input held by reference, read once the call is said.
-    input_ref: Option<ContentRef>,
+    input_ref: Option<(String, Option<String>)>,
     status: ToolCallStatus,
     content: Option<Vec<Block>>,
-    terminals: Vec<&'a ToolResultTerminalContent>,
+    terminals: Vec<(String, Option<TerminalCommandResult>)>,
     cancelled: bool,
     /// Cancelled as the person's denial, not skipped with its turn.
     denied: bool,
     asking: Option<Vec<ConfirmationOption>>,
     /// Whether what it asks to confirm is its result rather than its run.
     result: bool,
-    selected: Option<&'a ConfirmationOption>,
+    selected: Option<String>,
 }
 
-impl<'a> CallReading<'a> {
-    fn new(id: &'a str, name: &'a str, title: String, status: ToolCallStatus) -> Self {
+impl CallReading {
+    fn new(id: &str, name: &str, title: String, status: ToolCallStatus) -> Self {
         Self {
-            id,
-            name,
+            id: id.to_string(),
+            name: name.to_string(),
             title,
             input: None,
             input_ref: None,
@@ -455,7 +444,11 @@ impl<'a> CallReading<'a> {
     }
 }
 
-fn read_call(state: &ToolCallState) -> Option<CallReading<'_>> {
+fn option_id(option: Option<&ConfirmationOption>) -> Option<String> {
+    option.map(|option| option.id.clone())
+}
+
+fn read_call(state: &ToolCallState) -> Option<CallReading> {
     Some(match state {
         ToolCallState::Streaming(call) => CallReading::new(
             &call.tool_call_id,
@@ -486,7 +479,7 @@ fn read_call(state: &ToolCallState) -> Option<CallReading<'_>> {
             input_ref: input_ref(call.tool_input.as_ref()),
             content: results(call.content.as_deref()),
             terminals: terminals(call.content.as_deref()),
-            selected: call.selected_option.as_ref(),
+            selected: option_id(call.selected_option.as_ref()),
             ..CallReading::new(
                 &call.tool_call_id,
                 &call.tool_name,
@@ -523,7 +516,7 @@ fn read_call(state: &ToolCallState) -> Option<CallReading<'_>> {
             input_ref: input_ref(call.tool_input.as_ref()),
             content: settled(call.content.as_deref(), call.success, call.error.as_ref()),
             terminals: terminals(call.content.as_deref()),
-            selected: call.selected_option.as_ref(),
+            selected: option_id(call.selected_option.as_ref()),
             ..CallReading::new(
                 &call.tool_call_id,
                 &call.tool_name,
@@ -540,7 +533,7 @@ fn read_call(state: &ToolCallState) -> Option<CallReading<'_>> {
             input_ref: input_ref(call.tool_input.as_ref()),
             cancelled: true,
             denied: call.reason == ToolCallCancellationReason::Denied,
-            selected: call.selected_option.as_ref(),
+            selected: option_id(call.selected_option.as_ref()),
             ..CallReading::new(
                 &call.tool_call_id,
                 &call.tool_name,
@@ -561,12 +554,11 @@ fn call_said(
     let Some(call) = read_call(state) else {
         return (PartSaid::Other, Vec::new());
     };
-    let was_asking = match held {
-        Some(PartSaid::Call {
-            id, asking, result, ..
-        }) if id == call.id => asking.as_ref().map(|_| *result),
+    let was = match held {
+        Some(PartSaid::Call(was)) if was.id == call.id => Some(&**was),
         _ => None,
     };
+    let was_asking = was.and_then(|was| was.asking.as_ref().map(|_| was.result));
     let asked = |result: bool| {
         if result {
             format!("{chat}#{}#result", call.id)
@@ -582,7 +574,7 @@ fn call_said(
         .map(|options| Ask {
             permission_id: asked(call.result),
             turn_id: turn_id.to_string(),
-            tool_call_id: call.id.to_string(),
+            tool_call_id: call.id.clone(),
             title: call.title.clone(),
             options,
             answered: None,
@@ -593,47 +585,25 @@ fn call_said(
         .flatten()
         .map(|result| Translated::Resolved {
             permission_id: asked(result),
-            option: call.selected.map(|option| option.id.clone()),
+            option: call.selected.clone(),
             approved: match (call.cancelled, call.denied) {
                 (false, _) => Some(true),
                 (true, true) => Some(false),
                 (true, false) => None,
             },
         });
-    let input_changed = match held {
-        Some(PartSaid::Call { id, input, .. }) if id == call.id => *input != call.input,
-        _ => call.input.is_some(),
-    };
-    let ref_changed = match held {
-        Some(PartSaid::Call { id, input_ref, .. }) if id == call.id => {
-            *input_ref != reference_key(call.input_ref.as_ref())
-        }
-        _ => call.input_ref.is_some(),
-    };
-    let now = PartSaid::Call {
-        id: call.id.to_string(),
-        input: call.input.clone(),
-        input_ref: reference_key(call.input_ref.as_ref()),
-        status: call.status,
-        cancelled: call.cancelled,
-        asking: call.asking.clone(),
-        result: call.result,
-        title: call.title.clone(),
-        content: call.content.clone(),
-        terminals: call
-            .terminals
-            .iter()
-            .map(|terminal| terminal.result.clone())
-            .collect(),
-    };
-    let said = said_call(held, &now, &call, chat);
+    let input_changed = was.and_then(|was| was.input.as_ref()) != call.input.as_ref();
+    let ref_changed = was.and_then(|was| was.input_ref.as_ref()) != call.input_ref.as_ref();
+    let said = said_call(was, &call, chat);
     let mut out: Vec<Translated> = said
         .is_some()
         .then(|| {
-            call.terminals.iter().map(|terminal| Translated::Terminal {
-                terminal_id: terminal.resource.clone(),
-                result: terminal.result.clone(),
-            })
+            call.terminals
+                .iter()
+                .map(|(uri, result)| Translated::Terminal {
+                    terminal_id: uri.clone(),
+                    result: result.clone(),
+                })
         })
         .into_iter()
         .flatten()
@@ -641,59 +611,47 @@ fn call_said(
     out.extend(said);
     if input_changed {
         out.push(Translated::Input {
-            tool_call_id: call.id.to_string(),
-            input: call.input,
+            tool_call_id: call.id.clone(),
+            input: call.input.clone(),
         });
     }
-    if ref_changed && let Some(reference) = &call.input_ref {
+    if ref_changed && let Some((uri, _)) = &call.input_ref {
         out.push(Translated::InputRef {
             chat: chat.to_string(),
-            tool_call_id: call.id.to_string(),
-            uri: reference.uri.clone(),
+            tool_call_id: call.id.clone(),
+            uri: uri.clone(),
         });
     }
     out.extend(ask.map(Translated::Asked));
     out.extend(resolved);
     if call.cancelled {
-        out.push(Translated::Cancelled(call.id.to_string()));
+        out.push(Translated::Cancelled(call.id.clone()));
     }
-    (now, out)
+    (PartSaid::Call(Box::new(call)), out)
 }
 
-/// What `call` says that `held` did not: nothing, a patch of the same call, or a new call.
-fn said_call(
-    held: Option<&PartSaid>,
-    now: &PartSaid,
-    call: &CallReading<'_>,
-    chat: &str,
-) -> Option<Translated> {
-    let update = match held {
-        Some(PartSaid::Call { id, .. }) if id == call.id && held == Some(now) => return None,
-        Some(PartSaid::Call {
-            id,
-            content: had_content,
-            ..
-        }) if id == call.id => {
+/// What `call` says that `was` did not: nothing, a patch of the same call, or a new call.
+fn said_call(was: Option<&CallReading>, call: &CallReading, chat: &str) -> Option<Translated> {
+    let update = match was {
+        Some(was) if was == call => return None,
+        Some(was) => {
             let mut fields = ToolCallUpdateFields::new()
-                .name(call.name.to_string())
+                .name(call.name.clone())
                 .status(call.status)
                 .title(call.title.clone());
-            if call.content.is_none() && had_content.is_some() {
+            if call.content.is_none() && was.content.is_some() {
                 fields = fields.content(Vec::new());
             }
-            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call.id.to_string(), fields))
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call.id.clone(), fields))
         }
-        _ => SessionUpdate::ToolCall(
-            ToolCall::new(call.id.to_string(), call.title.clone())
-                .name(call.name.to_string())
+        None => SessionUpdate::ToolCall(
+            ToolCall::new(call.id.clone(), call.title.clone())
+                .name(call.name.clone())
                 .status(call.status),
         ),
     };
     let update = Box::new(update);
-    let unchanged = matches!(
-        held,
-        Some(PartSaid::Call { id, content, .. }) if id == call.id && *content == call.content
-    );
+    let unchanged = was.is_some_and(|was| was.content == call.content);
     Some(match &call.content {
         Some(content) if !unchanged => Translated::Call {
             chat: chat.to_string(),
@@ -813,16 +771,11 @@ fn input(input: Option<&ToolInput>) -> Option<serde_json::Value> {
     }
 }
 
-fn input_ref(input: Option<&ToolInput>) -> Option<ContentRef> {
+fn input_ref(input: Option<&ToolInput>) -> Option<(String, Option<String>)> {
     match input? {
-        ToolInput::ContentRef(reference) => Some(reference.clone()),
+        ToolInput::ContentRef(reference) => Some((reference.uri.clone(), reference.nonce.clone())),
         ToolInput::Inline(_) => None,
     }
-}
-
-/// What names a version of the content a reference points at.
-fn reference_key(reference: Option<&ContentRef>) -> Option<Box<(String, Option<String>)>> {
-    reference.map(|reference| Box::new((reference.uri.clone(), reference.nonce.clone())))
 }
 
 fn parsed(input: &str) -> serde_json::Value {
@@ -892,12 +845,16 @@ fn results(content: Option<&[ToolResultContent]>) -> Option<Vec<Block>> {
     (!said.is_empty()).then_some(said)
 }
 
-fn terminals(content: Option<&[ToolResultContent]>) -> Vec<&ToolResultTerminalContent> {
+fn terminals(
+    content: Option<&[ToolResultContent]>,
+) -> Vec<(String, Option<TerminalCommandResult>)> {
     content
         .into_iter()
         .flatten()
         .filter_map(|item| match item {
-            ToolResultContent::Terminal(terminal) => Some(terminal),
+            ToolResultContent::Terminal(terminal) => {
+                Some((terminal.resource.clone(), terminal.result.clone()))
+            }
             _ => None,
         })
         .collect()
@@ -917,7 +874,7 @@ pub(crate) fn running_terminals(chat: &ChatState) -> Vec<String> {
             _ => None,
         })
         .flat_map(terminals)
-        .map(|terminal| terminal.resource.clone())
+        .map(|(uri, _)| uri)
         .collect()
 }
 
@@ -1272,24 +1229,6 @@ pub(crate) enum Applied {
     Unread(Box<Translated>),
 }
 
-async fn cancelled<X: Send>(sink: &Sink<'_, X>, tool_call_id: &str) {
-    let held = sink
-        .find_held(|entry| match &entry.body {
-            EntryBody::ToolCallUpdate(call) if call.tool_call_id.to_string() == tool_call_id => {
-                Some((entry.id, call.clone()))
-            }
-            _ => None,
-        })
-        .await;
-    if let Some((entry, call)) = held {
-        sink.update(
-            entry,
-            EntryBody::ToolCallUpdate(call.status(v2::ToolCallStatus::Cancelled)),
-        )
-        .await;
-    }
-}
-
 /// Records `item`, answering a person's message as its key and entry, or an item whose read
 /// failed and is to be applied again.
 pub(crate) async fn apply<X: Named + Send>(
@@ -1357,7 +1296,12 @@ pub(crate) async fn apply<X: Named + Send>(
             let input = input.map_or(MaybeUndefined::Undefined, MaybeUndefined::Value);
             fold::amend_held_call(sink, &tool_call_id, |call| call.raw_input(input)).await;
         }
-        Translated::Cancelled(tool_call_id) => cancelled(sink, &tool_call_id).await,
+        Translated::Cancelled(tool_call_id) => {
+            fold::amend_held_call(sink, &tool_call_id, |call| {
+                call.status(v2::ToolCallStatus::Cancelled)
+            })
+            .await;
+        }
         Translated::Terminal {
             terminal_id,
             result,
@@ -1389,7 +1333,7 @@ mod tests {
     use serde_json::{Value, json};
     use tokio::sync::{Mutex, broadcast};
     use uniji_server::file_links::KeptLinks;
-    use uniji_server::transcript::{Origin, Sink, Transcript};
+    use uniji_server::transcript::{Sink, Transcript};
 
     use super::*;
     use crate::testing::FakeHost;
@@ -1434,12 +1378,7 @@ mod tests {
     async fn entries(states: &[ChatState]) -> Vec<uniji_protocol::entry::TranscriptEntry> {
         let transcript = Mutex::new(Transcript::<()>::default());
         let (events, _) = broadcast::channel(64);
-        let sink = Sink {
-            session_id: "ahp-session:/s",
-            transcript: &transcript,
-            events: &events,
-            origin: Origin::default(),
-        };
+        let sink = Sink::now("ahp-session:/s", &transcript, &events);
         let mut said = Said::default();
         let mut turn = FoldTurn::default();
         let linker = linker().await;
@@ -1540,6 +1479,35 @@ mod tests {
             "a b",
             "{folded:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_call_the_host_cancels_reads_cancelled() {
+        let call = |state: Value| {
+            chat(
+                &json!([]),
+                &json!({
+                    "id": "t1", "startedAt": "2026-12-11T10:00:00Z", "message": message("Go"),
+                    "responseParts": [{ "kind": "toolCall", "toolCall": state }]
+                }),
+            )
+        };
+
+        let folded = fold(&[
+            call(json!({
+                "status": "running", "toolCallId": "c1", "toolName": "shell",
+                "displayName": "Shell", "invocationMessage": "Running ls",
+                "confirmed": "not-needed"
+            })),
+            call(json!({
+                "status": "cancelled", "toolCallId": "c1", "toolName": "shell",
+                "displayName": "Shell", "invocationMessage": "Running ls",
+                "reason": "skipped"
+            })),
+        ])
+        .await;
+
+        assert_eq!(call_of(&folded)["status"], "cancelled", "{folded:#}");
     }
 
     #[tokio::test]
@@ -1735,6 +1703,34 @@ mod tests {
             })
             .collect();
         assert_eq!(read, ["ahp-chat:/c/input-1", "ahp-chat:/c/input-2"]);
+    }
+
+    #[test]
+    fn a_call_read_again_with_only_a_size_hint_or_a_terminals_title_changed_says_nothing() {
+        let read = |size_hint: u64, title: &str| {
+            chat(
+                &json!([]),
+                &json!({
+                    "id": "t1", "startedAt": "2026-12-11T10:00:00Z", "message": message("Go"),
+                    "responseParts": [{ "kind": "toolCall", "toolCall": {
+                        "status": "running", "toolCallId": "c1", "toolName": "run_in_terminal",
+                        "displayName": "Terminal", "invocationMessage": "Running ls",
+                        "toolInput": { "uri": "ahp-content:/input/c1", "sizeHint": size_hint },
+                        "confirmed": "not-needed",
+                        "content": [
+                            { "type": "terminal", "resource": "ahp-terminal:/t1", "title": title }
+                        ]
+                    } }]
+                }),
+            )
+        };
+        let mut said = Said::default();
+        let steered = HashMap::new();
+        translate(&mut said, &read(1, "ls"), &steered);
+
+        for again in [read(1, "ls"), read(2, "ls"), read(1, "ls -l")] {
+            assert_eq!(translate(&mut said, &again, &steered), []);
+        }
     }
 
     #[test]

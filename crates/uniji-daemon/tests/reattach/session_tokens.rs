@@ -5,11 +5,7 @@ use super::*;
 #[test]
 fn a_reattach_hands_out_no_new_tokens() {
     let restart = Restart::new();
-    let session = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        prompt(&state, &id).await;
-        id
-    });
+    let session = restart.first_daemon_idle();
     let before = restart.tokens_kept();
     assert_eq!(before.len(), 1, "{before:?}");
 
@@ -22,11 +18,7 @@ fn a_reattach_hands_out_no_new_tokens() {
 #[test]
 fn a_reattached_sessions_token_still_resolves() {
     let restart = Restart::new();
-    let session = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        prompt(&state, &id).await;
-        id
-    });
+    let session = restart.first_daemon_idle();
     let token = restart
         .tokens_kept()
         .keys()
@@ -77,11 +69,7 @@ fn a_token_for_a_session_gone_while_down_is_dropped() {
 #[test]
 fn a_token_survives_a_restart_that_cannot_read_its_session() {
     let restart = Restart::new();
-    let session = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        prompt(&state, &id).await;
-        id
-    });
+    let session = restart.first_daemon_idle();
     let file = restart
         .sessions_dir
         .join(uniji_daemon::session_file::transcript_file_name(&session));

@@ -4,7 +4,8 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::path::Path;
-use std::process::Command;
+
+use crate::support;
 
 pub(crate) fn uniji(home: &Path, args: &[&str]) -> (bool, String) {
     let (code, printed) = uniji_exiting(home, args);
@@ -12,18 +13,10 @@ pub(crate) fn uniji(home: &Path, args: &[&str]) -> (bool, String) {
 }
 
 fn uniji_exiting(home: &Path, args: &[&str]) -> (Option<i32>, String) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_uniji"));
-    for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("UNIJI_") {
-            command.env_remove(name);
-        }
-    }
-    let output = command
+    let output = support::uniji(home)
         .args(args)
         .arg("--data-dir")
         .arg(home.join("data"))
-        .env("HOME", home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
         .output()
         .expect("the binary runs");
     let mut printed = String::from_utf8(output.stdout).expect("utf-8 output");
@@ -81,10 +74,9 @@ fn a_reader_closing_the_pipe_early_ends_the_run_quietly() {
     use std::process::Stdio;
 
     let home = tempfile::tempdir().expect("a home");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_uniji"))
+    let mut child = support::uniji(home.path())
         .args(["docs", "--all", "--data-dir"])
         .arg(home.path().join("data"))
-        .env("HOME", home.path())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

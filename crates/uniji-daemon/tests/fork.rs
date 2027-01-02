@@ -1,6 +1,10 @@
 //! The shipped daemon's `session/fork`, served verbatim through an adapter
 //! that advertises `session/fork` and reads the AIR cut point.
 
+use crate::calls::{
+    acp_session_id, git, listed, new_session_on, prompted, settled, start, transcript,
+    user_messages,
+};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,21 +15,20 @@ use uniji_daemon::ipc::handle_request;
 use uniji_daemon::lifecycle::Lifecycle;
 use uniji_daemon::sequence::SequencedEvent;
 use uniji_daemon::session_file::transcript_file_name;
-use uniji_daemon::state::{SharedState, TurnControl};
+use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{
-    ForkLog, boot_restored, cut_reader_packages, fixture_git, forking_stub_runner, said,
+    ForkLog, boot_restored, cut_reader_packages, forking_stub_runner, said,
 };
 use uniji_protocol::daemon::DaemonRequest;
 use uniji_protocol::entry::{EntryBody, TranscriptEntry, v2};
 use uniji_protocol::{
     RpcError, error_code,
     file::UploadFileRequest,
-    prompt::{ContentBlock, ImageContent, PromptRequest, PromptRequestExt},
+    prompt::{ContentBlock, ImageContent},
     request::ClientRequest,
     session::{
         DeleteSessionRequest, ForkHistory, ForkSessionRequest, ForkSessionResponse,
-        ListSessionsRequest, ListSessionsResponse, NewSessionRequest, NewSessionResponse,
-        NewWorktree, OpenSessionRequest, OpenSessionResponse, SessionId, SessionInfo,
+        NewSessionRequest, NewWorktree, RewindMode, RewindRequest, SessionId, SessionInfo,
         SessionOrigin, fork_history,
     },
 };
@@ -64,71 +67,11 @@ fn persisting_daemon(sessions_dir: &std::path::Path) -> (Arc<SharedState>, ForkL
     (state, log)
 }
 
-async fn new_session(state: &Arc<SharedState>) -> SessionId {
-    let result = handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default().with_adapter("agent".to_string())),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string()
-}
-
-async fn transcript(state: &Arc<SharedState>, session_id: &str) -> Vec<TranscriptEntry> {
-    let result = handle_request(
-        ClientRequest::OpenSession(OpenSessionRequest {
-            session_id: session_id.to_string(),
-            limit: None,
-        }),
-        state,
-    )
-    .await
-    .expect("the session is in the session list");
-    serde_json::from_value::<OpenSessionResponse>(result)
-        .expect("decodes")
-        .transcript
-}
-
-async fn listed(state: &Arc<SharedState>) -> Vec<SessionInfo> {
-    let result = handle_request(
-        ClientRequest::ListSessions(ListSessionsRequest::default()),
-        state,
-    )
-    .await
-    .expect("lists");
-    serde_json::from_value::<ListSessionsResponse>(result)
-        .expect("decodes")
-        .sessions
-}
-
 async fn summary(state: &Arc<SharedState>, session_id: &str) -> Option<SessionInfo> {
     listed(state)
         .await
         .into_iter()
         .find(|session| session.id == session_id)
-}
-
-async fn settled(state: &Arc<SharedState>, session_id: &str) {
-    tokio::time::timeout(SOON, async {
-        loop {
-            let running = state
-                .sessions
-                .lock()
-                .await
-                .get(session_id)
-                .and_then(|entry| entry.turn.as_ref())
-                .is_some_and(TurnControl::is_running);
-            if !running {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the turn ends");
 }
 
 /// The branch a turn left checked out is recorded after the turn's end.
@@ -141,40 +84,6 @@ async fn branch_is_recorded(sessions_dir: &Path, session_id: &str, branch: &str)
     })
     .await
     .expect("the branch is recorded");
-}
-
-async fn prompted(state: &Arc<SharedState>, session_id: &str, texts: &[&str]) -> Vec<String> {
-    for text in texts {
-        handle_request(
-            ClientRequest::Prompt(PromptRequest::text(
-                session_id.to_string(),
-                (*text).to_string(),
-            )),
-            state,
-        )
-        .await
-        .expect("the prompt is accepted");
-        settled(state, session_id).await;
-    }
-    transcript(state, session_id)
-        .await
-        .iter()
-        .filter_map(|entry| match &entry.body {
-            EntryBody::UserMessage(m) => Some(m.message_id.to_string()),
-            _ => None,
-        })
-        .collect()
-}
-
-async fn prompts(state: &Arc<SharedState>, session_id: &str) -> Vec<String> {
-    transcript(state, session_id)
-        .await
-        .iter()
-        .filter_map(|entry| match said(entry) {
-            Some(("user_message", text)) => Some(text),
-            _ => None,
-        })
-        .collect()
 }
 
 async fn fork(
@@ -194,16 +103,6 @@ async fn fork(
     let forked = serde_json::from_value::<ForkSessionResponse>(result).expect("decodes");
     assert_eq!(fork_history(&forked), Some(ForkHistory::Verbatim));
     Ok(forked.session_id.to_string())
-}
-
-async fn acp_session_id(state: &Arc<SharedState>, session_id: &str) -> String {
-    state
-        .sessions
-        .lock()
-        .await
-        .get(session_id)
-        .and_then(|entry| entry.acp_session_id.clone())
-        .expect("bound")
 }
 
 async fn insert(state: &Arc<SharedState>, session_id: &str, at: usize, body: EntryBody) {
@@ -249,7 +148,7 @@ fn created(hooks: &mut tokio::sync::broadcast::Receiver<Lifecycle>, session_id: 
 #[tokio::test]
 async fn a_cut_point_reader_is_granted_a_verbatim_fork() {
     let (state, _events, _log) = daemon(cut_reader(0));
-    let source = new_session(&state).await;
+    let source = new_session_on(&state, "agent").await;
 
     let granted = summary(&state, &source)
         .await
@@ -263,7 +162,7 @@ async fn a_cut_point_reader_is_granted_a_verbatim_fork() {
 async fn a_fork_from_now_copies_the_whole_transcript_through_the_adapter() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let (state, log) = persisting_daemon(dir.path());
-    let source = new_session(&state).await;
+    let source = new_session_on(&state, "agent").await;
     prompted(&state, &source, &["one", "two"]).await;
     let mut hooks = state.lifecycle_tx.subscribe();
 
@@ -283,7 +182,7 @@ async fn a_fork_from_now_copies_the_whole_transcript_through_the_adapter() {
 #[tokio::test]
 async fn a_fork_before_a_later_prompt_cuts_after_the_agent_message_before_it() {
     let (state, _events, log) = daemon(cut_reader(0));
-    let source = new_session(&state).await;
+    let source = new_session_on(&state, "agent").await;
     let ids = prompted(&state, &source, &["one", "two"]).await;
 
     let forked = fork(&state, &source, Some(&ids[1]), Some("three"))
@@ -293,14 +192,14 @@ async fn a_fork_before_a_later_prompt_cuts_after_the_agent_message_before_it() {
 
     let (_, meta) = log.forks().pop().expect("the adapter forked");
     assert_eq!(meta, Some(air_cut("am-1")));
-    assert_eq!(prompts(&state, &forked).await, ["one", "three"]);
-    assert_eq!(prompts(&state, &source).await, ["one", "two"]);
+    assert_eq!(user_messages(&state, &forked).await, ["one", "three"]);
+    assert_eq!(user_messages(&state, &source).await, ["one", "two"]);
 }
 
 #[tokio::test]
 async fn a_fork_before_the_first_prompt_is_an_empty_session_where_the_source_runs() {
     let (state, _events, log) = daemon(cut_reader(0));
-    let source = new_session(&state).await;
+    let source = new_session_on(&state, "agent").await;
     let ids = prompted(&state, &source, &["one"]).await;
 
     let forked = fork(&state, &source, Some(&ids[0]), None)
@@ -319,24 +218,44 @@ async fn a_fork_before_the_first_prompt_is_an_empty_session_where_the_source_run
     assert_eq!(cwd(forked).await, cwd(source).await);
 }
 
-async fn placed_under(state: &Arc<SharedState>, fork: &str, source: &str) {
+async fn placed_under(state: &Arc<SharedState>, fork: &str, source: &str, through: Option<&str>) {
     let row = summary(state, fork).await.expect("listed").uniji;
+    let origin = through.map_or_else(
+        || SessionOrigin::forked(source),
+        |message| SessionOrigin::forked_through(source, message),
+    );
     assert_eq!(row.parent.as_deref(), Some(source));
-    assert_eq!(row.origin, Some(Box::new(SessionOrigin::forked(source))));
+    assert_eq!(row.origin, Some(Box::new(origin)));
+}
+
+async fn last_agent_message(state: &Arc<SharedState>, session_id: &str) -> String {
+    transcript(state, session_id)
+        .await
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.body {
+            EntryBody::AgentMessage(message) => Some(message.message_id.to_string()),
+            _ => None,
+        })
+        .expect("the agent answered")
 }
 
 #[tokio::test]
 async fn a_fork_starts_under_its_source() {
     let (state, _events, _log) = daemon(cut_reader(0));
-    let source = new_session(&state).await;
+    let source = new_session_on(&state, "agent").await;
     let ids = prompted(&state, &source, &["one", "two"]).await;
 
-    for before in [None, Some(&ids[1]), Some(&ids[0])] {
+    for (before, through) in [
+        (None, Some("am-2")),
+        (Some(&ids[1]), Some("am-1")),
+        (Some(&ids[0]), None),
+    ] {
         let forked = fork(&state, &source, before.map(String::as_str), None)
             .await
             .expect("forks");
 
-        placed_under(&state, &forked, &source).await;
+        placed_under(&state, &forked, &source, through).await;
     }
     let row = summary(&state, &source).await.expect("listed").uniji;
     assert_eq!((row.parent, row.origin), (None, None), "made from nothing");
@@ -345,20 +264,24 @@ async fn a_fork_starts_under_its_source() {
 #[tokio::test]
 async fn a_fork_of_a_fork_starts_under_the_fork() {
     let (state, _events, _log) = daemon(cut_reader(0));
-    let source = new_session(&state).await;
+    let source = new_session_on(&state, "agent").await;
     prompted(&state, &source, &["one"]).await;
     let first = fork(&state, &source, None, None).await.expect("forks");
+    prompted(&state, &first, &["two"]).await;
+    let own = last_agent_message(&state, &first).await;
+    assert_ne!(own, "am-1");
 
     let second = fork(&state, &first, None, None).await.expect("forks");
 
-    placed_under(&state, &second, &first).await;
+    placed_under(&state, &first, &source, Some("am-1")).await;
+    placed_under(&state, &second, &first, Some(&own)).await;
 }
 
 #[tokio::test]
 async fn a_fork_keeps_its_place_across_a_restart_and_its_sources_deletion() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let (state, log) = persisting_daemon(dir.path());
-    let source = new_session(&state).await;
+    let source = new_session_on(&state, "agent").await;
     prompted(&state, &source, &["one"]).await;
     let forked = fork(&state, &source, None, None).await.expect("forks");
     handle_request(
@@ -367,7 +290,7 @@ async fn a_fork_keeps_its_place_across_a_restart_and_its_sources_deletion() {
     )
     .await
     .expect("deletes");
-    placed_under(&state, &forked, &source).await;
+    placed_under(&state, &forked, &source, Some("am-1")).await;
     drop(state);
 
     let (state, _unsettled) = boot_restored(
@@ -379,7 +302,38 @@ async fn a_fork_keeps_its_place_across_a_restart_and_its_sources_deletion() {
     )
     .await;
 
-    placed_under(&state, &forked, &source).await;
+    placed_under(&state, &forked, &source, Some("am-1")).await;
+}
+
+#[tokio::test]
+async fn a_rewind_leaves_a_forks_point_and_a_restart_after_it_too() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (state, _log) = persisting_daemon(dir.path());
+    let source = new_session_on(&state, "agent").await;
+    prompted(&state, &source, &["one"]).await;
+    let forked = fork(&state, &source, None, None).await.expect("forks");
+    let own = prompted(&state, &forked, &["two"]).await;
+
+    handle_request(
+        ClientRequest::Rewind(RewindRequest {
+            session_id: forked.clone(),
+            message_id: own.last().expect("prompted").clone(),
+            mode: RewindMode::Conversation,
+        }),
+        &state,
+    )
+    .await
+    .expect("rewinds");
+
+    assert_eq!(user_messages(&state, &forked).await, ["one"]);
+    assert_eq!(last_agent_message(&state, &forked).await, "am-1");
+    placed_under(&state, &forked, &source, Some("am-1")).await;
+    let restored = uniji_daemon::restore::restore(dir.path()).await;
+    let entry = restored.sessions.get(&forked).expect("restores");
+    assert_eq!(
+        entry.origin,
+        Some(SessionOrigin::forked_through(source, "am-1"))
+    );
 }
 
 async fn refused(state: &Arc<SharedState>, log: &ForkLog, source: &str, before: &str) {
@@ -397,7 +351,7 @@ async fn refused(state: &Arc<SharedState>, log: &ForkLog, source: &str, before: 
 #[tokio::test]
 async fn a_fork_from_now_of_an_unfinished_turn_is_refused() {
     let (state, _events, log) = daemon(cut_reader(0));
-    let source = new_session(&state).await;
+    let source = new_session_on(&state, "agent").await;
     prompted(&state, &source, &["one"]).await;
     let end = transcript(&state, &source).await.len();
     insert(
@@ -421,7 +375,7 @@ async fn a_fork_from_now_of_an_unfinished_turn_is_refused() {
 #[tokio::test]
 async fn a_fork_whose_prompt_the_adapter_cannot_take_makes_no_session() {
     let (state, _events, log) = daemon(cut_reader(0));
-    let source = new_session(&state).await;
+    let source = new_session_on(&state, "agent").await;
     prompted(&state, &source, &["one"]).await;
     let count = listed(&state).await.len();
     let params = ForkSessionRequest::new(source.clone()).with_prompt(vec![ContentBlock::Image(
@@ -441,8 +395,8 @@ async fn a_fork_whose_prompt_the_adapter_cannot_take_makes_no_session() {
 async fn a_forks_prompt_carries_its_sources_upload_and_no_other_sessions() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let (state, _log) = persisting_daemon(&dir.path().join("sessions"));
-    let source = new_session(&state).await;
-    let other = new_session(&state).await;
+    let source = new_session_on(&state, "agent").await;
+    let other = new_session_on(&state, "agent").await;
     prompted(&state, &source, &["one"]).await;
     let upload_to = async |session_id: &str, data: &str| {
         let answer = handle_request(
@@ -479,7 +433,7 @@ async fn a_forks_prompt_carries_its_sources_upload_and_no_other_sessions() {
 #[tokio::test]
 async fn a_fork_from_an_unknown_prompt_is_refused() {
     let (state, _events, log) = daemon(cut_reader(0));
-    let source = new_session(&state).await;
+    let source = new_session_on(&state, "agent").await;
     prompted(&state, &source, &["one"]).await;
 
     refused(&state, &log, &source, "no-such-prompt").await;
@@ -488,7 +442,7 @@ async fn a_fork_from_an_unknown_prompt_is_refused() {
 #[tokio::test]
 async fn a_fork_before_a_steered_prompt_is_refused() {
     let (state, _events, log) = daemon(cut_reader(0));
-    let source = new_session(&state).await;
+    let source = new_session_on(&state, "agent").await;
     prompted(&state, &source, &["one", "two"]).await;
     insert(
         &state,
@@ -504,7 +458,7 @@ async fn a_fork_before_a_steered_prompt_is_refused() {
 #[tokio::test]
 async fn a_fork_after_a_turn_ending_in_tool_calls_is_refused() {
     let (state, _events, log) = daemon(cut_reader(0));
-    let source = new_session(&state).await;
+    let source = new_session_on(&state, "agent").await;
     let ids = prompted(&state, &source, &["one", "two"]).await;
     insert(
         &state,
@@ -520,7 +474,7 @@ async fn a_fork_after_a_turn_ending_in_tool_calls_is_refused() {
 #[tokio::test]
 async fn a_fork_after_an_agent_message_the_adapter_never_stamped_is_refused() {
     let (state, _events, log) = daemon(cut_reader(0));
-    let source = new_session(&state).await;
+    let source = new_session_on(&state, "agent").await;
     let ids = prompted(&state, &source, &["one", "two"]).await;
     insert(
         &state,
@@ -536,7 +490,7 @@ async fn a_fork_after_an_agent_message_the_adapter_never_stamped_is_refused() {
 #[tokio::test]
 async fn an_adapter_not_read_for_the_cut_point_is_granted_no_fork() {
     let (state, _events, log) = daemon("some-other-acp".to_string());
-    let source = new_session(&state).await;
+    let source = new_session_on(&state, "agent").await;
     prompted(&state, &source, &["one"]).await;
 
     let granted = summary(&state, &source)
@@ -570,7 +524,7 @@ async fn a_fork_tells_the_extensions_where_it_cut() {
     );
     let stub = Arc::new(uniji_daemon::extension::stub::StubExtension::default());
     state.extensions.link(vec![stub.clone()]);
-    let source = new_session(&state).await;
+    let source = new_session_on(&state, "agent").await;
     prompted(&state, &source, &["one"]).await;
     let kept = last_entry_id(&state, &source).await;
     let prompts = prompted(&state, &source, &["two"]).await;
@@ -593,15 +547,6 @@ async fn a_fork_tells_the_extensions_where_it_cut() {
         panic!("one fork call, not {:?}", stub.calls());
     };
     assert!(kept < cut && cut <= reached, "{kept} < {cut} <= {reached}");
-}
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let output = fixture_git(dir).args(args).output().expect("git runs");
-    assert!(output.status.success(), "git {args:?}: {output:?}");
-    String::from_utf8(output.stdout)
-        .expect("utf-8")
-        .trim()
-        .to_owned()
 }
 
 fn lock_reason(repo: &Path, tree: &Path) -> Option<String> {
@@ -630,23 +575,13 @@ async fn a_fork_resumed_after_its_source_and_tree_are_gone_rebuilds_the_tree() {
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
     let (state, _log) = persisting_daemon(&sessions_dir);
-    let created = handle_request(
-        ClientRequest::NewSession(
-            NewSessionRequest {
-                cwd: Some(repo.clone()),
-                ..NewSessionRequest::default()
-            }
-            .with_adapter("agent".to_string())
-            .with_worktree(NewWorktree {}),
-        ),
-        &state,
-    )
-    .await
-    .expect("the session is made");
-    let source = serde_json::from_value::<NewSessionResponse>(created)
-        .expect("decodes")
-        .session_id
-        .to_string();
+    let request = NewSessionRequest {
+        cwd: Some(repo.clone()),
+        ..NewSessionRequest::default()
+    }
+    .with_adapter("agent".to_string())
+    .with_worktree(NewWorktree {});
+    let source = start(&state, request).await;
     let tree = state.sessions.lock().await[&source]
         .worktree
         .clone()
@@ -714,7 +649,7 @@ async fn a_fork_resumed_after_its_source_and_tree_are_gone_rebuilds_the_tree() {
 #[tokio::test]
 async fn a_session_forking_itself_mid_turn_carries_its_finished_turns() {
     let (state, _events, _log) = daemon(cut_reader(0));
-    let source = new_session(&state).await;
+    let source = new_session_on(&state, "agent").await;
     prompted(&state, &source, &["one"]).await;
     {
         let sessions = state.sessions.lock().await;
@@ -751,7 +686,7 @@ async fn a_session_forking_itself_mid_turn_carries_its_finished_turns() {
         .expect("decodes")
         .session_id
         .to_string();
-    placed_under(&state, &fork, &source).await;
+    placed_under(&state, &fork, &source, Some("am-1")).await;
     let copied: Vec<_> = transcript(&state, &fork)
         .await
         .iter()
@@ -793,13 +728,7 @@ async fn a_fork_carries_its_system_prompt_or_else_its_sources_to_the_agent() {
     let params = serde_json::from_value::<NewSessionRequest>(json!({"systemPrompt": held}))
         .expect("decodes")
         .with_adapter("agent".to_string());
-    let created = handle_request(ClientRequest::NewSession(params), &state)
-        .await
-        .expect("created");
-    let source = serde_json::from_value::<NewSessionResponse>(created)
-        .expect("decodes")
-        .session_id
-        .to_string();
+    let source = start(&state, params).await;
     prompted(&state, &source, &["one"]).await;
 
     handle_request(ClientRequest::Fork(forking_with(&source, &named)), &state)
@@ -832,7 +761,7 @@ async fn a_fork_whose_system_prompt_the_adapter_cannot_take_makes_no_session() {
         ),
     ] {
         let (state, log) = instructed_daemon(&offered);
-        let source = new_session(&state).await;
+        let source = new_session_on(&state, "agent").await;
         prompted(&state, &source, &["one"]).await;
         let count = listed(&state).await.len();
         let asked = json!({"mode": mode, "content": [{"type": "text", "text": "be brief"}]});
@@ -852,7 +781,7 @@ async fn a_fork_whose_system_prompt_the_adapter_cannot_take_makes_no_session() {
 async fn a_fork_with_a_null_system_prompt_is_served_as_if_absent() {
     let offered = uniji_daemon::testing::SystemPromptLog::default();
     let (state, log) = instructed_daemon(&offered);
-    let source = new_session(&state).await;
+    let source = new_session_on(&state, "agent").await;
     prompted(&state, &source, &["one"]).await;
 
     handle_request(
@@ -896,7 +825,7 @@ fn first_title(
 #[tokio::test]
 async fn a_titled_self_fork_is_published_with_its_title() {
     let (state, mut events, _log) = daemon(cut_reader(0));
-    let source = new_session(&state).await;
+    let source = new_session_on(&state, "agent").await;
     prompted(&state, &source, &["one"]).await;
     let tokens = state.extensions.session_tokens();
     let token = tokens.mint().expect("mints");

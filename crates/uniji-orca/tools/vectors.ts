@@ -70,23 +70,17 @@ const request = JSON.stringify({ id: 'r1', method: 'status.get', params: {} })
 const toHost = [auth, request].map((plaintext) => ({ plaintext, frame: session.sealText(plaintext) }))
 
 const reply = JSON.stringify({ type: 'e2ee_authenticated', v: 2, transcriptHashB64: session.transcriptHashB64 })
-const sealToClient = (payload: Uint8Array, payloadKind: 'text' | 'binary', counter: bigint) =>
+const sealToClient = (payload: Uint8Array, counter: bigint) =>
   framing.sealMobileE2EEV2Frame({
     payload,
     key: keys.desktopToMobileKey,
     sessionId: keys.sessionId,
     direction: 'desktop-to-mobile',
-    payloadKind,
+    payloadKind: 'text',
     counter
   })
 const toClient = [
-  { kind: 'text', counter: 0, plaintext: reply, frame: b64(sealToClient(Buffer.from(reply), 'text', 0n)) },
-  {
-    kind: 'binary',
-    counter: 1,
-    payloadHex: '00010203',
-    frameHex: hex(sealToClient(Uint8Array.of(0, 1, 2, 3), 'binary', 1n))
-  }
+  { kind: 'text', counter: 0, plaintext: reply, frame: b64(sealToClient(Buffer.from(reply), 0n)) }
 ]
 
 console.log(

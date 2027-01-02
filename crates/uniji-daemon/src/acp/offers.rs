@@ -1,5 +1,7 @@
 //! What an adapter's `initialize` offered, carried onto each session it binds.
 
+use agent_client_protocol::Agent;
+use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema as v1;
 
 use uniji_protocol::{
@@ -12,6 +14,7 @@ use uniji_protocol::{
 
 use super::cursor_models::CURSOR_SIGN_IN;
 use crate::agent_auth::AuthOffer;
+use crate::channel::TitleHandle;
 
 /// How an adapter gets its own session back after a restart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +69,7 @@ pub(super) fn offers_of(initialized: &v1::InitializeResponse, auth: AuthOffer) -
                         .map(|agent| agent.name.as_str()),
                 ),
             options: sessions.options.is_some(),
+            title: sessions.title.is_some(),
         },
         system_prompt: crate::system_prompt::offered(&initialized.agent_capabilities),
         setup: crate::client_setup::offered(&initialized.agent_capabilities),
@@ -91,6 +95,18 @@ pub(super) struct Offers {
     pub(super) auth: AuthOffer,
 }
 
+impl Offers {
+    pub(super) fn title_handle(
+        &self,
+        cx: &ConnectionTo<Agent>,
+        acp_session_id: &str,
+    ) -> Option<TitleHandle> {
+        self.verbs
+            .title
+            .then(|| TitleHandle::new(cx.clone().into_raw(), acp_session_id.to_owned()))
+    }
+}
+
 #[derive(Clone, Copy)]
 #[allow(clippy::struct_excessive_bools)]
 pub(super) struct SessionVerbs {
@@ -99,6 +115,7 @@ pub(super) struct SessionVerbs {
     pub(super) archive: bool,
     pub(super) fork: bool,
     pub(super) options: bool,
+    pub(super) title: bool,
 }
 
 /// ACP v1's booleans as v2's objects, where `{}` grants and absence refuses.

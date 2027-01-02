@@ -10,15 +10,19 @@ use agent_client_protocol::v1::schema::{
     RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
 };
 use anyhow::Result;
+use serde_json::Value;
 use tokio::sync::oneshot;
+use uniji_server::sync::locked;
 
 use uniji_config::ADAPTER_ID_SEPARATOR;
 use uniji_protocol::entry::{self, lift_v1, v2};
 use uniji_protocol::{
     elicitation::{ElicitationRequestedNotification, ElicitationSchema, mark_order, unmark_order},
     entry::{ElicitationBody, EntryId},
+    meta,
     permission::PermissionRequestedNotification,
     session::SessionId,
+    tool_call::{ToolCallMeta, ToolCallSource},
 };
 use uniji_server::air::{AirName, permission_reason};
 use uniji_server::elicitation::Unraisable;
@@ -27,8 +31,10 @@ use uniji_server::fold::{TurnState, apply_call};
 use super::between_turns::note_ask_settled;
 use super::sink::DaemonSink;
 use super::turn::agent_dir;
-use crate::asks::{AgentGone, AskHold, AskScope, Kind, Lease, Recorded};
-use crate::elicitation::{Eliciting, OrderedForm, Unrepresentable, deadline_from_meta, normalize};
+use crate::asks::{AgentGone, Arrival, AskHold, AskScope, Kind, Lease, Recorded};
+use crate::elicitation::{
+    Eliciting, OrderedForm, Unrepresentable, deadline_from_meta, is_async, normalize,
+};
 use crate::elicitation_lease::{Asked, Elicitation};
 use crate::permission::{Permission, RequestedPermission};
 use crate::session_file::{Transcript, now_ms, record_entry};
@@ -63,11 +69,7 @@ impl<T> OpenRequest<T> {
     }
 
     fn answer(&self, answer: Result<T, agent_client_protocol::Error>) -> Result<(), AgentGone> {
-        let respond = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        let respond = locked(&self.0).take();
         respond.ok_or(AgentGone)?(answer).map_err(|error| {
             tracing::warn!(%error, "the agent's connection took no answer");
             AgentGone
@@ -86,6 +88,7 @@ pub(super) async fn await_permission(
     generation: u64,
     request: RequestPermissionRequest,
     open: OpenRequest<RequestPermissionResponse>,
+    arrival: Arrival,
 ) {
     let from = asker(
         &state,
@@ -104,7 +107,7 @@ pub(super) async fn await_permission(
     }
     let dir = agent_dir(&state, &session_id).await;
     let request = link_call_media(&state, request).await;
-    let requested = requested_permission(&request, dir.as_deref());
+    let mut requested = requested_permission(&request, dir.as_deref());
     if !uniji_server::permission::raisable(&requested.options) {
         tracing::warn!(%adapter, "permission request offers no option; refused");
         let _ = open.answer(Err(agent_client_protocol::Error::invalid_params()));
@@ -117,9 +120,22 @@ pub(super) async fn await_permission(
     if let Some(call) = uniji_server::permission::subject_call(requested.subject.as_ref()) {
         apply_in_order(&state, &session_id, call).await;
     }
+    if let Some((transcript, holder)) =
+        call_holder(&state, &session_id, from.child.as_deref()).await
+    {
+        let sink = DaemonSink {
+            session_id: &holder,
+            transcript: &transcript,
+            state: &state,
+        };
+        requested.command = shell_command(&request.tool_call, &transcript).await;
+        uniji_server::permission::describe_subject(&sink, &mut requested.subject).await;
+    }
     #[cfg(test)]
     state.stalls.ask.wait(&session_id).await;
-    let hold = hold_of(&state, &session_id, arrived, from.child.is_some()).await;
+    let hold = hold_of(&state, &session_id, arrived, from.child.is_some())
+        .await
+        .arrived(arrival);
     // Recorded pending, before the broadcast: a client re-reading on the notification finds it,
     // and it sits where the agent asked rather than below what streamed while a person decided.
     let (params, answer, recorded) = raise_permission(
@@ -147,6 +163,74 @@ pub(super) async fn await_permission(
     // The registry drops the sender of a request withdrawn rather than answered.
     let _ = answer.await;
     note_ask_settled(&state, &session_id).await;
+}
+
+/// The transcript and session holding an ask's call: a sub-agent's ask is raised on its root,
+/// and its call is on the sub-agent's own transcript.
+async fn call_holder(
+    state: &Arc<SharedState>,
+    session_id: &SessionId,
+    child: Option<&str>,
+) -> Option<(Arc<Transcript>, SessionId)> {
+    let child = child
+        .map(|agent_id| crate::subagent_sessions::child_id(session_id, agent_id))
+        .and_then(|id| Some((state.subagents.get(&id)?.transcript, id)));
+    match child {
+        Some(held) => Some(held),
+        None => Some((transcript_of(state, session_id).await?, session_id.clone())),
+    }
+}
+
+/// Members of a shell call's `rawInput` that ask for more than running its command: codex-acp's
+/// network address and extra permissions, and Claude's way out of its sandbox.
+const BEYOND_THE_COMMAND: [&str; 3] = ["url", "additionalPermissions", "dangerouslyDisableSandbox"];
+
+/// How codex-acp titles a request for a host, the one trace of it where the protocol is a SOCKS
+/// one: its `url` is for http and https alone (`CommandReporter.permission`, read 2027-01-01).
+const NETWORK_TITLE: &str = " network access to ";
+
+/// The command `call` runs in a shell, when that is all its request asks for.
+async fn shell_command(call: &v1::ToolCallUpdate, transcript: &Transcript) -> Option<String> {
+    let input = call.fields.raw_input.as_ref()?;
+    let command = input.get("command")?.as_str()?;
+    let asks = |member| {
+        !matches!(
+            input.get(member),
+            None | Some(Value::Null | Value::Bool(false))
+        )
+    };
+    let for_a_host = |title: &String| title.contains(NETWORK_TITLE);
+    if BEYOND_THE_COMMAND.into_iter().any(asks)
+        || call.fields.title.as_ref().is_some_and(for_a_host)
+    {
+        return None;
+    }
+    let id = call.tool_call_id.to_string();
+    let held = transcript.lock().await;
+    let held = held.iter().rev().find_map(|entry| match &entry.body {
+        entry::EntryBody::ToolCallUpdate(held) if held.tool_call_id.to_string() == id => Some(held),
+        _ => None,
+    });
+    runs_in_a_shell(call, held).then(|| command.to_string())
+}
+
+/// claude-agent-acp's request names no kind, so the held call's stands. Another tool can take a
+/// `command` that is no shell's, as an editor's `create`.
+pub(super) fn runs_in_a_shell(
+    call: &v1::ToolCallUpdate,
+    held: Option<&v2::ToolCallUpdate>,
+) -> bool {
+    let is_shell = match call.fields.kind {
+        Some(kind) => kind == v1::ToolKind::Execute,
+        None => held.is_some_and(|held| held.kind.value() == Some(&v2::ToolKind::Execute)),
+    };
+    let marks: Option<ToolCallMeta> =
+        held.and_then(|held| meta::get(held.meta.value(), meta::key::TOOL_CALL));
+    let is_mcp = matches!(
+        marks.and_then(|marks| marks.source),
+        Some(ToolCallSource::Mcp { .. })
+    );
+    is_shell && !is_mcp
 }
 
 /// Raises an allow-or-reject ask the daemon itself puts to the person on `session_id`'s card,
@@ -259,6 +343,7 @@ pub(super) fn requested_permission(
             .filter_map(|option| lift_v1(option).ok())
             .collect(),
         meta: request.meta.clone(),
+        command: None,
     }
 }
 
@@ -316,7 +401,7 @@ async fn hold_of(
     subagent: bool,
 ) -> AskHold {
     match arrived {
-        _ if subagent => AskHold::SUBAGENT,
+        _ if subagent => AskHold::subagent(),
         AskScope::Turn => arrived.into(),
         _ => ask_scope(state, session_id).await.into(),
     }
@@ -516,6 +601,7 @@ pub(super) async fn await_elicitation(
     generation: u64,
     request: OrderedForm,
     responder: Responder<CreateElicitationResponse>,
+    arrival: Arrival,
 ) {
     let cancellation = responder.cancellation();
     let open = OpenRequest::of(responder);
@@ -538,7 +624,12 @@ pub(super) async fn await_elicitation(
     let cancelled_on_arrival = cancel_sent(&state, &session_id).await;
     #[cfg(test)]
     state.stalls.ask.wait(&session_id).await;
-    let hold = hold_of(&state, &session_id, arrived, from.child.is_some()).await;
+    let no_turn_waits = is_async(asked.meta.as_ref());
+    let hold = match from.child {
+        None if no_turn_waits => AskHold::until_message(),
+        ref child => hold_of(&state, &session_id, arrived, child.is_some()).await,
+    }
+    .arrived(arrival);
     let (params, answer, recorded) = raise_elicitation(
         &state,
         session_id,
@@ -552,7 +643,8 @@ pub(super) async fn await_elicitation(
         %adapter,
         elicitation_id = %params.elicitation_id,
         session_id = %params.session_id,
-        "holding a turn open for a client to answer an elicitation",
+        no_turn_waits,
+        "holding an elicitation open for a client to answer",
     );
     let (_lease, session_id) = hold_open::<Elicitation>(
         &state,

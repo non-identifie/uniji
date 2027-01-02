@@ -24,7 +24,8 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use futures::future::BoxFuture;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
+use uniji_server::sync::locked;
 
 use crate::adapter_exit::AdapterExit;
 use crate::lifecycle::{CloseReason, Lifecycle};
@@ -68,10 +69,7 @@ impl ReadySignal {
     fn take(&self) -> Option<BringUpTx> {
         // Recovered from poison rather than propagated: a missed signal would hang a pending
         // session forever.
-        match self.tx.lock() {
-            Ok(mut slot) => slot.take(),
-            Err(poisoned) => poisoned.into_inner().take(),
-        }
+        locked(&self.tx).take()
     }
 
     /// Report that this connection is up and serving.
@@ -212,11 +210,6 @@ struct Held {
     sessions: HashSet<String>,
 }
 
-fn lock_held(held: &std::sync::Mutex<Option<Held>>) -> std::sync::MutexGuard<'_, Option<Held>> {
-    held.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 struct AdapterHandle {
     runner: AdapterRunner,
     /// The sessions an adopted host's adapter already holds, which bind
@@ -286,7 +279,7 @@ pub(crate) struct GenerationHold {
 
 impl Drop for GenerationHold {
     fn drop(&mut self) {
-        let mut generations = lock_generations(&self.generations);
+        let mut generations = locked(&self.generations);
         if let Some(generation) = generations.get_mut(&self.key) {
             generation.holds = generation.holds.saturating_sub(1);
             if generation.holds == 0 {
@@ -294,14 +287,6 @@ impl Drop for GenerationHold {
             }
         }
     }
-}
-
-fn lock_generations(
-    generations: &Generations,
-) -> std::sync::MutexGuard<'_, HashMap<(String, u64), Generation>> {
-    generations
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[derive(Clone)]
@@ -350,7 +335,7 @@ impl AdapterRegistry {
     /// after its last one dropped finds its end forgotten.
     pub(crate) fn hold(&self, adapter: &str, generation: u64) -> GenerationHold {
         let key = (adapter.to_string(), generation);
-        lock_generations(&self.generations)
+        locked(&self.generations)
             .entry(key.clone())
             .or_default()
             .holds += 1;
@@ -361,14 +346,14 @@ impl AdapterRegistry {
     }
 
     fn record_ended(&self, adapter: &str, generation: u64, ended: Ended) {
-        lock_generations(&self.generations)
+        locked(&self.generations)
             .entry((adapter.to_string(), generation))
             .or_default()
             .ended = Some(ended);
     }
 
     fn ended(&self, adapter: &str, generation: u64) -> Option<Ended> {
-        lock_generations(&self.generations)
+        locked(&self.generations)
             .get(&(adapter.to_string(), generation))
             .and_then(|generation| generation.ended.clone())
     }
@@ -414,7 +399,7 @@ impl AdapterRegistry {
             }
         }
         if let Some(runner_for) = runner_for {
-            let floors = self.lock_floors();
+            let floors = locked(&self.unhandled_floors);
             for name in &names {
                 if !handles.contains_key(name) {
                     let next = floors.get(name).copied().unwrap_or(1);
@@ -457,15 +442,9 @@ impl AdapterRegistry {
             handle.next_generation.fetch_max(next, Ordering::SeqCst);
             return;
         }
-        let mut floors = self.lock_floors();
+        let mut floors = locked(&self.unhandled_floors);
         let floor = floors.entry(name.to_string()).or_insert(next);
         *floor = (*floor).max(next);
-    }
-
-    fn lock_floors(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
-        self.unhandled_floors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn read_declared(&self) -> std::sync::RwLockReadGuard<'_, Vec<String>> {
@@ -494,7 +473,7 @@ impl AdapterRegistry {
 
     #[cfg(test)]
     pub(crate) fn generations_kept(&self) -> usize {
-        lock_generations(&self.generations).len()
+        locked(&self.generations).len()
     }
 
     /// Raise each named adapter's generation counter above the highest
@@ -522,7 +501,7 @@ impl AdapterRegistry {
         {
             *slot = None;
         }
-        let mut held = lock_held(&handle.held);
+        let mut held = locked(&handle.held);
         if held
             .as_ref()
             .is_some_and(|held| held.generation == generation)
@@ -547,7 +526,7 @@ impl AdapterRegistry {
             && live.generation == generation
         {
             live.retiring = true;
-            lock_retiring(&handle.retiring).insert(generation, live.cmd_tx.clone());
+            locked(&handle.retiring).insert(generation, live.cmd_tx.clone());
         }
     }
 
@@ -565,14 +544,14 @@ impl AdapterRegistry {
     /// Lets go of a retired connection, which ends it once nothing else holds it.
     pub(crate) fn release_retired(&self, name: &str, generation: u64) {
         if let Some(handle) = self.handle(name) {
-            lock_retiring(&handle.retiring).remove(&generation);
+            locked(&handle.retiring).remove(&generation);
         }
     }
 
     /// [`Self::take_held`]'s answer, leaving it to be taken.
     pub(crate) fn holds_held(&self, name: &str, generation: u64, acp_session_id: &str) -> bool {
         self.handle(name).is_some_and(|handle| {
-            lock_held(&handle.held).as_ref().is_some_and(|held| {
+            locked(&handle.held).as_ref().is_some_and(|held| {
                 held.generation == generation && held.sessions.contains(acp_session_id)
             })
         })
@@ -582,19 +561,11 @@ impl AdapterRegistry {
     /// `generation` when it was adopted; true once, for its first bind.
     pub(crate) fn take_held(&self, name: &str, generation: u64, acp_session_id: &str) -> bool {
         self.handle(name).is_some_and(|handle| {
-            lock_held(&handle.held).as_mut().is_some_and(|held| {
+            locked(&handle.held).as_mut().is_some_and(|held| {
                 held.generation == generation && held.sessions.remove(acp_session_id)
             })
         })
     }
-}
-
-fn lock_retiring(
-    retiring: &std::sync::Mutex<HashMap<u64, mpsc::UnboundedSender<DaemonCommand>>>,
-) -> std::sync::MutexGuard<'_, HashMap<u64, mpsc::UnboundedSender<DaemonCommand>>> {
-    retiring
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The command channel of `name`'s connection `generation`, whether it holds
@@ -611,7 +582,7 @@ pub async fn sender_for(
     {
         return Some(live.cmd_tx.clone());
     }
-    lock_retiring(&handle.retiring)
+    locked(&handle.retiring)
         .get(&generation)
         .filter(|cmd_tx| !cmd_tx.is_closed())
         .cloned()
@@ -701,13 +672,13 @@ pub(crate) async fn retire_if_upgraded(
         return false;
     };
     // The slot's lock is held across a fresh connection's bring-up.
-    if lock_retiring(&handle.retiring).contains_key(&generation) {
+    if locked(&handle.retiring).contains_key(&generation) {
         return true;
     }
     let mut slot = handle.connection.lock().await;
     match slot.as_mut() {
         Some(live) if live.generation == generation => retire_upgraded(state, &handle, name, live),
-        _ => lock_retiring(&handle.retiring).contains_key(&generation),
+        _ => locked(&handle.retiring).contains_key(&generation),
     }
 }
 
@@ -731,7 +702,7 @@ fn retire_upgraded(
     };
     tracing::info!(adapter = %name, generation = live.generation, "retiring an adapter host whose adapter was upgraded or redeclared");
     live.retiring = true;
-    lock_retiring(&handle.retiring).insert(live.generation, live.cmd_tx.clone());
+    locked(&handle.retiring).insert(live.generation, live.cmd_tx.clone());
     crate::drain::retire(state, name.to_string(), live.generation, socket);
     true
 }
@@ -755,7 +726,7 @@ pub(crate) async fn retire_undeclared(state: &Arc<SharedState>, name: &str) {
     };
     tracing::info!(adapter = %name, generation = live.generation, "retiring an adapter host whose adapter is no longer declared");
     live.retiring = true;
-    lock_retiring(&handle.retiring).insert(live.generation, live.cmd_tx.clone());
+    locked(&handle.retiring).insert(live.generation, live.cmd_tx.clone());
     crate::drain::retire(
         state,
         name.to_string(),
@@ -798,7 +769,7 @@ pub(crate) async fn adopt(
     handle
         .next_generation
         .fetch_max(generation.saturating_add(1), Ordering::SeqCst);
-    *lock_held(&handle.held) = Some(Held {
+    *locked(&handle.held) = Some(Held {
         generation,
         sessions: held.into_iter().collect(),
     });
@@ -815,7 +786,7 @@ pub(crate) async fn adopt(
     )
     .await;
     if adopted.is_err() {
-        *lock_held(&handle.held) = None;
+        *locked(&handle.held) = None;
     } else if let Some(live) = slot.as_mut() {
         live.adopting = true;
     }
@@ -988,6 +959,7 @@ async fn end_adapter_sessions(
                 // These hold the dead connection; the rebind rebuilds them.
                 entry.config_handle = None;
                 entry.steer_handle = None;
+                entry.title_handle = None;
                 entry.prompt_capabilities = None;
                 Lost {
                     session_id: id.clone(),
@@ -1015,6 +987,21 @@ async fn end_adapter_sessions(
             reason: CloseReason::AdapterExited,
         });
     }
+}
+
+/// Sends the command `command` makes and waits for its reply; `connection` names it in a refusal.
+pub(crate) async fn ask<T>(
+    cmd_tx: &mpsc::UnboundedSender<DaemonCommand>,
+    connection: &str,
+    command: impl FnOnce(oneshot::Sender<T>) -> DaemonCommand,
+) -> Result<T, RpcError> {
+    let (reply, replied) = oneshot::channel();
+    cmd_tx
+        .send(command(reply))
+        .map_err(|_| RpcError::unreachable(format!("{connection} connection is not running")))?;
+    replied
+        .await
+        .map_err(|_| RpcError::unreachable(format!("{connection} connection dropped the reply")))
 }
 
 #[cfg(test)]

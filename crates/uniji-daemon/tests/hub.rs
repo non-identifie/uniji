@@ -2,6 +2,7 @@
 //! beside its own over one client connection, each request reaching the server whose list
 //! holds its session.
 
+use crate::calls::new_session_on;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,15 +13,16 @@ use uniji_client::backends::{Connectors, Declared};
 use uniji_client::hub::Relays;
 use uniji_client::{ChannelLink, Link};
 use uniji_config::{BackendKind, Credential};
-use uniji_daemon::ipc::handle_request;
 use uniji_daemon::state::SharedState;
-use uniji_daemon::testing::{ConfigOptionsStub, harness, session_options_stub_runner};
+use uniji_daemon::testing::{
+    Altered, ConfigOptionsStub, boot_restored, harness, harness_at, relay_daemons_altered,
+    session_options_stub_runner,
+};
 use uniji_daemon::transport::{ByteLines, ByteSink};
 use uniji_protocol::{
     initialize::{Implementation, InitializeRequest, InitializeRequestExt},
     method, notification,
-    request::ClientRequest,
-    session::{NewSessionRequest, NewSessionResponse},
+    session::NewSessionRequest,
 };
 
 const SOON: Duration = Duration::from_secs(5);
@@ -210,16 +212,7 @@ async fn daemon_with_a_session() -> (Arc<SharedState>, String) {
         "claude".to_string(),
         session_options_stub_runner("acp", ConfigOptionsStub::new()),
     )]);
-    let created = handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default().with_adapter("claude".to_string())),
-        &state,
-    )
-    .await
-    .expect("the adapter starts");
-    let id = serde_json::from_value::<NewSessionResponse>(created)
-        .expect("decodes")
-        .session_id
-        .to_string();
+    let id = new_session_on(&state, "claude").await;
     (state, id)
 }
 
@@ -266,7 +259,11 @@ const SESSION_ROUTED: &[&str] = &[
     method::MARK_READ,
     method::SET_MARK,
     method::SET_PARENT,
+    method::DETACH,
     method::DISARM_ARCHIVE,
+    method::DIFF,
+    method::REFERENCES,
+    method::EXPLAIN,
     method::SET_CONFIG_OPTION,
     method::FILE_FETCH,
     method::SESSION_OPTIONS,
@@ -443,6 +440,57 @@ async fn the_daemons_session_moves_under_a_relayed_one() {
         state.sessions.lock().await[&own].parent.as_deref(),
         Some(relayed)
     );
+}
+
+#[tokio::test]
+async fn a_session_moved_under_a_relayed_bot_is_listed_there_after_a_restart() {
+    let stub = |agent: &str| {
+        vec![(
+            agent.to_string(),
+            session_options_stub_runner("acp", ConfigOptionsStub::new()),
+        )]
+    };
+    let dir = tempfile::tempdir().expect("temp dir");
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir(&sessions).expect("a sessions directory");
+    let tokens = dir.path().join("relay-tokens.json");
+    let (peer, _events) = harness(stub("assistant"));
+    let bot = new_session_on(&peer, "assistant").await;
+    let relay_bots = |state: &Arc<SharedState>| {
+        relay_daemons_altered(
+            state,
+            &[("desk", None, peer.clone())],
+            &tokens,
+            Altered::BotRows,
+        );
+    };
+    let own = {
+        let (state, _events) = harness_at(sessions.clone(), stub("claude"));
+        let own = new_session_on(&state, "claude").await;
+        relay_bots(&state);
+        let moved = Client::to(&state)
+            .await
+            .call(method::SET_PARENT, json!({"sessionId": own, "parent": bot}))
+            .await;
+        assert_eq!(moved["result"], json!({}), "{moved}");
+        own
+    };
+
+    let (state, _unsettled) = boot_restored(&sessions, stub("claude")).await;
+    relay_bots(&state);
+    let listed = Client::to(&state)
+        .await
+        .call(method::LIST_SESSIONS, json!({}))
+        .await;
+
+    let row = |id: &str| {
+        listed["result"]["sessions"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["sessionId"] == id))
+            .unwrap_or_else(|| panic!("{id} is listed; got {listed}"))
+    };
+    assert!(row(&bot)["_meta"]["sh.uniji/bot"].is_object(), "{listed}");
+    assert_eq!(row(&own)["_meta"]["sh.uniji/session"]["parent"], json!(bot));
 }
 
 #[tokio::test]

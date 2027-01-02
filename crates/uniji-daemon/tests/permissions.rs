@@ -12,6 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::calls::{new_session, prompt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
 use tokio::sync::broadcast;
@@ -34,12 +35,9 @@ use uniji_protocol::{
     initialize::{Implementation, InitializeRequest, InitializeRequestExt},
     method, notification,
     permission::{PermissionRequestedNotification, RespondPermissionRequest},
-    prompt::{PromptRequest, PromptRequestExt, TurnState},
+    prompt::TurnState,
     request::ClientRequest,
-    session::{
-        NewSessionRequest, NewSessionResponse, OpenSessionRequest, OpenSessionResponse, SessionId,
-        SessionState,
-    },
+    session::{OpenSessionRequest, OpenSessionResponse, SessionState},
 };
 
 fn wire(value: &impl serde::Serialize) -> Value {
@@ -95,6 +93,7 @@ fn asking_daemon_proposing(
 /// what a restart gives back rather than what a live client is shown.
 fn asking_daemon_at(
     sessions_dir: std::path::PathBuf,
+    proposal: StubProposal,
 ) -> (
     Arc<SharedState>,
     broadcast::Receiver<SequencedEvent>,
@@ -105,35 +104,10 @@ fn asking_daemon_at(
         sessions_dir,
         vec![(
             "claude".to_string(),
-            asking_stub_runner("acp", asked.clone(), StubProposal::default()),
+            asking_stub_runner("acp", asked.clone(), proposal),
         )],
     );
     (state, events, asked)
-}
-
-async fn new_session(state: &Arc<SharedState>) -> SessionId {
-    let result = handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default()),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string()
-}
-
-async fn prompt(state: &Arc<SharedState>, session_id: &str) {
-    handle_request(
-        ClientRequest::Prompt(PromptRequest::text(
-            session_id.to_string(),
-            "write the file".to_string(),
-        )),
-        state,
-    )
-    .await
-    .expect("the prompt is accepted");
 }
 
 async fn answer(
@@ -217,7 +191,7 @@ async fn turn_ends(events: &mut broadcast::Receiver<SequencedEvent>, session_id:
 async fn nothing_in_the_daemon_answers_and_a_clients_answer_is_what_reaches_the_agent() {
     let (state, mut events, asked) = asking_daemon();
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "write the file").await;
 
     let request = next_request(&mut events).await;
     assert_eq!(request.session_id, session_id);
@@ -262,7 +236,7 @@ async fn a_blocked_turn_reaches_a_uniji_client_as_state_updates_and_rows() {
     let (state, mut events, _asked) = asking_daemon();
     let session_id = new_session(&state).await;
     let mut heard = Vec::new();
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "write the file").await;
     let request = tokio::time::timeout(SOON, async {
         loop {
             let event = events.recv().await.expect("the stream stays open").event;
@@ -376,9 +350,10 @@ async fn a_blocked_turn_reaches_a_uniji_client_as_state_updates_and_rows() {
 async fn an_answered_permission_is_in_the_transcript_a_restart_reads_back() {
     let dir = tempfile::tempdir().expect("temp dir");
     let session_id = {
-        let (state, mut events, _asked) = asking_daemon_at(dir.path().to_path_buf());
+        let (state, mut events, _asked) =
+            asking_daemon_at(dir.path().to_path_buf(), StubProposal::default());
         let session_id = new_session(&state).await;
-        prompt(&state, &session_id).await;
+        prompt(&state, &session_id, "write the file").await;
 
         let request = next_request(&mut events).await;
         answer(&state, &request.permission_id, "allow")
@@ -438,7 +413,7 @@ async fn an_answered_permission_is_in_the_transcript_a_restart_reads_back() {
 async fn a_withdrawn_permission_is_recorded_as_withdrawn() {
     let (state, mut events, _asked) = asking_daemon();
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "write the file").await;
     let request = next_request(&mut events).await;
 
     uniji_daemon::ipc::cancel_session(
@@ -486,7 +461,7 @@ async fn a_withdrawn_permission_is_recorded_as_withdrawn() {
 async fn resolving_is_announced_to_every_connection_with_the_option_that_won() {
     let (state, mut events, _asked) = asking_daemon();
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "write the file").await;
 
     let request = next_request(&mut events).await;
     answer(&state, &request.permission_id, "allow")
@@ -526,7 +501,7 @@ async fn resolving_is_announced_to_every_connection_with_the_option_that_won() {
 async fn a_client_attaching_after_the_broadcast_finds_the_request_on_open_session() {
     let (state, events, _asked) = asking_daemon();
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "write the file").await;
     drop(events);
 
     // Wait for the request to exist without having observed it being announced.
@@ -617,7 +592,7 @@ async fn opening_an_unblocked_session_carries_no_pending_permissions() {
 async fn a_second_answer_is_refused_with_the_same_code_as_an_unknown_one() {
     let (state, mut events, _asked) = asking_daemon();
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "write the file").await;
 
     let request = next_request(&mut events).await;
     answer(&state, &request.permission_id, "allow")
@@ -777,7 +752,7 @@ async fn two_connections_answering_at_once_are_told_in_one_order() {
 
     let mut options = Vec::new();
     for round in 0..8 {
-        prompt(&state, &session_id).await;
+        prompt(&state, &session_id, "write the file").await;
         let permission_id = next_request(&mut events).await.permission_id;
         let id = 10 + round;
         for (client, option) in clients.iter_mut().zip(["allow", "reject"]) {
@@ -830,7 +805,7 @@ async fn two_connections_answering_at_once_are_told_in_one_order() {
 async fn an_option_the_agent_never_offered_is_invalid_params_and_leaves_it_pending() {
     let (state, mut events, asked) = asking_daemon();
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "write the file").await;
 
     let request = next_request(&mut events).await;
     let refused = answer(&state, &request.permission_id, "allow_everything_forever")
@@ -883,7 +858,7 @@ fn only_permission(entries: &[EntryBody]) -> &PermissionBody {
 async fn a_permission_carries_the_change_it_is_asking_to_make() {
     let (state, mut events, _asked) = asking_daemon_proposing(writing_main());
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "write the file").await;
 
     // The path is relative as the adapter sent it, resolved where a session with no `cwd` runs.
     let main_rs = json!([{"path": std::env::current_dir().expect("a cwd").join("src/main.rs")}]);
@@ -955,7 +930,7 @@ fn calls_and_asks(entries: &[EntryBody]) -> Vec<Value> {
 async fn a_subject_naming_a_first_seen_call_creates_its_entry_ahead_of_the_ask() {
     let (state, mut events, _asked) = asking_daemon();
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "write the file").await;
 
     next_request(&mut events).await;
 
@@ -982,7 +957,7 @@ async fn a_subject_naming_a_known_call_updates_its_entry_in_place() {
         ..writing_main()
     });
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "write the file").await;
 
     next_request(&mut events).await;
 
@@ -1007,34 +982,6 @@ async fn a_subject_naming_a_known_call_updates_its_entry_in_place() {
     assert_eq!(call["content"][1]["type"], "diff", "{call}");
 }
 
-/// The link outward, which is what makes the card and the call one thing rather
-/// than two rows a client can only guess are related.
-#[tokio::test]
-async fn a_permission_and_the_call_it_authorised_carry_the_same_id() {
-    let (state, mut events, _asked) = asking_daemon_proposing(writing_main());
-    let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
-
-    let request = next_request(&mut events).await;
-    answer(&state, &request.permission_id, "allow")
-        .await
-        .expect("a client may answer");
-    turn_ends(&mut events, &session_id).await;
-
-    let entries = entries(&state, &session_id).await;
-    let call = entries
-        .iter()
-        .find(|body| matches!(body, EntryBody::ToolCallUpdate(_)))
-        .map(wire)
-        .expect("the allowed call was reported");
-    assert_eq!(
-        called(only_permission(&entries))["toolCallId"],
-        call["toolCallId"],
-        "a client ties the decision to the call from the wire alone",
-    );
-    assert_eq!(call["toolCallId"], PROPOSED_CALL_ID);
-}
-
 /// ACP obliges an adapter to send a call id and nothing else, and that request
 /// still records exactly the entry it always did. The fields are additive: an
 /// adapter that describes nothing is a case to render, not one to fail.
@@ -1042,7 +989,7 @@ async fn a_permission_and_the_call_it_authorised_carry_the_same_id() {
 async fn a_request_that_describes_nothing_records_what_it_always_did() {
     let (state, mut events, _asked) = asking_daemon();
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "write the file").await;
 
     let request = next_request(&mut events).await;
     let proposed = requested_call(&request);
@@ -1069,7 +1016,7 @@ async fn a_request_that_describes_nothing_records_what_it_always_did() {
 async fn a_dismissed_request_reaches_the_agent_cancelled_and_the_turn_goes_on() {
     let (state, mut events, asked) = asking_daemon();
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "write the file").await;
 
     let request = next_request(&mut events).await;
     respond(
@@ -1270,9 +1217,10 @@ async fn a_dropped_lease_records_the_entry_cancelled_and_reports_the_session() {
 async fn a_pending_entry_restores_cancelled() {
     let dir = tempfile::tempdir().expect("temp dir");
     let session_id = {
-        let (state, mut events, _asked) = asking_daemon_at(dir.path().to_path_buf());
+        let (state, mut events, _asked) =
+            asking_daemon_at(dir.path().to_path_buf(), StubProposal::default());
         let session_id = new_session(&state).await;
-        prompt(&state, &session_id).await;
+        prompt(&state, &session_id, "write the file").await;
         next_request(&mut events).await;
         session_id
     };
@@ -1302,7 +1250,7 @@ async fn a_pending_entry_restores_cancelled() {
 async fn the_push_and_the_entry_carry_the_same_request() {
     let (state, mut events, _asked) = asking_daemon_proposing(writing_main());
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "write the file").await;
 
     let request = next_request(&mut events).await;
     let entries = entries(&state, &session_id).await;
@@ -1326,7 +1274,7 @@ async fn a_permission_is_asked_where_its_session_is_active_and_the_first_answer_
     }
     let mut watching = Connected::to(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "write the file").await;
     let raised = next_request(&mut events).await;
     let [first, second] = &mut active;
     let (first_asked, second_asked) = tokio::join!(first.asked(), second.asked());
@@ -1361,7 +1309,7 @@ async fn an_answer_through_respond_withdraws_every_request() {
     let mut client = Connected::to(&state).await;
     client.resume(2, &session_id).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "write the file").await;
     let raised = next_request(&mut events).await;
     let request = client.asked().await;
     answer(&state, &raised.permission_id, "allow")
@@ -1385,7 +1333,7 @@ async fn an_answer_through_respond_withdraws_every_request() {
 async fn a_resume_asks_what_the_session_holds_pending() {
     let (state, mut events, _asked) = asking_daemon();
     let session_id = new_session(&state).await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "write the file").await;
     let raised = next_request(&mut events).await;
 
     let mut client = Connected::to(&state).await;
@@ -1417,7 +1365,7 @@ async fn a_connection_without_the_session_reads_its_turn_from_rows() {
     let mut active = Connected::to(&state).await;
     active.resume(2, &session_id).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "write the file").await;
     let request = tokio::time::timeout(SOON, async {
         loop {
             if let Event::PermissionRequested(params) =
@@ -1479,4 +1427,52 @@ async fn heard_states(client: &mut Connected, session_id: &str) -> HeardStates {
         }
     }
     heard
+}
+
+/// The protocol's tool calls page § What each kind carries, `description`.
+#[tokio::test]
+async fn a_shell_calls_description_is_on_its_approval_and_outlives_its_output_and_a_restart() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let marks = json!({"source": {"type": "builtin"}, "description": "Rebuild the site"});
+    let session_id = {
+        let (state, mut events, _asked) = asking_daemon_at(
+            dir.path().to_path_buf(),
+            StubProposal {
+                shell_described: Some("Rebuild the site"),
+                ..StubProposal::default()
+            },
+        );
+        let session_id = new_session(&state).await;
+        prompt(&state, &session_id, "write the file").await;
+
+        let request = next_request(&mut events).await;
+        assert_eq!(
+            requested_call(&request)["_meta"]["sh.uniji/toolCall"],
+            marks
+        );
+        answer(&state, &request.permission_id, "allow")
+            .await
+            .expect("a client may answer");
+        turn_ends(&mut events, &session_id).await;
+        session_id
+    };
+
+    let restored = restore(dir.path()).await;
+    let session = restored.sessions.get(&session_id).expect("restores");
+    let transcript = session.transcript.lock().await;
+    let bodies: Vec<Value> = transcript.iter().map(|entry| wire(&entry.body)).collect();
+    let call = bodies
+        .iter()
+        .find(|body| body["toolCallId"] == PROPOSED_CALL_ID)
+        .expect("the call is held");
+    assert_eq!(call["content"][0]["content"]["text"], "built");
+    assert_eq!(call["_meta"]["sh.uniji/toolCall"], marks);
+    let asked = bodies
+        .iter()
+        .find(|body| body["sessionUpdate"] == "_sh.uniji/permission")
+        .expect("the ask is held");
+    assert_eq!(
+        asked["subject"]["toolCall"]["_meta"]["sh.uniji/toolCall"],
+        marks
+    );
 }

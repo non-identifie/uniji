@@ -9,89 +9,20 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use uniji_protocol::session::SessionMark;
 use uniji_server::http::{self, RequestHead};
+use uniji_server::sync::locked;
+use uniji_server::testing::{percent_decoded, read_body};
 
 use crate::list;
-
-/// A request off the socket: its head as text, and its body.
-#[derive(Debug)]
-pub struct Request {
-    /// The request line and headers, as received.
-    pub head: String,
-    /// What followed the head, as many bytes as `content-length` named.
-    pub body: Vec<u8>,
-}
-
-impl Request {
-    /// The value of header `name`, matched without case.
-    pub fn header(&self, name: &str) -> Option<&str> {
-        self.head.lines().skip(1).find_map(|line| {
-            let (key, value) = line.split_once(':')?;
-            key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
-        })
-    }
-
-    /// The request line's method and target.
-    pub fn method_and_target(&self) -> (&str, &str) {
-        let mut parts = self
-            .head
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .split_whitespace();
-        (
-            parts.next().unwrap_or_default(),
-            parts.next().unwrap_or_default(),
-        )
-    }
-}
-
-/// Reads one request off `stream`, or `None` once it closes before sending one.
-///
-/// # Errors
-///
-/// When the stream fails mid-request.
-pub async fn read_request(stream: &mut TcpStream) -> Result<Option<Request>> {
-    let Some(head) = http::read_head(stream).await? else {
-        return Ok(None);
-    };
-    finish_request(head, stream).await.map(Some)
-}
-
-async fn finish_request(head: RequestHead, stream: &mut TcpStream) -> Result<Request> {
-    let read = head.into_read_bytes();
-    let end = read
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map_or(read.len(), |at| at + 4);
-    let mut request = Request {
-        head: String::from_utf8_lossy(&read[..end]).into_owned(),
-        body: read[end..].to_vec(),
-    };
-    let wanted: usize = request
-        .header("content-length")
-        .and_then(|length| length.parse().ok())
-        .unwrap_or(0);
-    while request.body.len() < wanted {
-        let mut chunk = [0u8; 1024];
-        let count = stream.read(&mut chunk).await?;
-        if count == 0 {
-            break;
-        }
-        request.body.extend_from_slice(&chunk[..count]);
-    }
-    Ok(request)
-}
 
 /// What the tape answered one request: every frame Hermes sent after it, up to
 /// the next request, the answer among them.
@@ -241,10 +172,6 @@ impl Disk {
                     .map(|candidate| (candidate, false)),
             )
     }
-}
-
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A loopback Hermes dashboard: its login routes, REST routes and gateway socket.
@@ -694,22 +621,21 @@ async fn connection(mut stream: TcpStream, shared: Arc<Shared>) {
         }
         return;
     }
-    let Ok(request) = finish_request(head, &mut stream).await else {
-        return;
-    };
-    let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+    let body = read_body(&head, &mut stream).await;
+    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let answer = match (method.as_str(), target.as_str()) {
         ("GET", "/api/status") => status(&shared),
         ("POST", "/auth/password-login") => login(&shared, &body),
-        ("POST", "/api/auth/ws-ticket") => ticket(&shared, &request),
-        ("GET", target) if target.starts_with("/api/sessions?") => sessions(&shared, &request),
+        _ if !signed_in(&head) => http::status_response(401, "Unauthorized"),
+        ("POST", "/api/auth/ws-ticket") => ticket(&shared),
+        ("GET", target) if target.starts_with("/api/sessions?") => sessions(&shared, target),
         ("PATCH", target) if target.starts_with("/api/sessions/") => {
-            patch_row(&shared, &request, target, &body)
+            patch_row(&shared, target, &body)
         }
         ("GET", target)
             if target.starts_with("/api/sessions/") && !target.contains("/messages") =>
         {
-            let answer = read_row(&shared, &request, target);
+            let answer = read_row(&shared, target);
             locked(&shared.row_reads).push(row_id(target).to_string());
             let _ = shared
                 .row_reads_held
@@ -719,14 +645,12 @@ async fn connection(mut stream: TcpStream, shared: Arc<Shared>) {
             answer
         }
         ("GET", target) if target.starts_with("/api/sessions/") => {
-            let answer = messages(&shared, &request);
+            let answer = messages(&shared, target);
             let _ = shared.reads_held.subscribe().wait_for(|held| !*held).await;
             answer
         }
-        ("GET", target) if target.starts_with("/api/fs/") => files(&shared, &request, target),
-        (_, target) if target.starts_with(COMPANION) => {
-            companion(&shared, &request, &method, target, body)
-        }
+        ("GET", target) if target.starts_with("/api/fs/") => files(&shared, target),
+        (_, target) if target.starts_with(COMPANION) => companion(&shared, &method, target, body),
         _ => http::status_response(404, "Not Found"),
     };
     let _ = stream.write_all(&answer).await;
@@ -756,16 +680,7 @@ fn login(shared: &Shared, body: &Value) -> Vec<u8> {
 
 const COMPANION: &str = "/api/plugins/uniji/";
 
-fn companion(
-    shared: &Shared,
-    request: &Request,
-    method: &str,
-    target: &str,
-    body: Value,
-) -> Vec<u8> {
-    if !signed_in(request) {
-        return http::status_response(401, "Unauthorized");
-    }
+fn companion(shared: &Shared, method: &str, target: &str, body: Value) -> Vec<u8> {
     let route = target.trim_start_matches(COMPANION).to_string();
     let (path, profile) = match route.split_once("?profile=") {
         Some((path, profile)) => (path, Some(profile)),
@@ -798,10 +713,7 @@ fn companion(
     http::response(200, "OK", "application/json", answer.to_string().as_bytes())
 }
 
-fn files(shared: &Shared, request: &Request, target: &str) -> Vec<u8> {
-    if !signed_in(request) {
-        return http::status_response(401, "Unauthorized");
-    }
+fn files(shared: &Shared, target: &str) -> Vec<u8> {
     let (route, query) = target.split_once('?').unwrap_or((target, ""));
     let asked = query
         .split('&')
@@ -868,32 +780,8 @@ fn files(shared: &Shared, request: &Request, target: &str) -> Vec<u8> {
     http::response(200, "OK", "application/json", answer.to_string().as_bytes())
 }
 
-fn percent_decoded(encoded: &str) -> String {
-    let bytes = encoded.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        let hex = bytes
-            .get(at + 1..at + 3)
-            .and_then(|hex| std::str::from_utf8(hex).ok())
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        match (bytes[at], hex) {
-            (b'%', Some(byte)) => {
-                decoded.push(byte);
-                at += 3;
-            }
-            (byte, _) => {
-                decoded.push(byte);
-                at += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&decoded).into_owned()
-}
-
-fn signed_in(request: &Request) -> bool {
-    request
-        .header("cookie")
+fn signed_in(head: &RequestHead) -> bool {
+    head.header("cookie")
         .is_some_and(|cookie| cookie.contains("hermes_session_at=access"))
 }
 
@@ -905,10 +793,29 @@ fn row_id(target: &str) -> &str {
         .unwrap_or_default()
 }
 
-fn read_row(shared: &Shared, request: &Request, target: &str) -> Vec<u8> {
-    if !signed_in(request) {
-        return http::status_response(401, "Unauthorized");
+/// Files the row an answered `session.archive` names, as Hermes keeps it for a read of the row.
+fn file_row(shared: &Shared, params: &Value) {
+    if let Some(id) = params["session_id"].as_str() {
+        let mut rows = locked(&shared.rows);
+        let row = rows
+            .entry(id.to_string())
+            .or_insert_with(|| json!({"id": id}));
+        row["archived"] = json!(u8::from(params["archived"] == true));
     }
+}
+
+/// Hermes lists no archived session.
+fn leave_archived_out(shared: &Shared, sessions: &mut Value) {
+    let rows = locked(&shared.rows);
+    if let Some(sessions) = sessions.as_array_mut() {
+        sessions.retain(|listed| {
+            let id = listed["id"].as_str().unwrap_or_default();
+            rows.get(id).is_none_or(|row| row["archived"] != 1)
+        });
+    }
+}
+
+fn read_row(shared: &Shared, target: &str) -> Vec<u8> {
     locked(&shared.reads).push(target.to_string());
     let query = target.split_once('?').map_or("", |(_, query)| query);
     let profile = query_value(query, "profile").unwrap_or("default");
@@ -922,10 +829,7 @@ fn read_row(shared: &Shared, request: &Request, target: &str) -> Vec<u8> {
     }
 }
 
-fn patch_row(shared: &Shared, request: &Request, target: &str, body: &Value) -> Vec<u8> {
-    if !signed_in(request) {
-        return http::status_response(401, "Unauthorized");
-    }
+fn patch_row(shared: &Shared, target: &str, body: &Value) -> Vec<u8> {
     locked(&shared.patches).push(body.clone());
     let conflict = json!({"detail": "revision_conflict"}).to_string();
     if take_one(&shared.conflicts) {
@@ -959,11 +863,8 @@ fn take_one(left: &Mutex<u64>) -> bool {
     taken
 }
 
-fn messages(shared: &Shared, request: &Request) -> Vec<u8> {
-    if !signed_in(request) {
-        return http::status_response(401, "Unauthorized");
-    }
-    locked(&shared.reads).push(request.method_and_target().1.to_string());
+fn messages(shared: &Shared, target: &str) -> Vec<u8> {
+    locked(&shared.reads).push(target.to_string());
     let stored = locked(&shared.stored).clone();
     if stored.is_empty() {
         return http::status_response(404, "Not Found");
@@ -984,15 +885,8 @@ fn in_profile(row: &Value, profile: &str) -> bool {
     row["profile"].as_str().is_none_or(|own| own == profile)
 }
 
-fn sessions(shared: &Shared, request: &Request) -> Vec<u8> {
-    if !signed_in(request) {
-        return http::status_response(401, "Unauthorized");
-    }
-    let query = request
-        .method_and_target()
-        .1
-        .split_once('?')
-        .map_or("", |(_, query)| query);
+fn sessions(shared: &Shared, target: &str) -> Vec<u8> {
+    let query = target.split_once('?').map_or("", |(_, query)| query);
     let number = |key: &str, default: usize| {
         query_value(query, key)
             .and_then(|value| value.parse().ok())
@@ -1034,10 +928,7 @@ fn sessions(shared: &Shared, request: &Request) -> Vec<u8> {
     http::response(200, "OK", "application/json", body.to_string().as_bytes())
 }
 
-fn ticket(shared: &Shared, request: &Request) -> Vec<u8> {
-    if !signed_in(request) {
-        return http::status_response(401, "Unauthorized");
-    }
+fn ticket(shared: &Shared) -> Vec<u8> {
     let ticket = format!(
         "ticket-{}",
         shared.issued.fetch_add(1, Ordering::Relaxed) + 1
@@ -1116,6 +1007,9 @@ async fn serve_socket(
             .and_then(VecDeque::pop_front);
         if let Some(Behind { mut frames, answer }) = answer {
             locked(&shared.requests).push(request.clone());
+            if method == "session.archive" && answer.is_ok() {
+                file_row(&shared, &request["params"]);
+            }
             frames.push(match answer {
                 Ok(result) => json!({"jsonrpc": "2.0", "id": request["id"], "result": result}),
                 Err(error) => json!({"jsonrpc": "2.0", "id": request["id"], "error": error}),
@@ -1147,6 +1041,9 @@ async fn serve_socket(
             if is_answer {
                 frame["id"] = id.clone();
                 answered = true;
+                if method == "session.list" {
+                    leave_archived_out(&shared, &mut frame["result"]["sessions"]);
+                }
             }
             if answered && !is_answer {
                 after.push(frame);

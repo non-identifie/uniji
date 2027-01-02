@@ -11,6 +11,8 @@ use uniji_protocol::push::{PushEvent, PushKey, PushRegisterRequest};
 use uniji_protocol::{RpcError, TooLarge, TooLargeOf};
 use uniji_server::devices::{DeviceId, DeviceStore};
 
+use crate::session_token::write_private;
+
 /// `apns-collapse-id`'s limit, which the push service enforces too.
 const COLLAPSE_ID_HEX_CHARS: usize = 64;
 pub(super) const MAX_BINDINGS: u64 = 32;
@@ -289,22 +291,6 @@ async fn write(path: &Path, stored: &Stored) -> std::io::Result<()> {
     tokio::task::spawn_blocking(move || write_private(&path, &bytes))
         .await
         .map_err(std::io::Error::other)?
-}
-
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    let temporary = path.with_extension("json.tmp");
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&temporary)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    std::fs::rename(&temporary, path)
 }
 
 #[cfg(test)]

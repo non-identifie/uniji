@@ -454,21 +454,6 @@ impl EntryBody {
         })
     }
 
-    /// Whether the kind grows by a chunk.
-    #[must_use]
-    pub fn grows(&self) -> bool {
-        matches!(
-            self,
-            Self::UserMessage(_)
-                | Self::SessionMessage(_)
-                | Self::AgentMessage(_)
-                | Self::AgentThought(_)
-                | Self::ToolCallUpdate(_)
-                | Self::TerminalUpdate(_)
-                | Self::CompactionUpdate(_)
-        )
-    }
-
     /// The chunk that grows this item; `None` exactly when the kind does not grow.
     #[must_use]
     pub fn chunk_target(&self) -> Option<ChunkTarget> {
@@ -910,20 +895,23 @@ pub struct TranscriptUpdateNotification {
     pub at: u64,
 }
 
-/// A scheduled job's output arriving as a prompt.
+/// A prompt nobody typed: a scheduled job's output, or what a hook had the server send.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Delivery {
-    /// The job's name.
+    /// The job's name, or what the hook sent it for.
     pub name: String,
+    /// A hook sent it, not a scheduled job.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hook: bool,
 }
 
-/// Marks a message as a scheduled job's output.
+/// Marks a message as a [`Delivery`].
 #[must_use]
 pub fn mark_delivery(message: v2::UserMessage, delivery: &Delivery) -> v2::UserMessage {
     with_message_meta(message, |held| held.delivery = Some(delivery.clone()))
 }
 
-/// The scheduled job a message is the output of, when it carries a readable mark.
+/// The [`Delivery`] a message is, when it carries a readable mark.
 #[must_use]
 pub fn delivery(message: &v2::UserMessage) -> Option<Delivery> {
     user_message_member(message, "delivery")
@@ -933,7 +921,7 @@ pub fn delivery(message: &v2::UserMessage) -> Option<Delivery> {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageMeta {
-    /// The scheduled job a prompt is the output of.
+    /// The scheduled job or the hook a prompt is from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<Delivery>,
     /// The file links in an agent message's text.
@@ -942,6 +930,9 @@ pub struct MessageMeta {
     /// The sessions an agent message's text names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_links: Option<Vec<crate::session_mention::SessionMention>>,
+    /// The references to other systems in a user's or an agent's message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_links: Option<Vec<crate::external_link::ExternalLink>>,
     /// A thought that reports progress rather than reasoning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress_update: Option<bool>,
@@ -966,6 +957,9 @@ pub struct MediaMeta {
     /// In pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    /// Where the bytes were copied from, an absolute path on the server's machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<std::path::PathBuf>,
 }
 
 /// Puts `keys` in the message's `_meta` beside `sh.uniji/message`, replacing a key it holds.
@@ -1826,6 +1820,7 @@ mod tests {
     fn a_delivery_marked_user_message_carries_it_across_the_wire() {
         let delivery_mark = Delivery {
             name: "Morning digest".into(),
+            hook: false,
         };
         let marked = EntryBody::UserMessage(mark_delivery(
             v2::UserMessage::new("msg-1").content(vec![v2::ContentBlock::from("output")]),
@@ -1848,6 +1843,7 @@ mod tests {
                 v2::UserMessage::new("m"),
                 &Delivery {
                     name: "nightly".into(),
+                    hook: false,
                 },
             ),
             serde_json::Map::from_iter([("vendor/x".to_string(), json!({"a": 1}))]),

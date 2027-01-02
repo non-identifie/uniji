@@ -471,3 +471,34 @@ async fn a_session_asked_without_a_worktree_asks_hydra_for_no_workspace() {
     assert_eq!(rows[0].uniji.checkout, None);
     assert_eq!(rows[0].repo(), None);
 }
+
+#[tokio::test]
+async fn a_title_given_at_the_start_is_the_sessions() {
+    let (hydra, hub) = connected().await;
+    let title = "é".repeat(201);
+
+    let session = created(
+        &new_session(
+            &hub,
+            json!({"cwd": "/tmp/w", "_meta": {"sh.uniji/daemon": {"title": title}}}),
+        )
+        .await,
+    );
+
+    let cut = "é".repeat(200);
+    assert_eq!(
+        hydra.news()[0].pointer("/_meta/hydra-acp/title"),
+        Some(&json!(cut))
+    );
+    let listed = hub
+        .list_sessions(ListSessionsRequest::default())
+        .await
+        .expect("listed");
+    let listed: ListSessionsResponse = serde_json::from_value(listed).expect("a list");
+    let row = listed
+        .sessions
+        .iter()
+        .find(|row| row.id == session.session_id.to_string())
+        .expect("the new session");
+    assert_eq!(row.title, cut);
+}

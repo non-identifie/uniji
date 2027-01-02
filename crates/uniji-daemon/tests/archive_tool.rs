@@ -1,6 +1,7 @@
 //! The archive tool as the daemon serves it: a turn really held open, so "armed
 //! during the turn" and "archived at its end" are staged rather than raced.
 
+use crate::calls::{any_row, prompt};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
@@ -25,10 +26,7 @@ use uniji_protocol::{
         CancelSessionNotification, ContentBlock, ImageContent, PromptRequest, PromptRequestExt,
     },
     request::ClientRequest,
-    session::{
-        ArchiveSessionRequest, DisarmArchiveRequest, ListSessionsRequest, ListSessionsResponse,
-        PendingArchive, SessionInfo,
-    },
+    session::{ArchiveSessionRequest, DisarmArchiveRequest, PendingArchive, SessionInfo},
 };
 
 const SOON: Duration = Duration::from_secs(5);
@@ -37,21 +35,9 @@ async fn call(state: &Arc<SharedState>, request: ClientRequest) -> Result<Value,
     handle_request(request, state).await
 }
 
-async fn prompt(state: &Arc<SharedState>, session_id: &str, text: &str) {
-    call(
-        state,
-        ClientRequest::Prompt(PromptRequest::text(
-            session_id.to_string(),
-            text.to_string(),
-        )),
-    )
-    .await
-    .expect("accepted");
-}
-
 /// A prompt behind a running turn is answered only when handed over, so nothing
 /// can wait on it here.
-async fn queue_prompt(state: &Arc<SharedState>, session_id: &str, text: &str) {
+pub(crate) async fn queue_prompt(state: &Arc<SharedState>, session_id: &str, text: &str) {
     let ahead = accepted_turns(state, session_id).await;
     let (queuing, session, text) = (state.clone(), session_id.to_string(), text.to_string());
     tokio::spawn(async move { prompt(&queuing, &session, &text).await });
@@ -92,24 +78,6 @@ async fn archive_naming(
     Ok(serde_json::from_value(answer).expect("decodes"))
 }
 
-async fn summary(state: &Arc<SharedState>, session_id: &str) -> SessionInfo {
-    let listed = call(
-        state,
-        ClientRequest::ListSessions(
-            ListSessionsRequest::default()
-                .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-        ),
-    )
-    .await
-    .expect("lists");
-    serde_json::from_value::<ListSessionsResponse>(listed)
-        .expect("decodes")
-        .sessions
-        .into_iter()
-        .find(|session| session.id == session_id)
-        .expect("listed")
-}
-
 async fn is_armed(state: &Arc<SharedState>, session_id: &str) -> bool {
     state
         .sessions
@@ -129,14 +97,14 @@ async fn until_disarmed(state: &Arc<SharedState>, session_id: &str) {
     .expect("disarmed");
 }
 
-async fn until_summary(
+pub(crate) async fn until_summary(
     state: &Arc<SharedState>,
     session_id: &str,
     reached: impl Fn(&SessionInfo) -> bool,
 ) -> SessionInfo {
     tokio::time::timeout(SOON, async {
         loop {
-            let row = summary(state, session_id).await;
+            let row = any_row(state, session_id).await;
             if reached(&row) {
                 return row;
             }
@@ -151,7 +119,7 @@ fn is_running(row: &SessionInfo) -> bool {
     *row.status() == uniji_protocol::session::SessionState::Running
 }
 
-fn held(gate: &Gate) -> Arc<SharedState> {
+pub(crate) fn held(gate: &Gate) -> Arc<SharedState> {
     let (state, _events) = harness(vec![(
         "claude".to_string(),
         cancellable_stub_runner("acp", Some(gate.clone()), CancelLog::new()),
@@ -159,7 +127,7 @@ fn held(gate: &Gate) -> Arc<SharedState> {
     state
 }
 
-fn idle() -> Arc<SharedState> {
+pub(crate) fn idle() -> Arc<SharedState> {
     let (state, _events) = harness(vec![(
         "claude".to_string(),
         stub_runner("acp", None, TraceLog::new(), Arc::new(AtomicUsize::new(0))),
@@ -173,7 +141,7 @@ async fn stays_open(state: &Arc<SharedState>, session_id: &str) {
     until_summary(state, session_id, |row| !is_running(row)).await;
     assert!(!is_armed(state, session_id).await);
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(summary(state, session_id).await.uniji.archived_at.is_none());
+    assert!(any_row(state, session_id).await.uniji.archived_at.is_none());
 }
 
 #[tokio::test]
@@ -189,7 +157,7 @@ async fn the_call_returns_during_the_turn_and_the_archive_waits_for_its_end() {
         .expect("arms");
 
     assert_eq!(answer.outcome, ArchiveSelfOutcome::Armed);
-    let armed = summary(&state, &session_id).await;
+    let armed = any_row(&state, &session_id).await;
     assert!(is_armed(&state, &session_id).await);
     assert!(armed.uniji.archived_at.is_none());
     assert!(is_running(&armed), "{armed:?}");
@@ -231,9 +199,9 @@ async fn naming_another_session_archives_it_at_once() {
         .expect("archives");
 
     assert_eq!(answer.outcome, ArchiveSelfOutcome::Archived);
-    assert!(summary(&state, &other).await.uniji.archived_at.is_some());
+    assert!(any_row(&state, &other).await.uniji.archived_at.is_some());
     assert!(!is_armed(&state, &caller).await);
-    assert!(summary(&state, &caller).await.uniji.archived_at.is_none());
+    assert!(any_row(&state, &caller).await.uniji.archived_at.is_none());
     gate.open();
 }
 
@@ -267,13 +235,13 @@ async fn an_armed_row_says_so_and_a_person_keeping_it_lets_the_turn_run_on() {
     let (session_id, token) = started(&state).await;
     prompt(&state, &session_id, "work").await;
     arm(&state, &token).await.expect("arms");
-    let armed = summary(&state, &session_id).await;
+    let armed = any_row(&state, &session_id).await;
     assert_eq!(armed.uniji.pending_archive, Some(PendingArchive::Armed));
 
     let answer = keep(&state, &session_id).await.expect("keeps");
 
     assert_eq!(answer, serde_json::json!({}));
-    let kept = summary(&state, &session_id).await;
+    let kept = any_row(&state, &session_id).await;
     assert_eq!(kept.uniji.pending_archive, None);
     assert!(is_running(&kept), "{kept:?}");
     gate.open();
@@ -284,12 +252,12 @@ async fn an_armed_row_says_so_and_a_person_keeping_it_lets_the_turn_run_on() {
 async fn keeping_a_session_that_is_not_armed_changes_nothing() {
     let state = idle();
     let (session_id, _token) = started(&state).await;
-    let before = summary(&state, &session_id).await;
+    let before = any_row(&state, &session_id).await;
 
     let answer = keep(&state, &session_id).await.expect("answers");
 
     assert_eq!(answer, serde_json::json!({}));
-    assert_eq!(summary(&state, &session_id).await, before);
+    assert_eq!(any_row(&state, &session_id).await, before);
     let unknown = keep(&state, "claude:1:nobody").await.expect_err("unknown");
     assert_eq!(unknown.code, RpcError::unknown_session("x").code);
 }
@@ -445,7 +413,7 @@ async fn with_no_turn_running_the_call_archives_at_once() {
 
     assert_eq!(answer.outcome, ArchiveSelfOutcome::Archived);
     assert!(
-        summary(&state, &session_id)
+        any_row(&state, &session_id)
             .await
             .uniji
             .archived_at
@@ -487,7 +455,7 @@ async fn a_client_archive_during_an_armed_turn_cancels_and_archives() {
     .await
     .expect("archives");
 
-    let archived = summary(&state, &session_id).await;
+    let archived = any_row(&state, &session_id).await;
     assert!(archived.uniji.archived_at.is_some());
     assert!(!is_armed(&state, &session_id).await);
 }
@@ -606,7 +574,7 @@ async fn the_call_waits_for_a_prompt_being_admitted() {
 
     assert!(!call.is_finished());
     assert!(
-        summary(&state, &session_id)
+        any_row(&state, &session_id)
             .await
             .uniji
             .archived_at

@@ -1,5 +1,6 @@
 //! `mcp-tool` hooks, answered by a fake MCP server over stdio and over HTTP.
 
+use crate::calls::new_session;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -332,17 +333,6 @@ impl Daemon {
         }
     }
 
-    async fn session(&self) -> String {
-        let created = handle_request(
-            ClientRequest::NewSession(NewSessionRequest::default()),
-            &self.state,
-        )
-        .await
-        .expect("starts");
-        let created: NewSessionResponse = serde_json::from_value(created).expect("decodes");
-        created.session_id.to_string()
-    }
-
     async fn prompt(&self, session: &str) {
         let request = PromptRequest::text(session.to_string(), "work".to_string());
         handle_request(ClientRequest::Prompt(request), &self.state)
@@ -420,7 +410,7 @@ fn deny(reason: &str) -> String {
 async fn a_stop_hook_reads_its_answer_from_a_stdio_server_it_keeps_until_it_exits() {
     let server = Stdio::new(structured(&going_on("run the tests")));
     let daemon = Daemon::new(&(server.table() + &hook("Stop", "")));
-    let session = daemon.session().await;
+    let session = new_session(&daemon.state).await;
 
     daemon.prompt(&session).await;
     assert_eq!(daemon.prompted(2).await, ["work", "run the tests"]);
@@ -459,7 +449,7 @@ async fn a_stop_hook_reads_its_answer_from_an_http_server_it_keeps_until_it_exit
         &(server.table_with_secret() + &hook("Stop", "")),
         &[("gate", "Bearer t0")],
     );
-    let session = daemon.session().await;
+    let session = new_session(&daemon.state).await;
 
     daemon.prompt(&session).await;
     assert_eq!(daemon.prompted(2).await, ["work", "run the tests"]);
@@ -547,7 +537,7 @@ async fn failing(tables: &str) -> String {
     assert!(reason.contains("`check`"), "{reason}");
 
     let daemon = Daemon::new(&(tables.to_string() + &hook("SessionTitle", "timeout = 1")));
-    let session = Box::pin(daemon.session()).await;
+    let session = Box::pin(new_session(&daemon.state)).await;
     let refused = Box::pin(titled(&daemon, &session))
         .await
         .expect_err("falls closed");
@@ -681,7 +671,7 @@ async fn a_secret_the_server_repeats_reaches_no_log_no_answer_and_no_failure() {
             let mut daemon = Daemon::keeping(&config, &[("gate", secret)]);
             let ran = daemon.call().await;
             shown.push(serde_json::to_string(&ran).expect("encodes"));
-            let session = daemon.session().await;
+            let session = new_session(&daemon.state).await;
             daemon.prompt(&session).await;
             shown.push(daemon.notice().await);
         }
@@ -721,7 +711,7 @@ async fn an_archive_guard_and_a_title_are_answered_by_a_tool() {
     let server = Stdio::new(text(&deny("a review is waiting")));
     let config = server.table() + &hook("PreArchive", "") + &hook("SessionTitle", "");
     let daemon = Daemon::new(&config);
-    let session = daemon.session().await;
+    let session = new_session(&daemon.state).await;
     let archive = ArchiveSessionRequest::new(session.clone());
     let refused = handle_request(ClientRequest::Archive(archive), &daemon.state)
         .await

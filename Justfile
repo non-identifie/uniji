@@ -66,7 +66,7 @@ demo:
       rm -rf "$work"
     }
     trap cleanup EXIT
-    HOME="$work" XDG_CONFIG_HOME="$work/.config" UNIJI_INSTANCE=demo uniji server add "$(head -n 1 "$link_file")" --id demo --name "Uniji demo" > /dev/null
+    HOME="$work" XDG_CONFIG_HOME="$work/.config" UNIJI_INSTANCE=demo uniji server add - --id demo --name "Uniji demo" < "$link_file" > /dev/null
     export UNIJI_DEMO_HOME="$work"
     vhs demo/dark.tape
     vhs demo/light.tape

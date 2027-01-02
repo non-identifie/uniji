@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 
 use tokio::sync::mpsc;
 use uniji_protocol::envelope::RpcError;
+use uniji_protocol::method::{PROMPT, RESUME, UNARCHIVE};
 use uniji_protocol::session::CloseSessionRequest;
 
 use super::tests::*;
@@ -87,20 +88,29 @@ async fn a_withdrawn_question_is_answered_with_acps_dismissal() {
 
 /// The server's end of an in-memory link that lists session `a`, answers its resumes with
 /// `resumed` in turn (the last one again once they run out), holding each resume's write for
-/// `held`, and its open with an empty transcript, and nothing else.
+/// `held`, its open with an empty transcript, and an unarchive and a prompt with nothing. Every
+/// method it is sent is kept in `asked`.
 #[derive(Debug)]
 struct Serving {
     link: mpsc::UnboundedSender<Incoming>,
     resumed: Vec<ResponsePayload>,
     held: Duration,
+    asked: Asked,
 }
+
+type Asked = Arc<Mutex<Vec<String>>>;
 
 impl LineSink for Serving {
     fn send_line<'a>(&'a mut self, line: &'a str) -> Sending<'a> {
         let Ok(Envelope::Request { id, method, .. }) = serde_json::from_str(line) else {
             return Box::pin(async { Ok(()) });
         };
+        self.asked
+            .lock()
+            .expect("not poisoned")
+            .push(method.clone());
         let answer = match method.as_str() {
+            UNARCHIVE | PROMPT => Envelope::result(id, serde_json::json!({})),
             uniji_protocol::method::LIST_SESSIONS => {
                 let mut row = row("_sh.uniji/asleep");
                 row.id = "a".to_string();
@@ -149,12 +159,21 @@ fn serving(
     resumed: Vec<ResponsePayload>,
     held: Duration,
 ) -> (Connection, mpsc::UnboundedSender<Incoming>) {
+    serving_kept(resumed, held, Asked::default())
+}
+
+fn serving_kept(
+    resumed: Vec<ResponsePayload>,
+    held: Duration,
+    asked: Asked,
+) -> (Connection, mpsc::UnboundedSender<Incoming>) {
     let (sent, received) = mpsc::unbounded_channel();
     let connection = Connection {
         writer: DaemonWriter::new(Box::new(Serving {
             link: sent.clone(),
             resumed,
             held,
+            asked,
         })),
         lines: LineReader::new(Box::new(Scripted(received))),
         initialized: reporting(None).initialized.expect("it answered"),
@@ -164,6 +183,10 @@ fn serving(
 
 fn refusal() -> ResponsePayload {
     ResponsePayload::Error(RpcError::new(-32002, "no such session"))
+}
+
+fn archived() -> ResponsePayload {
+    ResponsePayload::Error(RpcError::session_archived("session a is archived"))
 }
 
 fn resumed() -> ResponsePayload {
@@ -199,6 +222,57 @@ async fn a_resume_refused_before_the_open_is_asked_keeps_it_from_being_asked() {
         panic!("the open stays failed");
     };
     assert!(reason.contains("refused to resume"), "{reason}");
+}
+
+/// `docs/protocol/session-setup.md` § Resuming a session
+#[tokio::test]
+async fn a_resume_refused_as_archived_reads_the_session_and_shows_it_archived() {
+    let (connection, _link) = serving(vec![archived()], Duration::ZERO);
+    let mut merge = Merge::new(vec![("local".into(), connection)]);
+    settle(&mut merge, is_loaded).await;
+
+    merge.open(Some(&key("local", "a")));
+    let reads_archived = |merge: &Merge| {
+        loaded(merge)
+            .iter()
+            .any(|row| row.info.archived == Some(true) && row.info.uniji.archived_at.is_some())
+    };
+    settle(&mut merge, |merge| {
+        matches!(merge.opened(), Some((_, Opened::Loaded(_)))) && reads_archived(merge)
+    })
+    .await;
+    tokio::time::sleep(AT_ONCE).await;
+
+    assert!(
+        matches!(merge.opened(), Some((_, Opened::Loaded(_)))),
+        "the open stands; got {:?}",
+        merge.opened()
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_to_an_archived_session_unarchives_it_then_resumes_it() {
+    let asked = Asked::default();
+    let (connection, _link) = serving_kept(
+        vec![archived(), resumed()],
+        Duration::ZERO,
+        Arc::clone(&asked),
+    );
+    let mut merge = Merge::new(vec![("local".into(), connection)]);
+    settle(&mut merge, is_loaded).await;
+    asked.lock().expect("not poisoned").clear();
+
+    let prompt = serde_json::from_value(serde_json::json!({"sessionId": "a", "prompt": []}))
+        .expect("a prompt");
+    merge
+        .request(&"local".into(), ClientRequest::Prompt(prompt))
+        .await
+        .expect("the prompt is taken");
+
+    assert_eq!(
+        *asked.lock().expect("not poisoned"),
+        [RESUME, UNARCHIVE, RESUME, PROMPT]
+    );
 }
 
 /// A resume asked by a request, not by the open, says nothing of the open's subscription.

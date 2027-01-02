@@ -66,7 +66,7 @@ pub fn is_served_by_path(mime_type: &str) -> bool {
     is_text(mime_type)
         || matches!(
             mime_type,
-            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "application/pdf"
         )
 }
 
@@ -138,23 +138,20 @@ mod tests {
     }
 
     #[test]
-    fn a_path_serves_text_and_four_image_types_told_by_their_bytes() {
+    fn a_path_serves_text_four_image_types_and_a_pdf_told_by_their_bytes() {
         for (head, name, mime_type) in [
             (&b"plain words"[..], "a.png", "text/plain"),
             (b"\x89PNG\r\n\x1a\n", "a.txt", "image/png"),
             (b"\xff\xd8\xff\xe0\0\x10JFIF", "a", "image/jpeg"),
             (b"GIF89a\x01\0\x01\0", "a", "image/gif"),
             (b"RIFF\x04\0\0\0WEBPVP8 ", "a", "image/webp"),
+            (b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n", "a.png", "application/pdf"),
         ] {
             let read = type_of(head, name);
             assert_eq!(read, mime_type);
             assert!(is_served_by_path(&read), "{read}");
         }
-        for head in [
-            &b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n"[..],
-            b"BM\0\0\0\0",
-            b"\x00\x01\x02",
-        ] {
+        for head in [&b"PK\x03\x04\x14\0\0\0"[..], b"BM\0\0\0\0", b"\x00\x01\x02"] {
             let read = type_of(head, "a.png");
             assert!(!is_served_by_path(&read), "{read}");
         }

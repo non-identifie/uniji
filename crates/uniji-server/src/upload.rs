@@ -108,6 +108,7 @@ pub fn mime_for(path: &Path) -> &'static str {
         Some("webp") => "image/webp",
         Some("bmp") => "image/bmp",
         Some("tif" | "tiff") => "image/tiff",
+        Some("pdf") => "application/pdf",
         _ => "application/octet-stream",
     }
 }
@@ -313,6 +314,7 @@ mod tests {
     fn a_type_is_read_from_the_extension_whatever_its_case() {
         assert_eq!(mime_for(Path::new("/t/a.PNG")), "image/png");
         assert_eq!(mime_for(Path::new("/t/a.jpeg")), "image/jpeg");
+        assert_eq!(mime_for(Path::new("/t/a.pdf")), "application/pdf");
         assert_eq!(mime_for(Path::new("/t/a")), "application/octet-stream");
     }
 

@@ -175,6 +175,10 @@ fn every_invalid_params_reason_has_its_wire_shape() {
             RpcError::session_archived("m"),
             json!({"reason": "sessionArchived"}),
         ),
+        (
+            RpcError::not_detachable("m"),
+            json!({"reason": "notDetachable"}),
+        ),
     ];
     for (error, data) in reasons {
         assert_eq!(wire(&error), (json!(-32602), data));

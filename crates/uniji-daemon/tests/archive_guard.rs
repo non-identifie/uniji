@@ -396,6 +396,13 @@ async fn a_prompt_answer_asks_the_sessions_agent_to_check_on_a_swipe() {
         "{sent}"
     );
     assert!(sent.contains("archive_session"), "{sent}");
+    assert_eq!(
+        crate::support::sent_by_hooks(&daemon.state, &session_id).await,
+        [(
+            "Archive check".to_string(),
+            "Check nothing waits on the person.".to_string()
+        )]
+    );
 }
 
 #[tokio::test]
@@ -735,6 +742,73 @@ async fn a_check_that_archives_nothing_leaves_the_row_with_its_turn() {
     daemon.gate.open();
     until_nothing_pends(&daemon.state, &session_id).await;
     assert!(!archived(&daemon.state, &session_id).await);
+}
+
+/// A session whose check ended with it still open.
+async fn left_open_by_its_check() -> (Guarded, String) {
+    let daemon = guarded(UNTIL_NOTED);
+    let (session_id, _token) = started(&daemon.state).await;
+    swipe(&daemon.state, &session_id, false)
+        .await
+        .expect("answered");
+    until_prompted(&daemon.prompts).await;
+    daemon.gate.open();
+    until_nothing_pends(&daemon.state, &session_id).await;
+    (daemon, session_id)
+}
+
+#[tokio::test]
+async fn a_swipe_after_a_check_left_the_session_open_is_held_and_can_be_forced() {
+    let (daemon, session_id) = left_open_by_its_check().await;
+
+    let refused = swipe(&daemon.state, &session_id, false)
+        .await
+        .expect_err("held");
+
+    let (detail, hook) = held(&refused);
+    assert!(detail.contains("already asked to check"), "{detail}");
+    assert_eq!(hook, None);
+    assert_eq!(daemon.prompts.prompts().len(), 1, "no second check");
+    assert!(!archived(&daemon.state, &session_id).await);
+
+    swipe(&daemon.state, &session_id, true)
+        .await
+        .expect("archives");
+    assert!(archived(&daemon.state, &session_id).await);
+}
+
+#[tokio::test]
+async fn a_message_after_a_check_has_the_next_swipe_check_again() {
+    let (daemon, session_id) = left_open_by_its_check().await;
+    let request = PromptRequest::text(session_id.clone(), "one more thing".to_string());
+    handle_request(ClientRequest::Prompt(request), &daemon.state)
+        .await
+        .expect("accepted");
+
+    let answered = swipe(&daemon.state, &session_id, false)
+        .await
+        .expect("answered");
+
+    let response = serde_json::from_value(answered).expect("decodes");
+    assert!(is_archive_checking(&response));
+}
+
+#[tokio::test]
+async fn a_forced_swipe_during_a_check_archives_at_once() {
+    let daemon = guarded(UNTIL_NOTED);
+    let (session_id, _token) = started(&daemon.state).await;
+    swipe(&daemon.state, &session_id, false)
+        .await
+        .expect("answered");
+    until_prompted(&daemon.prompts).await;
+
+    tokio::time::timeout(SOON, swipe(&daemon.state, &session_id, true))
+        .await
+        .expect("answers without the turn ending")
+        .expect("archives");
+
+    assert!(archived(&daemon.state, &session_id).await);
+    assert_eq!(pending(&daemon.state, &session_id).await, None);
 }
 
 #[tokio::test]

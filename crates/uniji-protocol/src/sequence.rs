@@ -156,16 +156,9 @@ impl std::fmt::Display for Topic {
 }
 
 /// A topic string of none of [`Topic`]'s shapes, held so the refusal can name it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown topic `{0}`")]
 pub struct UnknownTopic(pub String);
-
-impl std::fmt::Display for UnknownTopic {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "unknown topic `{}`", self.0)
-    }
-}
-
-impl std::error::Error for UnknownTopic {}
 
 impl std::str::FromStr for Topic {
     type Err = UnknownTopic;

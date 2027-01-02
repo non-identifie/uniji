@@ -10,7 +10,7 @@ use uniji_protocol::entry::{self, v2};
 
 use crate::sink::{SessionChange, TranscriptSink};
 use crate::source::{acp_call_source, acp_skill_source, carried_call_role, carried_call_source};
-use uniji_protocol::tool_call::{ToolCallMeta, ToolCallSource};
+use uniji_protocol::tool_call::{ToolCallExplanation, ToolCallMeta, ToolCallSource};
 
 mod call_output;
 mod input;
@@ -27,13 +27,13 @@ pub use v1::update_variant;
 /// change [`handle_update`]'s signature again.
 #[derive(Debug, Default)]
 pub struct TurnState {
-    /// (role, message id, entry id) of the message streamed last: an idless
+    /// (stream, message id, entry id) of the message streamed last: an idless
     /// chunk continues it only while no other entry has been recorded since.
-    streaming: Option<(Speaker, Option<String>, EntryId)>,
+    streaming: Option<(Stream, Option<String>, EntryId)>,
     /// The same, for reasoning — held separately so a thought landing between
     /// two message chunks does not end the message, which is the interleaving
     /// this fold exists to survive.
-    thought: Option<(Option<String>, EntryId)>,
+    thought: Option<(Stream, Option<String>, EntryId)>,
     /// Invariant: a session holds one entry per (kind, `messageId`), so an id
     /// is appended to within its turn and re-minted when a later turn reuses
     /// it for the same kind.
@@ -67,6 +67,13 @@ impl TurnState {
     /// does not continue past it.
     pub fn interpose(&mut self, entry_id: EntryId) {
         self.interposed = Some(entry_id);
+    }
+
+    fn last_run(&mut self, stream: Stream) -> &mut Option<(Stream, Option<String>, EntryId)> {
+        match stream {
+            Stream::User | Stream::Agent => &mut self.streaming,
+            Stream::Thought => &mut self.thought,
+        }
     }
 
     fn adjacent(&self, entry_id: EntryId) -> bool {
@@ -112,12 +119,12 @@ pub async fn handle_update<S: TranscriptSink>(sink: &S, update: FoldUpdate, turn
         }
         FoldUpdate::AgentMessageChunk(chunk) => {
             if let Some((message_id, block)) = kept_chunk(chunk) {
-                stream_message(sink, turn, Speaker::Agent, message_id, block).await;
+                stream_chunk(sink, turn, Stream::Agent, message_id, block).await;
             }
         }
         FoldUpdate::AgentThoughtChunk(chunk) => {
             if let Some((message_id, block)) = kept_chunk(chunk) {
-                stream_thought(sink, turn, message_id, block).await;
+                stream_chunk(sink, turn, Stream::Thought, message_id, block).await;
             }
         }
         FoldUpdate::ToolCall(patch) => {
@@ -373,7 +380,7 @@ async fn relay_user_message<S: TranscriptSink>(sink: &S, chunk: Chunk, turn: &mu
     let Some((message_id, block)) = kept_chunk(chunk) else {
         return;
     };
-    let continuing = matches!(turn.streaming, Some((Speaker::User, ..)));
+    let continuing = matches!(turn.streaming, Some((Stream::User, ..)));
     if !continuing {
         if !turn.agent_spoke {
             if turn.warn_once("user_message_chunk") {
@@ -388,31 +395,27 @@ async fn relay_user_message<S: TranscriptSink>(sink: &S, chunk: Chunk, turn: &mu
         // message would otherwise append to a thought above it.
         turn.thought = None;
     }
-    stream_message(sink, turn, Speaker::User, message_id, block).await;
+    stream_chunk(sink, turn, Stream::User, message_id, block).await;
 }
 
-/// Opens or continues a streamed message entry.
+/// Opens or continues a streamed message or reasoning entry.
 ///
-/// Without a `message_id` the run is keyed on (role, turn) and bounded by
+/// Without a `message_id` the run is keyed on (stream, turn) and bounded by
 /// [`TurnState::adjacent`]: an append lands in an entry that keeps the position
 /// it opened at, so continuing past an interposed tool call would put the prose
 /// after that call *above* it. An id seen earlier in the turn has the adapter's
 /// own claim that both chunks are one message, and continues regardless.
-async fn stream_message<S: TranscriptSink>(
+async fn stream_chunk<S: TranscriptSink>(
     sink: &S,
     turn: &mut TurnState,
-    role: Speaker,
+    stream: Stream,
     message_id: Option<String>,
     block: v2::ContentBlock,
 ) {
-    let stream = match role {
-        Speaker::User => Stream::User,
-        Speaker::Agent => Stream::Agent,
-    };
     let last = turn
-        .streaming
+        .last_run(stream)
         .as_ref()
-        .filter(|(prev_role, ..)| *prev_role == role)
+        .filter(|(prev, ..)| *prev == stream)
         .map(|(_, prev_id, entry_id)| (prev_id.is_none(), *entry_id));
     let entry_id = match place_chunk(sink, turn, stream, message_id.as_deref(), last).await {
         Placement::Append(entry_id) => {
@@ -422,12 +425,15 @@ async fn stream_message<S: TranscriptSink>(
         Placement::Open(named) => {
             let opened = move |id| {
                 let message_id = named.unwrap_or_else(|| minted_message_id(id));
-                match role {
-                    Speaker::User => entry::EntryBody::UserMessage(
+                match stream {
+                    Stream::User => entry::EntryBody::UserMessage(
                         v2::UserMessage::new(message_id).content(vec![block]),
                     ),
-                    Speaker::Agent => entry::EntryBody::AgentMessage(
+                    Stream::Agent => entry::EntryBody::AgentMessage(
                         v2::AgentMessage::new(message_id).content(vec![block]),
+                    ),
+                    Stream::Thought => entry::EntryBody::AgentThought(
+                        v2::AgentThought::new(message_id).content(vec![block]),
                     ),
                 }
             };
@@ -435,13 +441,7 @@ async fn stream_message<S: TranscriptSink>(
         }
     };
     turn.remember(stream, message_id.as_deref(), entry_id);
-    turn.streaming = Some((role, message_id, entry_id));
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Speaker {
-    User,
-    Agent,
+    *turn.last_run(stream) = Some((stream, message_id, entry_id));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -520,41 +520,6 @@ async fn append_block<S: TranscriptSink>(sink: &S, entry_id: EntryId, block: &v2
     }
 }
 
-/// Opens or continues a streamed reasoning entry.
-///
-/// Kept apart from [`stream_message`] rather than folded into it by role: the
-/// two continuations have to be able to be live at once, which is the whole
-/// point of holding them in separate fields.
-async fn stream_thought<S: TranscriptSink>(
-    sink: &S,
-    turn: &mut TurnState,
-    message_id: Option<String>,
-    block: v2::ContentBlock,
-) {
-    let last = turn
-        .thought
-        .as_ref()
-        .map(|(prev_id, entry_id)| (prev_id.is_none(), *entry_id));
-    let entry_id = match place_chunk(sink, turn, Stream::Thought, message_id.as_deref(), last).await
-    {
-        Placement::Append(entry_id) => {
-            append_block(sink, entry_id, &block).await;
-            entry_id
-        }
-        Placement::Open(named) => {
-            let opened = move |id| {
-                let message_id = named.unwrap_or_else(|| minted_message_id(id));
-                entry::EntryBody::AgentThought(
-                    v2::AgentThought::new(message_id).content(vec![block]),
-                )
-            };
-            sink.record(opened).await
-        }
-    };
-    turn.remember(Stream::Thought, message_id.as_deref(), entry_id);
-    turn.thought = Some((message_id, entry_id));
-}
-
 /// Applies a `tool_call_update` already in ACP v2's shape, such as a permission subject's
 /// `toolCall`, recording the call when its id is first seen.
 pub async fn apply_call<S: TranscriptSink>(
@@ -564,7 +529,14 @@ pub async fn apply_call<S: TranscriptSink>(
 ) {
     turn.agent_spoke = true;
     fold_call(sink, turn, &call.tool_call_id.to_string(), |held| {
-        updated_call(held, call)
+        let described = marks(&held).and_then(|held| held.description);
+        let next = updated_call(held, call);
+        match described {
+            Some(held) if marks(&next).is_none_or(|next| next.description.is_none()) => {
+                described_as(next, held)
+            }
+            _ => next,
+        }
     })
     .await;
 }
@@ -683,6 +655,68 @@ pub fn cancellable(call: v2::ToolCallUpdate, cancellable: bool) -> v2::ToolCallU
     }
 }
 
+/// What Uniji marks on the call held for `tool_call_id`, when it carries a description, but for the
+/// explanation, which stays with the call.
+pub(crate) async fn described_marks<S: TranscriptSink>(
+    sink: &S,
+    tool_call_id: &str,
+) -> Option<serde_json::Value> {
+    let (_, held) = held_call(sink, tool_call_id).await?;
+    marks(&held)?.description?;
+    let mut marks = held
+        .meta
+        .value()?
+        .get(uniji_protocol::meta::key::TOOL_CALL)
+        .cloned()?;
+    if let Some(marks) = marks.as_object_mut() {
+        marks.remove(EXPLANATION);
+    }
+    Some(marks)
+}
+
+/// What the agent says the call's command is for.
+#[must_use]
+pub fn description(call: &v2::ToolCallUpdate) -> Option<String> {
+    marks(call)?.description
+}
+
+/// The member of `sh.uniji/toolCall` a model's account of the command is under.
+const EXPLANATION: &str = "explanation";
+
+/// What a model says the call's command does, once a client asked.
+#[must_use]
+pub fn explanation(call: &v2::ToolCallUpdate) -> Option<ToolCallExplanation> {
+    marks(call)?.explanation
+}
+
+/// `call` with `explanation` in place of any it had.
+#[must_use]
+pub fn explained(
+    call: v2::ToolCallUpdate,
+    explanation: &ToolCallExplanation,
+) -> v2::ToolCallUpdate {
+    match serde_json::to_value(explanation) {
+        Ok(explanation) => told(call, EXPLANATION, explanation),
+        Err(_) => call,
+    }
+}
+
+/// `call` without what a model says its command does.
+#[must_use]
+pub fn unexplained(mut call: v2::ToolCallUpdate) -> v2::ToolCallUpdate {
+    if explanation(&call).is_none() {
+        return call;
+    }
+    let mut meta = std::mem::take(&mut call.meta).take().unwrap_or_default();
+    if let Some(marks) = meta
+        .get_mut(uniji_protocol::meta::key::TOOL_CALL)
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        marks.remove(EXPLANATION);
+    }
+    call.meta(meta)
+}
+
 async fn held_call<S: TranscriptSink>(
     sink: &S,
     tool_call_id: &str,
@@ -715,7 +749,22 @@ pub fn patched_call(held: v2::ToolCallUpdate, patch: &ToolCallPatch) -> v2::Tool
     if let Some(locations) = &patch.locations {
         call = call.locations(locations.clone());
     }
-    named(call, patch.name.as_ref(), patch.meta.as_ref())
+    let call = named(call, patch.name.as_ref(), patch.meta.as_ref());
+    // Trusted by the held source, since claude-agent-acp names the tool once. An agent naming no
+    // source may put there why it asks, which is not its account of the command.
+    match &patch.input_description {
+        Some(description) if is_builtin(&call) => described_as(call, description.clone()),
+        _ => call,
+    }
+}
+
+/// `call` carrying `description`, when it runs a command.
+fn described_as(call: v2::ToolCallUpdate, description: String) -> v2::ToolCallUpdate {
+    if call.kind.value() == Some(&v2::ToolKind::Execute) {
+        told(call, "description", description.into())
+    } else {
+        call
+    }
 }
 
 /// Keeps every other `_meta` key, such as a review the daemon annotated.
@@ -746,13 +795,13 @@ fn named(
     call
 }
 
+fn marks(call: &v2::ToolCallUpdate) -> Option<ToolCallMeta> {
+    uniji_protocol::meta::get(call.meta.value(), uniji_protocol::meta::key::TOOL_CALL)
+}
+
 fn is_builtin(call: &v2::ToolCallUpdate) -> bool {
-    let held = uniji_protocol::meta::get::<ToolCallMeta>(
-        call.meta.value(),
-        uniji_protocol::meta::key::TOOL_CALL,
-    );
     matches!(
-        held.and_then(|held| held.source),
+        marks(call).and_then(|held| held.source),
         Some(ToolCallSource::Builtin {})
     )
 }
@@ -1726,6 +1775,75 @@ mod tests {
         let wire = serde_json::to_value(&entries[0].body).expect("an entry serializes");
         assert_eq!(wire["name"], "mcp__a__b");
         assert!(wire.get("_meta").is_none());
+    }
+
+    async fn told_after(updates: Vec<serde_json::Value>) -> serde_json::Value {
+        let entries = folded(updates.into_iter().map(acp_update).collect()).await;
+        let wire = serde_json::to_value(&entries[0].body).expect("an entry serializes");
+        wire["_meta"]["sh.uniji/toolCall"].clone()
+    }
+
+    fn opened(kind: &str, meta: &serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "Terminal",
+            "kind": kind, "rawInput": {}, "_meta": meta})
+    }
+
+    fn given(input: &serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"sessionUpdate": "tool_call_update", "toolCallId": "c",
+            "rawInput": input})
+    }
+
+    #[tokio::test]
+    async fn a_claude_shell_call_keeps_its_description_past_its_output() {
+        let claude = serde_json::json!({"claudeCode": {"toolName": "Bash"}});
+        let input = serde_json::json!({"command": "make", "description": "Build it"});
+        let told = told_after(vec![
+            opened("execute", &claude),
+            given(&input),
+            serde_json::json!({"sessionUpdate": "tool_call_update", "toolCallId": "c",
+                "status": "completed", "_meta": claude,
+                "content": [{"type": "content", "content": {"type": "text", "text": "built"}}]}),
+        ])
+        .await;
+        assert_eq!(
+            told,
+            serde_json::json!({"source": {"type": "builtin"}, "description": "Build it"})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_description_is_read_under_either_name_claude_gives_it() {
+        let claude = serde_json::json!({"claudeCode": {"toolName": "Bash"}});
+        for (input, said) in [
+            (
+                serde_json::json!({"command_description": "Build it"}),
+                "Build it",
+            ),
+            (
+                serde_json::json!({"command_description": "b", "description": "a"}),
+                "a",
+            ),
+        ] {
+            let told = told_after(vec![opened("execute", &claude), given(&input)]).await;
+            assert_eq!(told["description"], said, "{input}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_shell_call_of_a_known_agent_that_says_something_carries_a_description() {
+        let claude = serde_json::json!({"claudeCode": {"toolName": "Bash"}});
+        let unknown = serde_json::json!({"other": 1});
+        for (kind, meta, description) in [
+            ("think", &claude, serde_json::json!("Map the parser")),
+            ("execute", &unknown, serde_json::json!("recursive delete")),
+            ("execute", &claude, serde_json::json!("  ")),
+            ("execute", &claude, serde_json::json!(3)),
+            ("execute", &claude, serde_json::Value::Null),
+        ] {
+            let input = serde_json::json!({"command": "make", "description": description});
+            let told = told_after(vec![opened(kind, meta), given(&input)]).await;
+            assert!(told.get("description").is_none(), "{kind} {input}: {told}");
+        }
     }
 
     #[test]

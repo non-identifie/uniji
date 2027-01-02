@@ -3,6 +3,7 @@
 use serde::Serialize;
 use uniji_protocol::{push::PushEvent, session::SessionId};
 
+use super::ask::{Ask, Waits};
 use super::cipher;
 use super::tracker::Observation;
 
@@ -19,8 +20,8 @@ pub(crate) struct Said {
     pub(crate) title: String,
     pub(crate) headline: Option<String>,
     pub(crate) last_error: Option<String>,
-    /// The oldest pending permission's title.
-    pub(crate) permission: Option<String>,
+    /// The ask that has waited longest, `None` when the session takes a prompt.
+    pub(crate) ask: Option<Waits>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -30,26 +31,42 @@ pub(super) struct Detail {
     pub(crate) title: String,
     /// Empty leaves the phone's localized line for the event.
     pub(crate) body: String,
+    /// Of `needsUser` alone, as `takes_prompt` is, and never beside it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ask: Option<Ask>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    takes_prompt: bool,
 }
 
 impl Detail {
     pub(super) fn of(event: &PushEvent, observation: &Observation) -> Self {
         let said = &observation.said;
         let body = match event {
-            PushEvent::NeedsUser => said.permission.as_ref().or(observation.needs_user.as_ref()),
+            PushEvent::NeedsUser => said
+                .ask
+                .as_ref()
+                .and_then(|waits| waits.words.as_ref())
+                .or(observation.needs_user.as_ref()),
             PushEvent::Finished => said.headline.as_ref(),
             PushEvent::Failed => said.last_error.as_ref(),
             _ => None,
         };
+        let needs_user = *event == PushEvent::NeedsUser;
         Self {
             session_id: observation.session_id.clone(),
             title: said.title.clone(),
             body: body.cloned().unwrap_or_default(),
+            ask: said
+                .ask
+                .as_ref()
+                .filter(|_| needs_user)
+                .map(|waits| waits.ask.clone()),
+            takes_prompt: needs_user && said.ask.is_none(),
         }
     }
 
-    /// The JSON the phone decrypts, its body and then its title shortened until the
-    /// record fits [`MAX_CIPHERTEXT_CHARS`]; `None` when not even the bare id fits.
+    /// The JSON the phone decrypts. What does not fit whole drops what `ask` holds, then has its
+    /// body and its title shortened until the record fits [`MAX_CIPHERTEXT_CHARS`]; `None` when not even the bare id fits.
     pub(super) fn plaintext(mut self) -> Option<Vec<u8>> {
         shorten(&mut self.title, MAX_TITLE_BYTES);
         loop {
@@ -59,7 +76,9 @@ impl Detail {
                 return Some(json);
             }
             let cut = over * 3 / 4 + ELLIPSIS.len_utf8();
-            if !self.body.is_empty() {
+            if self.ask.as_ref().is_some_and(|ask| *ask != Ask::default()) {
+                self.ask = Some(Ask::default());
+            } else if !self.body.is_empty() {
                 cut_down(&mut self.body, cut);
             } else if !self.title.is_empty() {
                 cut_down(&mut self.title, cut);
@@ -105,7 +124,10 @@ mod tests {
             title: "Fix the parser".to_string(),
             headline: Some("Opened PR #57".to_string()),
             last_error: Some("credential expired".to_string()),
-            permission: Some("Run cargo build".to_string()),
+            ask: Some(Waits {
+                words: Some("Run cargo build".to_string()),
+                ..Waits::default()
+            }),
         }
     }
 
@@ -122,6 +144,7 @@ mod tests {
             needs_user: Some("PR #57 is green".to_string()),
             silenced: false,
             last_prompt_at: None,
+            oldest_ask: None,
             said: said.clone(),
         }
     }
@@ -134,17 +157,79 @@ mod tests {
     fn each_event_says_what_the_design_names() {
         let said = said();
         assert_eq!(body(&PushEvent::NeedsUser, &said), "Run cargo build");
-        let no_permission = Said {
-            permission: None,
+        let no_ask = Said {
+            ask: None,
             ..said.clone()
         };
-        assert_eq!(
-            body(&PushEvent::NeedsUser, &no_permission),
-            "PR #57 is green"
-        );
+        assert_eq!(body(&PushEvent::NeedsUser, &no_ask), "PR #57 is green");
         assert_eq!(body(&PushEvent::Finished, &said), "Opened PR #57");
         assert_eq!(body(&PushEvent::Failed, &said), "credential expired");
         assert_eq!(body(&PushEvent::Lost, &said), "");
+    }
+
+    fn command(command: &str) -> Waits {
+        Waits {
+            words: Some(command.to_string()),
+            ask: Ask::Command {
+                permission_id: "perm-1".to_string(),
+                command: command.to_string(),
+                options: Vec::new(),
+            },
+        }
+    }
+
+    fn sent(event: &PushEvent, said: &Said) -> serde_json::Value {
+        let plaintext = Detail::of(event, &observed(said))
+            .plaintext()
+            .expect("fits");
+        assert!(cipher::ciphertext_chars(plaintext.len()) <= MAX_CIPHERTEXT_CHARS);
+        serde_json::from_slice(&plaintext).expect("JSON")
+    }
+
+    #[test]
+    fn needs_user_says_the_ask_or_that_it_takes_a_prompt_and_no_other_event_does() {
+        let asking = said();
+        let idle = Said {
+            ask: None,
+            ..said()
+        };
+        let detail = sent(&PushEvent::NeedsUser, &asking);
+        assert_eq!(detail["ask"], serde_json::json!({}));
+        assert!(detail.get("takesPrompt").is_none(), "{detail}");
+
+        let detail = sent(&PushEvent::NeedsUser, &idle);
+        assert_eq!(detail["takesPrompt"], true);
+        assert!(detail.get("ask").is_none(), "{detail}");
+
+        for event in [PushEvent::Finished, PushEvent::Failed, PushEvent::Lost] {
+            for said in [&asking, &idle] {
+                let detail = sent(&event, said);
+                assert!(detail.get("ask").is_none(), "{detail}");
+                assert!(detail.get("takesPrompt").is_none(), "{detail}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_ask_that_does_not_fit_whole_is_emptied_before_the_body_is_cut() {
+        let asking = |bytes: usize| {
+            let said = Said {
+                ask: Some(command(&"x".repeat(bytes))),
+                ..said()
+            };
+            sent(&PushEvent::NeedsUser, &said)
+        };
+        let whole = asking(1000);
+        assert_eq!(whole["ask"]["command"], "x".repeat(1000));
+        assert_eq!(whole["body"], "x".repeat(1000));
+
+        let emptied = asking(2000);
+        assert_eq!(emptied["ask"], serde_json::json!({}));
+        assert_eq!(emptied["body"], "x".repeat(2000));
+
+        let cut = asking(4000);
+        assert_eq!(cut["ask"], serde_json::json!({}));
+        assert!(cut["body"].as_str().expect("a body").ends_with(ELLIPSIS));
     }
 
     #[test]

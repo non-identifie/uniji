@@ -12,24 +12,18 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use uniji_client::backends::Declared;
 use uniji_config::{
     BackendKind, Credential, CredentialStore, SecretStore, UserBackend, UserConfig,
 };
 
-use crate::adapter::config_edit::{ConfigLock, lock_config, write_config};
+use crate::adapter::config_edit::{lock, read_source, replace};
+use crate::document::{self, Backend, BackendList};
 use crate::server_kind::{Asking, ServerKind};
+use crate::terminal::table;
 use crate::tui::Translator;
 use config_edit::{NewBackend, insert_backend, remove_backend, set_kind_key, set_relay};
 use link::BackendLink;
-
-/// The backend kind a `uniji://server/add` link declares, or why it cannot be read;
-/// `None` for text that is not a link at all.
-pub fn link_kind(text: &str) -> Option<Result<BackendKind, String>> {
-    link::read(text).map(|read| {
-        read.map(|link| link.kind)
-            .map_err(|error| error.to_string())
-    })
-}
 
 /// Trades a `uniji pair` code for a device token.
 pub trait Pairing {
@@ -178,7 +172,7 @@ pub struct AddContext<'a> {
     /// What the daemon lists this machine as.
     pub device_name: &'a str,
     /// Asks an `ssh` backend's host which Uniji it has.
-    pub ssh: &'a dyn SshProbe,
+    pub ssh: SshProbe<'a>,
     /// The kinds this build connects to; any other is refused.
     pub kinds: &'a [ServerKind],
     /// Whether this instance relays a kind registered as relayed by default when `relay` is
@@ -216,59 +210,52 @@ pub const DEFAULT_SSH_COMMAND: &str = "uniji";
 /// The line the setup page installs Uniji on a host with.
 const INSTALL_LINE: &str = "curl -fsSL https://uniji.sh | sh";
 
-/// Runs one command on an `ssh` backend's host.
-pub trait SshProbe {
-    /// What `<command> --version` prints on the host at `address`, or `None`
-    /// when the host has no such command.
-    ///
-    /// # Errors
-    ///
-    /// When SSH cannot log in, or the command fails for another reason.
-    fn version(&self, address: &str, command: &str) -> Result<Option<String>>;
-}
-
-/// [`SshProbe`] through the OpenSSH client, attended: a new host key or a
-/// passphrase is asked for on the terminal, so the person settles it once here
-/// rather than under the terminal client, which allows no prompt.
-#[derive(Debug)]
-pub struct OpenSsh;
+/// What `<command> --version` prints on an `ssh` backend's host, given its address then the
+/// command, or `None` when the host has no such command. It fails when SSH cannot log in, or
+/// the command fails for another reason.
+pub type SshProbe<'a> = &'a dyn Fn(&str, &str) -> Result<Option<String>>;
 
 /// What a POSIX shell exits with when it finds no such command.
 const COMMAND_NOT_FOUND: i32 = 127;
 /// What `ssh` exits with when it fails itself, rather than the remote command.
 const SSH_FAILED: i32 = 255;
 
-impl SshProbe for OpenSsh {
-    fn version(&self, address: &str, command: &str) -> Result<Option<String>> {
-        use std::process::{Command, Stdio};
-        let output = Command::new("ssh")
-            .arg("-T")
-            .arg(address)
-            .arg(format!("{command} --version"))
-            .stdin(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .output()
-            .context("starting ssh: install the OpenSSH client")?;
-        match output.status.code() {
-            Some(0) => Ok(Some(
-                String::from_utf8_lossy(&output.stdout).trim().to_string(),
-            )),
-            Some(COMMAND_NOT_FOUND) => Ok(None),
-            Some(SSH_FAILED) => {
-                bail!("ssh could not log in to {address}: fix the login above, then run this again")
-            }
-            _ => bail!(
-                "`{command} --version` failed on {address} ({})",
-                output.status
-            ),
+/// An [`SshProbe`] through the OpenSSH client, attended: a new host key or a
+/// passphrase is asked for on the terminal, so the person settles it once here
+/// rather than under the terminal client, which allows no prompt.
+///
+/// # Errors
+///
+/// When SSH cannot log in, or the command fails for another reason.
+pub fn ssh_version(address: &str, command: &str) -> Result<Option<String>> {
+    use std::process::{Command, Stdio};
+    let output = Command::new("ssh")
+        .arg("-T")
+        .arg(address)
+        .arg(format!("{command} --version"))
+        .stdin(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .output()
+        .context("starting ssh: install the OpenSSH client")?;
+    match output.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        )),
+        Some(COMMAND_NOT_FOUND) => Ok(None),
+        Some(SSH_FAILED) => {
+            bail!("ssh could not log in to {address}: fix the login above, then run this again")
         }
+        _ => bail!(
+            "`{command} --version` failed on {address} ({})",
+            output.status
+        ),
     }
 }
 
 /// What the host answered, or how to install Uniji there.
 fn probed(draft: &Draft, context: &AddContext<'_>) -> Result<String> {
     let command = draft.command.as_deref().unwrap_or(DEFAULT_SSH_COMMAND);
-    Ok(match context.ssh.version(&draft.address, command)? {
+    Ok(match (context.ssh)(&draft.address, command)? {
         Some(version) => format!("{} runs {version}", draft.address),
         None => format!(
             "{} has no `{command}` on the PATH a non-interactive login gets: install Uniji there \
@@ -436,7 +423,7 @@ impl Prepared {
     /// Whether the table is new.
     fn write(self, path: &Path) -> Result<bool> {
         if let Some(written) = &self.written {
-            write_config(path, written).with_context(|| format!("writing {}", path.display()))?;
+            replace(path, written)?;
         }
         Ok(matches!(self.edit, Edit::Insert))
     }
@@ -517,18 +504,6 @@ impl Edit {
         };
         let relayed = set_relay(edited.as_deref().unwrap_or(source), id, relay, path)?;
         Ok((relayed != source).then_some(relayed))
-    }
-}
-
-fn lock(path: &Path) -> Result<ConfigLock> {
-    lock_config(path).with_context(|| format!("locking {}", path.display()))
-}
-
-fn read_source(path: &Path) -> Result<String> {
-    match std::fs::read_to_string(path) {
-        Ok(source) => Ok(source),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
     }
 }
 
@@ -745,16 +720,6 @@ fn uniji_secret(
     ))
 }
 
-struct Listed<'a> {
-    id: &'a str,
-    kind: &'a BackendKind,
-    name: &'a str,
-    address: Option<&'a str>,
-    off: bool,
-    relay: bool,
-    credential: bool,
-}
-
 /// `uniji server list`, as text or as one JSON document.
 ///
 /// # Errors
@@ -773,71 +738,54 @@ pub fn list(
     } else {
         BTreeMap::new()
     };
-    let listed: Vec<_> = config
+    let backends: Vec<_> = config
         .backends
         .iter()
-        .map(|(id, backend)| Listed {
-            id,
-            kind: &backend.kind,
-            name: backend.name_or(id),
-            address: Some(backend.address.as_str()).filter(|address| !address.is_empty()),
+        .map(|(id, backend)| Backend {
+            id: id.clone(),
+            kind: backend.kind.clone(),
+            name: backend.name_or(id).to_string(),
+            address: Some(backend.address.clone()).filter(|address| !address.is_empty()),
             off: backend.off,
             relay: backend.relays(),
             credential: if backend.relays() { &relayed } else { &held }.contains_key(id),
         })
         .collect();
     if json {
-        return crate::document::emit(
-            &crate::document::BackendList {
-                backends: listed
-                    .iter()
-                    .map(|row| crate::document::Backend {
-                        id: row.id.to_string(),
-                        kind: row.kind.clone(),
-                        name: row.name.to_string(),
-                        address: row.address.map(str::to_string),
-                        off: row.off,
-                        relay: row.relay,
-                        credential: row.credential,
-                    })
-                    .collect(),
-            },
-            out,
-        );
+        return document::emit(&BackendList { backends }, out);
     }
-    if listed.is_empty() {
+    if backends.is_empty() {
         writeln!(out, "no servers: `uniji server add <link>` declares one")?;
         return Ok(());
     }
-    let width = |header: &str, cell: &dyn Fn(&Listed<'_>) -> usize| {
-        listed.iter().map(cell).max().unwrap_or(0).max(header.len())
-    };
-    let id = width("ID", &|row| row.id.chars().count());
-    let kind = width("KIND", &|row| row.kind.as_str().len());
-    let name = width("NAME", &|row| row.name.chars().count());
-    let address = width("ADDRESS", &|row| row.address.unwrap_or("-").chars().count());
-    writeln!(
-        out,
-        "{:<id$}  {:<kind$}  {:<name$}  {:<address$}  {:<3}  {:<5}  CREDENTIAL",
-        "ID", "KIND", "NAME", "ADDRESS", "OFF", "RELAY"
-    )?;
-    let yes = |flag: bool| if flag { "yes" } else { "no" };
-    for row in &listed {
-        writeln!(
-            out,
-            "{:<id$}  {:<kind$}  {:<name$}  {:<address$}  {:<3}  {:<5}  {}",
-            row.id,
-            row.kind.as_str(),
-            row.name,
-            row.address.unwrap_or("-"),
-            yes(row.off),
-            yes(row.relay),
-            yes(row.credential)
-        )?;
-    }
-    for row in listed
+    let yes = |flag: bool| if flag { "yes" } else { "no" }.to_string();
+    let header = [
+        "ID",
+        "KIND",
+        "NAME",
+        "ADDRESS",
+        "OFF",
+        "RELAY",
+        "CREDENTIAL",
+    ]
+    .map(String::from);
+    let rows: Vec<_> = std::iter::once(header)
+        .chain(backends.iter().map(|row| {
+            [
+                row.id.clone(),
+                row.kind.as_str().to_string(),
+                row.name.clone(),
+                row.address.clone().unwrap_or_else(|| "-".to_string()),
+                yes(row.off),
+                yes(row.relay),
+                yes(row.credential),
+            ]
+        }))
+        .collect();
+    out.write_all(table(&rows).as_bytes())?;
+    for row in backends
         .iter()
-        .filter(|row| row.relay && !row.credential && held.contains_key(row.id))
+        .filter(|row| row.relay && !row.credential && held.contains_key(&row.id))
     {
         writeln!(
             out,
@@ -871,8 +819,7 @@ pub fn remove(
         .map(|backend| (backend.kind.clone(), backend.relays()));
     let (written, removed) = remove_backend(&source, id, config_path)?;
     if written != source {
-        write_config(config_path, &written)
-            .with_context(|| format!("writing {}", config_path.display()))?;
+        replace(config_path, &written)?;
     }
     let credential = credentials.remove(id)? | secrets.remove_server(id)?;
     drop(lock);
@@ -896,28 +843,7 @@ pub fn remove(
     Ok(())
 }
 
-/// Which server a client connects to.
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum Selection {
-    /// This instance's own daemon, started when nothing listens.
-    Local,
-    /// A declared backend.
-    Remote(Box<Remote>),
-}
-
-#[derive(Debug)]
-/// A declared backend and the secret it connects with.
-pub struct Remote {
-    /// Its id in the configuration file.
-    pub id: String,
-    /// Its table in the configuration file.
-    pub backend: UserBackend,
-    /// Its secret.
-    pub credential: Credential,
-}
-
-/// `--server` wins over `sessions.server`; with neither, the local daemon.
+/// `--server` wins over `sessions.server`; with neither, `None`, this instance's own daemon.
 ///
 /// # Errors
 ///
@@ -926,19 +852,17 @@ pub fn select(
     config: &UserConfig,
     flag: Option<&str>,
     credentials: &CredentialStore,
-) -> Result<Selection> {
-    let Some(id) = flag.or(config.sessions.backend.as_deref()) else {
-        return Ok(Selection::Local);
-    };
-    let remote = declared(config, id, credentials)?;
-    Ok(Selection::Remote(Box::new(remote)))
+) -> Result<Option<Declared>> {
+    flag.or(config.sessions.backend.as_deref())
+        .map(|id| declared(config, id, credentials))
+        .transpose()
 }
 
 pub(crate) fn declared(
     config: &UserConfig,
     id: &str,
     credentials: &CredentialStore,
-) -> Result<Remote> {
+) -> Result<Declared> {
     let backend = config
         .backends
         .get(id)
@@ -956,8 +880,8 @@ pub(crate) fn declared(
         None if !backend.kind.needs_credential() => Credential::default(),
         None => bail!("server {id} has no credential: add it with `uniji server add`"),
     };
-    Ok(Remote {
-        id: id.to_string(),
+    Ok(Declared {
+        id: id.into(),
         backend: backend.clone(),
         credential,
     })

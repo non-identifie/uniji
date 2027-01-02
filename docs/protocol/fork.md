@@ -72,7 +72,8 @@ ACP stabilise either, ACP's logic wins.
 - The fork's `origin` is its source, of kind `forked`, or `side_chat` for a
   [side chat](#side-chats), and it starts under it, as
   its `parent` ([session-state.md](./session-state.md#origin)). A server whose
-  agent keeps no source omits both.
+  agent keeps no source omits both. A `forked` origin's `throughMessageId` names the last
+  message the fork inherited, where the server knows it.
 - The source session's transcript and row are unchanged by the fork.
 - A fork starts with no background work, as ACP has it: calls and terminals
   copied into its history are not live.
@@ -130,6 +131,8 @@ for one.
   `AGENT_UNAVAILABLE` (-31004), reason `agentFailed`, and keeps no session.
 - It is a session like any other in what follows: it is listed, prompted and followed,
   and its permission requests reach clients.
+- A server MAY tie it to its source, which it then follows into the archive, out of it and into
+  deletion until it is detached ([session-setup.md](./session-setup.md#detaching-a-side-chat)).
 - A side chat without a `prompt`, or from a session that does not serve one, is refused
   with `INVALID_PARAMS` (-32602), reason `forkUnsupported`.
 - `sideChat` beside `sh.uniji/sessionFork`'s own `messageId` or a `cursorId`, which

@@ -11,6 +11,9 @@
 //! (`errored` stays clear), and it must not take one down (a second session on
 //! the same adapter keeps working).
 
+use crate::calls::{
+    acp_session_id, any_row, new_session, new_session_on, open_session, turn_ends, turn_handed,
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -21,7 +24,7 @@ use uniji_daemon::ipc::handle_request;
 use uniji_daemon::lifecycle::{CloseReason, Lifecycle};
 use uniji_daemon::proxy::TraceLog;
 use uniji_daemon::sequence::SequencedEvent;
-use uniji_daemon::state::{SharedState, TurnControl};
+use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{
     CancelLog, Gate, LoadLog, cancellable_stub_runner, harness, loadable_stub_runner, stub_runner,
 };
@@ -30,10 +33,7 @@ use uniji_protocol::{
     event::Event,
     prompt::{PromptRequest, PromptRequestExt, TurnState},
     request::ClientRequest,
-    session::{
-        ArchiveSessionRequest, CloseSessionRequest, ListSessionsResponse, NewSessionRequest,
-        NewSessionResponse, OpenSessionRequest, OpenSessionResponse, SessionId,
-    },
+    session::{ArchiveSessionRequest, CloseSessionRequest},
 };
 
 /// How long a test waits for something that should happen.
@@ -53,19 +53,6 @@ fn daemon() -> (
         stub_runner("acp", None, TraceLog::new(), spawns.clone()),
     )]);
     (state, events, spawns)
-}
-
-async fn new_session(state: &Arc<SharedState>) -> SessionId {
-    let result = handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default()),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string()
 }
 
 async fn prompt(state: &Arc<SharedState>, session_id: &str, text: &str) -> Result<(), RpcError> {
@@ -99,41 +86,6 @@ async fn archive(
     .await
 }
 
-async fn row(state: &Arc<SharedState>, session_id: &str) -> uniji_protocol::session::SessionInfo {
-    list_sessions(state)
-        .await
-        .sessions
-        .into_iter()
-        .find(|session| session.id == session_id)
-        .expect("listed")
-}
-
-async fn list_sessions(state: &Arc<SharedState>) -> ListSessionsResponse {
-    let result = handle_request(
-        ClientRequest::ListSessions(
-            uniji_protocol::session::ListSessionsRequest::default()
-                .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-        ),
-        state,
-    )
-    .await
-    .expect("listing always answers");
-    serde_json::from_value(result).expect("decodes")
-}
-
-async fn open_session(state: &Arc<SharedState>, session_id: &str) -> OpenSessionResponse {
-    let result = handle_request(
-        ClientRequest::OpenSession(OpenSessionRequest {
-            session_id: session_id.to_string(),
-            limit: None,
-        }),
-        state,
-    )
-    .await
-    .expect("the session is in the session list");
-    serde_json::from_value(result).expect("decodes")
-}
-
 /// Whether an ACP session is bound behind this Uniji session right now.
 async fn is_bound(state: &Arc<SharedState>, session_id: &str) -> bool {
     let sessions = state.sessions.lock().await;
@@ -152,18 +104,6 @@ async fn is_errored(state: &Arc<SharedState>, session_id: &str) -> bool {
         .errored
 }
 
-/// The ACP session id currently bound behind a Uniji session, which is the agent's
-/// own and not the daemon's. A rebind mints a new one, so this is how "a *fresh* ACP
-/// session" is asserted rather than argued.
-async fn acp_session_id(state: &Arc<SharedState>, session_id: &str) -> Option<String> {
-    let sessions = state.sessions.lock().await;
-    sessions
-        .get(session_id)
-        .expect("the session is in the session list")
-        .acp_session_id
-        .clone()
-}
-
 /// Which adapter connection a session lives on — the pair
 /// `fail_adapter_sessions` is keyed on, and what makes "two sessions on *one*
 /// adapter" a checked premise rather than an assumption about the registry.
@@ -173,25 +113,6 @@ async fn placement(state: &Arc<SharedState>, session_id: &str) -> (String, u64) 
         .get(session_id)
         .expect("the session is in the session list");
     (entry.adapter.clone(), entry.generation)
-}
-
-/// Reads the stream until this session's turn ends, and reports how.
-async fn turn_ends(events: &mut broadcast::Receiver<SequencedEvent>, session_id: &str) -> String {
-    tokio::time::timeout(SOON, async {
-        loop {
-            if let Ok(SequencedEvent {
-                event: Event::StateUpdate(params),
-                ..
-            }) = events.recv().await
-                && params.session_id == session_id
-                && let Some(stop_reason) = params.stop_reason
-            {
-                return stop_reason;
-            }
-        }
-    })
-    .await
-    .expect("the turn must end")
 }
 
 /// Waits until the binding a close dropped has actually gone away on the
@@ -204,27 +125,6 @@ async fn turn_ends(events: &mut broadcast::Receiver<SequencedEvent>, session_id:
 /// from being read a moment too early.
 async fn settle() {
     tokio::time::sleep(Duration::from_millis(50)).await;
-}
-
-/// Waits until the session is actually running a turn — `prompt` acknowledges
-/// the send, not the start.
-async fn turn_running(state: &Arc<SharedState>, session_id: &str) {
-    tokio::time::timeout(SOON, async {
-        loop {
-            {
-                let sessions = state.sessions.lock().await;
-                let entry = sessions
-                    .get(session_id)
-                    .expect("the session is in the session list");
-                if entry.turn.as_ref().is_some_and(TurnControl::is_handed) {
-                    return;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the prompt must start a turn");
 }
 
 /// The shape of the whole verb: the binding goes, everything identifying the
@@ -252,12 +152,7 @@ async fn a_closed_session_keeps_its_row_its_id_and_its_transcript() {
         "close releases the ACP binding"
     );
 
-    let listed = list_sessions(&state).await;
-    let row = listed
-        .sessions
-        .iter()
-        .find(|session| session.id == session_id)
-        .expect("a closed session is still in the session list");
+    let row = any_row(&state, &session_id).await;
     assert_eq!(row.id, session_id, "and under the same id");
 
     assert_eq!(
@@ -285,9 +180,7 @@ async fn a_prompt_after_a_close_binds_a_new_acp_session_when_the_agent_cannot_lo
         .expect("accepted");
     turn_ends(&mut events, &session_id).await;
 
-    let first_acp = acp_session_id(&state, &session_id)
-        .await
-        .expect("a bound session knows the agent's id for it");
+    let first_acp = acp_session_id(&state, &session_id).await;
 
     close(&state, &session_id).await.expect("closes");
     settle().await;
@@ -301,9 +194,7 @@ async fn a_prompt_after_a_close_binds_a_new_acp_session_when_the_agent_cannot_lo
         "the rebound session runs a real turn, not a stub of one"
     );
 
-    let second_acp = acp_session_id(&state, &session_id)
-        .await
-        .expect("the rebind recorded the agent's new id");
+    let second_acp = acp_session_id(&state, &session_id).await;
     assert_ne!(
         first_acp, second_acp,
         "the prompt bound a *fresh* ACP session rather than reviving the released one"
@@ -332,9 +223,7 @@ async fn a_closed_session_resumes_the_agents_own_session_when_the_adapter_can_lo
         .expect("accepted");
     turn_ends(&mut events, &session_id).await;
 
-    let before = acp_session_id(&state, &session_id)
-        .await
-        .expect("a bound session knows the agent's id for it");
+    let before = acp_session_id(&state, &session_id).await;
     assert!(
         loads.ids().is_empty(),
         "nothing has been resumed yet — the session was minted, not loaded"
@@ -355,7 +244,7 @@ async fn a_closed_session_resumes_the_agents_own_session_when_the_adapter_can_lo
     );
     assert_eq!(
         acp_session_id(&state, &session_id).await,
-        Some(before),
+        before,
         "and the identity is unchanged, which is what made the resume possible"
     );
 }
@@ -435,27 +324,6 @@ async fn a_close_does_not_flag_the_session_as_errored_but_an_adapter_exit_does()
         is_errored(&state, &died).await,
         "an adapter exiting under a session still flags it"
     );
-}
-
-/// Mints a session on a named adapter.
-async fn new_session_on(state: &Arc<SharedState>, adapter: &str) -> SessionId {
-    let result = handle_request(
-        ClientRequest::NewSession(
-            NewSessionRequest {
-                cwd: None,
-                config_options: Vec::new(),
-                ..NewSessionRequest::default()
-            }
-            .with_adapter(adapter.to_string()),
-        ),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string()
 }
 
 /// The event is how an extension learns a session went away, and the reason is how it
@@ -570,7 +438,7 @@ async fn closing_a_session_mid_turn_stops_the_turn() {
     prompt(&state, &session_id, "take a while")
         .await
         .expect("accepted");
-    turn_running(&state, &session_id).await;
+    turn_handed(&state, &session_id).await;
 
     close(&state, &session_id).await.expect("closes");
 
@@ -583,6 +451,11 @@ async fn closing_a_session_mid_turn_stops_the_turn() {
         "the agent was actually told, rather than the daemon merely forgetting the session"
     );
     assert!(!is_bound(&state, &session_id).await);
+    assert_eq!(
+        any_row(&state, &session_id).await.uniji.archived_at,
+        None,
+        "a close files nothing"
+    );
 }
 
 /// An agent that never answers its cancel does not hold the close, and its turn still ends.
@@ -597,7 +470,7 @@ async fn closing_a_session_whose_agent_ignores_the_cancel_ends_the_turn_cancelle
     prompt(&state, &session_id, "take a while")
         .await
         .expect("accepted");
-    turn_running(&state, &session_id).await;
+    turn_handed(&state, &session_id).await;
 
     close(&state, &session_id).await.expect("closes");
     settle().await;
@@ -627,29 +500,10 @@ async fn closing_a_bound_session_releases_it_and_leaves_it_listed_active() {
     close(&state, &session_id).await.expect("closes");
 
     assert!(!is_bound(&state, &session_id).await);
-    let row = row(&state, &session_id).await;
+    let row = any_row(&state, &session_id).await;
     assert_eq!(*row.status(), uniji_protocol::session::SessionState::Asleep);
     assert_eq!(row.uniji.archived_at, None, "a close files nothing");
     assert_ne!(row.archived, Some(true));
-}
-
-#[tokio::test]
-async fn closing_mid_turn_cancels_and_does_not_archive() {
-    let cancels = CancelLog::new();
-    let (state, mut events) = harness(vec![(
-        "claude".to_string(),
-        cancellable_stub_runner("acp", Some(Gate::closed()), cancels.clone()),
-    )]);
-    let session_id = new_session(&state).await;
-    prompt(&state, &session_id, "take a while")
-        .await
-        .expect("accepted");
-    turn_running(&state, &session_id).await;
-
-    close(&state, &session_id).await.expect("closes");
-
-    assert_eq!(turn_ends(&mut events, &session_id).await, "cancelled");
-    assert_eq!(row(&state, &session_id).await.uniji.archived_at, None);
 }
 
 #[tokio::test]
@@ -657,23 +511,10 @@ async fn closing_an_archived_session_changes_nothing() {
     let (state, _events, _) = daemon();
     let session_id = new_session(&state).await;
     archive(&state, &session_id).await.expect("archives");
-    let filed = row(&state, &session_id).await.uniji.archived_at;
+    let filed = any_row(&state, &session_id).await.uniji.archived_at;
 
     close(&state, &session_id).await.expect("answered");
 
     assert!(filed.is_some());
-    assert_eq!(row(&state, &session_id).await.uniji.archived_at, filed);
-}
-
-#[tokio::test]
-async fn archiving_still_files_the_session() {
-    let (state, _events, _) = daemon();
-    let session_id = new_session(&state).await;
-
-    archive(&state, &session_id).await.expect("archives");
-
-    let row = row(&state, &session_id).await;
-    assert!(row.uniji.archived_at.is_some());
-    assert_eq!(row.archived, Some(true));
-    assert!(!is_bound(&state, &session_id).await);
+    assert_eq!(any_row(&state, &session_id).await.uniji.archived_at, filed);
 }

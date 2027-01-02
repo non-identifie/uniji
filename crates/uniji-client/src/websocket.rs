@@ -2,6 +2,7 @@
 //! `wss://` with the device token `uniji server add` kept.
 
 use std::fmt;
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use futures::stream::{SplitSink, SplitStream};
@@ -12,7 +13,9 @@ use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode, header};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{self, Message};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+};
 
 use crate::Refused;
 use crate::link::{Incoming, LineSink, LineSource, Link, Receiving, Sending};
@@ -66,8 +69,8 @@ impl WebSocketLink {
                 .context("the device token is not a header value")?;
             request.headers_mut().insert(header::AUTHORIZATION, bearer);
         }
-        match tokio_tungstenite::connect_async_with_config(request, Some(protocol_sized()), false)
-            .await
+        let tls = Connector::Rustls(Arc::new(uniji_server::tls::client_config()?));
+        match connect_async_tls_with_config(request, Some(protocol_sized()), false, Some(tls)).await
         {
             Ok((socket, _response)) => Ok(Self { socket }),
             Err(tungstenite::Error::Http(response))
@@ -238,6 +241,27 @@ mod tests {
             );
             assert!(!format!("{error:#}").contains(DEVICE_TOKEN));
         }
+    }
+
+    #[tokio::test]
+    async fn a_wss_dial_opens_tls_and_fails_with_an_error_when_the_server_hangs_up() {
+        const TLS_HANDSHAKE_RECORD: u8 = 0x16;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a free port");
+        let address = format!("wss://{}", listener.local_addr().expect("bound"));
+        let opened = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("the client connects");
+            tokio::io::AsyncReadExt::read_u8(&mut stream).await
+        });
+
+        let Err(error) = WebSocketLink::connect(&address, Some(DEVICE_TOKEN)).await else {
+            panic!("the server hung up");
+        };
+
+        assert!(format!("{error:#}").contains(&address), "got {error:#}");
+        let first = opened.await.expect("the server ran").expect("a byte");
+        assert_eq!(first, TLS_HANDSHAKE_RECORD);
     }
 
     #[tokio::test]

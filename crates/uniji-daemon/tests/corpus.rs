@@ -130,6 +130,7 @@ fn kept(row: &Value) -> Value {
         (session, "needsUser"),
         (session, "parent"),
         (session, "origin"),
+        (session, "sideChat"),
         (daemon, "scripted"),
     ] {
         held.insert(name.to_string(), from[name].clone());

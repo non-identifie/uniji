@@ -9,14 +9,24 @@
       "content": [
         {
           "type": "text",
-          "text": "hello"
+          "text": "hello from https://github.com/acme/app/issues/7"
         }
       ],
       "_meta": {
         "sh.uniji/message": {
           "delivery": {
             "name": "Morning digest"
-          }
+          },
+          "externalLinks": [
+            {
+              "start": 11,
+              "end": 47,
+              "url": "https://github.com/acme/app/issues/7",
+              "label": "app#7",
+              "glyph": "github",
+              "rule": "github-item"
+            }
+          ]
         }
       }
     },

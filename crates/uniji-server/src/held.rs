@@ -11,7 +11,7 @@ use uniji_protocol::envelope::RpcError;
 use uniji_protocol::file::{FetchFileRequest, PreviewSize, UploadFileRequest};
 use uniji_protocol::prompt::{BlobResourceContents, ContentBlock, upload_id};
 
-use crate::backend::Reply;
+use crate::backend::{Reply, encoded};
 use crate::fetch;
 use crate::upload::{MAX_UPLOAD, decode_upload, decoded_size, uploaded_link};
 
@@ -217,7 +217,7 @@ impl Uploads {
             })
             .ok_or_else(|| RpcError::resource_not_found(uri))?;
         let blob = answer(uri, base64, mime_type, params.preview, max_size)?;
-        serde_json::to_value(blob).map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&blob)
     }
 
     /// Drops every upload sent to `session_id`.

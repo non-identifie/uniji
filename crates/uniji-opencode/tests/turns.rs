@@ -12,6 +12,7 @@ use uniji_opencode::testing::FakeOpenCode;
 use uniji_protocol::entry::EntryBody;
 use uniji_protocol::envelope::{RpcError, error_code};
 use uniji_protocol::event::Event;
+use uniji_protocol::external_link::message_external_links;
 use uniji_protocol::prompt::{CancelSessionNotification, PromptRequest, PromptRequestExt};
 use uniji_protocol::session::{
     ListSessionsRequest, ListSessionsResponse, OpenSessionRequest, OpenSessionResponse,
@@ -1283,4 +1284,73 @@ async fn a_cancel_while_opencode_takes_a_prompt_stops_the_turn_it_opens() {
 
     sending.await.expect("joined").expect("handed over");
     assert_eq!(fake.interrupts(), [SESSION]);
+}
+
+const RUN: &str = "https://github.com/acme/app/actions/runs/42";
+const ASKED: &str = "Look at https://github.com/acme/app/issues/7, please";
+
+fn external_labels(held: &[EntryBody]) -> Vec<Vec<String>> {
+    held.iter()
+        .filter(|body| is_user_message(body) || is_agent_message(body))
+        .map(|body| {
+            message_external_links(body)
+                .into_iter()
+                .map(|link| link.label)
+                .collect()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_live_turn_marks_the_references_of_its_prompt_and_its_reply() {
+    for outcome in ["succeeded", "interrupted", "failed"] {
+        let (fake, hub) = followed().await;
+        hub.prompt(PromptRequest::text(SESSION, ASKED), Withdrawal::never())
+            .await
+            .expect("accepted");
+        enqueue(&fake, "msg_sent_1", ASKED, "steer");
+        fake.emit("session.execution.started", json!({"sessionID": SESSION}));
+        fake.emit("session.text.started", part("msg_a", 0));
+        text_ended(&fake, "msg_a", RUN);
+        fake.emit(
+            &format!("session.execution.{outcome}"),
+            json!({"sessionID": SESSION}),
+        );
+
+        let held = until_entries(&hub, "the turn's end", |held| turn_ends(held) == 1).await;
+        assert_eq!(
+            external_labels(&held),
+            [["app#7"], ["app · run"]],
+            "{outcome}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_session_read_back_from_opencode_marks_its_prompts_and_its_replies() {
+    let (fake, hub) = connected().await;
+    fake.set_messages(
+        SESSION,
+        vec![
+            user("msg_1", ASKED),
+            assistant("msg_2", vec![text_part(RUN)]),
+            idle("msg_3"),
+            user("msg_4", "and now?"),
+            assistant("msg_5", vec![text_part(RUN)]),
+        ],
+    );
+
+    opened(&hub).await;
+
+    let none = Vec::<String>::new();
+    assert_eq!(
+        external_labels(&entries(&hub).await),
+        [
+            vec!["app#7".to_string()],
+            vec!["app · run".to_string()],
+            none.clone(),
+            none,
+        ],
+        "the last turn has not ended"
+    );
 }

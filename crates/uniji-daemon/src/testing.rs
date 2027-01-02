@@ -9,8 +9,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, PoisonError};
 
 use agent_client_protocol::util::MatchDispatch;
 use agent_client_protocol::v1;
@@ -35,16 +35,17 @@ use agent_client_protocol::v1::schema::{
     SessionDeleteCapabilities, SessionForkCapabilities, SessionId, SessionMode, SessionModeState,
     SessionNotification, SessionOptionsCapabilities, SessionOptionsRequest, SessionOptionsResponse,
     SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
-    StringPropertySchema, ToolCall, ToolCallContent, ToolCallId, ToolCallLocation, ToolCallStatus,
-    ToolCallUpdate, ToolCallUpdateFields, ToolKind, UnarchiveSessionRequest,
-    UnarchiveSessionResponse, UsageUpdate,
+    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse,
+    SetSessionTitleRequest, StopReason, StringPropertySchema, ToolCall, ToolCallContent,
+    ToolCallId, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    UnarchiveSessionRequest, UnarchiveSessionResponse, UsageUpdate,
 };
 use agent_client_protocol::{Agent, Client, ConnectTo, ConnectionTo, UntypedMessage};
 use anyhow::{Result, anyhow, bail};
 use futures::future::BoxFuture;
 use tokio::sync::{broadcast, watch};
 use uniji_protocol::entry::{self, EntryId, v2};
+use uniji_server::sync::locked;
 
 pub use crate::fork::cut_reader_packages;
 pub use crate::fork_fixture::ForkFixture;
@@ -56,19 +57,25 @@ pub use crate::withheld_fixture::Withheld;
 pub use forking::{ForkLog, Forked, forking_stub_runner};
 pub use hook_servers::harness_hooked_calling;
 pub use hooked::{boot_restored_shimmed, harness_running, harness_shimmed};
-pub use relay::{Altered, LATE, relay_daemons, relay_daemons_altered, relay_servers};
+pub use relay::{Altered, LATE, SLOW, relay_daemons, relay_daemons_altered, relay_servers};
+pub use sequenced_asks::{StubAsk, sequenced_asking_stub_runner};
 pub use session_failure::{FailureDelivery, session_failure_stub_runner};
 pub use setup_log::{SentSetup, SetupLog};
-pub use silent_server::relay_silent;
+pub use silent_server::{relay_away, relay_silent, relay_until_closed};
+pub use title_log::{SentTitle, TitleLog, titled_stub_runner};
 pub use websocket::WebSocketDaemon;
 
 mod forking;
 mod hook_servers;
 mod hooked;
 mod relay;
+#[cfg(test)]
+pub(crate) mod requests;
+mod sequenced_asks;
 mod session_failure;
 mod setup_log;
 mod silent_server;
+mod title_log;
 mod websocket;
 
 use crate::acp::run_agent_connection;
@@ -307,6 +314,21 @@ pub struct Wake {
     declines_stops: Arc<std::sync::atomic::AtomicBool>,
     terminal_cancels: Arc<std::sync::Mutex<Vec<TerminalCancelRequest>>>,
     declines_terminal_cancels: Arc<std::sync::atomic::AtomicBool>,
+    arrivals: Arc<std::sync::Mutex<Vec<Arrived>>>,
+}
+
+/// What reached a waking stub, of what a question's answer is ordered against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Arrived {
+    /// A `session/prompt`.
+    Prompt,
+    /// A steer.
+    Steer,
+    /// A form accepted.
+    Accepted,
+    /// A form declined, or cancelled by a person or the daemon.
+    Dismissed,
 }
 
 impl Wake {
@@ -320,11 +342,7 @@ impl Wake {
     /// agent mints a session next.
     #[must_use]
     pub fn pinned(&self) -> Self {
-        let peer = self
-            .peer
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let peer = locked(&self.peer).clone();
         Self {
             peer: Arc::new(std::sync::Mutex::new(peer)),
             ..self.clone()
@@ -334,10 +352,7 @@ impl Wake {
     /// The `_session/async_task/stop` requests the stub has received.
     #[must_use]
     pub fn stops(&self) -> Vec<StopRequest> {
-        self.stops
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.stops).clone()
     }
 
     /// Whether the stub answers a stop `stopped: false`, as an adapter does
@@ -347,10 +362,7 @@ impl Wake {
     }
 
     fn stop(&self, request: StopRequest) -> StopReply {
-        self.stops
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(request);
+        locked(&self.stops).push(request);
         StopReply {
             stopped: !self.declines_stops.load(Ordering::SeqCst),
         }
@@ -359,10 +371,7 @@ impl Wake {
     /// The `terminal/cancel` requests the stub has received.
     #[must_use]
     pub fn terminal_cancels(&self) -> Vec<TerminalCancelRequest> {
-        self.terminal_cancels
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.terminal_cancels).clone()
     }
 
     /// Whether the stub refuses a `terminal/cancel` with `-32602`.
@@ -375,10 +384,7 @@ impl Wake {
         &self,
         request: TerminalCancelRequest,
     ) -> Result<TerminalCancelReply, agent_client_protocol::Error> {
-        self.terminal_cancels
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(request);
+        locked(&self.terminal_cancels).push(request);
         if self.declines_terminal_cancels.load(Ordering::SeqCst) {
             return Err(agent_client_protocol::Error::invalid_params());
         }
@@ -430,9 +436,26 @@ impl Wake {
     ///
     /// As [`Self::start`].
     pub fn elicit(&self, acp_session_id: &str) -> Result<(), agent_client_protocol::Error> {
+        self.elicit_shaped(acp_session_id, ElicitationShape::Claude)
+    }
+
+    /// Raises the form codex-acp does for `request_user_input_async`, which no turn waits for.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start`].
+    pub fn elicit_async(&self, acp_session_id: &str) -> Result<(), agent_client_protocol::Error> {
+        self.elicit_shaped(acp_session_id, ElicitationShape::CodexAsync)
+    }
+
+    fn elicit_shaped(
+        &self,
+        acp_session_id: &str,
+        shape: ElicitationShape,
+    ) -> Result<(), agent_client_protocol::Error> {
         let peer = self.peer()?;
         let sent = peer.send_request(stub_elicitation(
-            ElicitationShape::Claude,
+            shape,
             SessionId::new(acp_session_id),
             ELICITATION_CALL_ID.to_string(),
         ));
@@ -448,12 +471,25 @@ impl Wake {
     ///
     /// As [`Self::start`].
     pub fn ask_permission(&self, acp_session_id: &str) -> Result<(), agent_client_protocol::Error> {
+        self.ask_permission_titled(acp_session_id, ELICITATION_CALL_TITLE)
+    }
+
+    /// [`Self::ask_permission`], under a title of its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start`].
+    pub fn ask_permission_titled(
+        &self,
+        acp_session_id: &str,
+        title: &str,
+    ) -> Result<(), agent_client_protocol::Error> {
         let peer = self.peer()?;
         let sent = peer.send_request(RequestPermissionRequest::new(
             SessionId::new(acp_session_id),
             ToolCallUpdate::new(
                 ELICITATION_CALL_ID.to_string(),
-                ToolCallUpdateFields::new().title(ELICITATION_CALL_TITLE.to_string()),
+                ToolCallUpdateFields::new().title(title.to_string()),
             ),
             vec![PermissionOption::new(
                 "allow",
@@ -467,21 +503,25 @@ impl Wake {
                 RequestPermissionOutcome::Selected(selected) => selected.option_id.to_string(),
                 _ => "cancelled".to_string(),
             };
-            answers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(answer);
+            locked(&answers).push(answer);
             Ok(())
         })
+    }
+
+    /// The prompts, steers and form answers the stub received, in the order they came.
+    #[must_use]
+    pub fn arrivals(&self) -> Vec<Arrived> {
+        locked(&self.arrivals).clone()
+    }
+
+    fn note(&self, arrived: Arrived) {
+        locked(&self.arrivals).push(arrived);
     }
 
     /// The option ids chosen for the permissions [`Self::ask_permission`] raised.
     #[must_use]
     pub fn permission_answers(&self) -> Vec<String> {
-        self.answers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        locked(&self.answers).clone()
     }
 
     /// Announces slash commands named `names`, as an agent does between turns.
@@ -587,17 +627,11 @@ impl ModeLog {
     /// The mode ids the stub was asked to switch to, in arrival order.
     #[must_use]
     pub fn selected(&self) -> Vec<String> {
-        self.modes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.modes).clone()
     }
 
     fn record(&self, mode_id: String) {
-        self.modes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(mode_id);
+        locked(&self.modes).push(mode_id);
     }
 }
 
@@ -802,28 +836,19 @@ impl SessionOptionsLog {
     /// The `cwd` of every `session/options`.
     #[must_use]
     pub fn previews(&self) -> Vec<PathBuf> {
-        self.previews
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        locked(&self.previews).clone()
     }
 
     /// The `config_options` of every `session/new`, as `(configId, value)`.
     #[must_use]
     pub fn initial(&self) -> Vec<InitialValues> {
-        self.initial
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        locked(&self.initial).clone()
     }
 
     /// The `configId` of every `session/set_config_option`.
     #[must_use]
     pub fn sets(&self) -> Vec<String> {
-        self.sets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        locked(&self.sets).clone()
     }
 }
 
@@ -903,10 +928,7 @@ impl ConfigOptionsStub {
     /// Each prompt's session and the options its turn ran under, in the order they arrived.
     #[must_use]
     pub fn turns(&self) -> Vec<Turn> {
-        self.turns
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        locked(&self.turns).clone()
     }
 
     fn holding(&self, value: &SessionConfigOptionValue) -> Option<Gate> {
@@ -917,10 +939,7 @@ impl ConfigOptionsStub {
 
     fn record_turn(&self, session: &str) {
         let options = self.declare(session);
-        self.turns
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((session.to_string(), options));
+        locked(&self.turns).push((session.to_string(), options));
     }
 
     fn answer_set(
@@ -983,9 +1002,7 @@ impl ConfigOptionsStub {
         if let Some(fixed) = &self.fixed {
             return fixed.as_ref().clone();
         }
-        self.sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        locked(&self.sessions)
             .entry(session.to_string())
             .or_insert_with(|| StubSettings::new(self.models, self.modes))
             .options()
@@ -999,33 +1016,27 @@ impl ConfigOptionsStub {
         initial: &[agent_client_protocol::v1::schema::InitialSessionConfigOption],
     ) -> Vec<SessionConfigOption> {
         if let Some(log) = &self.options {
-            log.initial
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(
-                    initial
-                        .iter()
-                        .map(|option| {
-                            let value = serde_json::to_value(&option.value)
-                                .ok()
-                                .and_then(|value| value.get("value").cloned())
-                                .map_or_else(String::new, |value| {
-                                    value
-                                        .as_str()
-                                        .map_or_else(|| value.to_string(), str::to_string)
-                                });
-                            (option.config_id.to_string(), value)
-                        })
-                        .collect(),
-                );
+            locked(&log.initial).push(
+                initial
+                    .iter()
+                    .map(|option| {
+                        let value = serde_json::to_value(&option.value)
+                            .ok()
+                            .and_then(|value| value.get("value").cloned())
+                            .map_or_else(String::new, |value| {
+                                value
+                                    .as_str()
+                                    .map_or_else(|| value.to_string(), str::to_string)
+                            });
+                        (option.config_id.to_string(), value)
+                    })
+                    .collect(),
+            );
         }
         if let Some(fixed) = &self.fixed {
             return fixed.as_ref().clone();
         }
-        let mut sessions = self
-            .sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut sessions = locked(&self.sessions);
         let settings = sessions
             .entry(session.to_string())
             .or_insert_with(|| StubSettings::new(self.models, self.modes));
@@ -1044,10 +1055,7 @@ impl ConfigOptionsStub {
         if let Some(fixed) = &self.fixed {
             return restate_fixed(fixed.as_ref(), config_id, value);
         }
-        let mut sessions = self
-            .sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut sessions = locked(&self.sessions);
         let settings = sessions
             .get_mut(session)
             .ok_or_else(|| format!("no such session {session}"))?;
@@ -1101,6 +1109,7 @@ pub struct PromptLog {
     capabilities: PromptCapabilities,
     prompts: Arc<std::sync::Mutex<Vec<Vec<ContentBlock>>>>,
     endings: Arc<std::sync::Mutex<VecDeque<StopReason>>>,
+    replies: Arc<std::sync::Mutex<VecDeque<String>>>,
 }
 
 impl Default for PromptLog {
@@ -1138,23 +1147,28 @@ impl PromptLog {
             capabilities,
             prompts: Arc::default(),
             endings: Arc::default(),
+            replies: Arc::default(),
         }
+    }
+
+    /// Says `reply` and nothing else over the stub's next turn left without one.
+    pub fn reply(&self, reply: impl Into<String>) {
+        locked(&self.replies).push_back(reply.into());
+    }
+
+    fn next_reply(&self) -> Option<String> {
+        locked(&self.replies).pop_front()
     }
 
     /// Ends the stub's turns on `reasons`, in order, then on `end_turn`.
     #[must_use]
     pub fn ending_on(self, reasons: impl IntoIterator<Item = StopReason>) -> Self {
-        self.endings
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend(reasons);
+        locked(&self.endings).extend(reasons);
         self
     }
 
     fn next_ending(&self) -> StopReason {
-        self.endings
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        locked(&self.endings)
             .pop_front()
             .unwrap_or(StopReason::EndTurn)
     }
@@ -1162,17 +1176,11 @@ impl PromptLog {
     /// Every prompt the stub was sent, in arrival order.
     #[must_use]
     pub fn prompts(&self) -> Vec<Vec<ContentBlock>> {
-        self.prompts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.prompts).clone()
     }
 
     fn record(&self, prompt: Vec<ContentBlock>) {
-        self.prompts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(prompt);
+        locked(&self.prompts).push(prompt);
     }
 }
 
@@ -1213,17 +1221,11 @@ impl CancelLog {
     /// The ACP session ids the stub was asked to cancel, in arrival order.
     #[must_use]
     pub fn sessions(&self) -> Vec<String> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.sessions).clone()
     }
 
     fn record(&self, session_id: String) {
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(session_id);
+        locked(&self.sessions).push(session_id);
         self.changed.notify_waiters();
     }
 
@@ -1244,11 +1246,7 @@ impl CancelLog {
     }
 
     fn holds_a_latch(&self) -> bool {
-        !self
-            .gates
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
+        !locked(&self.gates).is_empty()
     }
 
     async fn until<T>(&self, read: impl Fn(&Self) -> Option<T>) -> T {
@@ -1271,9 +1269,7 @@ impl CancelLog {
     /// parked is still seen by it, which is what a latch gives and a bare signal
     /// does not.
     fn gate_for(&self, session_id: &str) -> Gate {
-        self.gates
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        locked(&self.gates)
             .entry(session_id.to_string())
             .or_insert_with(|| {
                 self.changed.notify_waiters();
@@ -1290,10 +1286,7 @@ impl CancelLog {
     /// anyone cancelling it — a fixture that makes the next test pass for a
     /// reason that has nothing to do with what it asserts.
     fn clear_gate(&self, session_id: &str) {
-        self.gates
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(session_id);
+        locked(&self.gates).remove(session_id);
     }
 }
 
@@ -1355,17 +1348,11 @@ impl SteerLog {
     /// Every steer the stub received, in arrival order.
     #[must_use]
     pub fn received(&self) -> Vec<SteeringRequest> {
-        self.received
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.received).clone()
     }
 
     fn record(&self, request: SteeringRequest) {
-        self.received
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(request);
+        locked(&self.received).push(request);
     }
 
     fn ends_turn_first(&self) -> bool {
@@ -1422,10 +1409,7 @@ impl NewSessionLog {
     /// order.
     #[must_use]
     pub fn cwds(&self) -> Vec<PathBuf> {
-        self.cwds
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.cwds).clone()
     }
 
     /// A log whose stub offers and records `systemPrompt` through `system_prompts`.
@@ -1444,6 +1428,20 @@ impl NewSessionLog {
             setups,
             ..Self::default()
         }
+    }
+
+    /// Takes and records servers and roots through `setups` too.
+    #[must_use]
+    pub fn and_setups(mut self, setups: SetupLog) -> Self {
+        self.setups = setups;
+        self
+    }
+
+    /// Refuses every `session/new` that carries `_meta`, too.
+    #[must_use]
+    pub fn and_refusing_meta(mut self) -> Self {
+        self.refuses_meta = true;
+        self
     }
 
     /// Answers no `session/new` until `gate` opens.
@@ -1465,24 +1463,15 @@ impl NewSessionLog {
     /// The `_meta` of every `session/new`, refused ones included, in arrival order.
     #[must_use]
     pub fn metas(&self) -> Vec<Option<Meta>> {
-        self.metas
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.metas).clone()
     }
 
     fn record(&self, request: &NewSessionRequest) -> Option<agent_client_protocol::Error> {
         self.system_prompts
             .record("session/new", request.system_prompt.as_ref());
         self.setups.record_new(request);
-        self.cwds
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(request.cwd.clone());
-        self.metas
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(request.meta.clone());
+        locked(&self.cwds).push(request.cwd.clone());
+        locked(&self.metas).push(request.meta.clone());
         if self.refuses_meta && request.meta.is_some() {
             return Some(agent_client_protocol::Error::invalid_params());
         }
@@ -1523,18 +1512,12 @@ impl SystemPromptLog {
     /// `systemPrompt`, in arrival order.
     #[must_use]
     pub fn sent(&self) -> Vec<SentSystemPrompt> {
-        self.sent
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.sent).clone()
     }
 
     fn record(&self, method: &'static str, system_prompt: Option<&v1::schema::SystemPrompt>) {
         let sent = system_prompt.and_then(|prompt| serde_json::to_value(prompt).ok());
-        self.sent
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((method, sent));
+        locked(&self.sent).push((method, sent));
     }
 
     fn offering(&self, sessions: SessionCapabilities) -> SessionCapabilities {
@@ -1623,10 +1606,7 @@ impl LoadLog {
     /// The `mcpServers` each load request carried, in arrival order.
     #[must_use]
     pub fn servers(&self) -> Vec<Vec<McpServer>> {
-        self.servers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.servers).clone()
     }
 
     /// A log whose stub advertises `loadSession` and remembers every session.
@@ -1637,10 +1617,7 @@ impl LoadLog {
 
     /// Make the stub refuse `session/load` for `session_id`.
     pub fn forget(&self, session_id: &str) {
-        self.forget
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(session_id.to_string());
+        locked(&self.forget).push(session_id.to_string());
     }
 
     /// Make the stub refuse every `session/load` with ACP's `-32004`.
@@ -1659,57 +1636,36 @@ impl LoadLog {
     /// Session ids the stub was asked to load, in arrival order.
     #[must_use]
     pub fn ids(&self) -> Vec<String> {
-        self.ids
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.ids).clone()
     }
 
     /// Make the stub replay `history` as `session/update`s when it answers a
     /// `session/load`, the way a real agent hands back the conversation.
     pub fn replays(&self, history: &[&str]) {
-        *self.replay.lock().unwrap_or_else(PoisonError::into_inner) =
-            history.iter().map(ToString::to_string).collect();
+        *locked(&self.replay) = history.iter().map(ToString::to_string).collect();
     }
 
     #[must_use]
     fn replay(&self) -> Vec<String> {
-        self.replay
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.replay).clone()
     }
 
     /// The working directories the loads were asked for, in arrival order.
     #[must_use]
     pub fn cwds(&self) -> Vec<PathBuf> {
-        self.cwds
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.cwds).clone()
     }
 
     fn record(&self, session_id: &str, cwd: PathBuf) -> bool {
-        self.ids
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(session_id.to_string());
+        locked(&self.ids).push(session_id.to_string());
         let cwd_missing = self
             .requires_existing_cwd
             .load(std::sync::atomic::Ordering::SeqCst)
             && !cwd.exists();
-        self.cwds
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(cwd);
+        locked(&self.cwds).push(cwd);
         !cwd_missing
             && !self.overloaded.load(std::sync::atomic::Ordering::SeqCst)
-            && !self
-                .forget
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .iter()
-                .any(|id| id == session_id)
+            && !locked(&self.forget).iter().any(|id| id == session_id)
     }
 }
 
@@ -1735,6 +1691,7 @@ struct StubKit {
     wake: Option<Wake>,
     prompts: PromptLog,
     brief_for: Option<fn(&str) -> bool>,
+    titles: Option<TitleLog>,
 }
 
 impl Default for StubKit {
@@ -1754,6 +1711,7 @@ impl Default for StubKit {
             wake: None,
             prompts: PromptLog::new(),
             brief_for: None,
+            titles: None,
         }
     }
 }
@@ -1828,10 +1786,7 @@ struct TurnCounter(Arc<std::sync::Mutex<HashMap<String, u64>>>);
 
 impl TurnCounter {
     fn next(&self, session: &SessionId) -> u64 {
-        let mut turns = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut turns = locked(&self.0);
         let turn = turns.entry(session.to_string()).or_insert(0);
         *turn += 1;
         *turn
@@ -1929,6 +1884,7 @@ fn build_stub_agent(id_prefix: &'static str, kit: StubKit) -> impl ConnectTo<Cli
         wake,
         prompts,
         brief_for,
+        titles,
     } = kit;
     let next_session = AtomicU64::new(1);
     let turns = TurnCounter::default();
@@ -1972,6 +1928,7 @@ fn build_stub_agent(id_prefix: &'static str, kit: StubKit) -> impl ConnectTo<Cli
             let prompts = prompts.clone();
             let system_prompts = system_prompts.clone();
             let setups = setups.clone();
+            let titles = titles.clone();
             MatchDispatch::new(dispatch.into_raw())
                 .if_request(async |request: InitializeRequest, responder| {
                     let sessions =
@@ -1985,6 +1942,10 @@ fn build_stub_agent(id_prefix: &'static str, kit: StubKit) -> impl ConnectTo<Cli
                         sessions.options(SessionOptionsCapabilities::new())
                     } else {
                         sessions
+                    };
+                    let sessions = match &titles {
+                        Some(titles) => titles.offering(sessions),
+                        None => sessions,
                     };
                     let response = InitializeResponse::new(request.protocol_version)
                         .agent_capabilities(
@@ -2035,6 +1996,9 @@ fn build_stub_agent(id_prefix: &'static str, kit: StubKit) -> impl ConnectTo<Cli
                     let reply = steers.reply();
                     let held = steers.held.clone();
                     steers.record(request);
+                    if let Some(wake) = &wake {
+                        wake.note(Arrived::Steer);
+                    }
                     if let Some(held) = held {
                         return connection.spawn(async move {
                             held.wait().await;
@@ -2086,10 +2050,7 @@ fn build_stub_agent(id_prefix: &'static str, kit: StubKit) -> impl ConnectTo<Cli
                             agent_client_protocol::Error::method_not_found(),
                         ));
                     };
-                    log.previews
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(request.cwd.clone());
+                    locked(&log.previews).push(request.cwd.clone());
                     setups.record("session/options", &[], &request.additional_directories);
                     let choices = config.as_ref().map_or(&CONFIG_MODELS[..], |stub| stub.models);
                     let modes = config.as_ref().and_then(|stub| stub.modes);
@@ -2101,10 +2062,7 @@ fn build_stub_agent(id_prefix: &'static str, kit: StubKit) -> impl ConnectTo<Cli
                 .await
                 .if_request(async |request: SetSessionConfigOptionRequest, responder| {
                     if let Some(log) = config.as_ref().and_then(|stub| stub.options.as_ref()) {
-                        log.sets
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push(request.config_id.to_string());
+                        locked(&log.sets).push(request.config_id.to_string());
                     }
                     // Refused rather than left to `otherwise_ignore`, which drops
                     // the request and leaves a client waiting on a reply forever.
@@ -2121,6 +2079,13 @@ fn build_stub_agent(id_prefix: &'static str, kit: StubKit) -> impl ConnectTo<Cli
                         });
                     }
                     responder.respond_with_result(config.answer_set(&request))
+                })
+                .await
+                .if_request(async |request: SetSessionTitleRequest, responder| {
+                    responder.respond_with_result(match &titles {
+                        Some(titles) => titles.take(&request, &connection),
+                        None => Err(agent_client_protocol::Error::method_not_found()),
+                    })
                 })
                 .await
                 .if_request(async |request: SetSessionModeRequest, responder| {
@@ -2150,11 +2115,7 @@ fn build_stub_agent(id_prefix: &'static str, kit: StubKit) -> impl ConnectTo<Cli
                             agent_client_protocol::Error::method_not_found(),
                         ));
                     };
-                    loads
-                        .servers
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push(request.mcp_servers.clone());
+                    locked(&loads.servers).push(request.mcp_servers.clone());
                     system_prompts.record("session/load", request.system_prompt.as_ref());
                     setups.record(
                         "session/load",
@@ -2190,11 +2151,7 @@ fn build_stub_agent(id_prefix: &'static str, kit: StubKit) -> impl ConnectTo<Cli
                             agent_client_protocol::Error::method_not_found(),
                         ));
                     };
-                    resumes
-                        .servers
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push(request.mcp_servers.clone());
+                    locked(&resumes.servers).push(request.mcp_servers.clone());
                     system_prompts.record("session/resume", request.system_prompt.as_ref());
                     setups.record(
                         "session/resume",
@@ -2218,6 +2175,9 @@ fn build_stub_agent(id_prefix: &'static str, kit: StubKit) -> impl ConnectTo<Cli
                         matches!(request.prompt.as_slice(), [ContentBlock::Text(block)] if answers_briefly(&block.text))
                     });
                     prompts.record(request.prompt.clone());
+                    if let Some(wake) = &wake {
+                        wake.note(Arrived::Prompt);
+                    }
                     // An agent refusing the turn outright (expired credential, 429, exhausted
                     // quota).
                     if let Some(error) = prompt_error.clone() {
@@ -2250,12 +2210,13 @@ fn build_stub_agent(id_prefix: &'static str, kit: StubKit) -> impl ConnectTo<Cli
                                 }
                             }
                         }
-                        if brief {
+                        let reply = prompts.next_reply();
+                        if let Some(reply) =
+                            reply.or_else(|| brief.then(|| LIST_STRESS_BRIEF_REPLY.to_string()))
+                        {
                             peer.send_notification(SessionNotification::new(
                                 session.clone(),
-                                SessionUpdate::AgentMessageChunk(ContentChunk::new(
-                                    LIST_STRESS_BRIEF_REPLY.into(),
-                                )),
+                                SessionUpdate::AgentMessageChunk(ContentChunk::new(reply.into())),
                             ))?;
                             cancels.clear_gate(&session.to_string());
                             return responder.respond(PromptResponse::new(StopReason::EndTurn));
@@ -2305,6 +2266,14 @@ fn build_stub_agent(id_prefix: &'static str, kit: StubKit) -> impl ConnectTo<Cli
                 })
                 .await
                 .if_response_to::<CreateElicitationRequest, _>(async |result, router| {
+                    if let Some(wake) = &wake {
+                        wake.note(match &result {
+                            Ok(answer) if matches!(answer.action, v1::schema::ElicitationAction::Accept(_)) => {
+                                Arrived::Accepted
+                            }
+                            _ => Arrived::Dismissed,
+                        });
+                    }
                     router.route_with_result(result)
                 })
                 .await
@@ -2354,10 +2323,7 @@ impl PermissionLog {
     /// Every outcome handed back to the agent, in arrival order.
     #[must_use]
     pub fn outcomes(&self) -> Vec<RequestPermissionOutcome> {
-        self.outcomes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.outcomes).clone()
     }
 
     /// The option ids handed back to the agent, in arrival order.
@@ -2375,10 +2341,7 @@ impl PermissionLog {
     }
 
     fn record(&self, outcome: RequestPermissionOutcome) {
-        self.outcomes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(outcome);
+        locked(&self.outcomes).push(outcome);
     }
 }
 
@@ -2404,6 +2367,8 @@ pub struct StubProposal {
     pub locations: Vec<ToolCallLocation>,
     /// Whether the call is reported, pending, right before permission for it is asked.
     pub announced: bool,
+    /// Makes the call claude-agent-acp's shell call, described by this text.
+    pub shell_described: Option<&'static str>,
 }
 
 impl StubProposal {
@@ -2429,8 +2394,55 @@ pub fn writing_main() -> StubProposal {
             ToolCallContent::Diff(Diff::new("src/main.rs", "fn main() {}\n").old_text("")),
         ],
         locations: vec![ToolCallLocation::new("src/main.rs")],
-        announced: false,
+        ..StubProposal::default()
     }
+}
+
+/// Reports a shell call as claude-agent-acp does before it asks to run it, and returns what it
+/// asks with: `_meta.claudeCode` is on the first report alone, the description on a later one.
+fn report_claude_shell(
+    peer: &ConnectionTo<Client>,
+    session: &SessionId,
+    call_id: &str,
+    description: &str,
+) -> Result<ToolCallUpdateFields, agent_client_protocol::Error> {
+    let input = serde_json::json!({"command": "make site", "description": description});
+    for update in [
+        serde_json::json!({"sessionUpdate": "tool_call", "toolCallId": call_id, "name": "Bash",
+            "title": "Terminal", "kind": "execute", "status": "pending", "rawInput": {},
+            "_meta": {"claudeCode": {"toolName": "Bash"}}}),
+        serde_json::json!({"sessionUpdate": "tool_call_update", "toolCallId": call_id,
+            "title": "make site", "rawInput": input,
+            "content": [{"type": "content", "content": {"type": "text", "text": description}}]}),
+    ] {
+        let update: SessionUpdate = serde_json::from_value(update)?;
+        peer.send_notification(SessionNotification::new(session.clone(), update))?;
+    }
+    Ok(ToolCallUpdateFields::new()
+        .title("make site".to_string())
+        .raw_input(input))
+}
+
+fn report_shell_output(
+    peer: &ConnectionTo<Client>,
+    session: &SessionId,
+    call_id: &str,
+) -> Result<(), agent_client_protocol::Error> {
+    let fields = ToolCallUpdateFields::new()
+        .status(ToolCallStatus::Completed)
+        .content(vec![ToolCallContent::from("built")]);
+    peer.send_notification(SessionNotification::new(
+        session.clone(),
+        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(call_id.to_string(), fields)),
+    ))
+}
+
+fn asking_options() -> Vec<PermissionOption> {
+    vec![
+        PermissionOption::new("allow", "Allow", PermissionOptionKind::AllowOnce),
+        PermissionOption::new("always", "Always allow", PermissionOptionKind::AllowAlways),
+        PermissionOption::new("reject", "Reject", PermissionOptionKind::RejectOnce),
+    ]
 }
 
 /// A stub that asks permission before it will answer a prompt, recording what
@@ -2480,6 +2492,9 @@ pub(crate) fn asking_stub_agent(
                                 .content(proposal.content.clone())
                                 .locations(proposal.locations.clone());
                         }
+                        if let Some(description) = proposal.shell_described {
+                            fields = report_claude_shell(&peer, &session, &call_id, description)?;
+                        }
                         if proposal.announced {
                             peer.send_notification(SessionNotification::new(
                                 session.clone(),
@@ -2494,27 +2509,14 @@ pub(crate) fn asking_stub_agent(
                             .send_request(RequestPermissionRequest::new(
                                 session.clone(),
                                 ToolCallUpdate::new(call_id.clone(), fields),
-                                vec![
-                                    PermissionOption::new(
-                                        "allow",
-                                        "Allow",
-                                        PermissionOptionKind::AllowOnce,
-                                    ),
-                                    PermissionOption::new(
-                                        "always",
-                                        "Always allow",
-                                        PermissionOptionKind::AllowAlways,
-                                    ),
-                                    PermissionOption::new(
-                                        "reject",
-                                        "Reject",
-                                        PermissionOptionKind::RejectOnce,
-                                    ),
-                                ],
+                                asking_options(),
                             ))
                             .block_task()
                             .await?;
                         asked.record(answered.outcome);
+                        if proposal.shell_described.is_some() {
+                            report_shell_output(&peer, &session, &call_id)?;
+                        }
                         // The call itself, once it was allowed, re-sending the content
                         // the request carried, as a real adapter does.
                         if !proposal.is_silent() {
@@ -2611,43 +2613,29 @@ impl LifecycleLog {
     /// The ACP sessions closed, in arrival order.
     #[must_use]
     pub fn closed(&self) -> Vec<String> {
-        self.closed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.closed).clone()
     }
 
     /// The ACP sessions deleted, in arrival order.
     #[must_use]
     pub fn deleted(&self) -> Vec<String> {
-        self.deleted
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.deleted).clone()
     }
 
     /// The ACP sessions archived, in arrival order.
     #[must_use]
     pub fn archived(&self) -> Vec<String> {
-        self.archived
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.archived).clone()
     }
 
     /// The ACP sessions unarchived, in arrival order.
     #[must_use]
     pub fn unarchived(&self) -> Vec<String> {
-        self.unarchived
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.unarchived).clone()
     }
 
     fn record(list: &std::sync::Mutex<Vec<String>>, session_id: String) {
-        list.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(session_id);
+        locked(list).push(session_id);
     }
 }
 
@@ -2838,17 +2826,11 @@ impl CapabilityLog {
     /// What `initialize` carried, or `None` before it arrived.
     #[must_use]
     pub fn client_capabilities(&self) -> Option<ClientCapabilities> {
-        self.initialized
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.initialized).clone()
     }
 
     fn record(&self, capabilities: ClientCapabilities) {
-        *self
-            .initialized
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(capabilities);
+        *locked(&self.initialized) = Some(capabilities);
     }
 }
 
@@ -2871,19 +2853,13 @@ impl ElicitationLog {
     /// Every answer to an elicitation, in arrival order.
     #[must_use]
     pub fn responses(&self) -> Vec<CreateElicitationResponse> {
-        self.responses
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.responses).clone()
     }
 
     /// Every error an elicitation was answered with, in arrival order.
     #[must_use]
     pub fn refusals(&self) -> Vec<agent_client_protocol::Error> {
-        self.refusals
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.refusals).clone()
     }
 
     /// Logs the answer and says it as the stub's reply text.
@@ -2897,18 +2873,12 @@ impl ElicitationLog {
                     "answered: {}",
                     serde_json::to_string(&response).unwrap_or_default()
                 );
-                self.responses
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(response);
+                locked(&self.responses).push(response);
                 text
             }
             Err(error) => {
                 let text = format!("refused: {}", error.message);
-                self.refusals
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(error);
+                locked(&self.refusals).push(error);
                 text
             }
         }
@@ -2923,6 +2893,11 @@ pub enum ElicitationShape {
     Claude,
     /// The form codex-acp raises, with its auto-resolution `_meta`.
     Codex,
+    /// [`Self::Codex`]'s form, marked as one the turn does not wait for.
+    CodexAsync,
+    /// Two choices, each with a typed answer beside it: codex marks the first choice secret and
+    /// its typed answer not.
+    SecretChoice,
     /// A number, an integer and a boolean property, which only a typed form carries.
     Typed,
     /// A companion naming a property the form does not have.
@@ -3043,6 +3018,30 @@ fn codex_form() -> ElicitationSchema {
         )
 }
 
+fn secret_choice_form() -> ElicitationSchema {
+    ElicitationSchema::new()
+        .property(
+            "key",
+            StringPropertySchema::new()
+                .one_of(titled(&["None"]))
+                .meta(stub_meta(serde_json::json!({"codex": {"isSecret": true}}))),
+            false,
+        )
+        .property(
+            "key_note",
+            StringPropertySchema::new().meta(stub_meta(serde_json::json!({
+                "codex": {"questionId": "key", "role": "user_note", "isSecret": false}
+            }))),
+            false,
+        )
+        .property(
+            "region",
+            StringPropertySchema::new().one_of(titled(&["eu"])),
+            false,
+        )
+        .property("region_custom", claude_custom("region"), false)
+}
+
 fn typed_form() -> ElicitationSchema {
     ElicitationSchema::new()
         .property(
@@ -3115,6 +3114,13 @@ fn stub_elicitation(
                 serde_json::json!({"codex": {"autoResolutionMs": 60000}}),
             )),
         ),
+        ElicitationShape::CodexAsync => (
+            codex_form(),
+            Some(stub_meta(
+                serde_json::json!({"codex": {"delivery": "async"}}),
+            )),
+        ),
+        ElicitationShape::SecretChoice => (secret_choice_form(), None),
         ElicitationShape::Typed => (typed_form(), None),
         ElicitationShape::DanglingCompanion => (dangling_companion_form(), None),
         ElicitationShape::Unrepresentable => (unrepresentable_form(), None),
@@ -3432,6 +3438,17 @@ pub fn prompt_stub_runner(
     })
 }
 
+/// [`stub_runner`] whose agent streams `chunks` for every prompt.
+pub fn replying_stub_runner(
+    id_prefix: &'static str,
+    chunks: &'static [&'static str],
+) -> AdapterRunner {
+    kit_runner(id_prefix, move || StubKit {
+        chunks,
+        ..StubKit::default()
+    })
+}
+
 /// A runner backing an adapter whose held turns can be cancelled, recording
 /// what it was asked to cancel into `cancels`.
 pub fn cancellable_stub_runner(
@@ -3472,6 +3489,24 @@ pub fn waking_stub_runner(
         steers: steers.clone(),
         wake: Some(wake.clone()),
         prompts: prompts.clone(),
+        ..StubKit::default()
+    })
+}
+
+/// [`session_options_stub_runner`]'s stub, which records each `session/new` into `news` and lets
+/// `wake` say what an agent does unasked.
+pub fn explaining_stub_runner(
+    id_prefix: &'static str,
+    news: NewSessionLog,
+    wake: Wake,
+    config: ConfigOptionsStub,
+) -> AdapterRunner {
+    kit_runner(id_prefix, move || StubKit {
+        news: news.clone(),
+        wake: Some(wake.clone()),
+        declares: Some(Declares::ConfigOptions(Box::new(config.clone()))),
+        prompts: config.prompts.clone(),
+        gate: config.held_turns.clone(),
         ..StubKit::default()
     })
 }
@@ -3644,6 +3679,7 @@ impl HostedStub {
                     prompt_error: kit.prompt_error.map(prompt_refusal),
                     wake: kit.wake,
                     prompts: kit.prompts,
+                    titles: kit.titles,
                     ..StubKit::default()
                 },
             );
@@ -3698,6 +3734,8 @@ pub struct HostedKit {
     pub cancels: CancelLog,
     /// Starts an agent that answers nothing, and opens this once it has read `initialize`.
     pub never_initializes: Option<Gate>,
+    /// Takes its sessions' titles through it.
+    pub titles: Option<TitleLog>,
 }
 
 /// A runner whose every connection goes through a fresh [`HostedStub`] built
@@ -3720,10 +3758,7 @@ pub fn kit_hosted_stub_runner(
         Box::pin(async move {
             let host = HostedStub::with_kit(&hosts_dir, &ctx.name, ctx.generation, kit);
             let socket = host.socket().to_path_buf();
-            hosts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(host);
+            locked(&hosts).push(host);
             let stream = tokio::net::UnixStream::connect(&socket).await?;
             crate::acp::run_host_connection(ctx, stream, &socket, 0)
                 .await
@@ -3740,6 +3775,11 @@ pub async fn boot_restored(
 ) -> (Arc<SharedState>, crate::restore::Unsettled) {
     let specs = advertised(&adapters);
     boot_restored_declaring(sessions_dir, adapters, specs).await
+}
+
+/// Starts sending what the sessions owe a phone, as a daemon does once it is up.
+pub fn start_push(state: &SharedState) {
+    state.push.start();
 }
 
 /// What a daemon does with its adapter hosts as it shuts down.
@@ -4142,6 +4182,26 @@ pub fn harness_rooted_at(
     build(sessions_dir, adapters, specs, roots)
 }
 
+/// Like [`harness_rooted_at`], with `temp` as the host's temporary folder.
+///
+/// # Panics
+///
+/// If a root does not resolve.
+// A fixture for tests, where a root that does not resolve is a broken test; `# Panics` says so.
+#[allow(clippy::expect_used)]
+pub fn harness_attaching_from(
+    temp: &std::path::Path,
+    sessions_dir: PathBuf,
+    adapters: Vec<(String, AdapterRunner)>,
+    roots: &[PathBuf],
+) -> (Arc<SharedState>, broadcast::Receiver<SequencedEvent>) {
+    let specs = advertised(&adapters);
+    let roots = crate::browse::Roots::resolve_visible(roots)
+        .expect("test roots resolve")
+        .attaching_from(temp);
+    build(sessions_dir, adapters, specs, roots)
+}
+
 /// Like [`harness`], but persisting to a real directory — for the tests that
 /// assert what actually lands on disk.
 pub fn harness_at(
@@ -4304,6 +4364,42 @@ fn build_with_push(
     let events_rx = state.events_tx.subscribe();
 
     (state, events_rx)
+}
+
+#[cfg(test)]
+pub(crate) fn stored_header(session_id: &str, label_n: u64) -> crate::session_file::SessionHeader {
+    crate::session_file::SessionHeader {
+        version: crate::stored::FORMAT_VERSION,
+        session_id: session_id.to_string(),
+        label: format!("Session {label_n}"),
+        label_n,
+        adapter: "claude".to_string(),
+        generation: 1,
+        created_at: 100 + label_n,
+        acp_session_id: Some(format!("acp-{label_n}")),
+        cwd: None,
+        worktree: None,
+        repo: None,
+        notify: true,
+        scripted: false,
+        unattended: false,
+        parent: None,
+        origin: None,
+        inherits_through: None,
+        unfinished_turn: None,
+        subagent: false,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn stored_entry(id: EntryId, body: entry::EntryBody) -> entry::TranscriptEntry {
+    entry::TranscriptEntry {
+        id,
+        turn: 0,
+        recorded_at: 0,
+        updated_at: 0,
+        body,
+    }
 }
 
 #[cfg(test)]

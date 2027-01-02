@@ -6,12 +6,12 @@ use tokio::sync::{Mutex, MutexGuard};
 
 use uniji_protocol::envelope::RpcError;
 use uniji_protocol::session::{
-    SetSessionTitleRequest, SetSessionTitleResponse, is_generated_title,
+    NewSessionRequest, SetSessionTitleRequest, SetSessionTitleResponse, is_generated_title,
 };
 
-use crate::backend::Reply;
+use crate::backend::{Reply, encoded};
 
-pub(crate) use uniji_protocol::session::TITLE_LIMIT as LIMIT;
+pub use uniji_protocol::session::TITLE_LIMIT as LIMIT;
 
 /// The title trimmed, or the refusal a rename answers.
 ///
@@ -29,14 +29,52 @@ pub fn checked(title: &str) -> Result<&str, RpcError> {
     Ok(title)
 }
 
+/// The title a `session/new` names its session with, trimmed and cut to `limit`, so a long one
+/// never refuses the start. Absent or blank is none.
+///
+/// `limit` counts UTF-16 units, never fewer than the characters, since a backend may count either.
+///
+/// # Errors
+///
+/// `INVALID_PARAMS` when the title is not text.
+pub fn asked(request: &NewSessionRequest, limit: usize) -> Result<Option<String>, RpcError> {
+    let title = uniji_protocol::daemon::asked_title(request)
+        .map_err(|error| RpcError::invalid_params(format!("a session title is text: {error}")))?;
+    Ok(title
+        .map(|title| cut(title.trim(), limit).trim_end().to_string())
+        .filter(|title| !title.is_empty()))
+}
+
+fn cut(title: &str, limit: usize) -> &str {
+    let mut units = 0;
+    let end = title.char_indices().find_map(|(at, character)| {
+        units += character.len_utf16();
+        (units > limit).then_some(at)
+    });
+    &title[..end.unwrap_or(title.len())]
+}
+
+/// Renames a session just started to the title its start asked for, where the backend's create
+/// takes none. A refused rename leaves the session started under the backend's own title.
+pub async fn give(
+    session_id: &str,
+    title: Option<String>,
+    rename: impl AsyncFnOnce(SetSessionTitleRequest) -> Reply,
+) {
+    let Some(title) = title else { return };
+    let request = SetSessionTitleRequest::new(session_id.to_string(), title);
+    if let Err(error) = rename(request).await {
+        tracing::warn!(session = %session_id, %error, "started a session without the title asked for");
+    }
+}
+
 /// The answer to a title a backend has stored: the title itself, as ACP's draft has it.
 ///
 /// # Errors
 ///
 /// An internal error when the answer cannot be serialised.
 pub fn persisted(title: &str) -> Reply {
-    serde_json::to_value(SetSessionTitleResponse::new(title.to_string()))
-        .map_err(|error| RpcError::internal_error(error.to_string()))
+    encoded(&SetSessionTitleResponse::new(title.to_string()))
 }
 
 /// The titles a person set through this server, so a generated title leaves them.
@@ -51,6 +89,13 @@ impl PersonTitles {
     /// [`HeldTitles::record`], or a generated title can land after a person's.
     pub async fn lock(&self) -> HeldTitles<'_> {
         HeldTitles(self.0.lock().await)
+    }
+
+    /// Notes the title a session was started with, which is a person's.
+    pub async fn started_with(&self, session_id: &str, title: Option<String>) {
+        if let Some(title) = title {
+            self.0.lock().await.insert(session_id.to_string(), title);
+        }
     }
 }
 
@@ -117,6 +162,35 @@ mod tests {
             checked(&over).expect_err("refused").code,
             error_code::INVALID_PARAMS
         );
+    }
+
+    fn start(title: &str) -> NewSessionRequest {
+        uniji_protocol::daemon::titled(NewSessionRequest::default(), Some(title.to_string()))
+    }
+
+    #[test]
+    fn a_start_without_a_title_or_with_a_blank_one_asks_for_none() {
+        for request in [NewSessionRequest::default(), start(" \t")] {
+            assert_eq!(asked(&request, LIMIT).expect("read"), None);
+        }
+    }
+
+    #[test]
+    fn a_start_title_is_trimmed_and_cut_to_the_limit_in_utf_16_units() {
+        let asked = |title: &str| asked(&start(title), 4).expect("read");
+        assert_eq!(asked("  abcd "), Some("abcd".to_string()));
+        assert_eq!(asked("abcde"), Some("abcd".to_string()));
+        assert_eq!(asked("abc de"), Some("abc".to_string()));
+        assert_eq!(asked("a🐛🐛"), Some("a🐛".to_string()));
+    }
+
+    #[test]
+    fn a_start_title_that_is_not_text_is_refused() {
+        let request: NewSessionRequest =
+            serde_json::from_value(serde_json::json!({"_meta": {"sh.uniji/daemon": {"title": 4}}}))
+                .expect("a request");
+        let refused = asked(&request, LIMIT).expect_err("refused");
+        assert_eq!(refused.code, error_code::INVALID_PARAMS);
     }
 
     fn request(title: &str, generated: bool) -> SetSessionTitleRequest {

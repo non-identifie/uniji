@@ -25,7 +25,7 @@ use uniji_server::http::Replay;
 use crate::ipc;
 use crate::revocation::{REVOCATION_POLL, Revocations};
 use crate::state::SharedState;
-use crate::transport::{Landed, acked_halves};
+use crate::transport::{acked_halves, landed};
 
 mod pending;
 use pending::{Admitting, PendingBySource, is_proxy, source_of};
@@ -222,7 +222,7 @@ where
 {
     // A client that fails the upgrade never reaches the protocol, so it is not
     // answered in protocol terms: there is no protocol connection to answer on.
-    let (stream, landings) = Landed::new(stream);
+    let (stream, landings) = landed(stream);
     let Some((devices, revocations)) = gate else {
         let upgraded = unless_stopping(&state, uniji_server::serve::upgrade(stream, None)).await;
         drop(admitting);
@@ -251,7 +251,7 @@ where
     };
     let (source, sink) = acked_halves(ws, landings);
     let revoked = revocations.revoked(device.clone());
-    ipc::serve_connection_until(
+    crate::hub::serve_connection(
         source,
         sink,
         state,
@@ -259,10 +259,13 @@ where
             device: Some(device),
             local: false,
         },
-        Some(initialize_within),
-        revoked,
+        uniji_server::serve::Lifetime {
+            ended: revoked,
+            initialize_within: Some(initialize_within),
+        },
     )
-    .await
+    .await;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -15,8 +15,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::net::UnixListener;
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::attach::{
     ADAPTER_EXITED_METHOD, Attached, HostExit, HostIdentity, HostStatus, OVERFLOWED_METHOD,
@@ -101,18 +101,12 @@ pub(crate) enum HostEnd {
 }
 
 struct Attachment {
+    _reader: AbortOnDropHandle<()>,
     write: OwnedWriteHalf,
     lines: mpsc::Receiver<Vec<u8>>,
-    reader: JoinHandle<()>,
     /// A re-attaching daemon is sent only replies to its own requests until it
     /// asks for the rest with `_sh.uniji/resume`, once its sessions are bound.
     resumed: bool,
-}
-
-impl Drop for Attachment {
-    fn drop(&mut self) {
-        self.reader.abort();
-    }
 }
 
 impl Attachment {
@@ -122,7 +116,7 @@ impl Attachment {
         Self {
             write,
             lines,
-            reader: tokio::spawn(read_lines(read, tx)),
+            _reader: AbortOnDropHandle::new(tokio::spawn(read_lines(read, tx))),
             resumed,
         }
     }
@@ -181,9 +175,9 @@ where
     E: Future<Output = Option<ExitStatus>>,
 {
     let (adapter_tx, mut adapter_rx) = mpsc::channel(LINES_BUFFERED);
-    let _adapter_reader = AbortOnDrop(tokio::spawn(read_lines(from_adapter, adapter_tx)));
+    let _reader = AbortOnDropHandle::new(tokio::spawn(read_lines(from_adapter, adapter_tx)));
     let (stdin_tx, stdin_rx) = mpsc::unbounded_channel();
-    let _adapter_writer = AbortOnDrop(tokio::spawn(write_lines(to_adapter, stdin_rx)));
+    let _writer = AbortOnDropHandle::new(tokio::spawn(write_lines(to_adapter, stdin_rx)));
     let mut ledger = Ledger::with_replay_cap(timing.replay_cap);
     let mut daemon: Option<Attachment> = None;
     let mut deadline = Some(Instant::now() + timing.first_attach);
@@ -323,14 +317,6 @@ async fn tell_exit(daemon: &mut Option<Attachment>, ledger: &Ledger, status: Opt
     let _ = tokio::time::timeout(LINGER_TIMEOUT, closed).await;
 }
 
-struct AbortOnDrop(JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 fn host_status(
     ledger: &Ledger,
     identity: &HostIdentity,
@@ -445,6 +431,8 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
     use tokio::net::UnixStream;
+    use tokio::task::JoinHandle;
+    use uniji_server::sync::locked;
 
     const SOON: Duration = Duration::from_secs(5);
 
@@ -497,10 +485,7 @@ mod tests {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(adapter_in).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    adapter_saw
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(line.clone());
+                    locked(&adapter_saw).push(line.clone());
                     let reply = match serde_json::from_str::<serde_json::Value>(&line) {
                         Ok(frame) if frame["method"] == "initialize" => format!(
                             "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"protocolVersion\":1}}}}",

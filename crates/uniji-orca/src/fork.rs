@@ -13,12 +13,12 @@ use uniji_protocol::session::{
     DeleteSessionRequest, ForkCapability, ForkHistory, ForkSessionRequest,
 };
 use uniji_protocol::session_options::InitialSessionConfigOption;
-use uniji_server::backend::{Reply, Withdrawal};
+use uniji_server::backend::{Reply, Withdrawal, encoded};
 use uniji_server::transcript::Transcript;
 
 use crate::client::RequestError;
 use crate::follow::{self, Fold, Live, Provenance};
-use crate::hub::{Hub, Unwritten, encoded, failure, refused_write, request_failure};
+use crate::hub::{Hub, Unwritten, failure, refused_write, request_failure};
 use crate::link::LinkError;
 use crate::list::publish;
 use crate::write;

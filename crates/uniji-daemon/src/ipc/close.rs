@@ -1,6 +1,5 @@
 //! Closing, archiving and reopening a session, and telling its adapter.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,7 +18,7 @@ use super::dispatch::encode_result;
 use super::prompt::{Revive, archived};
 use crate::session_file::Transcript;
 use crate::session_view::publish_session_changed;
-use crate::state::{DaemonCommand, SessionEntry, SharedState, TurnControl};
+use crate::state::{DaemonCommand, SharedState, TurnControl};
 
 /// How long a close waits on the agent to end a cancelled turn.
 const TURN_STOP: Duration = Duration::from_secs(5);
@@ -237,6 +236,7 @@ pub(super) async fn release(
 
     let (closed_now, due, abandoned_calls, transcript) = {
         let mut sessions = state.sessions.lock().await;
+        let at = crate::side_chat_tie::filed_at(&sessions, session_id);
         let Some(entry) = sessions.get_mut(session_id) else {
             return false;
         };
@@ -247,8 +247,8 @@ pub(super) async fn release(
             None
         };
         if closed_now {
-            let at = crate::session_file::now_ms();
             entry.archived_at = Some(at);
+            entry.archive_terms.forget_check();
             // A close is not an adapter exit, so a lost session closes `asleep`
             // (`docs/protocol/session-setup.md` § Closing a session).
             entry.errored = false;
@@ -306,19 +306,6 @@ pub(crate) async fn send_if_running(
     }
 }
 
-pub(super) fn an_open_session_runs_in(
-    sessions: &HashMap<SessionId, SessionEntry>,
-    worktree: &crate::worktree::ManagedWorktree,
-) -> bool {
-    sessions.values().any(|entry| {
-        entry.archived_at.is_none()
-            && entry
-                .cwd
-                .as_deref()
-                .is_some_and(|cwd| cwd.starts_with(&worktree.path))
-    })
-}
-
 /// Clears a session's `archivedAt`, persisting and publishing the change. A
 /// session that is not archived is left alone.
 pub(super) async fn reopen(
@@ -335,8 +322,8 @@ pub(super) async fn reopen_unless(
     request: &'static str,
     state: &Arc<SharedState>,
 ) -> Result<(), RpcError> {
-    let _no_removal = crate::worktree_removal::hold_off_removal().await;
-    let (reopened, worktree) = {
+    let no_removal = crate::worktree_removal::hold_off_removal().await;
+    let (reopened, worktree, side_chats) = {
         let mut sessions = state.sessions.lock().await;
         let Some(entry) = sessions.get_mut(session_id) else {
             return Err(RpcError::unknown_session(session_id));
@@ -344,13 +331,17 @@ pub(super) async fn reopen_unless(
         if revive.refuses(entry.archived_at) {
             return Err(archived(session_id));
         }
-        let reopened = entry.archived_at.take().is_some();
+        let filed_at = entry.archived_at.take();
+        let reopened = filed_at.is_some();
         if reopened {
             crate::session_file::record_closed(state, session_id, None).await;
         }
         let cwd = entry.cwd.clone();
         let worktree = cwd.and_then(|cwd| crate::worktree::holding(&sessions, &cwd));
-        (reopened, worktree)
+        let side_chats = filed_at
+            .map(|at| crate::side_chat_tie::filed_with(&sessions, session_id, at))
+            .unwrap_or_default();
+        (reopened, worktree, side_chats)
     };
     if reopened {
         if let Some((owner, worktree)) = &worktree
@@ -361,5 +352,24 @@ pub(super) async fn reopen_unless(
         publish_session_changed(state, &session_id.to_string()).await;
         tracing::info!(session_id, request, "reopened an archived session");
     }
+    drop(no_removal);
+    // Spawned, so a client that disconnects does not leave some of them archived.
+    let returning = side_chats
+        .into_iter()
+        .map(|side_chat| tokio::spawn(reopen_side_chat(side_chat, state.clone())));
+    futures::future::join_all(returning).await;
     Ok(())
+}
+
+/// Boxed because restoring the side chat reopens it in turn.
+fn reopen_side_chat(
+    session_id: SessionId,
+    state: Arc<SharedState>,
+) -> futures::future::BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let params = UnarchiveSessionRequest::new(session_id.clone());
+        if let Err(error) = unarchive(params, &state).await {
+            tracing::warn!(%session_id, ?error, "a side chat stays archived as its parent returns");
+        }
+    })
 }

@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::calls::{self, bound, new_session};
 use crate::support::command_hook;
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
@@ -19,12 +20,10 @@ use uniji_daemon::testing::{
 use uniji_protocol::RpcError;
 use uniji_protocol::daemon::{DaemonRequest, SetSelfTitleRequest};
 use uniji_protocol::entry::EntryBody;
-use uniji_protocol::prompt::{PromptRequest, PromptRequestExt};
+use uniji_protocol::prompt::PromptRequest;
+use uniji_protocol::prompt::PromptRequestExt as _;
 use uniji_protocol::request::ClientRequest;
-use uniji_protocol::session::{
-    CloseSessionRequest, GenerateTitleRequest, NewSessionRequest, NewSessionResponse,
-    SetSessionTitleRequest, generated_title,
-};
+use uniji_protocol::session::{GenerateTitleRequest, SetSessionTitleRequest, generated_title};
 use uniji_protocol::session_options::{SessionConfigOptionValue, SetSessionConfigOptionRequest};
 
 const SOON: Duration = Duration::from_secs(10);
@@ -71,7 +70,7 @@ async fn daemon_in(dir: tempfile::TempDir, stub: ConfigOptionsStub, hooks: Vec<H
     std::fs::create_dir_all(&sessions).expect("the sessions directory");
     let runner = session_options_stub_runner("acp", stub);
     let (state, _events) = harness_hooked(sessions, vec![("claude".to_string(), runner)], hooks);
-    let session = started(&state).await;
+    let session = new_session(&state).await;
     Daemon {
         state,
         session,
@@ -82,19 +81,6 @@ async fn daemon_in(dir: tempfile::TempDir, stub: ConfigOptionsStub, hooks: Vec<H
 async fn daemon(hooks: Vec<Hook>) -> Daemon {
     let dir = tempfile::tempdir().expect("a temp dir");
     daemon_in(dir, ConfigOptionsStub::new().declaring_a_mode(), hooks).await
-}
-
-async fn started(state: &Arc<SharedState>) -> String {
-    let created = handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default()),
-        state,
-    )
-    .await
-    .expect("starts");
-    serde_json::from_value::<NewSessionResponse>(created)
-        .expect("decodes")
-        .session_id
-        .to_string()
 }
 
 impl Daemon {
@@ -148,9 +134,7 @@ impl Daemon {
     }
 
     async fn rename_self(&self, title: Option<&str>) -> Result<Value, RpcError> {
-        let tokens = self.state.extensions.session_tokens();
-        let token = tokens.mint().expect("mints");
-        tokens.bind(&token, self.session.clone());
+        let token = bound(&self.state, &self.session);
         let request = SetSelfTitleRequest {
             token,
             title: title.map(str::to_string),
@@ -272,12 +256,7 @@ async fn a_closed_or_an_empty_session_is_refused_unless_a_hook_answers() {
 }
 
 async fn close(daemon: &Daemon) {
-    handle_request(
-        ClientRequest::Close(CloseSessionRequest::new(daemon.session.clone())),
-        &daemon.state,
-    )
-    .await
-    .expect("closes");
+    calls::close(&daemon.state, &daemon.session).await;
 }
 
 #[tokio::test]
@@ -689,7 +668,7 @@ async fn woken_with(
         None,
     );
     let (state, _events) = harness_hooked(sessions, vec![("claude".to_string(), runner)], hooks);
-    let session = started(&state).await;
+    let session = new_session(&state).await;
     let daemon = Daemon {
         state,
         session,

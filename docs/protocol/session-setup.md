@@ -11,8 +11,8 @@ the session stays in the list throughout. What a session is doing at any
 moment is its [session state](./session-state.md#state).
 
 A session is **archived** or not. Closing it stops its agent and leaves it
-listed as it was; archiving files it away; resuming or unarchiving brings an
-archived session back; deleting removes it for good. An archived session has
+listed as it was; archiving files it away; unarchiving, or a prompt a person
+sends, brings an archived session back; deleting removes it for good. An archived session has
 `archivedAt` set, and reads `archived: true` on a server that serves archive
 ([Archiving a session](#archiving-a-session)). Apart from that, a session is
 [active on a connection](#a-session-active-on-a-connection) as ACP has it.
@@ -31,6 +31,7 @@ archived session back; deleting removes it for good. An archived session has
 | `_sh.uniji/session/mark_read` | [Marking a session read](#marking-a-session-read) | none |
 | `_sh.uniji/session/set_mark` | [Pinning or setting aside a session](#pinning-or-setting-aside-a-session) | none |
 | `_sh.uniji/session/set_parent` | [Moving a session](#moving-a-session) | none |
+| `_sh.uniji/session/detach` | [Detaching a side chat](#detaching-a-side-chat) | none |
 | `_sh.uniji/session/dismiss_attention` | [Dismissing a request](#dismissing-a-request) | none |
 | `_sh.uniji/session/disarm_archive` | [Keeping an armed session](#keeping-an-armed-session) | none |
 
@@ -47,7 +48,8 @@ on `session/resume` ([departure D1](./departures.md#d1)). `mcpServers` and
 `additionalDirectories` are passed to the agents that take them, or refused
 ([MCP servers and directories](#mcp-servers-and-directories)). `_sh.uniji/session/open`,
 `_sh.uniji/session/page`, `_sh.uniji/session/mark_read`, `_sh.uniji/session/set_mark`,
-`_sh.uniji/session/set_parent`, `_sh.uniji/session/dismiss_attention` and `_sh.uniji/session/disarm_archive` are Uniji's own.
+`_sh.uniji/session/set_parent`, `_sh.uniji/session/detach`, `_sh.uniji/session/dismiss_attention` and
+`_sh.uniji/session/disarm_archive` are Uniji's own.
 
 An acknowledgement result is the empty object `{}`, never `null`, so that it can
 gain fields without changing its JSON type.
@@ -97,9 +99,10 @@ run a turn.
 | `session/resume` naming no `configOptions` | unchanged: an unbound session stays unbound | unchanged | `null` |
 | `session/resume` naming `configOptions` on an unbound session | bound again | `idle` | `null` |
 | `session/resume` whose bind fails | unbound | unchanged | `null`: the resume still answers |
+| `session/resume` on an archived session | unbound: the resume is refused | unchanged | unchanged |
 | `session/delete` | released, and the session removed | none: the row goes | none |
 | The agent's connection ends | lost | `_sh.uniji/lost` | unchanged |
-| `session/prompt` or `session/set_config_option` on an unbound session | bound again | `idle`, then `running` for a prompt | `null`: either resumes an archived session first |
+| `session/prompt` or `session/set_config_option` on an unbound session | bound again | `idle`, then `running` for a prompt | `null`: either unarchives an archived session first |
 
 A bind on an existing session keeps its id and appends to its existing
 transcript. When the agent's own session id is known, a server SHOULD restore
@@ -493,7 +496,10 @@ by omitting `nextCursor`, so a server MUST refuse any non-null `cursor` with
 `_meta["sh.uniji/sessionList"]`.
 
 `partial: true` says the server is still reading its agents' list: the rows
-are the ones read so far, and the rest arrive as `_sh.uniji/session/changed`. An
+are the ones read so far, and the rest arrive as `_sh.uniji/session/changed`. The server
+MAY leave out of those pushes a session that was archived when it read it, since an archive
+can be thousands of rows a client has not asked for; a client that wants them asks again
+with `reread: true`, as [Applying a result](#applying-a-result) has it. An
 answer to `reread: true` is never partial unless the read failed. Absent means
 `false`.
 
@@ -569,11 +575,11 @@ not admit is removed from it.
 
 `_sh.uniji/session/open` is a read, and Uniji's own method: ACP has no read of
 a session that makes it active nowhere. `session/resume` makes it active on
-the connection and brings an archived one back, and ACP's `session/load` binds
+the connection and refuses an archived one, and ACP's `session/load` binds
 and replays, while reading a closed or archived session must not wake its
 agent, and the server already holds the transcript. It returns the session's **snapshot**: everything
 a client needs to show it, taken at one instant. It does not bind an agent,
-resume an archived session or change the session's state, and it is served
+unarchive a session or change the session's state, and it is served
 for a session in any state. A server MUST refuse an unknown `sessionId` with
 [`RESOURCE_NOT_FOUND`](./errors.md#-32002-resource_not_found) (`-32002`). A
 server MUST send every member below it does not say is omitted, an empty list
@@ -734,7 +740,7 @@ server stored. It is served by a server that advertises
 - A server MUST refuse an unknown `sessionId` with `RESOURCE_NOT_FOUND`.
 
 `session/set_title` is served in any session state, archived included, and
-MUST NOT bind an agent or resume an archived session. A server that keeps
+MUST NOT bind an agent or unarchive a session. A server that keeps
 sessions across a restart MUST persist the title before answering, so that a
 restart restores it, and MUST then publish an `_sh.uniji/session/changed`
 carrying the new title.
@@ -942,7 +948,8 @@ answer for both
 `session/archive` is ACP's archive: it frees the session as `session/close`
 would, then files it away, keeping its id and transcript.
 `session/unarchive {sessionId}` brings it back without binding its agent; the
-next prompt binds it. The archived state is Uniji's addition to ACP's
+next prompt binds it, and a client that wants its updates or its commands
+[resumes it](#resuming-a-session) once it is back. The archived state is Uniji's addition to ACP's
 unstable archive: a person's list of sessions has to say what is done, and that
 has to outlive a restart of the server, so a server that keeps sessions across
 a restart keeps `archivedAt` with them. Both answer `{}`, and
@@ -964,9 +971,10 @@ On `session/archive`, a server MUST do everything
 5. publish an `_sh.uniji/session/changed` whose state is `_sh.uniji/asleep`, whose
    `archivedAt` is set and whose `archived` is `true`.
 
-It does so for an unbound session too.
-On `session/unarchive`, a server MUST clear `archivedAt` as `session/resume`
-does, and bind nothing. Archiving an archived session and
+It does so for an unbound session too. The side chats still tied to the session are
+[archived and restored with it](#what-follows-the-parent).
+On `session/unarchive`, a server MUST clear `archivedAt`, persist the change if it keeps sessions
+across a restart, publish an `_sh.uniji/session/changed`, and bind nothing. Archiving an archived session and
 unarchiving an unarchived one MUST succeed and change nothing. A server MUST
 refuse a session it does not know with `RESOURCE_NOT_FOUND`.
 
@@ -974,7 +982,8 @@ An archive files the session in the server's list, and a server tells the
 agent behind it in whatever way that agent serves.
 
 > **Divergence.** A server whose agent lists no
-> archived session drops an archived session from the list.
+> archived session drops an archived session from the list. A server whose agent is unarchived only by
+> loading it starts that agent at the unarchive.
 
 `session/list`'s `archived` reads `archivedAt`: an archived session is listed
 under `only` and `include`, and left out of the default `exclude`
@@ -1003,11 +1012,17 @@ A server MUST run every guard, whatever the others answered, and give one answer
   answered `continue` included, and `hook` is the first that refused. Nothing changed. A client
   shows the whole `detail` and offers to retry with `force`.
 - **`continue`**, when none denied, sends the guard's `reason`, or those of several in their order,
-  to the session's agent as one turn, framed as the person's archive waiting on a check, and
+  to the session's agent as one turn, framed as the person's archive waiting on a check and
+  recorded as the `reason` alone, a [delivery](./transcript.md#deliveries) named `Archive check`, and
   answers `checking: true`: the session is not archived, and the agent archives it once it has
   checked. While the session's
   [`pendingArchive`](./session-state.md#pending-archive) is `checking` or `armed`, a repeated
-  request answers the same, and MUST NOT send a second turn or disarm the session.
+  request answers the same, and MUST NOT send a second turn or disarm the session. Once the
+  agent was asked and the session is still open, a request whose guards answer `continue` again
+  MUST be refused with `archiveHeld` and a `detail` saying so, with no `hook`, and MUST NOT send
+  another turn, so a client can offer `force`. A prompt from a person or another session, a child's
+  finish notice and an archive each end this, and the next `continue` is sent to the agent. A
+  server MAY forget it across a restart.
 - **`force: true`** skips every guard. It never skips what removing the session's
   worktree protects.
 - With a guard declared and a turn running, an allowed archive arms rather than
@@ -1053,11 +1068,19 @@ deadline over the time the slowest can take rather than its usual one.
 
 `session/resume` is ACP v2's resume: it makes the session
 [active on the connection](#a-session-active-on-a-connection), and answers
-once the session can take a prompt there. The Uniji protocol adds that an
-archived session is brought back.
+once the session can take a prompt there.
 
-A server MUST clear `archivedAt`, persist the change if it keeps sessions
-across a restart, and publish an `_sh.uniji/session/changed`. It MUST NOT bind
+A resume never unarchives, which is ACP's rule
+([Session archive](https://agentclientprotocol.com/rfds/session-archive)). On an archived session
+a server MUST refuse it with `INVALID_PARAMS`, reason
+[`sessionArchived`](./errors.md#who-an-error-is-for), MUST NOT start an agent, and MUST change
+nothing: `archivedAt` stays as it was, and what the resume named is not kept. It judges the session
+as it stands when the resume is handled, so one sent before an archive and handled after it is
+refused too. A client brings the session back with [`session/unarchive`](#archiving-a-session), then
+resumes it. One refused the resume of a session it is opening shows the session as archived, read
+with `_sh.uniji/session/open` alone.
+
+A server MUST NOT bind
 the agent of an unbound session: the session stays unbound until a prompt
 binds it ([Binding at a glance](#binding-at-a-glance)), so resuming the
 sessions a client shows wakes none of their agents. The result carries the
@@ -1116,18 +1139,19 @@ Only a server advertising `capabilities.session.options` takes it; see
 - If the bind that `configOptions` asks for fails, the values are not taken,
   as a value the agent does not take is ignored
   ([starting values](./session-config-options.md#starting-values)). The resume
-  still answers, with the set the session holds, and the session stays
-  unarchived: the person asked for it back, and the next prompt retries the
-  bind.
+  still answers, with the set the session holds, and the next prompt retries
+  the bind.
 - A server MUST refuse an unknown `sessionId` with `RESOURCE_NOT_FOUND`.
 
-**A prompt or a `session/set_config_option` on an archived session brings it
+**A prompt a person sends to an archived session, or a `session/set_config_option`, brings it
 back first**, then runs: another connection may have archived a session active
 on this one. The session is the server's, and binding it is the
 server's job, as it already is after a restart. An archive that lands between
 bringing it back and the bind wins: the bind is refused with `AGENT_UNAVAILABLE`,
-and the session stays archived with no agent. `_sh.uniji/session/open` and
-`session/set_title` never bring a session back.
+and the session stays archived with no agent. A client whose connection the session is not active
+on resumes it before either: for a person's prompt it answers the refused resume with
+`session/unarchive`, a second resume, then the prompt. `session/resume`,
+`_sh.uniji/session/open` and `session/set_title` never bring a session back.
 
 ## Deleting a session
 
@@ -1160,6 +1184,9 @@ cannot be started still removes the session.
 > **Divergence.** A server whose agent refuses
 > to delete a session another of its clients holds open refuses the delete
 > with `AGENT_UNAVAILABLE`, rather than closing the session first.
+
+The side chats still tied to the session are
+[deleted with it](#what-follows-the-parent).
 
 An active session is closed first, as ACP has it. Deleting a session that is already deleted, or that
 never existed, MUST be answered with `{}`, where ACP says SHOULD
@@ -1275,6 +1302,7 @@ A server that serves it:
     through an archived one;
   - a `parent` that is a [sub-agent](./session-state.md#sub-agent), and a `sessionId`
     that is one;
+  - a `sessionId` that is a side chat still [tied to its parent](#detaching-a-side-chat);
   - a `parent` it does not list;
   - an archived session as either, with the reason `sessionArchived`;
   - params with no `parent`, which are not read as `null`.
@@ -1283,6 +1311,65 @@ A server that serves it:
 A server that relays others lists their sessions, so a session of its own MAY sit under
 one of theirs. The request goes to the server that holds `sessionId`, which refuses a
 `parent` it does not list itself.
+
+## Detaching a side chat
+
+```json
+{"jsonrpc": "2.0", "id": 12, "method": "_sh.uniji/session/detach",
+ "params": {"sessionId": "sess_123"}}
+```
+
+```json
+{"jsonrpc": "2.0", "id": 12, "result": {"sessionId": "sess_123"}}
+```
+
+| `_sh.uniji/session/detach` | In | Type | Default | Limit |
+| --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | a side chat whose row carries `sideChat.detachable: true` |
+| `sessionId` | result | string | required | |
+
+A [side chat](./fork.md#side-chats) is tied to its parent from its start, and its row says so
+as [`sideChat`](./session-state.md#side-chat). `_sh.uniji/session/detach` ends the tie, for
+good: the session is then one like any other, which a person moves, and which its former
+parent's archive no longer reaches.
+
+The row grants it: no member of `initialize` does. A client sends it only for a row whose
+`sideChat.detachable` is `true`.
+
+A server that serves it:
+
+- MUST clear the row's `sideChat`, and leave its `origin` and its `parent` as they are.
+- MUST keep the session detached across a restart, when it keeps sessions across one.
+- MUST publish an `_sh.uniji/session/changed` without the `sideChat`.
+- MUST answer the session's id. It is another than the one asked where the side chat becomes a
+  session of its own by taking a new id, and a client goes on with the id answered.
+- MUST refuse with `INVALID_PARAMS`, changing nothing:
+  - a session that is not a tied side chat, a detached one included, and one whose
+    `detachable` is `false`, with the reason `notDetachable`;
+  - an archived one, with the reason `sessionArchived`.
+- MUST refuse an unknown `sessionId` with `RESOURCE_NOT_FOUND`.
+
+### What follows the parent
+
+A server that marks a side chat `sideChat` MUST, for each one tied to the session a request
+names:
+
+- **on `session/archive`**, archive it as a `session/archive` of its own would, once the parent
+  is archived. A running turn is cancelled, or holds the archive where a guard is declared.
+  Its own [guards](#a-guarded-archive) are asked, unless the parent's archive carried `force`,
+  and one they refuse or check first stays open, with its parent archived. A side chat whose own
+  agent archives the parent is archived when its turn ends. One detached before its archive
+  lands stays open, and an archive pending on it for its parent alone ends with the tie.
+- **when the parent is brought back**, by `session/unarchive` or a prompt, bring back
+  each side chat archived with the parent or since. One archived before its parent stays
+  archived. An archive still pending on a side chat stands, and
+  [`_sh.uniji/session/disarm_archive`](#keeping-an-armed-session) ends it.
+- **on `session/delete`**, delete it, archived or not, before the parent. When one cannot be
+  deleted, the delete is refused and the parent stays.
+
+A side chat is still archived, restored and deleted alone by a request that names it. A fork, a
+session the parent's agent started and a detached side chat follow nothing. A `session/close`
+of the parent closes the parent alone.
 
 ## Dismissing a request
 
@@ -1365,4 +1452,4 @@ The disarm is the person's. An agent that asks again to be archived arms the ses
 
 A client offering to archive an armed session at once sends `session/archive` with `force`
 ([A guarded archive](#a-guarded-archive)): the guard passed when the session armed, and is not
-asked twice.
+asked twice. It MAY offer the same for a session that is `checking`, which stops the check.

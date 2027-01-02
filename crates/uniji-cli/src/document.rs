@@ -147,12 +147,6 @@ pub(crate) enum AdapterHost {
     Silent {
         name: String,
     },
-    /// A live host started on another host wire version.
-    Older {
-        name: String,
-        pid: u32,
-        memory_kib: Option<u64>,
-    },
 }
 
 #[derive(Serialize, JsonSchema)]

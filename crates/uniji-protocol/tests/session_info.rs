@@ -24,29 +24,7 @@ fn summary_at(activity: Option<u64>) -> SessionInfo {
             adapter: "agent-b".to_string(),
             created_at: 7,
             state: Some(SessionState::Running),
-            last_error: None,
-            headline: None,
-            capabilities: SessionInfoCapabilities::default(),
-            prompt_capabilities: Box::default(),
-            archived_at: None,
-            usage: None,
-            account: None,
-            settings: None,
-            checkout: None,
-            last_prompt_at: None,
-            turn_started_at: None,
-            agent_session_id: None,
-            background: None,
-            background_paused: None,
-            unread_since: None,
-            mark: SessionMark::Unmarked,
-            needs_user: None,
-            attention: None,
-            pending_archive: None,
-            unattended: false,
-            parent: None,
-            origin: None,
-            subagent: false,
+            ..SessionInfoMeta::default()
         },
         extensions: serde_json::Map::new(),
     }
@@ -136,14 +114,7 @@ fn session_info_travels_under_its_wire_names() {
 fn a_non_git_checkout_is_one_member() {
     let checkout = Checkout {
         is_git: false,
-        repo: None,
-        branch: None,
-        dirty: None,
-        worktree: None,
-        main_checkout: None,
-        base: None,
-        upstream: None,
-        kept: None,
+        ..Checkout::default()
     };
     assert_eq!(
         serde_json::to_value(&checkout).expect("serializes"),

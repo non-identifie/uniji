@@ -229,7 +229,7 @@ async fn replay_file(path: PathBuf) -> Option<ReplayedFile> {
     let contents = read_sealed(&path).await?;
     // Counted apart from the replay: the counter tracks the file, so a skipped line keeps its
     // ordinal.
-    let records = crate::session_file::count_records(&contents);
+    let mut records = crate::session_file::count_records(&contents);
     let Replay {
         header,
         entries: mut transcript,
@@ -238,6 +238,7 @@ async fn replay_file(path: PathBuf) -> Option<ReplayedFile> {
         pending_context_lost,
     } = replay(&contents, &path.display().to_string())?;
     cancel_unanswered_asks(&mut transcript);
+    records = fail_cut_off_explanations(&path, records, &mut transcript).await;
     Some(ReplayedFile {
         cut_off: cut_off_in(&standing, &transcript, &path),
         last_prompt_at: last_prompt_at(&transcript),
@@ -250,6 +251,25 @@ async fn replay_file(path: PathBuf) -> Option<ReplayedFile> {
         standing,
         pending_context_lost,
     })
+}
+
+/// The task having a command explained died with the daemon. Recorded, so a client resuming from a
+/// seq it read hears of it.
+async fn fail_cut_off_explanations(
+    path: &Path,
+    records: Seq,
+    transcript: &mut [TranscriptEntry],
+) -> Seq {
+    let updates = crate::explain::fail_running(transcript);
+    if updates.is_empty() {
+        return records;
+    }
+    let log = SessionLog::at(records);
+    let written = crate::session_file::write_record(&log, path, Ok(updates), || true, |_| {});
+    if written.await.is_none() {
+        tracing::warn!(path = %path.display(), "left a cut-off explanation running");
+    }
+    log.current().await
 }
 
 impl ReplayedFile {
@@ -272,6 +292,7 @@ impl ReplayedFile {
             unattended: header.unattended,
             parent: header.parent,
             origin: header.origin,
+            detached: standing.detached,
             inherits_through: header.inherits_through,
             unfinished_turn: header.unfinished_turn,
             generation: RESTORED_GENERATION,
@@ -297,6 +318,7 @@ impl ReplayedFile {
             config: standing.config,
             config_handle: None,
             steer_handle: None,
+            title_handle: None,
             prompt_capabilities: None,
             forks: false,
             system_prompt: None,
@@ -315,6 +337,7 @@ impl ReplayedFile {
             mark: standing.mark,
             pending_archive: standing.archive_armed.then_some(PendingArchive::Armed),
             archive_arm: 0,
+            archive_terms: crate::archive_tool::ArchiveTerms::default(),
             attention: standing.attention,
             finish_notice: standing.finish_notice,
             pending_context_lost: self.pending_context_lost,
@@ -438,7 +461,6 @@ fn replay(contents: &str, path: &str) -> Option<Replay> {
         line,
         version,
         record,
-        ..
     } in records(contents)
     {
         match record {
@@ -498,6 +520,7 @@ fn replay(contents: &str, path: &str) -> Option<Replay> {
                 | Record::Archived { .. }
                 | Record::Unarchived
                 | Record::Marked { .. }
+                | Record::Detached
                 | Record::NeedsUser { .. }
                 | Record::Unread { .. }
                 | Record::WorktreeReleased
@@ -577,6 +600,7 @@ struct Standing {
     /// The first non-empty set recorded: what the session declared when it was created.
     declared: Option<SessionConfig>,
     archived_at: Option<u64>,
+    detached: bool,
     mark: SessionMark,
     attention: Attention,
     unread_since: Option<u64>,
@@ -617,6 +641,7 @@ impl Standing {
                 self.archive_armed = false;
             }
             Record::Unarchived => self.archived_at = None,
+            Record::Detached => self.detached = true,
             Record::Marked { mark } => self.mark = mark.read(),
             Record::NeedsUser {
                 reason,
@@ -747,10 +772,7 @@ mod daemon_tests {
         event::Event,
         prompt::{PromptRequest, PromptRequestExt},
         request::ClientRequest,
-        session::{
-            ListSessionsResponse, NewSessionRequest, NewSessionResponse, OpenSessionRequest,
-            OpenSessionResponse, SessionInfo, SessionState,
-        },
+        session::{NewSessionRequest, SessionState},
         session_options::{SetSessionConfigOptionRequest, SetSessionConfigOptionResponse},
     };
 
@@ -761,11 +783,14 @@ mod daemon_tests {
     use crate::proxy::{Direction, TraceLog};
     use crate::session_file::{Record, transcript_file_name};
     use crate::state::SharedState;
+    use crate::testing::requests::{
+        call, ended_turn, listed, opened, prompted, started, started_as,
+    };
     use crate::testing::{
         CHUNKS, Gate, LifecycleLog, LoadLog, MODES, ModeLog, NewSessionLog, Speaker, agent_text,
         dies_once_runner, harness_at, lifecycle_stub_runner, loadable_modes_stub_runner,
         loadable_stub_runner, logging_stub_runner, modes_stub_runner, plain_stub_runner, said,
-        stub_runner, user_text,
+        stored_entry, stored_header, stub_runner, user_text,
     };
 
     const RESTORED_ID: &str = "claude:1:acp-7";
@@ -816,46 +841,14 @@ mod daemon_tests {
         let dir = tempdir().expect("temp dir");
         let file = [
             line(&Record::Header(SessionHeader {
-                version: crate::stored::FORMAT_VERSION,
-                session_id: RESTORED_ID.to_string(),
-                label: "Session 7".to_string(),
-                label_n: 7,
-                adapter: "claude".to_string(),
-                generation: 1,
                 created_at: 1_700_000_000,
                 acp_session_id: acp_session_id.map(ToString::to_string),
                 cwd: Some(cwd),
                 worktree,
-                repo: None,
-                notify: true,
-                scripted: false,
-                unattended: false,
-                parent: None,
-                origin: None,
-                inherits_through: None,
-                unfinished_turn: None,
-                subagent: false,
+                ..stored_header(RESTORED_ID, 7)
             })),
-            line(
-                &Record::entry(&TranscriptEntry {
-                    id: 1,
-                    turn: 0,
-                    recorded_at: 0,
-                    updated_at: 0,
-                    body: user_text("first prompt")(1),
-                })
-                .expect("stores"),
-            ),
-            line(
-                &Record::entry(&TranscriptEntry {
-                    id: 2,
-                    turn: 0,
-                    recorded_at: 0,
-                    updated_at: 0,
-                    body: agent_text("old")(2),
-                })
-                .expect("stores"),
-            ),
+            line(&Record::entry(&stored_entry(1, user_text("first prompt")(1))).expect("stores")),
+            line(&Record::entry(&stored_entry(2, agent_text("old")(2))).expect("stores")),
             line(&Record::Append {
                 entry_id: 2,
                 text: None,
@@ -896,16 +889,7 @@ mod daemon_tests {
         );
 
         // And what a client is told on opening it agrees with that.
-        let opened = handle_request(
-            ClientRequest::OpenSession(OpenSessionRequest {
-                session_id: RESTORED_ID.to_string(),
-                limit: None,
-            }),
-            &state,
-        )
-        .await
-        .expect("the restored session opens");
-        let opened: OpenSessionResponse = serde_json::from_value(opened).expect("decodes");
+        let opened = opened(&state, RESTORED_ID).await;
         assert_eq!(opened.seq, 5);
 
         // The next record continues the file rather than colliding with a
@@ -955,18 +939,6 @@ mod daemon_tests {
         (state, events)
     }
 
-    async fn session_list(state: &Arc<SharedState>) -> Vec<SessionInfo> {
-        let result = handle_request(
-            ClientRequest::ListSessions(uniji_protocol::session::ListSessionsRequest::default()),
-            state,
-        )
-        .await
-        .expect("a session list");
-        serde_json::from_value::<ListSessionsResponse>(result)
-            .expect("decodes")
-            .sessions
-    }
-
     /// A reader that walks every session must not read each transcript back:
     /// that is how the daemon's heap came to grow with session history.
     #[tokio::test]
@@ -976,35 +948,13 @@ mod daemon_tests {
             let session_id = format!("claude:1:acp-{n}");
             let mut lines = vec![
                 line(&Record::Header(SessionHeader {
-                    version: crate::stored::FORMAT_VERSION,
-                    session_id: session_id.clone(),
-                    label: format!("Session {n}"),
-                    label_n: n,
-                    adapter: "claude".to_string(),
-                    generation: 1,
                     created_at: 1_700_000_000 + n,
-                    acp_session_id: Some(format!("acp-{n}")),
                     cwd: Some(PathBuf::from(RESTORED_CWD)),
-                    worktree: None,
-                    repo: None,
-                    notify: true,
-                    scripted: false,
-                    unattended: false,
-                    parent: None,
-                    origin: None,
-                    inherits_through: None,
-                    unfinished_turn: None,
-                    subagent: false,
+                    ..stored_header(&session_id, n)
                 })),
                 line(
-                    &Record::entry(&TranscriptEntry {
-                        id: 1,
-                        turn: 0,
-                        recorded_at: 0,
-                        updated_at: 0,
-                        body: agent_text(&format!("reply {n}"))(1),
-                    })
-                    .expect("stores"),
+                    &Record::entry(&stored_entry(1, agent_text(&format!("reply {n}"))(1)))
+                        .expect("stores"),
                 ),
             ];
             if n % 2 == 0 {
@@ -1024,7 +974,7 @@ mod daemon_tests {
         let (state, _events) = daemon_over(&dir).await;
 
         crate::ipc::seed_push_with_restored(&state).await;
-        let listed = session_list(&state).await;
+        let listed = listed(&state).await;
         assert_eq!(state.lists_answered.take(), (1, 20));
         assert_eq!(state.lists_answered.take(), (0, 0), "each line starts over");
         let unlinked = uniji_protocol::prompt::media_uri(&crate::media::path_media_id(Path::new(
@@ -1062,23 +1012,9 @@ mod daemon_tests {
     }
 
     async fn turn_end(events: &mut broadcast::Receiver<SequencedEvent>, session_id: &str) -> bool {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                match events.recv().await {
-                    Ok(SequencedEvent { event, .. })
-                        if event
-                            .turn_end()
-                            .is_some_and(|ended| ended.session_id == session_id) =>
-                    {
-                        return true;
-                    }
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => return false,
-                }
-            }
-        })
-        .await
-        .unwrap_or(false)
+        ended_turn(events, session_id, Duration::from_secs(10))
+            .await
+            .is_some()
     }
 
     #[tokio::test]
@@ -1086,7 +1022,7 @@ mod daemon_tests {
         let dir = seeded_dir().await;
         let (state, _events) = daemon_over(&dir).await;
 
-        let sessions = session_list(&state).await;
+        let sessions = listed(&state).await;
 
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, RESTORED_ID);
@@ -1105,16 +1041,7 @@ mod daemon_tests {
         let dir = seeded_dir().await;
         let (state, _events) = daemon_over(&dir).await;
 
-        let result = handle_request(
-            ClientRequest::OpenSession(OpenSessionRequest {
-                session_id: RESTORED_ID.to_string(),
-                limit: None,
-            }),
-            &state,
-        )
-        .await
-        .expect("the session opens");
-        let opened: OpenSessionResponse = serde_json::from_value(result).expect("decodes");
+        let opened = opened(&state, RESTORED_ID).await;
 
         let transcript: Vec<(Speaker, String)> =
             opened.transcript.iter().filter_map(as_message).collect();
@@ -1136,15 +1063,7 @@ mod daemon_tests {
         let dir = seeded_dir().await;
         let (state, mut events) = daemon_over(&dir).await;
 
-        handle_request(
-            ClientRequest::Prompt(PromptRequest::text(
-                RESTORED_ID.to_string(),
-                "second prompt".to_string(),
-            )),
-            &state,
-        )
-        .await
-        .expect("a restored session accepts a prompt");
+        prompted(&state, RESTORED_ID, "second prompt").await;
         assert!(
             turn_end(&mut events, RESTORED_ID).await,
             "the bound agent should complete the turn"
@@ -1287,15 +1206,7 @@ mod daemon_tests {
         )
         .await;
 
-        handle_request(
-            ClientRequest::Prompt(PromptRequest::text(
-                RESTORED_ID.to_string(),
-                "second prompt".to_string(),
-            )),
-            &state,
-        )
-        .await
-        .expect("a restored session accepts a prompt");
+        prompted(&state, RESTORED_ID, "second prompt").await;
         assert!(
             turn_end(&mut events, RESTORED_ID).await,
             "the resumed session should complete the turn"
@@ -1462,15 +1373,7 @@ mod daemon_tests {
         )
         .await;
 
-        handle_request(
-            ClientRequest::Prompt(PromptRequest::text(
-                RESTORED_ID.to_string(),
-                "second prompt".to_string(),
-            )),
-            &state,
-        )
-        .await
-        .expect("a restored session accepts a prompt");
+        prompted(&state, RESTORED_ID, "second prompt").await;
         assert!(
             turn_end(&mut events, RESTORED_ID).await,
             "the resumed session should complete the turn"
@@ -1564,15 +1467,7 @@ mod daemon_tests {
         )
         .await;
 
-        handle_request(
-            ClientRequest::Prompt(PromptRequest::text(
-                RESTORED_ID.to_string(),
-                "second prompt".to_string(),
-            )),
-            &state,
-        )
-        .await
-        .expect("a restored session accepts a prompt");
+        prompted(&state, RESTORED_ID, "second prompt").await;
         assert!(
             turn_end(&mut events, RESTORED_ID).await,
             "the resumed session should complete the turn"
@@ -1627,15 +1522,7 @@ mod daemon_tests {
         )
         .await;
 
-        handle_request(
-            ClientRequest::Prompt(PromptRequest::text(
-                RESTORED_ID.to_string(),
-                "second prompt".to_string(),
-            )),
-            &state,
-        )
-        .await
-        .expect("a restored session accepts a prompt");
+        prompted(&state, RESTORED_ID, "second prompt").await;
         assert!(turn_end(&mut events, RESTORED_ID).await, "turn completes");
 
         assert_eq!(
@@ -1665,20 +1552,15 @@ mod daemon_tests {
             logging_stub_runner("stub-session", None, news),
         )
         .await;
-        let created = handle_request(
-            ClientRequest::NewSession(NewSessionRequest {
+        let session_id = started_as(
+            &first,
+            NewSessionRequest {
                 cwd: Some(chosen.clone()),
                 config_options: Vec::new(),
                 ..NewSessionRequest::default()
-            }),
-            &first,
+            },
         )
-        .await
-        .expect("a new session");
-        let session_id = serde_json::from_value::<NewSessionResponse>(created)
-            .expect("decodes")
-            .session_id
-            .to_string();
+        .await;
         drop(first);
 
         let loads = LoadLog::new();
@@ -1688,15 +1570,7 @@ mod daemon_tests {
             loadable_stub_runner("stub-session", loads.clone(), TraceLog::new()),
         )
         .await;
-        handle_request(
-            ClientRequest::Prompt(PromptRequest::text(
-                session_id.clone(),
-                "after the restart".to_string(),
-            )),
-            &restarted,
-        )
-        .await
-        .expect("a restored session accepts a prompt");
+        prompted(&restarted, &session_id, "after the restart").await;
         assert!(turn_end(&mut events, &session_id).await, "turn completes");
 
         assert_eq!(
@@ -1729,15 +1603,7 @@ mod daemon_tests {
         )
         .await;
 
-        handle_request(
-            ClientRequest::Prompt(PromptRequest::text(
-                RESTORED_ID.to_string(),
-                "second prompt".to_string(),
-            )),
-            &state,
-        )
-        .await
-        .expect("a restored session accepts a prompt");
+        prompted(&state, RESTORED_ID, "second prompt").await;
         assert!(turn_end(&mut events, RESTORED_ID).await, "turn completes");
 
         assert_eq!(
@@ -1760,15 +1626,7 @@ mod daemon_tests {
         )
         .await;
 
-        handle_request(
-            ClientRequest::Prompt(PromptRequest::text(
-                RESTORED_ID.to_string(),
-                "second prompt".to_string(),
-            )),
-            &state,
-        )
-        .await
-        .expect("a restored session accepts a prompt");
+        prompted(&state, RESTORED_ID, "second prompt").await;
         assert!(turn_end(&mut events, RESTORED_ID).await, "turn completes");
 
         assert_eq!(
@@ -1836,15 +1694,7 @@ mod daemon_tests {
         state: &Arc<SharedState>,
         events: &mut broadcast::Receiver<SequencedEvent>,
     ) {
-        handle_request(
-            ClientRequest::Prompt(PromptRequest::text(
-                RESTORED_ID.to_string(),
-                "a prompt".to_string(),
-            )),
-            state,
-        )
-        .await
-        .expect("a restored session accepts a prompt");
+        prompted(state, RESTORED_ID, "a prompt").await;
         assert!(turn_end(events, RESTORED_ID).await, "turn completes");
     }
 
@@ -1937,15 +1787,7 @@ mod daemon_tests {
         )
         .await;
 
-        handle_request(
-            ClientRequest::Prompt(PromptRequest::text(
-                RESTORED_ID.to_string(),
-                "second prompt".to_string(),
-            )),
-            &state,
-        )
-        .await
-        .expect("a restored session accepts a prompt");
+        prompted(&state, RESTORED_ID, "second prompt").await;
         assert!(turn_end(&mut events, RESTORED_ID).await, "turn completes");
 
         assert!(
@@ -1998,15 +1840,7 @@ mod daemon_tests {
         )
         .await;
 
-        handle_request(
-            ClientRequest::Prompt(PromptRequest::text(
-                RESTORED_ID.to_string(),
-                "second prompt".to_string(),
-            )),
-            &state,
-        )
-        .await
-        .expect("a restored session accepts a prompt");
+        prompted(&state, RESTORED_ID, "second prompt").await;
         assert!(turn_end(&mut events, RESTORED_ID).await, "turn completes");
 
         let branch = uniji_server::repo::detached_git()
@@ -2103,16 +1937,7 @@ mod daemon_tests {
             loadable_modes_stub_runner("acp", LoadLog::new(), ModeLog::new()),
         )
         .await;
-        let created = handle_request(
-            ClientRequest::NewSession(NewSessionRequest::default()),
-            &state,
-        )
-        .await
-        .expect("a new session");
-        let session_id = serde_json::from_value::<NewSessionResponse>(created)
-            .expect("decodes")
-            .session_id
-            .to_string();
+        let session_id = started(&state, None).await;
         let agent_id = state.sessions.lock().await[&session_id]
             .acp_session_id
             .clone()
@@ -2127,16 +1952,7 @@ mod daemon_tests {
             loadable_modes_stub_runner("acp", refusing.clone(), ModeLog::new()),
         )
         .await;
-        handle_request(
-            ClientRequest::SetConfigOption(SetSessionConfigOptionRequest::new(
-                session_id.clone(),
-                MODE_CONFIG_ID,
-                MODES[1].0,
-            )),
-            &state,
-        )
-        .await
-        .expect("a set binds the session");
+        set_mode(&state, &session_id, MODES[1].0).await;
         assert_eq!(refusing.ids(), [agent_id], "the load was refused");
         drop(state);
 
@@ -2146,15 +1962,7 @@ mod daemon_tests {
             loadable_modes_stub_runner("acp", LoadLog::new(), ModeLog::new()),
         )
         .await;
-        handle_request(
-            ClientRequest::Prompt(PromptRequest::text(
-                session_id.clone(),
-                "after the restart".to_string(),
-            )),
-            &state,
-        )
-        .await
-        .expect("the prompt binds the session");
+        prompted(&state, &session_id, "after the restart").await;
         assert!(turn_end(&mut events, &session_id).await, "turn completes");
 
         let transcript = state.sessions.lock().await[&session_id].transcript.clone();
@@ -2236,18 +2044,9 @@ mod daemon_tests {
         let dir = seeded_dir().await;
         let (state, _events) = daemon_over(&dir).await;
 
-        handle_request(
-            ClientRequest::NewSession(NewSessionRequest {
-                cwd: None,
-                config_options: Vec::new(),
-                ..NewSessionRequest::default()
-            }),
-            &state,
-        )
-        .await
-        .expect("a new session");
+        started(&state, None).await;
 
-        let mut labels: Vec<String> = session_list(&state)
+        let mut labels: Vec<String> = listed(&state)
             .await
             .into_iter()
             .map(|session| session.title)
@@ -2301,25 +2100,8 @@ mod daemon_tests {
             format!(
                 "{}\n",
                 line(&Record::Header(SessionHeader {
-                    version: crate::stored::FORMAT_VERSION,
-                    session_id: colliding.to_string(),
-                    label: "Session 1".to_string(),
-                    label_n: 1,
-                    adapter: "claude".to_string(),
-                    generation: 1,
-                    created_at: 1,
                     acp_session_id: Some("stub-session-1".to_string()),
-                    cwd: None,
-                    worktree: None,
-                    repo: None,
-                    notify: true,
-                    scripted: false,
-                    unattended: false,
-                    parent: None,
-                    origin: None,
-                    inherits_through: None,
-                    unfinished_turn: None,
-                    subagent: false,
+                    ..stored_header(colliding, 1)
                 }))
             ),
         )
@@ -2327,18 +2109,9 @@ mod daemon_tests {
         .expect("writes");
 
         let (state, _events) = daemon_over(&dir).await;
-        handle_request(
-            ClientRequest::NewSession(NewSessionRequest {
-                cwd: None,
-                config_options: Vec::new(),
-                ..NewSessionRequest::default()
-            }),
-            &state,
-        )
-        .await
-        .expect("a new session");
+        started(&state, None).await;
 
-        let ids: Vec<String> = session_list(&state)
+        let ids: Vec<String> = listed(&state)
             .await
             .into_iter()
             .map(|session| session.id)
@@ -2418,21 +2191,7 @@ mod daemon_tests {
         )
         .await;
 
-        let created = handle_request(
-            ClientRequest::NewSession(NewSessionRequest {
-                cwd: None,
-                config_options: Vec::new(),
-                ..NewSessionRequest::default()
-            }),
-            &state,
-        )
-        .await
-        .expect("a new session");
-        let session_id =
-            serde_json::from_value::<uniji_protocol::session::NewSessionResponse>(created)
-                .expect("decodes")
-                .session_id
-                .to_string();
+        let session_id = started(&state, None).await;
 
         let mut events = state.events_tx.subscribe();
         stop.open();
@@ -2496,36 +2255,10 @@ mod daemon_tests {
             &path,
             format!(
                 "{}\n{}\n{{\"kind\":\"ent",
-                line(&Record::Header(SessionHeader {
-                    version: crate::stored::FORMAT_VERSION,
-                    session_id: id.to_string(),
-                    label: "Session 1".to_string(),
-                    label_n: 1,
-                    adapter: "claude".to_string(),
-                    generation: 1,
-                    created_at: 1,
-                    acp_session_id: Some("acp-1".to_string()),
-                    cwd: None,
-                    worktree: None,
-                    repo: None,
-                    notify: true,
-                    scripted: false,
-                    unattended: false,
-                    parent: None,
-                    origin: None,
-                    inherits_through: None,
-                    unfinished_turn: None,
-                    subagent: false,
-                })),
+                line(&Record::Header(stored_header(id, 1))),
                 line(
-                    &Record::entry(&TranscriptEntry {
-                        id: 1,
-                        turn: 0,
-                        recorded_at: 0,
-                        updated_at: 0,
-                        body: user_text("before the crash")(1),
-                    })
-                    .expect("stores")
+                    &Record::entry(&stored_entry(1, user_text("before the crash")(1)))
+                        .expect("stores")
                 )
             ),
         )
@@ -2576,27 +2309,7 @@ mod daemon_tests {
             dir.path().join(transcript_file_name(id)),
             format!(
                 "{}\n{}\n{}\n",
-                line(&Record::Header(SessionHeader {
-                    version: crate::stored::FORMAT_VERSION,
-                    session_id: id.to_string(),
-                    label: "Session 1".to_string(),
-                    label_n: 1,
-                    adapter: "claude".to_string(),
-                    generation: 1,
-                    created_at: 1,
-                    acp_session_id: Some("acp-1".to_string()),
-                    cwd: None,
-                    worktree: None,
-                    repo: None,
-                    notify: true,
-                    scripted: false,
-                    unattended: false,
-                    parent: None,
-                    origin: None,
-                    inherits_through: None,
-                    unfinished_turn: None,
-                    subagent: false,
-                })),
+                line(&Record::Header(stored_header(id, 1))),
                 serde_json::json!({
                     "kind": "entry", "id": 1, "turn": 0, "recorded_at": 5, "updated_at": 0,
                     "body": {"sessionUpdate": "_sh.uniji/unknown", "update": earlier}
@@ -2647,21 +2360,7 @@ mod daemon_tests {
     async fn a_header_precedes_the_first_entry_on_disk() {
         let dir = tempdir().expect("temp dir");
         let (state, _events) = daemon_over(&dir).await;
-        let created = handle_request(
-            ClientRequest::NewSession(NewSessionRequest {
-                cwd: None,
-                config_options: Vec::new(),
-                ..NewSessionRequest::default()
-            }),
-            &state,
-        )
-        .await
-        .expect("a new session");
-        let session_id =
-            serde_json::from_value::<uniji_protocol::session::NewSessionResponse>(created)
-                .expect("decodes")
-                .session_id
-                .to_string();
+        let session_id = started(&state, None).await;
 
         let contents =
             tokio::fs::read_to_string(dir.path().join(transcript_file_name(&session_id)))
@@ -2688,18 +2387,12 @@ mod daemon_tests {
     }
 
     async fn options_of(state: &Arc<SharedState>, session_id: &str) -> Vec<SessionConfigOption> {
-        let opened = handle_request(
-            ClientRequest::OpenSession(OpenSessionRequest {
-                session_id: session_id.to_string(),
-                limit: None,
-            }),
-            state,
-        )
-        .await
-        .expect("the session opens");
-        serde_json::from_value::<OpenSessionResponse>(opened)
-            .expect("decodes")
-            .config_options
+        opened(state, session_id).await.config_options
+    }
+
+    async fn set_mode(state: &Arc<SharedState>, id: &str, value: &str) {
+        let request = SetSessionConfigOptionRequest::new(id.to_string(), MODE_CONFIG_ID, value);
+        call::<serde_json::Value>(state, ClientRequest::SetConfigOption(request)).await;
     }
 
     fn ids(options: &[SessionConfigOption]) -> Vec<&str> {
@@ -2740,22 +2433,6 @@ mod daemon_tests {
         dir
     }
 
-    async fn prompt_and_finish(
-        state: &Arc<SharedState>,
-        events: &mut broadcast::Receiver<SequencedEvent>,
-    ) {
-        handle_request(
-            ClientRequest::Prompt(PromptRequest::text(
-                RESTORED_ID.to_string(),
-                "after the restart".to_string(),
-            )),
-            state,
-        )
-        .await
-        .expect("a restored session accepts a prompt");
-        assert!(turn_end(events, RESTORED_ID).await, "the turn completes");
-    }
-
     /// The acceptance case: options a live session declared, and the value a
     /// client moved one to, are what the session offers after a restart —
     /// before any prompt has bound an agent to it.
@@ -2769,26 +2446,8 @@ mod daemon_tests {
                 modes_stub_runner("acp", ModeLog::new()),
             )],
         );
-        let created = handle_request(
-            ClientRequest::NewSession(NewSessionRequest::default()),
-            &state,
-        )
-        .await
-        .expect("a new session");
-        let session_id = serde_json::from_value::<NewSessionResponse>(created)
-            .expect("decodes")
-            .session_id
-            .to_string();
-        handle_request(
-            ClientRequest::SetConfigOption(SetSessionConfigOptionRequest::new(
-                session_id.clone(),
-                MODE_CONFIG_ID,
-                MODES[1].0,
-            )),
-            &state,
-        )
-        .await
-        .expect("the mode can be set");
+        let session_id = started(&state, None).await;
+        set_mode(&state, &session_id, MODES[1].0).await;
         let before = options_of(&state, &session_id).await;
         assert_eq!(
             current_value(&before[0]),
@@ -2814,16 +2473,7 @@ mod daemon_tests {
                 modes_stub_runner("acp", ModeLog::new()),
             )],
         );
-        let created = handle_request(
-            ClientRequest::NewSession(NewSessionRequest::default()),
-            &state,
-        )
-        .await
-        .expect("a new session");
-        let session_id = serde_json::from_value::<NewSessionResponse>(created)
-            .expect("decodes")
-            .session_id
-            .to_string();
+        let session_id = started(&state, None).await;
         drop(state);
 
         let modes = ModeLog::new();
@@ -2866,7 +2516,7 @@ mod daemon_tests {
         .await;
         assert_eq!(ids(&options_of(&state, RESTORED_ID).await), ["fast"]);
 
-        prompt_and_finish(&state, &mut events).await;
+        prompt_restored(&state, &mut events).await;
         assert_eq!(
             ids(&options_of(&state, RESTORED_ID).await),
             [MODE_CONFIG_ID]
@@ -2895,7 +2545,7 @@ mod daemon_tests {
         )
         .await;
 
-        prompt_and_finish(&state, &mut events).await;
+        prompt_restored(&state, &mut events).await;
 
         assert_eq!(loads.ids(), [RESTORED_ACP_ID], "the session was loaded");
         assert_eq!(
@@ -2916,26 +2566,8 @@ mod daemon_tests {
             loadable_modes_stub_runner("acp", LoadLog::new(), ModeLog::new()),
         )
         .await;
-        let created = handle_request(
-            ClientRequest::NewSession(NewSessionRequest::default()),
-            &state,
-        )
-        .await
-        .expect("a new session");
-        let session_id = serde_json::from_value::<NewSessionResponse>(created)
-            .expect("decodes")
-            .session_id
-            .to_string();
-        handle_request(
-            ClientRequest::SetConfigOption(SetSessionConfigOptionRequest::new(
-                session_id.clone(),
-                MODE_CONFIG_ID,
-                MODES[1].0,
-            )),
-            &state,
-        )
-        .await
-        .expect("the mode can be set");
+        let session_id = started(&state, None).await;
+        set_mode(&state, &session_id, MODES[1].0).await;
         drop(state);
 
         let loads = LoadLog::new();
@@ -2997,12 +2629,7 @@ mod daemon_tests {
         )
         .await
         .expect("the session resumes");
-        handle_request(
-            ClientRequest::Prompt(PromptRequest::text(session_id.to_string(), "go")),
-            state,
-        )
-        .await
-        .expect("the prompt binds the session");
+        prompted(state, session_id, "go").await;
     }
 
     /// A client watching the bind sees the kept choice once, not the agent's
@@ -3027,26 +2654,8 @@ mod daemon_tests {
             loadable_modes_stub_runner("acp", LoadLog::new(), ModeLog::new()),
         )
         .await;
-        let created = handle_request(
-            ClientRequest::NewSession(NewSessionRequest::default()),
-            &state,
-        )
-        .await
-        .expect("a new session");
-        let session_id = serde_json::from_value::<NewSessionResponse>(created)
-            .expect("decodes")
-            .session_id
-            .to_string();
-        handle_request(
-            ClientRequest::SetConfigOption(SetSessionConfigOptionRequest::new(
-                session_id.clone(),
-                MODE_CONFIG_ID,
-                MODES[1].0,
-            )),
-            &state,
-        )
-        .await
-        .expect("the mode can be set");
+        let session_id = started(&state, None).await;
+        set_mode(&state, &session_id, MODES[1].0).await;
         drop(state);
 
         let (state, mut events) = boot(
@@ -3103,7 +2712,7 @@ mod daemon_tests {
         )
         .await;
 
-        prompt_and_finish(&state, &mut events).await;
+        prompt_restored(&state, &mut events).await;
 
         assert_eq!(loads.ids(), [RESTORED_ACP_ID], "the session was loaded");
         assert_eq!(ids(&options_of(&state, RESTORED_ID).await), ["fast"]);

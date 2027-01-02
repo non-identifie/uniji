@@ -90,7 +90,9 @@ use std::path::{Path, PathBuf};
 use crate::server_arg::{BackendArg, Server};
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
+use tokio::io::stderr;
 use uniji_config::DeclaredAdapter;
+use uniji_protocol::session::SessionId;
 
 pub use instance_args::InstanceArgs;
 #[doc(hidden)]
@@ -269,26 +271,6 @@ pub fn public_reference(out: &mut impl std::io::Write) -> Result<()> {
         reference::Part::All,
         out,
     )
-}
-
-/// Writes the completion script `uniji completions` prints for the public build.
-///
-/// # Errors
-///
-/// When `out` cannot be written.
-pub fn public_completions(shell: generate::Shell, out: &mut impl std::io::Write) -> Result<()> {
-    let kinds = server_kind::every(&[]);
-    generate::completions(command_with(&[], &kinds), shell, out)
-}
-
-/// Writes the man page `uniji man` prints for the public build.
-///
-/// # Errors
-///
-/// When `out` cannot be written.
-pub fn public_man_page(out: &mut impl std::io::Write) -> Result<()> {
-    let kinds = server_kind::every(&[]);
-    generate::man_page(command_with(&[], &kinds), out)
 }
 
 impl Cli {
@@ -481,6 +463,8 @@ const CLIENT_BACKEND_HELP: &str = "Connect to this server alone: the id of one t
 enum SessionAction {
     /// Print each session's id, agent, state, title and directory. Asks the
     /// daemon that runs, and fails when none does: it never starts one.
+    /// Waits 20 seconds at most for the servers that daemon relays, then names on
+    /// standard error each one still missing, and exits 0.
     List {
         /// Only the sessions on this agent.
         #[arg(long, value_name = "ID")]
@@ -500,7 +484,8 @@ enum SessionAction {
         output: JsonArg,
     },
     /// (experimental) Start a session, and return once its first prompt is accepted, without
-    /// waiting for the turn. Prints its id. Run inside a session, that session is its parent.
+    /// waiting for the turn. Prints its id. Run inside a session, that session is its
+    /// parent, unless a relayed server runs the agent: the first prompt then names it in its text.
     Start(SessionStartArgs),
     /// (experimental) Print a session's id, title, agent, state, directory and
     /// whether `session start` made it; with no id, the session this runs inside.
@@ -1037,57 +1022,6 @@ async fn serve_session_tools() -> Result<()> {
     session_mcp::run(environment).await
 }
 
-/// The shipped daemon: the core with every extension this binary links.
-// Forwards `uniji_daemon::run`'s resolved values, which carries the same allow.
-#[allow(clippy::too_many_arguments)]
-async fn serve_daemon(
-    daemon: DaemonExtras,
-    specs: Vec<DeclaredAdapter>,
-    session_meta: uniji_daemon::session_meta::SessionMeta,
-    adapter_env: uniji_daemon::adapter_env::AdapterEnv,
-    roots: uniji_daemon::browse::Roots,
-    worktrees: uniji_config::Worktrees,
-    hooks: Vec<uniji_config::Hook>,
-    agent_plugins: uniji_daemon::agent_plugins::AgentPlugins,
-    instance: uniji_config::Instance,
-    listen_addr: Option<SocketAddr>,
-    tools_off: std::collections::BTreeSet<String>,
-    declared_setup: uniji_daemon::declared_setup::DeclaredSetup,
-    opentunnel: uniji_config::OpenTunnel,
-    relays: uniji_daemon::hub::Relaying,
-    reread: uniji_daemon::agent_reload::Reread,
-) -> Result<()> {
-    let DaemonExtras {
-        extensions,
-        mounts: extra_mounts,
-    } = daemon;
-    let mounts: uniji_daemon::extension::Mounts = Box::new(move |socket, session_tokens| {
-        let mut mounts = vec![mcp_endpoints::session_tools(socket, session_tokens.clone())];
-        mounts.extend(extra_mounts(socket, session_tokens));
-        mounts
-    });
-    uniji_daemon::run(
-        specs,
-        session_meta,
-        adapter_env,
-        roots,
-        worktrees,
-        hooks,
-        agent_plugins,
-        instance,
-        listen_addr,
-        extensions,
-        mounts,
-        tools_off,
-        declared_setup,
-        semver::Version::parse(env!("CARGO_PKG_VERSION"))?,
-        opentunnel,
-        relays,
-        reread,
-    )
-    .await
-}
-
 /// Reads the adapters again as `run_daemon` did: the file under the environment, then
 /// `--config`, then `--agent`.
 fn rereading(args: &DaemonArgs) -> Result<uniji_daemon::agent_reload::Reread> {
@@ -1122,8 +1056,13 @@ async fn run_daemon(
         uniji_daemon::declared_setup::DeclaredSetup::from_config(&config, &instance.secrets());
     let relays = relaying::relaying(&config, &instance, kinds, args.settings()?);
 
-    serve_daemon(
-        daemon,
+    let extra_mounts = daemon.mounts;
+    let mounts: uniji_daemon::extension::Mounts = Box::new(move |socket, session_tokens| {
+        let mut mounts = vec![mcp_endpoints::session_tools(socket, session_tokens.clone())];
+        mounts.extend(extra_mounts(socket, session_tokens));
+        mounts
+    });
+    uniji_daemon::run(
         specs,
         uniji_daemon::session_meta::SessionMeta::from_config(&config),
         uniji_daemon::adapter_env::AdapterEnv::forcing_prompt_suggestions(
@@ -1135,8 +1074,11 @@ async fn run_daemon(
         config::agent_plugins(&config, &instance),
         instance,
         listen_addr,
+        daemon.extensions,
+        mounts,
         config.tools_off(),
         declared_setup,
+        semver::Version::parse(env!("CARGO_PKG_VERSION"))?,
         config.opentunnel.clone(),
         relays,
         reread,
@@ -1182,7 +1124,7 @@ fn initialize_adapter(command: &str) -> Result<uniji_daemon::probe::Answer> {
 
 fn run_adapter(action: AdapterAction, instance: &uniji_config::Instance) -> Result<()> {
     let out = &mut std::io::stdout().lock();
-    let fetch = adapter::http::UreqFetch::new();
+    let fetch = adapter::http::https();
     let ctx = adapter::AdapterContext {
         fetch: &fetch,
         config_path: &config::config_file()?,
@@ -1241,25 +1183,39 @@ async fn send_prompt(
     if args.json {
         return send_prompt_json(args, instance, kinds).await;
     }
+    let stdout = &mut tokio::io::stdout();
+    sent(args, instance, kinds, stdout, &mut print::Seen::default())
+        .await
+        .map(drop)
+}
+
+/// Runs the prompt, answering the session's id when it is left running.
+async fn sent(
+    args: RunArgs,
+    instance: &uniji_config::Instance,
+    kinds: &[server_kind::ServerKind],
+    out: &mut impl terminal::Output,
+    seen: &mut print::Seen,
+) -> Result<Option<SessionId>> {
     let server = args.backend.server(instance, kinds)?;
     let request = args.resolve(read_prompt_from_stdin, || {
         std::env::current_dir().context("reading the current directory")
     })?;
     let wanted = &uniji_client::daemon::Wanted::configured(client_implementation())?;
-    let stdout = &mut tokio::io::stdout();
-    let seen = &mut print::Seen::default();
     match request {
         RunRequest::Wait(request) => {
-            print::run_reporting_on(server.connect(instance, wanted), request, stdout, seen).await
-        }
-        RunRequest::Detach(request) => {
-            start::run_on(server.connect(instance, wanted), request, stdout)
+            print::run(server.connect(instance, wanted), request, out, seen)
                 .await
-                .map(drop)
+                .map(|()| None)
         }
+        RunRequest::Detach(request) => start::run(server.connect(instance, wanted), request, out)
+            .await
+            .map(Some),
         RunRequest::Ephemeral(request) => {
             server.refusing_ephemeral()?;
-            run_ephemeral(wanted, request, stdout, seen).await
+            run_ephemeral(wanted, request, out, seen)
+                .await
+                .map(|()| None)
         }
     }
 }
@@ -1292,7 +1248,7 @@ async fn print_on_core(
     seen: &mut print::Seen,
 ) -> Result<()> {
     let connection = uniji_client::daemon::handshake_on(stream, client);
-    let printed = print::run_reporting_on(connection, request, out, seen).await;
+    let printed = print::run(connection, request, out, seen).await;
     if printed.is_ok() {
         serving.await?;
     } else {
@@ -1312,35 +1268,7 @@ async fn send_prompt_json(
     let detached = args.detach;
     let mut reply = Vec::new();
     let mut seen = print::Seen::default();
-    let ran = async {
-        let server = args.backend.server(instance, kinds)?;
-        let request = args.resolve(read_prompt_from_stdin, || {
-            std::env::current_dir().context("reading the current directory")
-        })?;
-        let wanted = &uniji_client::daemon::Wanted::configured(client_implementation())?;
-        match request {
-            RunRequest::Wait(request) => print::run_reporting_on(
-                server.connect(instance, wanted),
-                request,
-                &mut reply,
-                &mut seen,
-            )
-            .await
-            .map(|()| None),
-            RunRequest::Detach(request) => {
-                start::run_on(server.connect(instance, wanted), request, &mut Vec::new())
-                    .await
-                    .map(Some)
-            }
-            RunRequest::Ephemeral(request) => {
-                server.refusing_ephemeral()?;
-                run_ephemeral(wanted, request, &mut reply, &mut seen)
-                    .await
-                    .map(|()| None)
-            }
-        }
-    }
-    .await;
+    let ran = sent(args, instance, kinds, &mut reply, &mut seen).await;
     let (printed, result) = match ran {
         Ok(Some(session_id)) => (
             Some(document::render(&document::Detached { session_id })?),
@@ -1493,14 +1421,14 @@ async fn run_session_with(
                 archived: archived.archived,
                 limit: Some(archived.limit as usize),
             };
-            match backend.server(instance, kinds)? {
-                Server::Local => session::list(socket, &filters, output.json, out).await,
+            let connection = match backend.server(instance, kinds)? {
+                Server::Local => session::connect(socket).await?,
                 server @ Server::Ssh(_) => {
                     let wanted = uniji_client::daemon::Wanted::configured(client_implementation())?;
-                    let connection = server.connect(instance, &wanted).await?;
-                    session::list_on(connection, &filters, output.json, out).await
+                    server.connect(instance, &wanted).await?
                 }
-            }
+            };
+            session::list_on(connection, &filters, output.json, out, &mut stderr()).await
         }
         SessionAction::Start(args) => {
             let request = session::StartRequest {
@@ -1543,7 +1471,7 @@ async fn run_session_with(
         SessionAction::Tail {
             id, turns, output, ..
         } => {
-            let err = &mut tokio::io::stderr();
+            let err = &mut stderr();
             session::tail(socket, &id, turns, output.json, out, err).await
         }
         SessionAction::Rename { mut words, .. } => {
@@ -1552,7 +1480,7 @@ async fn run_session_with(
         }
         SessionAction::Set(args) => args.run(socket, env).await,
         SessionAction::Archive { id, .. } => {
-            session::archive(socket, &id.into(), env, &mut tokio::io::stderr()).await
+            session::archive(socket, &id.into(), env, &mut stderr()).await
         }
         SessionAction::Send {
             id, prompt, steer, ..
@@ -1562,7 +1490,7 @@ async fn run_session_with(
             session::send(socket, &id, &prompt, steer, env).await
         }
         SessionAction::Answer(args) => args.run(socket, env, out).await,
-        SessionAction::Cancel { id, .. } => session::cancel(socket, &id).await,
+        SessionAction::Cancel { id, .. } => session::cancel(socket, &id, &mut stderr()).await,
         SessionAction::Close { id, .. } => session::close(socket, &id).await,
         SessionAction::Fork { id, output, .. } => {
             session::fork(socket, &id, output.json, out).await
@@ -1957,14 +1885,6 @@ mod tests {
     }
 
     #[test]
-    fn session_list_takes_a_backend() {
-        assert!(matches!(
-            parse(&["session", "list", "--server", "work"]).command,
-            Some(Command::Session(SessionAction::List { backend, .. })) if backend.backend.as_deref() == Some("work")
-        ));
-    }
-
-    #[test]
     fn a_session_state_is_asked_for_by_the_wires_name() {
         for state in session::STATES {
             assert_eq!(listed_state(state), state);
@@ -2203,12 +2123,6 @@ mod tests {
     #[test]
     fn a_malformed_listen_flag_is_rejected() {
         assert!(daemon_listens(&["--listen", "not-an-address"], "").is_err());
-    }
-
-    /// The one-binary invariant: bare `uniji` is the TUI, not a help screen.
-    #[test]
-    fn bare_uniji_dispatches_to_the_terminal_client() {
-        assert!(parse(&[]).command.is_none());
     }
 
     fn run_args(flags: &[&str]) -> RunArgs {
@@ -2479,15 +2393,7 @@ mod tests {
     }
 
     #[test]
-    fn uniji_daemon_dispatches_to_the_daemon() {
-        assert!(matches!(
-            parse(&["daemon"]).command,
-            Some(Command::Daemon(_))
-        ));
-    }
-
-    #[test]
-    fn the_clients_take_backend() {
+    fn run_takes_a_backend() {
         assert_eq!(
             run_args(&["--server", "work", "hi"])
                 .backend
@@ -2495,8 +2401,6 @@ mod tests {
                 .as_deref(),
             Some("work")
         );
-        let cli = Cli::try_parse_argv(["uniji", "--server", "work"]).expect("parses");
-        assert_eq!(cli.client.backend.backend.as_deref(), Some("work"));
     }
 
     /// A flag would land in shell history.

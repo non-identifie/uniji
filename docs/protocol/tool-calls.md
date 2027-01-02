@@ -33,6 +33,8 @@ how Uniji serves what ACP defines.
 | `source` | tagged object | absent: not known | | [Where a call comes from](#where-a-call-comes-from) |
 | `role` | tagged object | absent: an ordinary call | | [What a call is](#what-a-call-is) |
 | `lastLine` | integer | absent | 1 or more; a `read` call only | [What each kind carries](#what-each-kind-carries) |
+| `description` | string | absent | an `execute` call only; never empty | [What each kind carries](#what-each-kind-carries) |
+| `explanation` | tagged object | absent: nobody asked | an `execute` call only | [Explaining a command](#explaining-a-command) |
 | `query` | string | absent | a `search` call only | [What each kind carries](#what-each-kind-carries) |
 | `url` | string | absent | a `fetch` call only | [What each kind carries](#what-each-kind-carries) |
 | `steps` | array of steps | absent | a `think` call only; never empty | [What each kind carries](#what-each-kind-carries) |
@@ -61,6 +63,8 @@ acted on from the members named for it.
   failed. A client shows the terminal's output as the call's. A server relaying
   an ACP agent's call keeps the content the agent sent, so a call can instead
   hold its output as text and name no terminal; a client then shows that text.
+  What the agent wrote the command does, in its own words, is in
+  `_meta["sh.uniji/toolCall"].description` when it wrote any.
 - **`read`**: a file read. The call's one location is the file, with `line`
   the first line read when the read started at an offset, and absent for a
   read from the top. Its `content` is one text block holding the text read,
@@ -135,6 +139,14 @@ A client names a search by `_meta["sh.uniji/toolCall"].query` and a fetch by
 does not. A server MUST NOT send either on another kind, nor send either as
 an empty string, and a client MUST ignore either on another kind.
 
+A call's `_meta["sh.uniji/toolCall"].description` is the agent's claim, not a reading of the
+command: it can leave out an effect, so a client MUST NOT show it as what ran. A server
+MUST NOT send it on another kind, nor as an empty string, nor from a text it does not know
+to be the agent's own account, such as the reason a command was held for approval. Once
+sent, it stays through the call's later updates, its output's included. A
+[permission request](./permissions.md#the-subjects-call) whose subject is the call carries
+it too. A client MUST ignore it on another kind.
+
 A client takes a read's range from its location's `line`, else line 1, to
 `_meta["sh.uniji/toolCall"].lastLine`, and never from its `title`. A server MUST NOT send
 `lastLine` on another kind, nor send one before the read's first line, and a
@@ -206,6 +218,81 @@ ends, for a location that resolves, by the rules of
 [file-links.md](./file-links.md#resolving-a-candidate), to a readable text file inside a browsable
 root. A location outside every root, absent, a directory or not text carries
 none, and so does every location from a server that marks no file links.
+
+## Explaining a command
+
+`_sh.uniji/session/explain` has a model say what a shell command does, for a person about to
+allow one or reading what one did. The answer is kept on the call, under
+`_meta["sh.uniji/toolCall"].explanation`, so every client shows it and nobody asks twice. ACP
+has no counterpart.
+
+```json
+{"jsonrpc": "2.0", "id": 22, "method": "_sh.uniji/session/explain",
+ "params": {"sessionId": "7", "toolCallId": "call_9"}}
+```
+
+```json
+{"jsonrpc": "2.0", "id": 22, "result": {}}
+```
+
+| `_sh.uniji/session/explain` | In | Type | Default | Limit | |
+| --- | --- | --- | --- | --- | --- |
+| `sessionId` | params | string | required | | The session that holds the call |
+| `toolCallId` | params | string | required | an `execute` call | The call whose `title` is the command |
+
+The result is empty and comes at once. The explanation arrives as updates of the call's
+[`tool_call_update` entry](./transcript.md#tool_call_update), like any other change to it:
+
+```json
+{"sessionUpdate": "tool_call_update", "toolCallId": "call_9",
+ "title": "bash scripts/clean.sh && git push", "kind": "execute", "status": "pending",
+ "_meta": {"sh.uniji/toolCall": {"explanation": {
+   "type": "done",
+   "summary": "Deletes the build output, then pushes the branch.",
+   "deletes": ["target/ and dist/"],
+   "leavesMachine": ["the branch's commits, to git.example.com"],
+   "couldNotTell": ["`$EXTRA` in scripts/clean.sh names more to delete"],
+   "model": "Small 2",
+   "scripts": ["scripts/clean.sh"]
+ }}}}
+```
+
+| `type` | Means | Members |
+| --- | --- | --- |
+| `running` | A model is reading the command | `scripts` |
+| `done` | It answered | `summary`, `deletes`, `leavesMachine`, `changesOutside`, `couldNotTell`, `model`, `scripts` |
+| `failed` | No answer came in time, or none that could be read | none |
+
+| Member | Type | Default | |
+| --- | --- | --- | --- |
+| `summary` | string | required | What the command does, in one sentence |
+| `deletes` | array of strings | empty | What it deletes |
+| `leavesMachine` | array of strings | empty | What it sends off the machine |
+| `changesOutside` | array of strings | empty | What else it changes outside the session's directory |
+| `couldNotTell` | array of strings | empty | What the account leaves open: each script the model was not given whole, then what the model could not settle |
+| `model` | string | absent: its agent names none | The model that answered, by its display name |
+| `scripts` | array of strings | empty | The scripts the model was given, as the command names them |
+
+- A server that explains the commands of a session MUST list `explain` in the row's
+  [`capabilities`](./session-state.md#capabilities), and MUST refuse the request for any
+  other session with `explainUnsupported`. A client that finds it absent MUST NOT ask.
+- A server SHOULD refuse with `INVALID_PARAMS` a call whose agent has not said its command yet,
+  since its `title` is then a placeholder.
+- A server MUST NOT send a command, nor a script's text, to another agent than the session's
+  unless the person configured that agent for it.
+- The model MUST have no tool to run and no server to call, since the text it reads can address
+  it, and the person's hooks MUST NOT run in its session. The server MUST give it no file from
+  outside the session's directory, a link that leads out of it included, and MUST name each script
+  it left out or cut in `couldNotTell`.
+- A request for a call that is `running` or `done` joins what is there and starts nothing. One
+  for a `failed` call asks again.
+- A server MUST turn `running` to `failed` when nothing will answer any more, a restart included.
+- An explanation stays through the call's later updates while its `title` is the same command, and
+  goes when the `title` changes. It is not sent on a
+  [permission request](./permissions.md#the-subjects-call): a client reads it off the call.
+- A client MUST show an explanation as a model's account, naming the `model` when it has one, and
+  MUST NOT show it as what ran, nor draw the choices of a request from it. It MUST read a `type`
+  it does not know as no explanation.
 
 ## A call as it moves
 

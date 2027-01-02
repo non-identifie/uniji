@@ -50,6 +50,7 @@ async fn serve_tunnelled(
     devices_file: &Path,
 ) -> Result<()> {
     use anyhow::Context as _;
+    use tokio_util::task::AbortOnDropHandle;
     use uniji_server::proxied::ProxiedListener;
 
     let dir = instance.opentunnel_dir();
@@ -69,7 +70,7 @@ async fn serve_tunnelled(
         Some((_, devices)) => devices.clone(),
         None => DeviceStore::open(devices_file)?,
     };
-    let keeping = AbortOnDrop(tokio::spawn(keeping.run()));
+    let keeping = AbortOnDropHandle::new(tokio::spawn(keeping.run()));
     tracing::info!(%target, "opentunnel.on is set; bringing the tunnel up");
     let served = tokio::try_join!(
         crate::serve_all(listeners, state.clone()),
@@ -91,16 +92,6 @@ async fn serve_tunnelled(
         "opentunnel.on is set, but this build has no OpenTunnel client; serving without it"
     );
     crate::serve_all(listeners, state).await
-}
-
-#[cfg(feature = "opentunnel")]
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-#[cfg(feature = "opentunnel")]
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
 }
 
 #[cfg(test)]

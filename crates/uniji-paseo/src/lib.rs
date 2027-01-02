@@ -40,6 +40,7 @@ mod pipe;
 mod recall;
 pub mod relay;
 mod serve;
+mod session_diff;
 #[cfg(test)]
 mod snapshot;
 #[cfg(feature = "testing")]

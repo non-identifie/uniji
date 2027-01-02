@@ -102,19 +102,24 @@ impl Hub {
         }
     }
 
-    /// For a new connection, which holds none of the old one's subscriptions: a terminal whose
-    /// call settled meanwhile is read once more, for the output the connection missed.
-    pub(super) async fn refollow_terminals(&self) {
-        let before: Vec<(String, Arc<Live>)> = locked(&self.terminals)
-            .drain()
-            .map(|(uri, followed)| (uri, followed.live))
-            .collect();
-        let sessions = self.open.sessions();
-        for live in &sessions {
+    /// The terminals followed now, each with the chat whose call names it.
+    pub(super) fn followed_terminals(&self) -> Vec<(String, Arc<Live>)> {
+        locked(&self.terminals)
+            .iter()
+            .map(|(uri, followed)| (uri.clone(), Arc::clone(&followed.live)))
+            .collect()
+    }
+
+    /// For a new connection, which holds none of the old one's subscriptions: a terminal in
+    /// `before` whose call settled meanwhile is read once more, for the output it missed.
+    pub(super) async fn refollow_terminals(&self, before: Vec<(String, Arc<Live>)>) {
+        locked(&self.terminals).clear();
+        let chats = self.open.all();
+        for live in &chats {
             self.follow_terminals(live).await;
         }
         for (uri, live) in before {
-            let held = sessions.iter().any(|session| Arc::ptr_eq(session, &live));
+            let held = chats.iter().any(|chat| Arc::ptr_eq(chat, &live));
             if held && !self.follows_terminal(&uri) {
                 self.follow(&live, uri, true);
             }

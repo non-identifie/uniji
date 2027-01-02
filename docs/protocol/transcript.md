@@ -233,6 +233,7 @@ Uniji's members of a message sit under `_meta["sh.uniji/message"]`, on a
 | --- | --- | --- | --- | --- |
 | `links` | array of file links | absent: none | an `agent_message` only | [File links](#file-links) |
 | `sessionLinks` | array of session mentions | absent: none | an `agent_message` only | [Session mentions](#session-mentions) |
+| `externalLinks` | array of external links | absent: none | a `user_message` or an `agent_message` only | [External links](#external-links) |
 | `progressUpdate` | boolean | absent: reasoning | an `agent_thought` only | [Progress updates](#progress-updates) |
 | `delivery` | `{name}` | absent: a person's prompt | a `user_message` only | [Deliveries](#deliveries) |
 
@@ -316,6 +317,46 @@ client detects none itself.
 - A mention carries no title. A client that draws one takes it from the session
   list, and SHOULD leave the text as written for a session it does not list.
 
+### External links
+
+```json
+{
+  "sessionUpdate": "agent_message",
+  "messageId": "msg_6",
+  "content": [{ "type": "text", "text": "Red: https://github.com/acme/app/actions/runs/42" }],
+  "_meta": { "sh.uniji/message": { "externalLinks": [
+    { "start": 5, "end": 48, "url": "https://github.com/acme/app/actions/runs/42",
+      "label": "app · run", "glyph": "github", "rule": "github-run" }
+  ] } }
+}
+```
+
+A `user_message` or an `agent_message` MAY carry
+`_meta["sh.uniji/message"].externalLinks`: the spans of its text that refer to another
+system, such as an issue or a CI run, each with a short form to draw in its place. A
+server that writes them follows [external-links.md](./external-links.md), and no
+capability announces it. A client detects none itself.
+
+| Member | Type | Meaning |
+| --- | --- | --- |
+| `start`, `end` | integer | As a [file link](#file-links)'s |
+| `url` | string | Where the reference leads, an `http` or `https` address |
+| `label` | string | The short form to draw |
+| `glyph` | string | The name of the mark to draw beside it |
+| `rule` | string | The name of the rule that matched |
+
+- Only a `user_message` and an `agent_message` carry them.
+- A client MUST read an item it cannot decode as absent and keep the others, and
+  MUST ignore an item whose range is empty, runs past the end of the text or
+  does not fall on character boundaries of it.
+- A client MUST make a reference tappable, or write it as a terminal hyperlink, only
+  when its `url` is an `http` or `https` address.
+- A client that has no mark named `glyph` draws the label alone, or beside a generic link
+  glyph. It MUST draw a mark that stands for a system only on a `url` whose host is that system's.
+- The span MAY be the destination of a Markdown link. The client then keeps the link's
+  own text, and draws the mark on it.
+- `label` is text, never Markdown.
+
 ### Progress updates
 
 ```json
@@ -354,12 +395,15 @@ reaches Uniji as a thought.
 ```
 
 An agent can run scheduled jobs whose output lands in a session as a prompt
-the agent then answers. Nobody typed it, and the marker says so.
+the agent then answers, and a server can send its agent a prompt for a hook. Nobody typed
+either, and the marker says so.
 
 - A `user_message` a scheduled job's output opened MUST carry
   `_meta["sh.uniji/message"].delivery`, on every read of the transcript, live and replayed. `name`
   is the job's name, and `content` holds the output alone, with no preamble
   added for the agent.
+- A `user_message` a hook had the server send MUST carry it too, with `hook: true` beside a
+  `name` saying what sent it, such as `Stop hook`. `hook` absent or `false` is a scheduled job.
 - A client MUST NOT draw it as the person's words, or offer to edit or rewind to it.
 - A value it cannot read means no delivery is known. It MUST NOT make the entry
   unreadable.
@@ -367,8 +411,8 @@ the agent then answers. Nobody typed it, and the marker says so.
 ### Prompts a hook sent
 
 A `user_message` a `Stop`, `SessionStart`, `PreToolUse` or `PostToolUse` hook sent as the session's next prompt carries `_meta["sh.uniji/hook"]`, an object naming the hook's
-`event`. A server reads it back to tell a turn a hook started from one a person did, across
-a restart. A client MAY ignore it.
+`event`, and a [delivery](#deliveries) with `hook: true`. A server reads the `event` back to tell a turn a hook started from one a person did, across
+a restart. A client MAY ignore that key, and draws the delivery.
 
 ### Messages from another session
 
@@ -441,6 +485,7 @@ Uniji adds what it means by them:
 | --- | --- | --- | --- |
 | `width` | integer | absent: not known | in pixels; an image only |
 | `height` | integer | absent: not known | in pixels; an image only |
+| `path` | string | absent: not known, or the bytes came from no file | an absolute path on the server's machine: where the bytes were copied from |
 
 **What becomes a link.** A server MUST turn media an agent produces into
 `resource_link` blocks, whatever shape its agent delivers it in, storing the

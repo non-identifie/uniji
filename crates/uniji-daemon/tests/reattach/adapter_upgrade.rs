@@ -110,10 +110,7 @@ fn a_prompt_queued_behind_a_running_turn_stays_on_the_upgraded_host() {
         let id = new_session(&state).await;
         let old = host_socket(&restart);
         prompt_unanswered(&state, &id).await;
-        until("the stub has the prompt", async || {
-            restart.kit.prompts.prompts().len() == 1
-        })
-        .await;
+        restart.stub_has_the_prompt().await;
 
         upgrade(&program);
         let queued = tokio::spawn({
@@ -175,10 +172,7 @@ fn a_turn_in_flight_finishes_on_the_upgraded_host_and_the_next_runs_on_a_fresh_o
         let busy = new_session(&state).await;
         let old = host_socket(&restart);
         prompt_unanswered(&state, &busy).await;
-        until("the stub has the prompt", async || {
-            restart.kit.prompts.prompts().len() == 1
-        })
-        .await;
+        restart.stub_has_the_prompt().await;
 
         upgrade(&program);
         let fresh = new_session(&state).await;
@@ -188,10 +182,7 @@ fn a_turn_in_flight_finishes_on_the_upgraded_host_and_the_next_runs_on_a_fresh_o
         assert!(old.exists(), "the turn keeps its host");
 
         restart.open_gate();
-        until("the turn ends", async || {
-            last_stop_reason(&state, &busy).await.is_some()
-        })
-        .await;
+        turn_over(&state, &busy).await;
         assert_eq!(
             last_stop_reason(&state, &busy).await.as_deref(),
             Some("end_turn")
@@ -239,10 +230,7 @@ fn a_restart_retires_a_host_whose_adapter_was_upgraded() {
         let idle = new_session(&state).await;
         let busy = new_session(&state).await;
         prompt_unanswered(&state, &busy).await;
-        until("the stub has the prompt", async || {
-            restart.kit.prompts.prompts().len() == 1
-        })
-        .await;
+        restart.stub_has_the_prompt().await;
         (idle, busy)
     });
     upgrade(&program);
@@ -256,10 +244,7 @@ fn a_restart_retires_a_host_whose_adapter_was_upgraded() {
         assert!(generation(&state, &fresh).await >= 2, "{fresh}");
 
         restart.open_gate();
-        until("the turn ends", async || {
-            last_stop_reason(&state, &busy).await.is_some()
-        })
-        .await;
+        turn_over(&state, &busy).await;
         until("the upgraded host stops", async || !socket.exists()).await;
         assert_eq!(status(&state, &busy).await, SessionState::Asleep);
     });

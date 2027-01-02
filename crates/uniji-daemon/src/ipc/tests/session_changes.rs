@@ -1,6 +1,7 @@
 //! The `session_changed` notices every client hears as sessions start, block, read and close.
 
 use super::*;
+use crate::testing::requests::{prompted, started};
 
 /// Drains whatever a broadcast receiver already holds, in arrival order.
 /// `broadcast::Receiver` has no `iter()` of its own, so this is what makes
@@ -138,15 +139,7 @@ async fn closing_a_session_tells_every_client_it_is_asleep() {
 }
 
 async fn finish_a_turn(state: &Arc<SharedState>, session_id: &str) -> Option<u64> {
-    handle_request(
-        ClientRequest::Prompt(PromptRequest::text(
-            session_id.to_string(),
-            "hello".to_string(),
-        )),
-        state,
-    )
-    .await
-    .expect("prompt is accepted");
+    prompted(state, session_id, "hello").await;
     wait_for_turn_to_finish(state, session_id).await;
     state.sessions.lock().await[session_id].unread_since
 }
@@ -229,9 +222,9 @@ async fn a_cancel_sent_before_an_ask_is_held_withdraws_it() {
     ));
     let dir = tempfile::tempdir().expect("a temp dir");
     let (state, mut events) = harness_at(dir.path().to_path_buf(), adapters);
-    let asking = mint_on(&state, "asking").await;
+    let asking = started(&state, Some("asking")).await;
     let held = state.stalls.ask.arm(&asking);
-    drive_prompt(&state, &asking, "write the file").await;
+    prompted(&state, &asking, "write the file").await;
     held.reached().await;
 
     cancel_session(CancelSessionNotification::new(asking.clone()), &state)
@@ -268,9 +261,9 @@ async fn a_cancel_sent_before_an_elicitation_is_held_withdraws_it() {
     ));
     let dir = tempfile::tempdir().expect("a temp dir");
     let (state, mut events) = harness_at(dir.path().to_path_buf(), adapters);
-    let asking = mint_on(&state, "eliciting").await;
+    let asking = started(&state, Some("eliciting")).await;
     let held = state.stalls.ask.arm(&asking);
-    drive_prompt(&state, &asking, "ask me").await;
+    prompted(&state, &asking, "ask me").await;
     held.reached().await;
 
     cancel_session(CancelSessionNotification::new(asking.clone()), &state)
@@ -389,29 +382,6 @@ async fn rebinding_a_closed_session_tells_every_client_it_is_no_longer_asleep() 
     );
 }
 
-/// Like [`mint`], but on a named adapter rather than the daemon's default —
-/// the permission transitions below need one that actually asks, and the
-/// default "stub" adapter never does.
-async fn mint_on(state: &Arc<SharedState>, adapter: &str) -> String {
-    let result = handle_request(
-        ClientRequest::NewSession(
-            NewSessionRequest {
-                cwd: None,
-                config_options: Vec::new(),
-                ..NewSessionRequest::default()
-            }
-            .with_adapter(adapter.to_string()),
-        ),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string()
-}
-
 /// Waits, under a bound, for a `session_changed` naming `session_id` whose
 /// `session.status` is `want`.
 ///
@@ -500,20 +470,6 @@ async fn wait_for_listed_failure(
     .unwrap_or_else(|_| panic!("no session_changed reported {session_id}'s turn as failed"));
 }
 
-/// Sends a prompt and waits for it to be accepted — the common first step
-/// of every prompt-driven transition below.
-async fn drive_prompt(state: &Arc<SharedState>, session_id: &str, text: &str) {
-    handle_request(
-        ClientRequest::Prompt(PromptRequest::text(
-            session_id.to_string(),
-            text.to_string(),
-        )),
-        state,
-    )
-    .await
-    .expect("prompt is accepted");
-}
-
 /// Mints a session on the "asking" adapter and prompts it, waiting for
 /// the permission it always raises. Returns the session id and the
 /// pending request's id.
@@ -521,8 +477,8 @@ async fn raise_permission(
     state: &Arc<SharedState>,
     events: &mut broadcast::Receiver<SequencedEvent>,
 ) -> (String, String) {
-    let asking = mint_on(state, "asking").await;
-    drive_prompt(state, &asking, "write the file").await;
+    let asking = started(state, Some("asking")).await;
+    prompted(state, &asking, "write the file").await;
     // Synchronizes on the raise's publish: by then `state.asks.permissions` holds the request.
     wait_for_listed_status(events, &asking, SessionState::RequiresAction).await;
     let permission_id = state
@@ -619,11 +575,11 @@ impl SessionListTransition {
                 wait_for_listed_status(events, session_id, SessionState::Lost).await;
             }
             Self::TurnAccepted => {
-                drive_prompt(state, session_id, "hello").await;
+                prompted(state, session_id, "hello").await;
                 wait_for_listed_status(events, session_id, SessionState::Running).await;
             }
             Self::TurnFinished => {
-                drive_prompt(state, session_id, "hello").await;
+                prompted(state, session_id, "hello").await;
                 // A row published before the prompt reads `Idle` too, so only
                 // one published after the turn's end is this site's.
                 tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -648,8 +604,8 @@ impl SessionListTransition {
             Self::TurnFailed => {
                 // Driven, not hand-set: an adapter that errors every `session/prompt`,
                 // as an expired credential or a provider 429 does.
-                let failing = mint_on(state, "erroring").await;
-                drive_prompt(state, &failing, "hello").await;
+                let failing = started(state, Some("erroring")).await;
+                prompted(state, &failing, "hello").await;
                 // `status_of` ignores `last_error`, so only waiting on the error proves the
                 // production site set it; see `wait_for_listed_failure`.
                 wait_for_listed_failure(events, &failing).await;

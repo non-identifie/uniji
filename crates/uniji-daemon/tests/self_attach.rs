@@ -4,20 +4,28 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::calls::{bound, start};
 use data_encoding::BASE64;
 use uniji_daemon::ipc::{handle_daemon_request, handle_request};
 use uniji_daemon::media::MAX_FETCH;
 use uniji_daemon::restore::restore;
+use uniji_daemon::session_file::record_entry;
 use uniji_daemon::state::{SharedState, TurnControl};
-use uniji_daemon::testing::{Gate, PromptLog, harness_rooted_at, prompt_stub_runner};
+use uniji_daemon::testing::{
+    Gate, PromptLog, agent_text, harness_attaching_from, prompt_stub_runner,
+};
 use uniji_protocol::daemon::{AttachSelfRequest, AttachSelfResponse, DaemonRequest};
 use uniji_protocol::entry::{EntryBody, TranscriptEntry, v2};
 use uniji_protocol::{
-    RpcError, error_code,
+    RpcError,
+    directory::ListDirectoryRequest,
+    error_code,
     file::FetchFileRequest,
-    prompt::{BlobResourceContents, PromptRequest, PromptRequestExt},
+    prompt::{BlobResourceContents, PromptRequest, PromptRequestExt, file_uri},
     request::ClientRequest,
-    session::{NewSessionRequest, NewSessionResponse},
+    session::{
+        NewSessionRequest, ReferenceKind, SessionReferencesRequest, SessionReferencesResponse,
+    },
 };
 
 const MP4: &[u8] = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom\x00\x00\x00\x08free";
@@ -39,10 +47,11 @@ impl Daemon {
         let gate = Gate::closed();
         let dir = tempfile::tempdir().expect("temp dir");
         let base = std::fs::canonicalize(dir.path()).expect("canonical");
-        for sub in ["root", "outside", "sessions"] {
+        for sub in ["root", "outside", "sessions", "temp"] {
             std::fs::create_dir(base.join(sub)).expect("a directory");
         }
-        let (state, _events) = harness_rooted_at(
+        let (state, _events) = harness_attaching_from(
+            &base.join("temp"),
             base.join("sessions"),
             vec![(
                 "stub".to_string(),
@@ -50,22 +59,15 @@ impl Daemon {
             )],
             &[base.join("root")],
         );
-        let created = handle_request(
-            ClientRequest::NewSession(NewSessionRequest {
+        let session_id = start(
+            &state,
+            NewSessionRequest {
                 cwd: Some(base.join("root")),
                 ..NewSessionRequest::default()
-            }),
-            &state,
+            },
         )
-        .await
-        .expect("the adapter starts");
-        let session_id = serde_json::from_value::<NewSessionResponse>(created)
-            .expect("decodes")
-            .session_id
-            .to_string();
-        let tokens = state.extensions.session_tokens();
-        let token = tokens.mint().expect("mints");
-        tokens.bind(&token, session_id.clone());
+        .await;
+        let token = bound(&state, &session_id);
         let daemon = Self {
             state,
             _dir: dir,
@@ -220,6 +222,33 @@ async fn an_attached_video_and_sound_are_linked_in_the_turn_with_their_types_and
 }
 
 #[tokio::test]
+async fn an_attached_file_also_named_in_a_message_is_one_reference() {
+    let daemon = Daemon::new().await;
+    let video = daemon.file("root/demo.mp4", MP4);
+    let link = daemon.attach("demo.mp4").await.expect("attached");
+    let transcript = Arc::clone(&daemon.state.sessions.lock().await[&daemon.session_id].transcript);
+    let text = agent_text(&format!("It is at `{}`.", video.display()));
+    let named = record_entry(&daemon.state, &daemon.session_id, &transcript, text).await;
+    daemon.end_turn().await;
+
+    let answer = handle_request(
+        ClientRequest::References(SessionReferencesRequest::new(&daemon.session_id)),
+        &daemon.state,
+    )
+    .await
+    .expect("answers");
+    let answer: SessionReferencesResponse = serde_json::from_value(answer).expect("decodes");
+    let [only] = &answer.references.expect("a list")[..] else {
+        panic!("one entry");
+    };
+    assert_eq!(only.kind, ReferenceKind::AttachedFile);
+    assert_eq!(only.label, "demo.mp4");
+    assert_eq!(only.uri, Some(link.uri));
+    assert_eq!(only.path, Some(video));
+    assert_eq!(only.entry_id, Some(named));
+}
+
+#[tokio::test]
 async fn a_missing_file_is_refused_as_missing() {
     let daemon = Daemon::new().await;
     let missing = daemon.base.join("root/gone.mp4");
@@ -236,6 +265,56 @@ async fn a_missing_file_is_refused_as_missing() {
         refused.message
     );
     assert!(refused.message.contains("gone.mp4"), "{}", refused.message);
+    assert_eq!(agent_links(&daemon.transcript().await), Vec::new());
+}
+
+#[tokio::test]
+async fn a_file_in_the_temporary_folder_is_attached_and_outlives_it() {
+    let daemon = Daemon::new().await;
+    let page = daemon.file("temp/report.html", b"<p>x");
+
+    let link = daemon
+        .attach(&page.to_string_lossy())
+        .await
+        .expect("attached");
+    std::fs::remove_file(&page).expect("removed");
+
+    assert_eq!(daemon.fetched(&link.uri).await, b"<p>x");
+}
+
+#[tokio::test]
+async fn the_temporary_folder_is_neither_listed_nor_read_by_path() {
+    let daemon = Daemon::new().await;
+    let page = daemon.file("temp/report.html", b"<p>x");
+
+    for request in [
+        ClientRequest::ListDirectory(ListDirectoryRequest::at(daemon.base.join("temp"))),
+        ClientRequest::FetchFile(FetchFileRequest {
+            agent: None,
+            uri: file_uri(&page),
+            session_id: Some(daemon.session_id.clone()),
+            preview: None,
+        }),
+    ] {
+        handle_request(request, &daemon.state)
+            .await
+            .expect_err("refused");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_in_the_temporary_folder_to_a_file_elsewhere_is_refused() {
+    let daemon = Daemon::new().await;
+    let outside = daemon.file("outside/secret.txt", b"secret");
+    let link = daemon.base.join("temp/innocent.txt");
+    std::os::unix::fs::symlink(&outside, &link).expect("a link");
+
+    daemon
+        .attach(&link.to_string_lossy())
+        .await
+        .expect_err("refused");
+
     assert_eq!(agent_links(&daemon.transcript().await), Vec::new());
 }
 

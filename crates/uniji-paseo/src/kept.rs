@@ -11,6 +11,7 @@ use uniji_protocol::entry::TurnIndex;
 use uniji_protocol::prompt::ResourceLink;
 use uniji_server::file_links::Linked;
 use uniji_server::sender::Sender;
+use uniji_server::sync::locked;
 
 use crate::fold::{Echo, Echoes};
 
@@ -238,11 +239,27 @@ impl Kept {
         self.uploads.insert(id, HeldUpload { session_id, file });
         while self.upload_order.len() > MAX_UPLOADS {
             if let Some(oldest) = self.upload_order.pop_front() {
-                self.uploads.remove(&oldest);
-                if let Some(dir) = self.dir.as_ref().filter(|_| safe(&oldest)) {
-                    remove(&upload_path(dir, &oldest));
-                }
+                self.forget_upload(&oldest);
             }
+        }
+    }
+
+    /// An upload whose record names no session stays.
+    pub(crate) fn forget_uploads(&mut self, session_id: &str) {
+        let order = std::mem::take(&mut self.upload_order);
+        let (gone, kept): (VecDeque<_>, VecDeque<_>) = order
+            .into_iter()
+            .partition(|id| self.upload_of(session_id, id).is_some());
+        self.upload_order = kept;
+        for id in gone {
+            self.forget_upload(&id);
+        }
+    }
+
+    fn forget_upload(&mut self, id: &str) {
+        self.uploads.remove(id);
+        if let Some(dir) = self.dir.as_ref().filter(|_| safe(id)) {
+            remove(&upload_path(dir, id));
         }
     }
 
@@ -301,9 +318,7 @@ impl Kept {
     }
 
     fn echoes_mut(&self) -> std::sync::MutexGuard<'_, HashMap<String, Echo>> {
-        self.echoes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        locked(&self.echoes)
     }
 
     fn trim_prompts(&mut self) {
@@ -639,6 +654,28 @@ mod tests {
         assert!(kept.upload_of("b", "u1").is_none());
         assert!(kept.upload_of("a", "u2").is_none());
         assert!(kept.upload("u2").is_some());
+    }
+
+    #[test]
+    fn a_forgotten_sessions_uploads_stay_gone_across_a_restart() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let unnamed = upload_path(dir.path(), "u3");
+        std::fs::create_dir_all(dir.path().join(UPLOADS)).expect("a directory");
+        std::fs::write(unnamed, r#"{"kept":1,"file":null}"#)
+            .expect("writes a record naming no session");
+        let mut kept = Kept::open(dir.path().into());
+        kept.keep_upload("a", "u1".into(), Value::Null);
+        kept.keep_upload("b", "u2".into(), Value::Null);
+
+        kept.forget_uploads("a");
+
+        assert!(!upload_path(dir.path(), "u1").exists());
+        for kept in [kept, Kept::open(dir.path().into())] {
+            assert!(kept.upload("u1").is_none());
+            assert!(kept.upload("u2").is_some());
+            assert!(kept.upload("u3").is_some());
+            assert_eq!(kept.upload_order, ["u3", "u2"]);
+        }
     }
 
     #[test]

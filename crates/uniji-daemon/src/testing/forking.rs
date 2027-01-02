@@ -1,5 +1,7 @@
 //! A stub agent that forks, and one that announces cursors and forks at them.
 
+use uniji_server::sync::locked;
+
 use super::*;
 
 /// The session a `session/fork` named, and its `_meta`.
@@ -24,12 +26,7 @@ impl CursorStub {
         if !self.announces || unannounced {
             return None;
         }
-        let anchor = self
-            .last
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(session_id)
-            .cloned()?;
+        let anchor = locked(&self.last).get(session_id).cloned()?;
         let n = self.next.fetch_add(1, Ordering::SeqCst) + 1;
         Some(SessionUpdate::CursorUpdate(
             CursorUpdate::new(format!("c-{n}"))
@@ -39,10 +36,7 @@ impl CursorStub {
     }
 
     fn reported(&self, session_id: &str, anchor: CursorAnchor) {
-        self.last
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(session_id.to_owned(), anchor);
+        locked(&self.last).insert(session_id.to_owned(), anchor);
     }
 }
 
@@ -83,6 +77,7 @@ pub struct ForkLog {
     pub(super) prompts: Arc<std::sync::Mutex<Vec<PromptTaken>>>,
     pub(super) setups: SetupLog,
     pub(super) system_prompts: SystemPromptLog,
+    pub(super) titles: TitleLog,
 }
 
 impl Default for ForkLog {
@@ -101,6 +96,7 @@ impl Default for ForkLog {
             modes: ModeStub::default(),
             models: None,
             prompts: Arc::default(),
+            titles: TitleLog::default(),
         }
     }
 }
@@ -121,22 +117,25 @@ impl ForkLog {
         }
     }
 
+    /// A log whose agent takes its sessions' titles through `titles`.
+    #[must_use]
+    pub fn with_titles(titles: TitleLog) -> Self {
+        Self {
+            titles,
+            ..Self::default()
+        }
+    }
+
     /// Each fork asked for: the source's ACP session id and the request's `_meta`.
     #[must_use]
     pub fn forks(&self) -> Vec<Forked> {
-        self.forks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.forks).clone()
     }
 
     /// The ACP sessions closed, in arrival order.
     #[must_use]
     pub fn closed(&self) -> Vec<String> {
-        self.closed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.closed).clone()
     }
 
     /// A log whose agent answers each prompt with `reply`.
@@ -231,20 +230,13 @@ impl ForkLog {
     /// Each `session/set_mode` answered: the ACP session and the mode.
     #[must_use]
     pub fn modes_set(&self) -> Vec<(String, String)> {
-        self.modes
-            .set
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.modes.set).clone()
     }
 
     /// Every prompt taken, oldest first.
     #[must_use]
     pub fn prompts(&self) -> Vec<PromptTaken> {
-        self.prompts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.prompts).clone()
     }
 
     fn record_prompt(&self, request: &PromptRequest) {
@@ -252,20 +244,13 @@ impl ForkLog {
             ContentBlock::Text(text) => Some(text.text.clone()),
             _ => None,
         });
-        self.prompts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((request.session_id.to_string(), texts.collect()));
+        locked(&self.prompts).push((request.session_id.to_string(), texts.collect()));
     }
 
     /// Each `session/fork` asked for at a cursor: the ACP session and the cursor.
     #[must_use]
     pub fn forked_at(&self) -> Vec<(String, String)> {
-        self.cursors
-            .forked_at
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        locked(&self.cursors.forked_at).clone()
     }
 
     /// Lets a `hold until released` turn end once it has been cancelled.
@@ -280,25 +265,15 @@ impl ForkLog {
     }
 
     fn record_close(&self, session_id: String) {
-        self.closed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(session_id);
+        locked(&self.closed).push(session_id);
     }
 
     fn record(&self, request: &ForkSessionRequest) {
         let session_id = request.session_id.to_string();
         if let Some(cursor) = &request.cursor_id {
-            self.cursors
-                .forked_at
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push((session_id.clone(), cursor.to_string()));
+            locked(&self.cursors.forked_at).push((session_id.clone(), cursor.to_string()));
         }
-        self.forks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((session_id, request.meta.clone()));
+        locked(&self.forks).push((session_id, request.meta.clone()));
     }
 }
 
@@ -378,16 +353,17 @@ pub(crate) fn forking_stub_agent(
                     responder.respond_with_result(log.answer_set(&request))
                 })
                 .await
+                .if_request(async |request: SetSessionTitleRequest, responder| {
+                    responder.respond_with_result(log.titles.take(&request, &connection))
+                })
+                .await
                 .if_request(async |request: SetSessionModeRequest, responder| {
                     if log.modes.refuses {
                         return responder.respond_with_result(Err(
                             agent_client_protocol::Error::internal_error(),
                         ));
                     }
-                    log.modes
-                        .set
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
+                    locked(&log.modes.set)
                         .push((request.session_id.to_string(), request.mode_id.to_string()));
                     responder.respond(SetSessionModeResponse::new())
                 })

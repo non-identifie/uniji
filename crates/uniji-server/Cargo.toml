@@ -21,6 +21,7 @@ uniji-protocol = { workspace = true }
 agent-client-protocol = { workspace = true, features = ["unstable_session_cursors"] }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-tungstenite = { workspace = true }
+tokio-util = { workspace = true, features = ["io"] }
 futures = { workspace = true }
 semver = { workspace = true }
 shell-words = { workspace = true }
@@ -28,6 +29,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 percent-encoding = { workspace = true }
 pulldown-cmark = { workspace = true }
+regex = { workspace = true }
 sha2 = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }

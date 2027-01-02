@@ -138,7 +138,7 @@ export const BACKENDS: Record<Backend, Spec> = {
     features: ["testing"],
     surface: [],
     exclude: [],
-    extra: [],
+    extra: ["cancel"],
     wire: orcaWire,
     notes: orcaNotes,
   },

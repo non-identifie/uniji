@@ -308,7 +308,7 @@ mod tests {
 
     use super::*;
     use crate::permission::{cancelled, selected};
-    use crate::transcript::{Origin, Sink, Transcript};
+    use crate::transcript::{Sink, Transcript};
 
     type Permissions = Asks<PermissionRequestedNotification, v2::RequestPermissionOutcome>;
     type Forms = Asks<(u8, ElicitationRequestedNotification), CreateElicitationResponse>;
@@ -435,12 +435,7 @@ mod tests {
     async fn a_raised_request_is_held_once_it_is_heard_of() {
         let transcript = Mutex::new(Transcript::<()>::default());
         let (events, mut heard) = broadcast::channel(8);
-        let sink = Sink {
-            session_id: "s1",
-            transcript: &transcript,
-            events: &events,
-            origin: Origin::default(),
-        };
+        let sink = Sink::now("s1", &transcript, &events);
         let asks = Permissions::default();
         let mut turn = TurnState::default();
         let asked = permission("s1", "p1");

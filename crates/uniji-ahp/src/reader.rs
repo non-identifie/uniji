@@ -11,6 +11,7 @@ use ahp_types::commands::{
 };
 use uniji_protocol::envelope::RpcError;
 use uniji_server::file_links::{self, FileLookup, Found, sniff};
+use uniji_server::sync::locked;
 
 use crate::{connect, list};
 
@@ -49,10 +50,7 @@ impl Reader {
     }
 
     fn client(&self) -> Client {
-        self.client
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        locked(&self.client).clone()
     }
 
     /// Where `path` leads on the host, symbolic links followed, and what is there; none when

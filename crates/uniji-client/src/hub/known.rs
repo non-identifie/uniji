@@ -102,15 +102,10 @@ impl KnownRows {
                         .is_some_and(|held| same_path(held, cwd))
                 })
             })
-            .filter(|row| {
-                let is_archived = state_of(row)
-                    .and_then(|meta| meta.get("archivedAt"))
-                    .is_some_and(|at| !at.is_null());
-                match archived {
-                    "only" => is_archived,
-                    "include" => true,
-                    _ => !is_archived,
-                }
+            .filter(|row| match archived {
+                "only" => is_archived(row),
+                "include" => true,
+                _ => !is_archived(row),
             })
             .cloned()
             .collect()
@@ -147,6 +142,12 @@ fn partial_backends(answer: &Value) -> Option<Vec<String>> {
 
 fn id(row: &Value) -> Option<&str> {
     row.get("sessionId").and_then(Value::as_str)
+}
+
+pub(super) fn is_archived(row: &Value) -> bool {
+    state_of(row)
+        .and_then(|meta| meta.get("archivedAt"))
+        .is_some_and(|at| !at.is_null())
 }
 
 fn state_of(row: &Value) -> Option<&Value> {

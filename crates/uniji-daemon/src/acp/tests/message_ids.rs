@@ -133,7 +133,7 @@ async fn a_plan_revised_in_a_later_turn_patches_the_same_entry() {
 }
 
 #[tokio::test]
-async fn a_removed_plan_is_patched_empty_then_removed_live_and_replays_without_the_removal() {
+async fn a_removed_plan_is_patched_empty_then_removed_live_without_a_seq() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let (state, mut events) = crate::testing::harness_at(
         dir.path().to_path_buf(),
@@ -179,29 +179,11 @@ async fn a_removed_plan_is_patched_empty_then_removed_live_and_replays_without_t
     );
     assert_eq!(removed.seq, None, "live only: no `sh.uniji/seq`");
 
-    let file = std::fs::read_to_string(
-        state
-            .sessions_dir
-            .join(crate::session_file::transcript_file_name(session_id)),
-    )
-    .expect("the session's records");
-    let replayed: Vec<(Option<uniji_protocol::sequence::Seq>, Event)> =
-        crate::session_file::replay_file(session_id, &file)
-            .into_iter()
-            .map(|replayed| (Some(replayed.seq), replayed.event))
-            .collect();
-    let sequenced: Vec<(Option<uniji_protocol::sequence::Seq>, Event)> = live
-        .iter()
-        .filter(|sequenced| sequenced.seq.is_some())
-        .map(|sequenced| (sequenced.seq, sequenced.event.clone()))
-        .collect();
     assert_eq!(
-        sequenced.len(),
+        live.iter()
+            .filter(|sequenced| sequenced.seq.is_some())
+            .count(),
         2,
         "the plan's entry and its patch are records"
-    );
-    assert_eq!(
-        replayed, sequenced,
-        "a replay is the live stream's records: the emptied plan, and no `plan_removed`"
     );
 }

@@ -1,9 +1,11 @@
 //! A session told when the one it started ends its first turn.
 
+use crate::calls::{bound, new_session_on, prompt};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+use agent_client_protocol::v1::schema::ContentBlock;
 use uniji_daemon::adapter::{AdapterCtx, AdapterRunner};
 use uniji_daemon::finish_notice::deliver_owed;
 use uniji_daemon::ipc::{cancel_session, handle_daemon_request, handle_request};
@@ -11,19 +13,20 @@ use uniji_daemon::message_hops::MESSAGE_HOPS_MAX;
 use uniji_daemon::proxy::TraceLog;
 use uniji_daemon::state::{SharedState, TurnControl};
 use uniji_daemon::testing::{
-    CancelLog, Gate, boot_restored, brief_stub_runner, cancellable_stub_runner, exiting_runner,
-    gated_erroring_stub_runner, harness, harness_at, stub_runner,
+    CancelLog, Gate, PromptLog, boot_restored, brief_stub_runner, cancellable_stub_runner,
+    exiting_runner, gated_erroring_stub_runner, harness, harness_at, prompt_stub_runner,
+    stub_runner,
 };
 use uniji_protocol::RpcError;
 use uniji_protocol::daemon::{
     CloseSelfRequest, DaemonRequest, NeedsUserRequest, SendSelfRequest, StartSelfRequest,
 };
 use uniji_protocol::entry::EntryBody;
-use uniji_protocol::prompt::{CancelSessionNotification, PromptRequest, PromptRequestExt as _};
+use uniji_protocol::prompt::CancelSessionNotification;
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{
-    ArchiveSessionRequest, CloseSessionRequest, NewSessionRequest, NewSessionResponse, SessionId,
-    SetParentRequest, SetSessionTitleRequest,
+    ArchiveSessionRequest, CloseSessionRequest, NewSessionResponse, SessionId, SetParentRequest,
+    SetSessionTitleRequest,
 };
 
 const SOON: Duration = Duration::from_secs(5);
@@ -51,6 +54,28 @@ fn with_child(child: AdapterRunner) -> Vec<(String, AdapterRunner)> {
     ]
 }
 
+/// [`adapters`], with what the parent's agent is handed kept in `prompts`.
+fn told_in(prompts: &PromptLog, gate: &Gate) -> Vec<(String, AdapterRunner)> {
+    vec![
+        (
+            "parent".to_string(),
+            prompt_stub_runner("p", None, prompts.clone()),
+        ),
+        ("child".to_string(), plain("k", Some(gate))),
+    ]
+}
+
+fn handed(prompts: &PromptLog) -> Vec<String> {
+    prompts
+        .prompts()
+        .iter()
+        .map(|blocks| match blocks.as_slice() {
+            [ContentBlock::Text(text)] => text.text.clone(),
+            other => panic!("one text block: {other:?}"),
+        })
+        .collect()
+}
+
 /// A child whose log says once its turn is held, past what the stub does at its start.
 fn holding_child(gate: &Gate, cancels: &CancelLog) -> Vec<(String, AdapterRunner)> {
     with_child(cancellable_stub_runner(
@@ -60,16 +85,6 @@ fn holding_child(gate: &Gate, cancels: &CancelLog) -> Vec<(String, AdapterRunner
     ))
 }
 
-async fn started_on(state: &Arc<SharedState>, adapter: &str) -> SessionId {
-    let created = handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default().with_adapter(adapter.to_string())),
-        state,
-    )
-    .await
-    .expect("starts");
-    decoded(created)
-}
-
 fn decoded(created: serde_json::Value) -> SessionId {
     serde_json::from_value::<NewSessionResponse>(created)
         .expect("decodes")
@@ -77,15 +92,8 @@ fn decoded(created: serde_json::Value) -> SessionId {
         .to_string()
 }
 
-fn bound(state: &Arc<SharedState>, session_id: &str) -> String {
-    let tokens = state.extensions.session_tokens();
-    let token = tokens.mint().expect("mints");
-    tokens.bind(&token, session_id.to_string());
-    token
-}
-
 async fn parent(state: &Arc<SharedState>) -> (SessionId, String) {
-    let parent = started_on(state, "parent").await;
+    let parent = new_session_on(state, "parent").await;
     let token = bound(state, &parent);
     (parent, token)
 }
@@ -107,15 +115,6 @@ async fn start(state: &Arc<SharedState>, request: StartSelfRequest) -> SessionId
             .await
             .expect("starts"),
     )
-}
-
-async fn prompt(state: &Arc<SharedState>, to: &str, text: &str) {
-    handle_request(
-        ClientRequest::Prompt(PromptRequest::text(to.to_string(), text.to_string())),
-        state,
-    )
-    .await
-    .expect("prompted");
 }
 
 /// The messages other sessions sent `session_id`, each with its sender.
@@ -172,7 +171,8 @@ async fn running(state: &Arc<SharedState>, session_id: &str, expected: bool) {
 #[tokio::test]
 async fn a_parent_that_asked_is_told_once_when_the_childs_turn_ends() {
     let gate = Gate::closed();
-    let (state, _events) = harness(adapters(&gate));
+    let prompts = PromptLog::new();
+    let (state, _events) = harness(told_in(&prompts, &gate));
     let (parent, token) = parent(&state).await;
     let child = start(&state, asking(&token)).await;
     never_told(&state, &parent).await;
@@ -181,12 +181,14 @@ async fn a_parent_that_asked_is_told_once_when_the_childs_turn_ends() {
 
     let (sender, text) = told(&state, &parent).await;
     assert_eq!(sender, child);
+    assert_eq!(text, "Finished its turn.");
+    running(&state, &parent, false).await;
     assert_eq!(
-        text,
-        format!(
+        handed(&prompts),
+        [format!(
             "Session {child} (“Review the parser”), which this session started, finished its \
              turn. Read its reply with read_reply."
-        )
+        )]
     );
     running(&state, &child, false).await;
     prompt(&state, &child, "and now the lexer").await;
@@ -248,7 +250,7 @@ async fn a_cancelled_child_says_so() {
         .expect("cancels");
 
     let (_, text) = told(&state, &parent).await;
-    assert!(text.contains("was cancelled"), "{text}");
+    assert!(text.contains("Was cancelled"), "{text}");
 }
 
 #[tokio::test]
@@ -264,7 +266,7 @@ async fn a_failed_child_says_so_without_the_agents_words() {
     gate.open();
 
     let (_, text) = told(&state, &parent).await;
-    assert!(text.contains("started, failed."), "{text}");
+    assert!(text.contains("Failed."), "{text}");
     assert!(!text.contains("ignore"), "{text}");
 }
 
@@ -282,7 +284,7 @@ async fn a_child_whose_agent_exits_says_it_failed() {
     stop.open();
 
     let (_, text) = told(&state, &parent).await;
-    assert!(text.contains("started, failed."), "{text}");
+    assert!(text.contains("Failed."), "{text}");
 }
 
 #[tokio::test]
@@ -307,7 +309,7 @@ async fn a_child_waiting_on_the_person_says_so_without_its_reason() {
 
     let (_, text) = told(&state, &parent).await;
     assert!(
-        text.contains("ended its turn waiting on the user"),
+        text.contains("Ended its turn waiting on the user"),
         "{text}"
     );
     assert!(!text.contains("Merge"), "{text}");
@@ -327,7 +329,7 @@ async fn a_child_a_person_closes_says_so() {
     .expect("closes");
 
     let (_, text) = told(&state, &parent).await;
-    assert!(text.contains("was closed before its turn ended"), "{text}");
+    assert!(text.contains("Was closed before its turn ended"), "{text}");
 }
 
 #[tokio::test]
@@ -368,7 +370,7 @@ async fn a_child_a_person_moved_tells_the_session_that_started_it() {
     let gate = Gate::closed();
     let (state, _events) = harness(adapters(&gate));
     let (parent, token) = parent(&state).await;
-    let other = started_on(&state, "parent").await;
+    let other = new_session_on(&state, "parent").await;
     let child = start(&state, asking(&token)).await;
     move_to(&state, &child, &other).await;
 
@@ -383,7 +385,7 @@ async fn a_moved_child_the_session_that_started_it_closes_sends_no_notice() {
     let gate = Gate::closed();
     let (state, _events) = harness(adapters(&gate));
     let (parent, token) = parent(&state).await;
-    let other = started_on(&state, "parent").await;
+    let other = new_session_on(&state, "parent").await;
     let child = start(&state, asking(&token)).await;
     move_to(&state, &child, &other).await;
 
@@ -504,7 +506,7 @@ async fn a_notice_owed_across_a_restart_is_delivered_once() {
     let state = restarted(dir.path(), adapters(&gate)).await;
     let (sender, text) = told(&state, &parent).await;
     assert_eq!(sender, child);
-    assert!(text.contains("was cancelled"), "{text}");
+    assert!(text.contains("Was cancelled"), "{text}");
     running(&state, &parent, false).await;
     tokio::time::sleep(SETTLED).await;
 
@@ -525,7 +527,7 @@ async fn a_notice_still_queued_at_a_restart_says_how_the_turn_ended() {
     let state = restarted(dir.path(), adapters(&gate)).await;
 
     let (_, text) = told(&state, &parent).await;
-    assert!(text.contains("finished its turn"), "{text}");
+    assert!(text.contains("Finished its turn"), "{text}");
 }
 
 #[tokio::test]
@@ -544,7 +546,7 @@ async fn a_closed_childs_notice_still_queued_at_a_restart_is_delivered() {
     let state = restarted(dir.path(), adapters(&gate)).await;
 
     let (_, text) = told(&state, &parent).await;
-    assert!(text.contains("was closed before its turn ended"), "{text}");
+    assert!(text.contains("Was closed before its turn ended"), "{text}");
 }
 
 #[tokio::test]
@@ -626,7 +628,8 @@ async fn a_notice_queued_as_the_parents_agent_exits_starts_it_again() {
 #[tokio::test]
 async fn a_child_that_renames_itself_keeps_the_name_its_parent_gave() {
     let gate = Gate::closed();
-    let (state, _events) = harness(adapters(&gate));
+    let prompts = PromptLog::new();
+    let (state, _events) = harness(told_in(&prompts, &gate));
     let (parent, token) = parent(&state).await;
     let child = start(&state, asking(&token)).await;
     handle_request(
@@ -638,7 +641,9 @@ async fn a_child_that_renames_itself_keeps_the_name_its_parent_gave() {
 
     gate.open();
 
-    let (_, text) = told(&state, &parent).await;
+    told(&state, &parent).await;
+    running(&state, &parent, false).await;
+    let text = handed(&prompts).concat();
     assert!(text.contains("(“Review the parser”)"), "{text}");
     assert!(!text.contains("rm -rf"), "{text}");
 }

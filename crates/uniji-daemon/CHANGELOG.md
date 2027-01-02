@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- `shim::Agent::uninstall` deletes a file it leaves with nothing in it, and takes out Codex's trust
+  in the hook. `shim::Written::left` says why an entry is still there (**breaking**: a literal names
+  it).
+- `session_file::replay_file` and `session_file::Replayed` are gone: a resume sends the entries a
+  restore built (**breaking**).
+- `transport::Landed` is gone: `transport::landed` wraps a stream to count what is read from it
+  (**breaking**).
+- `DaemonCommand::OpenSession` carries an `OpenAsk` and replaces `NewSession` and `ForkSession`,
+  which are gone. `ResumeSession` and `RebindRewound` carry a `ResumeTarget` and a `RewoundTarget`
+  in place of their fields (**breaking**).
+- `_sh.uniji/session/explain` has a model without tools explain a session's shell command, on a
+  hidden session deleted once it answers. `[explain]` names its agent and its model.
 - `_sh.uniji/self/configure` changes the options of any session for a session's tools. A mode that
   asks less than the caller's waits on the caller's permission card, and nothing changes before it
   is allowed. A relayed server's refusal keeps its `reason` and `confirm`.
@@ -37,6 +49,8 @@
   place, and gives way to any title set meanwhile; one a person asked for gives way only to a
   person's.
 - `_sh.uniji/self/set_title` takes no `title` too, and then generates one.
+- A person's title and a generated one are sent to an agent advertising `sessionCapabilities.title`,
+  when set or on the session's next bind. `SessionEntry::title_handle` sends them.
 - A `session/set_title` whose title cannot be written to the session file is refused, and
   changes nothing.
 - A hook runs with `UNIJI_HOOK`, a token marking what it sends the daemon as a hook's.

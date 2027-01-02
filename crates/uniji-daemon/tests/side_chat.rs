@@ -1,27 +1,25 @@
 //! A side chat a person asks for: `session/fork` with `sideChat`, whose transcript starts empty
 //! over an agent holding the source's history.
 
+use crate::calls::{listed, new_session_on, prompt, row, settled, start, transcript};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use uniji_daemon::ipc::handle_request;
-use uniji_daemon::state::{SharedState, TurnControl};
+use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{
     ForkLog, boot_restored, cut_reader_packages, forking_stub_runner, said,
 };
+use uniji_protocol::entry::EntryBody;
 use uniji_protocol::entry::v2;
-use uniji_protocol::entry::{EntryBody, TranscriptEntry};
 use uniji_protocol::event::Event;
 use uniji_protocol::permission::RespondPermissionRequest;
-use uniji_protocol::prompt::{
-    CancelSessionNotification, ContentBlock, PromptRequest, PromptRequestExt,
-};
+use uniji_protocol::prompt::{CancelSessionNotification, ContentBlock};
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{
-    ForkSessionRequest, ForkSessionResponse, ListSessionsRequest, ListSessionsResponse,
-    NewSessionRequest, NewSessionResponse, OpenSessionRequest, OpenSessionResponse, RewindMode,
-    RewindRequest, SessionId, SessionInfo, SessionOrigin, SideChatRequest,
+    ForkSessionRequest, ForkSessionResponse, NewSessionRequest, RewindMode, RewindRequest,
+    SessionId, SessionOrigin, SideChatRequest,
 };
 use uniji_protocol::session_options::{
     InitialSessionConfigOption, SessionConfigKind, SessionConfigOptionValue,
@@ -51,66 +49,9 @@ async fn asked(state: &Arc<SharedState>, request: ClientRequest) -> serde_json::
     handle_request(request, state).await.expect("served")
 }
 
-async fn new_session(state: &Arc<SharedState>) -> SessionId {
-    let request = NewSessionRequest::default().with_adapter("agent".to_string());
-    let made = asked(state, ClientRequest::NewSession(request)).await;
-    serde_json::from_value::<NewSessionResponse>(made)
-        .expect("decodes")
-        .session_id
-        .to_string()
-}
-
-async fn transcript(state: &Arc<SharedState>, session_id: &str) -> Vec<TranscriptEntry> {
-    let request = OpenSessionRequest {
-        session_id: session_id.to_string(),
-        limit: None,
-    };
-    let opened = asked(state, ClientRequest::OpenSession(request)).await;
-    serde_json::from_value::<OpenSessionResponse>(opened)
-        .expect("decodes")
-        .transcript
-}
-
-async fn listed(state: &Arc<SharedState>) -> Vec<SessionInfo> {
-    let request = ClientRequest::ListSessions(ListSessionsRequest::default());
-    serde_json::from_value::<ListSessionsResponse>(asked(state, request).await)
-        .expect("decodes")
-        .sessions
-}
-
-async fn row(state: &Arc<SharedState>, session_id: &str) -> SessionInfo {
-    listed(state)
-        .await
-        .into_iter()
-        .find(|session| session.id == session_id)
-        .expect("listed")
-}
-
-async fn settled(state: &Arc<SharedState>, session_id: &str) {
-    tokio::time::timeout(SOON, async {
-        while state
-            .sessions
-            .lock()
-            .await
-            .get(session_id)
-            .and_then(|entry| entry.turn.as_ref())
-            .is_some_and(TurnControl::is_running)
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the turn ends");
-}
-
-async fn prompt(state: &Arc<SharedState>, session_id: &str, text: &str) {
-    let request = PromptRequest::text(session_id.to_string(), text.to_string());
-    asked(state, ClientRequest::Prompt(request)).await;
-}
-
 /// A session whose agent answered each of `texts` with `am-1`, `am-2` and so on.
 async fn source_with(state: &Arc<SharedState>, texts: &[&str]) -> SessionId {
-    let source = new_session(state).await;
+    let source = new_session_on(state, "agent").await;
     for text in texts {
         prompt(state, &source, text).await;
         settled(state, &source).await;
@@ -284,11 +225,7 @@ async fn a_side_chat_of_a_first_turn_still_running_is_a_new_session_like_its_par
         ..NewSessionRequest::default()
     }
     .with_adapter("agent".to_string());
-    let made = asked(&state, ClientRequest::NewSession(request)).await;
-    let source = serde_json::from_value::<NewSessionResponse>(made)
-        .expect("decodes")
-        .session_id
-        .to_string();
+    let source = start(&state, request).await;
     let large = SetSessionConfigOptionRequest::new(
         source.clone(),
         "model",
@@ -428,7 +365,7 @@ async fn a_side_chat_rewound_after_a_restart_is_told_the_running_turn_again() {
 async fn a_side_chat_of_an_empty_session_is_a_new_session_of_that_origin() {
     let log = ForkLog::new();
     let state = daemon(&log);
-    let source = new_session(&state).await;
+    let source = new_session_on(&state, "agent").await;
 
     let made = side_chat(&state, &source, SideChatRequest::default(), "why?").await;
 

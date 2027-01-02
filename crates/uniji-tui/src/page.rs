@@ -7,6 +7,7 @@ use uniji_protocol::entry::EntryId;
 
 use crate::markdown::{self, Block};
 use crate::marks::Marks;
+use crate::references::{self, Reference};
 use crate::rows::{Body, DiffLine, Kind, Marked, Name, Row, Slot};
 use crate::text::{Fill, Ink, Run, cells, fit, fit_middle, fit_runs, runs_cells, wrap};
 use crate::theme::Role;
@@ -36,11 +37,11 @@ pub(crate) struct Laid {
     pub(crate) line: usize,
     /// Whether its row is a block the transcript's cursor rests on.
     pub(crate) block: bool,
-    pub(crate) link: Option<Link>,
+    pub(crate) links: Vec<Link>,
 }
 
-/// Cells of a line that open a file: where they start, how many, and the
-/// `file://` address they open.
+/// Cells of a line that open a file or a reference: where they start, how many,
+/// and the `file://` or web address they open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Link {
     pub(crate) at: usize,
@@ -48,6 +49,12 @@ pub(crate) struct Link {
     /// What those cells draw.
     pub(crate) text: String,
     pub(crate) target: String,
+}
+
+impl Link {
+    pub(crate) fn is_to_a_file(&self) -> bool {
+        self.target.starts_with("file://")
+    }
 }
 
 /// A row the transcript's cursor rests on, by what it was laid from.
@@ -154,24 +161,33 @@ pub(crate) fn column(pane: usize) -> usize {
     }
 }
 
-pub(crate) fn lay(rows: &[Row], pane: usize, marks: Marks) -> Vec<Laid> {
+/// Without `hyperlinks`, each reference's label is followed by its address.
+pub(crate) fn lay(rows: &[Row], pane: usize, marks: Marks, hyperlinks: bool) -> Vec<Laid> {
     let widths = Widths {
         pane,
         column: column(pane),
         marks,
+        hyperlinks,
     };
     let mut laid = Vec::new();
     for row in rows {
         let lines = widths.row(&row.kind);
-        let link = link_of(&row.kind, &lines, marks);
+        let mut file = link_of(&row.kind, &lines, marks);
+        let references = references_of(&row.kind);
         let block = is_block(row);
-        laid.extend(lines.into_iter().enumerate().map(|(line, runs)| Laid {
-            runs,
-            entry: row.entry,
-            slot: row.slot,
-            line,
-            block,
-            link: link.clone().filter(|_| line == 0),
+        laid.extend(lines.into_iter().enumerate().map(|(line, runs)| {
+            Laid {
+                links: file
+                    .take()
+                    .into_iter()
+                    .chain(links_in(&runs, references))
+                    .collect(),
+                runs,
+                entry: row.entry,
+                slot: row.slot,
+                line,
+                block,
+            }
         }));
     }
     laid
@@ -183,6 +199,7 @@ pub(crate) fn prose(blocks: &[Block], pane: usize, lead: usize) -> Vec<Vec<Run>>
         pane,
         column: column(pane),
         marks: Marks::Plain,
+        hyperlinks: false,
     };
     widths.blocks(blocks, lead)
 }
@@ -193,6 +210,7 @@ pub(crate) fn clips(blocks: &[Block], pane: usize) -> bool {
         pane,
         column: column(pane),
         marks: Marks::Plain,
+        hyperlinks: false,
     };
     let long_code = blocks.iter().any(|block| match block {
         Block::Code(code) => code.iter().any(|line| cells(line) > widths.wide()),
@@ -223,6 +241,32 @@ fn link_of(kind: &Kind, lines: &Lines, marks: Marks) -> Option<Link> {
     })
 }
 
+fn references_of(kind: &Kind) -> &[Reference] {
+    match kind {
+        Kind::Prompt { references, .. } | Kind::Prose { references, .. } => references,
+        _ => &[],
+    }
+}
+
+/// Where the line's runs open one of `references`.
+fn links_in(runs: &[Run], references: &[Reference]) -> Vec<Link> {
+    let mut at = 0;
+    let mut links = Vec::new();
+    for run in runs {
+        let wide = cells(&run.text);
+        if let Some(reference) = run.ink.link.and_then(|link| references.get(link)) {
+            links.push(Link {
+                at,
+                cells: wide,
+                text: run.text.clone(),
+                target: reference.target.clone(),
+            });
+        }
+        at += wide;
+    }
+    links
+}
+
 /// A marked row's mark, and its source where it has one.
 fn head(row: &Marked, marks: Marks) -> Vec<Run> {
     let mut head = vec![
@@ -240,6 +284,7 @@ struct Widths {
     pane: usize,
     column: usize,
     marks: Marks,
+    hyperlinks: bool,
 }
 
 type Lines = Vec<Vec<Run>>;
@@ -270,7 +315,11 @@ impl Widths {
 
     fn row(self, kind: &Kind) -> Lines {
         match kind {
-            Kind::Prompt { text, from } => self.prompt(text, from.as_deref()),
+            Kind::Prompt {
+                text,
+                from,
+                references,
+            } => self.prompt(text, from.as_deref(), references),
             Kind::Fold {
                 open,
                 label,
@@ -284,7 +333,14 @@ impl Widths {
                 }
                 vec![line]
             }
-            Kind::Prose { text, ink } => self.blocks(&markdown::blocks(text, *ink), 1),
+            Kind::Prose {
+                text,
+                ink,
+                references,
+            } => {
+                let blocks = markdown::referring(text, *ink, references, self.hyperlinks);
+                self.blocks(&blocks, 1)
+            }
             Kind::Marked(row) => self.marked(row),
             Kind::Recap(marks) => vec![recap(marks, self.marks)],
             Kind::Divider(words) => vec![self.ruled(Some(words), Role::Faint)],
@@ -335,7 +391,7 @@ impl Widths {
         }
     }
 
-    fn prompt(self, text: &str, from: Option<&str>) -> Lines {
+    fn prompt(self, text: &str, from: Option<&str>, references: &[Reference]) -> Lines {
         let mut lines = Vec::new();
         if let Some(from) = from {
             let room = self.prose().saturating_sub(5);
@@ -343,7 +399,7 @@ impl Widths {
         }
         let ink = Ink::PROSE.on(Fill::Prompt);
         let said = wrap(
-            &[Run::new(text.trim_end(), ink)],
+            &references::verbatim(text.trim_end(), ink, references, self.hyperlinks),
             self.column.saturating_sub(4).max(1),
         );
         let widest = said.iter().map(|line| runs_cells(line)).max().unwrap_or(0);
@@ -714,6 +770,7 @@ mod tests {
             pane,
             column: column(pane),
             marks: Marks::Plain,
+            hyperlinks: false,
         };
         text(&widths.row(kind))
     }
@@ -727,7 +784,7 @@ mod tests {
                 slot,
                 line,
                 block: true,
-                link: None,
+                links: Vec::new(),
             })
         };
         let page: Vec<Laid> = row(1, Slot::Own, 1)
@@ -865,6 +922,7 @@ mod tests {
             pane: 30,
             column: 30,
             marks: Marks::Plain,
+            hyperlinks: false,
         };
         assert_eq!(
             text(&widths.table(&head, &rows)),

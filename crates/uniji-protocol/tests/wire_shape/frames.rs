@@ -135,6 +135,8 @@ fn capabilities() -> AgentCapabilities {
             .with(uniji_protocol::meta::key::PARENT)
             .with(uniji_protocol::meta::key::ATTENTION)
             .with(uniji_protocol::meta::key::PENDING_ARCHIVE)
+            .with(uniji_protocol::meta::key::DIFF)
+            .with(uniji_protocol::meta::key::REFERENCES)
             .with_marks(&[MarkKind::Pinned, MarkKind::SetAside]),
     )
 }
@@ -186,15 +188,18 @@ fn message_body(tag: &str, text: &str, marks: &Value) -> Value {
 fn user_message_body() -> Value {
     message_body(
         "user_message",
-        "hello",
-        &json!({"delivery": {"name": "Morning digest"}}),
+        "hello from https://github.com/acme/app/issues/7",
+        &json!({"delivery": {"name": "Morning digest"}, "externalLinks": [
+            {"start": 11, "end": 47, "url": "https://github.com/acme/app/issues/7",
+             "label": "app#7", "glyph": "github", "rule": "github-item"},
+        ]}),
     )
 }
 
 fn agent_message_body() -> Value {
     message_body(
         "agent_message",
-        "`src/lib.rs:12`, `README.md`, [setup](docs/Setup.md#install), 0a1b2c3d, [notes](notes://open?note=Setup), `shots/demo.mp4`",
+        "`src/lib.rs:12`, `README.md`, [setup](docs/Setup.md#install), 0a1b2c3d, [notes](notes://open?note=Setup), `shots/demo.mp4`, https://github.com/acme/app/actions/runs/42",
         &json!({"links": [
             {"start": 1, "end": 14, "uri": "uniji://file/work/app/src/lib.rs", "line": 12},
             {"start": 18, "end": 27, "uri": "uniji://file/work/app/README.md"},
@@ -203,6 +208,9 @@ fn agent_message_body() -> Value {
             {"start": 107, "end": 121, "uri": "uniji://media/L3dvcmsvYXBwL3Nob3RzL2RlbW8ubXA0", "mimeType": "video/mp4"},
         ], "sessionLinks": [
             {"start": 62, "end": 70, "sessionId": "agent:1:0a1b2c3d-0000-4000-8000-000000000000"},
+        ], "externalLinks": [
+            {"start": 124, "end": 167, "url": "https://github.com/acme/app/actions/runs/42",
+             "label": "app · run", "glyph": "github", "rule": "github-run"},
         ]}),
     )
 }
@@ -218,6 +226,19 @@ fn paused_call_body() -> Value {
         "title": "sleep 60",
         "kind": "execute",
         "status": "paused",
+        "_meta": {"sh.uniji/toolCall": {
+            "source": {"type": "builtin"}, "description": "Wait a minute",
+            "explanation": {
+                "type": "done",
+                "summary": "Waits a minute, then runs the release script.",
+                "deletes": ["dist/"],
+                "leavesMachine": ["Uploads dist.zip to example.com"],
+                "changesOutside": ["Writes ~/.netrc"],
+                "couldNotTell": ["ship.sh was not sent: it is outside the session's directory"],
+                "model": "Haiku 5.5",
+                "scripts": ["./release.sh"],
+            },
+        }},
     })
 }
 
@@ -419,7 +440,7 @@ fn results(transcript: Vec<TranscriptEntry>) -> Vec<(&'static str, Value)> {
         ),
         (method::LIST_SESSIONS, {
             let mut listed = sessions_result();
-            listed.sessions.extend(side_chat_rows());
+            listed.sessions.extend(linked_rows());
             to_json(&listed)
         }),
         (
@@ -538,10 +559,17 @@ fn acknowledgements() -> Vec<(&'static str, Value)> {
         (method::SET_MARK, to_json(&SetMarkResponse {})),
         (method::SET_PARENT, to_json(&SetParentResponse {})),
         (
+            method::DETACH,
+            to_json(&DetachResponse { session_id: sid() }),
+        ),
+        (
             method::DISMISS_ATTENTION,
             to_json(&DismissAttentionResponse {}),
         ),
         (method::DISARM_ARCHIVE, to_json(&DisarmArchiveResponse {})),
+        (method::DIFF, to_json(&diff_result())),
+        (method::REFERENCES, to_json(&references_result())),
+        (method::EXPLAIN, to_json(&ExplainResponse {})),
         (
             method::TERMINAL_CANCEL,
             to_json(&CancelTerminalResponse::new()),

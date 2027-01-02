@@ -6,15 +6,14 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 use uniji_config::{
-    FileModifyInput, FileModifyResult, FileOperation, FileReadInput, FileReadResult, HookInput,
-    McpInput, ProfileContent, ShellInput, ShellResult, ToolHookInput, ToolProfile, WebSearchItem,
-    WebSearchResult,
+    FileModifyResult, FileOperation, FileReadResult, HookInput, McpInput, ProfileContent,
+    ShellResult, ToolHookInput, ToolProfile, WebSearchItem, WebSearchResult,
 };
 use uniji_protocol::daemon::{HookAnswer, HookDecision};
 
 use super::format::{
-    self, AFTER, BEFORE, PROMPT, START, absolute, mcp_result, patched, refused_for_approval,
-    refused_with_input, text, web_fetch, web_search,
+    self, AFTER, BEFORE, PROMPT, START, absolute, file_modify, file_read, mcp_result, patched,
+    refused_for_approval, refused_with_input, shell, text, web_fetch, web_search,
 };
 use super::{Agent, Machine, OnCalls, ShimFile};
 
@@ -61,6 +60,12 @@ pub(super) fn plugin(machine: &Machine<'_>) -> ShimFile {
         }),
         on_calls: Box::new(|held| Ok(on_calls(held))),
     }
+}
+
+/// Removes the folder of plugins when it is empty.
+pub(super) fn drop_empty_folder(machine: &Machine<'_>) {
+    // `remove_dir` refuses a folder that holds anything.
+    let _ = std::fs::remove_dir(directory(machine).join("plugins"));
 }
 
 fn on_calls(held: &str) -> Option<OnCalls> {
@@ -184,26 +189,12 @@ fn mcp(payload: &Value) -> Option<McpInput> {
 /// The portable view of a call, by what the call does.
 fn profile(tool: &str, input: &Value, cwd: &str) -> Option<ToolProfile> {
     let path = || Some(absolute(cwd, input.get("path")?.as_str()?));
-    let modify = |operations: Vec<FileOperation>| {
-        (!operations.is_empty()).then_some(ToolProfile::FileModify {
-            input: FileModifyInput { operations },
-            result: None,
-        })
-    };
     Some(match tool {
-        "shell" => ToolProfile::Shell {
-            input: ShellInput {
-                command: text(input, "command")?,
-            },
-            result: None,
-        },
-        "read" => ToolProfile::FileRead {
-            input: FileReadInput { path: path()? },
-            result: None,
-        },
-        "write" => modify(vec![FileOperation::Write { path: path()? }])?,
-        "edit" => modify(vec![FileOperation::Edit { path: path()? }])?,
-        "patch" => modify(patched(&text(input, "patchText")?, cwd))?,
+        "shell" => shell(input)?,
+        "read" => file_read(path()?),
+        "write" => file_modify(vec![FileOperation::Write { path: path()? }])?,
+        "edit" => file_modify(vec![FileOperation::Edit { path: path()? }])?,
+        "patch" => file_modify(patched(&text(input, "patchText")?, cwd))?,
         "webfetch" => web_fetch(input)?,
         "websearch" => web_search(input)?,
         _ => return None,

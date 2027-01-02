@@ -2,10 +2,15 @@
 
 ## Unreleased
 
+- `WebSocketLink::connect` names its crypto provider, `ring`, so a `wss://` dial no longer panics in a
+  binary that links two.
+- `Merge` and `hub::serve` hold a link whose task panics as lost, with the panic as its reason, and
+  dial it again.
 - `Away` is the error of a connector whose server is looked up and is not there: `hub::serve` lists
   the server down with that reason and looks again, on the wait of a lost link.
 - `merge::Missing::away` marks a relayed server that is only closed (**breaking**: a literal names it).
 - `hub::Relays::read` relays a server whose kind needs no credential without one.
+- `LinkState::is_redialled` tells whether a link is being dialled again.
 - `Merge::is_whole` tells whether a backend's last list was whole.
 - `hub::serve` takes a `hub::Attentions`, which holds what relayed sessions' agents ask of a person.
   The hub writes it on their rows, answers its dismissal, and declares `sh.uniji/attention` on every

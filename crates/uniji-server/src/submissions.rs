@@ -3,13 +3,14 @@
 //! <https://agentclientprotocol.com/protocol/v2/prompt-lifecycle#retrying-a-prompt>
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
 use uniji_protocol::envelope::RpcError;
 use uniji_protocol::prompt::IdempotencyKey;
 
 use crate::backend::Reply;
+use crate::sync::locked;
 
 type Name = (String, IdempotencyKey);
 type Held<A> = Arc<Mutex<HashMap<Name, watch::Receiver<Stage<A>>>>>;
@@ -100,10 +101,6 @@ impl<A: Clone> Submissions<A> {
                 )
         });
     }
-}
-
-fn locked<A>(held: &Held<A>) -> MutexGuard<'_, HashMap<Name, watch::Receiver<Stage<A>>>> {
-    held.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The making of one keyed prompt. Dropped unanswered, it answers its attempts an

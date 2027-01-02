@@ -54,6 +54,20 @@ pub struct ToolCallMeta {
         skip_serializing_if = "Option::is_none"
     )]
     pub last_line: Option<u64>,
+    /// What the agent wrote a shell command does.
+    #[serde(
+        default,
+        deserialize_with = "readable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub description: Option<String>,
+    /// A model's account of what a shell command does, once a client asked for one.
+    #[serde(
+        default,
+        deserialize_with = "readable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub explanation: Option<ToolCallExplanation>,
 }
 
 /// A member that does not decode is read as absent, so it hides none of its siblings.
@@ -118,6 +132,53 @@ pub enum ToolCallSource {
     /// A tool from the agent's own tool set.
     Builtin {},
     /// Kept as received, and read as no source.
+    #[serde(untagged)]
+    Other(OtherTagged),
+}
+
+/// Where a model's account of a shell command stands, started by
+/// [`crate::method::EXPLAIN`]. A list that would be empty is absent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+#[non_exhaustive]
+pub enum ToolCallExplanation {
+    /// A model is reading the command.
+    Running {
+        /// The scripts it was given, each as the command names it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        scripts: Vec<String>,
+    },
+    /// The model answered.
+    Done {
+        /// What the command does, in one sentence.
+        summary: String,
+        /// What it deletes.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        deletes: Vec<String>,
+        /// What it sends off the machine.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        leaves_machine: Vec<String>,
+        /// What else it changes outside the session's directory.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        changes_outside: Vec<String>,
+        /// What the account leaves open: each script the model was not given whole, then what
+        /// the model could not settle.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        could_not_tell: Vec<String>,
+        /// The model that answered, by its display name; absent when its agent names none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// The scripts it was given, each as the command names it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        scripts: Vec<String>,
+    },
+    /// No answer came, or none that could be read. A client can ask again.
+    Failed {},
+    /// Kept as received, and read as no explanation.
     #[serde(untagged)]
     Other(OtherTagged),
 }
@@ -307,10 +368,27 @@ mod tests {
     }
 
     #[test]
+    fn every_explanation_round_trips_by_its_type() {
+        for wire in [
+            json!({"type": "running"}),
+            json!({"type": "running", "scripts": ["./ship.sh"]}),
+            json!({"type": "done", "summary": "Lists the files."}),
+            json!({"type": "done", "summary": "Ships it.", "deletes": ["dist/"],
+                "leavesMachine": ["the archive"], "changesOutside": ["~/.netrc"],
+                "couldNotTell": ["what $HOST is"], "model": "Haiku", "scripts": ["./ship.sh"]}),
+            json!({"type": "failed"}),
+        ] {
+            let read: ToolCallExplanation = round_trips(&wire);
+            assert!(!matches!(read, ToolCallExplanation::Other(_)), "{wire}");
+        }
+    }
+
+    #[test]
     fn a_variant_this_version_does_not_know_keeps_its_own_members() {
         let wire = json!({
             "source": {"type": "hologram", "shimmer": 4, "nested": {"a": [1, null]}},
             "role": {"type": "duet", "with": "call_2"},
+            "explanation": {"type": "sung", "verse": 2},
             "steps": [{"name": "Beam", "kind": "_vendor_beam", "lux": 9,
                 "source": {"type": "hologram", "shimmer": 4}}]
         });
@@ -355,7 +433,7 @@ mod tests {
     fn a_member_that_does_not_decode_hides_none_of_its_siblings() {
         let meta: ToolCallMeta = serde_json::from_value(json!({
             "source": "mcp", "role": {"origin": "call_1"}, "steps": [{"title": "x"}],
-            "url": 3, "lastLine": "12", "query": "q"
+            "url": 3, "lastLine": "12", "description": 3, "query": "q"
         }))
         .expect("decodes");
         assert_eq!(

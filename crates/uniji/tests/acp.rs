@@ -837,6 +837,33 @@ async fn a_relayed_session_is_listed_loaded_and_prompted_as_a_local_one() {
     assert!(of_kind(&turn, "user_message_chunk").is_empty(), "{turn:?}");
 }
 
+/// `docs/protocol/session-setup.md` § Resuming a session
+#[tokio::test(flavor = "multi_thread")]
+async fn an_editor_opening_an_archived_session_unarchives_it_first() {
+    let fixture = Fixture::new().await;
+    let relayed = Relayed::behind(&fixture.state);
+    for method in ["session/load", "session/resume"] {
+        let archived = relayed.session(&fixture.cwd).await;
+        relayed.archive(&archived).await;
+        let mut child = fixture.bridge();
+        let mut editor = Editor::on(&mut child);
+        editor.initialize().await;
+
+        editor
+            .call(
+                method,
+                json!({"sessionId": archived, "cwd": fixture.cwd, "mcpServers": []}),
+            )
+            .await;
+
+        let (_, listed) = editor.call("session/list", json!({})).await;
+        assert!(
+            listed_ids(&listed).contains(&archived.as_str()),
+            "{method}: {listed}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relayed_server_not_live_keeps_its_rows_and_refuses_a_prompt() {
     let fixture = Fixture::new().await;

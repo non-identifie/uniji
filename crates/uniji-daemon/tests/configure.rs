@@ -1,5 +1,7 @@
 //! `_sh.uniji/self/configure`: a session's tools changing a session's options.
 
+use crate::calls::bound;
+use crate::calls::{listed, new_session};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,8 +17,7 @@ use uniji_protocol::daemon::{ConfigureSelfRequest, DaemonRequest, OptionChanges}
 use uniji_protocol::prompt::{PromptRequest, PromptRequestExt as _};
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{
-    ArchiveSessionRequest, CloseSessionRequest, ListSessionsRequest, ListSessionsResponse,
-    NewSessionRequest, NewSessionResponse, OpenSessionRequest, SessionId,
+    ArchiveSessionRequest, CloseSessionRequest, OpenSessionRequest, SessionId,
 };
 
 fn daemon(stub: ConfigOptionsStub) -> Arc<SharedState> {
@@ -25,26 +26,6 @@ fn daemon(stub: ConfigOptionsStub) -> Arc<SharedState> {
         session_options_stub_runner("c", stub),
     )])
     .0
-}
-
-async fn session(state: &Arc<SharedState>) -> SessionId {
-    let created = handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default()),
-        state,
-    )
-    .await
-    .expect("starts");
-    serde_json::from_value::<NewSessionResponse>(created)
-        .expect("decodes")
-        .session_id
-        .to_string()
-}
-
-fn bound(state: &Arc<SharedState>, session_id: &str) -> String {
-    let tokens = state.extensions.session_tokens();
-    let token = tokens.mint().expect("mints");
-    tokens.bind(&token, session_id.to_string());
-    token
 }
 
 async fn configure(
@@ -96,7 +77,7 @@ async fn turn_runs(state: &Arc<SharedState>, session_id: &str) -> bool {
 async fn a_change_takes_effect_while_the_callers_own_turn_runs() {
     let gate = Gate::closed();
     let state = daemon(ConfigOptionsStub::new().holding_turns(gate.clone()));
-    let caller = session(&state).await;
+    let caller = new_session(&state).await;
     let token = bound(&state, &caller);
     let turn = tokio::spawn({
         let state = Arc::clone(&state);
@@ -132,8 +113,8 @@ async fn a_change_takes_effect_while_the_callers_own_turn_runs() {
 #[tokio::test]
 async fn what_the_agent_does_not_offer_is_refused_and_nothing_is_changed() {
     let state = daemon(ConfigOptionsStub::new());
-    let caller = session(&state).await;
-    let other = session(&state).await;
+    let caller = new_session(&state).await;
+    let other = new_session(&state).await;
     let token = bound(&state, &caller);
 
     for (changes, said) in [
@@ -166,7 +147,7 @@ async fn what_the_agent_does_not_offer_is_refused_and_nothing_is_changed() {
 #[tokio::test]
 async fn a_value_the_new_model_does_not_offer_says_the_model_changed() {
     let state = daemon(ConfigOptionsStub::new());
-    let caller = session(&state).await;
+    let caller = new_session(&state).await;
     let token = bound(&state, &caller);
 
     let refused = configure(
@@ -189,14 +170,14 @@ async fn a_value_the_new_model_does_not_offer_says_the_model_changed() {
 #[tokio::test]
 async fn a_session_whose_agent_is_not_running_is_started_and_an_archived_one_brought_back() {
     let state = daemon(ConfigOptionsStub::new());
-    let caller = session(&state).await;
+    let caller = new_session(&state).await;
     let token = bound(&state, &caller);
 
     for put_away in [
         (|id| ClientRequest::Close(CloseSessionRequest::new(id))) as fn(SessionId) -> ClientRequest,
         |id| ClientRequest::Archive(ArchiveSessionRequest::new(id)),
     ] {
-        let other = session(&state).await;
+        let other = new_session(&state).await;
         handle_request(put_away(other.clone()), &state)
             .await
             .expect("put away");
@@ -206,16 +187,9 @@ async fn a_session_whose_agent_is_not_running_is_started_and_an_archived_one_bro
             .expect("changed");
 
         assert_eq!(held(&state, &other, "model").await, "large");
-        let list = handle_request(
-            ClientRequest::ListSessions(ListSessionsRequest::default()),
-            &state,
-        )
-        .await
-        .expect("lists");
-        let listed = serde_json::from_value::<ListSessionsResponse>(list).expect("decodes");
         assert!(
-            listed
-                .sessions
+            listed(&state)
+                .await
                 .iter()
                 .any(|row| row.id == other && row.status().is_bound()),
             "listed, its agent running"
@@ -226,8 +200,8 @@ async fn a_session_whose_agent_is_not_running_is_started_and_an_archived_one_bro
 #[tokio::test]
 async fn a_value_only_the_agent_started_for_it_offers_is_taken() {
     let state = daemon(ConfigOptionsStub::new());
-    let caller = session(&state).await;
-    let other = session(&state).await;
+    let caller = new_session(&state).await;
+    let other = new_session(&state).await;
     let token = bound(&state, &caller);
     handle_request(
         ClientRequest::Close(CloseSessionRequest::new(other.clone())),
@@ -258,10 +232,10 @@ async fn a_value_a_person_has_to_confirm_is_refused_saying_so() {
         &dir.path().join("relay-tokens.json"),
         Altered::SetsUnconfirmed,
     );
-    let token = bound(&hub, &session(&hub).await);
+    let token = bound(&hub, &new_session(&hub).await);
     // Both daemons mint the same first id, so the relayed one's second is asked for.
-    session(&relayed).await;
-    let held_there = session(&relayed).await;
+    new_session(&relayed).await;
+    let held_there = new_session(&relayed).await;
 
     let refused = configure(&hub, &token, Some(&held_there), json!({"model": "large"}))
         .await

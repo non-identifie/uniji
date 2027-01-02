@@ -19,6 +19,7 @@ use uniji_server::air::AirName;
 use uniji_server::fold::{TurnState, amend_held_call, apply_call};
 use uniji_server::sink::TranscriptSink;
 use uniji_server::source::named_call_source;
+use uniji_server::sync::locked;
 
 use crate::air_tasks::ReportChunk;
 use crate::session_file::{Transcript, amend_entry};
@@ -146,9 +147,7 @@ impl std::fmt::Debug for Routes {
 
 impl SubagentRoutes {
     fn routes(&self) -> std::sync::MutexGuard<'_, Routes> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        locked(&self.0)
     }
 
     /// The top-level child `child` folds into, when it is one of this root's.

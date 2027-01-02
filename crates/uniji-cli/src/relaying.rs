@@ -49,7 +49,7 @@ fn discoverer(settings: Vec<Setting>, kinds: &[ServerKind]) -> Discoverer {
         };
         discover::undeclared(
             &kinds,
-            &discover::Lsof,
+            &discover::lsof,
             &layered.config.backends,
             discover::LOOK,
         )

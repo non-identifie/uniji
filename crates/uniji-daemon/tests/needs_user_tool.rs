@@ -2,10 +2,14 @@
 //! call does during the turn and after it are staged rather than raced.
 //! The protocol's session-setup page § The attention tool
 
+use crate::archive_tool::{held, idle, queue_prompt, until_summary};
+use crate::reattach::set_read_only;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+use crate::calls::{any_row, bound, prompt};
+use crate::support::started;
 use serde_json::Value;
 use uniji_daemon::ipc::{handle_daemon_request, handle_request};
 use uniji_daemon::proxy::TraceLog;
@@ -27,8 +31,7 @@ use uniji_protocol::{
     request::ClientRequest,
     session::{
         ArchiveSessionRequest, AttentionRequest, CloseSessionRequest, DismissAttentionRequest,
-        ListSessionsRequest, ListSessionsResponse, MarkReadRequest, NewSessionRequest,
-        NewSessionResponse, SessionArchiveFilter, SessionId, SessionInfo, SessionState,
+        MarkReadRequest, SessionInfo, SessionState,
     },
 };
 
@@ -37,43 +40,6 @@ const REASON: &str = "The draft is ready for a read";
 
 async fn call(state: &Arc<SharedState>, request: ClientRequest) -> Result<Value, RpcError> {
     handle_request(request, state).await
-}
-
-async fn started(state: &Arc<SharedState>) -> (SessionId, String) {
-    let created = call(
-        state,
-        ClientRequest::NewSession(NewSessionRequest::default()),
-    )
-    .await
-    .expect("starts");
-    let session_id = serde_json::from_value::<NewSessionResponse>(created)
-        .expect("decodes")
-        .session_id
-        .to_string();
-    let tokens = state.extensions.session_tokens();
-    let token = tokens.mint().expect("mints");
-    tokens.bind(&token, session_id.clone());
-    (session_id, token)
-}
-
-async fn prompt(state: &Arc<SharedState>, session_id: &str, text: &str) {
-    call(
-        state,
-        ClientRequest::Prompt(PromptRequest::text(
-            session_id.to_string(),
-            text.to_string(),
-        )),
-    )
-    .await
-    .expect("accepted");
-}
-
-/// A prompt behind a running turn is answered only when handed over, so nothing
-/// can wait on it here.
-async fn queue_prompt(state: &Arc<SharedState>, session_id: &str, text: &str) {
-    let (state, session_id, text) = (state.clone(), session_id.to_string(), text.to_string());
-    tokio::spawn(async move { prompt(&state, &session_id, &text).await });
-    tokio::time::sleep(Duration::from_millis(50)).await;
 }
 
 /// An agent calls the tool from inside its turn, so the turn's start is behind
@@ -124,7 +90,7 @@ async fn asked(
     state: &Arc<SharedState>,
     session_id: &str,
 ) -> (Option<String>, Option<AttentionRequest>) {
-    let row = summary(state, session_id).await.uniji;
+    let row = any_row(state, session_id).await.uniji;
     (row.needs_user, row.attention)
 }
 
@@ -142,41 +108,6 @@ async fn is_silenced(state: &Arc<SharedState>, token: &str, reason: &str) -> boo
         .dismissed
 }
 
-async fn summary(state: &Arc<SharedState>, session_id: &str) -> SessionInfo {
-    let listed = call(
-        state,
-        ClientRequest::ListSessions(
-            ListSessionsRequest::default().archived(SessionArchiveFilter::Include),
-        ),
-    )
-    .await
-    .expect("lists");
-    serde_json::from_value::<ListSessionsResponse>(listed)
-        .expect("decodes")
-        .sessions
-        .into_iter()
-        .find(|session| session.id == session_id)
-        .expect("listed")
-}
-
-async fn until_summary(
-    state: &Arc<SharedState>,
-    session_id: &str,
-    reached: impl Fn(&SessionInfo) -> bool,
-) -> SessionInfo {
-    tokio::time::timeout(SOON, async {
-        loop {
-            let row = summary(state, session_id).await;
-            if reached(&row) {
-                return row;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the row moves")
-}
-
 fn is_idle(row: &SessionInfo) -> bool {
     *row.status() == SessionState::Idle
 }
@@ -185,26 +116,10 @@ fn is_running(row: &SessionInfo) -> bool {
     *row.status() == SessionState::Running
 }
 
-fn held(gate: &Gate) -> Arc<SharedState> {
-    let (state, _events) = harness(vec![(
-        "claude".to_string(),
-        cancellable_stub_runner("acp", Some(gate.clone()), CancelLog::new()),
-    )]);
-    state
-}
-
 fn held_briefly(gate: &Gate) -> Arc<SharedState> {
     let (state, _events) = harness(vec![(
         "claude".to_string(),
         brief_stub_runner("acp", Some(gate.clone())),
-    )]);
-    state
-}
-
-fn idle() -> Arc<SharedState> {
-    let (state, _events) = harness(vec![(
-        "claude".to_string(),
-        stub_runner("acp", None, TraceLog::new(), Arc::new(AtomicUsize::new(0))),
     )]);
     state
 }
@@ -218,7 +133,7 @@ async fn a_call_during_a_turn_reads_once_the_turn_ends() {
 
     needs_user(&state, &token, REASON).await.expect("declares");
 
-    let during = summary(&state, &session_id).await;
+    let during = any_row(&state, &session_id).await;
     assert_eq!(*during.status(), SessionState::Running);
     assert_eq!(during.uniji.needs_user.as_deref(), Some(REASON));
     gate.open();
@@ -287,7 +202,7 @@ async fn a_prompted_turn_starting_after_the_call_clears_it() {
     let (session_id, token) = started(&state).await;
     needs_user(&state, &token, REASON).await.expect("declares");
     assert_eq!(
-        summary(&state, &session_id)
+        any_row(&state, &session_id)
             .await
             .uniji
             .needs_user
@@ -341,7 +256,7 @@ async fn a_prompt_queued_before_the_call_clears_it_when_it_starts() {
     queue_prompt(&state, &session_id, "waiting behind it").await;
     needs_user(&state, &token, REASON).await.expect("declares");
     assert_eq!(
-        summary(&state, &session_id)
+        any_row(&state, &session_id)
             .await
             .uniji
             .needs_user
@@ -394,12 +309,12 @@ async fn a_prompt_sets_when_a_person_last_wrote_and_a_restart_keeps_it() {
         let state = stub_at(dir.path());
         let (session_id, _token) = started(&state).await;
         assert_eq!(
-            summary(&state, &session_id).await.uniji.last_prompt_at,
+            any_row(&state, &session_id).await.uniji.last_prompt_at,
             None
         );
         prompt(&state, &session_id, "work").await;
         assert!(
-            summary(&state, &session_id)
+            any_row(&state, &session_id)
                 .await
                 .uniji
                 .last_prompt_at
@@ -442,7 +357,7 @@ async fn a_steer_clears_it() {
     .await
     .expect("steers");
 
-    assert_eq!(summary(&state, &session_id).await.uniji.needs_user, None);
+    assert_eq!(any_row(&state, &session_id).await.uniji.needs_user, None);
     gate.open();
 }
 
@@ -458,7 +373,7 @@ async fn a_cancel_clears_it() {
         .await
         .expect("cancels");
 
-    assert_eq!(summary(&state, &session_id).await.uniji.needs_user, None);
+    assert_eq!(any_row(&state, &session_id).await.uniji.needs_user, None);
 }
 
 #[tokio::test]
@@ -547,7 +462,7 @@ async fn mark_read_leaves_it() {
     .expect("marks read");
 
     assert_eq!(
-        summary(&state, &session_id)
+        any_row(&state, &session_id)
             .await
             .uniji
             .needs_user
@@ -605,7 +520,7 @@ async fn a_repeat_replaces_the_reason() {
         .expect("replaces");
 
     assert_eq!(
-        summary(&state, &session_id)
+        any_row(&state, &session_id)
             .await
             .uniji
             .needs_user
@@ -626,7 +541,7 @@ async fn refuses_an_empty_a_multiline_and_an_overlong_reason() {
             .expect_err("refused");
         assert_eq!(refused.code, error_code::INVALID_PARAMS, "{reason:?}");
     }
-    assert_eq!(summary(&state, &session_id).await.uniji.needs_user, None);
+    assert_eq!(any_row(&state, &session_id).await.uniji.needs_user, None);
 
     needs_user(&state, &token, &"é".repeat(200))
         .await
@@ -917,9 +832,7 @@ async fn a_dismissal_survives_a_restart() {
     let state = stub_at(dir.path());
     let restored = restore(dir.path()).await;
     state.sessions.lock().await.extend(restored.sessions);
-    let tokens = state.extensions.session_tokens();
-    let token = tokens.mint().expect("mints");
-    tokens.bind(&token, session_id.clone());
+    let token = bound(&state, &session_id);
 
     assert!(is_silenced(&state, &token, REASON).await);
 
@@ -945,14 +858,6 @@ async fn details_survive_a_restart() {
         .request()
         .expect("still open");
     assert_eq!(request.details.as_deref(), Some("Read it"));
-}
-
-fn set_read_only(path: &std::path::Path, read_only: bool) {
-    let mut permissions = std::fs::metadata(path)
-        .expect("the session file")
-        .permissions();
-    permissions.set_readonly(read_only);
-    std::fs::set_permissions(path, permissions).expect("permissions change");
 }
 
 #[tokio::test]

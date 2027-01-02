@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use tokio::process::Command;
-use toml_edit::{DocumentMut, value};
+use toml_edit::value;
 
 use uniji_client::backends::{Connectors, Declarations, Declared};
 use uniji_client::link::Link;
@@ -16,7 +16,7 @@ use uniji_config::{
 use uniji_protocol::initialize::Implementation;
 use uniji_tui::{Backends, Client};
 
-use crate::adapter::config_edit::{lock_config, table_at, write_config};
+use crate::adapter::config_edit::{checked, document, rewrite, table_at};
 use crate::backend;
 use crate::exit::{ExitKind, classify, usage};
 use crate::server_kind::ServerKind;
@@ -81,15 +81,10 @@ pub fn connectors(translator: &Translator, kinds: &[ServerKind]) -> Connectors {
 /// refused after the change.
 pub fn with_list(source: &str, list: SessionList, path: &Path) -> Result<String> {
     let shown = path.display().to_string();
-    let mut document: DocumentMut = source
-        .parse()
-        .with_context(|| format!("{shown} is not valid TOML"))?;
+    let mut document = document(source, path)?;
     let (terminal, _) = table_at(document.as_table_mut(), false, "terminal", &shown)?;
     terminal.insert("session-list", value(list.as_str()));
-    let written = document.to_string();
-    UserConfig::parse(&written, path)
-        .context("the file would be refused after the change, so nothing was written")?;
-    Ok(written)
+    checked(document.to_string(), path)
 }
 
 /// Keeps `list` as `terminal.session-list` in the configuration file.
@@ -99,14 +94,7 @@ pub fn with_list(source: &str, list: SessionList, path: &Path) -> Result<String>
 /// When the file cannot be read, edited or written.
 pub fn keep_list(list: SessionList) -> Result<()> {
     let path = crate::config::config_file()?;
-    let _lock = lock_config(&path).with_context(|| format!("locking {}", path.display()))?;
-    let source = match std::fs::read_to_string(&path) {
-        Ok(source) => source,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
-    };
-    let written = with_list(&source, list, &path)?;
-    write_config(&path, &written).with_context(|| format!("writing {}", path.display()))
+    rewrite(&path, |source| with_list(source, list, &path))
 }
 
 /// `BatchMode` turns a password, passphrase or host-key prompt into a
@@ -178,12 +166,7 @@ pub fn named_server(
                  declare it under another id"
             );
         }
-        let remote = backend::declared(config, named, credentials)?;
-        return Ok(Declared {
-            id: remote.id.as_str().into(),
-            backend: remote.backend,
-            credential: remote.credential,
-        });
+        return backend::declared(config, named, credentials);
     }
     refuse_no_host(named)?;
     Ok(Declared {

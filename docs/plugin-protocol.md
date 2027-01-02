@@ -33,7 +33,7 @@ A plugin initializes with a profile, which the daemon reads beside the protocol'
 ```
 
 A connection that names no profile is a `client`. A `trusted` one can list, read, start, prompt and
-fork sessions, set their options and titles, and answer their permission requests and questions. It
+fork sessions, set their options and titles, and answer their permission requests and elicitations. It
 is refused what ends or files a session, with `METHOD_NOT_GRANTED` (-31009): closing, archiving,
 deleting and rewinding one, among others. Beside the protocol's methods there are nine of the plugin surface's:
 
@@ -100,11 +100,11 @@ daemon serves, and names the process:
 }
 ```
 
-`requires` is the range of `uniji` versions the plugin works with. It is required beside a process or
-hooks, since this surface promises nothing between versions, and outside it nothing of the part is
+`requires` is the range of `uniji` versions the plugin works with. It is required beside a process,
+hooks or linkifier rules, since this surface promises nothing between versions, and outside it nothing of the part is
 loaded. `command` is a name to look up on `PATH`, or a `./` path inside the folder.
 
-**Nothing of the `app.uniji` part runs until the person approves it**, with `uniji plugin approve
+**No program of the `app.uniji` part runs until the person approves it**, with `uniji plugin approve
 <folder>`. A changed command asks again.
 
 The daemon looks at the folder once its socket is bound, before it accepts a connection, and every five
@@ -129,6 +129,29 @@ sends `initialize` with `"profile": "trusted"` and SHOULD present
 `UNIJI_PLUGIN_TOKEN` as `pluginToken`. From there it follows the ordinary
 connection lifecycle ([transports.md](./protocol/transports.md)). It MUST end when the daemon refuses
 its `initialize`, which is how one that outlived a crashed daemon ends.
+
+### Linkifier rules a plugin brings
+
+The `app.uniji` part may hold `linkifiers`, at most 64 rules that mark [external links](./protocol/external-links.md) in
+prompts and replies:
+
+```json
+{
+  "name": "tracker",
+  "glyph": "jira",
+  "url": "https://acme\\.example/browse/(?P<key>[A-Z]+-\\d+)",
+  "key": "\\b(?P<key>OPS-\\d+)\\b",
+  "href": "https://acme.example/browse/{key}",
+  "label": "{key}"
+}
+```
+
+`url` is a pattern of the Rust `regex` crate for a whole address, and `key` one for text. A rule has either or both. `label`,
+and `href` for a `key`, are filled from their named groups. A pattern may compile to 1 MiB at most. A match of `url` keeps its address, so an `href` with no `key` is
+refused.
+
+They need no approval and no process. The daemon's own rules are tried first, then those of each plugin in the order of
+the folders. They are read for each message, so a change to them holds from the next one.
 
 ### Hooks a plugin contributes
 
@@ -391,7 +414,7 @@ casing: `SessionStart`'s `session` is a `SessionInfo`, with `sessionId` and `upd
 
 | `reason` | Meaning |
 | --- | --- |
-| `adapter_exited` | The adapter process behind the session exited. The session stays in the session list with its transcript, and its status becomes `_sh.uniji/lost`. |
+| `adapter_exited` | The process of the session's agent exited. The session stays in the session list with its transcript, and its status becomes `_sh.uniji/lost`. |
 | `client_requested` | A client called `session/close` or `session/archive` on a session that had an agent bound. Either on a session with no agent bound sends no hook. |
 
 In neither case is the session deleted. The next prompt binds an agent again,
@@ -656,6 +679,24 @@ one object under `_meta["sh.uniji/items"]`, beside `sh.uniji/session`:
   a control whose `type` it does not know.
 - **A relayed daemon's rows keep theirs**, so the items its own plugins published show. Their
   controls do not work from here ([below](#invoke_control)).
+
+### Among a session's references
+
+A session's items are among [its references](./protocol/session-references.md), each of the kind
+`item`: its `label` and its `url`, as `uri`, with which item it is under
+`_meta["sh.uniji/item"]`:
+
+```json
+{ "kind": "item", "label": "shop #41", "uri": "https://example.com/shop/pull/41",
+  "entryId": 41, "at": 1765000004000,
+  "_meta": { "sh.uniji/item": { "plugin": "changes", "id": "shop#41" } } }
+```
+
+- **It carries no state.** A client reads that off the session's row, which is live, so a state
+  that changes leaves the list up to date.
+- **It stands for a link with its address**, and has that link's last mention. `entryId` and `at`
+  are absent when no message names the item: a client then dates it by its `state.changed_at`.
+- **It leaves with its plugin**, and a link it stood for is listed again.
 
 ### `invoke_control`
 

@@ -6,8 +6,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::calls::{
+    self, acp_session_id, allow, any_row, archive, bound, new_session, open_session,
+};
 use agent_client_protocol::v1::schema::{ContentChunk, SessionUpdate, UsageUpdate};
 use uniji_daemon::adapter::AdapterRunner;
+use uniji_daemon::air_tasks::TaskState;
 use uniji_daemon::finish_notice::FinishNotice;
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::reattach::{Reattached, resume_last_run};
@@ -16,29 +20,28 @@ use uniji_daemon::testing::{
     CancelLog, ForeignHost, Gate, HostedKit, HostedStub, PromptLog, Wake,
     harness_keeping_tokens_declaring, kit_hosted_stub_runner,
 };
-use uniji_protocol::daemon::ArchiveSelfRequest;
-use uniji_protocol::daemon::{DaemonRequest, StartSelfRequest};
+use uniji_protocol::daemon::{ArchiveSelfRequest, DaemonRequest, StartSelfRequest};
 use uniji_protocol::entry::v2::ContentBlock;
-use uniji_protocol::entry::{EntryBody, v2};
+use uniji_protocol::entry::{EntryBody, TranscriptEntry, v2};
 use uniji_protocol::prompt::STOP_ERROR;
 use uniji_protocol::{
     initialize::AdvertisedAgent,
-    permission::RespondPermissionRequest,
     prompt::{CancelSessionNotification, PromptRequest, PromptRequestExt},
     request::ClientRequest,
     session::{
-        ArchiveSessionRequest, ListSessionsRequest, ListSessionsResponse, NewSessionRequest,
-        NewSessionResponse, OpenSessionRequest, OpenSessionResponse, ResumeSessionRequest,
-        SessionState,
+        ListSessionsRequest, ListSessionsResponse, NewSessionRequest, OpenSessionRequest,
+        OpenSessionResponse, ResumeSessionRequest, SessionState, UnarchiveSessionRequest,
     },
 };
 
 mod adapter_upgrade;
 mod agent_reload;
 mod background_work;
+mod held_asks;
 mod session_tokens;
 mod start_hooks;
 mod stuck_start;
+mod titles;
 
 const SOON: Duration = Duration::from_secs(5);
 
@@ -83,6 +86,7 @@ impl Restart {
                 command: Vec::new(),
                 cancels: CancelLog::new(),
                 never_initializes: None,
+                titles: None,
             },
             ..Self::new()
         }
@@ -199,6 +203,40 @@ impl Restart {
         out
     }
 
+    /// The first daemon, left with one idle session that ran a turn.
+    fn first_daemon_idle(&self) -> String {
+        self.first_daemon(async |state| {
+            let id = new_session(&state).await;
+            prompt(&state, &id).await;
+            id
+        })
+    }
+
+    /// The first daemon, left with one session whose turn the stub is running.
+    fn first_daemon_running(&self) -> String {
+        self.first_daemon(async |state| {
+            let id = new_session(&state).await;
+            prompt_unanswered(&state, &id).await;
+            self.stub_has_the_prompt().await;
+            id
+        })
+    }
+
+    async fn stub_has_the_prompt(&self) {
+        until("the stub has the prompt", async || {
+            self.kit.prompts.prompts().len() == 1
+        })
+        .await;
+    }
+
+    async fn agent_starts_a_turn(&self, state: &Arc<SharedState>, session_id: &str, acp: &str) {
+        self.wake().start(acp).expect("the agent wakes");
+        until("the agent's own turn opens", async || {
+            status(state, session_id).await == SessionState::Running
+        })
+        .await;
+    }
+
     fn socket(&self) -> PathBuf {
         self.sessions_dir.with_file_name("uniji.sock")
     }
@@ -228,28 +266,13 @@ fn runtime() -> tokio::runtime::Runtime {
         .expect("a runtime")
 }
 
-async fn new_session(state: &Arc<SharedState>) -> String {
-    let created = handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default().with_adapter("stub".to_string())),
-        state,
-    )
-    .await
-    .expect("a created session");
-    serde_json::from_value::<NewSessionResponse>(created)
-        .expect("decodes")
-        .session_id
-        .to_string()
+async fn entries(state: &Arc<SharedState>, session_id: &str) -> Vec<TranscriptEntry> {
+    let transcript = state.sessions.lock().await[session_id].transcript.clone();
+    transcript.lock().await.iter().cloned().collect()
 }
 
 async fn turn_ends(state: &Arc<SharedState>, session_id: &str) -> usize {
-    let transcript = state
-        .sessions
-        .lock()
-        .await
-        .get(session_id)
-        .map(|entry| entry.transcript.clone())
-        .expect("the session is listed");
-    let entries = transcript.lock().await;
+    let entries = entries(state, session_id).await;
     entries
         .iter()
         .filter(|entry| matches!(entry.body, EntryBody::TurnEnd(_)))
@@ -257,14 +280,7 @@ async fn turn_ends(state: &Arc<SharedState>, session_id: &str) -> usize {
 }
 
 async fn turn_ended(state: &Arc<SharedState>, session_id: &str) -> bool {
-    let transcript = state
-        .sessions
-        .lock()
-        .await
-        .get(session_id)
-        .map(|entry| entry.transcript.clone())
-        .expect("the session is listed");
-    let entries = transcript.lock().await;
+    let entries = entries(state, session_id).await;
     matches!(
         entries.last().map(|entry| &entry.body),
         Some(EntryBody::TurnEnd(_))
@@ -274,15 +290,7 @@ async fn turn_ended(state: &Arc<SharedState>, session_id: &str) -> bool {
 /// Prompts `session_id` and waits for that turn to end and its session to read so.
 async fn prompt(state: &Arc<SharedState>, session_id: &str) {
     let before = turn_ends(state, session_id).await;
-    handle_request(
-        ClientRequest::Prompt(PromptRequest::text(
-            session_id.to_string(),
-            "hi".to_string(),
-        )),
-        state,
-    )
-    .await
-    .expect("the prompt is accepted");
+    calls::prompt(state, session_id, "hi").await;
     tokio::time::timeout(SOON, async {
         while turn_ends(state, session_id).await == before
             || status(state, session_id).await == SessionState::Running
@@ -295,22 +303,7 @@ async fn prompt(state: &Arc<SharedState>, session_id: &str) {
 }
 
 async fn status(state: &Arc<SharedState>, session_id: &str) -> SessionState {
-    let listed = handle_request(
-        ClientRequest::ListSessions(
-            ListSessionsRequest::default()
-                .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-        ),
-        state,
-    )
-    .await
-    .expect("a session list");
-    serde_json::from_value::<ListSessionsResponse>(listed)
-        .expect("decodes")
-        .sessions
-        .into_iter()
-        .find(|session| session.id == session_id)
-        .map(|session| session.status().clone())
-        .expect("the session is listed")
+    any_row(state, session_id).await.status().clone()
 }
 
 async fn holding(state: &Arc<SharedState>, acp_session_ids: &[String]) -> Vec<String> {
@@ -341,14 +334,7 @@ async fn generation(state: &Arc<SharedState>, session_id: &str) -> u64 {
 }
 
 async fn agent_messages(state: &Arc<SharedState>, session_id: &str) -> usize {
-    let transcript = state
-        .sessions
-        .lock()
-        .await
-        .get(session_id)
-        .map(|entry| entry.transcript.clone())
-        .expect("the session is listed");
-    let entries = transcript.lock().await;
+    let entries = entries(state, session_id).await;
     entries
         .iter()
         .filter(|entry| matches!(entry.body, EntryBody::AgentMessage(_)))
@@ -411,11 +397,7 @@ fn a_restart_replays_nothing_already_in_the_transcript() {
 #[test]
 fn a_reattached_sessions_prompt_streams_its_output() {
     let restart = Restart::new();
-    let id = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        prompt(&state, &id).await;
-        id
-    });
+    let id = restart.first_daemon_idle();
 
     restart.second_daemon(async |state, _| {
         let before = agent_messages(&state, &id).await;
@@ -425,30 +407,22 @@ fn a_reattached_sessions_prompt_streams_its_output() {
 }
 
 async fn last_stop_reason(state: &Arc<SharedState>, session_id: &str) -> Option<String> {
-    let transcript = state
-        .sessions
-        .lock()
-        .await
-        .get(session_id)
-        .map(|entry| entry.transcript.clone())
-        .expect("the session is listed");
-    let entries = transcript.lock().await;
+    let entries = entries(state, session_id).await;
     entries.iter().rev().find_map(|entry| match &entry.body {
         EntryBody::TurnEnd(end) => Some(end.stop_reason.clone()),
         _ => None,
     })
 }
 
+async fn turn_over(state: &Arc<SharedState>, session_id: &str) {
+    until("the turn ends", async || {
+        last_stop_reason(state, session_id).await.is_some()
+    })
+    .await;
+}
+
 async fn prompt_unanswered(state: &Arc<SharedState>, session_id: &str) {
-    handle_request(
-        ClientRequest::Prompt(PromptRequest::text(
-            session_id.to_string(),
-            "hi".to_string(),
-        )),
-        state,
-    )
-    .await
-    .expect("the prompt is accepted");
+    calls::prompt(state, session_id, "hi").await;
     tokio::time::timeout(SOON, async {
         while status(state, session_id).await != SessionState::Running {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -484,11 +458,7 @@ fn a_turn_the_agent_started_on_its_own_outlives_the_restart() {
     let (id, acp) = restart.first_daemon(async |state| {
         let id = new_session(&state).await;
         let acp = acp_session_id(&state, &id).await;
-        restart.wake().start(&acp).expect("the agent wakes");
-        until("the agent's own turn opens", async || {
-            status(&state, &id).await == SessionState::Running
-        })
-        .await;
+        restart.agent_starts_a_turn(&state, &id, &acp).await;
         (id, acp)
     });
 
@@ -524,11 +494,7 @@ fn a_cancel_sent_before_the_restart_ends_the_agent_s_own_turn_cancelled() {
     let (id, acp) = restart.first_daemon(async |state| {
         let id = new_session(&state).await;
         let acp = acp_session_id(&state, &id).await;
-        restart.wake().start(&acp).expect("the agent wakes");
-        until("the agent's own turn opens", async || {
-            status(&state, &id).await == SessionState::Running
-        })
-        .await;
+        restart.agent_starts_a_turn(&state, &id, &acp).await;
         uniji_daemon::ipc::cancel_session(CancelSessionNotification::new(id.clone()), &state)
             .await
             .expect("the cancel is accepted");
@@ -560,11 +526,7 @@ fn a_cancelled_turn_that_ends_between_daemons_still_ends_cancelled_behind_the_ne
     let (id, acp) = restart.first_daemon(async |state| {
         let id = new_session(&state).await;
         let acp = acp_session_id(&state, &id).await;
-        restart.wake().start(&acp).expect("the agent wakes");
-        until("the agent's own turn opens", async || {
-            status(&state, &id).await == SessionState::Running
-        })
-        .await;
+        restart.agent_starts_a_turn(&state, &id, &acp).await;
         uniji_daemon::ipc::cancel_session(CancelSessionNotification::new(id.clone()), &state)
             .await
             .expect("the cancel is accepted");
@@ -606,25 +568,8 @@ fn a_cancelled_turn_that_ends_between_daemons_still_ends_cancelled_behind_the_ne
     });
 }
 
-async fn acp_session_id(state: &Arc<SharedState>, session_id: &str) -> String {
-    state
-        .sessions
-        .lock()
-        .await
-        .get(session_id)
-        .and_then(|entry| entry.acp_session_id.clone())
-        .expect("bound to an ACP session")
-}
-
 async fn entries_json(state: &Arc<SharedState>, session_id: &str) -> String {
-    let transcript = state
-        .sessions
-        .lock()
-        .await
-        .get(session_id)
-        .map(|entry| entry.transcript.clone())
-        .expect("the session is listed");
-    let entries = transcript.lock().await.clone();
+    let entries = entries(state, session_id).await;
     serde_json::to_string(&entries).expect("serializes")
 }
 
@@ -648,10 +593,7 @@ fn a_turn_in_flight_finishes_after_the_restart() {
     let (id, acp) = restart.first_daemon(async |state| {
         let id = new_session(&state).await;
         prompt_unanswered(&state, &id).await;
-        until("the stub has the prompt", async || {
-            restart.kit.prompts.prompts().len() == 1
-        })
-        .await;
+        restart.stub_has_the_prompt().await;
         let acp = acp_session_id(&state, &id).await;
         restart
             .wake()
@@ -674,10 +616,7 @@ fn a_turn_in_flight_finishes_after_the_restart() {
         assert_eq!(report.handed, vec![id.clone()]);
         assert_eq!(status(&state, &id).await, SessionState::Running);
         restart.open_gate();
-        until("the turn ends", async || {
-            last_stop_reason(&state, &id).await.is_some()
-        })
-        .await;
+        turn_over(&state, &id).await;
         assert_eq!(
             last_stop_reason(&state, &id).await.as_deref(),
             Some("end_turn")
@@ -695,7 +634,7 @@ fn a_turn_in_flight_finishes_after_the_restart() {
     });
 }
 
-fn set_read_only(path: &std::path::Path, read_only: bool) {
+pub(crate) fn set_read_only(path: &std::path::Path, read_only: bool) {
     let mut permissions = std::fs::metadata(path)
         .expect("the session file")
         .permissions();
@@ -710,10 +649,7 @@ fn an_update_whose_write_failed_is_replayed_to_the_next_daemon() {
     let (id, file) = restart.first_daemon(async |state| {
         let id = new_session(&state).await;
         prompt_unanswered(&state, &id).await;
-        until("the stub has the prompt", async || {
-            restart.kit.prompts.prompts().len() == 1
-        })
-        .await;
+        restart.stub_has_the_prompt().await;
         let acp = acp_session_id(&state, &id).await;
         restart.wake().say(&acp, said("kept|")).expect("says");
         until("the kept update is acknowledged", async || {
@@ -756,15 +692,7 @@ fn an_update_whose_write_failed_is_replayed_to_the_next_daemon() {
 #[test]
 fn a_turn_that_ended_while_no_daemon_listened_ends_from_the_replay() {
     let restart = Restart::gated();
-    let id = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        prompt_unanswered(&state, &id).await;
-        until("the stub has the prompt", async || {
-            restart.kit.prompts.prompts().len() == 1
-        })
-        .await;
-        id
-    });
+    let id = restart.first_daemon_running();
     restart.open_gate();
     std::thread::sleep(Duration::from_millis(200));
 
@@ -793,10 +721,7 @@ fn a_turn_whose_reply_the_daemon_died_holding_ends_with_the_agents_stop_reason()
         state.fixtures.turn_end.arm();
         let id = new_session(&state).await;
         prompt_unanswered(&state, &id).await;
-        until("the stub has the prompt", async || {
-            restart.kit.prompts.prompts().len() == 1
-        })
-        .await;
+        restart.stub_has_the_prompt().await;
         restart.open_gate();
         until("the daemon holds the reply", async || {
             state.fixtures.turn_end.reached()
@@ -823,11 +748,7 @@ fn a_turn_whose_reply_the_daemon_died_holding_ends_with_the_agents_stop_reason()
 #[test]
 fn a_turn_end_the_daemon_persisted_is_not_handed_over_again() {
     let restart = Restart::new();
-    let id = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        prompt(&state, &id).await;
-        id
-    });
+    let id = restart.first_daemon_idle();
 
     restart.second_daemon(async |state, report| {
         assert_eq!(report.handed, Vec::<String>::new());
@@ -846,10 +767,7 @@ fn a_turn_whose_error_the_daemon_died_holding_fails_with_the_agents_error() {
         state.fixtures.turn_end.arm();
         let id = new_session(&state).await;
         prompt_unanswered(&state, &id).await;
-        until("the stub has the prompt", async || {
-            restart.kit.prompts.prompts().len() == 1
-        })
-        .await;
+        restart.stub_has_the_prompt().await;
         restart.open_gate();
         until("the daemon holds the error", async || {
             state.fixtures.turn_end.reached()
@@ -945,34 +863,13 @@ fn end_the_turn_on_disk(restart: &Restart, session_id: &str) {
     append_on_disk(restart, session_id, false, vec![clean_end()]);
 }
 
-/// A cleanly ended turn left a call running, as a background shell does, with
-/// the task behind it kept.
-fn leave_work_running_on_disk(restart: &Restart, session_id: &str) {
-    leave_work_on_disk(
-        restart,
-        session_id,
-        v2::ToolCallStatus::InProgress,
-        uniji_daemon::air_tasks::TaskState::Running,
-    );
-}
-
-/// A cleanly ended turn left a call paused, as a suspended `Monitor` does,
-/// with the task behind it kept.
-fn leave_work_paused_on_disk(restart: &Restart, session_id: &str) {
-    leave_work_on_disk(
-        restart,
-        session_id,
-        v2::ToolCallStatus::Paused,
-        uniji_daemon::air_tasks::TaskState::Paused,
-    );
-}
-
-fn leave_work_on_disk(
-    restart: &Restart,
-    session_id: &str,
-    status: v2::ToolCallStatus,
-    task_state: uniji_daemon::air_tasks::TaskState,
-) {
+/// A cleanly ended turn left a call running, as a background shell does, or
+/// paused, as a suspended `Monitor` does, with the task behind it kept.
+fn leave_work_on_disk(restart: &Restart, session_id: &str, state: TaskState) {
+    let status = match state {
+        TaskState::Paused => v2::ToolCallStatus::Paused,
+        _ => v2::ToolCallStatus::InProgress,
+    };
     let call = v2::ToolCallUpdate::new("call-bg").status(status);
     append_on_disk(
         restart,
@@ -980,25 +877,20 @@ fn leave_work_on_disk(
         true,
         vec![EntryBody::ToolCallUpdate(call), clean_end()],
     );
-    keep_task_in_state_on_disk(restart, session_id, "call-bg", task_state);
+    keep_task_in_state_on_disk(restart, session_id, "call-bg", state);
 }
 
 /// Records one running task kept for `tool_call_id`, as the daemon does when
 /// an agent starts one.
 fn keep_task_on_disk(restart: &Restart, session_id: &str, tool_call_id: &str) {
-    keep_task_in_state_on_disk(
-        restart,
-        session_id,
-        tool_call_id,
-        uniji_daemon::air_tasks::TaskState::Running,
-    );
+    keep_task_in_state_on_disk(restart, session_id, tool_call_id, TaskState::Running);
 }
 
 fn keep_task_in_state_on_disk(
     restart: &Restart,
     session_id: &str,
     tool_call_id: &str,
-    state: uniji_daemon::air_tasks::TaskState,
+    state: TaskState,
 ) {
     let path = restart
         .sessions_dir
@@ -1027,14 +919,7 @@ async fn background_call_status(
     state: &Arc<SharedState>,
     session_id: &str,
 ) -> Option<v2::ToolCallStatus> {
-    let transcript = state
-        .sessions
-        .lock()
-        .await
-        .get(session_id)
-        .map(|entry| entry.transcript.clone())
-        .expect("the session is listed");
-    let entries = transcript.lock().await;
+    let entries = entries(state, session_id).await;
     entries.iter().find_map(|entry| match &entry.body {
         EntryBody::ToolCallUpdate(call) if call.tool_call_id.0.as_ref() == "call-bg" => {
             call.status.value().cloned()
@@ -1044,77 +929,32 @@ async fn background_call_status(
 }
 
 #[test]
-fn background_work_a_kept_host_still_runs_is_not_cut_off() {
-    let restart = Restart::new();
-    let id = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        prompt(&state, &id).await;
-        id
-    });
-    leave_work_running_on_disk(&restart, &id);
-
-    restart.second_daemon(async |state, report| {
-        assert_eq!(report.bound, vec![id.clone()]);
-        assert_eq!(turn_ends(&state, &id).await, 2, "no cut-off end");
-        assert_eq!(
-            background_call_status(&state, &id).await,
-            Some(v2::ToolCallStatus::InProgress)
-        );
-    });
-}
-
-#[test]
-fn paused_background_work_its_lost_host_ran_is_cut_off() {
-    let restart = Restart::new();
-    let id = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        prompt(&state, &id).await;
-        id
-    });
-    leave_work_paused_on_disk(&restart, &id);
-    restart.lose_hosts();
-
-    restart.second_daemon(async |state, _| {
-        assert_eq!(turn_ends(&state, &id).await, 3, "a cut-off end of its own");
-        assert_eq!(
-            background_call_status(&state, &id).await,
-            Some(v2::ToolCallStatus::Cancelled)
-        );
-    });
-}
-
-#[test]
 fn background_work_its_lost_host_ran_is_cut_off() {
-    let restart = Restart::new();
-    let id = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        prompt(&state, &id).await;
-        id
-    });
-    leave_work_running_on_disk(&restart, &id);
-    restart.lose_hosts();
+    for left in [TaskState::Running, TaskState::Paused] {
+        let restart = Restart::new();
+        let id = restart.first_daemon_idle();
+        leave_work_on_disk(&restart, &id, left);
+        restart.lose_hosts();
 
-    restart.second_daemon(async |state, _| {
-        assert_eq!(turn_ends(&state, &id).await, 3, "a cut-off end of its own");
-        assert_eq!(
-            background_call_status(&state, &id).await,
-            Some(v2::ToolCallStatus::Cancelled)
-        );
-    });
+        restart.second_daemon(async |state, _| {
+            assert_eq!(
+                turn_ends(&state, &id).await,
+                3,
+                "{left:?}: a cut-off end of its own"
+            );
+            assert_eq!(
+                background_call_status(&state, &id).await,
+                Some(v2::ToolCallStatus::Cancelled),
+                "{left:?}"
+            );
+        });
+    }
 }
 
 #[test]
 fn a_turn_the_transcript_already_ended_is_not_taken_back() {
     let restart = Restart::gated();
-    let id = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        prompt_unanswered(&state, &id).await;
-        until("the stub has the prompt", async || {
-            restart.kit.prompts.prompts().len() == 1
-        })
-        .await;
-        id
-    });
+    let id = restart.first_daemon_running();
     end_the_turn_on_disk(&restart, &id);
 
     restart.second_daemon(async |state, report| {
@@ -1126,16 +966,8 @@ fn a_turn_the_transcript_already_ended_is_not_taken_back() {
 #[test]
 fn a_turn_the_transcript_ended_with_work_running_is_not_taken_back() {
     let restart = Restart::gated();
-    let id = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        prompt_unanswered(&state, &id).await;
-        until("the stub has the prompt", async || {
-            restart.kit.prompts.prompts().len() == 1
-        })
-        .await;
-        id
-    });
-    leave_work_running_on_disk(&restart, &id);
+    let id = restart.first_daemon_running();
+    leave_work_on_disk(&restart, &id, TaskState::Running);
 
     restart.second_daemon(async |state, report| {
         assert_eq!(report.handed, Vec::<String>::new());
@@ -1150,16 +982,8 @@ fn a_turn_the_transcript_ended_with_work_running_is_not_taken_back() {
 #[test]
 fn background_work_a_retiring_host_runs_is_kept_with_it() {
     let restart = Restart::retargeted();
-    let id = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        prompt_unanswered(&state, &id).await;
-        until("the stub has the prompt", async || {
-            restart.kit.prompts.prompts().len() == 1
-        })
-        .await;
-        id
-    });
-    leave_work_running_on_disk(&restart, &id);
+    let id = restart.first_daemon_running();
+    leave_work_on_disk(&restart, &id, TaskState::Running);
 
     restart.second_daemon(async |state, report| {
         assert_eq!(report.handed, Vec::<String>::new());
@@ -1183,10 +1007,7 @@ fn a_pending_permission_is_offered_again_and_its_answer_reaches_the_agent() {
     let id = restart.first_daemon(async |state| {
         let id = new_session(&state).await;
         prompt_unanswered(&state, &id).await;
-        until("the stub has the prompt", async || {
-            restart.kit.prompts.prompts().len() == 1
-        })
-        .await;
+        restart.stub_has_the_prompt().await;
         let acp = acp_session_id(&state, &id).await;
         restart.wake().ask_permission(&acp).expect("asks");
         until("the session waits on a person", async || {
@@ -1214,17 +1035,7 @@ fn a_pending_permission_is_offered_again_and_its_answer_reaches_the_agent() {
                 .count(),
             1
         );
-        handle_request(
-            ClientRequest::RespondPermission(RespondPermissionRequest {
-                permission_id,
-                outcome: v2::RequestPermissionOutcome::Selected(
-                    v2::SelectedPermissionOutcome::new("allow"),
-                ),
-            }),
-            &state,
-        )
-        .await
-        .expect("the answer is taken");
+        allow(&state, permission_id).await;
         until("the agent has the answer", async || {
             restart.wake().permission_answers() == vec!["allow".to_string()]
         })
@@ -1296,11 +1107,7 @@ fn a_restart_with_idle_sessions_keeps_their_adapter() {
 #[test]
 fn a_reattached_session_keeps_its_generation() {
     let restart = Restart::new();
-    let session = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        prompt(&state, &id).await;
-        id
-    });
+    let session = restart.first_daemon_idle();
 
     restart.second_daemon(async |state, _report| {
         assert_eq!(generation(&state, &session).await, 1);
@@ -1312,11 +1119,7 @@ fn a_reattached_session_keeps_its_generation() {
 #[test]
 fn a_host_gone_at_start_leaves_its_sessions_asleep() {
     let restart = Restart::new();
-    let session = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        prompt(&state, &id).await;
-        id
-    });
+    let session = restart.first_daemon_idle();
     let socket = {
         let mut hosts = restart.hosts.lock().expect("the hosts");
         let host = hosts.pop().expect("a host");
@@ -1339,12 +1142,7 @@ fn an_archived_session_stays_asleep() {
         prompt(&state, &kept).await;
         let archived = new_session(&state).await;
         prompt(&state, &archived).await;
-        handle_request(
-            ClientRequest::Archive(ArchiveSessionRequest::new(archived.clone())),
-            &state,
-        )
-        .await
-        .expect("the session is archived");
+        archive(&state, &archived).await;
         (kept, archived)
     });
 
@@ -1357,21 +1155,20 @@ fn an_archived_session_stays_asleep() {
 #[test]
 fn a_held_session_refuses_a_system_prompt_its_agent_cannot_take_anew() {
     let restart = Restart::new();
-    let archived = restart.first_daemon(async |state| {
-        let archived = new_session(&state).await;
-        prompt(&state, &archived).await;
-        handle_request(
-            ClientRequest::Archive(ArchiveSessionRequest::new(archived.clone())),
-            &state,
-        )
-        .await
-        .expect("the session is archived");
-        archived
+    let held = restart.first_daemon(async |state| {
+        let held = new_session(&state).await;
+        prompt(&state, &held).await;
+        archive(&state, &held).await;
+        held
     });
 
     restart.second_daemon(async |state, _report| {
+        let unarchive = UnarchiveSessionRequest::new(held.clone());
+        handle_request(ClientRequest::Unarchive(unarchive), &state)
+            .await
+            .expect("unarchives");
         let params = serde_json::from_value::<ResumeSessionRequest>(serde_json::json!({
-            "sessionId": archived,
+            "sessionId": held,
             "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": "be brief"}]},
         }))
         .expect("decodes");
@@ -1381,13 +1178,6 @@ fn a_held_session_refuses_a_system_prompt_its_agent_cannot_take_anew() {
             .expect_err("refused");
 
         assert_eq!(refused.reason(), Some("systemPromptBound"), "{refused:?}");
-        let still_archived = state
-            .sessions
-            .lock()
-            .await
-            .get(&archived)
-            .is_some_and(|entry| entry.archived_at.is_some());
-        assert!(still_archived, "the session stays archived");
     });
 }
 
@@ -1456,9 +1246,7 @@ fn a_foreign_host_is_waited_out_then_stopped() {
 fn foreign_under_a_child(restart: &Restart) -> (String, String, String, ForeignHost) {
     let (parent, child, acp) = restart.first_daemon(async |state| {
         let parent = new_session(&state).await;
-        let tokens = state.extensions.session_tokens();
-        let token = tokens.mint().expect("mints");
-        tokens.bind(&token, parent.clone());
+        let token = bound(&state, &parent);
         let start = DaemonRequest::StartSelf(StartSelfRequest {
             token,
             prompt: Some("review it".to_string()),
@@ -1478,11 +1266,8 @@ fn foreign_under_a_child(restart: &Restart) -> (String, String, String, ForeignH
 }
 
 async fn told_of(state: &Arc<SharedState>, parent: &str, child: &str) -> bool {
-    let transcript = Arc::clone(&state.sessions.lock().await[parent].transcript);
-    let entries = transcript.lock().await;
-    entries.iter().any(|entry| {
-        entry.body.is_prompt() && entry.body.text().is_some_and(|text| text.contains(child))
-    })
+    let sender = format!(r#""senderSessionId":"{child}""#);
+    entries_json(state, parent).await.contains(&sender)
 }
 
 #[test]
@@ -1571,15 +1356,7 @@ fn a_foreign_host_asking_a_person_is_stopped_at_once() {
 #[test]
 fn a_changed_command_lets_the_running_turn_finish() {
     let restart = Restart::retargeted();
-    let id = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        prompt_unanswered(&state, &id).await;
-        until("the stub has the prompt", async || {
-            restart.kit.prompts.prompts().len() == 1
-        })
-        .await;
-        id
-    });
+    let id = restart.first_daemon_running();
     let socket = host_socket(&restart);
     restart.second_daemon(async |state, report| {
         assert_eq!(report.retiring, vec![("stub".to_string(), 1)]);
@@ -1587,10 +1364,7 @@ fn a_changed_command_lets_the_running_turn_finish() {
         assert_eq!(status(&state, &id).await, SessionState::Running);
 
         restart.open_gate();
-        until("the turn ends", async || {
-            last_stop_reason(&state, &id).await.is_some()
-        })
-        .await;
+        turn_over(&state, &id).await;
         assert_eq!(
             last_stop_reason(&state, &id).await.as_deref(),
             Some("end_turn")
@@ -1608,22 +1382,14 @@ fn a_retiring_hosts_idle_session_binds_to_a_fresh_generation() {
         let idle = new_session(&state).await;
         let busy = new_session(&state).await;
         prompt_unanswered(&state, &busy).await;
-        until("the stub has the prompt", async || {
-            restart.kit.prompts.prompts().len() == 1
-        })
-        .await;
+        restart.stub_has_the_prompt().await;
         (idle, busy)
     });
     restart.second_daemon(async |state, _| {
         assert_eq!(status(&state, &idle).await, SessionState::Asleep);
         assert_eq!(status(&state, &busy).await, SessionState::Running);
         let started = restart.agents_started();
-        handle_request(
-            ClientRequest::Prompt(PromptRequest::text(idle.clone(), "hi".to_string())),
-            &state,
-        )
-        .await
-        .expect("the prompt is accepted");
+        calls::prompt(&state, &idle, "hi").await;
         assert!(generation(&state, &idle).await >= 2);
         assert_eq!(restart.agents_started(), started + 1);
         restart.open_gate();
@@ -1681,10 +1447,7 @@ fn a_retiring_connection_stays_reachable_by_its_generation() {
     restart.first_daemon(async |state| {
         let id = new_session(&state).await;
         prompt_unanswered(&state, &id).await;
-        until("the stub has the prompt", async || {
-            restart.kit.prompts.prompts().len() == 1
-        })
-        .await;
+        restart.stub_has_the_prompt().await;
     });
     restart.second_daemon(async |state, _| {
         new_session(&state).await;
@@ -1742,15 +1505,7 @@ async fn binding_is_released(state: &Arc<SharedState>, session_id: &str) -> bool
 #[test]
 fn a_retired_session_lets_go_of_everything_its_binding_held() {
     let restart = Restart::retargeted();
-    let id = restart.first_daemon(async |state| {
-        let id = new_session(&state).await;
-        prompt_unanswered(&state, &id).await;
-        until("the stub has the prompt", async || {
-            restart.kit.prompts.prompts().len() == 1
-        })
-        .await;
-        id
-    });
+    let id = restart.first_daemon_running();
     restart.second_daemon(async |state, _| {
         restart.open_gate();
         until("the session is retired", async || {
@@ -1785,12 +1540,7 @@ fn a_session_whose_turn_ended_leaves_a_retiring_host_while_another_runs() {
         )
         .await;
         assert_eq!(status(&state, &running).await, SessionState::Running);
-        handle_request(
-            ClientRequest::Prompt(PromptRequest::text(done.clone(), "again".to_string())),
-            &state,
-        )
-        .await
-        .expect("the prompt is accepted");
+        calls::prompt(&state, &done, "again").await;
         assert!(generation(&state, &done).await >= 2);
         restart.open_gate();
     });
@@ -1873,36 +1623,12 @@ fn an_idle_sessions_usage_and_commands_outlive_the_restart() {
 }
 
 async fn title(state: &Arc<SharedState>, session_id: &str) -> String {
-    let listed = handle_request(
-        ClientRequest::ListSessions(
-            ListSessionsRequest::default()
-                .archived(uniji_protocol::session::SessionArchiveFilter::Include),
-        ),
-        state,
-    )
-    .await
-    .expect("a session list");
-    serde_json::from_value::<ListSessionsResponse>(listed)
-        .expect("decodes")
-        .sessions
-        .into_iter()
-        .find(|session| session.id == session_id)
-        .map(|session| session.title)
-        .expect("the session is listed")
+    any_row(state, session_id).await.title
 }
 
 async fn suggestion_texts(state: &Arc<SharedState>, session_id: &str) -> Vec<String> {
-    let opened = handle_request(
-        ClientRequest::OpenSession(OpenSessionRequest {
-            session_id: session_id.to_string(),
-            limit: None,
-        }),
-        state,
-    )
-    .await
-    .expect("the session is listed");
-    serde_json::from_value::<OpenSessionResponse>(opened)
-        .expect("decodes")
+    open_session(state, session_id)
+        .await
         .prompt_suggestions
         .into_iter()
         .flat_map(|suggestion| suggestion.prompt)

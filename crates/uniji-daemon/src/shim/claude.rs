@@ -5,13 +5,13 @@ use std::path::Path;
 
 use serde_json::Value;
 use uniji_config::{
-    FileModifyInput, FileModifyResult, FileOperation, FileReadInput, FileReadResult, HookInput,
-    ProfileContent, ShellInput, ShellResult, TextContent, ToolHookInput, ToolProfile,
-    WebFetchResult, WebSearchItem, WebSearchResult,
+    FileModifyResult, FileOperation, FileReadResult, HookInput, ProfileContent, ShellResult,
+    TextContent, ToolHookInput, ToolProfile, WebFetchResult, WebSearchItem, WebSearchResult,
 };
 
 use super::format::{
-    self, AFTER, BEFORE, Entries, PROMPT, START, mcp_result, text, web_fetch, web_search,
+    self, AFTER, BEFORE, Entries, PROMPT, START, absolute, file_modify, file_read, mcp_result,
+    shell, text, web_fetch, web_search,
 };
 use super::{Agent, Machine, ShimFile};
 
@@ -144,38 +144,20 @@ fn read_call(event: &str, payload: &Value) -> Result<ToolHookInput, String> {
 /// The portable view of a call, by what the call does. `Monitor` runs a command as `Bash`
 /// does, so a guard on shell commands sees it.
 fn profile(tool: &str, input: &Value, cwd: &str) -> Option<ToolProfile> {
-    let path = |key: &str| {
-        let path = Path::new(cwd).join(input.get(key)?.as_str()?);
-        Some(path.to_string_lossy().into_owned())
-    };
-    let modify = |operation| ToolProfile::FileModify {
-        input: FileModifyInput {
-            operations: vec![operation],
-        },
-        result: None,
-    };
+    let path = |key: &str| Some(absolute(cwd, input.get(key)?.as_str()?));
+    let modify = |operation| file_modify(vec![operation]);
     Some(match tool {
-        "Bash" | "PowerShell" | "Monitor" => ToolProfile::Shell {
-            input: ShellInput {
-                command: text(input, "command")?,
-            },
-            result: None,
-        },
-        "Read" => ToolProfile::FileRead {
-            input: FileReadInput {
-                path: path("file_path")?,
-            },
-            result: None,
-        },
+        "Bash" | "PowerShell" | "Monitor" => shell(input)?,
+        "Read" => file_read(path("file_path")?),
         "Edit" => modify(FileOperation::Edit {
             path: path("file_path")?,
-        }),
+        })?,
         "NotebookEdit" => modify(FileOperation::Edit {
             path: path("notebook_path")?,
-        }),
+        })?,
         "Write" => modify(FileOperation::Write {
             path: path("file_path")?,
-        }),
+        })?,
         "WebFetch" => web_fetch(input)?,
         "WebSearch" => web_search(input)?,
         _ => return None,

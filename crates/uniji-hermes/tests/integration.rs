@@ -17,6 +17,8 @@ mod config;
 #[cfg(feature = "testing")]
 mod drop;
 #[cfg(feature = "testing")]
+mod external_links;
+#[cfg(feature = "testing")]
 mod features;
 #[cfg(feature = "testing")]
 mod files;
@@ -47,6 +49,7 @@ mod prompt_key;
 #[cfg(feature = "testing")]
 mod protocol;
 mod push;
+mod push_ask;
 #[cfg(feature = "testing")]
 mod relayed_mutations;
 mod shared;

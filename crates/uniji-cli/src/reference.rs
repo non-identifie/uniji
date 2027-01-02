@@ -32,6 +32,13 @@ pub struct Step {
     pub capture: Option<Capture>,
 }
 
+const fn step(command: &'static str) -> Step {
+    Step {
+        command,
+        capture: None,
+    }
+}
+
 /// A shell variable a [`Step`] sets.
 #[derive(Debug)]
 pub struct Capture {
@@ -63,14 +70,8 @@ pub const RECIPES: &[Recipe] = &[
             from the variables the daemon sets in the agent's environment. The title replaces \
             the session's, a person's included.",
         steps: &[
-            Step {
-                command: "uniji session rename \"Parser fixed, ready for review\"",
-                capture: None,
-            },
-            Step {
-                command: "uniji session archive",
-                capture: None,
-            },
+            step("uniji session rename \"Parser fixed, ready for review\""),
+            step("uniji session archive"),
         ],
     },
     Recipe {
@@ -79,10 +80,7 @@ pub const RECIPES: &[Recipe] = &[
             offers. `--option` sets any other option by the `configId` that `session show --json` \
             lists under `settings`. A value only a person can confirm exits 6, unchanged. An agent \
             holding the session tools calls `configure_session` instead.",
-        steps: &[Step {
-            command: "uniji session set \"$ID\" --model opus --effort high",
-            capture: None,
-        }],
+        steps: &[step("uniji session set \"$ID\" --model opus --effort high")],
     },
     Recipe {
         title: "Send to a session and wait for its turn",
@@ -92,18 +90,9 @@ pub const RECIPES: &[Recipe] = &[
             last N turns, the running one included. An agent holding the session tools calls \
             `send_message`, `wait_session` and `read_reply` instead.",
         steps: &[
-            Step {
-                command: "uniji session send \"$ID\" \"Run the whole test suite\"",
-                capture: None,
-            },
-            Step {
-                command: "uniji session wait \"$ID\" --until requires_action --timeout 600",
-                capture: None,
-            },
-            Step {
-                command: "uniji session tail \"$ID\"",
-                capture: None,
-            },
+            step("uniji session send \"$ID\" \"Run the whole test suite\""),
+            step("uniji session wait \"$ID\" --until requires_action --timeout 600"),
+            step("uniji session tail \"$ID\""),
         ],
     },
     Recipe {
@@ -112,10 +101,7 @@ pub const RECIPES: &[Recipe] = &[
             work raised leaves the session `idle` with `needsUser` set. A listing asks the daemon \
             that runs and never starts one. A person reads and answers what a session asks with \
             `uniji session answer`, which is refused inside a session.",
-        steps: &[Step {
-            command: "uniji session list --state requires_action --json",
-            capture: None,
-        }],
+        steps: &[step("uniji session list --state requires_action --json")],
     },
 ];
 

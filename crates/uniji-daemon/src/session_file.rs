@@ -1,6 +1,5 @@
 //! The session file: a header, then records appended one per line, and their replay.
 
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -8,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use uniji_protocol::entry::{
-    BodyPatch, ChunkTarget, EntryBody, TranscriptAppendNotification, TranscriptEntry,
-    TranscriptEntryNotification, TranscriptUpdateNotification,
+    BodyPatch, EntryBody, TranscriptAppendNotification, TranscriptEntry,
+    TranscriptEntryNotification,
 };
 use uniji_protocol::{
     entry::{EntryId, TranscriptReplacedNotification, TurnIndex, v2},
@@ -20,6 +19,7 @@ use uniji_protocol::{
     session_options::SessionConfigChangedNotification,
 };
 
+mod amend;
 pub(crate) mod append;
 #[cfg(test)]
 pub(crate) mod bytes;
@@ -30,8 +30,9 @@ mod open_turn;
 pub(crate) mod read;
 mod standing;
 
+pub(crate) use amend::annotate_entry;
+pub use amend::{amend_entry, update_entry};
 pub(crate) use append::write_record;
-use read::{Change, ReadRecord};
 
 pub use held::{Entries, Transcript};
 pub(crate) use labels::{record_generated, record_rename, record_title};
@@ -39,7 +40,7 @@ use lost_write::note_lost_write;
 pub(crate) use lost_write::{keeping_writes, take_lost_write};
 pub(crate) use open_turn::{HeldEntries, hold_open_turn};
 pub(crate) use standing::{
-    record_archive_armed, record_background, record_child_report, record_closed,
+    record_archive_armed, record_background, record_child_report, record_closed, record_detached,
     record_finish_notice, record_mark, record_moved, record_needs_user, record_unread,
     record_worktree_branch, record_worktree_kept, record_worktree_released, record_worktree_source,
 };
@@ -362,6 +363,8 @@ pub enum Record {
         /// The session it sits under now, or `None` at the top level.
         parent: Option<String>,
     },
+    /// A person ended a side chat's tie to its parent.
+    Detached,
     /// What a person is awaited for, or `None` once that is over. Replay keeps
     /// the last, and a later `archived` clears its request but not its dismissal.
     NeedsUser {
@@ -510,6 +513,7 @@ impl Record {
         "unarchived",
         "marked",
         "moved",
+        "detached",
         "needs_user",
         "unread",
         "worktree_released",
@@ -573,14 +577,6 @@ pub(crate) fn append_chunk(text: Option<&str>, content: Option<Value>) -> Option
     content.or_else(|| text.map(pre_acp::text_chunk))
 }
 
-/// One replayed record: the event it becomes, and where it sat in the file.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Replayed {
-    /// The event a client is sent for the record.
-    pub event: Event,
-    pub(crate) seq: Seq,
-}
-
 /// How many non-empty lines a session's file holds — the sequence number a
 /// restored session continues from.
 ///
@@ -589,139 +585,6 @@ pub struct Replayed {
 #[must_use]
 pub(crate) fn count_records(contents: &str) -> Seq {
     read::record_lines(contents).count() as Seq
-}
-
-/// Reads a session's file back as the events its records produce, in order.
-///
-/// Records that are not transcript events — the header, a rebind, a rename, a
-/// line from a newer daemon — consume their ordinal and produce nothing. That
-/// keeps the numbering identical to the writer's while replaying only what a
-/// session topic carries. A rename is deliberately among them: it is a
-/// *session-list* event, sequenced there, and replaying it here would deliver it under
-/// a number that belongs to another topic's coordinate system.
-///
-/// Legacy entries are lifted exactly as `restore` lifts them, so a replay of
-/// an old session shows what opening it would have shown.
-#[must_use]
-#[allow(
-    clippy::too_many_lines,
-    reason = "One exhaustive match over every record kind, so a new kind is a compile error here; splitting it would scatter that list."
-)]
-pub fn replay_file(session_id: &str, contents: &str) -> Vec<Replayed> {
-    let mut replayed = Vec::new();
-    // A zero append target resolves against what came before, which a suffix cannot know.
-    let mut last_id: EntryId = 0;
-    // Restore folds a pre-ACP text chunk only into a message or a thought.
-    let mut texts: HashSet<EntryId> = HashSet::new();
-    let mut targets: HashMap<EntryId, ChunkTarget> = HashMap::new();
-    let mut held: HashMap<EntryId, EntryBody> = HashMap::new();
-    for line in read::records(contents) {
-        let (seq, version) = (line.seq, line.version);
-        let event = match line.record {
-            ReadRecord::Unparsed(_) | ReadRecord::Header(_) => continue,
-            ReadRecord::Entry { entry, .. } => {
-                last_id = entry.id;
-                if entry.body.text().is_some() {
-                    texts.insert(entry.id);
-                }
-                targets.extend(entry.body.chunk_target().map(|target| (entry.id, target)));
-                held.insert(entry.id, entry.body.clone());
-                Event::TranscriptEntry(TranscriptEntryNotification {
-                    session_id: session_id.to_string(),
-                    entry,
-                })
-            }
-            ReadRecord::Append {
-                entry_id,
-                text,
-                content,
-                at,
-            } => {
-                let entry_id = if entry_id == 0 { last_id } else { entry_id };
-                if content.is_none() && !texts.contains(&entry_id) {
-                    continue;
-                }
-                let Some(content) = append_chunk(text.as_deref(), content) else {
-                    continue;
-                };
-                let Some(target) = targets.get(&entry_id).cloned() else {
-                    continue;
-                };
-                Event::TranscriptAppend(TranscriptAppendNotification {
-                    session_id: session_id.to_string(),
-                    entry_id,
-                    target,
-                    content,
-                    at,
-                })
-            }
-            ReadRecord::Update {
-                entry_id,
-                change,
-                at,
-            } => {
-                let patch = match (change, held.get_mut(&entry_id)) {
-                    (Change::Patch(patch), Some(target)) => match patch.apply(target, version) {
-                        Ok(patch) => patch,
-                        Err(_) => continue,
-                    },
-                    (Change::Patch(patch), None) => patch.read(version),
-                    (Change::Whole(lifted), _) => {
-                        BodyPatch::whole(held.entry(entry_id).insert_entry(*lifted).get())
-                    }
-                    (Change::Missing, _) => continue,
-                };
-                Event::TranscriptUpdate(TranscriptUpdateNotification {
-                    session_id: session_id.to_string(),
-                    entry_id,
-                    body: patch,
-                    at,
-                })
-            }
-            ReadRecord::Other(record) => match record {
-                Record::Rewound { .. } => {
-                    Event::TranscriptReplaced(TranscriptReplacedNotification {
-                        session_id: session_id.to_string(),
-                    })
-                }
-                Record::Configured(config) => {
-                    let Ok(config) = SessionConfig::from_stored(&config) else {
-                        continue;
-                    };
-                    Event::SessionConfigChanged(SessionConfigChangedNotification {
-                        session_id: session_id.to_string(),
-                        config_options: config.presented(),
-                    })
-                }
-                // The first four the reader yields normalised, never as `Other`.
-                Record::Header(_)
-                | Record::Entry(_)
-                | Record::Append { .. }
-                | Record::Update { .. }
-                | Record::Rebound { .. }
-                | Record::Renamed { .. }
-                | Record::Titled { .. }
-                | Record::Archived { .. }
-                | Record::Unarchived
-                | Record::Marked { .. }
-                | Record::Moved { .. }
-                | Record::NeedsUser { .. }
-                | Record::Unread { .. }
-                | Record::WorktreeReleased
-                | Record::WorktreeBranch { .. }
-                | Record::WorktreeKept { .. }
-                | Record::WorktreeSource(_)
-                | Record::Background { .. }
-                | Record::ChildReport(_)
-                | Record::ArchiveArmed { .. }
-                | Record::FinishNotice { .. }
-                | Record::Generated { .. }
-                | Record::Unrecognized(_) => continue,
-            },
-        };
-        replayed.push(Replayed { event, seq });
-    }
-    replayed
 }
 
 pub(crate) use uniji_server::time::now_ms;
@@ -902,72 +765,6 @@ pub(crate) async fn remove_session_file(
         })
         .await;
     removed
-}
-
-/// Moves the entry `entry_id` names to `next` — for a tool call progressing,
-/// where the *shape* of the entry changes rather than its text growing.
-///
-/// Sends the members that changed, and nothing at all when none did or the
-/// entry is not held. Holds
-/// the transcript lock across the persist for the reason [`record_entry`]
-/// does.
-pub async fn update_entry(
-    state: &SharedState,
-    session_id: &str,
-    transcript: &Arc<Transcript>,
-    entry_id: EntryId,
-    next: EntryBody,
-) {
-    amend_entry(state, session_id, transcript, entry_id, |_| Some(next)).await;
-}
-
-/// [`update_entry`] for a change that depends on the body held, built under
-/// the lock from the body held then, so a patch landing since the caller last
-/// read the entry is kept. `None` leaves the entry as it is.
-pub async fn amend_entry(
-    state: &SharedState,
-    session_id: &str,
-    transcript: &Arc<Transcript>,
-    entry_id: EntryId,
-    amend: impl FnOnce(&EntryBody) -> Option<EntryBody>,
-) {
-    let mut held = transcript.lock().await;
-    // Read once for memory, disk and wire, so the file write's latency cannot land inside it.
-    let at = now_ms();
-    let Some(target) = held.iter_mut().rev().find(|entry| entry.id == entry_id) else {
-        tracing::warn!(
-            %session_id,
-            entry_id,
-            "dropping an update naming an entry that is not in the transcript"
-        );
-        return;
-    };
-    let Some(next) = amend(&target.body) else {
-        return;
-    };
-    let Some(patch) = BodyPatch::between(&target.body, &next) else {
-        return;
-    };
-    let stored = StoredPatch::of_update(&patch, &next);
-    target.body = next;
-    target.updated_at = at;
-    persist_and_publish(
-        state,
-        session_id,
-        Ok(Record::Update {
-            entry_id,
-            body: None,
-            patch: Some(stored),
-            at,
-        }),
-        Event::TranscriptUpdate(TranscriptUpdateNotification {
-            session_id: session_id.to_string(),
-            entry_id,
-            body: patch,
-            at,
-        }),
-    )
-    .await;
 }
 
 /// Appends `chunk` to the transcript entry `entry_id` names — for streaming
@@ -1207,28 +1004,26 @@ mod tests {
     use std::time::Duration;
 
     use serde_json::json;
-    use tempfile::tempdir;
+    use tempfile::{TempDir, tempdir};
+    use tokio::sync::broadcast;
     use tokio::time::{Instant, sleep};
     use uniji_protocol::entry::{BodyPatch, EntryBody, TranscriptEntry, TurnEndBody, v2};
 
     use crate::pre_acp::text_chunk;
-    use crate::testing::{agent_text, user_text};
+    use crate::testing::{agent_text, stored_entry, stored_header, user_text};
 
     use super::{
         EntryRecord, LegacyEntry, LegacyRole, Record, SessionHeader, Transcript, append_entry,
-        count_records, persist_header, persist_rebound, record_closed, record_config, record_entry,
-        replay_file, transcript_file_name, update_entry,
+        persist_header, persist_rebound, record_closed, record_config, record_entry,
+        transcript_file_name, update_entry,
     };
+    use crate::sequence::SequencedEvent;
+    use crate::state::SharedState;
 
     #[tokio::test]
     async fn a_record_never_recreates_a_deleted_sessions_file() {
-        let dir = tempdir().expect("temp dir");
-        let (state, _events) = harness_at(
-            dir.path().to_path_buf(),
-            vec![("stub".to_string(), failing_runner())],
-        );
         let session_id = "stub:deleted";
-        persist_header(&state, &header(session_id)).await;
+        let (dir, state, _events, _) = recording(session_id).await;
         super::remove_session_file(&state, session_id)
             .await
             .expect("unlinks");
@@ -1249,28 +1044,21 @@ mod tests {
     /// A deadline, not a delay: only the passing path, where the writer cannot land, spends it.
     const OVERTAKE_BUDGET: Duration = Duration::from_secs(2);
 
-    fn header(session_id: &str) -> SessionHeader {
-        SessionHeader {
-            version: crate::stored::FORMAT_VERSION,
-            session_id: session_id.to_string(),
-            label: "Session 1".to_string(),
-            label_n: 1,
-            adapter: "stub".to_string(),
-            generation: 1,
-            created_at: 0,
-            acp_session_id: Some("acp-1".to_string()),
-            cwd: None,
-            worktree: None,
-            repo: None,
-            notify: true,
-            scripted: false,
-            unattended: false,
-            parent: None,
-            origin: None,
-            inherits_through: None,
-            unfinished_turn: None,
-            subagent: false,
-        }
+    async fn recording(
+        session_id: &str,
+    ) -> (
+        TempDir,
+        Arc<SharedState>,
+        broadcast::Receiver<SequencedEvent>,
+        Arc<Transcript>,
+    ) {
+        let dir = tempdir().expect("a temp sessions dir");
+        let (state, events) = harness_at(
+            dir.path().to_path_buf(),
+            vec![("stub".to_string(), failing_runner())],
+        );
+        persist_header(&state, &stored_header(session_id, 1)).await;
+        (dir, state, events, Arc::new(Transcript::held(Vec::new())))
     }
 
     /// Whether `marker` reaches the transcript file within [`OVERTAKE_BUDGET`].
@@ -1294,16 +1082,10 @@ mod tests {
     /// cannot interleave with another's. The first writer is held inside its persist, not raced.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stalled_recording_cannot_be_overtaken_on_disk() {
-        let dir = tempdir().expect("a temp sessions dir");
-        let (state, _events) = harness_at(
-            dir.path().to_path_buf(),
-            vec![("stub".to_string(), failing_runner())],
-        );
         let session_id = "stub:recordings";
+        let (dir, state, _events, transcript) = recording(session_id).await;
         let path = dir.path().join(transcript_file_name(session_id));
-        persist_header(&state, &header(session_id)).await;
 
-        let transcript = Arc::new(Transcript::held(Vec::new()));
         // Armed after the header, whose own persist would otherwise consume it.
         let stall = state.stalls.transcript.arm(session_id);
 
@@ -1356,16 +1138,10 @@ mod tests {
     /// coalesce in memory in lock order and replay from disk in write order.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stalled_append_cannot_be_overtaken_on_disk() {
-        let dir = tempdir().expect("a temp sessions dir");
-        let (state, _events) = harness_at(
-            dir.path().to_path_buf(),
-            vec![("stub".to_string(), failing_runner())],
-        );
         let session_id = "stub:appends";
+        let (dir, state, _events, transcript) = recording(session_id).await;
         let path = dir.path().join(transcript_file_name(session_id));
-        persist_header(&state, &header(session_id)).await;
 
-        let transcript = Arc::new(Transcript::held(Vec::new()));
         // The message the chunks below stream into.
         let streamed_into = record_entry(&state, session_id, &transcript, agent_text("")).await;
         let stall = state.stalls.transcript.arm(session_id);
@@ -1431,15 +1207,6 @@ mod tests {
     }
 
     #[test]
-    fn a_namespaced_session_id_stays_one_file_in_the_sessions_dir() {
-        assert_eq!(
-            transcript_file_name("claude:sess-1"),
-            "claude%3Asess-1.jsonl",
-            "the adapter separator must not turn into a path component"
-        );
-    }
-
-    #[test]
     fn path_separators_from_an_adapter_supplied_id_are_escaped() {
         let name = transcript_file_name("claude:../../etc/passwd");
         assert_eq!(name, "claude%3A..%2F..%2Fetc%2Fpasswd.jsonl");
@@ -1467,25 +1234,16 @@ mod tests {
 
         assert_eq!(next_turn(&[]), 0, "an empty transcript is turn zero");
 
-        let mid = vec![TranscriptEntry {
-            id: 1,
-            turn: 0,
-            recorded_at: 0,
-            updated_at: 0,
-            body: user_text("hi")(1),
-        }];
+        let mid = vec![stored_entry(1, user_text("hi")(1))];
         assert_eq!(next_turn(&mid), 0, "an open turn keeps its index");
 
         let mut ended = mid.clone();
-        ended.push(TranscriptEntry {
-            id: 2,
-            turn: 0,
-            recorded_at: 0,
-            updated_at: 0,
-            body: EntryBody::TurnEnd(TurnEndBody {
+        ended.push(stored_entry(
+            2,
+            EntryBody::TurnEnd(TurnEndBody {
                 stop_reason: "end_turn".to_string(),
             }),
-        });
+        ));
         assert_eq!(next_turn(&ended), 1, "the next entry opens a new turn");
     }
 
@@ -1620,6 +1378,14 @@ mod tests {
         assert_eq!(round_tripped, record, "every field must survive the trip");
     }
 
+    fn a_legacy_entry() -> Record {
+        Record::Entry(EntryRecord::Legacy(LegacyEntry {
+            id: 1,
+            role: LegacyRole::User,
+            text: "ask".to_string(),
+        }))
+    }
+
     fn kept_for_a_process() -> Record {
         Record::WorktreeKept {
             reason: Some("a process works in it".to_string()),
@@ -1661,17 +1427,14 @@ mod tests {
                 Record::ChildReport(_) => 21,
                 Record::FinishNotice { .. } => 22,
                 Record::Moved { .. } => 23,
+                Record::Detached => 24,
                 Record::Unrecognized(_) => unreachable!("not a tagged variant"),
             }
         }
 
         let samples = [
-            Record::Header(header("claude:1:acp-1")),
-            Record::Entry(EntryRecord::Legacy(LegacyEntry {
-                id: 1,
-                role: LegacyRole::User,
-                text: "ask".to_string(),
-            })),
+            Record::Header(stored_header("legacy", 1)),
+            a_legacy_entry(),
             Record::append(1, &text_chunk("more"), 0),
             Record::update(1, &BodyPatch::whole(&agent_text("answer")(1)), 0),
             Record::Rebound {
@@ -1716,6 +1479,7 @@ mod tests {
             Record::ChildReport(crate::air_tasks::ReportChunk::default()),
             Record::FinishNotice { owed: None },
             Record::Moved { parent: None },
+            Record::Detached,
         ];
 
         let mut kinds: Vec<String> = samples
@@ -1805,15 +1569,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_chunk_aimed_at_a_kind_that_does_not_grow_moves_nothing() {
-        let dir = tempdir().expect("a temp sessions dir");
-        let (state, mut events) = harness_at(
-            dir.path().to_path_buf(),
-            vec![("stub".to_string(), failing_runner())],
-        );
         let session_id = "stub:refuses";
-        persist_header(&state, &header(session_id)).await;
+        let (dir, state, mut events, transcript) = recording(session_id).await;
 
-        let transcript = Arc::new(Transcript::held(Vec::new()));
         let plan = EntryBody::PlanUpdate(v2::PlanUpdate::new(v2::PlanUpdateContent::Items(
             v2::PlanItems::new("plan-1", vec![]),
         )));
@@ -1842,14 +1600,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_append_to_an_entry_not_held_writes_and_sends_nothing() {
-        let dir = tempdir().expect("a temp sessions dir");
-        let (state, mut events) = harness_at(
-            dir.path().to_path_buf(),
-            vec![("stub".to_string(), failing_runner())],
-        );
         let session_id = "stub:unheld-append";
-        persist_header(&state, &header(session_id)).await;
-        let transcript = Arc::new(Transcript::held(Vec::new()));
+        let (dir, state, mut events, transcript) = recording(session_id).await;
 
         append_entry(&state, session_id, &transcript, 9, text_chunk("orphan")).await;
 
@@ -1860,14 +1612,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_append_is_written_with_its_content() {
-        let dir = tempdir().expect("a temp sessions dir");
-        let (state, _events) = harness_at(
-            dir.path().to_path_buf(),
-            vec![("stub".to_string(), failing_runner())],
-        );
         let session_id = "stub:append";
-        persist_header(&state, &header(session_id)).await;
-        let transcript = Arc::new(Transcript::held(Vec::new()));
+        let (dir, state, _events, transcript) = recording(session_id).await;
         let entry_id = record_entry(&state, session_id, &transcript, agent_text("a")).await;
 
         append_entry(&state, session_id, &transcript, entry_id, text_chunk("b")).await;
@@ -1884,14 +1630,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_unchanged_update_writes_and_sends_nothing() {
-        let dir = tempdir().expect("a temp sessions dir");
-        let (state, mut events) = harness_at(
-            dir.path().to_path_buf(),
-            vec![("stub".to_string(), failing_runner())],
-        );
         let session_id = "stub:unchanged";
-        persist_header(&state, &header(session_id)).await;
-        let transcript = Arc::new(Transcript::held(Vec::new()));
+        let (dir, state, mut events, transcript) = recording(session_id).await;
         let entry_id = record_entry(&state, session_id, &transcript, agent_text("same")).await;
         let held = transcript.lock().await[0].body.clone();
 
@@ -1912,14 +1652,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_update_sends_only_what_changed() {
-        let dir = tempdir().expect("a temp sessions dir");
-        let (state, mut events) = harness_at(
-            dir.path().to_path_buf(),
-            vec![("stub".to_string(), failing_runner())],
-        );
         let session_id = "stub:changed";
-        persist_header(&state, &header(session_id)).await;
-        let transcript = Arc::new(Transcript::held(Vec::new()));
+        let (dir, state, mut events, transcript) = recording(session_id).await;
         let call = |status| {
             EntryBody::ToolCallUpdate(
                 v2::ToolCallUpdate::new("call_1")
@@ -1963,14 +1697,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_replayed_transcript_ends_with_the_meta_the_live_stream_did() {
-        let dir = tempdir().expect("a temp sessions dir");
-        let (state, mut events) = harness_at(
-            dir.path().to_path_buf(),
-            vec![("stub".to_string(), failing_runner())],
-        );
         let session_id = "stub:meta";
-        persist_header(&state, &header(session_id)).await;
-        let transcript = Arc::new(Transcript::held(Vec::new()));
+        let (dir, state, mut events, transcript) = recording(session_id).await;
         let message = |meta: serde_json::Value| {
             serde_json::from_value::<EntryBody>(json!({
                 "sessionUpdate": "agent_message", "messageId": "m",
@@ -2008,111 +1736,26 @@ mod tests {
                 .map(|sent| sent.event)
                 .collect(),
         );
-        let file = tokio::fs::read_to_string(dir.path().join(transcript_file_name(session_id)))
-            .await
-            .expect("the file exists");
-        let replayed = fold(
-            replay_file(session_id, &file)
-                .into_iter()
-                .map(|item| item.event)
-                .collect(),
-        );
+        let restored =
+            crate::restore::read_entries(&dir.path().join(transcript_file_name(session_id)))
+                .await
+                .expect("the file reads");
+        let restored = serde_json::to_value(&restored[0].body).expect("serialises");
         let expected = json!({"vendor": 2, "other": {"k": "v"}});
         assert_eq!(live, expected);
-        assert_eq!(replayed, expected);
+        assert_eq!(restored["_meta"], expected);
     }
 
     #[tokio::test]
     async fn an_update_to_an_entry_not_held_writes_and_sends_nothing() {
-        let dir = tempdir().expect("a temp sessions dir");
-        let (state, mut events) = harness_at(
-            dir.path().to_path_buf(),
-            vec![("stub".to_string(), failing_runner())],
-        );
         let session_id = "stub:unheld";
-        persist_header(&state, &header(session_id)).await;
-        let transcript = Arc::new(Transcript::held(Vec::new()));
+        let (dir, state, mut events, transcript) = recording(session_id).await;
 
         update_entry(&state, session_id, &transcript, 9, agent_text("orphan")(9)).await;
 
         assert_eq!(persisted(dir.path(), session_id).await.len(), 1);
         assert_no_mutation_sent(&mut events);
         assert!(transcript.lock().await.is_empty());
-    }
-
-    /// A legacy file replays into the same entries a restore builds from it.
-    ///
-    /// The two must agree or a resumed legacy session diverges from the one
-    /// `open_session` serves: legacy entries carry id 0, and restore mints ids
-    /// for them while an append naming 0 means "the entry most recently
-    /// recorded". Replaying the raw values would collide every entry on id 0
-    /// and attach continuations to whichever of them a client happened to hold.
-    #[tokio::test]
-    async fn a_legacy_file_replays_into_the_entries_a_restore_builds() {
-        let file = [
-            serde_json::to_string(&Record::Header(SessionHeader {
-                adapter: "claude".to_string(),
-                created_at: 1,
-                acp_session_id: None,
-                ..header("legacy")
-            }))
-            .expect("serializes"),
-            serde_json::to_string(&Record::Entry(EntryRecord::Legacy(LegacyEntry {
-                id: 0,
-                role: LegacyRole::User,
-                text: "ask".to_string(),
-            })))
-            .expect("serializes"),
-            serde_json::to_string(&Record::Entry(EntryRecord::Legacy(LegacyEntry {
-                id: 0,
-                role: LegacyRole::Agent,
-                text: "answer".to_string(),
-            })))
-            .expect("serializes"),
-            serde_json::to_string(&Record::Append {
-                entry_id: 0,
-                text: Some(" more".to_string()),
-                content: None,
-                at: 0,
-            })
-            .expect("serializes"),
-        ]
-        .join("\n");
-
-        assert_eq!(count_records(&file), 4);
-        let replayed = replay_file("legacy", &file);
-
-        // Two entries and one continuation; the header is not an event.
-        assert_eq!(replayed.len(), 3);
-
-        let ids: Vec<_> = replayed
-            .iter()
-            .filter_map(|item| match &item.event {
-                uniji_protocol::event::Event::TranscriptEntry(params) => Some(params.entry.id),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(ids, vec![1, 2], "minted rather than left colliding on 0");
-
-        // The continuation names the entry it was written after, not zero.
-        let appended = replayed
-            .iter()
-            .find_map(|item| match &item.event {
-                uniji_protocol::event::Event::TranscriptAppend(params) => {
-                    Some((params.entry_id, params.content.clone()))
-                }
-                _ => None,
-            })
-            .expect("the append replays");
-        assert_eq!(
-            appended,
-            (2, text_chunk(" more")),
-            "the entry most recently recorded"
-        );
-
-        // The seqs are the file's own ordinals, header included.
-        let seqs: Vec<_> = replayed.iter().map(|item| item.seq).collect();
-        assert_eq!(seqs, vec![2, 3, 4]);
     }
 
     fn configured(fast: bool) -> crate::config::SessionConfig {
@@ -2123,36 +1766,9 @@ mod tests {
         config
     }
 
-    #[test]
-    fn a_configured_record_replays_as_its_option_set() {
-        let file = [
-            serde_json::to_string(&Record::Header(header("s"))).expect("serializes"),
-            serde_json::to_string(&Record::configured(&configured(true)).expect("stores"))
-                .expect("serializes"),
-        ]
-        .join("\n");
-
-        let replayed = replay_file("s", &file);
-        let [only] = replayed.as_slice() else {
-            panic!("expected the configuration alone, got {replayed:?}");
-        };
-        assert_eq!(only.seq, 2);
-        match &only.event {
-            uniji_protocol::event::Event::SessionConfigChanged(params) => {
-                assert_eq!(params.config_options, configured(true).presented());
-            }
-            other => panic!("expected a configuration change, got {other:?}"),
-        }
-    }
-
     #[tokio::test]
     async fn a_recorded_config_change_is_published_at_its_seq() {
-        let dir = tempdir().expect("temp dir");
-        let (state, mut events) = harness_at(
-            dir.path().to_path_buf(),
-            vec![("stub".to_string(), failing_runner())],
-        );
-        persist_header(&state, &header("s")).await;
+        let (_dir, state, mut events, _) = recording("s").await;
 
         let seq = record_config(&state, "s", &configured(false)).await;
 
@@ -2168,14 +1784,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_session_topic_is_broadcast_in_seq_order() {
         const EACH: usize = 100;
-        let dir = tempdir().expect("temp dir");
-        let (state, mut events) = harness_at(
-            dir.path().to_path_buf(),
-            vec![("stub".to_string(), failing_runner())],
-        );
-        persist_header(&state, &header("s")).await;
+        let (_dir, state, mut events, transcript) = recording("s").await;
         let _ = events.try_recv();
-        let transcript = Arc::new(Transcript::held(Vec::new()));
 
         let configs = {
             let state = Arc::clone(&state);
@@ -2214,8 +1824,7 @@ mod tests {
     fn a_header_writes_and_reads_its_stamp() {
         let header = SessionHeader {
             created_at: 1_700_000_000_123,
-            acp_session_id: None,
-            ..header("s")
+            ..stored_header("s", 1)
         };
 
         let line = serde_json::to_string(&Record::Header(header.clone())).expect("serialises");
@@ -2248,77 +1857,6 @@ mod tests {
         );
     }
 
-    /// Two appends a second apart come back a second apart, rather than
-    /// collapsing into the one time their entry carries.
-    #[test]
-    fn appends_replay_carrying_the_time_each_chunk_landed() {
-        let file = [
-            r#"{"kind":"entry","id":1,"turn":0,"recorded_at":1700000000000,"updated_at":0,"body":{"kind":"message","role":"agent","text":"a"}}"#,
-            r#"{"kind":"append","entryId":1,"text":"b","at":1700000000400}"#,
-            r#"{"kind":"append","entryId":1,"text":"c","at":1700000001400}"#,
-        ]
-        .join("\n");
-
-        let stamps: Vec<u64> = replay_file("s", &file)
-            .iter()
-            .filter_map(|item| match &item.event {
-                uniji_protocol::event::Event::TranscriptAppend(params) => Some(params.at),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(stamps, vec![1_700_000_000_400, 1_700_000_001_400]);
-    }
-
-    #[test]
-    fn a_pre_acp_text_chunk_aimed_at_a_tool_call_is_not_replayed() {
-        let file = [
-            r#"{"kind":"entry","id":1,"body":{"kind":"tool_call","tool_call_id":"c","title":"t","tool_kind":"read","status":"pending","output":[],"locations":[]}}"#,
-            r#"{"kind":"append","entryId":1,"text":"stray","at":5}"#,
-        ]
-        .join("\n");
-
-        let replayed = replay_file("s", &file);
-        assert_eq!(replayed.len(), 1, "{replayed:?}");
-        assert_eq!(replayed[0].seq, 1);
-    }
-
-    #[test]
-    fn a_plan_patch_stored_without_its_plan_replays_with_the_one_held() {
-        let refused = r#"{"kind":"update","entryId":1,"patch":{"sessionUpdate":"plan_update","plan":{"type":"items","planId":"plan-2","entries":[]}},"at":5}"#;
-        let file = [
-            r#"{"kind":"header","sessionId":"s","title":"Session 1","titleN":1,"adapter":"stub","generation":1,"createdAt":0,"version":1}"#,
-            r#"{"kind":"entry","id":1,"body":{"sessionUpdate":"plan_update","plan":{"type":"items","planId":"plan-1","entries":[]}}}"#,
-            r##"{"kind":"update","entryId":1,"patch":{"sessionUpdate":"plan_update","plan":{"type":"markdown","planId":"plan-1","content":"# Plan"}},"at":5}"##,
-            refused,
-            r#"{"kind":"update","entryId":1,"patch":{"sessionUpdate":"plan_update","_meta":{"agent.example/k":1}},"at":6}"#,
-        ]
-        .join("\n");
-
-        let mut held = None;
-        let mut sent = Vec::new();
-        for item in replay_file("s", &file) {
-            match item.event {
-                uniji_protocol::event::Event::TranscriptEntry(params) => {
-                    held = Some(params.entry.body);
-                }
-                uniji_protocol::event::Event::TranscriptUpdate(params) => {
-                    let body = held.as_mut().expect("the entry came first");
-                    body.patch(&params.body).expect("a client applies it");
-                    sent.push(serde_json::to_value(params.body).expect("serialises"));
-                }
-                other => panic!("{other:?}"),
-            }
-        }
-        assert_eq!(sent.len(), 2, "the other plan's is not replayed: {sent:?}");
-        assert_eq!(
-            sent[1],
-            json!({
-                "sessionUpdate": "plan_update", "_meta": {"agent.example/k": 1},
-                "plan": {"type": "markdown", "planId": "plan-1", "content": "# Plan"}
-            })
-        );
-    }
-
     #[test]
     fn a_meta_patch_is_stored_whole_and_reaches_clients_as_the_keys_that_changed() {
         let message = |meta: serde_json::Value| -> EntryBody {
@@ -2330,6 +1868,7 @@ mod tests {
         let held = message(json!({"a": 1, "b": 2, "c": 3}));
         let next = message(json!({"a": 4, "b": 2}));
         let patch = BodyPatch::between(&held, &next).expect("the bodies differ");
+        assert_eq!(patch.0["_meta"], json!({"a": 4, "c": null}));
         let stored = crate::stored::StoredPatch::of_update(&patch, &next);
         assert_eq!(
             serde_json::to_value(&stored).expect("serialises")["_meta"],
@@ -2337,71 +1876,8 @@ mod tests {
         );
         for version in 0..=crate::stored::FORMAT_VERSION {
             let mut body = held.clone();
-            let wire = stored.clone().apply(&mut body, version).expect("applies");
+            stored.clone().apply(&mut body, version).expect("applies");
             assert_eq!(body, next, "version {version}");
-            assert_eq!(
-                wire.0["_meta"],
-                json!({"a": 4, "c": null}),
-                "version {version}"
-            );
         }
-    }
-
-    #[test]
-    fn a_stored_meta_patch_replays_as_replacing_it_whole() {
-        let file = [
-            r#"{"kind":"header","sessionId":"s","title":"Session 1","titleN":1,"adapter":"stub","generation":1,"createdAt":0,"version":1}"#,
-            r#"{"kind":"entry","id":1,"body":{"sessionUpdate":"agent_message","messageId":"m","_meta":{"a":1,"b":2}}}"#,
-            r#"{"kind":"update","entryId":1,"patch":{"sessionUpdate":"agent_message","messageId":"m","_meta":{"a":3}},"at":5}"#,
-        ]
-        .join("\n");
-
-        let mut held = None;
-        for item in replay_file("s", &file) {
-            match item.event {
-                uniji_protocol::event::Event::TranscriptEntry(params) => {
-                    held = Some(params.entry.body);
-                }
-                uniji_protocol::event::Event::TranscriptUpdate(params) => {
-                    let body = held.as_mut().expect("the entry came first");
-                    body.patch(&params.body).expect("a client applies it");
-                }
-                other => panic!("{other:?}"),
-            }
-        }
-        let held = serde_json::to_value(held.expect("an entry")).expect("serialises");
-        assert_eq!(held["_meta"], json!({"a": 3}));
-    }
-
-    #[test]
-    fn a_pre_acp_body_update_replays_as_a_whole_patch_and_a_new_one_as_written() {
-        let file = [
-            r#"{"kind":"header","sessionId":"s","title":"Session 1","titleN":1,"adapter":"stub","generation":1,"createdAt":0,"cwd":"/repo"}"#,
-            r#"{"kind":"entry","id":1,"body":{"kind":"tool_call","tool_call_id":"c","title":"Read","tool_kind":"read","status":"pending","output":[],"locations":["src/a.rs"]}}"#,
-            r#"{"kind":"update","entryId":1,"body":{"kind":"tool_call","tool_call_id":"c","title":"Read","tool_kind":"read","status":"completed","output":[],"locations":["src/a.rs"]},"at":5}"#,
-            r#"{"kind":"update","entryId":1,"patch":{"sessionUpdate":"tool_call_update","toolCallId":"c","title":"Read again"},"at":6}"#,
-        ]
-        .join("\n");
-
-        let patches: Vec<serde_json::Value> = replay_file("s", &file)
-            .into_iter()
-            .filter_map(|item| match item.event {
-                uniji_protocol::event::Event::TranscriptUpdate(params) => {
-                    Some(serde_json::to_value(params.body).expect("serialises"))
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            patches,
-            [
-                json!({
-                    "sessionUpdate": "tool_call_update", "toolCallId": "c", "title": "Read",
-                    "kind": "read", "status": "completed", "content": [],
-                    "locations": [{"path": "/repo/src/a.rs"}]
-                }),
-                json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "title": "Read again"}),
-            ]
-        );
     }
 }

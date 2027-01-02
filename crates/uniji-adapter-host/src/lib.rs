@@ -335,9 +335,7 @@ fn open_append(log: &Path) -> std::io::Result<std::fs::File> {
 }
 
 fn rolled_path(log: &Path) -> PathBuf {
-    let mut path = OsString::from(log.as_os_str());
-    path.push(".1");
-    PathBuf::from(path)
+    suffixed(log, ".1")
 }
 
 pub(crate) fn remove_log(log: &Path) {

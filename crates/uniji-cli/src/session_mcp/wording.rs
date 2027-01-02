@@ -1,7 +1,7 @@
 //! What the session tools say to an agent.
 
-pub(super) const SESSION_INSTRUCTIONS: &str = "attach_file hands the user a file to open: use \
-    it, not just a path. request_attention: last call of a turn that waits on them. \
+pub(super) const SESSION_INSTRUCTIONS: &str = "attach_file shows the user a file, an HTML page \
+    included: use it, not just a path. request_attention: last call of a turn that waits on them. \
     archive_session: only when asked. The rest work with other sessions. `uniji docs` prints the \
     CLI.";
 
@@ -17,8 +17,8 @@ pub(super) const REQUEST_ATTENTION: &str = "Tell the user this session waits on 
     last tool call of a turn ending on something only they can do (a review, merge, command or \
     open question), once checks settle. Not in a live back-and-forth, for a choice the question \
     tool asks, or a question their newest message answered. A later tool call or turn clears it: \
-    call again if it still holds. A watcher may run on. `reason` stands alone. Never reword it \
-    past a dismissal: a new one is for a new thing.";
+    call again if it still holds. A watcher may run on. `reason` stands alone. Reword it \
+    only for a new thing, never past a dismissal.";
 
 pub(super) const RENAME: &str = "Title this session in a few words saying what it is about, \
     replacing any title. With no title, one is generated, which leaves the user's in place.";
@@ -26,19 +26,18 @@ pub(super) const RENAME: &str = "Title this session in a few words saying what i
 pub(super) const FORK: &str = "Start a new session from this session's history and answer its \
     id. Call it only when the user asked for a fork.";
 
-pub(super) const START: &str = "Start a new session, with this one as its parent, and answer \
-    its id. Call it when the user asks for work in another session or on another agent. It \
-    runs under its agent's own settings, not this session's.";
+pub(super) const START: &str = "Start a new session, this one's child, and answer its id. Call it \
+    when the user asks for work in another session or agent. It runs under its agent's \
+    own settings, not this session's. A worktree is cut from the `HEAD` of the checkout at `cwd`.";
 
-pub(super) const WAIT: &str = "Wait for another session's turn to end, and answer how it \
-    ended.";
+pub(super) const WAIT: &str = "Wait for another session's turn to end, and say how.";
 
-pub(super) const READ_REPLY: &str = "Read another session's last reply, or its last turns. Says when a turn still runs, or \
+pub(super) const READ_REPLY: &str = "Read another session's last reply or turns. Says when a turn still runs, or \
     the answer is cut.";
 
-pub(super) const LIST: &str = "List the daemon's sessions: id, agent, state, title, cwd, parent, origin. At most 100, \
-    not asleep first, then latest; `left_out` counts the rest: pass `cwd`, or run `uniji \
-    session list` (`--archived --limit N`).";
+pub(super) const LIST: &str = "List the daemon's sessions: id, agent, state, title, cwd, \
+    parent, origin, `this_session` on yours. At most 100, awake first, then latest; \
+    `left_out` counts the rest: pass `cwd`, or run `uniji session list` (`--archived --limit N`).";
 
 pub(super) const GET: &str = "Read one session's details: state, last error, settings such as model and effort, \
     context usage, git checkout, parent, and background work seen running.";
@@ -51,9 +50,9 @@ pub(super) const SEND: &str = "Send another session its next prompt, without wai
     reply. Call it when the user asks, or to answer a message from another session, which \
     names its id. It runs under that session's own settings.";
 
-pub(super) const ATTACH: &str = "Hand the user a file you made or found, such as a video, screenshot or PDF: it joins \
-    this turn's media, kept with the session. Call it when the file is something to look at; \
-    a path in text is not attached.";
+pub(super) const ATTACH: &str = "Hand the user a file you made or found, such as a video, PDF or HTML page: it joins \
+    this turn's media, kept with the session. Call it for anything to look at. HTML runs its \
+    script with no network, so inline what it loads.";
 
 pub(super) const NOTICE_COMING: &str = "A message arrives here when its turn ends: do not wait for it or \
     poll it, and end your turn once nothing else is left to do.";

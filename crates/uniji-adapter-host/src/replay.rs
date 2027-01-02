@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 
 use serde_json::Value;
 
-use crate::attach::{HOST_SEQ_META, TURN_ENDED_METHOD};
+use crate::attach::{HOST_SEQ_META, TURN_ENDED_METHOD, encode};
 
 pub(crate) const REPLAY_CAP_BYTES: usize = 64 * 1024 * 1024;
 
@@ -91,12 +91,12 @@ impl ReplayBuffer {
             .entry("params")
             .or_insert_with(|| Value::Object(serde_json::Map::new()));
         if !stampable(params) {
-            return Pushed::Unstamped(line_of(frame));
+            return Pushed::Unstamped(encode(frame));
         }
         self.next_seq += 1;
         let seq = self.next_seq;
         stamp(params, seq);
-        let line = line_of(frame);
+        let line = encode(frame);
         if self.overflowed {
             return Pushed::Overflowed(line);
         }
@@ -179,12 +179,6 @@ pub(crate) fn session_of(frame: &serde_json::Map<String, Value>) -> Option<Strin
         .get("sessionId")?
         .as_str()
         .map(str::to_owned)
-}
-
-fn line_of(frame: serde_json::Map<String, Value>) -> Vec<u8> {
-    let mut line = Value::Object(frame).to_string().into_bytes();
-    line.push(b'\n');
-    line
 }
 
 /// A holder `stamp` would skip leaves a kept frame the daemon can never acknowledge.

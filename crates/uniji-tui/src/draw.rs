@@ -26,7 +26,7 @@ const PALETTE_WIDTH: u16 = 60;
 const LEDGE: u16 = 6;
 
 /// Clears a titled box over `body`, `width` wide where the ledges leave room, and gives its inside.
-pub(crate) fn overlay(frame: &mut Frame, body: Rect, width: u16, title: &str) -> Rect {
+pub(crate) fn overlay(frame: &mut Frame, body: Rect, width: u16, title: &'static str) -> Rect {
     let width = if body.width < width + 2 * LEDGE {
         body.width
     } else {
@@ -38,11 +38,64 @@ pub(crate) fn overlay(frame: &mut Frame, body: Rect, width: u16, title: &str) ->
         width,
         height: body.height,
     };
+    framed(frame, area, title)
+}
+
+/// Clears `area` to a titled box, and gives its inside.
+fn framed(frame: &mut Frame, area: Rect, title: impl Into<Line<'static>>) -> Rect {
     let block = Block::bordered().title(title);
     let inner = block.inner(area);
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);
     inner
+}
+
+/// A box for `rows` rows a third of the way down `body`, and its inside.
+pub(crate) fn dialog(
+    frame: &mut Frame,
+    body: Rect,
+    width: u16,
+    rows: usize,
+    title: impl Into<Line<'static>>,
+) -> Rect {
+    let width = width.min(body.width.saturating_sub(4));
+    let height = u16::try_from(rows)
+        .unwrap_or(u16::MAX)
+        .saturating_add(2)
+        .min(body.height);
+    let area = Rect {
+        x: body.x + (body.width - width) / 2,
+        y: body.y + (body.height - height) / 3,
+        width,
+        height,
+    };
+    framed(frame, area, title)
+}
+
+/// Draws `lines` over the last rows of `above`.
+pub(crate) fn docked(frame: &mut Frame, above: Rect, lines: Vec<Line>) {
+    let rows = u16::try_from(lines.len())
+        .unwrap_or(u16::MAX)
+        .min(above.height);
+    let area = Rect {
+        y: above.bottom() - rows,
+        height: rows,
+        ..above
+    };
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// The cursor `column` cells into `row` of `area`, kept inside its right edge.
+pub(crate) fn put_cursor(frame: &mut Frame, area: Rect, column: usize, row: usize) {
+    let column = u16::try_from(column).unwrap_or(u16::MAX);
+    let row = u16::try_from(row).unwrap_or(u16::MAX);
+    frame.set_cursor_position(Position::new(
+        area.x
+            .saturating_add(column)
+            .min(area.right().saturating_sub(1)),
+        area.y.saturating_add(row),
+    ));
 }
 
 /// Where a window's parts are drawn.
@@ -204,11 +257,7 @@ impl Shell {
     /// and how many are unread.
     fn who_waits(&self, colour: Scheme) -> Vec<Span<'static>> {
         let inside = self.front == Pane::Transcript
-            && self.palette.is_none()
-            && self.chooser.is_none()
-            && self.usage.is_none()
-            && self.background.is_none()
-            && self.new_session.is_none()
+            && !self.an_overlay_has_the_keyboard()
             && !self.find_has_the_keyboard()
             && self.completion.is_none()
             && self.menu.is_none()
@@ -273,7 +322,7 @@ fn terminal_report(capabilities: Capabilities) -> [Line<'static>; REPORT_LINES a
         format!("kitty keyboard: {}", yes_or_no(capabilities.kitty_keyboard)),
         format!("clipboard (OSC 52): {}", yes_or_no(capabilities.clipboard)),
         format!(
-            "paths (OSC 8): {}",
+            "paths and references (OSC 8): {}",
             if capabilities.hyperlinks {
                 "sent as links"
             } else {
@@ -291,19 +340,7 @@ fn draw_palette(
     body: Rect,
     capabilities: Capabilities,
 ) {
-    let width = PALETTE_WIDTH.min(body.width.saturating_sub(4));
-    let rows = u16::try_from(offered.len()).unwrap_or(u16::MAX);
-    let height = rows.saturating_add(3).min(body.height);
-    let area = Rect {
-        x: body.x + (body.width - width) / 2,
-        y: body.y + (body.height - height) / 3,
-        width,
-        height,
-    };
-    let block = Block::bordered().title(" Palette ");
-    let inner = block.inner(area);
-    frame.render_widget(Clear, area);
-    frame.render_widget(block, area);
+    let inner = dialog(frame, body, PALETTE_WIDTH, offered.len() + 1, " Palette ");
 
     let matches = palette.matches(offered);
     let mut lines = vec![Line::from(format!(" {}", palette.query()))];
@@ -330,13 +367,7 @@ fn draw_palette(
     }
     frame.render_widget(Paragraph::new(lines), inner);
 
-    let typed = u16::try_from(palette.query().chars().count()).unwrap_or(u16::MAX);
-    let cursor = inner
-        .x
-        .saturating_add(1)
-        .saturating_add(typed)
-        .min(inner.right().saturating_sub(1));
-    frame.set_cursor_position(Position::new(cursor, inner.y));
+    put_cursor(frame, inner, 1 + palette.query().chars().count(), 0);
 }
 
 /// The chord is left blank when the terminal cannot send it: the name still runs the action.

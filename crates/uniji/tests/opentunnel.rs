@@ -4,48 +4,37 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::net::{SocketAddr, TcpListener};
-use std::process::{Child, Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use uniji_config::Instance;
-use uniji_protocol::initialize::Implementation;
+
+use crate::support::{self, Stopped, answering, configure};
 
 struct Daemon {
-    child: Child,
+    _child: Stopped,
     instance: Instance,
     _home: tempfile::TempDir,
 }
 
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        crate::support::stop(&mut self.child);
-    }
-}
-
 fn daemon(on: bool, server: SocketAddr) -> Daemon {
     let home = tempfile::tempdir().expect("tempdir");
-    let file = home.path().join("config/uniji/config.toml");
-    std::fs::create_dir_all(file.parent().expect("parent")).expect("dir");
-    std::fs::write(
-        &file,
-        format!("[opentunnel]\non = {on}\nserver = \"http://{server}\"\n"),
-    )
-    .expect("writes");
+    configure(
+        home.path(),
+        &format!("[opentunnel]\non = {on}\nserver = \"http://{server}\"\n"),
+    );
     let instance = Instance::at(home.path().join("data"));
-    let child = Command::new(env!("CARGO_BIN_EXE_uniji"))
+    let child = support::uniji(home.path())
         .args(["daemon", "--data-dir"])
         .arg(instance.data_dir())
         .current_dir(home.path())
-        .env("HOME", home.path())
-        .env("XDG_CONFIG_HOME", home.path().join("config"))
-        .env_remove("UNIJI_INSTANCE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .expect("spawns the daemon");
     Daemon {
-        child,
+        _child: Stopped(child),
         instance,
         _home: home,
     }
@@ -80,19 +69,6 @@ fn the_tunnel_turned_on_dials_the_configured_server() {
 async fn the_tunnel_left_off_dials_nothing() {
     let (server, address) = tunnel_server();
     let daemon = daemon(false, address);
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while !matches!(
-            uniji_client::daemon::connect_existing(
-                &daemon.instance.socket(),
-                &Implementation::new("test", "0"),
-            )
-            .await,
-            Ok(Some(_))
-        ) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the daemon answers");
+    answering(&daemon.instance).await;
     assert!(!dialled_within(&server, Duration::from_millis(500)));
 }

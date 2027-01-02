@@ -9,22 +9,13 @@ use super::*;
 /// drop the connection, while the reply was still an unwritten `Value`.
 #[tokio::test]
 async fn shutdown_answers_first_and_defers_the_signal_to_the_written_reply() {
-    let (state, _events) = crate::testing::harness(vec![(
-        "claude".to_string(),
-        crate::testing::failing_runner(),
-    )]);
-    let mut promoted = None;
-    initialize(&mut promoted, &state).await;
+    let state = test_state();
+    let mut wire = Wire::open(&state).await;
 
-    let response = handle_line(
-        &request(2, uniji_protocol::daemon::method::SHUTDOWN, Value::Null),
-        &mut promoted,
-        &state,
-    )
-    .await
-    .expect("shutdown is answered");
+    wire.call(uniji_protocol::daemon::method::SHUTDOWN, Value::Null)
+        .await
+        .expect("shutdown answers");
 
-    assert!(is_result(&response), "shutdown answers, got {response:?}");
     tokio::time::timeout(std::time::Duration::from_secs(5), state.shutdown.wait())
         .await
         .expect("the written reply stops the daemon");
@@ -33,21 +24,13 @@ async fn shutdown_answers_first_and_defers_the_signal_to_the_written_reply() {
 /// The companion refusal: a `shutdown` the daemon rejects stops nothing.
 #[tokio::test]
 async fn a_refused_shutdown_leaves_nothing_to_do_after_the_reply() {
-    let (state, _events) = crate::testing::harness(vec![(
-        "claude".to_string(),
-        crate::testing::failing_runner(),
-    )]);
-    let mut promoted = None;
+    let state = test_state();
+    let mut wire = Wire::raw(&state);
 
-    let response = handle_line(
-        &request(1, uniji_protocol::daemon::method::SHUTDOWN, Value::Null),
-        &mut promoted,
-        &state,
-    )
-    .await
-    .expect("shutdown is answered");
+    wire.call(uniji_protocol::daemon::method::SHUTDOWN, Value::Null)
+        .await
+        .expect_err("shutdown is refused");
 
-    assert!(!is_result(&response), "got {response:?}");
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(!state.shutdown.is_triggered());
 }
@@ -55,41 +38,30 @@ async fn a_refused_shutdown_leaves_nothing_to_do_after_the_reply() {
 /// The connection an agent's own tools use must not stop the daemon running the agent.
 #[tokio::test]
 async fn the_trusted_profile_is_not_granted_shutdown() {
-    let (state, _events) = crate::testing::harness(vec![(
-        "claude".to_string(),
-        crate::testing::failing_runner(),
-    )]);
-    let mut promoted = None;
-    initialize_as(Profile::Trusted, &mut promoted, &state).await;
+    let state = test_state();
+    let mut wire = Wire::greeted(Profile::Trusted, &state).await;
 
-    let response = handle_line(
-        &request(2, uniji_protocol::daemon::method::SHUTDOWN, Value::Null),
-        &mut promoted,
-        &state,
-    )
-    .await
-    .expect("shutdown is answered");
+    let error = wire
+        .call(uniji_protocol::daemon::method::SHUTDOWN, Value::Null)
+        .await
+        .expect_err("shutdown is answered");
 
-    assert_eq!(error_of(&response).code, error_code::METHOD_NOT_GRANTED);
+    assert_eq!(error.code, error_code::METHOD_NOT_GRANTED);
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(!state.shutdown.is_triggered());
 }
 
 #[tokio::test]
 async fn shutdown_requires_the_handshake() {
-    let (state, _events) = crate::testing::harness(vec![(
-        "claude".to_string(),
-        crate::testing::failing_runner(),
-    )]);
+    let state = test_state();
 
-    let mut promoted = None;
-    let error = dispatch(
-        uniji_protocol::daemon::method::SHUTDOWN,
-        serde_json::Value::Null,
-        &mut promoted,
-        &state,
-    )
-    .await
-    .expect_err("an un-handshaken caller must not stop the daemon");
+    let mut wire = Wire::raw(&state);
+    let error = wire
+        .call(
+            uniji_protocol::daemon::method::SHUTDOWN,
+            serde_json::Value::Null,
+        )
+        .await
+        .expect_err("an un-handshaken caller must not stop the daemon");
     assert!(error.message.to_lowercase().contains("handshake"));
 }

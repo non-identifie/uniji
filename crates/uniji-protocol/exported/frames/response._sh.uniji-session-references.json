@@ -1,0 +1,54 @@
+{
+  "jsonrpc": "2.0",
+  "id": 31,
+  "result": {
+    "revision": "r2",
+    "outdated": true,
+    "references": [
+      {
+        "kind": "external_link",
+        "label": "acme/app#7",
+        "glyph": "github",
+        "uri": "https://github.com/acme/app/pull/7",
+        "entryId": 4,
+        "at": 1765000004000
+      },
+      {
+        "kind": "attached_file",
+        "label": "chart.png",
+        "uri": "uniji://media/0a1b2c",
+        "path": "/work/app/out/chart.png",
+        "mimeType": "image/png",
+        "size": 2048,
+        "entryId": 3,
+        "at": 1765000003000
+      },
+      {
+        "kind": "file",
+        "label": "lib.rs",
+        "uri": "uniji://file/work/app/src/lib.rs",
+        "path": "/work/app/src/lib.rs",
+        "line": 12,
+        "entryId": 2,
+        "at": 1765000002000
+      },
+      {
+        "kind": "session",
+        "label": "Release notes",
+        "sessionId": "s2",
+        "entryId": 1,
+        "at": 1765000001000
+      },
+      {
+        "kind": "poll",
+        "label": "Lunch",
+        "_meta": {
+          "vendor": {
+            "id": "p1"
+          }
+        }
+      }
+    ],
+    "truncated": true
+  }
+}

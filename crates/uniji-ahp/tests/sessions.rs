@@ -316,6 +316,33 @@ async fn a_new_session_is_listed_before_the_host_lists_it() {
 }
 
 #[tokio::test]
+async fn a_session_archived_before_the_host_lists_it_stays_archived() {
+    let host = FakeHost::speaking("1.1.0")
+        .with_agents(agents())
+        .confirming();
+    let hub = hub(&host).await;
+    let id = started(&hub, in_directory("/tmp/work"))
+        .await
+        .session_id
+        .to_string();
+
+    Backend::archive(
+        hub.as_ref(),
+        serde_json::from_value(json!({ "sessionId": id })).expect("an archive"),
+    )
+    .await
+    .expect("archived");
+
+    assert!(
+        rows(&hub)
+            .await
+            .iter()
+            .all(|row| row["sessionId"] != id.as_str()),
+        "the list, which leaves archived sessions out, holds it again"
+    );
+}
+
+#[tokio::test]
 async fn a_session_made_here_whose_draft_the_host_dropped_is_deleted() {
     let host = FakeHost::speaking("1.1.0")
         .with_agents(agents())
@@ -340,4 +367,37 @@ async fn a_session_made_here_whose_draft_the_host_dropped_is_deleted() {
             .all(|row| row["sessionId"] != id.as_str()),
         "the row stays listed"
     );
+}
+
+#[tokio::test]
+async fn a_title_given_at_the_start_is_set_on_the_new_session() {
+    let host = FakeHost::speaking("1.1.0")
+        .with_agents(agents())
+        .confirming();
+    let hub = hub(&host).await;
+    let request = uniji_protocol::daemon::titled(in_directory("/tmp/work"), Some("é".repeat(201)));
+
+    let created = started(&hub, request).await;
+
+    let dispatched = host
+        .dispatched("session/titleChanged")
+        .await
+        .expect("a title change");
+    assert_eq!(dispatched["channel"], created.session_id.to_string());
+    assert_eq!(dispatched["action"]["title"], "é".repeat(200));
+}
+
+#[tokio::test]
+async fn a_host_refusing_the_title_still_starts_the_session() {
+    let host = FakeHost::speaking("1.1.0")
+        .with_agents(agents())
+        .confirming()
+        .rejecting("session/titleChanged", "the session has not started yet");
+    let hub = hub(&host).await;
+    let request = uniji_protocol::daemon::titled(
+        in_directory("/tmp/work"),
+        Some("Release notes".to_string()),
+    );
+
+    started(&hub, request).await;
 }

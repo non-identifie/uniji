@@ -8,7 +8,6 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
 use tokio::io::{Lines, ReadHalf, WriteHalf};
-use tokio::net::UnixStream;
 use uniji_ahp::testing::FakeHost;
 use uniji_cli::server_kind::ServerKind;
 use uniji_cli::session;
@@ -303,14 +302,9 @@ async fn served(host: &FakeHost, home: &std::path::Path) -> PathBuf {
     let url = host.listen(TOKEN).await.expect("listens");
     let (state, _) = relaying(&url, TOKEN, home).await;
     let socket = home.join("uniji.sock");
-    tokio::spawn(uniji_daemon::ipc::serve(socket.clone(), state));
-    for _ in 0..100 {
-        if UnixStream::connect(&socket).await.is_ok() {
-            return socket;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("the daemon did not bind {}", socket.display());
+    let listener = uniji_daemon::ipc::bind(&socket).expect("binds");
+    tokio::spawn(uniji_daemon::ipc::serve_on(listener, state));
+    socket
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -344,7 +338,7 @@ async fn session_cancel_reaches_a_relayed_session() {
     let home = tempfile::tempdir().expect("a home");
     let socket = served(&host, home.path()).await;
 
-    session::cancel(&socket, SESSION)
+    session::cancel(&socket, SESSION, &mut Vec::new())
         .await
         .expect("the relayed session is reached");
 

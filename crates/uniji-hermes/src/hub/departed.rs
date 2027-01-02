@@ -86,7 +86,7 @@ impl Hub {
         }
     }
 
-    /// Lets go of the runtime held of `id`, so that a resume clears its archive first.
+    /// Lets go of the runtime held of `id`, so that an unarchive clears its archive first.
     async fn release_held(&self, id: &str) {
         let held = self.sessions.lock().await.get(id).cloned();
         let gateway = self.link.lock().await.clone();

@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use uniji_protocol::directory::DirectoryEntry;
 use uniji_protocol::envelope::RpcError;
 
 /// Refuses a relative `path`, which would resolve against wherever the server
@@ -22,6 +23,19 @@ pub fn admit(path: &Path) -> Result<(), RpcError> {
 #[must_use]
 pub fn not_absolute(path: &Path) -> RpcError {
     RpcError::not_absolute(path.display())
+}
+
+/// Directories first, then files, each alphabetical.
+///
+/// Sorted here so every client agrees without implementing it, and because a
+/// filesystem's own order is arbitrary — the same directory can come back in a
+/// different order on two reads, which reads as a bug in the picker.
+pub fn sort(entries: &mut [DirectoryEntry]) {
+    entries.sort_by(|a, b| {
+        b.browsable
+            .cmp(&a.browsable)
+            .then_with(|| a.name.cmp(&b.name))
+    });
 }
 
 #[cfg(test)]

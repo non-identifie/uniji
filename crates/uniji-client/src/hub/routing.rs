@@ -22,6 +22,10 @@ pub(super) fn session_of<'a>(method: &str, params: Option<&'a Value>) -> Option<
     }
 }
 
+fn session_new(params: &Value) -> Option<&Value> {
+    params.get("_meta")?.get(key::SESSION_NEW)
+}
+
 impl Hub {
     /// The server holding the request's session or question, else the core.
     pub(super) fn route(&self, method: &str, params: Option<&Value>) -> usize {
@@ -74,10 +78,45 @@ impl Hub {
         Some(server)
     }
 
+    /// The parent a start on a relayed server names.
+    pub(super) fn relayed_parent<'a>(
+        &self,
+        method: &str,
+        params: Option<&'a Value>,
+    ) -> Option<&'a str> {
+        if method != method::NEW_SESSION {
+            return None;
+        }
+        let parent = session_new(params?)?.get("parent")?.as_str()?;
+        self.route_by_agent(method, &mut params.cloned())?;
+        Some(parent)
+    }
+
+    /// Takes out of a start the parent the relayed `server` does not run: it would refuse the
+    /// start (`docs/protocol/session-setup.md`).
+    pub(super) fn drop_foreign_parent(&self, server: usize, params: Option<&mut Value>) {
+        if server == CORE_INDEX {
+            return;
+        }
+        let Some(new) = params
+            .and_then(|params| params.get_mut("_meta")?.get_mut(key::SESSION_NEW))
+            .and_then(Value::as_object_mut)
+        else {
+            return;
+        };
+        let is_foreign = new
+            .get("parent")
+            .and_then(Value::as_str)
+            .is_some_and(|parent| self.routes.get(parent) != Some(&server));
+        if is_foreign {
+            new.remove("parent");
+        }
+    }
+
     pub(super) fn refused_start(&self, server: usize, params: Option<&Value>) -> Option<RpcError> {
         let relayed = self.relayed_id(server)?;
         let bare = params
-            .and_then(|params| params.get("_meta")?.get(key::SESSION_NEW)?.get("agent"))
+            .and_then(|params| session_new(params)?.get("agent"))
             .and_then(Value::as_str);
         let agent = bare.map_or_else(
             || relayed.to_string(),

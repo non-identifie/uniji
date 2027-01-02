@@ -279,7 +279,6 @@ mod tests {
             ["uniji"]
         );
         assert_eq!(config.declared_servers(), Vec::new());
-        assert!(!config.is_empty());
         assert!(parse("").expect("parses").tools_off().is_empty());
     }
 

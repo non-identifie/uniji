@@ -6,22 +6,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ahp::reducers::apply_action_to_chat;
-use ahp_types::state::{ChatState, SnapshotState};
+use ahp_types::state::{ChatState, ResponsePart, SnapshotState};
 use ahp_types::{ActionEnvelope, StateAction};
 use tokio::sync::{Mutex, broadcast, oneshot};
-use uniji_protocol::entry::{EntryBody, EntryId, TranscriptReplacedNotification, v2};
+use uniji_protocol::entry::{EntryBody, EntryId, v2};
 use uniji_protocol::envelope::RpcError;
-use uniji_protocol::event::Event;
 use uniji_server::backend::Emitted;
 use uniji_server::fold::TurnState;
-use uniji_server::transcript::{Origin, Sink, Transcript};
+use uniji_server::sync::locked;
+use uniji_server::transcript::{Origin, Sink, Transcript, transcript_replaced};
 
 use crate::files;
+use crate::fork::Asked;
 use crate::links::Linker;
 use crate::options::Held;
 use crate::terminal;
 use crate::translate::{self, Applied, Asking, Questioning, Said, Translated};
-use crate::workers;
+use crate::workers::{self, Filing};
 use uniji_protocol::elicitation::ElicitationRequestedNotification;
 use uniji_protocol::permission::PermissionRequestedNotification;
 use uniji_protocol::session::SessionState;
@@ -128,9 +129,7 @@ impl Live {
     }
 
     pub(crate) fn held(&self) -> std::sync::MutexGuard<'_, Held> {
-        self.held
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        locked(&self.held)
     }
 
     /// Holds `key` as queued; the receiver resolves once a cancel discards it.
@@ -152,9 +151,7 @@ impl Live {
     }
 
     fn queued_prompts(&self) -> std::sync::MutexGuard<'_, VecDeque<(String, oneshot::Sender<()>)>> {
-        self.queued
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        locked(&self.queued)
     }
 
     pub(crate) fn leave(&self) {
@@ -229,18 +226,11 @@ impl Live {
             self.keep_terminal(terminal, &quiet).await;
         }
         self.linker.kept.restore(&self.sink(&quiet)).await;
-        let _ = events.send((
-            Event::TranscriptReplaced(TranscriptReplacedNotification {
-                session_id: self.session_id.clone(),
-            }),
-            None,
-        ));
+        let _ = events.send((transcript_replaced(&self.session_id), None));
     }
 
     fn prompt_keys(&self) -> std::sync::MutexGuard<'_, Vec<(String, String)>> {
-        self.prompts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        locked(&self.prompts)
     }
 
     /// The turn to keep through so the session returns to before the prompt `message_id`: `None`
@@ -304,6 +294,92 @@ impl Live {
         })
     }
 
+    /// The turn a side chat asked about the message `message_id` is given, or about the chat up to
+    /// now.
+    ///
+    /// # Errors
+    ///
+    /// `noForkPoint` for a message the chat lacks, or a chat with no turn.
+    pub(crate) async fn asked_about(&self, message_id: Option<&str>) -> Result<Asked, RpcError> {
+        let _settled = self.settled().await;
+        let Some(message_id) = message_id else {
+            return Ok(Asked {
+                chat: self.chat.clone(),
+                turn_id: self.fork_point(None, true).await?,
+                part: None,
+            });
+        };
+        let mirror = self.mirror.lock().await;
+        let ended = {
+            let transcript = self.transcript.lock().await;
+            let entries = transcript.entries();
+            let at = entries
+                .iter()
+                .position(|entry| message_id_of(&entry.body).as_deref() == Some(message_id));
+            at.map(|at| {
+                // Each ended turn is closed by one entry; a turn may record no prompt of its own.
+                entries[..at]
+                    .iter()
+                    .filter(|entry| matches!(entry.body, EntryBody::TurnEnd(_)))
+                    .count()
+            })
+        };
+        let ended = ended.ok_or_else(|| {
+            RpcError::no_fork_point(format!("no message {message_id} in this session"), None)
+        })?;
+        let turns = mirror.chat.turns.iter();
+        let (turn_id, parts) = turns
+            .map(|turn| (&turn.id, &turn.response_parts))
+            .chain(
+                mirror
+                    .chat
+                    .active_turn
+                    .iter()
+                    .map(|turn| (&turn.id, &turn.response_parts)),
+            )
+            .nth(ended)
+            .ok_or_else(|| RpcError::no_fork_point(format!("no turn holds {message_id}"), None))?;
+        let is_a_part = parts
+            .iter()
+            .any(|part| matches!(part, ResponsePart::Markdown(text) if text.id == message_id));
+        Ok(Asked {
+            chat: self.chat.clone(),
+            turn_id: turn_id.clone(),
+            part: is_a_part.then(|| message_id.to_string()),
+        })
+    }
+
+    /// The message `asked` points at: the one the selected text was in, else the turn's prompt.
+    pub(crate) async fn message_asked(&self, asked: &Asked) -> Option<String> {
+        let _settled = self.settled().await;
+        let mirror = self.mirror.lock().await;
+        if let Some(part) = &asked.part
+            && self.transcript.lock().await.entries().iter().any(|entry| {
+                matches!(entry.body, EntryBody::AgentMessage(_))
+                    && message_id_of(&entry.body).as_ref() == Some(part)
+            })
+        {
+            return Some(part.clone());
+        }
+        let key = mirror.steered.get(&asked.turn_id);
+        let keys = self.prompt_keys();
+        let sent_with = |key: &String| keys.iter().find(|(_, held)| held == key);
+        sent_with(&asked.turn_id)
+            .or_else(|| sent_with(key?))
+            .map(|(message_id, _)| message_id.clone())
+    }
+
+    pub(crate) async fn filing(&self) -> Filing {
+        let mirror = self.mirror.lock().await;
+        let chat = &mirror.chat;
+        Filing::new(chat.movable, chat.status, &chat.modified_at)
+    }
+
+    /// Whether a prompt sent from here still waits for the running turn.
+    pub(crate) fn holds_queued(&self) -> bool {
+        !self.queued_prompts().is_empty()
+    }
+
     /// How much of the chat's work runs in the background, and the worker chats it names.
     pub(crate) async fn workers(&self) -> (u32, Vec<workers::Named>) {
         let mirror = self.mirror.lock().await;
@@ -363,12 +439,7 @@ impl Live {
     }
 
     fn sink<'a>(&'a self, events: &'a broadcast::Sender<Emitted>) -> Sink<'a, ()> {
-        Sink {
-            session_id: &self.session_id,
-            transcript: &self.transcript,
-            events,
-            origin: Origin::default(),
-        }
+        Sink::now(&self.session_id, &self.transcript, events)
     }
 
     async fn keep_terminal(&self, read: v2::TerminalUpdate, events: &broadcast::Sender<Emitted>) {
@@ -504,6 +575,14 @@ impl Live {
         }
         self.transcript.lock().await.running = chat.active_turn.is_some();
     }
+}
+
+/// The `messageId` of a person's or an agent's message.
+fn message_id_of(body: &EntryBody) -> Option<String> {
+    matches!(body, EntryBody::UserMessage(_) | EntryBody::AgentMessage(_))
+        .then(|| body.acp_id())
+        .flatten()
+        .map(|(_, id)| id)
 }
 
 /// The chat state a `subscribe` answered, or why it holds none.

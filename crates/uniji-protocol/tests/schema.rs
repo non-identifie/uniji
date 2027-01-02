@@ -68,8 +68,12 @@ fn methods(g: &mut SchemaGenerator) -> Vec<Shape> {
         request::<MarkReadRequest, MarkReadResponse>(g, verbs::MARK_READ),
         request::<SetMarkRequest, SetMarkResponse>(g, verbs::SET_MARK),
         request::<SetParentRequest, SetParentResponse>(g, verbs::SET_PARENT),
+        request::<DetachRequest, DetachResponse>(g, verbs::DETACH),
         request::<DismissAttentionRequest, DismissAttentionResponse>(g, verbs::DISMISS_ATTENTION),
         request::<DisarmArchiveRequest, DisarmArchiveResponse>(g, verbs::DISARM_ARCHIVE),
+        request::<SessionDiffRequest, SessionDiffResponse>(g, verbs::DIFF),
+        request::<SessionReferencesRequest, SessionReferencesResponse>(g, verbs::REFERENCES),
+        request::<ExplainRequest, ExplainResponse>(g, verbs::EXPLAIN),
         request::<PushRegisterRequest, PushRegisterResponse>(g, verbs::PUSH_REGISTER),
         request::<PromptRequest, PromptResponse>(g, verbs::PROMPT),
         request::<UploadFileRequest, ContentBlock>(g, verbs::FILE_UPLOAD),
@@ -209,7 +213,8 @@ fn meta_keys(g: &mut SchemaGenerator) -> Vec<Value> {
         meta_key::<MarkCapability>(g, key::MARK, RESULT, SESSION),
         empty_object(key::PARENT, RESULT, SESSION),
         empty_object(key::ATTENTION, RESULT, SESSION),
-        empty_object(key::PENDING_ARCHIVE, RESULT, SESSION),
+        empty_object(key::DIFF, RESULT, SESSION),
+        empty_object(key::REFERENCES, RESULT, SESSION),
         empty_object(key::SESSION_OPTIONS, RESULT, SESSION),
         meta_key::<SessionInfoMeta>(g, key::SESSION, &["SessionInfo"], "_meta"),
         meta_key::<SessionNewMeta>(g, key::SESSION_NEW, &["NewSessionRequest"], "_meta"),
@@ -276,13 +281,12 @@ fn meta_keys(g: &mut SchemaGenerator) -> Vec<Value> {
 
 fn archive_keys(g: &mut SchemaGenerator) -> Vec<Value> {
     use uniji_protocol::meta::key;
+    const RESULT: &[&str] = &["InitializeResponse"];
+    const SESSION: &str = "capabilities.session._meta";
     let _ = g.subschema_for::<GenerateTitleRequest>();
     vec![
-        empty_object(
-            key::ARCHIVE_FORCE,
-            &["InitializeResponse"],
-            "capabilities.session._meta",
-        ),
+        empty_object(key::ARCHIVE_FORCE, RESULT, SESSION),
+        empty_object(key::PENDING_ARCHIVE, RESULT, SESSION),
         meta_key::<SessionArchiveMeta>(
             g,
             key::SESSION_ARCHIVE,

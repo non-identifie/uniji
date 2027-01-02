@@ -6,60 +6,10 @@
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::net::UnixStream;
-
-use uniji_daemon::ipc::{self, handle_request};
-use uniji_daemon::proxy::TraceLog;
-use uniji_daemon::testing::{harness_with_specs, stub_runner};
-use uniji_protocol::initialize::AdvertisedAgent;
-use uniji_protocol::request::ClientRequest;
-use uniji_protocol::session::{NewSessionRequest, NewSessionResponse, SetSessionTitleRequest};
-
-/// A daemon on `data`'s socket holding one session titled `title`.
-async fn start_daemon_holding(data: &Path, title: &str) {
-    let runner = stub_runner("stub", None, TraceLog::new(), Arc::new(AtomicUsize::new(0)));
-    let specs = vec![AdvertisedAgent::new("default", "stub-command")];
-    let (state, _events) = harness_with_specs(vec![("default".to_string(), runner)], specs);
-    let instance = uniji_config::Instance::at(data);
-    std::fs::create_dir_all(instance.data_dir()).expect("a data dir");
-    let socket = instance.socket();
-    let served = Arc::clone(&state);
-    let path = socket.clone();
-    tokio::spawn(async move {
-        let _ = ipc::serve(path, served).await;
-    });
-    let mut bound = false;
-    for _ in 0..100 {
-        if UnixStream::connect(&socket).await.is_ok() {
-            bound = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(bound, "the daemon did not bind {}", socket.display());
-    let request = NewSessionRequest {
-        cwd: Some(data.to_path_buf()),
-        ..NewSessionRequest::default()
-    };
-    let made = handle_request(ClientRequest::NewSession(request), &state)
-        .await
-        .expect("the adapter starts a session");
-    let id = serde_json::from_value::<NewSessionResponse>(made)
-        .expect("decodes")
-        .session_id
-        .to_string();
-    handle_request(
-        ClientRequest::SetTitle(SetSessionTitleRequest::new(id, title.to_string())),
-        &state,
-    )
-    .await
-    .expect("the daemon titles it");
-}
+use crate::support::{self, configure, serve_holding};
 
 /// An `ssh` that records its arguments in `seen` and runs what follows
 /// `-T -o BatchMode=yes <address>` with `sh -c`, as sshd hands a command to the
@@ -82,22 +32,19 @@ fn fake_ssh(bin: &Path, seen: &Path) {
 async fn session_list_reaches_a_daemon_through_ssh_and_connect() {
     let remote = tempfile::tempdir().expect("tempdir");
     let remote_data = remote.path().join("data");
-    start_daemon_holding(&remote_data, "Over SSH").await;
+    serve_holding(&remote_data, &remote_data, "Over SSH").await;
 
     let home = tempfile::tempdir().expect("tempdir");
     let seen = home.path().join("ssh-argv");
     fake_ssh(&home.path().join("bin"), &seen);
     let uniji = env!("CARGO_BIN_EXE_uniji");
-    let config = home.path().join("config").join("uniji");
-    std::fs::create_dir_all(&config).expect("a config dir");
-    std::fs::write(
-        config.join("config.toml"),
-        format!(
+    configure(
+        home.path(),
+        &format!(
             "[servers.attic]\nkind = \"ssh\"\naddress = \"attic\"\n[servers.attic.ssh]\ncommand = \"{uniji} --data-dir {}\"\n",
             remote_data.display()
         ),
-    )
-    .expect("writes the config");
+    );
     let path = format!(
         "{}:{}",
         home.path().join("bin").display(),
@@ -107,14 +54,11 @@ async fn session_list_reaches_a_daemon_through_ssh_and_connect() {
     let output = tokio::task::spawn_blocking({
         let home = home.path().to_path_buf();
         move || {
-            Command::new(uniji)
+            support::uniji(&home)
                 .args(["--data-dir"])
                 .arg(home.join("data"))
                 .args(["session", "list", "--server", "attic"])
-                .env("HOME", &home)
-                .env("XDG_CONFIG_HOME", home.join("config"))
                 .env("PATH", path)
-                .env_remove("UNIJI_INSTANCE")
                 .output()
                 .expect("runs uniji")
         }
@@ -151,12 +95,10 @@ async fn connect_exits_when_the_daemon_hangs_up_while_stdin_stays_open() {
         drop(stream);
     });
 
-    let mut relay = Command::new(env!("CARGO_BIN_EXE_uniji"))
+    let mut relay = support::uniji(home.path())
         .arg("--data-dir")
         .arg(instance.data_dir())
         .arg("connect")
-        .env("HOME", home.path())
-        .env_remove("UNIJI_INSTANCE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

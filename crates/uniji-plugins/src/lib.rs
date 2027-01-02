@@ -45,7 +45,7 @@ use uniji_daemon::extension::{
 use uniji_daemon::lifecycle::{CloseReason, Lifecycle};
 use uniji_protocol::daemon::Profile;
 use uniji_protocol::initialize::InitializeRequest;
-use uniji_protocol::session::SessionId;
+use uniji_protocol::session::{Reference, ReferenceKind, SessionId};
 use uniji_protocol::{Envelope, RpcError, meta};
 
 use commands::{CommandRegistry, Invoker, Resolved};
@@ -54,10 +54,10 @@ use host::{Board, PluginTokens, Supervisor};
 use items::ItemRegistry;
 use wire::{
     CommandInvokedNotification, CommandsChangedNotification, HookEvent, HookEventNotification,
-    InvokeCommandRequest, InvokeCommandResponse, InvokeControlResponse, ListCommandsResponse,
-    PublishItemsResponse, RegisterCommandsRequest, RegisterCommandsResponse, RegisterHooksRequest,
-    RegisterHooksResponse, RequestAttentionRequest, RequestAttentionResponse, SessionCloseReason,
-    SessionItems, SubscribeHooksRequest, SubscribeHooksResponse,
+    InvokeCommandRequest, InvokeCommandResponse, InvokeControlResponse, ItemReference,
+    ListCommandsResponse, PublishItemsResponse, RegisterCommandsRequest, RegisterCommandsResponse,
+    RegisterHooksRequest, RegisterHooksResponse, RequestAttentionRequest, RequestAttentionResponse,
+    SessionCloseReason, SessionItem, SessionItems, SubscribeHooksRequest, SubscribeHooksResponse,
 };
 
 /// The capability of a server that serves the plugin surface.
@@ -293,6 +293,19 @@ impl PluginExtension {
     }
 }
 
+/// The item's state stays on the row, which a client holds live.
+fn reference(SessionItem { plugin, item }: SessionItem) -> Reference {
+    let kind = ReferenceKind::Other(wire::ITEM_REFERENCE.into());
+    let mut reference = Reference::new(kind, item.label);
+    reference.uri = Some(item.url);
+    let names = ItemReference {
+        plugin,
+        id: item.id,
+    };
+    meta::put(&mut reference.meta, wire::ITEM_KEY, &names);
+    reference
+}
+
 impl DaemonExtension for PluginExtension {
     fn owns(&self, method: &str) -> bool {
         matches!(
@@ -406,6 +419,13 @@ impl DaemonExtension for PluginExtension {
             .map(|items| (wire::ITEMS_KEY, items))
             .into_iter()
             .collect()
+    }
+
+    fn references<'a>(&'a self, session_id: &'a SessionId) -> BoxFuture<'a, Vec<Reference>> {
+        let items = self.items.of(session_id);
+        Box::pin(std::future::ready(
+            items.into_iter().map(reference).collect(),
+        ))
     }
 
     fn disconnected(&self, connection: ConnectionId, host: &Host) {

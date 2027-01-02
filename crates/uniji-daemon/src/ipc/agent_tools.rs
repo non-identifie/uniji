@@ -31,6 +31,7 @@ use super::prompt::{Origin, Revive, accept_uploaded_prompt, archived, named_send
 use super::title::{checked_title, generate_title, rename};
 use crate::archive_tool::token_session;
 use crate::message_hops::{framed, next_hops};
+use crate::recording::Recording;
 use crate::relay_callers::ToolCaller;
 use crate::session_home::{self, Home, Wait, home_of, relayed_agent};
 use crate::state::SharedState;
@@ -210,6 +211,52 @@ fn can_notify(
     Err(RpcError::invalid_params(refusal))
 }
 
+/// The agent a start naming none runs on: the caller's, or `None`, the daemon's default, for a
+/// caller that is no session of the daemon's own.
+pub(super) async fn caller_agent(
+    state: &SharedState,
+    caller: &Caller,
+) -> Result<Option<String>, RpcError> {
+    let Caller::Core(session_id) = caller else {
+        return Ok(None);
+    };
+    let sessions = state.sessions.lock().await;
+    let entry = sessions
+        .get(session_id)
+        .ok_or_else(crate::archive_tool::session_gone)?;
+    Ok(Some(entry.adapter.clone()))
+}
+
+/// Where a start runs, or the repository its worktree is cut from: `given`, else the caller's.
+async fn start_cwd(
+    state: &SharedState,
+    given: Option<String>,
+    caller: &Caller,
+) -> Result<Option<PathBuf>, RpcError> {
+    Ok(match (given, caller) {
+        (Some(cwd), _) => Some(PathBuf::from(cwd)),
+        (None, Caller::Core(parent)) => state
+            .sessions
+            .lock()
+            .await
+            .get(parent)
+            .ok_or_else(crate::archive_tool::session_gone)?
+            .cwd
+            .clone(),
+        (None, Caller::Relayed(parent, _)) => {
+            session_home::row(state, parent)
+                .await?
+                .ok_or_else(crate::archive_tool::session_gone)?
+                .cwd
+        }
+        (None, Caller::Unnamed) => {
+            return Err(RpcError::invalid_params(
+                "cwd is required: this server's calls name no session to start beside",
+            ));
+        }
+    })
+}
+
 /// Runs under the daemon's configuration for the adapter, never the caller's.
 pub(super) async fn start_self(
     params: daemon::StartSelfRequest,
@@ -233,31 +280,11 @@ pub(super) async fn start_self(
         Caller::Core(parent) => allow_mode(state, parent, asked, start_in).await?,
         Caller::Relayed(..) | Caller::Unnamed => asks_no_less(asked, start_in)?,
     }
-    let cwd = match (params.cwd, &caller) {
-        (Some(cwd), _) => Some(PathBuf::from(cwd)),
-        (None, Caller::Core(parent)) => state
-            .sessions
-            .lock()
-            .await
-            .get(parent)
-            .ok_or_else(crate::archive_tool::session_gone)?
-            .cwd
-            .clone(),
-        (None, Caller::Relayed(parent, _)) => {
-            session_home::row(state, parent)
-                .await?
-                .ok_or_else(crate::archive_tool::session_gone)?
-                .cwd
-        }
-        (None, Caller::Unnamed) => {
-            return Err(RpcError::invalid_params(
-                "cwd is required: this server's calls name no session to start beside",
-            ));
-        }
-    };
+    let cwd = start_cwd(state, params.cwd, &caller).await?;
     let adapter = match &relayed {
         Some((_, agent)) => Some(agent.clone()),
-        None => params.adapter,
+        None if params.adapter.is_some() => params.adapter,
+        None => caller_agent(state, &caller).await?,
     };
     let mut request = daemon::titled(
         daemon::scripted(
@@ -277,7 +304,13 @@ pub(super) async fn start_self(
         request = request.with_unattended(true);
     }
     let parent = caller.session().cloned();
-    let started = if let Some((backend, _)) = &relayed {
+    // A relayed server cuts its own worktree, and says nothing of what from.
+    let cut_from = if params.worktree == Some(true) && relayed.is_none() {
+        crate::worktree_source::read(&super::create::cwd_or_own(request.cwd.clone())?).await
+    } else {
+        None
+    };
+    let mut started = if let Some((backend, _)) = &relayed {
         session_home::request(state, backend, ClientRequest::NewSession(request)).await?
     } else {
         let uniji = request.uniji();
@@ -307,6 +340,9 @@ pub(super) async fn start_self(
             crate::finish_notice::disarm(state, &session_id).await;
         }
         prompted.map_err(started_with)?;
+    }
+    if let (Value::Object(members), Some(cut_from)) = (&mut started, cut_from) {
+        members.insert("worktreeSource".to_string(), encode_result(&cut_from)?);
     }
     Ok(started)
 }
@@ -424,12 +460,13 @@ pub(super) async fn send_self(
         });
     }
     let uploader = params.session_id.clone();
-    let prompt = PromptRequest::text(params.session_id, framed(&sender, &params.message));
+    let handed = framed(&sender, &params.message);
+    let prompt = PromptRequest::text(params.session_id, handed.clone());
     let accepted = accept_uploaded_prompt(
         prompt,
         &uploader,
         Some(sender),
-        serde_json::Map::new(),
+        Recording::default().reworded(handed, params.message),
         Revive::No,
         Origin::Caller,
         state,

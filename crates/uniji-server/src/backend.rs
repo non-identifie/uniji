@@ -28,10 +28,11 @@ use uniji_protocol::push::{ClientPresenceNotification, PushRegisterRequest};
 use uniji_protocol::sequence::{Seq, Topic};
 use uniji_protocol::session::{
     ArchiveSessionRequest, CloseSessionRequest, CloseSessionResponse, DeleteSessionRequest,
-    DisarmArchiveRequest, DismissAttentionRequest, ForkCapability, ForkSessionRequest,
-    GenerateTitleRequest, ListSessionsRequest, MarkReadRequest, NewSessionRequest,
-    OpenSessionRequest, PageRequest, ResumeSessionRequest, RewindRequest, SetMarkRequest,
-    SetParentRequest, SetSessionTitleRequest, UnarchiveSessionRequest, UnarchiveSessionResponse,
+    DetachRequest, DisarmArchiveRequest, DismissAttentionRequest, ExplainRequest, ForkCapability,
+    ForkSessionRequest, GenerateTitleRequest, ListSessionsRequest, MarkReadRequest,
+    NewSessionRequest, OpenSessionRequest, PageRequest, ResumeSessionRequest, RewindRequest,
+    SessionDiffRequest, SessionReferencesRequest, SetMarkRequest, SetParentRequest,
+    SetSessionTitleRequest, UnarchiveSessionRequest,
 };
 use uniji_protocol::session_options::{SessionOptionsRequest, SetSessionConfigOptionRequest};
 
@@ -249,7 +250,7 @@ impl From<History> for Replayed {
     }
 }
 
-/// Whatever backs a server: it answers each verb, and [`serve`](crate::serve::serve) reads the
+/// Whatever backs a server: it answers each verb, and [`serve`](crate::serve) reads the
 /// connection, frames the answers and keeps their order. A verb with a default is optional.
 pub trait Backend: Send + Sync + 'static {
     /// What a person is shown for it.
@@ -622,11 +623,11 @@ pub trait Backend: Send + Sync + 'static {
         async move {
             let cancel = CancelSessionNotification::new(params.session_id);
             let _ = self.cancel(cancel).await;
-            acknowledged(&CloseSessionResponse::new())
+            encoded(&CloseSessionResponse::new())
         }
     }
-    /// Answers `session/resume`, which brings an archived session back and binds no agent unless
-    /// it carries `configOptions`.
+    /// Answers `session/resume`, which binds no agent unless it carries `configOptions` and
+    /// refuses an archived session with [`archived`](crate::placement::archived).
     fn resume(&self, params: ResumeSessionRequest) -> impl Future<Output = Reply> + Send;
     /// Answers `session/delete`.
     fn delete(&self, params: DeleteSessionRequest) -> impl Future<Output = Reply> + Send;
@@ -644,6 +645,12 @@ pub trait Backend: Send + Sync + 'static {
         not_served(uniji_protocol::method::SET_PARENT)
     }
 
+    /// Answers `_sh.uniji/session/detach`, checked with
+    /// [`placement::check_detach`](crate::placement::check_detach); not served by default.
+    fn detach(&self, _params: DetachRequest) -> impl Future<Output = Reply> + Send {
+        not_served(uniji_protocol::method::DETACH)
+    }
+
     /// Answers `_sh.uniji/session/dismiss_attention`; not served by default.
     fn dismiss_attention(
         &self,
@@ -655,6 +662,24 @@ pub trait Backend: Send + Sync + 'static {
     /// Answers `_sh.uniji/session/disarm_archive`; not served by default.
     fn disarm_archive(&self, _params: DisarmArchiveRequest) -> impl Future<Output = Reply> + Send {
         not_served(uniji_protocol::method::DISARM_ARCHIVE)
+    }
+
+    /// Answers `_sh.uniji/session/diff`; not served by default. It may run beside the
+    /// connection's other requests.
+    fn diff(&self, _params: SessionDiffRequest) -> impl Future<Output = Reply> + Send {
+        not_served(uniji_protocol::method::DIFF)
+    }
+
+    /// Answers `_sh.uniji/session/references`; not served by default. It may run beside the
+    /// connection's other requests.
+    fn references(&self, _params: SessionReferencesRequest) -> impl Future<Output = Reply> + Send {
+        not_served(uniji_protocol::method::REFERENCES)
+    }
+
+    /// Answers `_sh.uniji/session/explain`; not served by default. Called for a session whose row
+    /// grants `explain`, and for one that does not, which it refuses.
+    fn explain(&self, _params: ExplainRequest) -> impl Future<Output = Reply> + Send {
+        not_served(uniji_protocol::method::EXPLAIN)
     }
 
     /// Whether an agent is signed in, and how it can be. Served with the two below where
@@ -678,11 +703,8 @@ pub trait Backend: Send + Sync + 'static {
     /// Answers `session/archive`.
     fn archive(&self, params: ArchiveSessionRequest) -> impl Future<Output = Reply> + Send;
 
-    /// Resuming is the way back for a backend with no unarchive of its own, so this binds an
-    /// agent only where that backend's `resume` does.
-    fn unarchive(&self, params: UnarchiveSessionRequest) -> impl Future<Output = Reply> + Send {
-        unarchive_by_resume(self, params)
-    }
+    /// Answers `session/unarchive`, which succeeds and changes nothing for an active session.
+    fn unarchive(&self, params: UnarchiveSessionRequest) -> impl Future<Output = Reply> + Send;
 }
 
 /// Refuses a `session/options` naming a session, for a backend that cannot read a session's set
@@ -702,28 +724,6 @@ pub async fn refuse_named_session<B: Backend + ?Sized>(
     Err(RpcError::invalid_params(format!(
         "session/options for session {session_id} is not served here"
     )))
-}
-
-/// [`Backend::unarchive`]'s default, for a backend that refuses some sessions before it.
-///
-/// # Errors
-///
-/// The refusal of the resume it makes, as an [`RpcError`].
-pub async fn unarchive_by_resume<B: Backend + ?Sized>(
-    backend: &B,
-    params: UnarchiveSessionRequest,
-) -> Reply {
-    backend
-        .resume(ResumeSessionRequest {
-            system_prompt: None,
-            mcp_servers: None,
-            additional_directories: None,
-            session_id: params.session_id.to_string(),
-            replay_from: None,
-            config_options: Vec::new(),
-        })
-        .await?;
-    acknowledged(&UnarchiveSessionResponse::new())
 }
 
 /// The client of a [`Backend`] that tells no connection apart: `()`, which every `initialize`
@@ -830,6 +830,7 @@ macro_rules! answer_with {
     (@verb $hub:ident resume) => { $crate::answer_with!(@fn $hub resume session::ResumeSessionRequest); };
     (@verb $hub:ident delete) => { $crate::answer_with!(@fn $hub delete session::DeleteSessionRequest); };
     (@verb $hub:ident mark_read) => { $crate::answer_with!(@fn $hub mark_read session::MarkReadRequest); };
+    (@verb $hub:ident detach) => { $crate::answer_with!(@fn $hub detach session::DetachRequest); };
     (@verb $hub:ident set_mark) => { $crate::answer_with!(@fn $hub set_mark session::SetMarkRequest); };
     (@verb $hub:ident archive) => { $crate::answer_with!(@fn $hub archive session::ArchiveSessionRequest); };
     (@verb $hub:ident unarchive) => { $crate::answer_with!(@fn $hub unarchive session::UnarchiveSessionRequest); };
@@ -852,8 +853,13 @@ macro_rules! answer_with {
     };
 }
 
-fn acknowledged(result: &impl serde::Serialize) -> Reply {
-    serde_json::to_value(result).map_err(|error| RpcError::internal_error(error.to_string()))
+/// A verb's answer as the wire carries it.
+///
+/// # Errors
+///
+/// An internal error when `answer` cannot be serialised.
+pub fn encoded(answer: &impl serde::Serialize) -> Reply {
+    serde_json::to_value(answer).map_err(|error| RpcError::internal_error(error.to_string()))
 }
 
 #[cfg(test)]

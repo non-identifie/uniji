@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -19,6 +19,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use uniji_server::http;
+use uniji_server::sync::locked;
+use uniji_server::testing::{percent_decoded, read_body};
 
 #[derive(Clone)]
 enum Feed {
@@ -77,6 +79,9 @@ struct Shared {
     shell_secret: Mutex<Option<String>>,
     shell_removals: Mutex<Vec<String>>,
     failing_shell_reads: Mutex<usize>,
+    failing_job_reads: Mutex<usize>,
+    job_cancels: Mutex<Vec<String>>,
+    failing_job_cancels: Mutex<usize>,
     failing_session_reads: Mutex<usize>,
     failing_later_message_pages: Mutex<usize>,
     permission_replies: Mutex<Vec<(String, String, Value)>>,
@@ -107,10 +112,6 @@ struct Shared {
     parked_routes: Mutex<Vec<String>>,
 }
 
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 fn take_failure(failing: &Mutex<usize>) -> bool {
     let mut left = locked(failing);
     let fails = *left > 0;
@@ -125,7 +126,7 @@ fn param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
 }
 
 fn located(query: &str) -> Option<String> {
-    param(query, "location%5Bdirectory%5D").map(decoded)
+    param(query, "location%5Bdirectory%5D").map(percent_decoded)
 }
 
 /// A loopback `opencode serve` answering from what a test sets, for tests of this and other crates.
@@ -475,9 +476,24 @@ impl FakeOpenCode {
         locked(&self.shared.forms).insert(session_id.to_string(), forms);
     }
 
-    /// The background jobs `GET /api/experimental/job` lists for the session.
+    /// The background jobs `GET /api/experimental/job` lists for the session. From 2.4.0, each
+    /// whose status changed is sent as `experimental.job.updated`.
     pub fn set_jobs(&self, session_id: &str, jobs: Vec<Value>) {
-        locked(&self.shared.jobs).insert(session_id.to_string(), jobs);
+        let before = locked(&self.shared.jobs)
+            .insert(session_id.to_string(), jobs.clone())
+            .unwrap_or_default();
+        for job in jobs {
+            let known = before.iter().find(|known| known["id"] == job["id"]);
+            if known.is_none_or(|known| known["status"] != job["status"]) {
+                self.shared.job_updated(&job);
+            }
+        }
+    }
+
+    /// Drops the session's jobs with no event, as a restarted server does with one it cannot
+    /// resume: `completeBackground` in `packages/core/src/job.ts` of 2.6.7.
+    pub fn forget_jobs(&self, session_id: &str) {
+        locked(&self.shared.jobs).remove(session_id);
     }
 
     /// What `GET /api/shell/{id}/output` pages through for the shell.
@@ -499,6 +515,21 @@ impl FakeOpenCode {
     /// Makes the next `count` shell output reads answer `500`.
     pub fn fail_shell_reads(&self, count: usize) {
         *locked(&self.shared.failing_shell_reads) = count;
+    }
+
+    /// Makes the next `count` reads of the background jobs answer `500`.
+    pub fn fail_job_reads(&self, count: usize) {
+        *locked(&self.shared.failing_job_reads) = count;
+    }
+
+    /// Makes the next `count` job cancels answer `500`, leaving the job running.
+    pub fn fail_job_cancels(&self, count: usize) {
+        *locked(&self.shared.failing_job_cancels) = count;
+    }
+
+    /// Each job `POST /api/experimental/job/{id}/cancel` was asked to cancel.
+    pub fn job_cancels(&self) -> Vec<String> {
+        locked(&self.shared.job_cancels).clone()
     }
 
     /// Each shell `DELETE /api/shell/{id}` removed, with its query.
@@ -630,9 +661,9 @@ impl Shared {
         let Ok(Some(head)) = http::read_head(stream).await else {
             return;
         };
-        let read = head.into_read_bytes();
-        let text = String::from_utf8_lossy(&read).into_owned();
-        let body = read_body(stream, &text).await;
+        let body = read_body(&head, stream).await;
+        let body = String::from_utf8_lossy(&body).into_owned();
+        let text = String::from_utf8_lossy(&head.into_read_bytes()).into_owned();
         if self.authorised(&text) && target_of(&text).0 == "/api/event" {
             self.stream_events(stream, &text).await;
             return;
@@ -723,6 +754,13 @@ impl Shared {
         if let Some(rest) = path.strip_prefix("/api/shell/") {
             return self.shell(method, rest, query);
         }
+        if method == "POST"
+            && let Some(id) = path
+                .strip_prefix("/api/experimental/job/")
+                .and_then(|rest| rest.strip_suffix("/cancel"))
+        {
+            return self.cancel_job(&percent_decoded(id));
+        }
         if matches!(path, "/api/model" | "/api/model/default" | "/api/agent")
             && let Some(refused) = self.refused_catalogue(query)
         {
@@ -783,7 +821,11 @@ impl Shared {
 
     fn read(&self, head: &str, relative: &str, query: &str) -> Vec<u8> {
         let directory = located(query).unwrap_or_default();
-        let path = format!("{}/{}", directory.trim_end_matches('/'), decoded(relative));
+        let path = format!(
+            "{}/{}",
+            directory.trim_end_matches('/'),
+            percent_decoded(relative)
+        );
         let Some(bytes) = locked(&self.files).get(&path).cloned() else {
             return json_response(404, "Not Found", &json!({"_tag": "FileNotFoundError"}));
         };
@@ -833,10 +875,21 @@ impl Shared {
         }
     }
 
-    /// Cuts a worktree as 2.2.6 does: answers its directory, under the server's data directory.
+    fn job_updated(&self, job: &Value) {
+        if crate::client::sends_job_events(Some(&locked(&self.version))) {
+            let _ = self.feed.0.send(Feed::Event(json!({
+                "id": "evt_1", "type": "experimental.job.updated", "created": 0,
+                "data": {"info": job},
+            })));
+        }
+    }
+
     fn jobs(&self, query: &str) -> Vec<u8> {
-        let session = param(query, "sessionID").map(decoded);
-        let status = param(query, "status").map(decoded);
+        if take_failure(&self.failing_job_reads) {
+            return json_response(500, "Internal Server Error", &json!({}));
+        }
+        let session = param(query, "sessionID").map(percent_decoded);
+        let status = param(query, "status").map(percent_decoded);
         let jobs: Vec<Value> = locked(&self.jobs)
             .iter()
             .filter(|(id, _)| session.as_ref().is_none_or(|session| session == *id))
@@ -850,16 +903,35 @@ impl Shared {
         json_response(200, "OK", &json!({"data": jobs}))
     }
 
+    /// Answers `204` for a job that already ended or was never held, as 2.6.7 does.
+    fn cancel_job(&self, id: &str) -> Vec<u8> {
+        if !crate::client::cancels_jobs(Some(&locked(&self.version))) {
+            return json_response(404, "Not Found", &json!({}));
+        }
+        locked(&self.job_cancels).push(id.to_string());
+        if take_failure(&self.failing_job_cancels) {
+            return json_response(500, "Internal Server Error", &json!({}));
+        }
+        for job in locked(&self.jobs).values_mut().flatten() {
+            if job["id"] == id && job["status"] == "running" {
+                job["status"] = json!("cancelled");
+                self.job_updated(job);
+            }
+        }
+        no_content()
+    }
+
     /// Pages a shell's output by byte cursor as 2.2.6 does, and removes a shell by ending its job
     /// `cancelled`.
     fn shell(&self, method: &str, rest: &str, query: &str) -> Vec<u8> {
         let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
-        let id = decoded(id);
+        let id = percent_decoded(id);
         if method == "DELETE" && action.is_empty() {
             locked(&self.shell_removals).push(format!("{id}?{query}"));
             for job in locked(&self.jobs).values_mut().flatten() {
                 if job["shellID"] == id.as_str() {
                     job["status"] = json!("cancelled");
+                    self.job_updated(job);
                 }
             }
             return no_content();
@@ -890,6 +962,7 @@ impl Shared {
         )
     }
 
+    /// Cuts a worktree as 2.2.6 does: answers its directory, under the server's data directory.
     fn cut(&self, body: &str) -> Vec<u8> {
         let sent: Value = serde_json::from_str(body).unwrap_or_default();
         let mut cut = locked(&self.worktrees);
@@ -942,6 +1015,9 @@ impl Shared {
         let mut info = json!({"id": id, "title": "", "time": {"created": 1, "updated": 1}});
         if let Some(directory) = directory {
             info["location"] = json!({"directory": directory});
+        }
+        if let Some(title) = sent["title"].as_str() {
+            info["title"] = json!(title);
         }
         for key in ["model", "agent"] {
             if !sent[key].is_null() {
@@ -1299,26 +1375,6 @@ impl Shared {
     }
 }
 
-fn decoded(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        let escaped = (bytes[at] == b'%')
-            .then(|| text.get(at + 1..at + 3))
-            .flatten()
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        if let Some(byte) = escaped {
-            out.push(byte);
-            at += 3;
-        } else {
-            out.push(bytes[at]);
-            at += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn target_of(head: &str) -> (&str, &str) {
     let target = head
         .lines()
@@ -1326,32 +1382,6 @@ fn target_of(head: &str) -> (&str, &str) {
         .and_then(|line| line.split_whitespace().nth(1))
         .unwrap_or_default();
     target.split_once('?').unwrap_or((target, ""))
-}
-
-/// What follows the head: the request's `Content-Length` bytes, some of which the head read may hold.
-pub async fn read_body(stream: &mut tokio::net::TcpStream, read: &str) -> String {
-    let wanted = read
-        .lines()
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.trim()
-                .eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse::<usize>().ok())
-                .flatten()
-        })
-        .unwrap_or(0);
-    let mut body = read
-        .split_once("\r\n\r\n")
-        .map(|(_, body)| body.as_bytes().to_vec())
-        .unwrap_or_default();
-    while body.len() < wanted {
-        let mut chunk = [0u8; 1024];
-        match stream.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(count) => body.extend_from_slice(&chunk[..count]),
-        }
-    }
-    String::from_utf8_lossy(&body).into_owned()
 }
 
 fn no_content() -> Vec<u8> {

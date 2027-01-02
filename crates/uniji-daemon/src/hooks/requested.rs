@@ -113,12 +113,7 @@ async fn take(
     let answer = ended
         .and_then(|ended| read(input, ended))
         .unwrap_or_else(|failure| {
-            tracing::warn!(
-                event = %step.hook.event,
-                hook = step.spelling(),
-                session = input.session_id(),
-                "a hook {failure}"
-            );
+            step.warn(input.session_id(), &failure);
             let failure = HookFailure {
                 hook: step.spelling().to_string(),
                 detail: failure.to_string(),

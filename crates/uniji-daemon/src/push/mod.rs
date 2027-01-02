@@ -1,5 +1,6 @@
 //! Reaching a suspended phone through the push service.
 
+mod ask;
 mod bindings;
 mod cipher;
 mod detail;
@@ -8,6 +9,7 @@ mod relayed;
 mod service;
 mod tracker;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
@@ -20,7 +22,9 @@ use uniji_protocol::{
     session::SessionId,
 };
 use uniji_server::devices::{DeviceId, DeviceStore};
+use uniji_server::sync::locked;
 
+pub(crate) use ask::waits_on;
 pub(crate) use bindings::Bindings;
 #[cfg(any(test, feature = "testing"))]
 pub use cipher::phone;
@@ -46,23 +50,58 @@ pub(crate) fn capability() -> PushCapability {
 }
 
 enum Message {
-    Observed(Observation),
+    Observed(Box<Observation>),
     Restored(SessionId, Waiting),
     Forget(SessionId),
 }
 
+/// What `start` hands the tracker of what was said before it: a host's replay can publish while
+/// start-up still restores.
+#[derive(Default)]
+struct BeforeStart {
+    restored: Vec<(SessionId, Waiting)>,
+    /// The last observation of each session with an ask waiting. Dropped, the ask a host still
+    /// held would be unknown, and the one behind it taken for the one already told.
+    asking: HashMap<SessionId, Box<Observation>>,
+}
+
+impl BeforeStart {
+    fn take_in(&mut self, message: Message) {
+        match message {
+            Message::Restored(session_id, waiting) => self.restored.push((session_id, waiting)),
+            Message::Observed(observation) if observation.oldest_ask.is_some() => {
+                self.asking
+                    .insert(observation.session_id.clone(), observation);
+            }
+            Message::Observed(observation) => {
+                self.asking.remove(&observation.session_id);
+            }
+            Message::Forget(session_id) => {
+                self.asking.remove(&session_id);
+            }
+        }
+    }
+
+    fn drain(&mut self) -> impl Iterator<Item = Message> {
+        let restored = self.restored.drain(..);
+        let asking = self.asking.drain();
+        restored
+            .map(|(session_id, waiting)| Message::Restored(session_id, waiting))
+            .chain(asking.map(|(_, observation)| Message::Observed(observation)))
+    }
+}
+
 /// Tells a suspended phone, through the push service, what a session needs.
 ///
-/// Fed the observations the session list makes; each one is dropped until `start` runs.
+/// Fed the observations the session list makes; until `start` runs, each one without an ask is
+/// dropped.
 pub struct Push {
     bindings: Arc<Bindings>,
     presence: Arc<Presence>,
     timings: Timings,
-    /// Set by [`Push::start`]. Unset, observations are dropped, which is what a
-    /// test harness that never asked for push wants.
+    /// Set by [`Push::start`], which a test harness that never asked for push does not call.
     actor: OnceLock<mpsc::UnboundedSender<Message>>,
-    /// Kept for `start`: a host's replay can publish while start-up still restores.
-    restored_before_start: std::sync::Mutex<Vec<(SessionId, Waiting)>>,
+    before_start: std::sync::Mutex<BeforeStart>,
     /// Set by [`Push::follow_devices`]. Unset, a paired device cannot register.
     devices: OnceLock<DeviceStore>,
 }
@@ -84,7 +123,7 @@ impl Push {
             presence: Arc::default(),
             timings,
             actor: OnceLock::new(),
-            restored_before_start: std::sync::Mutex::default(),
+            before_start: std::sync::Mutex::default(),
             devices: OnceLock::new(),
         }
     }
@@ -92,12 +131,9 @@ impl Push {
     /// Spawns the actor that fires pushes. A second call changes nothing.
     pub(crate) fn start(&self) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut early = self
-            .restored_before_start
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (session_id, waiting) in early.drain(..) {
-            let _ = tx.send(Message::Restored(session_id, waiting));
+        let mut early = locked(&self.before_start);
+        for message in early.drain() {
+            let _ = tx.send(message);
         }
         if self.actor.set(tx).is_ok() {
             tokio::spawn(run(
@@ -111,20 +147,12 @@ impl Push {
 
     /// Never awaits: the caller holds the session list.
     pub(crate) fn observe(&self, observation: Observation) {
-        self.tell(Message::Observed(observation));
+        self.tell(Message::Observed(Box::new(observation)));
     }
 
     /// What a session restored at start-up already waits on, so a phone is not told it again.
     pub(crate) fn restored(&self, session_id: SessionId, waiting: Waiting) {
-        let mut early = self
-            .restored_before_start
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(actor) = self.actor.get() {
-            let _ = actor.send(Message::Restored(session_id, waiting));
-        } else {
-            early.push((session_id, waiting));
-        }
+        self.tell(Message::Restored(session_id, waiting));
     }
 
     /// Drops what is owed for a session that no longer exists.
@@ -133,8 +161,11 @@ impl Push {
     }
 
     fn tell(&self, message: Message) {
+        let mut early = locked(&self.before_start);
         if let Some(actor) = self.actor.get() {
             let _ = actor.send(message);
+        } else {
+            early.take_in(message);
         }
     }
 
@@ -239,7 +270,7 @@ async fn run(
         let deadline = tracker.next_due();
         tokio::select! {
             message = messages.recv() => match message {
-                Some(Message::Observed(observation)) => tracker.observe(observation, Instant::now()),
+                Some(Message::Observed(observation)) => tracker.observe(*observation, Instant::now()),
                 Some(Message::Restored(session_id, waiting)) => tracker.restored(session_id, waiting),
                 Some(Message::Forget(session_id)) => tracker.forget(&session_id),
                 None => return,

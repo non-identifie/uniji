@@ -4,13 +4,14 @@
 use std::path::{Path, PathBuf};
 
 use ratatui::Frame;
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use uniji_client::merge::BackendId;
 use uniji_protocol::directory::DirectoryEntry;
 use uniji_protocol::session::NewSessionRequest;
 
+use crate::draw::{docked, put_cursor};
 use crate::text::{cells, fit, one_line};
 use crate::theme::Scheme;
 use crate::theme::{self, Role};
@@ -21,6 +22,8 @@ const DRAFT_LINES: usize = 6;
 const LISTED: usize = 6;
 const LEAD: &str = " › ";
 const AT_REST: &str = "Write a prompt";
+const SECRET_AT_REST: &str = "Write the secret answer";
+const HIDDEN: char = '*';
 const QUEUED: &str = "queued · ";
 const TAB: &str = "    ";
 
@@ -39,6 +42,8 @@ pub struct Draft {
     /// A byte offset into `text`, on a character boundary.
     cursor: usize,
     pub(crate) said: Option<Said>,
+    /// Drawn as one [`HIDDEN`] per character.
+    pub(crate) secret: bool,
 }
 
 impl Draft {
@@ -410,6 +415,7 @@ fn lay(draft: &Draft, room: usize) -> Laid {
         if at == draft.cursor {
             cursor = (lines.len() - 1, taken);
         }
+        let letter = if draft.secret { HIDDEN } else { letter };
         if letter == '\n' {
             lines.push(String::new());
             taken = 0;
@@ -496,7 +502,12 @@ pub(crate) fn draw(
         let lead = if at == 0 { LEAD } else { "   " };
         let mut spans = vec![Span::styled(lead, Role::Accent.style(colour))];
         if draft.text.is_empty() {
-            spans.push(Span::styled(AT_REST, Role::Ghost.style(colour)));
+            let at_rest = if draft.secret {
+                SECRET_AT_REST
+            } else {
+                AT_REST
+            };
+            spans.push(Span::styled(at_rest, Role::Ghost.style(colour)));
         } else {
             spans.push(Span::raw(line.clone()));
         }
@@ -506,14 +517,8 @@ pub(crate) fn draw(
     if keyboard {
         let row = head + laid.cursor.0 - first;
         let column = cells(LEAD) + laid.cursor.1;
-        frame.set_cursor_position(Position::new(
-            area.x
-                .saturating_add(u16::try_from(column).unwrap_or(u16::MAX))
-                .min(area.right().saturating_sub(1)),
-            area.y
-                .saturating_add(u16::try_from(row).unwrap_or(u16::MAX))
-                .min(area.bottom().saturating_sub(1)),
-        ));
+        let last = usize::from(area.height.saturating_sub(1));
+        put_cursor(frame, area, column, row.min(last));
     }
 }
 
@@ -556,16 +561,7 @@ pub(crate) fn draw_completion(
             line
         });
     }
-    let rows = u16::try_from(lines.len())
-        .unwrap_or(u16::MAX)
-        .min(above.height);
-    let area = Rect {
-        y: above.bottom() - rows,
-        height: rows,
-        ..above
-    };
-    frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(lines), area);
+    docked(frame, above, lines);
 }
 
 #[cfg(test)]

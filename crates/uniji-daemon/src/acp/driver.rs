@@ -12,6 +12,7 @@ use uniji_protocol::entry::{self, lift_v1, v2};
 use uniji_protocol::{
     entry::EntryId,
     event::Event,
+    external_link::set_message_external_links,
     session::{
         SessionCommandsChangedNotification, SessionCost, SessionId, SessionUsageChangedNotification,
     },
@@ -29,6 +30,8 @@ use super::unknown_updates::take_idle_unknown;
 use crate::air_skill::SkillFile;
 use crate::channel::{SessionChannel, TurnUpdate};
 use crate::config::SessionConfig;
+use crate::external_links::{self, Unmarked};
+use crate::file_links::DEADLINE;
 use crate::pending_steers::Progress;
 use crate::session_file::{Transcript, record_config, record_prompt};
 use crate::session_view::{publish_session_changed, settings_of};
@@ -109,7 +112,7 @@ pub(crate) fn drive_turns(
             }
             let title = title_from(&prompt);
             state.hooks.tell_of_start(&session_id, &mut prompt.prompt);
-            let told_first = if prompt.extension_meta.contains_key(crate::hooks::HOOK_META) {
+            let told_first = if prompt.recording.meta.contains_key(crate::hooks::HOOK_META) {
                 Vec::new()
             } else {
                 crate::side_chat::told_first(&state, &session_id).await
@@ -193,24 +196,50 @@ async fn checkpoint_before(state: &SharedState, session_id: &str, message_id: &s
 }
 
 /// One message holding a prompt's blocks in order, its media stored and linked; the agent is
-/// still handed them inline. A `session_message` when another session sent it.
+/// still handed them inline. A `session_message` when another session sent it, else a
+/// `user_message` with its external links marked.
 async fn prompt_message(
     blocks: &[v2::ContentBlock],
     sender: Option<&uniji_server::sender::Sender>,
     extension_meta: &serde_json::Map<String, serde_json::Value>,
-    sessions_dir: &std::path::Path,
+    state: &SharedState,
 ) -> impl FnOnce(EntryId) -> entry::EntryBody + use<> {
-    let content: Vec<v2::ContentBlock> = crate::media::link_prompt_media(blocks, sessions_dir)
-        .await
-        .into_iter()
-        .filter(uniji_server::fold::is_kept_block)
-        .collect();
+    let content: Vec<v2::ContentBlock> =
+        crate::media::link_prompt_media(blocks, &state.sessions_dir)
+            .await
+            .into_iter()
+            .filter(uniji_server::fold::is_kept_block)
+            .collect();
     let sender = sender.map(|sender| sender.session_id.clone());
+    let external = if sender.is_some() {
+        Vec::new()
+    } else {
+        let message = Unmarked {
+            text: joined_text(&content),
+            claimed: Vec::new(),
+        };
+        let plugins = state.hooks.agent_plugins();
+        let found = external_links::found_in(plugins, vec![message], DEADLINE).await;
+        found.into_iter().next().unwrap_or_default()
+    };
     let extension_meta = extension_meta.clone();
     move |id| {
         let message = v2::UserMessage::new(minted_message_id(id)).content(content);
-        entry::EntryBody::prompt(entry::with_meta_keys(message, extension_meta), sender)
+        let mut body =
+            entry::EntryBody::prompt(entry::with_meta_keys(message, extension_meta), sender);
+        set_message_external_links(&mut body, &external);
+        body
     }
+}
+
+fn joined_text(blocks: &[v2::ContentBlock]) -> String {
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            v2::ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Records the message of a prompt the agent takes, with its key.
@@ -222,10 +251,10 @@ pub(crate) async fn record_handed(
 ) -> EntryId {
     crate::message_hops::took(state, session_id, prompt.hops).await;
     let message = prompt_message(
-        &prompt.prompt,
+        &prompt.recording.of(&prompt.prompt),
         prompt.sender.as_ref(),
-        &prompt.extension_meta,
-        &state.sessions_dir,
+        &prompt.recording.meta,
+        state,
     )
     .await;
     record_prompt(state, session_id, transcript, prompt.key.as_ref(), message).await

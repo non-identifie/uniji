@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `uniji server add -` reads the `uniji://server/add` link from the first line of stdin, so one that
+  carries a token stays out of the process list.
+- `uniji config check` prints `explain.agent` and `explain.model` when the file sets them.
 - `ServerKind::vscode` is this machine's VS Code, relayed by default, and `ServerKind::present`
   finds a kind that has no port to answer on (**breaking**: a literal names it).
 - `uniji server add --kind vscode` takes no `--address`, and `uniji server discover` lists VS Code
@@ -71,3 +74,15 @@
   `force` are gone).
 - `uniji session send --steer` opens a turn when none runs, or when the running one ends first, and
   returns once the message is in a turn (**breaking**).
+- `uniji agent-host list` has no `older` state, in `--json` too: a live host with no status socket
+  reads `silent` (**breaking**).
+- `print::run` and `start::run` run over a connection, which `print::connect` opens, and `print::run`
+  fills a `print::Seen` (**breaking**).
+- `public_completions`, `public_man_page`, `backend::link_kind` and `discover::Listener::pid` are
+  gone: `backend::link::read` reads a link and its kind (**breaking**).
+- `daemon_link::Link::call` is gone: `Link::call_method` takes the method and its params
+  (**breaking**).
+- `adapter::install::Fetch`, `backend::SshProbe` and `discover::Listeners` are function types, not
+  traits. `backend::ssh_version` and `discover::lsof` replace `OpenSsh` and `Lsof` (**breaking**).
+- `backend::select` answers `uniji-client`'s `Declared`, or `None` for this instance's own daemon:
+  `backend::Selection` and `backend::Remote` are gone (**breaking**).

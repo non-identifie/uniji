@@ -15,7 +15,7 @@ use uniji_server::own_turn::{OwnTurns, StateSignal, UNPROMPTED_QUIET, ends_unpro
 
 use crate::attach::{
     ACK_METHOD, ATTACH_METHOD, Attached, HOST_WIRE_VERSION, HOST_WRAPPED_DATA, HostIdentity,
-    RESUME_METHOD, TURN_ENDED_METHOD,
+    RESUME_METHOD, TURN_ENDED_METHOD, encode,
 };
 use crate::replay::{Pushed, ReplayBuffer, session_of, stamp, stampable};
 
@@ -51,6 +51,8 @@ struct Pending {
 
 /// A request from the agent that no daemon has answered.
 struct Asked {
+    /// Re-sent in this order: an agent's ids need not sort as it asked.
+    raised: u64,
     session_id: Option<String>,
     line: Vec<u8>,
 }
@@ -66,6 +68,7 @@ pub(crate) struct Ledger {
     initialize: Option<Value>,
     replay: ReplayBuffer,
     asking: BTreeMap<String, Asked>,
+    asks_raised: u64,
     /// The sessions running a turn the agent started on its own, by when the
     /// agent last sent anything in it.
     unprompted: HashMap<String, Instant>,
@@ -200,9 +203,11 @@ impl Ledger {
             }
             (Some(_), None) => return FromAdapter::Forward(line.to_vec()),
             (Some(_), Some(id)) => {
+                self.asks_raised += 1;
                 self.asking.insert(
                     id.to_string(),
                     Asked {
+                        raised: self.asks_raised,
                         session_id: session_of(&frame),
                         line: line.to_vec(),
                     },
@@ -484,14 +489,16 @@ impl Ledger {
 
     /// What a resuming daemon is sent, in order: each held session's standing
     /// state, the notifications after `acked`, then every request from the
-    /// agent still waiting on an answer.
+    /// agent still waiting on an answer, oldest first.
     #[must_use]
     pub(crate) fn resumed_from(&self, acked: u64) -> Vec<Vec<u8>> {
+        let mut asking: Vec<&Asked> = self.asking.values().collect();
+        asking.sort_by_key(|asked| asked.raised);
         self.standing
             .iter()
             .map(|((session_id, _), update)| standing_line(session_id, update))
             .chain(self.replay.after(acked).map(<[u8]>::to_vec))
-            .chain(self.asking.values().map(|asked| asked.line.clone()))
+            .chain(asking.into_iter().map(|asked| asked.line.clone()))
             .collect()
     }
 
@@ -562,15 +569,11 @@ fn suggestions_only(suggestions: &Value) -> Value {
 }
 
 fn standing_line(session_id: &str, update: &Value) -> Vec<u8> {
-    let mut line = serde_json::json!({
+    encode(serde_json::json!({
         "jsonrpc": "2.0",
         "method": CLIENT_METHODS.session_update,
         "params": {"sessionId": session_id, "update": update},
-    })
-    .to_string()
-    .into_bytes();
-    line.push(b'\n');
-    line
+    }))
 }
 
 fn relayed(pushed: Pushed) -> FromAdapter {
@@ -643,13 +646,6 @@ fn seq_holder(reply: &mut serde_json::Map<String, Value>) -> Option<&mut Value> 
         )]));
     }
     Some(data)
-}
-
-/// `frame` as one line of the stream, its newline included.
-fn encode(frame: serde_json::Map<String, Value>) -> Vec<u8> {
-    let mut line = Value::Object(frame).to_string().into_bytes();
-    line.push(b'\n');
-    line
 }
 
 fn parse(line: &[u8]) -> Option<serde_json::Map<String, Value>> {
@@ -837,6 +833,21 @@ mod tests {
         ledger.take_adapter_line(&agent_says("a"));
         let later = Instant::now() + UNPROMPTED_QUIET;
         assert_eq!(ledger.unprompted_turns_at(later), Vec::<String>::new());
+    }
+
+    #[test]
+    fn held_requests_are_sent_again_in_the_order_they_were_raised() {
+        let mut ledger = Ledger::default();
+        for id in [9, 10, 2] {
+            ledger.take_adapter_line(&line(&json!({"jsonrpc": "2.0", "id": id,
+                "method": "session/request_permission", "params": {"sessionId": "a"}})));
+        }
+        let ids: Vec<Value> = ledger
+            .resumed_from(0)
+            .iter()
+            .map(|line| frame(line)["id"].clone())
+            .collect();
+        assert_eq!(ids, [json!(9), json!(10), json!(2)]);
     }
 
     #[test]

@@ -884,6 +884,24 @@
       ],
       "description": "The shape a state is drawn in."
     },
+    "ItemReference": {
+      "description": "Which of a session's items a reference is, under [`ITEM_KEY`]. Its state is on the row alone.",
+      "properties": {
+        "id": {
+          "description": "The plugin's own name for the item.",
+          "type": "string"
+        },
+        "plugin": {
+          "description": "The plugin that published it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "plugin",
+        "id"
+      ],
+      "type": "object"
+    },
     "ItemState": {
       "description": "Where an item stands.",
       "properties": {

@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -23,13 +23,14 @@ use uniji_protocol::session::{
     NewSessionRequest, NewSessionResponse, OpenSessionRequest, PageRequest, ResumeSessionRequest,
     ResumeSessionResponse,
 };
-use uniji_server::backend::{Emitted, History, Reply, Withdraw, Withdrawal};
+use uniji_server::backend::{Emitted, History, Reply, Withdraw, Withdrawal, encoded};
 use uniji_server::file_links::{content_link, host_media_name, linked_host_file};
 use uniji_server::held::{PromptFile, PromptFiles};
 use uniji_server::list_feed::ListFeed;
 use uniji_server::prompt_text::text_with_uploads;
 use uniji_server::snapshot::SnapshotHold;
 use uniji_server::submissions::Submissions;
+use uniji_server::sync::locked;
 use uniji_server::title::PersonTitles;
 use uniji_server::upload::{MAX_UPLOAD, check_image_type, extension_for, mime_for};
 
@@ -119,10 +120,6 @@ pub struct Hub {
     _followers: JoinSet<()>,
 }
 
-pub(crate) fn locked<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
-    held.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// Why a write was not taken: no answer to it, or Orca's `refusal`.
 #[derive(Debug)]
 pub(crate) enum Unwritten {
@@ -140,10 +137,6 @@ pub(crate) fn refused_write(method: &str, refusal: &Value) -> RpcError {
 
 pub(crate) fn failure(error: impl std::fmt::Display) -> RpcError {
     RpcError::agent_failed(error.to_string(), None)
-}
-
-pub(crate) fn encoded<T: serde::Serialize>(value: &T) -> Reply {
-    serde_json::to_value(value).map_err(|error| RpcError::internal_error(error.to_string()))
 }
 
 impl Hub {
@@ -268,16 +261,6 @@ impl Hub {
         } else {
             held
         }
-    }
-
-    /// The first agent advertised, which a request naming none runs on.
-    pub(crate) async fn default_agent(&self) -> String {
-        let held = locked(&self.offered).first().cloned();
-        match held {
-            Some(agent) => Some(agent),
-            None => self.agents().await.into_iter().next(),
-        }
-        .unwrap_or_else(|| "claude".to_string())
     }
 
     pub(crate) fn default_cwd(&self) -> Option<String> {
@@ -1014,6 +997,7 @@ impl Hub {
     }
 
     pub(crate) async fn new_session(&self, params: NewSessionRequest) -> Reply {
+        let title = uniji_server::title::asked(&params, uniji_server::title::LIMIT)?;
         let cwd = params
             .cwd
             .clone()
@@ -1022,15 +1006,9 @@ impl Hub {
             RpcError::invalid_params("Orca makes a session in a workspace: name its cwd")
         })?;
         uniji_server::check_cwd(cwd)?;
-        let agent = match params.uniji().adapter {
-            Some(agent) => agent,
-            None => self.default_agent().await,
-        };
+        let agent = self.agent_to_start(params.uniji().adapter).await?;
         let made = match params.uniji().worktree {
-            Some(_) => {
-                self.refuse_unoffered(&agent).await?;
-                Some(self.cut_worktree(cwd, &agent).await?)
-            }
+            Some(_) => Some(self.cut_worktree(cwd, &agent).await?),
             None => None,
         };
         let worktree = match &made {
@@ -1055,17 +1033,23 @@ impl Hub {
                 None => refused,
             });
         }
+        uniji_server::title::give(&id, title, async |request| self.rename(request).await).await;
         encoded(&NewSessionResponse::new(id))
     }
 
-    /// Asked before a worktree is made, which a chat on an unknown agent would leave behind.
-    async fn refuse_unoffered(&self, agent: &str) -> Result<(), RpcError> {
-        let offered = self.agents().await;
-        if offered.is_empty() || offered.iter().any(|name| name == agent) {
-            return Ok(());
+    /// The agent `named`, or the first advertised. Every name passes until the host has listed its
+    /// agents.
+    pub(crate) async fn agent_to_start(&self, named: Option<String>) -> Result<String, RpcError> {
+        let advertised = self.agents().await;
+        let Some(agent) = named else {
+            let first = advertised.into_iter().next();
+            return Ok(first.unwrap_or_else(|| "claude".to_string()));
+        };
+        let listed = locked(&self.offered).clone();
+        if !listed.is_empty() {
+            uniji_server::offered(&listed, &agent, String::clone)?;
         }
-        let message = format!("{agent} is not one of Orca's agents");
-        Err(RpcError::unknown_agent(agent, message, Some(&offered)))
+        Ok(agent)
     }
 
     async fn create_chat(&self, worktree: &str, agent: &str) -> Result<String, RpcError> {

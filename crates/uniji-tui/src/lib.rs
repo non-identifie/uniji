@@ -67,10 +67,12 @@ mod pager;
 mod palette;
 mod panes;
 mod reading;
+mod references;
 mod refused;
 mod requests;
 mod row_actions;
 pub mod rows;
+mod secret;
 pub mod sessions;
 mod shell;
 mod stage;
@@ -370,14 +372,13 @@ impl Client {
             &start.backend,
             ClientRequest::NewSession(start.request.clone()),
         );
-        let answering = self.answering.clone();
-        tokio::spawn(async move {
+        self.hand(async move {
             let answer = answered
                 .await
                 .and_then(|result| Ok(serde_json::from_value::<NewSessionResponse>(result)?))
                 .map(|made| made.session_id.to_string())
                 .map_err(|error| format!("{error:#}"));
-            let _ = answering.send(Answer::Started(start, answer));
+            Answer::Started(start, answer)
         });
     }
 
@@ -517,14 +518,7 @@ impl Client {
                 session_id: session.id.clone(),
             });
             let answered = self.merge.request(&session.backend, read);
-            let answering = self.answering.clone();
-            tokio::spawn(async move {
-                let answer = answered
-                    .await
-                    .map(drop)
-                    .map_err(|error| format!("{error:#}"));
-                let _ = answering.send(Answer::MarkedRead(stamp, answer));
-            });
+            self.hand(async move { Answer::MarkedRead(stamp, taken(answered.await)) });
         }
     }
 
@@ -620,14 +614,7 @@ impl Client {
     /// after `not_done`.
     fn act(&self, session: SessionKey, not_done: &'static str, request: ClientRequest) {
         let answered = self.merge.request(&session.backend, request);
-        let answering = self.answering.clone();
-        tokio::spawn(async move {
-            let answer = answered
-                .await
-                .map(drop)
-                .map_err(|error| format!("{error:#}"));
-            let _ = answering.send(Answer::Acted(session, not_done, answer));
-        });
+        self.hand(async move { Answer::Acted(session, not_done, taken(answered.await)) });
     }
 
     /// Sends `text` to `session` as a prompt, and hands a refusal to the shell.
@@ -636,14 +623,7 @@ impl Client {
         let answered = self
             .merge
             .request(&session.backend, ClientRequest::Prompt(prompt));
-        let answering = self.answering.clone();
-        tokio::spawn(async move {
-            let answer = answered
-                .await
-                .map(drop)
-                .map_err(|error| format!("{error:#}"));
-            let _ = answering.send(Answer::Sent(session, answer));
-        });
+        self.hand(async move { Answer::Sent(session, taken(answered.await)) });
     }
 
     /// Steers `text` into `session`'s running turn, and hands a refusal to the shell.
@@ -652,13 +632,12 @@ impl Client {
         let answered = self
             .merge
             .request(&session.backend, ClientRequest::Prompt(steer));
-        let answering = self.answering.clone();
-        tokio::spawn(async move {
+        self.hand(async move {
             let answer = answered
                 .await
                 .map(drop)
                 .map_err(|error| not_steered(&error));
-            let _ = answering.send(Answer::Steered(session, answer));
+            Answer::Steered(session, answer)
         });
     }
 
@@ -667,11 +646,7 @@ impl Client {
     fn cancel(&self, session: SessionKey) {
         let cancel = CancelSessionNotification::new(session.id.clone());
         let sent = self.merge.cancel(&session.backend, cancel);
-        let answering = self.answering.clone();
-        tokio::spawn(async move {
-            let answer = sent.await.map_err(|error| format!("{error:#}"));
-            let _ = answering.send(Answer::Cancelled(session, answer));
-        });
+        self.hand(async move { Answer::Cancelled(session, taken(sent.await)) });
     }
 
     /// Asks `session`'s backend to put its request aside, and hands a refusal to the shell.
@@ -683,14 +658,7 @@ impl Client {
         let answered = self
             .merge
             .request(&session.backend, ClientRequest::DismissAttention(dismiss));
-        let answering = self.answering.clone();
-        tokio::spawn(async move {
-            let answer = answered
-                .await
-                .map(drop)
-                .map_err(|error| format!("{error:#}"));
-            let _ = answering.send(Answer::Dismissed(session, reason, answer));
-        });
+        self.hand(async move { Answer::Dismissed(session, reason, taken(answered.await)) });
     }
 
     /// Lists the directory an `@` path completes from, and hands its entries
@@ -709,15 +677,14 @@ impl Client {
         let answered = self
             .merge
             .request(backend, ClientRequest::ListDirectory(list));
-        let answering = self.answering.clone();
-        tokio::spawn(async move {
+        self.hand(async move {
             let entries = match answered.await {
                 Ok(listed) => serde_json::from_value::<DirectoryListing>(listed)
                     .map(|listing| listing.entries)
                     .map_err(|error| format!("the reply is not a listing: {error}")),
                 Err(error) => Err(format!("{error:#}")),
             };
-            let _ = answering.send(Answer::Listed(token, entries));
+            Answer::Listed(token, entries)
         });
     }
 
@@ -733,12 +700,11 @@ impl Client {
         let set = serde_json::from_value::<SetSessionConfigOptionRequest>(serde_json::json!({
             "sessionId": session.id, "configId": option, "type": "id", "value": value,
         }));
-        let answering = self.answering.clone();
         let answered = set.map(|set| {
             let set = ClientRequest::SetConfigOption(set.with_confirm(confirm));
             self.merge.request(&session.backend, set)
         });
-        tokio::spawn(async move {
+        self.hand(async move {
             let answer = match answered {
                 Ok(answered) => answered.await.map(drop).map_err(|error| {
                     let reason = format!("{error:#}");
@@ -760,7 +726,7 @@ impl Client {
                 }),
                 Err(error) => Err(NotSet::Refused(error.to_string())),
             };
-            let _ = answering.send(Answer::OptionSet(session, answer));
+            Answer::OptionSet(session, answer)
         });
     }
 
@@ -776,14 +742,7 @@ impl Client {
         let answered = self
             .merge
             .request(&session.backend, ClientRequest::Rewind(rewind));
-        let answering = self.answering.clone();
-        tokio::spawn(async move {
-            let answer = answered
-                .await
-                .map(drop)
-                .map_err(|error| format!("{error:#}"));
-            let _ = answering.send(Answer::Rewound(session, answer));
-        });
+        self.hand(async move { Answer::Rewound(session, taken(answered.await)) });
     }
 
     /// Asks `session`'s backend for a fork of it up to before the prompt
@@ -796,32 +755,40 @@ impl Client {
         let answered = self
             .merge
             .request(&session.backend, ClientRequest::Fork(fork));
-        let answering = self.answering.clone();
-        tokio::spawn(async move {
+        self.hand(async move {
             let answer = answered
                 .await
                 .and_then(|result| Ok(serde_json::from_value::<ForkSessionResponse>(result)?))
                 .map(|made| made.session_id.to_string())
                 .map_err(|error| format!("{error:#}"));
-            let _ = answering.send(Answer::Forked(session, answer));
+            Answer::Forked(session, answer)
         });
     }
 
     /// Sends an ask's answer, and hands what its backend answers to the shell.
     fn reply(&self, session: &SessionKey, ask: String, respond: serde_json::Result<ClientRequest>) {
-        let answering = self.answering.clone();
         let answered = respond.map(|respond| self.merge.request(&session.backend, respond));
-        tokio::spawn(async move {
+        self.hand(async move {
             let answer = match answered {
-                Ok(answered) => answered
-                    .await
-                    .map(drop)
-                    .map_err(|error| format!("{error:#}")),
+                Ok(answered) => taken(answered.await),
                 Err(error) => Err(error.to_string()),
             };
-            let _ = answering.send(Answer::Replied(ask, answer));
+            Answer::Replied(ask, answer)
         });
     }
+
+    /// Hands `answer` to the shell once it comes.
+    fn hand(&self, answer: impl Future<Output = Answer> + Send + 'static) {
+        let answering = self.answering.clone();
+        tokio::spawn(async move {
+            let _ = answering.send(answer.await);
+        });
+    }
+}
+
+/// Whether a request was taken, or the words of its refusal.
+fn taken<T>(answer: Result<T>) -> Result<(), String> {
+    answer.map(drop).map_err(|error| format!("{error:#}"))
 }
 
 fn not_steered(error: &anyhow::Error) -> NotSteered {
@@ -885,6 +852,7 @@ pub async fn run(
     let mut ended = EndSignals::listen().context("listening for signals")?;
     let mut terminal = terminal::Terminal::enter(settings.glyphs).context("taking the terminal")?;
     client.focus(terminal.focus());
+    client.shell_mut().hyperlinking(terminal.hyperlinks());
     let mut events = EventStream::new();
     let mut beats = tokio::time::interval(BEAT);
     beats.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

@@ -85,6 +85,24 @@ pub async fn apply_subject<S: TranscriptSink>(
     }
 }
 
+/// Gives a `tool_call` subject the description its held call carries, which an agent leaves out
+/// of its request. The call's other marks come with it, since a patch replaces the key whole.
+pub async fn describe_subject<S: TranscriptSink>(
+    sink: &S,
+    subject: &mut Option<v2::RequestPermissionSubject>,
+) {
+    let Some(v2::RequestPermissionSubject::ToolCall(subject)) = subject else {
+        return;
+    };
+    let call = &mut subject.tool_call;
+    let id = call.tool_call_id.to_string();
+    if let Some(marks) = crate::fold::described_marks(sink, &id).await {
+        let mut meta = std::mem::take(&mut call.meta).take().unwrap_or_default();
+        meta.insert(uniji_protocol::meta::key::TOOL_CALL.to_string(), marks);
+        *call = call.clone().meta(meta);
+    }
+}
+
 /// The call a `tool_call` subject names.
 #[must_use]
 pub fn subject_call(subject: Option<&v2::RequestPermissionSubject>) -> Option<&v2::ToolCallUpdate> {
@@ -210,7 +228,7 @@ mod tests {
     use uniji_protocol::event::Event;
 
     use super::*;
-    use crate::transcript::{Origin, Sink, Transcript};
+    use crate::transcript::{Sink, Transcript};
 
     fn request() -> PermissionRequestedNotification {
         PermissionRequestedNotification {
@@ -232,12 +250,7 @@ mod tests {
     async fn a_raised_permission_is_an_entry_and_an_event_until_it_is_resolved() {
         let transcript = Mutex::new(Transcript::<()>::default());
         let (events, mut heard) = broadcast::channel(16);
-        let sink = Sink {
-            session_id: "s1",
-            transcript: &transcript,
-            events: &events,
-            origin: Origin::default(),
-        };
+        let sink = Sink::now("s1", &transcript, &events);
         let selected: v2::RequestPermissionOutcome =
             serde_json::from_value(serde_json::json!({"outcome": "selected", "optionId": "once"}))
                 .expect("an outcome");
@@ -298,18 +311,16 @@ mod tests {
     ) -> Vec<serde_json::Value> {
         let transcript = Mutex::new(Transcript::<()>::default());
         let (events, _heard) = broadcast::channel(16);
-        let sink = Sink {
-            session_id: "s1",
-            transcript: &transcript,
-            events: &events,
-            origin: Origin::default(),
-        };
+        let sink = Sink::now("s1", &transcript, &events);
         for call in held {
             let call: v2::ToolCallUpdate = serde_json::from_value(call).expect("a call");
             sink.record(move |_| EntryBody::ToolCallUpdate(call)).await;
         }
         let mut turn = TurnState::default();
-        raise(&sink, &events, &asking(&subject), &mut turn, || {}).await;
+        let mut request = asking(&subject);
+        apply_subject(&sink, request.subject.as_ref(), &mut turn).await;
+        describe_subject(&sink, &mut request.subject).await;
+        raise(&sink, &events, &request, &mut turn, || {}).await;
         let held = transcript.lock().await;
         held.entries()
             .iter()
@@ -361,6 +372,53 @@ mod tests {
                 "content": [{"type": "content", "content": {"type": "text", "text": "new"}}],
                 "_meta": {"x.test/kept": 1, "x.test/replaced": 2},
             })
+        );
+    }
+
+    /// The second request names its source and no kind, so it cannot be read as a command's.
+    #[tokio::test]
+    async fn an_ask_carries_its_calls_description_and_clears_none_of_its_marks() {
+        let marks = serde_json::json!({"source": {"type": "builtin"}, "description": "Build it"});
+        for asked in [
+            serde_json::json!({"toolCallId": "call_1", "title": "make"}),
+            serde_json::json!({"toolCallId": "call_1", "title": "make",
+                "_meta": {"sh.uniji/toolCall": {"source": {"type": "builtin"}}}}),
+        ] {
+            let bodies = raised_after(
+                vec![serde_json::json!({
+                    "toolCallId": "call_1", "title": "make", "kind": "execute",
+                    "_meta": {"sh.uniji/toolCall": marks},
+                })],
+                serde_json::json!({"type": "tool_call", "toolCall": asked}),
+            )
+            .await;
+
+            assert_eq!(bodies[0]["_meta"]["sh.uniji/toolCall"], marks);
+            assert_eq!(
+                bodies[1]["subject"]["toolCall"]["_meta"]["sh.uniji/toolCall"],
+                marks
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ask_leaves_out_its_calls_explanation() {
+        let marks = serde_json::json!({"description": "Build it"});
+        let mut held = marks.clone();
+        held["explanation"] = serde_json::json!({"type": "running"});
+        let bodies = raised_after(
+            vec![serde_json::json!({
+                "toolCallId": "call_1", "title": "make", "kind": "execute",
+                "_meta": {"sh.uniji/toolCall": held},
+            })],
+            serde_json::json!({"type": "tool_call",
+                "toolCall": {"toolCallId": "call_1", "title": "make"}}),
+        )
+        .await;
+
+        assert_eq!(
+            bodies[1]["subject"]["toolCall"]["_meta"]["sh.uniji/toolCall"],
+            marks
         );
     }
 

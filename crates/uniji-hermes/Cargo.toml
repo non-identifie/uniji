@@ -20,7 +20,7 @@ path = "src/lib.rs"
 [features]
 # Exposes `testing::FakeHermes`, a loopback Hermes dashboard, to other crates' tests
 # and to the Swift tests' `hermes-harness`.
-testing = []
+testing = ["uniji-server/testing"]
 
 [[test]]
 name = "integration"

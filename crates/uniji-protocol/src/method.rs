@@ -19,7 +19,7 @@ pub const PROMPT: &str = "session/prompt";
 /// Store a file a client sends and answer the `resource_link` that names it.
 /// Only on a server that advertises `sh.uniji/upload`.
 pub const FILE_UPLOAD: &str = "_sh.uniji/file/upload";
-/// Return the bytes a `resource_link` names, or a text file or an image in a
+/// Return the bytes a `resource_link` names, or a text file, an image or a PDF in a
 /// browsable root. Only on a server that advertises `sh.uniji/fetch`.
 pub const FILE_FETCH: &str = "_sh.uniji/file/fetch";
 /// Answer a pending permission request. The first valid answer wins.
@@ -42,9 +42,9 @@ pub const SESSION_REWIND: &str = "session/rewind";
 pub const FORK: &str = "session/fork";
 /// ACP's `session/close`: stop the agent behind a session, which stays listed as it was.
 pub const CLOSE: &str = "session/close";
-/// ACP's `session/resume`: make a session active on the connection, and return an archived
-/// session to the active list. It binds no agent unless it carries `configOptions`; otherwise
-/// the next prompt does.
+/// ACP's `session/resume`: make a session active on the connection. An archived one is refused
+/// and stays archived. It binds no agent unless it carries `configOptions`; otherwise the next
+/// prompt does.
 pub const RESUME: &str = "session/resume";
 /// ACP's `session/delete`: remove a session and its transcript for good.
 pub const DELETE: &str = "session/delete";
@@ -60,12 +60,24 @@ pub const SET_MARK: &str = "_sh.uniji/session/set_mark";
 /// Move a session under another one, or to the top level, on every client. Only on a server that
 /// advertises `capabilities.session._meta["sh.uniji/parent"]`.
 pub const SET_PARENT: &str = "_sh.uniji/session/set_parent";
+/// End a side chat's tie to its parent, which leaves it a session of its own. Only for a session
+/// whose [`crate::session::SessionInfoMeta::side_chat`] says it is detachable.
+pub const DETACH: &str = "_sh.uniji/session/detach";
 /// Put aside what an agent asked of a person, on every client. Only on a server that advertises
 /// `capabilities.session._meta["sh.uniji/attention"]`.
 pub const DISMISS_ATTENTION: &str = "_sh.uniji/session/dismiss_attention";
 /// Keep a session that is armed to archive when its turn ends. Only on a server that advertises
 /// `capabilities.session._meta["sh.uniji/pendingArchive"]`.
 pub const DISARM_ARCHIVE: &str = "_sh.uniji/session/disarm_archive";
+/// What a session's worktree changed. Only on a server that advertises
+/// `capabilities.session._meta["sh.uniji/diff"]`.
+pub const DIFF: &str = "_sh.uniji/session/diff";
+/// What a session's transcript names or holds. Only on a server that advertises
+/// `capabilities.session._meta["sh.uniji/references"]`.
+pub const REFERENCES: &str = "_sh.uniji/session/references";
+/// Have a model explain a shell command an agent ran or asks to run. Gated per session by
+/// [`crate::session::SessionInfoCapabilities::explain`].
+pub const EXPLAIN: &str = "_sh.uniji/session/explain";
 /// Bind a push endpoint for the events a client asks for.
 pub const PUSH_REGISTER: &str = "_sh.uniji/push/register";
 /// ACP's `session/set_config_option`: set one of the agent's own options, whatever the session is
@@ -116,8 +128,12 @@ pub const ALL: &[&str] = &[
     MARK_READ,
     SET_MARK,
     SET_PARENT,
+    DETACH,
     DISMISS_ATTENTION,
     DISARM_ARCHIVE,
+    DIFF,
+    REFERENCES,
+    EXPLAIN,
     PUSH_REGISTER,
     SET_CONFIG_OPTION,
     SUBSCRIBE,
@@ -163,8 +179,8 @@ pub fn route(method: &str) -> Option<Route> {
     Some(match method {
         OPEN_SESSION | PAGE | PROMPT | FILE_UPLOAD | SET_TITLE | TOOL_CALL_CANCEL
         | TERMINAL_CANCEL | REWIND | SESSION_REWIND | FORK | CLOSE | RESUME | DELETE | ARCHIVE
-        | UNARCHIVE | MARK_READ | SET_MARK | SET_PARENT | DISMISS_ATTENTION | DISARM_ARCHIVE
-        | SET_CONFIG_OPTION => Route::Session,
+        | UNARCHIVE | MARK_READ | SET_MARK | SET_PARENT | DETACH | DISMISS_ATTENTION
+        | DISARM_ARCHIVE | DIFF | REFERENCES | EXPLAIN | SET_CONFIG_OPTION => Route::Session,
         NEW_SESSION => Route::Agent(ByAgent {
             under: Some(key::SESSION_NEW),
             or_default: true,

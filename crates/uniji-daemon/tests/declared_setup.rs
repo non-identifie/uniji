@@ -2,6 +2,8 @@
 //! lists, read where they land: the agent's own `session/new`, `session/load`,
 //! `session/resume`, `session/fork` and `session/options`.
 
+use crate::calls::close;
+use crate::calls::{start, transcript};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,9 +27,8 @@ use uniji_protocol::{
     prompt::{PromptRequest, PromptRequestExt},
     request::ClientRequest,
     session::{
-        CloseSessionRequest, ForkSessionRequest, ListSessionsRequest, NewSessionRequest,
-        NewSessionResponse, OpenSessionRequest, OpenSessionResponse, ResumeSessionRequest,
-        RewindMode, RewindRequest, SessionId,
+        ForkSessionRequest, ListSessionsRequest, NewSessionRequest, NewSessionResponse,
+        ResumeSessionRequest, RewindMode, RewindRequest, SessionId,
     },
     session_options::{InitialSessionConfigOption, SessionConfigOptionValue},
 };
@@ -84,13 +85,7 @@ async fn new_session(state: &Arc<SharedState>, servers: Value) -> Result<Session
 async fn new_rooted_session(state: &Arc<SharedState>) -> SessionId {
     let params =
         serde_json::from_value(json!({"additionalDirectories": ["/mine"]})).expect("decodes");
-    let result = handle_request(ClientRequest::NewSession(params), state)
-        .await
-        .expect("created");
-    serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string()
+    start(state, params).await
 }
 
 async fn fork(state: &Arc<SharedState>, session_id: &str) {
@@ -103,18 +98,8 @@ async fn fork(state: &Arc<SharedState>, session_id: &str) {
 }
 
 async fn rewind_to_the_first_prompt(state: &Arc<SharedState>, session_id: &str) {
-    let opened = handle_request(
-        ClientRequest::OpenSession(OpenSessionRequest {
-            session_id: session_id.to_string(),
-            limit: None,
-        }),
-        state,
-    )
-    .await
-    .expect("opens");
-    let first_prompt = serde_json::from_value::<OpenSessionResponse>(opened)
-        .expect("decodes")
-        .transcript
+    let first_prompt = transcript(state, session_id)
+        .await
         .iter()
         .find_map(|entry| match &entry.body {
             EntryBody::UserMessage(message) => Some(message.message_id.to_string()),
@@ -145,15 +130,6 @@ fn roots_sent(setups: &SetupLog) -> Vec<(&'static str, Vec<PathBuf>)> {
 
 fn paths(paths: &[&str]) -> Vec<PathBuf> {
     paths.iter().map(PathBuf::from).collect()
-}
-
-async fn close(state: &Arc<SharedState>, session_id: &str) {
-    handle_request(
-        ClientRequest::Close(CloseSessionRequest::new(session_id.to_string())),
-        state,
-    )
-    .await
-    .expect("closes");
 }
 
 async fn resume(state: &Arc<SharedState>, params: Value) -> Result<Value, RpcError> {
@@ -576,9 +552,7 @@ async fn starting_values_are_read_with_the_roots_the_session_opens_with() {
         )],
         ..NewSessionRequest::default()
     };
-    handle_request(ClientRequest::NewSession(params), &state)
-        .await
-        .expect("created");
+    start(&state, params).await;
 
     let handed = paths(&["/srv/notes", "/srv/lib", "/mine"]);
     assert_eq!(

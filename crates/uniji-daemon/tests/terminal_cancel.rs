@@ -3,8 +3,8 @@
 //! § Background work.
 
 use std::sync::Arc;
-use std::time::Duration;
 
+use crate::calls::{acp_session_id, new_session, until};
 use serde_json::{Value, json};
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::state::SharedState;
@@ -14,10 +14,9 @@ use uniji_protocol::{
     RpcError, error_code,
     prompt::CancelTerminalRequest,
     request::ClientRequest,
-    session::{NewSessionRequest, NewSessionResponse, OpenSessionRequest, OpenSessionResponse},
+    session::{OpenSessionRequest, OpenSessionResponse},
 };
 
-const SOON: Duration = Duration::from_secs(5);
 const TERMINAL: &str = "term_bg";
 
 fn setup() -> (Arc<SharedState>, Wake) {
@@ -34,34 +33,6 @@ fn setup() -> (Arc<SharedState>, Wake) {
         ),
     )]);
     (state, wake)
-}
-
-async fn new_session(state: &Arc<SharedState>) -> (String, String) {
-    let result = handle_request(
-        ClientRequest::NewSession(
-            NewSessionRequest {
-                cwd: None,
-                config_options: Vec::new(),
-                ..NewSessionRequest::default()
-            }
-            .with_adapter("stub".to_string()),
-        ),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    let session_id = serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string();
-    let acp = state
-        .sessions
-        .lock()
-        .await
-        .get(&session_id)
-        .and_then(|entry| entry.acp_session_id.clone())
-        .expect("a minted session is bound");
-    (session_id, acp)
 }
 
 async fn terminal(state: &Arc<SharedState>, session_id: &str) -> Option<Value> {
@@ -85,19 +56,10 @@ async fn terminal(state: &Arc<SharedState>, session_id: &str) -> Option<Value> {
         })
 }
 
-async fn until(what: &str, mut ready: impl AsyncFnMut() -> bool) {
-    tokio::time::timeout(SOON, async {
-        while !ready().await {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
-}
-
 /// Opens a session holding `TERMINAL` as `update` announces it.
 async fn holding(state: &Arc<SharedState>, wake: &Wake, update: Value) -> (String, String) {
-    let (session_id, acp) = new_session(state).await;
+    let session_id = new_session(state).await;
+    let acp = acp_session_id(state, &session_id).await;
     let mut announced = json!({"sessionUpdate": "terminal_update", "terminalId": TERMINAL});
     if let (Some(announced), Some(fields)) = (announced.as_object_mut(), update.as_object()) {
         announced.extend(fields.clone());
@@ -164,38 +126,25 @@ async fn a_cancellable_terminal_is_relayed_and_refused_once_it_exited() {
 }
 
 #[tokio::test]
-async fn an_exited_terminal_still_advertising_cancel_never_reaches_the_adapter() {
-    let (state, wake) = setup();
-    let (session_id, _acp) = holding(
-        &state,
-        &wake,
-        json!({"capabilities": {"cancel": {}}, "exitStatus": {"exitCode": 0}}),
-    )
-    .await;
+async fn a_terminal_that_cannot_be_cancelled_never_reaches_the_adapter() {
+    for (case, announced) in [
+        (
+            "exited",
+            Some(json!({"capabilities": {"cancel": {}}, "exitStatus": {"exitCode": 0}})),
+        ),
+        ("without cancel", Some(json!({"command": "ls"}))),
+        ("unknown", None),
+    ] {
+        let (state, wake) = setup();
+        let session_id = match announced {
+            Some(update) => holding(&state, &wake, update).await.0,
+            None => new_session(&state).await,
+        };
 
-    let refused = cancel(&state, &session_id).await.expect_err("refused");
-    assert_eq!(refused.code, error_code::INVALID_PARAMS);
-    assert_eq!(wake.terminal_cancels(), Vec::new());
-}
-
-#[tokio::test]
-async fn a_terminal_without_cancel_never_reaches_the_adapter() {
-    let (state, wake) = setup();
-    let (session_id, _acp) = holding(&state, &wake, json!({"command": "ls"})).await;
-
-    let refused = cancel(&state, &session_id).await.expect_err("refused");
-    assert_eq!(refused.code, error_code::INVALID_PARAMS);
-    assert_eq!(wake.terminal_cancels(), Vec::new());
-}
-
-#[tokio::test]
-async fn an_unknown_terminal_never_reaches_the_adapter() {
-    let (state, wake) = setup();
-    let (session_id, _acp) = new_session(&state).await;
-
-    let refused = cancel(&state, &session_id).await.expect_err("refused");
-    assert_eq!(refused.code, error_code::INVALID_PARAMS);
-    assert_eq!(wake.terminal_cancels(), Vec::new());
+        let refused = cancel(&state, &session_id).await.expect_err(case);
+        assert_eq!(refused.code, error_code::INVALID_PARAMS, "{case}");
+        assert_eq!(wake.terminal_cancels(), Vec::new(), "{case}");
+    }
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-//! Helpers the `ipc` tests share: a stub-backed state, a line driver and the handshake.
+//! Helpers the `ipc` tests share: a stub-backed state, a served connection and the handshake.
 
 use super::*;
 
@@ -12,60 +12,6 @@ pub(super) fn test_state() -> Arc<SharedState> {
 
 pub(super) fn request(id: i64, method: &str, params: Value) -> String {
     serde_json::to_string(&Envelope::request(id, method, params)).expect("serializes")
-}
-
-/// A connection to the daemon, opened by the first line sent on it.
-pub(super) type Promoted = Wire;
-
-/// Sends `line` on the connection and returns its reply, or `None` for a notification.
-pub(super) async fn handle_line(
-    line: &str,
-    promoted: &mut Option<Promoted>,
-    state: &Arc<SharedState>,
-) -> Option<Envelope> {
-    let wire = match promoted {
-        Some(wire) => wire,
-        None => promoted.insert(Wire::raw(state)),
-    };
-    wire.send_raw(line).await;
-    let id = match serde_json::from_str::<Envelope>(line) {
-        Ok(Envelope::Request { id, .. }) => serde_json::to_value(id).expect("encodes"),
-        Ok(_) => {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            return None;
-        }
-        Err(_) => Value::Null,
-    };
-    let is_reply = |frame: &Value| frame.get("method").is_none() && frame["id"] == id;
-    let frames = wire
-        .read_until("the reply", |frames| frames.iter().any(is_reply))
-        .await;
-    let reply = frames.into_iter().find(is_reply)?;
-    Some(serde_json::from_value(reply).expect("an envelope"))
-}
-
-/// [`handle_line`] for a request built from `method_name` and `params`, answered as a
-/// result or an error.
-pub(super) async fn dispatch(
-    method_name: &str,
-    params: Value,
-    promoted: &mut Option<Promoted>,
-    state: &Arc<SharedState>,
-) -> Result<Value, RpcError> {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(1000);
-    let id = i64::try_from(NEXT_ID.fetch_add(1, Ordering::Relaxed)).expect("fits");
-    let line = request(id, method_name, params);
-    match handle_line(&line, promoted, state).await {
-        Some(Envelope::Response {
-            payload: ResponsePayload::Result(result),
-            ..
-        }) => Ok(result),
-        Some(Envelope::Response {
-            payload: ResponsePayload::Error(error),
-            ..
-        }) => Err(error),
-        other => panic!("expected a response, got {other:?}"),
-    }
 }
 
 pub(super) fn error_of(envelope: &Envelope) -> &RpcError {
@@ -96,39 +42,11 @@ pub(super) fn initialize_params(profile: Profile) -> Value {
     .expect("serializes")
 }
 
-pub(super) async fn initialize(promoted: &mut Option<Promoted>, state: &Arc<SharedState>) {
-    initialize_as(Profile::Client, promoted, state).await;
-}
-
-pub(super) async fn initialize_as(
-    profile: Profile,
-    promoted: &mut Option<Promoted>,
-    state: &Arc<SharedState>,
-) {
-    let params = initialize_params(profile);
-    handle_line(&request(1, method::INITIALIZE, params), promoted, state).await;
-}
-
-pub(super) fn result_of(envelope: &Envelope) -> &Value {
-    match envelope {
-        Envelope::Response {
-            payload: uniji_protocol::ResponsePayload::Result(result),
-            ..
-        } => result,
-        other => panic!("expected a result response, got {other:?}"),
-    }
-}
-
 pub(super) async fn initialize_result_from(state: &Arc<SharedState>) -> InitializeResponse {
-    let mut promoted = None;
-    let result = dispatch(
-        method::INITIALIZE,
-        initialize_params(Profile::Client),
-        &mut promoted,
-        state,
-    )
-    .await
-    .expect("the handshake succeeds");
+    let result = Wire::raw(state)
+        .call(method::INITIALIZE, initialize_params(Profile::Client))
+        .await
+        .expect("the handshake succeeds");
     serde_json::from_value(result).expect("an initialize result")
 }
 
@@ -186,6 +104,45 @@ impl Wire {
         wire.read_until("the handshake reply", |frames| answers(frames, 1).is_some())
             .await;
         wire
+    }
+
+    pub(super) async fn greeted(profile: Profile, state: &Arc<SharedState>) -> Self {
+        Self::open_with(state, initialize_params(profile)).await
+    }
+
+    /// Sends `line` and returns its reply, or `None` for a notification.
+    pub(super) async fn reply_to(&mut self, line: &str) -> Option<Envelope> {
+        self.send_raw(line).await;
+        let id = match serde_json::from_str::<Envelope>(line) {
+            Ok(Envelope::Request { id, .. }) => serde_json::to_value(id).expect("encodes"),
+            Ok(_) => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                return None;
+            }
+            Err(_) => Value::Null,
+        };
+        let is_reply = |frame: &Value| frame.get("method").is_none() && frame["id"] == id;
+        let frames = self
+            .read_until("the reply", |frames| frames.iter().any(is_reply))
+            .await;
+        let reply = frames.into_iter().find(is_reply)?;
+        Some(serde_json::from_value(reply).expect("an envelope"))
+    }
+
+    pub(super) async fn call(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1000);
+        let id = i64::try_from(NEXT_ID.fetch_add(1, Ordering::Relaxed)).expect("fits");
+        match self.reply_to(&request(id, method, params)).await {
+            Some(Envelope::Response {
+                payload: ResponsePayload::Result(result),
+                ..
+            }) => Ok(result),
+            Some(Envelope::Response {
+                payload: ResponsePayload::Error(error),
+                ..
+            }) => Err(error),
+            other => panic!("expected a response, got {other:?}"),
+        }
     }
 
     pub(super) async fn send(&mut self, frame: Value) {
@@ -291,60 +248,14 @@ pub(super) async fn heard(wire: &mut Wire, state: &Arc<SharedState>) -> Vec<Stri
 pub(super) fn entry_for(session_id: &str, transcript: Arc<Transcript>) -> SessionEntry {
     let _ = session_id;
     SessionEntry {
-        last_prompt_at: None,
-        label_origin: LabelOrigin::Ordinal,
-        title_requests: crate::state::TitleRequests::default(),
         label: "Session 1".to_string(),
         label_n: 1,
         adapter: "stub".to_string(),
         generation: 1,
         created_at: 1,
-        acp_session_id: None,
-        cwd: None,
-        repo: None,
-        worktree: None,
-        source_worktree: None,
-        errored: false,
-        prompt_tx: None,
-        binding: Arc::new(Mutex::new(())),
-        admission: Arc::default(),
-        turn: None,
         transcript,
-        last_activity_at: None,
-        last_error: None,
-        config: crate::config::SessionConfig::default(),
-        config_handle: None,
-        steer_handle: None,
-        prompt_capabilities: None,
-        forks: false,
-        system_prompt: None,
-        system_prompt_offer: None,
-        client_setup: crate::client_setup::ClientSetup::default(),
-        setup_offer: uniji_protocol::session::SetupOffer::default(),
-        started_with_config: false,
-        archived_at: None,
-        usage: None,
-        available_commands: Vec::new(),
-        async_tasks: crate::air_tasks::AsyncTasks::default(),
-        prompt_suggestions: crate::air_suggestions::Predicted::default(),
-        agent_cursors: crate::agent_cursors::AgentCursors::default(),
-        message_hops: 0,
-        unread_since: None,
-        pending_context_lost: None,
-        pending_worktree_recut: None,
-        pending_worktree_unrestored: None,
-        mark: uniji_protocol::session::SessionMark::Unmarked,
-        pending_archive: None,
-        archive_arm: 0,
-        attention: crate::attention::Attention::default(),
-        finish_notice: None,
         notify: true,
-        scripted: false,
-        unattended: false,
-        parent: None,
-        origin: None,
-        inherits_through: None,
-        unfinished_turn: None,
+        ..SessionEntry::default()
     }
 }
 
@@ -365,29 +276,7 @@ pub(super) fn session_list_event() -> Event {
                 adapter: "default".to_string(),
                 created_at: 0,
                 state: Some(SessionState::Idle),
-                last_error: None,
-                headline: None,
-                capabilities: SessionInfoCapabilities::default(),
-                prompt_capabilities: Box::default(),
-                archived_at: None,
-                usage: None,
-                account: None,
-                settings: None,
-                checkout: None,
-                last_prompt_at: None,
-                turn_started_at: None,
-                agent_session_id: None,
-                background: None,
-                background_paused: None,
-                unread_since: None,
-                mark: uniji_protocol::session::SessionMark::Unmarked,
-                needs_user: None,
-                attention: None,
-                pending_archive: None,
-                unattended: false,
-                parent: None,
-                origin: None,
-                subagent: false,
+                ..SessionInfoMeta::default()
             },
             extensions: serde_json::Map::new(),
         },
@@ -429,19 +318,13 @@ pub(super) async fn mint(state: &Arc<SharedState>) -> String {
 }
 
 pub(super) async fn mint_with(state: &Arc<SharedState>, params: Value) -> String {
-    let mut promoted = None;
-    initialize_as(Profile::Client, &mut promoted, state).await;
-    let response = handle_line(
-        &request(1, method::NEW_SESSION, params),
-        &mut promoted,
-        state,
-    )
-    .await
-    .expect("answered");
-    serde_json::from_value::<uniji_protocol::session::NewSessionResponse>(
-        result_of(&response).clone(),
-    )
-    .expect("a session id")
-    .session_id
-    .to_string()
+    let result = Wire::open(state)
+        .await
+        .call(method::NEW_SESSION, params)
+        .await
+        .expect("answered");
+    serde_json::from_value::<uniji_protocol::session::NewSessionResponse>(result)
+        .expect("a session id")
+        .session_id
+        .to_string()
 }

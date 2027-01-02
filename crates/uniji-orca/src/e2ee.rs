@@ -38,22 +38,8 @@ impl Direction {
     }
 }
 
-/// A text frame's payload travels base64 in a WebSocket text frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PayloadKind {
-    Text,
-    #[cfg_attr(not(test), allow(dead_code))]
-    Binary,
-}
-
-impl PayloadKind {
-    fn byte(self) -> u8 {
-        match self {
-            Self::Text => 0,
-            Self::Binary => 1,
-        }
-    }
-}
+/// The only payload kind spoken: a text frame's, base64 in a WebSocket text frame.
+const TEXT_PAYLOAD: u8 = 0;
 
 /// Only a direct connection is spoken: the relay needs a host signed in to Orca's account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -419,9 +405,9 @@ impl Framer {
         }
     }
 
-    pub(crate) fn seal(&mut self, payload: &[u8], kind: PayloadKind) -> Vec<u8> {
-        let nonce = self.nonce(kind);
-        let mut plaintext = self.header(kind).to_vec();
+    pub(crate) fn seal(&mut self, payload: &[u8]) -> Vec<u8> {
+        let nonce = self.nonce();
+        let mut plaintext = self.header().to_vec();
         plaintext.extend(payload);
         let sealed = XSalsa20Poly1305::new(Key::from_slice(&self.key))
             .encrypt(Nonce::from_slice(&nonce), plaintext.as_slice())
@@ -433,21 +419,21 @@ impl Framer {
     }
 
     pub(crate) fn seal_text(&mut self, text: &str) -> String {
-        STANDARD.encode(self.seal(text.as_bytes(), PayloadKind::Text))
+        STANDARD.encode(self.seal(text.as_bytes()))
     }
 
-    pub(crate) fn open(&mut self, frame: &[u8], kind: PayloadKind) -> Option<Vec<u8>> {
+    pub(crate) fn open(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
         if frame.len() < NONCE_LENGTH + TAG_LENGTH + HEADER_LENGTH {
             return None;
         }
-        let nonce = self.nonce(kind);
+        let nonce = self.nonce();
         if frame[..NONCE_LENGTH] != nonce {
             return None;
         }
         let plaintext = XSalsa20Poly1305::new(Key::from_slice(&self.key))
             .decrypt(Nonce::from_slice(&nonce), &frame[NONCE_LENGTH..])
             .ok()?;
-        if plaintext[..HEADER_LENGTH] != self.header(kind) {
+        if plaintext[..HEADER_LENGTH] != self.header() {
             return None;
         }
         self.counter += 1;
@@ -456,24 +442,24 @@ impl Framer {
 
     pub(crate) fn open_text(&mut self, frame: &str) -> Option<String> {
         let bytes = STANDARD.decode(frame).ok()?;
-        String::from_utf8(self.open(&bytes, PayloadKind::Text)?).ok()
+        String::from_utf8(self.open(&bytes)?).ok()
     }
 
-    fn header(&self, kind: PayloadKind) -> [u8; HEADER_LENGTH] {
+    fn header(&self) -> [u8; HEADER_LENGTH] {
         let mut header = [0; HEADER_LENGTH];
         header[..32].copy_from_slice(&self.session_id);
         header[32] = self.direction.byte();
-        header[33] = kind.byte();
+        header[33] = TEXT_PAYLOAD;
         header[34..].copy_from_slice(&self.counter.to_be_bytes());
         header
     }
 
-    fn nonce(&self, kind: PayloadKind) -> [u8; NONCE_LENGTH] {
+    fn nonce(&self) -> [u8; NONCE_LENGTH] {
         let mut nonce = [0; NONCE_LENGTH];
         nonce[..12].copy_from_slice(&self.session_id[..12]);
         nonce[12] = FRAME_VERSION;
         nonce[13] = self.direction.byte();
-        nonce[14] = kind.byte();
+        nonce[14] = TEXT_PAYLOAD;
         nonce[16..].copy_from_slice(&self.counter.to_be_bytes());
         nonce
     }
@@ -584,19 +570,10 @@ mod tests {
             assert_eq!(to_host.seal_text(plaintext), sealed["frame"]);
         }
         let mut to_client = Framer::new(&schedule, Direction::ToClient);
-        let [text, binary] = vectors["toClient"].as_array().expect("toClient").as_slice() else {
-            panic!("two frames to the client");
-        };
+        let text = &vectors["toClient"][0];
         assert_eq!(
             to_client.open_text(text["frame"].as_str().expect("frame")),
             text["plaintext"].as_str().map(ToString::to_string)
-        );
-        assert_eq!(
-            to_client.open(
-                &hex(binary["frameHex"].as_str().expect("frame")),
-                PayloadKind::Binary
-            ),
-            Some(hex(binary["payloadHex"].as_str().expect("payload")))
         );
     }
 

@@ -9,6 +9,8 @@ use uniji_protocol::{
     session::{SessionId, SessionState},
 };
 
+use crate::asks::Arrival;
+
 use super::detail::{Detail, Said};
 
 /// The waits that decide when a push fires and how long it may take.
@@ -49,6 +51,8 @@ pub(crate) struct Observation {
     /// The turn's last word was a request the person had put aside, which owes no push.
     pub(crate) silenced: bool,
     pub(crate) last_prompt_at: Option<u64>,
+    /// `None` also where the server does not say which ask the session waits on.
+    pub(crate) oldest_ask: Option<Arrival>,
     pub(crate) said: Said,
 }
 
@@ -65,6 +69,8 @@ struct Tracked {
     /// A wake clears `needs_user` and the agent says it again, which tells a phone
     /// nothing new. Forgotten when a person prompts.
     told_needs_user: Option<String>,
+    /// Every background ask reads as the same `needs_user`, so the ask told is kept beside it.
+    told_ask: Option<Arrival>,
     /// `lastError` outlives the turn it reports, so what a phone was already
     /// told is remembered until the next turn runs.
     failure_told: bool,
@@ -91,11 +97,16 @@ impl Tracked {
         }
         self.held_ask |= waiting.asking;
         let already_told = match self.latest.status {
-            SessionState::RequiresAction => self.held_ask,
+            SessionState::RequiresAction => {
+                if self.held_ask {
+                    self.told_ask = self.latest.oldest_ask;
+                }
+                self.held_ask
+            }
             SessionState::Idle if self.latest.needs_user.is_some() => {
-                let reason = self.latest.needs_user.clone();
-                self.tell_held_ask_as(reason.as_ref());
-                self.told_needs_user == reason
+                let latest = self.latest.clone();
+                self.tell_held_ask(&latest);
+                !self.owes(&latest)
             }
             _ => false,
         };
@@ -105,11 +116,34 @@ impl Tracked {
     }
 
     /// A held ask on an idle session reads as a `needs_user` reason rather than `RequiresAction`.
-    fn tell_held_ask_as(&mut self, reason: Option<&String>) {
-        if self.held_ask && self.told_needs_user.as_ref() != reason {
-            self.told_needs_user = reason.cloned();
+    fn tell_held_ask(&mut self, observation: &Observation) {
+        if self.held_ask && self.owes(observation) {
+            self.tell(observation);
             self.held_ask = false;
         }
+    }
+
+    fn tell(&mut self, observation: &Observation) {
+        if observation.needs_user.is_some() {
+            self.told_needs_user.clone_from(&observation.needs_user);
+        }
+        if observation.oldest_ask.is_some() {
+            self.told_ask = observation.oldest_ask;
+        }
+    }
+
+    /// Whether an idle session waits on what no phone was told.
+    fn owes(&self, observation: &Observation) -> bool {
+        self.told_needs_user != observation.needs_user || self.untold_ask(observation)
+    }
+
+    fn untold_ask(&self, observation: &Observation) -> bool {
+        observation.oldest_ask > self.told_ask
+    }
+
+    /// Whether the session went on to wait for another ask, which starts a hold of its own.
+    fn goes_on_to_another_ask(&self, observation: &Observation) -> bool {
+        self.untold_ask(observation) && observation.oldest_ask > self.latest.oldest_ask
     }
 }
 
@@ -149,6 +183,7 @@ impl Tracker {
                 },
                 working: false,
                 told_needs_user: None,
+                told_ask: None,
                 failure_told: false,
                 held_ask: false,
                 needs_you_at: None,
@@ -168,11 +203,18 @@ impl Tracker {
         {
             tracked.held_ask = false;
         }
+        // An ask can be registered behind a later one, which then was not the one told.
+        if observation.oldest_ask.is_some() && observation.oldest_ask < tracked.told_ask {
+            tracked.told_ask = observation.oldest_ask;
+        }
+        let another_ask = tracked.goes_on_to_another_ask(&observation);
 
         match observation.status {
             SessionState::Running if observation.upkeep => {}
             SessionState::RequiresAction => {
-                if entered && !tracked.held_ask {
+                if entered && tracked.held_ask {
+                    tracked.told_ask = observation.oldest_ask;
+                } else if entered || another_ask {
                     tracked.needs_you_at = Some(now + hold);
                 }
                 tracked.working = true;
@@ -185,14 +227,14 @@ impl Tracker {
                 tracked.settled_at = None;
             }
             SessionState::Idle if observation.needs_user.is_some() => {
-                tracked.tell_held_ask_as(observation.needs_user.as_ref());
+                tracked.tell_held_ask(&observation);
                 tracked.working = false;
                 tracked.settled_at = None;
                 if observation.set_aside {
                     tracked.needs_you_at = None;
-                    tracked.told_needs_user.clone_from(&observation.needs_user);
-                } else if tracked.told_needs_user != observation.needs_user
-                    && tracked.needs_you_at.is_none()
+                    tracked.tell(&observation);
+                } else if tracked.owes(&observation)
+                    && (another_ask || tracked.needs_you_at.is_none())
                 {
                     tracked.needs_you_at = Some(now + hold);
                 }
@@ -248,18 +290,17 @@ impl Tracker {
     pub(super) fn take_due(&mut self, now: Instant) -> Vec<(PushEvent, Detail)> {
         let mut due = Vec::new();
         for tracked in self.sessions.values_mut() {
-            let latest = &tracked.latest;
             if take_if_due(&mut tracked.needs_you_at, now) {
-                if latest.needs_user.is_some() {
-                    tracked.told_needs_user.clone_from(&latest.needs_user);
-                }
-                if latest.notify {
+                let told = tracked.latest.clone();
+                tracked.tell(&told);
+                if told.notify {
                     due.push((
                         PushEvent::NeedsUser,
-                        Detail::of(&PushEvent::NeedsUser, latest),
+                        Detail::of(&PushEvent::NeedsUser, &told),
                     ));
                 }
             }
+            let latest = &tracked.latest;
             let audible = latest.notify && !latest.set_aside;
             if take_if_due(&mut tracked.settled_at, now) && audible {
                 let event = if latest.failed && !tracked.failure_told {
@@ -308,6 +349,7 @@ mod tests {
             needs_user: None,
             silenced: false,
             last_prompt_at: None,
+            oldest_ask: None,
             said: Said::default(),
         }
     }
@@ -316,6 +358,20 @@ mod tests {
         Observation {
             needs_user: Some(reason.to_string()),
             ..observed(status)
+        }
+    }
+
+    fn waiting_on(ask: u64) -> Observation {
+        Observation {
+            oldest_ask: Some(Arrival(ask)),
+            ..observed(SessionState::RequiresAction)
+        }
+    }
+
+    fn idle_on(ask: u64) -> Observation {
+        Observation {
+            oldest_ask: Some(Arrival(ask)),
+            ..needs_user(SessionState::Idle, "background ask")
         }
     }
 
@@ -530,6 +586,131 @@ mod tests {
         run.see(needs_user(SessionState::Idle, "merge"));
         restored(&mut run, Some("merge"), false);
         assert_eq!(run.elapse(), []);
+    }
+
+    #[test]
+    fn the_next_ask_waits_out_a_hold_of_its_own() {
+        let mut run = Run::new();
+        run.see(waiting_on(1));
+        assert_eq!(run.elapse(), [PushEvent::NeedsUser]);
+        run.see(waiting_on(2));
+        assert_eq!(run.tracker.take_due(run.now), []);
+        assert_eq!(run.elapse(), [PushEvent::NeedsUser]);
+        run.see(waiting_on(2));
+        assert_eq!(run.elapse(), []);
+    }
+
+    #[test]
+    fn an_answer_inside_the_hold_restarts_it_for_the_next_ask() {
+        let mut run = Run::new();
+        run.see(waiting_on(1));
+        run.now += Duration::from_secs(2);
+        run.see(waiting_on(2));
+        run.now += Duration::from_secs(2);
+        assert_eq!(run.tracker.take_due(run.now), []);
+        run.see(observed(SessionState::Running));
+        assert_eq!(run.elapse(), []);
+    }
+
+    #[test]
+    fn an_idle_sessions_next_background_ask_pushes() {
+        let mut run = Run::new();
+        run.see(idle_on(1));
+        assert_eq!(run.elapse(), [PushEvent::NeedsUser]);
+        run.see(idle_on(1));
+        assert_eq!(run.elapse(), []);
+        run.see(idle_on(2));
+        assert_eq!(run.elapse(), [PushEvent::NeedsUser]);
+    }
+
+    #[test]
+    fn a_background_ask_raised_once_the_last_is_answered_pushes() {
+        let mut run = Run::new();
+        run.see(idle_on(1));
+        assert_eq!(run.elapse(), [PushEvent::NeedsUser]);
+        run.see(observed(SessionState::Idle));
+        run.see(idle_on(2));
+        assert_eq!(run.elapse(), [PushEvent::NeedsUser]);
+    }
+
+    #[test]
+    fn a_background_ask_that_became_the_oldest_in_a_turn_pushes_once_idle() {
+        let mut run = Run::new();
+        run.see(idle_on(1));
+        assert_eq!(run.elapse(), [PushEvent::NeedsUser]);
+        run.see(Observation {
+            status: SessionState::Running,
+            ..idle_on(2)
+        });
+        assert_eq!(run.elapse(), []);
+        run.see(idle_on(2));
+        assert_eq!(run.elapse(), [PushEvent::NeedsUser]);
+    }
+
+    #[test]
+    fn a_set_aside_idle_session_tells_no_next_ask_even_once_brought_back() {
+        let mut run = Run::new();
+        run.see(idle_on(1));
+        assert_eq!(run.elapse(), [PushEvent::NeedsUser]);
+        run.see(Observation {
+            set_aside: true,
+            ..idle_on(2)
+        });
+        assert_eq!(run.elapse(), []);
+        run.see(idle_on(2));
+        assert_eq!(run.elapse(), []);
+    }
+
+    #[test]
+    fn entering_requires_action_pushes_though_the_oldest_ask_was_told() {
+        let mut run = Run::new();
+        run.see(idle_on(1));
+        assert_eq!(run.elapse(), [PushEvent::NeedsUser]);
+        run.see(observed(SessionState::Running));
+        run.see(waiting_on(1));
+        assert_eq!(run.elapse(), [PushEvent::NeedsUser]);
+    }
+
+    #[test]
+    fn a_reheld_ask_pushes_nothing_and_the_one_behind_it_does() {
+        for late in [false, true] {
+            for ask in [waiting_on, idle_on] {
+                let mut run = Run::new();
+                if !late {
+                    restored(&mut run, None, true);
+                }
+                run.see(ask(1));
+                if late {
+                    restored(&mut run, None, true);
+                }
+                run.see(ask(1));
+                assert_eq!(run.elapse(), []);
+                run.see(ask(2));
+                assert_eq!(run.elapse(), [PushEvent::NeedsUser]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_reheld_background_ask_on_a_session_already_seen_idle_pushes_nothing() {
+        let mut run = Run::new();
+        restored(&mut run, None, true);
+        run.see(observed(SessionState::Idle));
+        run.see(idle_on(1));
+        assert_eq!(run.elapse(), []);
+        run.see(idle_on(2));
+        assert_eq!(run.elapse(), [PushEvent::NeedsUser]);
+    }
+
+    #[test]
+    fn an_ask_registered_behind_a_later_one_is_the_one_told() {
+        let mut run = Run::new();
+        restored(&mut run, None, true);
+        run.see(waiting_on(2));
+        run.see(waiting_on(1));
+        assert_eq!(run.elapse(), []);
+        run.see(waiting_on(2));
+        assert_eq!(run.elapse(), [PushEvent::NeedsUser]);
     }
 
     #[test]

@@ -51,6 +51,7 @@ use serde_json::{Value, json};
 use uniji_protocol::initialize::{
     AgentCapabilities, AgentCapabilitiesExt, Implementation, InitializeRequest,
 };
+use uniji_server::pipe::{Delivery, Pipe};
 
 /// The cases every run must read, in the order they run.
 pub const CASES: [&str; 6] = [
@@ -73,6 +74,19 @@ pub trait Wire {
     fn send(&mut self, frame: String) -> impl Future<Output = anyhow::Result<()>>;
     /// The next frame, or `None` once the connection has closed.
     fn next(&mut self) -> impl Future<Output = Option<String>>;
+}
+
+impl Wire for Pipe {
+    fn send(&mut self, frame: String) -> impl Future<Output = anyhow::Result<()>> {
+        std::future::ready(Self::send(self, frame).map_err(|_| anyhow::anyhow!("the pipe closed")))
+    }
+
+    async fn next(&mut self) -> Option<String> {
+        match Self::next(self).await {
+            Delivery::Frame(frame) => Some(frame),
+            Delivery::Closed(_) => None,
+        }
+    }
 }
 
 /// What a run is held to.
@@ -121,6 +135,26 @@ pub async fn reach<W: Wire>(
     let mut readings = Vec::new();
     let _ = reached(&mut open, expect, &mut readings).await;
     readings
+}
+
+/// Reads the `cancel` case: on a session of its own, a `session/cancel` sent while a permission
+/// waits withdraws it and ends the turn as cancelled.
+pub async fn cancel<W: Wire>(
+    mut open: impl AsyncFnMut() -> anyhow::Result<W>,
+    expect: &Expect,
+) -> Reading {
+    let outcome = async {
+        let mut client = Client::new(open().await.map_err(|error| format!("{error:#}"))?);
+        client.initialize(expect).await?;
+        let session_id = client.create(expect).await?;
+        client.cancel(&session_id).await
+    };
+    let outcome = outcome.await;
+    Reading {
+        case: "cancel",
+        ok: outcome.is_ok(),
+        detail: outcome.unwrap_or_else(|error| error),
+    }
 }
 
 /// Bounds a step outside the scenario, such as reaching the daemon.
@@ -267,6 +301,14 @@ impl<W: Wire> Client<W> {
             .await
             .map_err(|error| format!("sending {method}: {error:#}"))?;
         Ok(id)
+    }
+
+    async fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
+        let notification = json!({"jsonrpc": "2.0", "method": method, "params": params});
+        self.wire
+            .send(notification.to_string())
+            .await
+            .map_err(|error| format!("sending {method}: {error:#}"))
     }
 
     async fn frame(
@@ -424,6 +466,62 @@ impl<W: Wire> Client<W> {
             }
         }
         Ok(turn)
+    }
+
+    async fn cancel(&mut self, session_id: &str) -> Result<String, String> {
+        let params =
+            json!({"sessionId": session_id, "prompt": [{"type": "text", "text": "hello"}]});
+        let prompt_id = self.send("session/prompt", params).await?;
+        let mut deadline = tokio::time::Instant::now() + DEADLINE;
+        let mut asked: Option<Value> = None;
+        let mut withdrawn = false;
+        let mut stop_reason: Option<Value> = None;
+        while !withdrawn || stop_reason.is_none() {
+            let awaited = if asked.is_some() {
+                "session/cancel"
+            } else {
+                "session/prompt"
+            };
+            let frame = self.frame(awaited, deadline).await.map_err(|error| {
+                format!(
+                    "{error}; permission asked: {}, withdrawn: {withdrawn}, turn ended: {}",
+                    asked.is_some(),
+                    stop_reason.is_some()
+                )
+            })?;
+            let params = &frame["params"];
+            if frame["id"] == json!(prompt_id) {
+                answer("session/prompt", frame)?;
+            } else if frame["method"] == "_sh.uniji/permission/requested" && asked.is_none() {
+                asked = Some(params["permissionId"].clone());
+                self.notify("session/cancel", json!({"sessionId": session_id}))
+                    .await?;
+                deadline = tokio::time::Instant::now() + DEADLINE;
+            } else if frame["method"] == "_sh.uniji/permission/resolved"
+                && asked.as_ref() == Some(&params["permissionId"])
+            {
+                if params["outcome"]["outcome"] != "cancelled" {
+                    return Err(format!("the permission resolved as {}", params["outcome"]));
+                }
+                withdrawn = true;
+            } else if let Some(entry) = whole_entry(&frame)
+                && entry["body"]["sessionUpdate"] == "_sh.uniji/turn_end"
+            {
+                if asked.is_none() {
+                    return Err("the turn ended before a permission was asked".into());
+                }
+                stop_reason = Some(entry["body"]["stopReason"].clone());
+            }
+        }
+        match stop_reason {
+            Some(reason) if reason == "cancelled" => {
+                Ok("the permission was withdrawn and the turn ended cancelled".into())
+            }
+            reason => Err(format!(
+                "the turn ended with {}, not cancelled",
+                reason.unwrap_or_default()
+            )),
+        }
     }
 
     async fn reopen(

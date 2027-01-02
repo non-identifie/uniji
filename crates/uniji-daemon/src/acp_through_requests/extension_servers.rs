@@ -4,6 +4,7 @@ use std::sync::Arc;
 use crate::proxy::TraceLog;
 use crate::state::SharedState;
 use crate::testing::harness;
+use crate::testing::requests::started;
 
 fn stub_token(servers: &[agent_client_protocol::v1::schema::McpServer]) -> String {
     let server = stdio_named(servers, "stub");
@@ -97,28 +98,11 @@ async fn every_session_request_carries_the_extension_servers() {
     state
         .extensions
         .serve_at(PathBuf::from("/tmp/uniji-extension.sock"));
-    let new_on = async |adapter: &str| {
-        let created = crate::ipc::handle_request(
-            uniji_protocol::request::ClientRequest::NewSession(
-                uniji_protocol::session::NewSessionRequest {
-                    ..uniji_protocol::session::NewSessionRequest::default()
-                }
-                .with_adapter(adapter.to_string()),
-            ),
-            &state,
-        )
-        .await
-        .expect("the adapter starts");
-        serde_json::from_value::<uniji_protocol::session::NewSessionResponse>(created)
-            .expect("decodes")
-            .session_id
-            .to_string()
-    };
 
-    let created = new_on("forker").await;
+    let created = started(&state, Some("forker")).await;
     let forked = fork_of(&state, &created).await;
 
-    let loaded = new_on("loader").await;
+    let loaded = started(&state, Some("loader")).await;
     for request in rebound(&loaded) {
         crate::ipc::handle_request(request, &state)
             .await
@@ -199,24 +183,9 @@ async fn servers_across_binds(off: &str, http: bool) -> Vec<Vec<(String, bool)>>
     state
         .extensions
         .serve_http_at("http://127.0.0.1:8450".to_string());
-    let new_on = async |adapter: &str| {
-        let created = crate::ipc::handle_request(
-            uniji_protocol::request::ClientRequest::NewSession(
-                uniji_protocol::session::NewSessionRequest::default()
-                    .with_adapter(adapter.to_string()),
-            ),
-            &state,
-        )
-        .await
-        .expect("the adapter starts");
-        serde_json::from_value::<uniji_protocol::session::NewSessionResponse>(created)
-            .expect("decodes")
-            .session_id
-            .to_string()
-    };
-    let created = new_on("forker").await;
+    let created = started(&state, Some("forker")).await;
     fork_of(&state, &created).await;
-    let loaded = new_on("loader").await;
+    let loaded = started(&state, Some("loader")).await;
     for request in rebound(&loaded) {
         crate::ipc::handle_request(request, &state)
             .await
@@ -313,20 +282,7 @@ async fn an_agent_taking_http_gets_the_session_tools_as_an_endpoint() {
         .extensions
         .serve_http_at("http://127.0.0.1:8450".to_string());
     let reload_on = async |adapter: &str| {
-        let created = crate::ipc::handle_request(
-            uniji_protocol::request::ClientRequest::NewSession(
-                uniji_protocol::session::NewSessionRequest::default()
-                    .with_adapter(adapter.to_string()),
-            ),
-            &state,
-        )
-        .await
-        .expect("the adapter starts");
-        let session_id =
-            serde_json::from_value::<uniji_protocol::session::NewSessionResponse>(created)
-                .expect("decodes")
-                .session_id
-                .to_string();
+        let session_id = started(&state, Some(adapter)).await;
         for request in rebound(&session_id) {
             crate::ipc::handle_request(request, &state)
                 .await

@@ -6,6 +6,7 @@ use ahp::{Client, ClientConfig, ClientError, Transport};
 use ahp_types::ROOT_RESOURCE_URI;
 use ahp_types::commands::{AuthenticateParams, InitializeResult};
 use ahp_types::errors::ahp_error_codes::{AUTH_REQUIRED, PERMISSION_DENIED};
+use uniji_server::percent::encode;
 use uniji_server::pipe::OpenError;
 
 use crate::vscode::{Address, Registry};
@@ -68,7 +69,7 @@ impl Login {
             url.to_string()
         } else {
             let joiner = if url.contains('?') { '&' } else { '?' };
-            format!("{url}{joiner}tkn={}", encoded(token))
+            format!("{url}{joiner}tkn={}", encode(token))
         };
         Self {
             url,
@@ -82,18 +83,6 @@ impl Login {
         self.resource_token = Some(token.to_string()).filter(|token| !token.is_empty());
         self
     }
-}
-
-fn encoded(value: &str) -> String {
-    value
-        .bytes()
-        .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                char::from(byte).to_string()
-            }
-            other => format!("%{other:02X}"),
-        })
-        .collect()
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -78,7 +78,7 @@ impl RequestHead {
     }
 
     /// The first header named `name`, compared without case, its value trimmed.
-    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+    pub fn header(&self, name: &str) -> Option<&str> {
         let text = std::str::from_utf8(self.head()).ok()?;
         text.lines().skip(1).find_map(|line| {
             let (key, value) = line.split_once(':')?;

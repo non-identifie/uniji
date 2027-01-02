@@ -11,12 +11,12 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
 use uniji_opencode::Client;
-use uniji_opencode::testing::read_body;
 use uniji_opencode::{Hub, KNOWN_MAJOR, KNOWN_VERSION, Login, in_known_major};
 use uniji_probe::daemon::{Daemon, free_port};
-use uniji_probe::staged::{PipeWire, announce, required, settle};
+use uniji_probe::staged::{announce, required, settle, unreached};
 use uniji_probe::{CASES, Expect, Reading, run, within};
 use uniji_server::http;
+use uniji_server::testing::read_body;
 
 const READY_WITHIN: Duration = Duration::from_secs(30);
 const ATTEMPT_WITHIN: Duration = Duration::from_secs(5);
@@ -35,9 +35,8 @@ async fn stub_provider() -> std::io::Result<SocketAddr> {
                 let Ok(Some(head)) = http::read_head(&mut stream).await else {
                     return;
                 };
-                let read = String::from_utf8_lossy(&head.into_read_bytes()).into_owned();
-                let body = read_body(&mut stream, &read).await;
-                let request: Value = serde_json::from_str(&body).unwrap_or_default();
+                let body = read_body(&head, &mut stream).await;
+                let request: Value = serde_json::from_slice(&body).unwrap_or_default();
                 let _ = stream.write_all(&completion(&request)).await;
             });
         }
@@ -211,20 +210,16 @@ async fn opencode_upgrade_probe() {
             };
             run(
                 async || {
-                    Hub::connect_unpinned(login(port))
+                    Hub::connect_accepting(login(port), &version)
                         .await
-                        .map(|hub| PipeWire(uniji_server::pipe::serve(hub)))
+                        .map(uniji_server::pipe::serve)
                         .map_err(anyhow::Error::from)
                 },
                 &expect,
             )
             .await
         }
-        Err(detail) => vec![Reading {
-            case: "initialize",
-            ok: false,
-            detail,
-        }],
+        Err(detail) => unreached(detail),
     };
     readings.push(pin(&version));
     drop(daemon);

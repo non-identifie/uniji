@@ -317,54 +317,38 @@ async fn children(ps: &str, parent: u32) -> Option<Vec<u32>> {
 /// The host spawns its adapter as a process group leader, so the group is
 /// everything the adapter started that a killed host can no longer end.
 fn kill_group(leader: u32) {
-    if let Some(group) = i32::try_from(leader)
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-    {
+    if let Some(group) = as_pid(leader) {
         let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
     }
 }
 
+fn as_pid(raw: u32) -> Option<rustix::process::Pid> {
+    rustix::process::Pid::from_raw(i32::try_from(raw).ok()?)
+}
+
 fn signal(pid: u32, signal: rustix::process::Signal) {
-    if let Some(pid) = i32::try_from(pid)
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-    {
+    if let Some(pid) = as_pid(pid) {
         let _ = rustix::process::kill_process(pid, signal);
     }
 }
 
 fn is_alive(pid: u32) -> bool {
-    i32::try_from(pid)
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-        .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
+    as_pid(pid).is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
 }
 
 /// The pid in the host's pid file, when that process is alive.
-pub fn live_pid(socket: &Path) -> Option<u32> {
+fn live_pid(socket: &Path) -> Option<u32> {
     let text = std::fs::read_to_string(crate::pid_path(socket)).ok()?;
-    let raw = text.trim().parse::<i32>().ok()?;
-    let pid = rustix::process::Pid::from_raw(raw)?;
-    rustix::process::test_kill_process(pid).ok()?;
-    u32::try_from(raw).ok()
+    let pid = text.trim().parse().ok()?;
+    is_alive(pid).then_some(pid)
 }
 
 /// Asks the host at `socket` to end, which ends its adapter's process group.
 /// Only for a socket something answered on, so the pid file is the host's own.
 pub fn stop_host(socket: &Path) {
-    let Ok(text) = std::fs::read_to_string(crate::pid_path(socket)) else {
-        return;
-    };
-    let Some(pid) = text
-        .trim()
-        .parse::<i32>()
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-    else {
-        return;
-    };
-    let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+    if let Some(pid) = live_pid(socket) {
+        signal(pid, rustix::process::Signal::TERM);
+    }
 }
 
 /// Stops the host at `socket` and removes its log, returning the log's last lines.

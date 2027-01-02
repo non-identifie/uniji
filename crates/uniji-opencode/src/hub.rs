@@ -5,7 +5,7 @@ use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -17,36 +17,35 @@ use uniji_protocol::elicitation::{
     CreateElicitationResponse, ElicitationRequestedNotification, RespondElicitationRequest,
 };
 use uniji_protocol::entry::EntryId;
-use uniji_protocol::entry::TranscriptReplacedNotification;
 use uniji_protocol::entry::{EntryBody, v2};
 use uniji_protocol::envelope::RpcError;
-use uniji_protocol::event::Event;
 use uniji_protocol::file::{FetchFileRequest, PreviewSize, UploadFileRequest};
-use uniji_protocol::file_link::set_blob_links;
 use uniji_protocol::initialize::UpstreamCapability;
 use uniji_protocol::permission::{PermissionRequestedNotification, RespondPermissionRequest};
-use uniji_protocol::prompt::{BlobResourceContents, file_path, media_id};
 use uniji_protocol::prompt::{
     CancelSessionNotification, CancelTerminalRequest, CancelTerminalResponse,
     CancelToolCallRequest, CancelToolCallResponse, PromptRequest, PromptRequestExt, PromptResponse,
 };
+use uniji_protocol::prompt::{file_path, media_id};
 use uniji_protocol::session::{
     ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, ForkHistory,
     ForkSessionRequest, ForkSessionResponse, ListSessionsRequest, ListSessionsRequestExt,
     ListSessionsResponse, MarkReadRequest, MarkReadResponse, NewSessionRequest, NewSessionResponse,
     OpenSessionRequest, ResumeSessionRequest, ResumeSessionResponse, RewindMode, RewindRequest,
-    SessionInfo, SessionState, SetSessionTitleRequest,
+    SessionInfo, SessionState, SetSessionTitleRequest, UnarchiveSessionRequest,
+    UnarchiveSessionResponse,
 };
 use uniji_protocol::session_options::{
     InitialSessionConfigOption, SessionOptionsRequest, SessionOptionsResponse,
     SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
 };
 use uniji_server::asks::{AskScope, Asks, Raised, Request as _};
-use uniji_server::backend::{Emitted, Reply, Withdraw, Withdrawal};
+use uniji_server::backend::{Emitted, Reply, Withdraw, Withdrawal, encoded};
 use uniji_server::file_links::{self, KeptLinks, sniff};
 use uniji_server::hand_over::{HandOver, HandOvers};
 use uniji_server::held::Uploads;
 use uniji_server::list_feed::{ListFeed, Reading, Rows};
+use uniji_server::percent::encode;
 use uniji_server::questions::Pending;
 use uniji_server::sender;
 use uniji_server::sender::Sender;
@@ -54,14 +53,15 @@ use uniji_server::sink::{SessionChange, TranscriptSink};
 use uniji_server::snapshot::SnapshotHold;
 use uniji_server::state::{bound_status, needs_user};
 use uniji_server::submissions::Submissions;
-use uniji_server::transcript::{Origin, Sink, Transcript, config_changed};
+use uniji_server::sync::locked;
+use uniji_server::transcript::{Sink, Transcript, transcript_replaced};
 use uniji_server::upstream_link::UpstreamLinkGauge;
 use uniji_server::{elicitation, fold, permission, question_id};
 
 mod events;
 
 use crate::ask::{self, Field};
-use crate::client::{Client, Error, Login, Read};
+use crate::client::{Client, Error, Login, Read, cancels_jobs, sends_job_events};
 use crate::commands::Commands;
 use crate::directory::{self, Project};
 use crate::file_links::{Lookup, read_target};
@@ -70,6 +70,7 @@ use crate::list;
 use crate::media::{self, Outgoing};
 use crate::options::{Catalogue, Settings};
 use crate::shell::{self, Followed, Tail};
+use crate::subagent;
 use crate::turns::{self, Own};
 
 /// Bounds a listing against a server whose cursor never ends.
@@ -90,8 +91,8 @@ const SEED_CONCURRENCY: usize = 8;
 /// Locations whose models and agents a listing reads at once.
 const CATALOGUE_CONCURRENCY: usize = 8;
 
-/// `OpenCode` 2.2.7 sends no event when a background job starts or ends, so a held session's
-/// jobs are read this often: the `OpenCode` backend page § Background jobs.
+/// How often a held session's background jobs are read while no event says what changed: the
+/// `OpenCode` backend page § Background jobs.
 const JOB_POLL: Duration = Duration::from_secs(5);
 
 /// How long `session/new` waits for a cold location to list what it names, as `OpenCode`'s own
@@ -109,6 +110,7 @@ pub struct Hub {
     person_titles: uniji_server::title::PersonTitles,
     client: Client,
     upstream: UpstreamCapability,
+    sends_job_events: bool,
     default_cwd: Option<String>,
     events: broadcast::Sender<Emitted>,
     sessions: StdMutex<HashMap<String, Arc<Live>>>,
@@ -206,7 +208,10 @@ struct Live {
     published: StdMutex<Option<u32>>,
     job_poll: StdMutex<Option<AbortHandle>>,
     jobs_read: Mutex<()>,
+    /// Wakes the session's jobs task, and ends its wait when the session is dropped.
+    jobs_changed: watch::Sender<()>,
     shells: StdMutex<HashMap<String, Followed>>,
+    subagents: StdMutex<HashMap<String, subagent::Followed>>,
     directory: Option<String>,
     links: KeptLinks,
 }
@@ -223,24 +228,13 @@ impl Live {
             published: StdMutex::new(None),
             job_poll: StdMutex::new(None),
             jobs_read: Mutex::new(()),
+            jobs_changed: watch::Sender::new(()),
             shells: StdMutex::new(HashMap::new()),
+            subagents: StdMutex::new(HashMap::new()),
             directory,
             links: KeptLinks::default(),
         }
     }
-}
-
-#[derive(Clone, Copy)]
-enum Pin<'a> {
-    Line {
-        accepted: Option<&'a str>,
-    },
-    #[cfg(any(test, feature = "testing"))]
-    Off,
-}
-
-fn locked<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl std::fmt::Debug for Hub {
@@ -257,7 +251,7 @@ impl Hub {
     /// # Errors
     /// Fails when the server cannot be reached, refuses the token, or is of a version not served.
     pub async fn connect(login: Login) -> Result<Arc<Self>, Error> {
-        Self::reach(login, Pin::Line { accepted: None }).await
+        Self::reach(login, None).await
     }
 
     /// As [`Hub::connect`], and serves a server reporting exactly `accepted` as the pinned line.
@@ -265,37 +259,19 @@ impl Hub {
     /// # Errors
     /// As [`Hub::connect`].
     pub async fn connect_accepting(login: Login, accepted: &str) -> Result<Arc<Self>, Error> {
-        Self::reach(
-            login,
-            Pin::Line {
-                accepted: Some(accepted),
-            },
-        )
-        .await
+        Self::reach(login, Some(accepted)).await
     }
 
-    /// Connects whatever version the server is, for the upgrade probe to read past the pin.
-    ///
-    /// # Errors
-    /// Fails when the server cannot be reached or refuses the token.
-    #[cfg(any(test, feature = "testing"))]
-    pub async fn connect_unpinned(login: Login) -> Result<Arc<Self>, Error> {
-        Self::reach(login, Pin::Off).await
-    }
-
-    async fn reach(login: Login, pin: Pin<'_>) -> Result<Arc<Self>, Error> {
+    async fn reach(login: Login, accepted: Option<&str>) -> Result<Arc<Self>, Error> {
         let client = Client::new(login)?;
         let info = client.info().await?;
-        match pin {
-            Pin::Line { accepted } => info.pinned(accepted)?,
-            #[cfg(any(test, feature = "testing"))]
-            Pin::Off => {}
-        }
+        info.pinned(accepted)?;
         let default_cwd = server_directory(&client).await;
         let events = broadcast::channel(uniji_server::serve::EVENT_BACKLOG).0;
         let hub = Arc::new_cyclic(|me| Self {
             person_titles: uniji_server::title::PersonTitles::default(),
             client,
+            sends_job_events: sends_job_events(info.version.as_deref()),
             upstream: UpstreamCapability {
                 name: "opencode".into(),
                 version: info.version,
@@ -635,12 +611,7 @@ fn held_readings(session: &mut SessionInfo, live: &Live) {
 
 impl Hub {
     fn sink<'a>(&'a self, id: &'a str, live: &'a Live) -> Sink<'a, ()> {
-        Sink {
-            session_id: id,
-            transcript: &live.transcript,
-            events: &self.events,
-            origin: Origin::default(),
-        }
+        Sink::now(id, &live.transcript, &self.events)
     }
 
     /// What a session holds now, for a snapshot.
@@ -716,10 +687,11 @@ impl Hub {
             self.spawn_recommand(live.directory.clone());
         }
         self.follow();
-        let polling = tokio::spawn(poll_jobs(
+        let polling = tokio::spawn(follow_jobs(
             self.me.clone(),
             id.to_string(),
             Arc::downgrade(&live),
+            live.jobs_changed.subscribe(),
         ));
         *locked(&live.job_poll) = Some(polling.abort_handle());
         if let Err(error) = self.read_pending(id, Some(&live)).await {
@@ -992,14 +964,17 @@ impl Hub {
     }
 
     /// Reads the running jobs once: the row's count, pushed when it changed, and the shells
-    /// followed on their calls. A failed read keeps the last count and the shells as they were.
-    async fn refresh_jobs(&self, id: &str, live: &Live) {
+    /// and sub-agents followed on their calls. A failed read keeps the last count and the calls
+    /// as they were.
+    /// `true` when nothing is left to read before the next job event. A running job always is: a
+    /// restarted server drops one it cannot resume with no event.
+    async fn refresh_jobs(&self, id: &str, live: &Live) -> bool {
         let _reading = live.jobs_read.lock().await;
         let jobs = match self.read_running_jobs(id).await {
             Ok(jobs) => jobs,
             Err(error) => {
                 tracing::debug!(session_id = %id, %error, "could not read a session's background jobs");
-                return;
+                return false;
             }
         };
         let count = u32::try_from(jobs.len()).ok().filter(|count| *count > 0);
@@ -1008,6 +983,15 @@ impl Hub {
             *locked(&live.published) = count;
         }
         self.follow_shells(id, live, &jobs).await;
+        self.follow_subagents(id, live, &jobs).await;
+        *locked(&live.published) == count && jobs.is_empty() && locked(&live.shells).is_empty()
+    }
+
+    /// Has the session's jobs read again now, on a server whose jobs are followed by event.
+    fn jobs_changed(&self, live: &Live) {
+        if self.sends_job_events {
+            live.jobs_changed.send_replace(());
+        }
     }
 
     async fn follow_shells(&self, id: &str, live: &Live, jobs: &[Value]) {
@@ -1071,21 +1055,64 @@ impl Hub {
             // Held across both, so no history read folds the call between its end and the note of it.
             let mut own = live.own.lock().await;
             let status = shell::finish(&sink, &call_id, &followed).await;
-            own.shell_ended(call_id, status);
+            own.job_ended(call_id, status);
         }
     }
 
-    /// Stops a followed shell by `DELETE /api/shell/{id}`, then reads the jobs again at once so
-    /// the row's count and the call follow. The `OpenCode` backend page § Background jobs
+    /// Shows each running sub-agent's call as one a person can stop, on a server that can, and
+    /// ends the calls whose job is gone.
+    async fn follow_subagents(&self, id: &str, live: &Live, jobs: &[Value]) {
+        if !cancels_jobs(self.upstream.version.as_deref()) {
+            return;
+        }
+        let sink = self.sink(id, live);
+        // Held throughout, so no call reported meanwhile takes over a child session, and no
+        // history read folds a call between its end and the note of it.
+        let mut own = live.own.lock().await;
+        let running: HashMap<String, String> = subagent::running_subagents(jobs)
+            .filter_map(|(child_id, job_id)| {
+                let call_id = own.subagent_call(child_id)?;
+                Some((call_id.to_string(), job_id.to_string()))
+            })
+            .collect();
+        let ended: Vec<(String, subagent::Followed)> = {
+            let mut followed = locked(&live.subagents);
+            let ended = followed
+                .extract_if(|call_id, _| !running.contains_key(call_id))
+                .collect();
+            for (call_id, job_id) in &running {
+                followed
+                    .entry(call_id.clone())
+                    .or_insert_with(|| subagent::Followed {
+                        job_id: job_id.clone(),
+                        stop_asked: false,
+                    });
+            }
+            ended
+        };
+        for call_id in running.keys() {
+            subagent::show_running(&sink, call_id).await;
+        }
+        for (call_id, followed) in ended {
+            let status = subagent::finish(&sink, &call_id, &followed).await;
+            own.job_ended(call_id, status);
+        }
+    }
+
+    /// Stops a followed shell or sub-agent, then reads the jobs again at once so the row's count
+    /// and the call follow. The `OpenCode` backend page § Background jobs
     ///
     /// # Errors
     /// Fails with the RPC error the request answers.
     pub async fn cancel_tool_call(&self, params: CancelToolCallRequest) -> Reply {
         let refusal = format!("tool call {} cannot be cancelled", params.tool_call_id);
-        self.stop_shell(&params.session_id.0, &params.tool_call_id.0, refusal)
-            .await?;
-        serde_json::to_value(CancelToolCallResponse::new())
-            .map_err(|error| RpcError::internal_error(error.to_string()))
+        let (session_id, call_id) = (&params.session_id.0, &params.tool_call_id.0);
+        self.known_session(session_id).await?;
+        let live = self.live(session_id).await?;
+        if !self.stop_subagent(session_id, &live, call_id).await? {
+            self.stop_shell(session_id, &live, call_id, refusal).await?;
+        }
+        encoded(&CancelToolCallResponse::new())
     }
 
     /// A background shell's terminal is named by the call that started it, so it stops as that
@@ -1095,20 +1122,52 @@ impl Hub {
     /// Fails with the RPC error the request answers.
     pub async fn cancel_terminal(&self, params: CancelTerminalRequest) -> Reply {
         let refusal = format!("terminal {} cannot be cancelled", params.terminal_id);
-        self.stop_shell(&params.session_id.0, &params.terminal_id.0, refusal)
+        let session_id = &params.session_id.0;
+        self.known_session(session_id).await?;
+        let live = self.live(session_id).await?;
+        self.stop_shell(session_id, &live, &params.terminal_id.0, refusal)
             .await?;
-        serde_json::to_value(CancelTerminalResponse::new())
-            .map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&CancelTerminalResponse::new())
+    }
+
+    /// Cancels the job of the sub-agent `call_id` started; `false` when it started none that runs.
+    async fn stop_subagent(
+        &self,
+        session_id: &str,
+        live: &Live,
+        call_id: &str,
+    ) -> Result<bool, RpcError> {
+        let job_id = locked(&live.subagents).get_mut(call_id).map(|followed| {
+            followed.stop_asked = true;
+            followed.job_id.clone()
+        });
+        let Some(job_id) = job_id else {
+            return Ok(false);
+        };
+        let cancelled = self
+            .client
+            .post(
+                &format!("/api/experimental/job/{}/cancel", encode(&job_id)),
+                &json!({}),
+            )
+            .await;
+        if let Err(error) = cancelled {
+            if let Some(followed) = locked(&live.subagents).get_mut(call_id) {
+                followed.stop_asked = false;
+            }
+            return Err(failure(error));
+        }
+        self.refresh_jobs(session_id, live).await;
+        Ok(true)
     }
 
     async fn stop_shell(
         &self,
         session_id: &str,
+        live: &Live,
         call_id: &str,
         refusal: String,
     ) -> Result<(), RpcError> {
-        self.known_session(session_id).await?;
-        let live = self.live(session_id).await?;
         let shell_id = locked(&live.shells)
             .get_mut(call_id)
             .map(|followed| {
@@ -1132,7 +1191,7 @@ impl Hub {
             }
             return Err(failure(error));
         }
-        self.refresh_jobs(session_id, &live).await;
+        self.refresh_jobs(session_id, live).await;
         Ok(())
     }
 
@@ -1155,6 +1214,7 @@ impl Hub {
             if let Err(error) = self.read_pending(&id, Some(&live)).await {
                 tracing::warn!(session_id = id, %error, "could not re-read a session's requests after the event stream dropped");
             }
+            self.jobs_changed(&live);
         }
         self.resync_unheld().await;
     }
@@ -1297,9 +1357,21 @@ impl Hub {
         }
     }
 
+    /// Whether `event` says a background job changed, which names its session inside the job.
+    fn on_job_event(&self, event: &Value) -> bool {
+        if event["type"] != "experimental.job.updated" {
+            return false;
+        }
+        let owner = event["data"]["info"]["sessionID"].as_str();
+        if let Some(live) = owner.and_then(|id| self.held(id)) {
+            self.jobs_changed(&live);
+        }
+        true
+    }
+
     async fn on_event(&self, event: &Value) {
         let data = &event["data"];
-        if self.on_location_event(event) {
+        if self.on_location_event(event) || self.on_job_event(event) {
             return;
         }
         let Some(id) = data["sessionID"]
@@ -1366,7 +1438,14 @@ impl Hub {
                 turns::tool_input_started(&sink, &mut own, data).await;
             }
             Some("session.tool.called") => turns::tool_called(&sink, &mut own, data).await,
-            Some("session.tool.success") => turns::tool_succeeded(&sink, &mut own, data).await,
+            Some("session.tool.success") => {
+                turns::tool_succeeded(&sink, &mut own, data).await;
+                // A job's event comes before the call that names its shell or child session.
+                let metadata = &data["metadata"];
+                if metadata["shellID"].is_string() || metadata["sessionID"].is_string() {
+                    self.jobs_changed(&live);
+                }
+            }
             Some("session.tool.failed") => turns::tool_failed(&sink, &mut own, data).await,
             Some("session.execution.succeeded") => {
                 own.forget_command_echoes();
@@ -1427,7 +1506,7 @@ impl Hub {
         };
         let blocked = self.holds(&id, AskScope::Turn);
         let opened = transcript.opened(id, None, pending, blocked);
-        serde_json::to_value(opened).map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&opened)
     }
 
     /// The `OpenCode` backend page § Sessions
@@ -1435,6 +1514,7 @@ impl Hub {
     /// # Errors
     /// Fails with the RPC error the request answers.
     pub async fn new_session(&self, params: NewSessionRequest) -> Reply {
+        refuse_unoffered(params.uniji().adapter.as_deref())?;
         let cut = match params.uniji().worktree {
             Some(_) => Some(self.cut_worktree(params.cwd.as_deref()).await?),
             None => None,
@@ -1462,6 +1542,7 @@ impl Hub {
     }
 
     async fn start_session(&self, params: &NewSessionRequest, location: Option<&Path>) -> Reply {
+        let title = uniji_server::title::asked(params, uniji_server::title::LIMIT)?;
         let mut body = match location {
             Some(location) => {
                 uniji_server::check_cwd(location)?;
@@ -1493,6 +1574,9 @@ impl Hub {
             }
             Err(error) => return Err(failure(error)),
         };
+        if let Some(title) = &title {
+            body["title"] = json!(title);
+        }
         let created = self
             .client
             .post("/api/session", &body)
@@ -1501,18 +1585,18 @@ impl Hub {
         let id = created["data"]["id"].as_str().ok_or_else(|| {
             RpcError::agent_failed("OpenCode created a session without naming it", None)
         })?;
+        self.person_titles.started_with(id, title).await;
         let commands = self.commands(directory.as_deref()).await;
-        serde_json::to_value(
-            NewSessionResponse::new(id)
+        encoded(
+            &NewSessionResponse::new(id)
                 .config_options(settings.map_or_else(Vec::new, |settings| {
                     uniji_server::model_config::present(&settings.options())
                 }))
                 .available_commands(commands.offered().to_vec()),
         )
-        .map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
-    /// The location's catalogue once it lists every model and agent `config` names, or as it
+    /// The location's catalogue once it lists every model, speed and agent `config` names, or as it
     /// stands when the wait for that runs out. The `OpenCode` backend page § Session options
     async fn starting_catalogue(
         &self,
@@ -1524,7 +1608,7 @@ impl Hub {
         loop {
             events.mark_unchanged();
             let catalogue = self.catalogue(directory).await?;
-            if config.iter().all(|choice| catalogue.lists(choice)) || Instant::now() >= deadline {
+            if catalogue.lists_all(config) || Instant::now() >= deadline {
                 return Ok(catalogue);
             }
             let next = deadline.min(Instant::now() + STARTING_POLL);
@@ -1614,6 +1698,7 @@ impl Hub {
     /// Fails with the RPC error the request answers.
     pub async fn session_options(&self, params: SessionOptionsRequest) -> Reply {
         uniji_server::backend::refuse_named_session(self, &params).await?;
+        refuse_unoffered(params.uniji().adapter.as_deref())?;
         if let Some(cwd) = &params.cwd {
             uniji_server::check_cwd(cwd)?;
         }
@@ -1624,12 +1709,11 @@ impl Hub {
             .map_err(failure)?;
         let (settings, _) = Settings::starting(catalogue, &params.uniji().config_options);
         let commands = self.commands(directory.as_deref()).await;
-        serde_json::to_value(
-            SessionOptionsResponse::new()
+        encoded(
+            &SessionOptionsResponse::new()
                 .config_options(uniji_server::model_config::present(&settings.options()))
                 .available_commands(commands.offered().to_vec()),
         )
-        .map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
     /// The `OpenCode` backend page § Session options
@@ -1675,10 +1759,9 @@ impl Hub {
             }
         }
         let options = live.transcript.lock().await.config_options.clone();
-        serde_json::to_value(SetSessionConfigOptionResponse::new(
+        encoded(&SetSessionConfigOptionResponse::new(
             uniji_server::model_config::present(&options),
         ))
-        .map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
     /// Publishes the session's options when what it runs on changed them, and says whether it did.
@@ -1686,17 +1769,10 @@ impl Hub {
         let Some(options) = locked(&live.settings).as_ref().map(Settings::options) else {
             return false;
         };
-        {
-            let mut transcript = live.transcript.lock().await;
-            if transcript.config_options == options {
-                return false;
-            }
-            transcript.config_options.clone_from(&options);
-        }
-        let _ = self
-            .events
-            .send((config_changed(id.to_string(), &options), None));
-        true
+        live.transcript
+            .lock()
+            .await
+            .offer(id, options, &self.events)
     }
 
     /// The `OpenCode` backend page § Directories
@@ -1733,7 +1809,7 @@ impl Hub {
                     })?
             }
         };
-        serde_json::to_value(listing).map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&listing)
     }
 
     async fn explore(
@@ -1769,12 +1845,7 @@ impl Hub {
         if let Some(to) = to {
             own.replaced_to(to);
         }
-        let _ = self.events.send((
-            Event::TranscriptReplaced(TranscriptReplacedNotification {
-                session_id: id.to_string(),
-            }),
-            None,
-        ));
+        let _ = self.events.send((transcript_replaced(id), None));
         read.map(|_| ())
     }
 
@@ -1873,8 +1944,7 @@ impl Hub {
             RpcError::agent_failed("OpenCode forked a session without naming it", None)
         })?;
         match self.settle_fork(id, &params.config_options, first).await {
-            Ok(forked) => serde_json::to_value(forked)
-                .map_err(|error| RpcError::internal_error(error.to_string())),
+            Ok(forked) => encoded(&forked),
             Err(error) => {
                 let path = format!("/api/session/{}", encode(id));
                 let deleted = self.client.delete(&path).await;
@@ -1974,8 +2044,7 @@ impl Hub {
             held.running = held.turn_open();
         }
         self.stop_if_cancelled(&id.0, hand_over).await;
-        serde_json::to_value(PromptResponse::new(fold::minted_message_id(entry)))
-            .map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&PromptResponse::new(fold::minted_message_id(entry)))
     }
 
     /// Interrupts the turn `OpenCode` opened for a prompt, if a cancel landed as it took it.
@@ -2023,8 +2092,7 @@ impl Hub {
         let entry = turns::command(&self.sink(id, live), &mut own, text, links).await;
         drop(own);
         self.stop_if_cancelled(id, Some(hand_over)).await;
-        serde_json::to_value(PromptResponse::new(fold::minted_message_id(entry)))
-            .map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&PromptResponse::new(fold::minted_message_id(entry)))
     }
 
     /// A steer with no turn running is a prompt. `OpenCode` hands a steer its turn missed over
@@ -2062,8 +2130,7 @@ impl Hub {
         let entry = self
             .record(&id, &live, &message_id, text, outgoing, sender)
             .await;
-        serde_json::to_value(PromptResponse::new(fold::minted_message_id(entry)))
-            .map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&PromptResponse::new(fold::minted_message_id(entry)))
     }
 
     /// How an admitted item settles, cancelled in the server's inbox once its client withdraws it.
@@ -2212,17 +2279,9 @@ impl Hub {
         if !sniff::is_served_by_path(&mime_type) {
             return Err(RpcError::resource_not_found(uri));
         }
-        let links = match (&params.preview, std::str::from_utf8(&bytes)) {
-            (None, Ok(text)) if mime_type == "text/markdown" => {
-                let parent = path.parent().map(Path::to_path_buf);
-                let mut lookup = Lookup::new(&self.client, parent, projects);
-                file_links::markdown_file_links(text, &mut lookup, file_links::DEADLINE).await
-            }
-            _ => Vec::new(),
-        };
-        let mut blob = drawn(uri, bytes.to_vec(), mime_type, params.preview).await?;
-        set_blob_links(&mut blob, &links);
-        serde_json::to_value(blob).map_err(|error| RpcError::internal_error(error.to_string()))
+        let parent = path.parent().map(Path::to_path_buf);
+        let mut lookup = Lookup::new(&self.client, parent, projects);
+        uniji_server::fetch::text(uri, bytes.to_vec(), mime_type, params.preview, &mut lookup).await
     }
 
     /// A message's link to a host file resolves only in the session whose transcript holds it.
@@ -2240,8 +2299,7 @@ impl Hub {
         let bytes = self
             .read_whole(&projects, uri, &path, params.preview, Wanted::Any)
             .await?;
-        let blob = drawn(uri, bytes.to_vec(), mime_type, params.preview).await?;
-        serde_json::to_value(blob).map_err(|error| RpcError::internal_error(error.to_string()))
+        uniji_server::fetch::linked(uri, bytes.to_vec(), mime_type, params.preview, &[]).await
     }
 
     async fn projects(&self) -> Result<Vec<Project>, Error> {
@@ -2648,8 +2706,7 @@ impl Hub {
                 .map_err(|error| session_failure(&id, error))?;
             self.publish_row(&id).await;
         }
-        serde_json::to_value(MarkReadResponse::default())
-            .map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&MarkReadResponse::default())
     }
 
     /// The `OpenCode` backend page § Renaming, archiving and deleting
@@ -2740,22 +2797,46 @@ impl Hub {
     ///
     /// # Errors
     /// Fails with the RPC error the request answers.
+    pub async fn unarchive(&self, params: UnarchiveSessionRequest) -> Reply {
+        let id = params.session_id;
+        let _serial = self.lifecycle.lock().await;
+        self.update(&id.0, json!({"archived": false})).await?;
+        self.publish_row(&id.0).await;
+        encoded(&UnarchiveSessionResponse::new())
+    }
+
+    /// Reads the row from `OpenCode`, which another client may have archived the session on.
+    async fn refuse_archived(&self, id: &str) -> Result<(), RpcError> {
+        let row = self
+            .client
+            .get(&format!("/api/session/{}", encode(id)))
+            .await
+            .map_err(|error| session_failure(id, error))?;
+        if row["data"]["time"]["archived"].is_u64() {
+            return Err(uniji_server::placement::archived(id));
+        }
+        Ok(())
+    }
+
+    /// The `OpenCode` backend page § Renaming, archiving and deleting
+    ///
+    /// # Errors
+    /// Fails with the RPC error the request answers.
     pub async fn resume(&self, params: ResumeSessionRequest) -> Reply {
         let id = params.session_id;
         let _serial = self.lifecycle.lock().await;
-        self.update(&id, json!({"archived": false})).await?;
+        self.refuse_archived(&id).await?;
         let live = self.live(&id).await?;
         self.take_starting_values(&id, &params.config_options).await;
         self.publish_row(&id).await;
         let transcript = live.transcript.lock().await;
-        serde_json::to_value(
-            ResumeSessionResponse::new()
+        encoded(
+            &ResumeSessionResponse::new()
                 .config_options(uniji_server::model_config::present(
                     &transcript.config_options,
                 ))
                 .available_commands(transcript.commands.clone()),
         )
-        .map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
     /// The `OpenCode` backend page § Renaming, archiving and deleting
@@ -2840,12 +2921,16 @@ impl Hub {
     }
 
     /// The session's row as the server holds it now, for a client that learns of a change by push.
-    /// `false` when the row could not be read, so nothing was published.
+    /// `false` when the row could not be read. A later read that was published stands for this one.
     async fn publish_row(&self, id: &str) -> bool {
-        let Some(session) = self.read_row(id).await else {
+        let reading = self.list.read();
+        let Some((session, held)) = self.read_stored(id).await else {
             return false;
         };
-        self.push_row(id, session);
+        let read = reading.finish_put(id, session, |row| self.stand_as_read(row, held.as_ref()));
+        if let Some((mut listed, session)) = read {
+            listed.send_changed(session);
+        }
         true
     }
 
@@ -2853,19 +2938,29 @@ impl Hub {
     /// after it, as a listed one is, with no listing first.
     /// The `OpenCode` backend page § Sessions
     async fn note_created(&self, id: &str) {
-        let Some(session) = self.read_row(id).await else {
-            return;
-        };
-        self.push_row(id, session);
-    }
-
-    fn push_row(&self, id: &str, session: SessionInfo) {
-        let mut listed = self.list.lock();
-        listed.put(id, session.clone());
-        listed.send_changed(session);
+        self.publish_row(id).await;
     }
 
     async fn read_row(&self, id: &str) -> Option<SessionInfo> {
+        let (mut session, held) = self.read_stored(id).await?;
+        self.stand_as_read(&mut session, held.as_ref());
+        Some(session)
+    }
+
+    fn stand_as_read(&self, session: &mut SessionInfo, held: Option<&(Arc<Live>, SessionState)>) {
+        if let Some((live, status)) = held {
+            self.stand(session, status.clone());
+            held_readings(session, live);
+        } else if let Some(status) = self.unheld_standing(&session.id) {
+            self.stand(session, status);
+        }
+    }
+
+    /// The row `OpenCode` stores, and the session's standing when it is held.
+    async fn read_stored(
+        &self,
+        id: &str,
+    ) -> Option<(SessionInfo, Option<(Arc<Live>, SessionState)>)> {
         let row = match self
             .client
             .get(&format!("/api/session/{}", encode(id)))
@@ -2884,15 +2979,15 @@ impl Hub {
             Some(_) => list::Catalogues::new(),
             None => self.cached_catalogue(list::location(&row["data"])).await,
         };
-        let mut session = list::summary(&row["data"], &managed, &repos, &catalogues)?;
-        if let Some(live) = held {
-            let status = self.standing(id, &live).await;
-            self.stand(&mut session, status);
-            held_readings(&mut session, &live);
-        } else if let Some(status) = self.unheld_standing(id) {
-            self.stand(&mut session, status);
-        }
-        Some(session)
+        let session = list::summary(&row["data"], &managed, &repos, &catalogues)?;
+        let held = match held {
+            Some(live) => {
+                let status = self.standing(id, &live).await;
+                Some((live, status))
+            }
+            None => None,
+        };
+        Some((session, held))
     }
 
     /// `OpenCode` names a session itself once its first turn gives it something to name, and
@@ -2972,8 +3067,14 @@ impl Hub {
     }
 }
 
-/// Reads a held session's background jobs until `release()` aborts it.
-async fn poll_jobs(hub: Weak<Hub>, id: String, live: Weak<Live>) {
+/// Reads a held session's background jobs until `release()` aborts it: on each change the event
+/// stream names, and on a timer while a read has more to follow or the server sends no job event.
+async fn follow_jobs(
+    hub: Weak<Hub>,
+    id: String,
+    live: Weak<Live>,
+    mut changed: watch::Receiver<()>,
+) {
     loop {
         let (Some(hub), Some(live)) = (hub.upgrade(), live.upgrade()) else {
             return;
@@ -2981,10 +3082,19 @@ async fn poll_jobs(hub: Weak<Hub>, id: String, live: Weak<Live>) {
         if !hub.held(&id).is_some_and(|held| Arc::ptr_eq(&held, &live)) {
             return;
         }
-        hub.refresh_jobs(&id, &live).await;
-        let every = *locked(&hub.job_poll);
+        changed.mark_unchanged();
+        let settled = hub.refresh_jobs(&id, &live).await;
+        let timer = (!settled || !hub.sends_job_events).then(|| *locked(&hub.job_poll));
         drop((hub, live));
-        tokio::time::sleep(every).await;
+        let woken = match timer {
+            Some(every) => tokio::time::timeout(every, changed.changed())
+                .await
+                .unwrap_or(Ok(())),
+            None => changed.changed().await,
+        };
+        if woken.is_err() {
+            return;
+        }
     }
 }
 
@@ -3045,8 +3155,7 @@ fn session_failure(id: &str, error: Error) -> RpcError {
 
 fn result(mut sessions: Vec<SessionInfo>, partial: bool, seq: u64) -> Reply {
     uniji_server::most_recent_first(&mut sessions);
-    serde_json::to_value(ListSessionsResponse::new(sessions, seq).with_partial(partial))
-        .map_err(|error| RpcError::internal_error(error.to_string()))
+    encoded(&ListSessionsResponse::new(sessions, seq).with_partial(partial))
 }
 
 fn delivery_lost() -> RpcError {
@@ -3110,17 +3219,11 @@ enum Wanted {
     Any,
 }
 
-/// The answer to a fetch of bytes read in full, its preview drawn off the runtime's threads.
-async fn drawn(
-    uri: &str,
-    bytes: Vec<u8>,
-    mime_type: String,
-    preview: Option<PreviewSize>,
-) -> Result<BlobResourceContents, RpcError> {
-    let uri = uri.to_string();
-    tokio::task::spawn_blocking(move || uniji_server::fetch::blob(&uri, bytes, mime_type, preview))
-        .await
-        .map_err(|error| RpcError::internal_error(error.to_string()))?
+fn refuse_unoffered(agent: Option<&str>) -> Result<(), RpcError> {
+    if let Some(agent) = agent {
+        uniji_server::offered(&[list::ADAPTER], agent, ToString::to_string)?;
+    }
+    Ok(())
 }
 
 fn failure(error: Error) -> RpcError {
@@ -3135,18 +3238,6 @@ fn failure(error: Error) -> RpcError {
         Error::Unreachable(error) => RpcError::unreachable(error.to_string()),
         Error::Cleartext(error) => RpcError::unreachable(error.to_string()),
     }
-}
-
-pub(crate) fn encode(cursor: &str) -> String {
-    cursor
-        .bytes()
-        .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                char::from(byte).to_string()
-            }
-            _ => format!("%{byte:02X}"),
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -3177,12 +3268,6 @@ mod tests {
         assert!(locations.failed("/gone", listing));
         assert!(!locations.failed("/gone", next_listing));
         assert!(locations.contains("/gone"));
-    }
-
-    #[test]
-    fn a_cursor_is_percent_encoded_for_a_query() {
-        assert_eq!(encode("a b/c=d"), "a%20b%2Fc%3Dd");
-        assert_eq!(encode("abc-1_2.3~"), "abc-1_2.3~");
     }
 
     #[tokio::test]

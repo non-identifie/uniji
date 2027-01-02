@@ -17,6 +17,7 @@ use super::agent_tools::{Caller, asks_no_less, caller, unnamed};
 use super::dispatch::encode_result;
 use super::mode_gate::{allow_mode, mode_set};
 use super::options::{bind, set_config_option};
+use super::prompt::Revive;
 use crate::session_home::{self, Home, home_of};
 use crate::state::SharedState;
 
@@ -49,7 +50,7 @@ pub(super) async fn configure_self(
     if matches!(home, Home::Own { .. }) && !is_bound(state, &session_id).await {
         // The agent can offer other choices than the ones kept from its last run.
         gate.pass(&changes, &options).await?;
-        bind(&session_id, state).await?;
+        bind(&session_id, Revive::Yes, state).await?;
         options = held(state, &session_id, &home).await?;
     }
     check(&mut changes, &options).map_err(RpcError::invalid_params)?;

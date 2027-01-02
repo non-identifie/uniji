@@ -1,30 +1,21 @@
 //! Loading, creating, opening and forking the agent's own sessions.
 
-use std::sync::Arc;
-
 use agent_client_protocol::Agent;
 use agent_client_protocol::v1::ConnectionTo;
-use agent_client_protocol::v1::schema::{self as v1, CloseSessionRequest};
+use agent_client_protocol::v1::schema::{
+    self as v1, CloseSessionRequest, ForkSessionRequest, NewSessionRequest, SessionOptionsRequest,
+};
 use anyhow::{Context, Result};
 
 use uniji_protocol::entry::TranscriptEntry;
-use uniji_protocol::{
-    RpcError,
-    session::{SessionId, SystemPrompt},
-    session_options::SessionConfigOption,
-};
+use uniji_protocol::{RpcError, session::SystemPrompt, session_options::SessionConfigOption};
 
-use super::bind::Origin;
 use super::offers::{Offers, Rebind};
 use crate::channel::{AttachedSession, SessionChannel};
 use crate::client_setup::{ClientSetup, Handed};
-use crate::config::{
-    self, DeclaredSession, ForkSessionAsDeclared, NewSessionAsDeclared, SessionConfig,
-    SessionOptionsAsDeclared,
-};
+use crate::config::{self, DeclaredOptions, DeclaredSession, SessionConfig, ask_reading};
 use crate::fork::AgentCut;
-use crate::session_file::Transcript;
-use crate::state::{InheritedTurn, SharedState};
+use crate::state::{InheritedTurn, OpenOrigin, SharedState};
 
 /// Closes an agent session opened for a rewind that will not use it.
 pub(super) async fn close_unused(cx: &ConnectionTo<Agent>, acp_session_id: &str, offers: &Offers) {
@@ -40,25 +31,13 @@ pub(super) async fn close_unused(cx: &ConnectionTo<Agent>, acp_session_id: &str,
     }
 }
 
-/// The daemon session a resume is binding, and everything persisted about it that
-/// the bind needs. Grouped because they always travel together — they are one
-/// record read out of the session list, not five independent parameters.
-pub(super) struct ResumeTarget {
-    pub(super) session_id: SessionId,
-    pub(super) acp_session_id: Option<String>,
-    pub(super) cwd: Option<std::path::PathBuf>,
-    pub(super) worktree: Option<crate::worktree::ManagedWorktree>,
-    pub(super) transcript: Arc<Transcript>,
-    pub(super) inherited_turn: Option<InheritedTurn>,
-    pub(super) system_prompt: Option<Box<SystemPrompt>>,
-    pub(super) setup: ClientSetup,
-}
-
 /// What a resume ended up bound to.
 pub(super) struct Bound {
     pub(super) channel: Box<dyn SessionChannel>,
     /// A turn the previous daemon left running on the adapter host.
     pub(super) inherited_turn: Option<InheritedTurn>,
+    /// The agent runs on since the last daemon, so it is not told its title again.
+    pub(super) taken_back: bool,
     /// The ACP session now backing this daemon session, when it is **not** the
     /// one that was asked for — i.e. a fresh session was started instead.
     /// `None` when the agent's own session was resumed, since nothing changed.
@@ -149,6 +128,7 @@ pub(super) async fn load_or_fresh(
                 return Ok(Bound {
                     channel: Box::new(loaded),
                     inherited_turn: None,
+                    taken_back: false,
                     rebound_to: None,
                     config,
                     context_lost: None,
@@ -171,12 +151,20 @@ pub(super) async fn load_or_fresh(
     }
 
     crate::shim::refuse_unhooked(state, adapter, Some(&cwd), meta.clone()).await?;
-    let (session, declared) =
-        create_session(cx, &cwd, handed, Vec::new(), system_prompt, meta).await?;
+    let (session, declared) = create_session(
+        cx,
+        &cwd,
+        handed,
+        Vec::new(),
+        system_prompt,
+        NewMeta::Wanted(meta),
+    )
+    .await?;
     let config = SessionConfig::declared(&declared);
     Ok(Bound {
         channel: Box::new(session),
         inherited_turn: None,
+        taken_back: false,
         rebound_to: Some(declared.session_id),
         config: Some(config),
         context_lost,
@@ -222,6 +210,14 @@ pub(super) async fn adapter_session_meta(
         .for_adapter(&entry.adapter, entry.unattended)
 }
 
+/// The `_meta` a `session/new` carries.
+pub(super) enum NewMeta {
+    /// Left out when the agent refuses it.
+    Wanted(Option<serde_json::Map<String, serde_json::Value>>),
+    /// The session is not started without it.
+    Required(serde_json::Map<String, serde_json::Value>),
+}
+
 /// Creates an ACP session and attaches to it, keeping the whole declaration.
 ///
 /// The daemon's own `session/new` rather than the SDK's `start_session`: the SDK
@@ -234,17 +230,25 @@ pub(super) async fn create_session(
     handed: Handed,
     initial: Vec<v1::InitialSessionConfigOption>,
     system_prompt: Option<v1::SystemPrompt>,
-    meta: Option<serde_json::Map<String, serde_json::Value>>,
+    meta: NewMeta,
 ) -> Result<(AttachedSession, DeclaredSession), agent_client_protocol::Error> {
-    let request = NewSessionAsDeclared::new(cwd, handed)
-        .starting_with(initial)
-        .instructed(system_prompt);
-    let declared = match meta {
-        None => cx.send_request(request).block_task().await?,
-        Some(meta) => {
+    let cx = cx.clone().into_raw();
+    let request = NewSessionRequest::new(cwd)
+        .mcp_servers(handed.servers)
+        .additional_directories(handed.roots)
+        .config_options(initial)
+        .system_prompt(system_prompt);
+    let declared: DeclaredSession = match meta {
+        NewMeta::Wanted(None) => ask_reading(&cx, request).await?,
+        NewMeta::Required(meta) => {
+            let mut with_meta = request;
+            with_meta.meta = Some(meta);
+            ask_reading(&cx, with_meta).await?
+        }
+        NewMeta::Wanted(Some(meta)) => {
             let mut with_meta = request.clone();
-            with_meta.inner.meta = Some(meta);
-            match cx.send_request(with_meta).block_task().await {
+            with_meta.meta = Some(meta);
+            match ask_reading(&cx, with_meta).await {
                 Ok(declared) => declared,
                 Err(error) => {
                     tracing::warn!(
@@ -252,14 +256,14 @@ pub(super) async fn create_session(
                         "the agent refused session/new with the configured session_meta; \
                          starting the session without it"
                     );
-                    cx.send_request(request).block_task().await?
+                    ask_reading(&cx, request).await?
                 }
             }
         }
     };
     // After the reply, which carries the id the handler filters on; the SDK's own
     // `attach_session` has the same ordering.
-    let session = AttachedSession::attach(cx.clone().into_raw(), declared.session_id.clone())?;
+    let session = AttachedSession::attach(cx, declared.session_id.clone())?;
     Ok((session, declared))
 }
 
@@ -270,11 +274,8 @@ pub(super) async fn fetch_session_options(
     cwd: &std::path::Path,
     roots: Vec<std::path::PathBuf>,
 ) -> Option<Vec<SessionConfigOption>> {
-    match cx
-        .send_request(SessionOptionsAsDeclared::new(cwd, roots))
-        .block_task()
-        .await
-    {
+    let request = SessionOptionsRequest::new(cwd).additional_directories(roots);
+    match ask_reading::<DeclaredOptions>(&cx.clone().into_raw(), request).await {
         Ok(declared) => Some(declared.options()).filter(|options| !options.is_empty()),
         Err(error) => {
             tracing::info!(%error, "the agent did not answer session/options");
@@ -287,17 +288,17 @@ pub(super) async fn fetch_session_options(
 pub(super) async fn open_agent_session(
     cx: &ConnectionTo<Agent>,
     cwd: &std::path::Path,
-    origin: Origin,
+    origin: OpenOrigin,
     handed: Handed,
     system_prompt: Option<v1::SystemPrompt>,
     offers_options: bool,
-    meta: Option<serde_json::Map<String, serde_json::Value>>,
+    meta: NewMeta,
 ) -> Result<
     (AttachedSession, DeclaredSession, Vec<TranscriptEntry>, bool),
     agent_client_protocol::Error,
 > {
     match origin {
-        Origin::New { config, .. } => {
+        OpenOrigin::New { config, .. } => {
             let initial = if offers_options && !config.is_empty() {
                 match fetch_session_options(cx, cwd, handed.roots.clone()).await {
                     Some(declared) => config::initial_options(&declared, &config),
@@ -311,11 +312,11 @@ pub(super) async fn open_agent_session(
                 create_session(cx, cwd, handed, initial, system_prompt, meta).await?;
             Ok((session, declared, Vec::new(), sent))
         }
-        Origin::Fork {
+        OpenOrigin::Fork {
             acp_session_id,
             cut,
             seed,
-            from: _,
+            ..
         } => {
             let (session, declared) = fork_session(
                 cx,
@@ -339,15 +340,18 @@ pub(super) async fn fork_session(
     handed: Handed,
     system_prompt: Option<v1::SystemPrompt>,
 ) -> Result<(AttachedSession, DeclaredSession), agent_client_protocol::Error> {
-    let mut request =
-        ForkSessionAsDeclared::new(acp_session_id, cwd, handed).instructed(system_prompt);
+    let mut request = ForkSessionRequest::new(acp_session_id, cwd)
+        .mcp_servers(handed.servers)
+        .additional_directories(handed.roots)
+        .system_prompt(system_prompt);
     match cut {
         AgentCut::AfterMessage(message) => {
-            request.inner.meta = Some(crate::fork::air_cut_meta(&message));
+            request.meta = Some(crate::fork::air_cut_meta(&message));
         }
-        AgentCut::AtCursor(cursor) => request.inner.cursor_id = Some(cursor.into()),
+        AgentCut::AtCursor(cursor) => request.cursor_id = Some(cursor.into()),
     }
-    let declared = cx.send_request(request).block_task().await?;
-    let session = AttachedSession::attach(cx.clone().into_raw(), declared.session_id.clone())?;
+    let cx = cx.clone().into_raw();
+    let declared: DeclaredSession = ask_reading(&cx, request).await?;
+    let session = AttachedSession::attach(cx, declared.session_id.clone())?;
     Ok((session, declared))
 }

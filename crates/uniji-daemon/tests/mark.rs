@@ -1,6 +1,7 @@
 //! Pinning and setting aside a session: the protocol's session-setup page § Pinning or
 //! setting aside a session.
 
+use crate::calls::{any_row, archive, new_session};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -20,11 +21,7 @@ use uniji_protocol::{
     RpcError, error_code,
     event::Event,
     request::ClientRequest,
-    session::{
-        ListSessionsRequest, ListSessionsResponse, NewSessionRequest, NewSessionResponse,
-        ResumeSessionRequest, SessionArchiveFilter, SessionId, SessionInfo, SessionMark,
-        SetMarkRequest,
-    },
+    session::{SessionInfo, SessionMark, SetMarkRequest, UnarchiveSessionRequest},
 };
 
 const SOON: Duration = Duration::from_secs(5);
@@ -44,19 +41,6 @@ fn daemon_at(dir: PathBuf) -> (Arc<SharedState>, broadcast::Receiver<SequencedEv
     harness_at(dir, stub())
 }
 
-async fn new_session(state: &Arc<SharedState>) -> SessionId {
-    let created = handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default()),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    serde_json::from_value::<NewSessionResponse>(created)
-        .expect("decodes")
-        .session_id
-        .to_string()
-}
-
 async fn set_mark(
     state: &Arc<SharedState>,
     session_id: &str,
@@ -70,34 +54,6 @@ async fn set_mark(
         state,
     )
     .await
-}
-
-async fn archive(state: &Arc<SharedState>, session_id: &str) {
-    handle_request(
-        ClientRequest::Archive(uniji_protocol::session::ArchiveSessionRequest::new(
-            session_id.to_string(),
-        )),
-        state,
-    )
-    .await
-    .expect("archives");
-}
-
-async fn summary(state: &Arc<SharedState>, session_id: &str) -> SessionInfo {
-    let result = handle_request(
-        ClientRequest::ListSessions(
-            ListSessionsRequest::default().archived(SessionArchiveFilter::Include),
-        ),
-        state,
-    )
-    .await
-    .expect("listing always answers");
-    serde_json::from_value::<ListSessionsResponse>(result)
-        .expect("decodes")
-        .sessions
-        .into_iter()
-        .find(|session| session.id == session_id)
-        .expect("the session is listed")
 }
 
 async fn changed(
@@ -140,7 +96,7 @@ async fn a_mark_is_listed_and_reaches_every_subscriber_as_a_session_change() {
 
     assert_eq!(reply, serde_json::json!({}));
     assert_eq!(
-        summary(&state, &session_id).await.uniji.mark,
+        any_row(&state, &session_id).await.uniji.mark,
         SessionMark::Pinned
     );
     changed_to(&mut first, &session_id, &SessionMark::Pinned).await;
@@ -248,20 +204,13 @@ async fn archiving_unmarks_and_a_restored_session_comes_back_unmarked() {
         assert_eq!(closed.uniji.mark, SessionMark::Unmarked);
 
         handle_request(
-            ClientRequest::Resume(ResumeSessionRequest {
-                system_prompt: None,
-                mcp_servers: None,
-                additional_directories: None,
-                session_id: session_id.clone(),
-                replay_from: None,
-                config_options: Vec::new(),
-            }),
+            ClientRequest::Unarchive(UnarchiveSessionRequest::new(session_id.clone())),
             &state,
         )
         .await
-        .expect("resumes");
+        .expect("unarchives");
         assert_eq!(
-            summary(&state, &session_id).await.uniji.mark,
+            any_row(&state, &session_id).await.uniji.mark,
             SessionMark::Unmarked
         );
         session_id
@@ -284,7 +233,7 @@ async fn a_closed_session_refuses_a_mark() {
     assert_eq!(refused.code, error_code::INVALID_PARAMS);
     assert_eq!(refused.reason(), Some("sessionArchived"));
     assert_eq!(
-        summary(&state, &session_id).await.uniji.mark,
+        any_row(&state, &session_id).await.uniji.mark,
         SessionMark::Unmarked
     );
 }

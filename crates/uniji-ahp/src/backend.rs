@@ -3,7 +3,6 @@
 use std::future::{Future, ready};
 
 use uniji_protocol::directory::ListDirectoryRequest;
-use uniji_protocol::elicitation::RespondElicitationRequest;
 use uniji_protocol::envelope::RpcError;
 use uniji_protocol::file::{FetchFileRequest, UploadFileRequest};
 use uniji_protocol::initialize::{
@@ -14,20 +13,14 @@ use uniji_protocol::initialize::{
 };
 use uniji_protocol::meta::key;
 use uniji_protocol::method;
-use uniji_protocol::permission::RespondPermissionRequest;
-use uniji_protocol::prompt::{CancelSessionNotification, PromptDelivery, PromptRequest};
+use uniji_protocol::prompt::{PromptDelivery, PromptRequest};
 use uniji_protocol::session::{
-    ArchiveSessionRequest, ArchiveSessionResponse, CloseSessionRequest, DeleteSessionRequest,
-    ForkCapability, ForkSessionRequest, ListSessionsRequest, MarkReadRequest, NewSessionRequest,
-    OpenSessionRequest, PageRequest, ResumeSessionRequest, RewindRequest, SetSessionTitleRequest,
-    UnarchiveSessionRequest, UnarchiveSessionResponse,
+    ForkCapability, ListSessionsRequest, UnarchiveSessionRequest, UnarchiveSessionResponse,
 };
-use uniji_protocol::session_options::{SessionOptionsRequest, SetSessionConfigOptionRequest};
 use uniji_server::backend::{
-    Backend, History, LiveEvents, Reply, Withdraw, Withdrawal, not_served,
+    Backend, LiveEvents, Reply, Withdraw, Withdrawal, encoded, not_served,
 };
 use uniji_server::questions::Pending;
-use uniji_server::snapshot::SnapshotHold;
 use uniji_server::submissions::Submissions;
 
 use crate::{hub::Hub, list};
@@ -120,13 +113,6 @@ impl Backend for Hub {
         self.known_session(session_id)
     }
 
-    fn current_state(
-        &self,
-        session_id: &str,
-    ) -> impl Future<Output = Result<History, RpcError>> + Send {
-        Hub::current_state(self, session_id)
-    }
-
     async fn known_session(&self, session_id: &str) -> Result<(), RpcError> {
         if self.lists(session_id) {
             return Ok(());
@@ -139,14 +125,6 @@ impl Backend for Hub {
         }
     }
 
-    async fn list_sessions(&self, params: ListSessionsRequest) -> Reply {
-        Hub::list_sessions(self, params).await
-    }
-
-    async fn open_session(&self, params: OpenSessionRequest, hold: &SnapshotHold) -> Reply {
-        Hub::open_session(self, params, hold).await
-    }
-
     async fn pending_questions(&self, session_id: &str) -> Pending {
         match self.live(session_id).await {
             Ok(live) => Pending {
@@ -155,10 +133,6 @@ impl Backend for Hub {
             },
             Err(_) => Pending::default(),
         }
-    }
-
-    async fn page(&self, params: PageRequest, hold: &SnapshotHold) -> Reply {
-        Hub::page(self, params, hold).await
     }
 
     fn submissions(&self) -> &Submissions<Withdraw> {
@@ -182,53 +156,11 @@ impl Backend for Hub {
         Hub::fetch(self, &params).await
     }
 
-    fn rewind(&self, params: RewindRequest) -> impl Future<Output = Reply> + Send {
-        Hub::rewind(self, params)
-    }
-
     fn fork_capability(
         &self,
         session_id: &str,
     ) -> impl Future<Output = Result<Option<ForkCapability>, RpcError>> + Send {
         Hub::fork_capability(self, session_id)
-    }
-
-    fn fork(&self, params: ForkSessionRequest) -> impl Future<Output = Reply> + Send {
-        Hub::fork(self, params)
-    }
-
-    async fn cancel(&self, params: CancelSessionNotification) -> Reply {
-        Hub::cancel(self, params).await
-    }
-
-    fn rename(&self, params: SetSessionTitleRequest) -> impl Future<Output = Reply> + Send {
-        Hub::rename(self, params)
-    }
-
-    async fn respond_permission(&self, params: RespondPermissionRequest) -> Reply {
-        Hub::respond_permission(self, params).await
-    }
-
-    fn respond_elicitation(
-        &self,
-        params: RespondElicitationRequest,
-    ) -> impl Future<Output = Reply> + Send {
-        Hub::respond_elicitation(self, params)
-    }
-
-    fn set_config_option(
-        &self,
-        params: SetSessionConfigOptionRequest,
-    ) -> impl Future<Output = Reply> + Send {
-        Hub::set_config_option(self, params)
-    }
-
-    fn new_session(&self, params: NewSessionRequest) -> impl Future<Output = Reply> + Send {
-        Hub::new_session(self, params)
-    }
-
-    fn session_options(&self, params: SessionOptionsRequest) -> impl Future<Output = Reply> + Send {
-        Hub::session_options(self, params)
     }
 
     async fn list_directory(&self, params: ListDirectoryRequest) -> Reply {
@@ -238,31 +170,14 @@ impl Backend for Hub {
         Hub::list_directory(self, params).await
     }
 
-    fn resume(&self, params: ResumeSessionRequest) -> impl Future<Output = Reply> + Send {
-        Hub::resume(self, params)
-    }
-
-    fn close(&self, params: CloseSessionRequest) -> impl Future<Output = Reply> + Send {
-        Hub::close(self, params)
-    }
-
-    fn delete(&self, params: DeleteSessionRequest) -> impl Future<Output = Reply> + Send {
-        Hub::delete(self, params)
-    }
-
-    fn mark_read(&self, params: MarkReadRequest) -> impl Future<Output = Reply> + Send {
-        Hub::mark_read(self, params)
-    }
-
-    async fn archive(&self, params: ArchiveSessionRequest) -> Reply {
-        self.set_archived(&params.session_id.0, true).await?;
-        serde_json::to_value(ArchiveSessionResponse::new())
-            .map_err(|error| RpcError::internal_error(error.to_string()))
-    }
-
     async fn unarchive(&self, params: UnarchiveSessionRequest) -> Reply {
         self.set_archived(&params.session_id.0, false).await?;
-        serde_json::to_value(UnarchiveSessionResponse::new())
-            .map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&UnarchiveSessionResponse::new())
+    }
+
+    uniji_server::answer_with! {
+        Hub: current_state, list_sessions, open_session, page, rewind, fork, cancel, rename,
+        respond_permission, respond_elicitation, set_config_option, new_session, session_options,
+        resume, close, delete, detach, mark_read, archive,
     }
 }

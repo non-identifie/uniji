@@ -9,13 +9,13 @@
 use anyhow::Result;
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 
-use uniji_client::daemon::{self, Connection};
+use uniji_client::daemon::Connection;
 use uniji_protocol::envelope::ResponsePayload;
 use uniji_protocol::prompt::{PromptRequest, PromptRequestExt};
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::SessionId;
 
-use crate::print::{Target, attach_session, await_response, connect, create_session, refusal};
+use crate::print::{Target, attach_session, await_response, create_session, refusal};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// What `uniji run --detach` sends.
@@ -26,24 +26,13 @@ pub struct StartRequest {
     pub target: Target,
 }
 
-/// Sends the prompt and writes the session's id, newline-terminated, to `out`.
-///
-/// `wanted` as for [`crate::print::run`].
+/// Sends the prompt over what `connection` resolves to and writes the session's id,
+/// newline-terminated, to `out`.
 ///
 /// # Errors
 ///
 /// When no daemon answers, the session cannot be opened, or the prompt is refused.
 pub async fn run(
-    instance: &uniji_config::Instance,
-    wanted: &daemon::Wanted,
-    request: StartRequest,
-    out: &mut (impl AsyncWrite + Unpin),
-) -> Result<SessionId> {
-    run_on(connect(instance, wanted), request, out).await
-}
-
-/// [`run`] over whatever `connection` resolves to, such as a declared backend's.
-pub(crate) async fn run_on(
     connection: impl Future<Output = Result<Connection>>,
     request: StartRequest,
     out: &mut (impl AsyncWrite + Unpin),

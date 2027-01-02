@@ -22,6 +22,7 @@ use crate::state::SharedState;
 pub struct Entries {
     list: Vec<TranscriptEntry>,
     keyed: HashMap<String, EntryId>,
+    cuts: u64,
 }
 
 impl Entries {
@@ -48,6 +49,12 @@ impl Entries {
             self.keyed.retain(|_, id| *id < first);
         }
         self.list.truncate(at);
+        self.cuts += 1;
+    }
+
+    /// Moves when entries are dropped, after which an id may name another entry.
+    pub(crate) fn cuts(&self) -> u64 {
+        self.cuts
     }
 }
 
@@ -56,6 +63,7 @@ impl From<Vec<TranscriptEntry>> for Entries {
         Self {
             list,
             keyed: HashMap::new(),
+            cuts: 0,
         }
     }
 }
@@ -85,6 +93,12 @@ impl std::fmt::Debug for Transcript {
         f.debug_struct("Transcript")
             .field("file", &self.file)
             .finish_non_exhaustive()
+    }
+}
+
+impl Default for Transcript {
+    fn default() -> Self {
+        Self::held(Vec::new())
     }
 }
 
@@ -133,16 +147,8 @@ impl Transcript {
     /// cannot be read gives an empty transcript this once, and is read again by
     /// the next lock.
     pub async fn lock(&self) -> MappedMutexGuard<'_, Entries> {
-        let mut held = self.held.lock().await;
-        if held.entries.is_none()
-            && let Some(entries) = self.read_back().await
-        {
-            held.entries = Some(entries);
-            held.released_headline = None;
-        }
-        held.touched = Instant::now();
         MutexGuard::map(
-            held,
+            self.lock_read_back().await,
             |Held {
                  entries, unread, ..
              }| {
@@ -154,6 +160,23 @@ impl Transcript {
                 }
             },
         )
+    }
+
+    /// [`Self::lock`], with `None` for a file that cannot be read.
+    pub(crate) async fn try_lock_read(&self) -> Option<MappedMutexGuard<'_, Entries>> {
+        MutexGuard::try_map(self.lock_read_back().await, |held| held.entries.as_mut()).ok()
+    }
+
+    async fn lock_read_back(&self) -> MutexGuard<'_, Held> {
+        let mut held = self.held.lock().await;
+        if held.entries.is_none()
+            && let Some(entries) = self.read_back().await
+        {
+            held.entries = Some(entries);
+            held.released_headline = None;
+        }
+        held.touched = Instant::now();
+        held
     }
 
     /// The session list's headline, without reading a released transcript back.

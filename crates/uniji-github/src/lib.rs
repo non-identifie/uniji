@@ -29,7 +29,6 @@ mod posted;
 mod pull_request;
 mod reading;
 mod sent;
-mod shell;
 mod states;
 mod switches;
 mod watch;

@@ -51,6 +51,7 @@ use uniji_protocol::{error_code, method, notification};
 use crate::backends::{Connectors, Declared, Linking};
 use crate::link::{Incoming, LineSink, Link};
 use crate::merge::{BackendId, Merge, Reach};
+use crate::panicked::caught;
 use crate::{Away, Refused};
 use activity::{Activity, Asked};
 use events::{Ended, Events, From, read};
@@ -74,6 +75,7 @@ mod known;
 mod links;
 mod lookup;
 mod names;
+mod owed;
 mod prompts;
 mod routing;
 mod sequence;
@@ -400,72 +402,89 @@ impl Server {
         events: &Events,
         tasks: &mut JoinSet<()>,
     ) -> (mpsc::UnboundedSender<String>, AbortHandle) {
-        let (lines, mut outgoing) = mpsc::unbounded_channel::<String>();
+        let (lines, outgoing) = mpsc::unbounded_channel::<String>();
         let events = events.clone();
         let link_task = tasks.spawn(async move {
-            let Some(first) = outgoing.recv().await else {
-                let closed = Incoming::Closed { reason: None };
+            let linked = Self::link(&named, opener, index, outgoing, &events);
+            if let Err(reason) = caught(linked).await {
+                tracing::warn!(server = %named, "{reason}");
+                let closed = Incoming::Closed {
+                    reason: Some(reason),
+                };
                 let _ = events.send((From::Server(index), closed)).await;
-                return;
-            };
-            let closed = |reason: String| {
-                (
-                    From::Server(index),
-                    Incoming::Closed {
-                        reason: Some(reason),
-                    },
-                )
-            };
-            let link = match tokio::time::timeout(WITHIN, opener()).await {
-                Ok(Ok(link)) => link,
-                Ok(Err(error)) => {
-                    if let Some(&Away { closed, .. }) = Away::within(&error) {
-                        let away = From::Away {
-                            server: index,
-                            closed,
-                        };
-                        let reason = Some(format!("{error:#}"));
-                        let _ = events.send((away, Incoming::Closed { reason })).await;
-                        return;
-                    }
-                    tracing::warn!(server = %named, "could not reach a relayed server: {error:#}");
-                    let reason = format!("{error:#}");
-                    let ended = if Refused::within(&error) {
-                        (From::Server(index), Incoming::Refused { reason })
-                    } else {
-                        closed(reason)
-                    };
-                    let _ = events.send(ended).await;
-                    return;
-                }
-                Err(_) => {
-                    tracing::warn!(server = %named, "a relayed server was not reached in time");
-                    let _ = events
-                        .send(closed(format!("{named} was not reached in time")))
-                        .await;
-                    return;
-                }
-            };
-            let (mut sink, source) = link.split();
-            let writing = async move {
-                let mut next = Some(first);
-                while let Some(line) = next {
-                    if sink.send_line(&line).await.is_err() {
-                        return;
-                    }
-                    next = outgoing.recv().await;
-                }
-                drop(sink);
-                std::future::pending::<()>().await;
-            };
-            tokio::select! {
-                () = read(source, From::Server(index), events.clone()) => {}
-                () = writing => {
-                    let _ = events.send(closed(format!("could not write to {named}"))).await;
-                }
             }
         });
         (lines, link_task)
+    }
+
+    async fn link(
+        named: &BackendId,
+        opener: OpenOnce,
+        index: usize,
+        mut outgoing: mpsc::UnboundedReceiver<String>,
+        events: &Events,
+    ) {
+        let Some(first) = outgoing.recv().await else {
+            let closed = Incoming::Closed { reason: None };
+            let _ = events.send((From::Server(index), closed)).await;
+            return;
+        };
+        let closed = |reason: String| {
+            (
+                From::Server(index),
+                Incoming::Closed {
+                    reason: Some(reason),
+                },
+            )
+        };
+        let link = match tokio::time::timeout(WITHIN, opener()).await {
+            Ok(Ok(link)) => link,
+            Ok(Err(error)) => {
+                if let Some(&Away { closed, .. }) = Away::within(&error) {
+                    let away = From::Away {
+                        server: index,
+                        closed,
+                    };
+                    let reason = Some(format!("{error:#}"));
+                    let _ = events.send((away, Incoming::Closed { reason })).await;
+                    return;
+                }
+                tracing::warn!(server = %named, "could not reach a relayed server: {error:#}");
+                let reason = format!("{error:#}");
+                let ended = if Refused::within(&error) {
+                    (From::Server(index), Incoming::Refused { reason })
+                } else {
+                    closed(reason)
+                };
+                let _ = events.send(ended).await;
+                return;
+            }
+            Err(_) => {
+                tracing::warn!(server = %named, "a relayed server was not reached in time");
+                let _ = events
+                    .send(closed(format!("{named} was not reached in time")))
+                    .await;
+                return;
+            }
+        };
+        let (mut sink, source) = link.split();
+        let writing = async move {
+            let mut next = Some(first);
+            while let Some(line) = next {
+                if sink.send_line(&line).await.is_err() {
+                    return;
+                }
+                next = outgoing.recv().await;
+            }
+            drop(sink);
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            () = read(source, From::Server(index), events.clone()) => {}
+            () = writing => {
+                let _ = events.send(closed(format!("could not write to {named}"))).await;
+            }
+        }
     }
 
     fn send(&self, envelope: &Envelope) -> bool {
@@ -525,8 +544,8 @@ enum Pending {
     /// A redialled server's handshake, which no client request waits on.
     Regreeting,
     /// A subscription or resume made again on a redialled link, whose answer the client
-    /// already had.
-    Restored,
+    /// already had, with the session a resume names.
+    Restored(Option<String>),
 }
 
 impl Pending {
@@ -799,6 +818,9 @@ impl Hub {
         {
             return self.tell_client(&Envelope::error(id, refused)).await;
         }
+        if method == method::NEW_SESSION {
+            self.drop_foreign_parent(server, params.as_mut());
+        }
         if method == method::DISMISS_ATTENTION
             && let Some(answered) = self.dismissed_here(server, params.as_ref())
         {
@@ -811,6 +833,9 @@ impl Hub {
         let session = routing::session_of(method, params.as_ref()).map(str::to_string);
         let person_prompts =
             self.person_prompts(server, method, params.as_ref(), session.as_deref());
+        if let (true, Some(session)) = (person_prompts, &session) {
+            self.unarchive_owed(server, session);
+        }
         let pending = Pending::Forward {
             client: id.clone(),
             asked: Asked::of(method, params.as_ref()).map(Box::new),
@@ -1087,14 +1112,8 @@ impl Hub {
                 }
                 true
             }
-            Pending::Restored => {
-                if let ResponsePayload::Error(error) = payload {
-                    tracing::debug!(
-                        server = %self.servers[server].id,
-                        "a redialled server refused what the client held on it: {}",
-                        error.message
-                    );
-                }
+            Pending::Restored(resumed) => {
+                self.restored(server, resumed, &payload);
                 true
             }
         }
@@ -1218,16 +1237,16 @@ impl Hub {
             .cloned()
             .collect();
         for (_, params) in topics {
-            self.request(server, method::SUBSCRIBE, params, Pending::Restored);
+            self.request(server, method::SUBSCRIBE, params, Pending::Restored(None));
         }
         let resumed: Vec<_> = self
             .activity
             .resumes()
             .filter(|(session, _)| self.routes.get(*session) == Some(&server))
-            .map(|(_, resumes)| resumes.clone())
+            .map(|(session, _)| session.clone())
             .collect();
-        for resumes in resumed {
-            self.request(server, method::RESUME, Some(resumes), Pending::Restored);
+        for session in resumed {
+            self.resume_again(server, &session);
         }
         if let Some(presence) = &self.presence {
             self.servers[server].send(presence);
@@ -1792,6 +1811,9 @@ impl Hub {
                     && let Some(row) = params.as_ref().and_then(|params| params.get("session"))
                 {
                     self.known.entry(server).or_default().changed(row);
+                    if !known::is_archived(row) {
+                        self.resume_owed(server, &session);
+                    }
                 }
                 if let (Some(relayed), Some(row)) = (
                     self.relayed_id(server),
@@ -1941,7 +1963,7 @@ impl Hub {
                 Pending::Part { gathering } | Pending::Greeting { gathering } => {
                     self.part(gathering, server, Part::Failed(refused)).await
                 }
-                Pending::Regreeting | Pending::Restored => true,
+                Pending::Regreeting | Pending::Restored(_) => true,
             };
             if !goes_on {
                 return false;

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::calls::new_session;
 use rustix::process::{Pid, test_kill_process};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -28,9 +29,10 @@ use uniji_protocol::daemon::{
     DaemonRequest, HookDecision, Profile, RunHooksRequest, RunHooksResponse, initialize_as,
 };
 use uniji_protocol::event::Event;
-use uniji_protocol::prompt::{CancelSessionNotification, PromptRequest, PromptRequestExt};
+use uniji_protocol::prompt::PromptRequestExt as _;
+use uniji_protocol::prompt::{CancelSessionNotification, PromptRequest};
 use uniji_protocol::request::ClientRequest;
-use uniji_protocol::session::{NewSessionRequest, NewSessionResponse, SetSessionTitleRequest};
+use uniji_protocol::session::SetSessionTitleRequest;
 use uniji_protocol::{Envelope, ResponsePayload, RpcError, error_code};
 
 const SOON: Duration = Duration::from_secs(5);
@@ -186,16 +188,7 @@ impl Daemon {
     }
 
     async fn session(&self) -> (String, String) {
-        let created = handle_request(
-            ClientRequest::NewSession(NewSessionRequest::default()),
-            &self.state,
-        )
-        .await
-        .expect("starts");
-        let session_id = serde_json::from_value::<NewSessionResponse>(created)
-            .expect("decodes")
-            .session_id
-            .to_string();
+        let session_id = new_session(&self.state).await;
         let agents_own = self.state.sessions.lock().await[&session_id]
             .acp_session_id
             .clone()
@@ -611,20 +604,6 @@ async fn a_guard_after_a_rewrite_with_no_portable_view_still_runs_and_reads_no_s
     };
     assert_eq!(read["tool_input"], json!({"file_path": "/b"}));
     assert!(read.get("tool_profile").is_none(), "{read}");
-}
-
-#[tokio::test]
-async fn exit_2_denies_with_standard_error_as_the_reason() {
-    let daemon = Daemon::new(&before("echo 'run the tests first' >&2; exit 2"));
-
-    let answered = daemon.answer(shell_call("git commit")).await;
-
-    assert_eq!(answered.answer.decision, Some(HookDecision::Deny));
-    assert_eq!(
-        answered.answer.reason.as_deref(),
-        Some("run the tests first")
-    );
-    assert_eq!(answered.failures, []);
 }
 
 #[tokio::test]

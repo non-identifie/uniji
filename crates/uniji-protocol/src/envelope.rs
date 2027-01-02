@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 
 /// The `data.reason` of a refusal for a capability the session lacks.
 pub(crate) mod capability_reason {
+    pub(crate) const EXPLAIN: &str = "explainUnsupported";
     pub(crate) const FORK: &str = "forkUnsupported";
     pub(crate) const REWIND: &str = "rewindUnsupported";
 }
@@ -140,7 +141,8 @@ pub struct TooLarge {
 
 /// A JSON-RPC error object. `code` is an integer by specification — not an
 /// enum — so an unrecognised peer code survives a round trip.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, thiserror::Error)]
+#[error("{message} (code {code})")]
 pub struct RpcError {
     /// The error code: JSON-RPC's, ACP's or one of Uniji's own.
     pub code: i64,
@@ -520,9 +522,17 @@ impl RpcError {
             .with_optional("detail", detail)
     }
 
-    /// `-32602`, reason `sessionArchived`: an archived session takes no such change.
+    /// The `data.reason` of [`Self::session_archived`].
+    pub const SESSION_ARCHIVED: &str = "sessionArchived";
+
+    /// `-32602`, reason `sessionArchived`: an archived session takes no such request.
     pub fn session_archived(message: impl Into<String>) -> Self {
-        Self::invalid_params(message).with_reason("sessionArchived")
+        Self::invalid_params(message).with_reason(Self::SESSION_ARCHIVED)
+    }
+
+    /// `-32602`, reason `notDetachable`: the session is not a side chat its server can detach.
+    pub fn not_detachable(message: impl Into<String>) -> Self {
+        Self::invalid_params(message).with_reason("notDetachable")
     }
 
     /// `-32602`, reason `tooManyBindings`: the server holds `limit` push bindings already.
@@ -723,14 +733,6 @@ impl RpcError {
         }
     }
 }
-
-impl fmt::Display for RpcError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} (code {})", self.message, self.code)
-    }
-}
-
-impl std::error::Error for RpcError {}
 
 /// Exactly one of `result` / `error` accompanies a response.
 #[derive(Debug, Clone, PartialEq)]

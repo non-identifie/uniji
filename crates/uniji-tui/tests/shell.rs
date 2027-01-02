@@ -114,7 +114,7 @@ async fn connects_to_the_local_daemon() {
     assert_eq!(down.len(), 1, "{down:?}");
     assert_eq!(down[0].backend, LOCAL.into());
     assert!(
-        down[0].reconnecting,
+        down[0].link.is_redialled(),
         "the daemon is dialled again, and never started in its place"
     );
     assert!(

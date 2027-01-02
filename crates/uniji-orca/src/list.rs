@@ -10,8 +10,8 @@ use tokio::sync::Notify;
 use uniji_protocol::prompt::{PromptCapabilities, PromptImageCapabilities};
 use uniji_protocol::session::{
     CancelCapability, Checkout, ForkCapability, ForkHistory, RewindCapability, SessionInfo,
-    SessionInfoCapabilities, SessionInfoMeta, SessionMark, SessionOrigin, SessionState,
-    SessionUsage, SteerCapability, WorktreeKind,
+    SessionInfoCapabilities, SessionInfoMeta, SessionOrigin, SessionState, SessionUsage,
+    SteerCapability, WorktreeKind,
 };
 use uniji_server::list_feed::{ListFeed, Listed};
 use uniji_server::state::needs_user;
@@ -54,6 +54,8 @@ pub(crate) struct Sessions {
     asked_behind: HashSet<String>,
     /// Each followed chat's last context reading.
     usages: HashMap<String, SessionUsage>,
+    /// The last message each followed fork inherited, which only its journal says.
+    fork_points: HashMap<String, String>,
     /// The generated titles written through this translator, which Orca marks as a person's.
     generated: HashMap<String, HashSet<String>>,
 }
@@ -323,6 +325,15 @@ impl Sessions {
         self.usages.insert(session_id.to_string(), usage);
     }
 
+    /// `None` for a chat that is no fork, one that inherited nothing, and one not followed yet.
+    pub(crate) fn fork_point(&self, session_id: &str) -> Option<&str> {
+        self.fork_points.get(session_id).map(String::as_str)
+    }
+
+    pub(crate) fn set_fork_point(&mut self, session_id: &str, message_id: String) {
+        self.fork_points.insert(session_id.to_string(), message_id);
+    }
+
     pub(crate) fn take_tabs(&mut self, frame: &Value) {
         if let Some(held) = &mut self.tabs {
             held.apply(frame);
@@ -468,6 +479,7 @@ impl Sessions {
         self.steers.remove(session_id);
         self.rewinds.remove(session_id);
         self.usages.remove(session_id);
+        self.fork_points.remove(session_id);
         self.asked_behind.remove(session_id);
         self.generated.remove(session_id);
         self.heard.remove(session_id);
@@ -536,6 +548,9 @@ impl Sessions {
                 row.uniji.capabilities.rewind = self.rewind_capability(&row.id);
                 row.uniji.capabilities.fork = self.fork_capability(&row.id);
                 row.uniji.usage = self.usage(&row.id);
+                if let Some(origin) = &mut row.uniji.origin {
+                    origin.through_message_id = self.fork_point(&row.id).map(ToString::to_string);
+                }
                 row.uniji.needs_user = needs_user(None, self.asked_behind(&row.id));
                 self.bots.dress(&mut row);
                 row
@@ -646,33 +661,18 @@ fn summary(
             created_at,
             checkout,
             state: Some(state(row)),
-            last_error: None,
             headline: preview(row),
             capabilities: SessionInfoCapabilities {
                 cancel: Some(CancelCapability {}),
                 ..SessionInfoCapabilities::default()
             },
             prompt_capabilities: Box::new(prompt_capabilities()),
-            archived_at: None,
-            usage: None,
-            account: None,
-            settings: None,
-            last_prompt_at: None,
-            turn_started_at: None,
             agent_session_id: row["providerSession"]["id"]
                 .as_str()
                 .map(ToString::to_string),
             background: running_tasks(&row["backgroundTasks"]),
-            background_paused: None,
-            unread_since: None,
-            mark: SessionMark::Unmarked,
-            needs_user: None,
-            attention: None,
-            pending_archive: None,
             unattended: row["keepRunningOnClose"] == true,
-            parent: None,
-            origin: None,
-            subagent: false,
+            ..SessionInfoMeta::default()
         },
         extensions: serde_json::Map::new(),
     };

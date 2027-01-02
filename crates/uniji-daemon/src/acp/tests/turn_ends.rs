@@ -3,13 +3,13 @@ use super::*;
 #[test]
 fn a_prompt_title_is_its_first_non_empty_line_within_the_limit() {
     assert_eq!(
-        prompt_title(&blocks(&["", " \n  fix it \nmore"]), None).as_deref(),
+        prompt_title(&blocks(&["", " \n  fix it \nmore"])).as_deref(),
         Some("fix it")
     );
-    assert_eq!(prompt_title(&blocks(&["  \n"]), None), None);
+    assert_eq!(prompt_title(&blocks(&["  \n"])), None);
 
     let long = "word ".repeat(40);
-    let title = prompt_title(&blocks(&[&long]), None).expect("a title");
+    let title = prompt_title(&blocks(&[&long])).expect("a title");
     assert_eq!(title.chars().count(), PROMPT_TITLE_LIMIT);
     assert!(title.ends_with("word…"));
 }
@@ -18,12 +18,11 @@ fn a_prompt_title_is_its_first_non_empty_line_within_the_limit() {
 /// recorded, and an exit report arriving then would end it a second time.
 #[tokio::test(start_paused = true)]
 async fn a_turn_whose_exit_report_never_came_is_answered() {
-    let (state, _events) = harness(vec![("stub".to_string(), failing_runner())]);
+    let (state, turn) = live_turn().await;
     let transcript = Arc::new(Transcript::held(Vec::new()));
     let hung_up = agent_client_protocol::Error::internal_error()
         .data(json!({"reason": agent_client_protocol::INCOMING_TRANSPORT_CLOSED_REASON}));
     let mut session = HungUp(Some(TurnUpdate::Failed(hung_up)));
-    let gate = Answering::default();
 
     let ended = run_turn(
         &DaemonSink {
@@ -35,18 +34,18 @@ async fn a_turn_whose_exit_report_never_came_is_answered() {
         &[v2::ContentBlock::from("hi")],
         &mut no_steers(),
         &mut OwnTurns::default(),
-        &gate,
+        &turn,
         state.shutdown.admitting(),
     )
     .await;
 
     assert!(ended.is_err());
-    assert!(gate.0.load(Ordering::SeqCst), "the turn was never answered");
+    assert!(!turn.is_handed(), "the turn was never answered");
 }
 
 #[tokio::test]
 async fn a_handed_over_turn_end_does_not_end_a_prompted_turn() {
-    let (state, _events) = harness(vec![("stub".to_string(), failing_runner())]);
+    let (state, turn) = live_turn().await;
     let transcript = Arc::new(Transcript::held(Vec::new()));
     let mut session = ScriptedSession::new(vec![
         TurnUpdate::HandedOver(Ok(StopReason::EndTurn)),
@@ -62,7 +61,7 @@ async fn a_handed_over_turn_end_does_not_end_a_prompted_turn() {
         &[v2::ContentBlock::from("cut in")],
         &mut no_steers(),
         &mut OwnTurns::default(),
-        &Answering::default(),
+        &turn,
         state.shutdown.admitting(),
     )
     .await
@@ -105,7 +104,7 @@ async fn a_turn_records_its_end_as_the_last_entry_of_the_turn_it_ends() {
 /// that turn's end.
 #[tokio::test]
 async fn a_failed_turn_records_an_error_before_its_end() {
-    let (state, _events) = harness(vec![("stub".to_string(), failing_runner())]);
+    let (state, turn) = live_turn().await;
     let session_id = "stub:failed";
     let transcript = Arc::new(Transcript::held(Vec::new()));
     let mut session = ScriptedSession::new(vec![
@@ -122,7 +121,7 @@ async fn a_failed_turn_records_an_error_before_its_end() {
         &[v2::ContentBlock::from("hi")],
         &mut no_steers(),
         &mut OwnTurns::default(),
-        &Answering::default(),
+        &turn,
         state.shutdown.admitting(),
     )
     .await

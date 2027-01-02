@@ -1,12 +1,12 @@
 //! The worktree a session asked for with `session/new`'s `worktree: {}`.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use serde::{Deserialize, Serialize};
 use uniji_protocol::session::{Checkout, WorktreeKind};
+
+use crate::path_turns::PathTurns;
 
 /// A linked worktree the daemon made for one session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,14 +62,11 @@ impl ManagedWorktree {
     pub(crate) fn checkout(&self) -> Checkout {
         Checkout {
             is_git: true,
-            repo: None,
             branch: Some(self.branch.clone()),
-            dirty: None,
             worktree: Some(WorktreeKind::Managed),
             main_checkout: Some(self.main_checkout.to_string_lossy().into_owned()),
-            base: None,
-            upstream: None,
             kept: self.kept.as_ref().map(|kept| kept.why.clone()),
+            ..Checkout::default()
         }
     }
 }
@@ -126,18 +123,24 @@ impl SourceWorktree {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum CreateError {
+    #[error("{} is not in a git repository, so it has no worktree to make", .0.display())]
     NotARepository(PathBuf),
+    #[error("the repository holding {} has no commit to cut a worktree from", .0.display())]
     NoCommits(PathBuf),
+    #[error("git could not make the worktree: {0}")]
     Git(String),
     /// git made the tree and then failed, as it does when the repository's `post-checkout`
     /// hook fails. The tree was removed.
+    #[error("git made the worktree and then failed, as when a post-checkout hook fails: {0}")]
     MadeThenFailed(String),
     /// What an earlier removal left could not be deleted, so the session must not run
     /// in it: a later retry would delete what it writes there.
+    #[error("an earlier removal left the worktree half deleted, and it could not be finished: {0}")]
     RemovalUnfinished(String),
     /// A `PostWorktreeCreate` hook refused the tree. The text says where its removal failed.
+    #[error("the worktree was refused: {0}")]
     Refused(String),
 }
 
@@ -148,33 +151,6 @@ impl CreateError {
             self,
             Self::MadeThenFailed(_) | Self::RemovalUnfinished(_) | Self::Refused(_)
         )
-    }
-}
-
-impl std::fmt::Display for CreateError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotARepository(cwd) => write!(
-                f,
-                "{} is not in a git repository, so it has no worktree to make",
-                cwd.display()
-            ),
-            Self::NoCommits(cwd) => write!(
-                f,
-                "the repository holding {} has no commit to cut a worktree from",
-                cwd.display()
-            ),
-            Self::Git(message) => write!(f, "git could not make the worktree: {message}"),
-            Self::MadeThenFailed(message) => write!(
-                f,
-                "git made the worktree and then failed, as when a post-checkout hook fails: {message}"
-            ),
-            Self::RemovalUnfinished(why) => write!(
-                f,
-                "an earlier removal left the worktree half deleted, and it could not be finished: {why}"
-            ),
-            Self::Refused(why) => write!(f, "the worktree was refused: {why}"),
-        }
     }
 }
 
@@ -206,9 +182,8 @@ pub(crate) async fn create(
     let main_checkout = main_checkout(cwd)
         .await
         .ok_or_else(|| CreateError::NotARepository(cwd.to_path_buf()))?;
-    let cut_from = git_lines(cwd, &["rev-parse", "--verify", "-q", "HEAD"])
+    let cut_from = git_line(cwd, &["rev-parse", "--verify", "-q", "HEAD"])
         .await
-        .and_then(|lines| lines.into_iter().next())
         .ok_or_else(|| CreateError::NoCommits(cwd.to_path_buf()))?;
     let branch = uniji_server::worktree::new_branch();
     let hex = uniji_server::worktree::branch_suffix(&branch);
@@ -448,6 +423,17 @@ pub(crate) async fn git_lines(cwd: &Path, args: &[&str]) -> Option<Vec<String>> 
     )
 }
 
+/// The first line `git` prints, `None` as [`git_lines`] is.
+pub(crate) async fn git_line(cwd: &Path, args: &[&str]) -> Option<String> {
+    git_lines(cwd, args).await?.into_iter().next()
+}
+
+/// The commit `rev` names in `checkout`, or `None` when it names none.
+pub(crate) async fn commit_at(checkout: &Path, rev: &str) -> Option<String> {
+    let commit = format!("{rev}^{{commit}}");
+    git_line(checkout, &["rev-parse", "--verify", "--quiet", &commit]).await
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Restored {
     AlreadyThere,
@@ -484,22 +470,7 @@ struct Rebuilt {
 
 /// The rebuilds under way, by tree. A second session of the tree waits here for the first to
 /// be done, and one of another tree does not.
-static REBUILDING: Mutex<Option<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> = Mutex::new(None);
-
-async fn one_rebuild_of(path: &Path) -> tokio::sync::OwnedMutexGuard<()> {
-    let turn = {
-        let mut held = REBUILDING.lock().unwrap_or_else(PoisonError::into_inner);
-        let held = held.get_or_insert_default();
-        held.retain(|_, turn| turn.strong_count() > 0);
-        let standing = held.get(path).and_then(Weak::upgrade);
-        standing.unwrap_or_else(|| {
-            let turn = Arc::default();
-            held.insert(path.to_path_buf(), Arc::downgrade(&turn));
-            turn
-        })
-    };
-    turn.lock_owned().await
-}
+static REBUILDING: PathTurns = PathTurns::new();
 
 /// An agent refuses to load a session whose `cwd` does not exist, so a session
 /// whose worktree directory is gone gets it back, on the branch it last had checked
@@ -513,11 +484,11 @@ pub(crate) async fn recreate(
     scratch: &Path,
     preparing: Preparing<'_>,
 ) -> Result<Restored, CreateError> {
-    let _one_rebuild = one_rebuild_of(&worktree.path).await;
+    let _one_rebuild = REBUILDING.take(&worktree.path).await;
     recreate_alone(worktree, session_id, scratch, preparing).await
 }
 
-/// [`recreate`], for a caller holding [`one_rebuild_of`].
+/// [`recreate`], for a caller holding its turn of [`REBUILDING`].
 async fn recreate_alone(
     worktree: &ManagedWorktree,
     session_id: &str,
@@ -582,14 +553,9 @@ async fn rebuild(
         commit.clone()
     } else {
         let cut_from = surviving.map_or("HEAD".to_owned(), |name| format!("refs/heads/{name}"));
-        let rev = format!("{cut_from}^{{commit}}");
-        git_lines(
-            &worktree.main_checkout,
-            &["rev-parse", "--verify", "-q", &rev],
-        )
-        .await
-        .and_then(|lines| lines.into_iter().next())
-        .ok_or_else(|| CreateError::NoCommits(worktree.main_checkout.clone()))?
+        commit_at(&worktree.main_checkout, &cut_from)
+            .await
+            .ok_or_else(|| CreateError::NoCommits(worktree.main_checkout.clone()))?
     };
     crate::worktree_removal::begin_rebuild(&worktree.main_checkout, session_id, &commit)
         .await
@@ -716,11 +682,10 @@ async fn surviving_branch(worktree: &ManagedWorktree) -> Option<&str> {
 
 /// The branch checked out in `path`, or `None` on a detached `HEAD` or no tree.
 pub(crate) async fn checked_out_branch(path: &Path) -> Option<String> {
-    git_lines(path, &["symbolic-ref", "-q", "HEAD"])
+    git_line(path, &["symbolic-ref", "-q", "HEAD"])
         .await?
-        .into_iter()
-        .next()
-        .and_then(|full| full.strip_prefix("refs/heads/").map(str::to_owned))
+        .strip_prefix("refs/heads/")
+        .map(str::to_owned)
 }
 
 /// Records the branch checked out in the managed tree `session_id` runs in, when it
@@ -852,7 +817,7 @@ pub(crate) async fn restore_shared(
     let Some((owner, worktree, agent)) = found else {
         return Ok(());
     };
-    let _one_rebuild = one_rebuild_of(&worktree.path).await;
+    let _one_rebuild = REBUILDING.take(&worktree.path).await;
     let stands = {
         let _no_removal = crate::worktree_removal::hold_off_removal().await;
         worktree.path.exists()
@@ -922,10 +887,7 @@ pub(crate) async fn name_lock(worktree: &ManagedWorktree, session_id: &str) {
     if lock_of(worktree).await != Some(Lock::Locked(PENDING_LOCK_REASON.to_owned())) {
         return;
     }
-    let Some(admin) = git_lines(&worktree.path, &["rev-parse", "--absolute-git-dir"])
-        .await
-        .and_then(|lines| lines.into_iter().next())
-    else {
+    let Some(admin) = git_line(&worktree.path, &["rev-parse", "--absolute-git-dir"]).await else {
         return;
     };
     let locked = Path::new(&admin).join("locked");
@@ -1055,9 +1017,7 @@ pub(crate) async fn remove(worktree: &ManagedWorktree) {
 ///
 /// When `path` is not a linked worktree on a branch, or a removal step fails.
 pub async fn remove_unused(path: &Path) -> Result<(), String> {
-    let branch = git_lines(path, &["symbolic-ref", "--short", "HEAD"])
-        .await
-        .and_then(|lines| lines.into_iter().next());
+    let branch = git_line(path, &["symbolic-ref", "--short", "HEAD"]).await;
     let main = main_checkout(path).await;
     let (Some(branch), Some(main_checkout)) = (branch, main) else {
         return Err(format!("{} is not a worktree on a branch", path.display()));
@@ -1099,7 +1059,7 @@ async fn try_remove(worktree: &ManagedWorktree) -> Result<(), String> {
 }
 
 /// Has git remove the tree and its registration, answering why it could not.
-async fn unregister(worktree: &ManagedWorktree) -> Option<String> {
+pub(crate) async fn unregister(worktree: &ManagedWorktree) -> Option<String> {
     let removed = uniji_server::repo::detached_git()
         .arg("-C")
         .arg(&worktree.main_checkout)

@@ -5,7 +5,7 @@
 mod journal;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -17,6 +17,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::{WebSocketStream, accept_async};
+use uniji_server::sync::locked;
 
 use crate::e2ee::{
     Bytes32, Direction, Framer, Hello, Ready, public_key, schedule, shared_secret, transcript,
@@ -190,7 +191,7 @@ impl FakeOrca {
     }
 
     fn script(&self) -> MutexGuard<'_, Script> {
-        lock(&self.script)
+        locked(&self.script)
     }
 
     /// The link `orca pair --json` would print for this host.
@@ -591,6 +592,11 @@ impl FakeOrca {
         self.script().agents = Some((registrations(registered), installed));
     }
 
+    /// Fails each `agentSession.agents` and `preflight.installedAgents`.
+    pub fn fail_agents(&self) {
+        self.script().agents = Some((Value::Null, Value::Null));
+    }
+
     /// What `agentSession.agents` says `agent` can do, shaped as its `capabilities` is.
     pub fn agent_capabilities(&self, agent: &str, capabilities: Value) {
         self.script()
@@ -798,11 +804,11 @@ async fn serve(stream: TcpStream, script: Arc<Mutex<Script>>) {
     let Ok(hello) = serde_json::from_str::<Hello>(&hello) else {
         return;
     };
-    while lock(&script).silent {
+    while locked(&script).silent {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     let desktop_nonce = [0x44; 32];
-    let served_key = lock(&script)
+    let served_key = locked(&script)
         .answers_with_key
         .unwrap_or_else(|| public_key(&HOST_SECRET));
     let ready = Ready::answering(&hello, &served_key, &desktop_nonce);
@@ -830,12 +836,12 @@ async fn serve(stream: TcpStream, script: Arc<Mutex<Script>>) {
     };
     let authentic = auth["deviceToken"] == DEVICE_TOKEN
         && auth["transcriptHashB64"] == keys.transcript_hash_b64()
-        && !lock(&script).revoked;
+        && !locked(&script).revoked;
     if !authentic {
         refuse(&mut socket, &mut sealer).await;
         return;
     }
-    let scripted = lock(&script).auth_reply.clone();
+    let scripted = locked(&script).auth_reply.clone();
     let authenticated = scripted.unwrap_or_else(|| {
         json!({
             "type": "e2ee_authenticated",
@@ -851,7 +857,7 @@ async fn serve(stream: TcpStream, script: Arc<Mutex<Script>>) {
         return;
     }
     let (out, mut outgoing) = mpsc::unbounded_channel();
-    lock(&script).connections.push(out.clone());
+    locked(&script).connections.push(out.clone());
     loop {
         let replies = tokio::select! {
             request = next_open(&mut socket, &mut opener) => match request {
@@ -903,7 +909,7 @@ async fn refuse(socket: &mut Socket, sealer: &mut Framer) {
 
 /// Notes `request`, and whether it is answered now.
 fn record(request: &Value, script: &Mutex<Script>, out: &mpsc::UnboundedSender<Outgoing>) -> bool {
-    let mut script = lock(script);
+    let mut script = locked(script);
     script.requests.push(request.clone());
     let method = request["method"].as_str().unwrap_or_default();
     if let Some(held) = script.held.get_mut(method) {
@@ -954,13 +960,13 @@ fn answers(
         Some("bots.list") => vec![bot_list(id, script)],
         Some("bots.avatar.read") => answer(avatar_read(params, script)),
         Some("runtime.clientEvents.subscribe") => {
-            lock(script).watchers.push((id.clone(), out.clone()));
+            locked(script).watchers.push((id.clone(), out.clone()));
             vec![json!({"id": id, "ok": true, "streaming": true, "result": {
                 "type": "ready", "subscriptionId": "runtime-client-events-1-1",
                 "snapshot": {}}})]
         }
         Some(method @ ("agentSession.agents" | "preflight.installedAgents")) => {
-            answer(agents_read(method, script))
+            vec![agents_read(id, method, script)]
         }
         Some(
             method @ ("worktree.ps" | "worktree.show" | "worktree.create" | "worktree.set"
@@ -970,9 +976,9 @@ fn answers(
             Err(message) => vec![json!({"id": id, "ok": false, "error": {
                     "code": "runtime_error", "message": message}})],
         },
-        Some("agentSession.delete") if lock(script).delete_error.is_some() => {
+        Some("agentSession.delete") if locked(script).delete_error.is_some() => {
             vec![json!({"id": id, "ok": false, "error": {
-                "code": lock(script).delete_error, "message": "the delete failed"}})]
+                "code": locked(script).delete_error, "message": "the delete failed"}})]
         }
         Some(
             method @ ("agentSession.rename"
@@ -1006,7 +1012,7 @@ fn answers(
                 "code": "runtime_error", "message": message}})],
         },
         Some("status.get") => {
-            let status = lock(script)
+            let status = locked(script)
                 .status
                 .clone()
                 .unwrap_or_else(|| recorded["status"].clone());
@@ -1019,7 +1025,7 @@ fn answers(
 
 fn bot_list(id: &Value, script: &Mutex<Script>) -> Value {
     let none = || json!({"bots": [], "botsEnabled": true});
-    match lock(script).bots.clone().unwrap_or_else(none) {
+    match locked(script).bots.clone().unwrap_or_else(none) {
         Value::Null => json!({"id": id, "ok": false, "error": {
             "code": "runtime_error", "message": "bots are unreadable"}}),
         listed => json!({"id": id, "ok": true, "result": listed,
@@ -1029,7 +1035,7 @@ fn bot_list(id: &Value, script: &Mutex<Script>) -> Value {
 
 fn history_read(params: &Value, script: &Mutex<Script>) -> Option<Value> {
     let session_id = params["sessionId"].as_str().unwrap_or_default();
-    let script = lock(script);
+    let script = locked(script);
     let journal = script.journals.get(session_id)?;
     let before = params["cursor"]["sequence"]
         .as_u64()
@@ -1071,7 +1077,7 @@ fn tab_frames(
     script: &Mutex<Script>,
     out: &mpsc::UnboundedSender<Outgoing>,
 ) -> Vec<Value> {
-    let mut script = lock(script);
+    let mut script = locked(script);
     let Some(snapshots) = script.tabs.clone() else {
         return unanswerable(id, Some(method));
     };
@@ -1097,7 +1103,7 @@ fn chat_verb(method: &str, params: &Value, script: &Mutex<Script>) -> Value {
 }
 
 fn delete_chat(params: &Value, script: &Mutex<Script>) -> Value {
-    let mut script = lock(script);
+    let mut script = locked(script);
     if let Some(reason) = &script.delete_refusal {
         return json!({"outcome": "refused", "reason": reason});
     }
@@ -1110,7 +1116,7 @@ fn delete_chat(params: &Value, script: &Mutex<Script>) -> Value {
 
 /// Drops the chat's tabs and tells the tab streams, as closing a chat does.
 fn close_tabs(session_id: &str, script: &Mutex<Script>) {
-    let mut script = lock(script);
+    let mut script = locked(script);
     let Some(Value::Array(snapshots)) = &mut script.tabs else {
         return;
     };
@@ -1135,7 +1141,7 @@ fn close_tabs(session_id: &str, script: &Mutex<Script>) {
 /// `agentActivity.marks` and `agentActivity.mark`, the second telling the client events streams
 /// as the host's registry does.
 fn activity_marks(method: &str, params: &Value, script: &Mutex<Script>) -> Option<Value> {
-    let mut script = lock(script);
+    let mut script = locked(script);
     let acknowledged = script.marks.as_mut()?;
     if method == "agentActivity.marks" {
         return Some(json!({"epoch": "marks-1", "revision": 1, "reset": true,
@@ -1151,7 +1157,7 @@ fn activity_marks(method: &str, params: &Value, script: &Mutex<Script>) -> Optio
 }
 
 fn upload(method: &str, params: &Value, script: &Mutex<Script>) -> Value {
-    let mut script = lock(script);
+    let mut script = locked(script);
     let id = params["uploadId"].as_str().unwrap_or_default().to_string();
     match method {
         "agentSessionAttachment.uploadStart" => {
@@ -1191,7 +1197,7 @@ fn file_read(method: &str, params: &Value, script: &Mutex<Script>) -> Result<Val
     ) {
         return host_read(method, params, script);
     }
-    let script = lock(script);
+    let script = locked(script);
     let path = params["path"].as_str().unwrap_or_default();
     let stored = method != "files.readChatImage";
     let bytes = script
@@ -1220,7 +1226,7 @@ fn file_read(method: &str, params: &Value, script: &Mutex<Script>) -> Result<Val
 
 /// The server browser and the workspace reads, refusing as the message of a `runtime_error`.
 fn host_read(method: &str, params: &Value, script: &Mutex<Script>) -> Result<Value, String> {
-    let script = lock(script);
+    let script = locked(script);
     if method == "files.browseServerDir" {
         let path = params["path"].as_str().unwrap_or_default();
         let home = || json!({"resolvedPath": "/Users/demo", "entries": [], "pathFlavor": "posix"});
@@ -1275,22 +1281,26 @@ fn chunk(bytes: &[u8], params: &Value) -> Value {
 
 fn avatar_read(params: &Value, script: &Mutex<Script>) -> Value {
     let bot = params["botId"].as_str().unwrap_or_default();
-    let png = lock(script)
+    let png = locked(script)
         .avatars
         .get(bot)
         .map(|png| STANDARD.encode(png));
     json!({"png": png, "avatar": null})
 }
 
-fn agents_read(method: &str, script: &Mutex<Script>) -> Value {
-    let script = lock(script);
+fn agents_read(id: &Value, method: &str, script: &Mutex<Script>) -> Value {
+    let script = locked(script);
     let (mut registered, installed) = script.agents.clone().unwrap_or_else(|| {
         (
             registrations(&["claude", "codex"]),
             json!({"agents": ["claude", "codex"], "settings": {}}),
         )
     });
-    if method == "agentSession.agents" {
+    if registered.is_null() {
+        return json!({"id": id, "ok": false, "error": {
+            "code": "runtime_error", "message": "the agents could not be read"}});
+    }
+    let result = if method == "agentSession.agents" {
         for row in registered["agents"].as_array_mut().into_iter().flatten() {
             let agent = row["agent"].as_str().unwrap_or_default();
             if let Some(capabilities) = script.agent_capabilities.get(agent) {
@@ -1300,7 +1310,8 @@ fn agents_read(method: &str, script: &Mutex<Script>) -> Value {
         registered
     } else {
         installed
-    }
+    };
+    json!({"id": id, "ok": true, "result": result})
 }
 
 fn list_frames(
@@ -1309,7 +1320,7 @@ fn list_frames(
     out: &mpsc::UnboundedSender<Outgoing>,
 ) -> Vec<Value> {
     let recorded = recording();
-    let mut script = lock(script);
+    let mut script = locked(script);
     if script.no_chat_host {
         return vec![json!({"id": id, "ok": false, "error": {
             "code": "runtime_error",
@@ -1338,7 +1349,7 @@ fn list_frames(
 }
 
 fn item_read(params: &Value, script: &Mutex<Script>) -> Value {
-    let item = lock(script)
+    let item = locked(script)
         .whole_items
         .iter()
         .rev()
@@ -1348,7 +1359,7 @@ fn item_read(params: &Value, script: &Mutex<Script>) -> Value {
 }
 
 fn workspaces_listed(script: &Mutex<Script>) -> Value {
-    let worktrees = lock(script).worktrees.clone();
+    let worktrees = locked(script).worktrees.clone();
     json!({"worktrees": worktrees, "totalCount": worktrees.len(), "truncated": false})
 }
 
@@ -1356,14 +1367,14 @@ fn workspace_verb(method: &str, params: &Value, script: &Mutex<Script>) -> Resul
     Ok(match method {
         "worktree.create" => worktree_made(params, script)?,
         "worktree.show" | "worktree.set" => worktree_shown(params, script),
-        "repo.list" => json!({"repos": lock(script).repos.clone()}),
+        "repo.list" => json!({"repos": locked(script).repos.clone()}),
         _ => workspaces_listed(script),
     })
 }
 
 /// `worktree.show`'s record of a listed workspace, whose `head` a test may give its row.
 fn worktree_shown(params: &Value, script: &Mutex<Script>) -> Value {
-    let script = lock(script);
+    let script = locked(script);
     let row = script.worktrees.iter().find(|row| {
         params["worktree"] == format!("id:{}", row["worktreeId"].as_str().unwrap_or_default())
     });
@@ -1373,7 +1384,7 @@ fn worktree_shown(params: &Value, script: &Mutex<Script>) -> Value {
 
 /// Makes a worktree under `/worktrees`, listed by `worktree.ps` from then on.
 fn worktree_made(params: &Value, script: &Mutex<Script>) -> Result<Value, String> {
-    let mut script = lock(script);
+    let mut script = locked(script);
     if let Some(refusal) = &script.worktree_refusal {
         return Err(refusal.clone());
     }
@@ -1406,7 +1417,7 @@ enum Listing {
 
 fn option_answer(id: &Value, method: &str, params: &Value, script: &Mutex<Script>) -> Vec<Value> {
     if method == "agentSession.modelCatalog" && params["waitForListing"] == true {
-        match &lock(script).unlisted {
+        match &locked(script).unlisted {
             Some(Listing::Stalled) => return Vec::new(),
             Some(Listing::Settles(listed)) => {
                 return vec![json!({"id": id, "ok": true, "result": listed})];
@@ -1422,7 +1433,7 @@ fn option_answer(id: &Value, method: &str, params: &Value, script: &Mutex<Script
 }
 
 fn option_read(method: &str, params: &Value, script: &Mutex<Script>) -> Option<Value> {
-    let script = lock(script);
+    let script = locked(script);
     if method == "agentSession.modelCatalog" {
         return Some(
             script
@@ -1439,7 +1450,7 @@ fn option_read(method: &str, params: &Value, script: &Mutex<Script>) -> Option<V
 
 fn command_read(params: &Value, script: &Mutex<Script>) -> Value {
     let session_id = params["sessionId"].as_str().unwrap_or_default();
-    let held = lock(script).commands.get(session_id).cloned();
+    let held = locked(script).commands.get(session_id).cloned();
     held.unwrap_or_else(|| json!({}))
 }
 
@@ -1465,7 +1476,7 @@ fn subscribe(
     out: &mpsc::UnboundedSender<Outgoing>,
 ) -> Vec<Value> {
     let session_id = params["sessionId"].as_str().unwrap_or_default();
-    let mut script = lock(script);
+    let mut script = locked(script);
     let size = script.page_size;
     let Some(journal) = script.journals.get(session_id) else {
         return vec![json!({"type": "end"})];
@@ -1791,7 +1802,7 @@ fn write(method: &str, params: &Value, script: &Mutex<Script>) -> Value {
         .as_str()
         .unwrap_or_default()
         .to_string();
-    let mut script = lock(script);
+    let mut script = locked(script);
     if method == "agentSession.send"
         && let Some(message) = &script.send_refusal
     {
@@ -1920,8 +1931,4 @@ async fn next_open(socket: &mut Socket, opener: &mut Framer) -> Option<Value> {
             Ok(_) => {}
         }
     }
-}
-
-fn lock(script: &Mutex<Script>) -> MutexGuard<'_, Script> {
-    script.lock().unwrap_or_else(PoisonError::into_inner)
 }

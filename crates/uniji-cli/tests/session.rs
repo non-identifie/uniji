@@ -1,41 +1,14 @@
 //! `uniji session list` end to end: the running daemon's sessions, and no daemon started.
 
-use crate::common;
+use crate::common::{self, listed, stub};
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-
-use uniji_cli::print::Target;
 use uniji_cli::session;
-use uniji_cli::start::{self, StartRequest};
-use uniji_daemon::proxy::TraceLog;
-use uniji_daemon::testing::stub_runner;
 
 #[tokio::test]
 async fn it_lists_the_running_daemons_sessions() {
-    let daemon = common::start_daemon(stub_runner(
-        "stub-session",
-        None,
-        TraceLog::new(),
-        Arc::new(AtomicUsize::new(0)),
-    ))
-    .await;
+    let daemon = common::start_daemon(stub("stub-session", None)).await;
     let dir = tempfile::tempdir().expect("temp dir");
-    let session_id = start::run(
-        &daemon.instance,
-        &daemon.wanted,
-        StartRequest {
-            prompt: "hello".to_string(),
-            target: Target::New {
-                agent: None,
-                cwd: dir.path().to_path_buf(),
-                unattended: false,
-            },
-        },
-        &mut Vec::new(),
-    )
-    .await
-    .expect("a session starts");
+    let session_id = started(&daemon, None, dir.path(), Some("hello")).await;
 
     let mut out = Vec::new();
     session::list(
@@ -43,6 +16,7 @@ async fn it_lists_the_running_daemons_sessions() {
         &session::Filters::default(),
         false,
         &mut out,
+        &mut Vec::new(),
     )
     .await
     .expect("the daemon answers");
@@ -71,6 +45,7 @@ async fn with_no_daemon_it_fails_and_starts_none() {
         &session::Filters::default(),
         false,
         &mut Vec::new(),
+        &mut Vec::new(),
     )
     .await
     .expect_err("nothing is running");
@@ -87,29 +62,9 @@ async fn with_no_daemon_it_fails_and_starts_none() {
 
 #[tokio::test]
 async fn as_json_it_prints_the_wire_rows_under_sessions() {
-    let daemon = common::start_daemon(stub_runner(
-        "stub-session",
-        None,
-        TraceLog::new(),
-        Arc::new(AtomicUsize::new(0)),
-    ))
-    .await;
+    let daemon = common::start_daemon(stub("stub-session", None)).await;
     let dir = tempfile::tempdir().expect("temp dir");
-    let session_id = start::run(
-        &daemon.instance,
-        &daemon.wanted,
-        StartRequest {
-            prompt: "hello".to_string(),
-            target: Target::New {
-                agent: None,
-                cwd: dir.path().to_path_buf(),
-                unattended: false,
-            },
-        },
-        &mut Vec::new(),
-    )
-    .await
-    .expect("a session starts");
+    let session_id = started(&daemon, None, dir.path(), Some("hello")).await;
 
     let mut out = Vec::new();
     session::list(
@@ -117,6 +72,7 @@ async fn as_json_it_prints_the_wire_rows_under_sessions() {
         &session::Filters::default(),
         true,
         &mut out,
+        &mut Vec::new(),
     )
     .await
     .expect("the daemon answers");
@@ -130,17 +86,6 @@ async fn as_json_it_prints_the_wire_rows_under_sessions() {
         Some(1),
         "{printed}"
     );
-}
-
-async fn ids(daemon: &common::TestDaemon, filters: &session::Filters) -> Vec<String> {
-    let mut out = Vec::new();
-    session::list(&daemon.instance.socket(), filters, true, &mut out)
-        .await
-        .expect("listed");
-    let printed: serde_json::Value = serde_json::from_slice(&out).expect("json");
-    let rows: Vec<uniji_protocol::session::SessionInfo> =
-        serde_json::from_value(printed["sessions"].clone()).expect("rows");
-    rows.into_iter().map(|row| row.id).collect()
 }
 
 async fn started(
@@ -168,23 +113,11 @@ async fn started(
     String::from_utf8(out).expect("utf-8").trim().to_string()
 }
 
-fn stub(gate: Option<uniji_daemon::testing::Gate>) -> uniji_daemon::adapter::AdapterRunner {
-    stub_runner("stub", gate, TraceLog::new(), Arc::new(AtomicUsize::new(0)))
-}
-
 #[tokio::test]
 async fn a_list_filtered_by_agent_keeps_that_agents_sessions() {
     let daemon = common::start_daemon_with(vec![
-        ("default".to_string(), stub(None)),
-        (
-            "other".to_string(),
-            stub_runner(
-                "other",
-                None,
-                TraceLog::new(),
-                Arc::new(AtomicUsize::new(0)),
-            ),
-        ),
+        ("default".to_string(), stub("stub", None)),
+        ("other".to_string(), stub("other", None)),
     ])
     .await;
     let dir = tempfile::tempdir().expect("temp dir");
@@ -195,12 +128,12 @@ async fn a_list_filtered_by_agent_keeps_that_agents_sessions() {
         agent: Some("other".to_string()),
         ..session::Filters::default()
     };
-    assert_eq!(ids(&daemon, &filters).await, vec![other]);
+    assert_eq!(listed(&daemon, &filters).await, vec![other]);
 }
 
 #[tokio::test]
 async fn a_list_filtered_by_directory_keeps_the_sessions_there() {
-    let daemon = common::start_daemon(stub(None)).await;
+    let daemon = common::start_daemon(stub("stub", None)).await;
     let here = tempfile::tempdir().expect("temp dir");
     let there = tempfile::tempdir().expect("temp dir");
     let kept = started(&daemon, None, here.path(), None).await;
@@ -210,12 +143,13 @@ async fn a_list_filtered_by_directory_keeps_the_sessions_there() {
         cwd: Some(here.path().to_path_buf()),
         ..session::Filters::default()
     };
-    assert_eq!(ids(&daemon, &filters).await, vec![kept]);
+    assert_eq!(listed(&daemon, &filters).await, vec![kept]);
 }
 
 #[tokio::test]
 async fn a_list_filtered_by_state_keeps_the_sessions_in_it() {
-    let daemon = common::start_daemon(stub(Some(uniji_daemon::testing::Gate::closed()))).await;
+    let daemon =
+        common::start_daemon(stub("stub", Some(uniji_daemon::testing::Gate::closed()))).await;
     let dir = tempfile::tempdir().expect("temp dir");
     let busy = started(&daemon, None, dir.path(), Some("take a while")).await;
     let idle = started(&daemon, None, dir.path(), None).await;
@@ -224,13 +158,13 @@ async fn a_list_filtered_by_state_keeps_the_sessions_in_it() {
         state: Some(state.to_string()),
         ..session::Filters::default()
     };
-    assert_eq!(ids(&daemon, &state("running")).await, vec![busy]);
-    assert_eq!(ids(&daemon, &state("idle")).await, vec![idle]);
+    assert_eq!(listed(&daemon, &state("running")).await, vec![busy]);
+    assert_eq!(listed(&daemon, &state("idle")).await, vec![idle]);
 }
 
 #[tokio::test]
 async fn a_bounded_archived_list_keeps_the_latest_and_says_how_many_it_left_out() {
-    let daemon = common::start_daemon(stub(None)).await;
+    let daemon = common::start_daemon(stub("stub", None)).await;
     let dir = tempfile::tempdir().expect("temp dir");
     let live = started(&daemon, None, dir.path(), None).await;
     let older = started(&daemon, None, dir.path(), None).await;
@@ -255,7 +189,7 @@ async fn a_bounded_archived_list_keeps_the_latest_and_says_how_many_it_left_out(
                 limit: Some(limit),
                 ..session::Filters::default()
             };
-            session::list(&socket, &filters, true, &mut out)
+            session::list(&socket, &filters, true, &mut out, &mut Vec::new())
                 .await
                 .expect("listed");
             serde_json::from_slice::<serde_json::Value>(&out).expect("json")
@@ -282,7 +216,7 @@ async fn a_bounded_archived_list_keeps_the_latest_and_says_how_many_it_left_out(
 
 #[tokio::test]
 async fn a_list_leaves_archived_sessions_out_unless_asked() {
-    let daemon = common::start_daemon(stub(None)).await;
+    let daemon = common::start_daemon(stub("stub", None)).await;
     let dir = tempfile::tempdir().expect("temp dir");
     let kept = started(&daemon, None, dir.path(), None).await;
     let archived = started(&daemon, None, dir.path(), None).await;
@@ -296,10 +230,10 @@ async fn a_list_leaves_archived_sessions_out_unless_asked() {
     .expect("archived");
 
     assert_eq!(
-        ids(&daemon, &session::Filters::default()).await,
+        listed(&daemon, &session::Filters::default()).await,
         vec![kept.clone()]
     );
-    let mut all = ids(
+    let mut all = listed(
         &daemon,
         &session::Filters {
             archived: true,

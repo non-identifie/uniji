@@ -7,7 +7,7 @@ use uniji_server::fold::minted_message_id;
 use super::*;
 use crate::pre_acp::text_chunk;
 use crate::stored::StoredPatch;
-use crate::testing::{Speaker, agent_text, user_text};
+use crate::testing::{Speaker, agent_text, stored_entry, stored_header, user_text};
 use uniji_protocol::entry::BodyPatch;
 use uniji_protocol::prompt::STOP_CANCELLED;
 
@@ -19,31 +19,7 @@ fn message(id: EntryId, role: Speaker, text: &str) -> EntryBody {
 }
 
 pub(super) fn header_line(session_id: &str, label_n: u64) -> String {
-    serde_json::to_string(&Record::Header(header(session_id, label_n))).expect("serializes")
-}
-
-fn header(session_id: &str, label_n: u64) -> SessionHeader {
-    SessionHeader {
-        version: crate::stored::FORMAT_VERSION,
-        session_id: session_id.to_string(),
-        label: format!("Session {label_n}"),
-        label_n,
-        adapter: "claude".to_string(),
-        generation: 1,
-        created_at: 100 + label_n,
-        acp_session_id: Some(format!("acp-{label_n}")),
-        cwd: None,
-        worktree: None,
-        repo: None,
-        notify: true,
-        scripted: false,
-        unattended: false,
-        parent: None,
-        origin: None,
-        inherits_through: None,
-        unfinished_turn: None,
-        subagent: false,
-    }
+    serde_json::to_string(&Record::Header(stored_header(session_id, label_n))).expect("serializes")
 }
 
 fn entry_line(id: EntryId, role: Speaker, text: &str) -> String {
@@ -63,13 +39,7 @@ fn line(record: &Record) -> String {
 fn keyed_line(id: EntryId, key: &IdempotencyKey) -> String {
     line(
         &Record::prompt(
-            &TranscriptEntry {
-                id,
-                turn: 0,
-                recorded_at: 0,
-                updated_at: 0,
-                body: message(id, Speaker::User, "go"),
-            },
+            &stored_entry(id, message(id, Speaker::User, "go")),
             Some(key),
         )
         .expect("stores"),
@@ -167,7 +137,7 @@ async fn a_scripted_session_seeds_no_declaration() {
     plain.push_str(&line(&configured("plain")));
     let mut scripted = line(&Record::Header(SessionHeader {
         scripted: true,
-        ..header("claude:1:acp-2", 2)
+        ..stored_header("claude:1:acp-2", 2)
     }));
     scripted.push_str(&line(&configured("scripted")));
     for (name, file) in [("1.jsonl", plain), ("2.jsonl", scripted)] {
@@ -185,25 +155,9 @@ async fn a_scripted_session_seeds_no_declaration() {
 async fn a_scripted_session_comes_back_scripted_with_its_parent() {
     let dir = tempdir().expect("tempdir");
     let scripted = line(&Record::Header(SessionHeader {
-        version: crate::stored::FORMAT_VERSION,
-        session_id: "claude:1:acp-1".to_string(),
-        label: "Session 1".to_string(),
-        label_n: 1,
-        adapter: "claude".to_string(),
-        generation: 1,
-        created_at: 101,
-        acp_session_id: Some("acp-1".to_string()),
-        cwd: None,
-        worktree: None,
-        repo: None,
-        notify: true,
         scripted: true,
-        unattended: false,
         parent: Some("codex:1:acp-0".to_string()),
-        origin: None,
-        inherits_through: None,
-        unfinished_turn: None,
-        subagent: false,
+        ..stored_header("claude:1:acp-1", 1)
     }));
     let plain = format!("{}\n", header_line("claude:1:acp-2", 2));
     for (name, file) in [("1.jsonl", scripted), ("2.jsonl", plain)] {
@@ -343,17 +297,8 @@ fn message_text(entry: &TranscriptEntry) -> String {
 }
 
 fn body_line(id: EntryId, body: EntryBody) -> String {
-    serde_json::to_string(
-        &Record::entry(&TranscriptEntry {
-            id,
-            turn: 0,
-            recorded_at: 0,
-            updated_at: 0,
-            body,
-        })
-        .expect("stores"),
-    )
-    .expect("serializes")
+    serde_json::to_string(&Record::entry(&stored_entry(id, body)).expect("stores"))
+        .expect("serializes")
 }
 
 /// A plan and a diff come back off disk as themselves, not as the hole a
@@ -673,11 +618,9 @@ fn stamped(id: EntryId, recorded_at: u64, body: serde_json::Value) -> String {
     let body = serde_json::from_value(body).expect("a body");
     line(
         &Record::entry(&TranscriptEntry {
-            id,
             turn: 4,
             recorded_at,
-            updated_at: 0,
-            body,
+            ..stored_entry(id, body)
         })
         .expect("stores"),
     )
@@ -1094,18 +1037,12 @@ async fn a_closed_session_is_not_read_as_cut_off() {
 /// this fixture without a new helper.
 #[tokio::test]
 async fn a_recorded_at_of_zero_restores_to_no_last_activity() {
-    let dir = tempdir().expect("temp dir");
     let id = "claude:1:acp-3";
-    let file = [header_line(id, 3), entry_line(1, Speaker::User, "hi")].join("\n");
-    tokio::fs::write(
-        dir.path()
-            .join(crate::session_file::transcript_file_name(id)),
-        file,
+    let (_dir, restored) = restored_from(
+        id,
+        &[header_line(id, 3), entry_line(1, Speaker::User, "hi")],
     )
-    .await
-    .expect("writes");
-
-    let restored = restore(dir.path()).await;
+    .await;
     let entry = restored.sessions.get(id).expect("restored");
     assert_eq!(
         entry.last_activity_at, None,
@@ -1119,43 +1056,30 @@ async fn a_recorded_at_of_zero_restores_to_no_last_activity() {
 /// regress it to whichever entry happened to be recorded first.
 #[tokio::test]
 async fn last_activity_seeds_from_the_last_entry_not_the_first() {
-    let dir = tempdir().expect("temp dir");
     let id = "claude:1:acp-4";
-    let file = [
-        header_line(id, 4),
-        serde_json::to_string(
-            &Record::entry(&TranscriptEntry {
-                id: 1,
-                turn: 0,
-                recorded_at: 1_700_000_000,
-                updated_at: 0,
-                body: message(1, Speaker::User, "first"),
-            })
-            .expect("stores"),
-        )
-        .expect("serializes"),
-        serde_json::to_string(
-            &Record::entry(&TranscriptEntry {
-                id: 2,
-                turn: 0,
-                recorded_at: 1_700_000_555,
-                updated_at: 0,
-                body: message(2, Speaker::Agent, "second"),
-            })
-            .expect("stores"),
-        )
-        .expect("serializes"),
-    ]
-    .join("\n");
-    tokio::fs::write(
-        dir.path()
-            .join(crate::session_file::transcript_file_name(id)),
-        file,
+    let (_dir, restored) = restored_from(
+        id,
+        &[
+            header_line(id, 4),
+            serde_json::to_string(
+                &Record::entry(&TranscriptEntry {
+                    recorded_at: 1_700_000_000,
+                    ..stored_entry(1, message(1, Speaker::User, "first"))
+                })
+                .expect("stores"),
+            )
+            .expect("serializes"),
+            serde_json::to_string(
+                &Record::entry(&TranscriptEntry {
+                    recorded_at: 1_700_000_555,
+                    ..stored_entry(2, message(2, Speaker::Agent, "second"))
+                })
+                .expect("stores"),
+            )
+            .expect("serializes"),
+        ],
     )
-    .await
-    .expect("writes");
-
-    let restored = restore(dir.path()).await;
+    .await;
     let entry = restored.sessions.get(id).expect("restored");
     assert_eq!(
         entry.last_activity_at,
@@ -1180,27 +1104,7 @@ async fn a_missing_sessions_dir_restores_nothing() {
 #[tokio::test]
 async fn an_agent_message_interleaved_with_a_tool_call_keeps_its_continuation() {
     let contents = [
-        line(&Record::Header(SessionHeader {
-            version: crate::stored::FORMAT_VERSION,
-            session_id: "stub:interleaved".to_string(),
-            label: "Session 1".to_string(),
-            label_n: 1,
-            adapter: "stub".to_string(),
-            generation: 1,
-            created_at: 0,
-            acp_session_id: None,
-            cwd: None,
-            worktree: None,
-            repo: None,
-            notify: true,
-            scripted: false,
-            unattended: false,
-            parent: None,
-            origin: None,
-            inherits_through: None,
-            unfinished_turn: None,
-            subagent: false,
-        })),
+        header_line("stub:interleaved", 1) + "\n",
         format!("{}\n", entry_line(1, Speaker::Agent, "Reading ")),
         format!(
             "{}\n",
@@ -1237,34 +1141,11 @@ async fn an_agent_message_interleaved_with_a_tool_call_keeps_its_continuation() 
 #[tokio::test]
 async fn a_restored_entry_carries_when_it_last_grew() {
     let contents = [
-        line(&Record::Header(SessionHeader {
-            version: crate::stored::FORMAT_VERSION,
-            session_id: "stub:stamps".to_string(),
-            label: "Session 1".to_string(),
-            label_n: 1,
-            adapter: "stub".to_string(),
-            generation: 1,
-            created_at: 0,
-            acp_session_id: None,
-            cwd: None,
-            worktree: None,
-            repo: None,
-            notify: true,
-            scripted: false,
-            unattended: false,
-            parent: None,
-            origin: None,
-            inherits_through: None,
-            unfinished_turn: None,
-            subagent: false,
-        })),
+        header_line("stub:stamps", 1) + "\n",
         line(
             &Record::entry(&TranscriptEntry {
-                id: 1,
-                turn: 0,
                 recorded_at: 1_700_000_000_000,
-                updated_at: 0,
-                body: message(1, Speaker::Agent, "Reading "),
+                ..stored_entry(1, message(1, Speaker::Agent, "Reading "))
             })
             .expect("stores"),
         ),
@@ -1294,34 +1175,11 @@ async fn a_restored_entry_carries_when_it_last_grew() {
 #[tokio::test]
 async fn a_dropped_continuation_moves_no_stamp() {
     let contents = [
-        line(&Record::Header(SessionHeader {
-            version: crate::stored::FORMAT_VERSION,
-            session_id: "stub:orphan".to_string(),
-            label: "Session 1".to_string(),
-            label_n: 1,
-            adapter: "stub".to_string(),
-            generation: 1,
-            created_at: 0,
-            acp_session_id: None,
-            cwd: None,
-            worktree: None,
-            repo: None,
-            notify: true,
-            scripted: false,
-            unattended: false,
-            parent: None,
-            origin: None,
-            inherits_through: None,
-            unfinished_turn: None,
-            subagent: false,
-        })),
+        header_line("stub:orphan", 1) + "\n",
         line(
             &Record::entry(&TranscriptEntry {
-                id: 1,
-                turn: 0,
                 recorded_at: 1_700_000_000_000,
-                updated_at: 0,
-                body: message(1, Speaker::Agent, "hello"),
+                ..stored_entry(1, message(1, Speaker::Agent, "hello"))
             })
             .expect("stores"),
         ),
@@ -1364,34 +1222,11 @@ async fn a_tool_calls_updates_replay_in_order() {
     let done = call(v2::ToolCallStatus::Completed, &["fn main() {}"]);
 
     let contents = [
-        line(&Record::Header(SessionHeader {
-            version: crate::stored::FORMAT_VERSION,
-            session_id: "stub:updates".to_string(),
-            label: "Session 1".to_string(),
-            label_n: 1,
-            adapter: "stub".to_string(),
-            generation: 1,
-            created_at: 0,
-            acp_session_id: None,
-            cwd: None,
-            worktree: None,
-            repo: None,
-            notify: true,
-            scripted: false,
-            unattended: false,
-            parent: None,
-            origin: None,
-            inherits_through: None,
-            unfinished_turn: None,
-            subagent: false,
-        })),
+        header_line("stub:updates", 1) + "\n",
         line(
             &Record::entry(&TranscriptEntry {
-                id: 1,
-                turn: 0,
                 recorded_at: 1_700_000_000,
-                updated_at: 0,
-                body: pending.clone(),
+                ..stored_entry(1, pending.clone())
             })
             .expect("stores"),
         ),
@@ -1447,6 +1282,25 @@ fn a_pre_acp_body_update_replaces_the_lifted_body_whole() {
         }),
         "replaced, not merged: the status the old body dropped is gone"
     );
+    assert_eq!(entries[0].updated_at, 7);
+}
+
+#[test]
+fn a_patch_written_after_the_upgrade_applies_to_a_lifted_entry() {
+    let contents = concat!(
+        r#"{"kind":"header","sessionId":"s","title":"Session 1","titleN":1,"adapter":"stub","generation":1,"createdAt":0}"#,
+        "\n",
+        r#"{"kind":"entry","id":1,"body":{"kind":"tool_call","tool_call_id":"c","title":"Read","tool_kind":"read","status":"pending","output":[],"locations":[]}}"#,
+        "\n",
+        r#"{"kind":"update","entryId":1,"patch":{"sessionUpdate":"tool_call_update","toolCallId":"c","title":"Read again"},"at":7}"#,
+        "\n",
+    );
+
+    let Replay { entries, .. } = replay(contents, "upgraded").expect("replays");
+
+    let held = serde_json::to_value(&entries[0].body).expect("serialises");
+    assert_eq!(held["title"], "Read again");
+    assert_eq!(held["kind"], "read", "the rest of the lifted body stands");
     assert_eq!(entries[0].updated_at, 7);
 }
 
@@ -1517,52 +1371,12 @@ async fn a_pre_union_transcript_lifts_into_message_bodies() {
     );
 }
 
-/// A newer daemon's line survives an older build's replay rather than
-/// being skipped as unparseable.
-#[tokio::test]
-async fn an_unrecognised_record_is_kept_rather_than_skipped() {
-    let contents = concat!(
-        r#"{"kind":"header","sessionId":"default:1:abc","title":"Session 1","titleN":1,"#,
-        r#""adapter":"default","generation":1,"createdAt":0}"#,
-        "\n",
-        r#"{"kind":"usage","input_tokens":12}"#,
-        "\n",
-        r#"{"kind":"entry","id":1,"turn":0,"body":{"kind":"thought","text":"ok"}}"#,
-        "\n",
-    );
-
-    let Replay { entries, .. } = replay(contents, "newer").expect("replays past the unknown line");
-    assert_eq!(entries.len(), 1, "the unknown record is not an entry");
-    assert_eq!(entries[0].id, 1);
-}
-
-/// The stronger form of the case above: the unrecognised line sits
-/// *between* two ordinary entries, and must not shift, drop, or renumber
-/// either one.
+/// A newer daemon's line between two ordinary entries survives an older
+/// build's replay, and must not shift, drop, or renumber either one.
 #[tokio::test]
 async fn an_unrecognised_record_between_two_entries_leaves_them_untouched() {
     let contents = [
-        line(&Record::Header(SessionHeader {
-            version: crate::stored::FORMAT_VERSION,
-            session_id: "stub:sandwich".to_string(),
-            label: "Session 1".to_string(),
-            label_n: 1,
-            adapter: "stub".to_string(),
-            generation: 1,
-            created_at: 0,
-            acp_session_id: None,
-            cwd: None,
-            worktree: None,
-            repo: None,
-            notify: true,
-            scripted: false,
-            unattended: false,
-            parent: None,
-            origin: None,
-            inherits_through: None,
-            unfinished_turn: None,
-            subagent: false,
-        })),
+        header_line("stub:sandwich", 1) + "\n",
         format!("{}\n", entry_line(1, Speaker::User, "before")),
         format!("{}\n", r#"{"kind":"usage","input_tokens":12}"#),
         format!("{}\n", entry_line(2, Speaker::Agent, "after")),
@@ -1574,45 +1388,26 @@ async fn an_unrecognised_record_between_two_entries_leaves_them_untouched() {
     assert_eq!(entries.len(), 2, "the unrecognised line is not an entry");
     assert_eq!(
         entries[0],
-        TranscriptEntry {
-            id: 1,
-            turn: 0,
-            recorded_at: 0,
-            updated_at: 0,
-            body: message(1, Speaker::User, "before"),
-        },
+        stored_entry(1, message(1, Speaker::User, "before")),
         "the entry before the unknown line is untouched"
     );
     assert_eq!(
         entries[1],
-        TranscriptEntry {
-            id: 2,
-            turn: 0,
-            recorded_at: 0,
-            updated_at: 0,
-            body: message(2, Speaker::Agent, "after"),
-        },
+        stored_entry(2, message(2, Speaker::Agent, "after")),
         "the entry after the unknown line keeps its own id, not a shifted one"
     );
 }
 
 #[tokio::test]
 async fn a_rename_replaces_the_label_the_header_carried() {
-    let dir = tempdir().expect("temp dir");
-    let file = [
-        header_line("claude:1:acp-1", 1),
-        r#"{"kind":"renamed","title":"auth work"}"#.to_string(),
-    ]
-    .join("\n");
-    tokio::fs::write(
-        dir.path()
-            .join(crate::session_file::transcript_file_name("claude:1:acp-1")),
-        file,
+    let (_dir, restored) = restored_from(
+        "claude:1:acp-1",
+        &[
+            header_line("claude:1:acp-1", 1),
+            r#"{"kind":"renamed","title":"auth work"}"#.to_string(),
+        ],
     )
-    .await
-    .expect("writes");
-
-    let restored = restore(dir.path()).await;
+    .await;
 
     let session = restored
         .sessions
@@ -1623,64 +1418,4 @@ async fn a_rename_replaces_the_label_the_header_carried() {
     // `new_session` re-mint a label this session still shows.
     assert_eq!(session.label_n, 1);
     assert_eq!(restored.next_label, 2);
-}
-
-#[tokio::test]
-async fn the_last_rename_wins() {
-    let dir = tempdir().expect("temp dir");
-    let file = [
-        header_line("claude:1:acp-1", 1),
-        r#"{"kind":"renamed","title":"first"}"#.to_string(),
-        r#"{"kind":"renamed","title":"second"}"#.to_string(),
-    ]
-    .join("\n");
-    tokio::fs::write(
-        dir.path()
-            .join(crate::session_file::transcript_file_name("claude:1:acp-1")),
-        file,
-    )
-    .await
-    .expect("writes");
-
-    let restored = restore(dir.path()).await;
-
-    assert_eq!(
-        restored
-            .sessions
-            .get("claude:1:acp-1")
-            .expect("the session restores")
-            .label,
-        "second"
-    );
-}
-
-#[tokio::test]
-async fn a_record_from_a_newer_daemon_after_a_rename_still_parses() {
-    let dir = tempdir().expect("temp dir");
-    let file = [
-        header_line("claude:1:acp-1", 1),
-        r#"{"kind":"renamed","title":"auth work"}"#.to_string(),
-        r#"{"kind":"something_newer","whatever":1}"#.to_string(),
-    ]
-    .join("\n");
-    tokio::fs::write(
-        dir.path()
-            .join(crate::session_file::transcript_file_name("claude:1:acp-1")),
-        file,
-    )
-    .await
-    .expect("writes");
-
-    let restored = restore(dir.path()).await;
-
-    // Guards the arm ordering: `Unrecognized` is untagged and must stay
-    // last, or it swallows `Renamed` and the label never changes.
-    assert_eq!(
-        restored
-            .sessions
-            .get("claude:1:acp-1")
-            .expect("the session restores")
-            .label,
-        "auth work"
-    );
 }

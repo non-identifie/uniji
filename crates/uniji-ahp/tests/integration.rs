@@ -2,6 +2,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+mod archiving;
 mod asks;
 mod closing;
 mod common;
@@ -21,6 +22,7 @@ mod results;
 mod resume;
 mod rewind;
 mod sessions;
+mod side_chats;
 mod signin;
 mod subagents;
 mod terminals;

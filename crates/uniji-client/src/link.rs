@@ -22,6 +22,7 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio_util::task::AbortOnDropHandle;
 
 pub(crate) type Sending<'a> = Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
 pub(crate) type Receiving<'a> = Pin<Box<dyn Future<Output = Incoming> + Send + 'a>>;
@@ -285,7 +286,7 @@ impl Link for ChildLink {
                 lines: StreamSource(BufReader::new(self.stdout).lines()),
                 child: self.child,
                 last_error: self.last_error,
-                stderr: Some(self.stderr),
+                stderr: Some(AbortOnDropHandle::new(self.stderr)),
                 refusal_exit: self.refusal_exit,
             }),
         )
@@ -294,10 +295,10 @@ impl Link for ChildLink {
 
 #[derive(Debug)]
 struct ChildSource {
+    stderr: Option<AbortOnDropHandle<()>>,
     lines: StreamSource<ChildStdout>,
     child: Child,
     last_error: Arc<Mutex<Option<String>>>,
-    stderr: Option<JoinHandle<()>>,
     refusal_exit: Option<i32>,
 }
 
@@ -305,7 +306,8 @@ impl ChildSource {
     async fn closed(&mut self) -> Incoming {
         let status = self.child.wait().await;
         if let Some(stderr) = self.stderr.take() {
-            let _ = stderr.await;
+            // Detached, so a cancelled wait leaves the reader running.
+            let _ = stderr.detach().await;
         }
         let last_error = self
             .last_error
@@ -323,14 +325,6 @@ impl ChildSource {
             Err(error) => Some(error.to_string()),
         };
         Incoming::Closed { reason }
-    }
-}
-
-impl Drop for ChildSource {
-    fn drop(&mut self) {
-        if let Some(stderr) = &self.stderr {
-            stderr.abort();
-        }
     }
 }
 

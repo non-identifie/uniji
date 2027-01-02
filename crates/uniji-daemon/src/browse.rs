@@ -30,7 +30,6 @@
 //! containment at all, so "absent" and "outside" are not separable without
 //! reintroducing the lexical reasoning this module refuses.
 
-use std::fmt;
 use std::path::{Path, PathBuf};
 
 use uniji_config::Instance;
@@ -43,26 +42,14 @@ use uniji_protocol::directory::{DirectoryEntry, DirectoryListing};
 /// one whose picker is missing a directory for no visible reason. This is the
 /// same posture as the rest of the config surface — a file that asks for
 /// something specific and cannot get it stops, rather than degrading.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("browsable root {} cannot be used: {detail}", .root.display())]
 pub struct UnusableRoot {
     /// The configured path that could not be taken up.
     pub root: PathBuf,
     /// Why the path was refused.
     pub detail: String,
 }
-
-impl fmt::Display for UnusableRoot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "browsable root {} cannot be used: {}",
-            self.root.display(),
-            self.detail
-        )
-    }
-}
-
-impl std::error::Error for UnusableRoot {}
 
 /// Why a requested path did not list.
 ///
@@ -83,8 +70,10 @@ pub(crate) enum Refusal {
 /// someone swapped a symlink.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Roots {
-    roots: Vec<PathBuf>,
+    declared: Vec<PathBuf>,
     hidden: Option<Hidden>,
+    /// Never browsed or fetched from: an agent may only attach a file out of it.
+    temp: Option<PathBuf>,
 }
 
 /// Every instance's data directory, refused even under a root that contains it:
@@ -164,7 +153,18 @@ impl Roots {
     /// readable directory.
     pub fn resolve(configured: &[PathBuf], instance: &Instance) -> Result<Self, UnusableRoot> {
         let parent = uniji_config::instances_parent().ok();
-        Ok(Self::resolve_visible(configured)?.hiding(instance, parent.as_deref()))
+        Ok(Self::resolve_visible(configured)?
+            .hiding(instance, parent.as_deref())
+            .attaching_from(&std::env::temp_dir()))
+    }
+
+    /// A temporary folder that does not resolve is left out: it is the host's, not the
+    /// operator's, so it stops no start.
+    pub(crate) fn attaching_from(self, temp: &Path) -> Self {
+        Self {
+            temp: std::fs::canonicalize(temp).ok(),
+            ..self
+        }
     }
 
     fn hiding(self, instance: &Instance, instances_parent: Option<&Path>) -> Self {
@@ -200,15 +200,16 @@ impl Roots {
             }
         }
         Ok(Self {
-            roots,
+            declared: roots,
             hidden: None,
+            temp: None,
         })
     }
 
     /// The canonical roots, in the order the operator declared them.
     #[must_use]
     pub fn as_slice(&self) -> &[PathBuf] {
-        &self.roots
+        &self.declared
     }
 
     /// Whether an **already-canonical** path is inside some root.
@@ -219,11 +220,18 @@ impl Roots {
     /// root contains the hidden data directory.
     #[must_use]
     fn contains(&self, canonical: &Path) -> bool {
-        self.roots.iter().any(|root| canonical.starts_with(root))
-            && !self
-                .hidden
-                .as_ref()
-                .is_some_and(|hidden| hidden.covers(canonical))
+        self.declared.iter().any(|root| canonical.starts_with(root)) && !self.hides(canonical)
+    }
+
+    fn hides(&self, canonical: &Path) -> bool {
+        self.hidden
+            .as_ref()
+            .is_some_and(|hidden| hidden.covers(canonical))
+    }
+
+    /// The directories [`Self::attachable`] takes a file from.
+    pub(crate) fn attachable_dirs(&self) -> impl Iterator<Item = &Path> {
+        self.declared.iter().chain(&self.temp).map(PathBuf::as_path)
     }
 
     /// Canonicalize a requested path and check it is browsable.
@@ -232,19 +240,35 @@ impl Roots {
     /// against the daemon's own working directory, which the client cannot
     /// know. Every other failure is one [`Refusal::NotBrowsable`].
     async fn browsable(&self, requested: &Path) -> Result<PathBuf, Refusal> {
-        self.contained(requested, std::fs::Metadata::is_dir).await
+        self.contained(requested, std::fs::Metadata::is_dir, |path| {
+            self.contains(path)
+        })
+        .await
     }
 
     /// Canonicalize a requested path and check it is a regular file inside a
     /// root, refusing exactly as `Roots::browsable` does.
     pub(crate) async fn file(&self, requested: &Path) -> Result<PathBuf, Refusal> {
-        self.contained(requested, std::fs::Metadata::is_file).await
+        self.contained(requested, std::fs::Metadata::is_file, |path| {
+            self.contains(path)
+        })
+        .await
+    }
+
+    /// Like [`Self::file`], the host's temporary folder included: agents write there what they
+    /// hand over, and the daemon keeps a copy.
+    pub(crate) async fn attachable(&self, requested: &Path) -> Result<PathBuf, Refusal> {
+        self.contained(requested, std::fs::Metadata::is_file, |path| {
+            self.attachable_dirs().any(|dir| path.starts_with(dir)) && !self.hides(path)
+        })
+        .await
     }
 
     async fn contained(
         &self,
         requested: &Path,
         kind: fn(&std::fs::Metadata) -> bool,
+        allowed: impl Fn(&Path) -> bool,
     ) -> Result<PathBuf, Refusal> {
         if !requested.is_absolute() {
             return Err(Refusal::Relative);
@@ -252,7 +276,7 @@ impl Roots {
         let canonical = tokio::fs::canonicalize(requested)
             .await
             .map_err(|_| Refusal::NotBrowsable)?;
-        if !self.contains(&canonical) {
+        if !allowed(&canonical) {
             return Err(Refusal::NotBrowsable);
         }
         tokio::fs::metadata(&canonical)
@@ -294,7 +318,7 @@ impl Roots {
     /// that has since become unreadable degrades exactly as it did before the
     /// collapse existed: an empty screen rather than a refusal.
     async fn entry_screen(&self) -> DirectoryListing {
-        if let [only] = self.roots.as_slice()
+        if let [only] = self.declared.as_slice()
             && let Ok(listing) = self.listing_of(only).await
         {
             return listing;
@@ -339,7 +363,7 @@ impl Roots {
                 browsable: opens,
             });
         }
-        sort(&mut entries);
+        uniji_server::directory::sort(&mut entries);
 
         // Offered only when browsable: at a root's top the parent is outside.
         let parent = match canonical.parent() {
@@ -364,8 +388,8 @@ impl Roots {
     /// rather than refused: the other roots are still browsable, and failing
     /// the whole screen over one would leave a picker with nothing at all.
     async fn root_set(&self) -> DirectoryListing {
-        let mut entries = Vec::with_capacity(self.roots.len());
-        for root in &self.roots {
+        let mut entries = Vec::with_capacity(self.declared.len());
+        for root in &self.declared {
             // Contained before opened, since a root replaced by a symlink would lead outside.
             let Ok(canonical) = self.browsable(root).await else {
                 continue;
@@ -403,19 +427,6 @@ async fn repo_root(directory: &Path) -> Option<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
         Err(_) => None,
     }
-}
-
-/// Directories first, then files, each alphabetical.
-///
-/// Sorted here so every client agrees without implementing it, and because a
-/// filesystem's own order is arbitrary — the same directory can come back in a
-/// different order on two reads, which reads as a bug in the picker.
-fn sort(entries: &mut [DirectoryEntry]) {
-    entries.sort_by(|a, b| {
-        b.browsable
-            .cmp(&a.browsable)
-            .then_with(|| a.name.cmp(&b.name))
-    });
 }
 
 #[cfg(test)]
@@ -935,6 +946,27 @@ mod tests {
             .find(|e| e.name == ".uniji")
             .expect("the row is still drawn");
         assert!(!row.browsable, "the data directory is not offered");
+    }
+
+    #[tokio::test]
+    async fn a_data_directory_in_the_temporary_folder_is_not_attachable() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let root = tmp.path().join("root");
+        let scratch = tmp.path().join("temp");
+        let data = scratch.join("instance");
+        std::fs::create_dir(&root).expect("root");
+        std::fs::create_dir_all(&data).expect("data");
+        std::fs::write(data.join("session.json"), "{}").expect("a session");
+        std::fs::write(scratch.join("page.html"), "<p>x").expect("a page");
+        let roots = roots_of(&root)
+            .hiding(&Instance::at(&data), None)
+            .attaching_from(&scratch);
+
+        assert!(roots.attachable(&scratch.join("page.html")).await.is_ok());
+        assert_eq!(
+            roots.attachable(&data.join("session.json")).await,
+            Err(Refusal::NotBrowsable)
+        );
     }
 
     #[cfg(unix)]

@@ -160,7 +160,7 @@ fn user_message(id: &str, body: &Value, mut content: Vec<v2::ContentBlock>) -> v
     let name = name.to_string();
     mark_delivery(
         v2::UserMessage::new(id).content(content),
-        &Delivery { name },
+        &Delivery { name, hook: false },
     )
 }
 

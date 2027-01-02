@@ -14,7 +14,7 @@ use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{NewSessionRequest, NewWorktree};
 
 use crate::post_archive::{Daemon, daemon, git, hook};
-use crate::worktree_removal::{prompt, resume, sweep, write};
+use crate::worktree_removal::{prompt, sweep, unarchive, write};
 
 fn after_create(script: &str) -> Hook {
     Hook {
@@ -255,7 +255,7 @@ async fn a_rebuilt_tree_gets_a_listed_file_back_and_runs_the_hook_as_recreated()
     sweep(&daemon.state).await;
     assert!(!tree.exists(), "the archive removes it");
 
-    resume(&daemon.state, &id).await;
+    unarchive(&daemon.state, &id).await;
     prompt(&daemon.state, &id).await;
 
     assert_eq!(read(&tree.join(".env")), "TOKEN=newer");
@@ -278,7 +278,7 @@ async fn a_hook_refusing_a_rebuilt_tree_keeps_the_archived_work_for_the_next_res
     daemon.archive(&id).await;
     sweep(&daemon.state).await;
     write(&refuses, "");
-    resume(&daemon.state, &id).await;
+    unarchive(&daemon.state, &id).await;
 
     let answer = refused_prompt(&daemon, &id).await;
 
@@ -312,7 +312,7 @@ async fn a_failing_post_checkout_refuses_a_rebuilt_tree_and_keeps_the_archived_w
         sweep(&daemon.state).await;
         assert!(!tree.exists(), "the archive removes it");
         after_checkout(&daemon, &format!("{script} echo no toolchain >&2; exit 3"));
-        resume(&daemon.state, &id).await;
+        unarchive(&daemon.state, &id).await;
 
         let answer = refused_prompt(&daemon, &id).await;
 
@@ -389,7 +389,7 @@ async fn a_rebuilt_tree_git_failed_keeps_a_branch_the_hook_committed_on() {
         .args(["branch", "-D", &format!("uniji-{hex}")])
         .output();
     after_checkout(&daemon, COMMITS_THEN_FAILS);
-    resume(&daemon.state, &id).await;
+    unarchive(&daemon.state, &id).await;
 
     refused_prompt(&daemon, &id).await;
 
@@ -419,8 +419,8 @@ async fn two_sessions_of_one_tree_rebuild_it_once() {
     daemon.archive(&sharer).await;
     sweep(&daemon.state).await;
     assert!(!tree.exists());
-    resume(&daemon.state, &id).await;
-    resume(&daemon.state, &sharer).await;
+    unarchive(&daemon.state, &id).await;
+    unarchive(&daemon.state, &sharer).await;
     std::fs::remove_file(&release).expect("holds the hook");
 
     let held = async {

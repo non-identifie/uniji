@@ -8,8 +8,7 @@ use serde_json::Value;
 use uniji_protocol::prompt::{PromptCapabilities, PromptImageCapabilities};
 use uniji_protocol::session::{
     Checkout, ForkCapability, ForkHistory, RewindCapability, RewindMode, SessionInfo,
-    SessionInfoCapabilities, SessionInfoMeta, SessionMark, SessionOrigin, SessionState,
-    WorktreeKind,
+    SessionInfoCapabilities, SessionInfoMeta, SessionOrigin, SessionState, WorktreeKind,
 };
 
 use crate::options::{Catalogue, Settings};
@@ -88,14 +87,10 @@ fn checkout(cwd: Option<&Path>, managed: &Managed, archived: bool) -> Option<Che
     let cut = managed.get(cwd?)?;
     Some(Checkout {
         is_git: true,
-        repo: None,
-        branch: None,
-        dirty: None,
         worktree: Some(WorktreeKind::Managed),
         main_checkout: Some(cut.root.to_string_lossy().into_owned()),
-        base: None,
-        upstream: None,
         kept: cut.kept.clone().filter(|_| archived),
+        ..Checkout::default()
     })
 }
 
@@ -152,8 +147,6 @@ pub(crate) fn summary(
                     .cloned(),
             ),
             state: Some(SessionState::Asleep),
-            last_error: None,
-            headline: None,
             capabilities: SessionInfoCapabilities {
                 rewind: Some(rewind_capability()),
                 fork: Some(fork_capability()),
@@ -161,23 +154,9 @@ pub(crate) fn summary(
             },
             prompt_capabilities: Box::new(prompt_capabilities()),
             archived_at,
-            usage: None,
-            account: None,
             settings: settings(row, catalogues),
-            last_prompt_at: None,
-            turn_started_at: None,
-            agent_session_id: None,
-            background: None,
-            background_paused: None,
             unread_since: unread_since(row),
-            mark: SessionMark::Unmarked,
-            needs_user: None,
-            attention: None,
-            pending_archive: None,
-            unattended: false,
-            parent: None,
-            origin: None,
-            subagent: false,
+            ..SessionInfoMeta::default()
         },
         extensions: serde_json::Map::new(),
     });

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use serde_json::{Value, json};
-use uniji_probe::{Expect, Reading, Wire, reach, run, write_jsonl};
+use uniji_probe::{Expect, Reading, Wire, cancel, reach, run, write_jsonl};
 
 /// Answers each method from a canned result, then sends the notifications
 /// scripted to follow it; a method it holds no answer for is never answered.
@@ -12,6 +12,8 @@ struct ScriptedWire {
     answers: HashMap<&'static str, Value>,
     following: HashMap<&'static str, Vec<Value>>,
     queued: VecDeque<String>,
+    /// Closes the connection once nothing is queued, rather than staying silent.
+    closing: bool,
     sent: Rc<RefCell<Vec<Value>>>,
 }
 
@@ -21,6 +23,7 @@ impl ScriptedWire {
             answers: answers.iter().cloned().collect(),
             following: HashMap::new(),
             queued: VecDeque::new(),
+            closing: false,
             sent: Rc::default(),
         }
     }
@@ -50,6 +53,7 @@ impl Wire for ScriptedWire {
     async fn next(&mut self) -> Option<String> {
         match self.queued.pop_front() {
             Some(frame) => Some(frame),
+            None if self.closing => None,
             None => std::future::pending().await,
         }
     }
@@ -77,6 +81,18 @@ fn expect(version: &str) -> Expect {
     }
 }
 
+async fn over(wires: &mut Vec<ScriptedWire>, expect: &Expect) -> Vec<Reading> {
+    run(
+        async || {
+            wires
+                .pop()
+                .ok_or_else(|| anyhow::anyhow!("opened too often"))
+        },
+        expect,
+    )
+    .await
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_session_the_backend_holds_is_listed_resumed_and_opened_not_created() {
     let answers = [
@@ -90,16 +106,11 @@ async fn a_session_the_backend_holds_is_listed_resumed_and_opened_not_created() 
     ];
     let wire = ScriptedWire::new(&answers);
     let sent = Rc::clone(&wire.sent);
-    let mut wire = Some(wire);
     let expect = Expect {
         session: Some("held".into()),
         ..expect("0.1.203")
     };
-    let readings = run(
-        async || wire.take().ok_or_else(|| anyhow::anyhow!("opened twice")),
-        &expect,
-    )
-    .await;
+    let readings = over(&mut vec![wire], &expect).await;
 
     assert_eq!(readings[2].case, "create");
     assert!(readings[2].ok, "{readings:#?}");
@@ -131,16 +142,11 @@ async fn with_no_adapter_expected_the_session_takes_the_default() {
     ];
     let wire = ScriptedWire::new(&answers);
     let sent = Rc::clone(&wire.sent);
-    let mut wire = Some(wire);
     let expect = Expect {
         adapter: None,
         ..expect("0.1.203")
     };
-    let readings = run(
-        async || wire.take().ok_or_else(|| anyhow::anyhow!("opened twice")),
-        &expect,
-    )
-    .await;
+    let readings = over(&mut vec![wire], &expect).await;
 
     assert!(readings[0].ok && readings[2].ok, "{readings:#?}");
     let created = sent
@@ -227,15 +233,7 @@ fn a_full_turn(history: &[&str]) -> Vec<ScriptedWire> {
 #[tokio::test(start_paused = true)]
 async fn a_history_missing_a_streamed_entry_fails_reopen() {
     let mut wires = a_full_turn(&["user_message", "agent_message", "_sh.uniji/turn_end"]);
-    let readings = run(
-        async || {
-            wires
-                .pop()
-                .ok_or_else(|| anyhow::anyhow!("opened too often"))
-        },
-        &expect("0.12.0-beta.1"),
-    )
-    .await;
+    let readings = over(&mut wires, &expect("0.12.0-beta.1")).await;
 
     let reopen = readings.last().expect("readings");
     assert_eq!(reopen.case, "reopen");
@@ -254,15 +252,7 @@ async fn an_unreplayed_kind_must_be_declared() {
         unreplayed: Vec::new(),
         ..expect("0.12.0-beta.1")
     };
-    let readings = run(
-        async || {
-            wires
-                .pop()
-                .ok_or_else(|| anyhow::anyhow!("opened too often"))
-        },
-        &expect,
-    )
-    .await;
+    let readings = over(&mut wires, &expect).await;
 
     let reopen = readings.last().expect("readings");
     assert!(!reopen.ok, "{readings:#?}");
@@ -276,15 +266,7 @@ async fn an_unreplayed_kind_must_be_declared() {
 #[tokio::test(start_paused = true)]
 async fn a_full_turn_passes_every_case() {
     let mut wires = a_full_turn(&HISTORY);
-    let readings = run(
-        async || {
-            wires
-                .pop()
-                .ok_or_else(|| anyhow::anyhow!("opened too often"))
-        },
-        &expect("0.12.0-beta.1"),
-    )
-    .await;
+    let readings = over(&mut wires, &expect("0.12.0-beta.1")).await;
 
     let failed: Vec<&Reading> = readings.iter().filter(|reading| !reading.ok).collect();
     assert!(failed.is_empty(), "{readings:#?}");
@@ -296,15 +278,7 @@ async fn a_full_turn_passes_every_case() {
 async fn the_permission_is_answered_with_an_allow_option() {
     let mut wires = a_full_turn(&HISTORY);
     let sent = Rc::clone(&wires[1].sent);
-    run(
-        async || {
-            wires
-                .pop()
-                .ok_or_else(|| anyhow::anyhow!("opened too often"))
-        },
-        &expect("0.12.0-beta.1"),
-    )
-    .await;
+    over(&mut wires, &expect("0.12.0-beta.1")).await;
 
     let answered = sent
         .borrow()
@@ -328,16 +302,11 @@ async fn a_session_is_created_in_the_expected_cwd() {
     ];
     let wire = ScriptedWire::new(&answers);
     let sent = Rc::clone(&wire.sent);
-    let mut wire = Some(wire);
     let expect = Expect {
         cwd: Some(PathBuf::from("/probe/home")),
         ..expect("0.12.0-beta.1")
     };
-    let readings = run(
-        async || wire.take().ok_or_else(|| anyhow::anyhow!("opened twice")),
-        &expect,
-    )
-    .await;
+    let readings = over(&mut vec![wire], &expect).await;
 
     assert!(readings[2].ok, "{readings:?}");
     let created = sent
@@ -444,4 +413,96 @@ async fn a_backend_only_reached_is_asked_for_no_session() {
     assert_eq!(cases, [("initialize", true), ("list", true)]);
     let methods: Vec<_> = sent.borrow().iter().map(|r| r["method"].clone()).collect();
     assert_eq!(methods, ["initialize", "session/list"]);
+}
+
+fn a_cancelled_turn(after_the_cancel: Vec<Value>) -> ScriptedWire {
+    let mut wire = a_full_turn(&HISTORY).remove(1);
+    wire.answers.remove("_sh.uniji/permission/respond");
+    wire.then("session/cancel", after_the_cancel)
+}
+
+fn resolved(outcome: &Value) -> Value {
+    json!({"jsonrpc": "2.0", "method": "_sh.uniji/permission/resolved", "params": {
+        "sessionId": "s1", "permissionId": "p1", "outcome": outcome,
+    }})
+}
+
+fn ended(stop_reason: &str) -> Value {
+    let mut ended = entry(5, "_sh.uniji/turn_end");
+    ended["params"]["update"]["stopReason"] = json!(stop_reason);
+    ended
+}
+
+async fn cancelling(wire: ScriptedWire) -> Reading {
+    let mut wire = Some(wire);
+    cancel(
+        async || wire.take().ok_or_else(|| anyhow::anyhow!("opened twice")),
+        &expect("0.12.0-beta.1"),
+    )
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancel_is_sent_with_the_permission_unanswered() {
+    let wire = a_cancelled_turn(vec![
+        resolved(&json!({"outcome": "cancelled"})),
+        ended("cancelled"),
+    ]);
+    let sent = Rc::clone(&wire.sent);
+
+    let reading = cancelling(wire).await;
+
+    assert!(reading.ok, "{reading:?}");
+    assert_eq!(reading.case, "cancel");
+    let sent = sent.borrow();
+    let last = sent.last().expect("frames were sent");
+    assert_eq!(
+        *last,
+        json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "s1"}})
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancel_that_changes_nothing_fails() {
+    let reading = cancelling(a_cancelled_turn(Vec::new())).await;
+
+    assert!(!reading.ok);
+    assert_eq!(
+        reading.detail,
+        "no answer to session/cancel in 10s; permission asked: true, withdrawn: false, turn ended: false"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_closed_by_the_cancel_is_named() {
+    let mut wire = a_cancelled_turn(Vec::new());
+    wire.closing = true;
+
+    let reading = cancelling(wire).await;
+
+    assert!(!reading.ok);
+    assert!(
+        reading
+            .detail
+            .starts_with("the connection closed before session/cancel was answered"),
+        "{}",
+        reading.detail
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_turn_must_withdraw_its_permission_and_end_as_cancelled() {
+    let withdrawn = resolved(&json!({"outcome": "cancelled"}));
+    let answered = resolved(&json!({"outcome": "selected", "optionId": "yes"}));
+    for (after, said) in [
+        (vec![ended("cancelled")], "withdrawn: false"),
+        (vec![withdrawn.clone()], "turn ended: false"),
+        (vec![answered], "the permission resolved as"),
+        (vec![withdrawn, ended("end_turn")], "not cancelled"),
+    ] {
+        let reading = cancelling(a_cancelled_turn(after)).await;
+
+        assert!(!reading.ok, "{reading:?}");
+        assert!(reading.detail.contains(said), "{}", reading.detail);
+    }
 }

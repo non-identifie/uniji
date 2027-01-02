@@ -14,7 +14,9 @@ export const isAdapter = (name: string): name is Adapter => (ADAPTERS as readonl
 
 const SCOPE = "@agentclientprotocol";
 export const PROBE_CASES = ["initialize", "session"] as const;
-export const LIVE_CASES = ["tool", "permission", "background", "stop", "subagent", "fork", "rewind"] as const;
+const LIVE_CASES = ["tool", "permission", "background", "stop", "subagent", "fork", "rewind"];
+/** Codex alone has a tool that asks without waiting for the answer. */
+export const liveCases = (backend: string) => (backend === "codex-acp" ? [...LIVE_CASES, "async-question"] : LIVE_CASES);
 
 type UsedName = { name: string; roles: string[]; adapters: string[] };
 /** What `crates/uniji-probe/examples/adapter-contract.rs` prints. */
@@ -270,7 +272,7 @@ const fenced = (language: string, text: string) => ["```" + language, text.trimE
 export function assembleAdapterReport(input: ReportInput): { markdown: string; status: Status } {
   const { names } = input;
   const probes = caseTable(PROBE_CASES, input.readings);
-  const live = input.live && caseTable(LIVE_CASES, input.live);
+  const live = input.live && caseTable(liveCases(input.backend), input.live);
   const red = names.red.length > 0 || !probes.ok || (live !== undefined && !live.ok);
   const unread = [
     ...input.unchecked,

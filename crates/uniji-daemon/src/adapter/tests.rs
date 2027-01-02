@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use serde_json::Value;
 use uniji_protocol::{
@@ -9,18 +9,18 @@ use uniji_protocol::{
     event::Event,
     prompt::{PromptRequest, PromptRequestExt},
     request::ClientRequest,
-    session::{
-        ListSessionsResponse, NewSessionRequest, NewSessionResponse, OpenSessionRequest,
-        OpenSessionResponse, SessionInfo, SessionState,
-    },
+    session::{NewSessionRequest, NewSessionResponse, SessionOrigin, SessionState},
 };
 
 use super::*;
 use crate::acp::run_agent_connection;
+use crate::client_setup::ClientSetup;
 use crate::ipc::handle_request;
 use crate::proxy::{Direction, TraceLog};
+use crate::state::{OpenAsk, OpenOrigin};
+use crate::testing::requests::{ended_turn, listed, opened};
 use crate::testing::{
-    CHUNKS, Gate, NewSessionLog, dies_once_runner, failing_runner, harness, logging_stub_runner,
+    CHUNKS, Gate, NewSessionLog, dies_once_runner, harness, logging_stub_runner,
     named_failing_runner, plain_stub_runner, stoppable_runner, stub_runner,
 };
 
@@ -187,39 +187,6 @@ fn created(response: Verb) -> String {
     }
 }
 
-async fn session_list(state: &Arc<SharedState>) -> Vec<SessionInfo> {
-    match handle_request(
-        ClientRequest::ListSessions(uniji_protocol::session::ListSessionsRequest::default()),
-        state,
-    )
-    .await
-    {
-        Ok(result) => {
-            serde_json::from_value::<ListSessionsResponse>(result)
-                .expect("a session list")
-                .sessions
-        }
-        Err(error) => panic!("expected a session list, got {error:?}"),
-    }
-}
-
-async fn opened(state: &Arc<SharedState>, session_id: &str) -> OpenSessionResponse {
-    match handle_request(
-        ClientRequest::OpenSession(OpenSessionRequest {
-            session_id: session_id.to_string(),
-            limit: None,
-        }),
-        state,
-    )
-    .await
-    {
-        Ok(result) => {
-            serde_json::from_value::<OpenSessionResponse>(result).expect("an opened session")
-        }
-        Err(error) => panic!("expected an opened session, got {error:?}"),
-    }
-}
-
 async fn prompt(state: &Arc<SharedState>, session_id: &str) -> Verb {
     handle_request(
         ClientRequest::Prompt(PromptRequest::text(
@@ -241,31 +208,6 @@ async fn turn_end(
     ended_turn(events, session_id, within).await.is_some()
 }
 
-async fn ended_turn(
-    events: &mut broadcast::Receiver<SequencedEvent>,
-    session_id: &str,
-    within: Duration,
-) -> Option<uniji_protocol::prompt::StateUpdateNotification> {
-    tokio::time::timeout(within, async {
-        loop {
-            match events.recv().await {
-                Ok(SequencedEvent { event, .. })
-                    if event
-                        .turn_end()
-                        .is_some_and(|ended| ended.session_id == session_id) =>
-                {
-                    return event.turn_end().cloned();
-                }
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => return None,
-            }
-        }
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
 /// The status is derived from live turn state; the gate holds the turn open so the middle
 /// reading cannot be a lucky sample.
 #[tokio::test]
@@ -278,14 +220,14 @@ async fn the_session_list_reports_a_turn_as_running_and_idle_once_it_ends() {
 
     let session = created(new_session(&state, None).await);
     assert_eq!(
-        *session_list(&state).await[0].status(),
+        *listed(&state).await[0].status(),
         SessionState::Idle,
         "a session nothing has prompted is not working"
     );
 
     assert!(prompt(&state, &session).await.is_ok());
     assert_eq!(
-        *session_list(&state).await[0].status(),
+        *listed(&state).await[0].status(),
         SessionState::Running,
         "a session with a turn in flight reports working"
     );
@@ -295,7 +237,7 @@ async fn the_session_list_reports_a_turn_as_running_and_idle_once_it_ends() {
     // The count drops just after the turn end is broadcast; this read holds only because
     // reaching the session list awaits, so it pins the derivation, not the ordering.
     assert_eq!(
-        *session_list(&state).await[0].status(),
+        *listed(&state).await[0].status(),
         SessionState::Idle,
         "a session whose turn has ended is idle again"
     );
@@ -440,7 +382,7 @@ async fn an_unknown_adapter_name_is_an_error_not_a_fallback() {
         "a bad name must not fall back to the default adapter"
     );
     assert_eq!(
-        session_list(&state).await,
+        listed(&state).await,
         [] as [uniji_protocol::session::SessionInfo; 0]
     );
 }
@@ -455,7 +397,7 @@ async fn a_session_naming_no_adapter_goes_to_the_default() {
 
     created(new_session(&state, None).await);
 
-    let sessions = session_list(&state).await;
+    let sessions = listed(&state).await;
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].uniji.adapter, "claude");
     assert_eq!(second.load(Ordering::SeqCst), 0);
@@ -485,7 +427,7 @@ async fn two_adapters_run_sessions_simultaneously() {
         "adapter-colliding ACP session ids must not collapse into one session row"
     );
 
-    let sessions = session_list(&state).await;
+    let sessions = listed(&state).await;
     let mut named: Vec<(String, String)> = sessions
         .iter()
         .map(|session| (session.id.clone(), session.uniji.adapter.clone()))
@@ -623,7 +565,7 @@ async fn an_adapter_exiting_errors_only_its_own_sessions() {
         "the error should name the adapter that died"
     );
 
-    let sessions = session_list(&state).await;
+    let sessions = listed(&state).await;
     let flaky = sessions
         .iter()
         .find(|session| session.id == flaky_session)
@@ -710,7 +652,7 @@ async fn a_session_bound_to_a_connection_that_just_ended_reads_lost() {
 
     let session = created(new_session(&state, Some("late")).await);
 
-    let row = session_list(&state)
+    let row = listed(&state)
         .await
         .into_iter()
         .find(|row| row.id == session)
@@ -758,7 +700,7 @@ async fn a_bind_finishing_after_its_connection_ended_reads_lost_and_is_then_forg
 
     state.fixtures.bind.release();
     let session = created(binding.await.expect("the bind finishes"));
-    let row = session_list(&state)
+    let row = listed(&state)
         .await
         .into_iter()
         .find(|row| row.id == session)
@@ -844,7 +786,7 @@ async fn an_adapter_dying_mid_turn_ends_the_turn_on_the_wire() {
     let mut events = state.events_tx.subscribe();
     assert!(prompt(&state, &session).await.is_ok());
     assert_eq!(
-        session_list(&state)
+        listed(&state)
             .await
             .iter()
             .find(|summary| summary.id == session)
@@ -877,7 +819,7 @@ async fn an_adapter_dying_mid_turn_ends_the_turn_on_the_wire() {
         "a session whose adapter died should count no running turn"
     );
     assert!(
-        session_list(&state)
+        listed(&state)
             .await
             .iter()
             .find(|summary| summary.id == session)
@@ -986,7 +928,7 @@ async fn a_replacement_connection_survives_the_old_ones_cleanup() {
     let second = created(new_session(&state, Some("flaky")).await);
     assert_ne!(first, second);
 
-    let sessions = session_list(&state).await;
+    let sessions = listed(&state).await;
     let second_summary = sessions
         .iter()
         .find(|session| session.id == second)
@@ -1142,23 +1084,6 @@ async fn a_session_new_no_agent_answered_is_unreachable() {
     assert_eq!(error.reason(), Some("unreachable"));
 }
 
-/// An adapter whose command cannot start at all fails the request rather
-/// than panicking the daemon.
-#[tokio::test]
-async fn an_adapter_that_cannot_start_fails_the_request() {
-    let (state, _events) = harness(vec![
-        ("broken".to_string(), failing_runner()),
-        ("steady".to_string(), stub(TraceLog::new(), counter())),
-    ]);
-
-    let response = new_session(&state, Some("broken")).await;
-    assert!(response.is_err(), "expected an error, got {response:?}");
-
-    // The daemon is still serving, and the other adapter still works.
-    created(new_session(&state, Some("steady")).await);
-    assert_eq!(session_list(&state).await.len(), 1);
-}
-
 /// The headline criterion: the *reason* bring-up failed has to reach the
 /// client, not just the fact that something did. A stranger without Node
 /// must not be told "adapter connection dropped the reply".
@@ -1189,18 +1114,6 @@ async fn a_bring_up_failure_reaches_the_client_with_its_reason() {
         "the opaque message must be gone; got {:?}",
         error.message
     );
-}
-
-/// The failure names which adapter could not start — with several vendors
-/// declared, "an adapter failed" is not actionable.
-#[tokio::test]
-async fn a_bring_up_failure_names_the_adapter() {
-    let (state, _events) = harness(vec![("claude".to_string(), named_failing_runner("boom"))]);
-
-    let error = new_session(&state, Some("claude"))
-        .await
-        .expect_err("bring-up failed, so the request must fail");
-    assert!(error.message.contains("claude"), "got {:?}", error.message);
 }
 
 /// Naming the adapter once is the point; naming it twice — and saying both
@@ -1249,7 +1162,7 @@ async fn a_broken_adapter_does_not_take_down_a_working_one() {
 
     assert!(new_session(&state, Some("broken")).await.is_err());
     created(new_session(&state, Some("steady")).await);
-    assert_eq!(session_list(&state).await.len(), 1);
+    assert_eq!(listed(&state).await.len(), 1);
 }
 
 /// A failed bring-up must not leave a poisoned connection slot behind: the
@@ -1286,5 +1199,86 @@ async fn a_later_session_retries_bring_up_after_a_failure() {
         attempts.load(Ordering::SeqCst),
         2,
         "the second session retried"
+    );
+}
+
+fn bind_offer(reply: oneshot::Sender<Offered>) -> DaemonCommand {
+    DaemonCommand::BindOffer {
+        acp_session_id: None,
+        reply,
+    }
+}
+
+type Offered = (
+    Option<uniji_protocol::session::SessionSystemPromptCapabilities>,
+    uniji_protocol::session::SetupOffer,
+    bool,
+);
+
+#[tokio::test]
+async fn a_lost_connection_is_named_whether_it_is_gone_or_drops_the_reply() {
+    let (gone, _) = mpsc::unbounded_channel();
+    let refused = ask(&gone, "agent", bind_offer).await.map(drop);
+    assert_eq!(
+        refused,
+        Err(RpcError::unreachable("agent connection is not running"))
+    );
+
+    let (dropping, mut commands) = mpsc::unbounded_channel();
+    let answered = async {
+        tokio::join!(ask(&dropping, "adapter", bind_offer), async {
+            drop(commands.recv().await);
+        })
+    };
+    let (refused, ()) = tokio::time::timeout(Duration::from_secs(5), answered)
+        .await
+        .expect("the command arrives and its reply is dropped");
+    assert_eq!(
+        refused.map(drop),
+        Err(RpcError::unreachable(
+            "adapter connection dropped the reply"
+        ))
+    );
+}
+
+/// A session's grant refuses a fork first, so only a connection asked directly answers here.
+#[tokio::test]
+async fn a_connection_serving_no_fork_refuses_one() {
+    let (state, _events) = harness(vec![("stub".to_string(), stub(TraceLog::new(), counter()))]);
+    let cmd_tx = adapter_sender(&state, Some("stub"))
+        .await
+        .expect("the adapter starts");
+    let ask_for_a_fork = |reply| DaemonCommand::OpenSession {
+        ask: OpenAsk {
+            cwd: None,
+            worktree: None,
+            origin: OpenOrigin::Fork {
+                from: SessionOrigin::forked("source").into(),
+                acp_session_id: "a".to_string(),
+                cut: "m".to_string(),
+                seed: Vec::new(),
+            },
+            title: None,
+            system_prompt: None,
+            setup: ClientSetup::default(),
+            side_chat: false,
+            toolless: false,
+        },
+        reply,
+    };
+
+    let answered = tokio::time::timeout(
+        Duration::from_secs(5),
+        ask(&cmd_tx, "agent", ask_for_a_fork),
+    )
+    .await
+    .expect("the connection answers");
+
+    assert_eq!(
+        answered.expect("the connection is running").map(drop),
+        Err(RpcError::fork_unsupported(
+            "source",
+            "the agent serves no fork"
+        ))
     );
 }

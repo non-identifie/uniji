@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use tokio::sync::{Mutex, broadcast};
 use uniji_protocol::entry::{
     BodyPatch, EntryBody, PlanRemovedNotification, TranscriptAppendNotification, TranscriptEntry,
-    TranscriptEntryNotification, TranscriptUpdateNotification, TurnEndBody, v2,
+    TranscriptEntryNotification, TranscriptReplacedNotification, TranscriptUpdateNotification,
+    TurnEndBody, v2,
 };
 use uniji_protocol::entry::{EntryId, TurnIndex};
 use uniji_protocol::envelope::RpcError;
@@ -104,6 +105,23 @@ impl<X> Transcript<X> {
         let count = older.entries.len();
         self.entries.splice(0..0, older.entries);
         Ok(count)
+    }
+
+    /// Takes `options` as the agent's declared ones and tells subscribers, saying whether they
+    /// differ from those held.
+    pub fn offer(
+        &mut self,
+        session_id: &str,
+        options: Vec<SessionConfigOption>,
+        events: &broadcast::Sender<Emitted>,
+    ) -> bool {
+        if self.config_options == options {
+            return false;
+        }
+        self.config_options = options;
+        let event = config_changed(session_id.to_string(), &self.config_options);
+        let _ = events.send((event, None));
+        true
     }
 
     /// Drops every entry to read the session again: a dated turn takes the numbers it had.
@@ -287,6 +305,14 @@ pub fn config_changed(session_id: String, config_options: &[SessionConfigOption]
     })
 }
 
+/// The event that tells subscribers to read the session's transcript again.
+#[must_use]
+pub fn transcript_replaced(session_id: &str) -> Event {
+    Event::TranscriptReplaced(TranscriptReplacedNotification {
+        session_id: session_id.to_string(),
+    })
+}
+
 /// A [`TranscriptSink`] over a translator's transcript, publishing each change to subscribers.
 #[derive(Debug)]
 pub struct Sink<'a, X> {
@@ -300,8 +326,25 @@ pub struct Sink<'a, X> {
     pub origin: Origin,
 }
 
-impl<X> Sink<'_, X> {
-    fn at(&self) -> u64 {
+impl<'a, X> Sink<'a, X> {
+    /// A sink for a change recorded now, that no upstream frame carried.
+    #[must_use]
+    pub fn now(
+        session_id: &'a str,
+        transcript: &'a Mutex<Transcript<X>>,
+        events: &'a broadcast::Sender<Emitted>,
+    ) -> Self {
+        Self {
+            session_id,
+            transcript,
+            events,
+            origin: Origin::default(),
+        }
+    }
+
+    /// When the frame being folded was recorded, in milliseconds.
+    #[must_use]
+    pub fn at(&self) -> u64 {
         self.origin.recorded_at.unwrap_or_else(now_ms)
     }
 
@@ -623,15 +666,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_change_recorded_now_reads_the_clock_and_no_upstream_seq() {
+        let transcript = Mutex::new(Transcript::<()>::default());
+        let (events, _heard) = broadcast::channel(4);
+        let sink = Sink::now("s1", &transcript, &events);
+
+        let before = now_ms();
+        sink.record(|_| EntryBody::AgentMessage(v2::AgentMessage::new("a")))
+            .await;
+
+        let held = transcript.lock().await;
+        assert!((before..=now_ms()).contains(&held.entries[0].recorded_at));
+        assert!(held.minted.is_empty() && held.folded_through.is_none());
+    }
+
+    #[tokio::test]
     async fn ending_a_turn_settles_open_calls_records_the_end_and_emits_it() {
         let transcript = Mutex::new(Transcript::<()>::default());
         let (events, mut heard) = broadcast::channel(16);
-        let sink = Sink {
-            session_id: "s1",
-            transcript: &transcript,
-            events: &events,
-            origin: Origin::default(),
-        };
+        let sink = Sink::now("s1", &transcript, &events);
         sink.record(|_| {
             EntryBody::ToolCallUpdate(
                 v2::ToolCallUpdate::new("call_1").status(v2::ToolCallStatus::InProgress),
@@ -666,12 +719,7 @@ mod tests {
     async fn a_removed_plan_is_patched_empty_then_removed_live() {
         let transcript = Mutex::new(Transcript::<()>::default());
         let (events, mut heard) = broadcast::channel(16);
-        let sink = Sink {
-            session_id: "s1",
-            transcript: &transcript,
-            events: &events,
-            origin: Origin::default(),
-        };
+        let sink = Sink::now("s1", &transcript, &events);
         let mut turn = crate::fold::TurnState::default();
         for update in [
             serde_json::json!({
@@ -715,12 +763,7 @@ mod tests {
     async fn a_terminal_recorded_after_a_turn_ended_does_not_reopen_it() {
         let transcript = Mutex::new(Transcript::<()>::default());
         let (events, _heard) = broadcast::channel(16);
-        let sink = Sink {
-            session_id: "s1",
-            transcript: &transcript,
-            events: &events,
-            origin: Origin::default(),
-        };
+        let sink = Sink::now("s1", &transcript, &events);
         sink.record(|_| EntryBody::ToolCallUpdate(v2::ToolCallUpdate::new("call_1")))
             .await;
         assert!(transcript.lock().await.turn_open());

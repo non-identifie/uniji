@@ -4,10 +4,10 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
 use uniji_protocol::entry::v2::AvailableCommand;
 
 use crate::composer::Draft;
+use crate::draw::docked;
 use crate::text::{cells, fit, one_line};
 use crate::theme::Scheme;
 use crate::theme::{self, Role};
@@ -265,16 +265,7 @@ pub(crate) fn draw(frame: &mut Frame, above: Rect, menu: &Menu, colour: Scheme) 
             }
         })
         .collect();
-    let rows = u16::try_from(lines.len())
-        .unwrap_or(u16::MAX)
-        .min(above.height);
-    let area = Rect {
-        y: above.bottom() - rows,
-        height: rows,
-        ..above
-    };
-    frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(lines), area);
+    docked(frame, above, lines);
 }
 
 #[cfg(test)]

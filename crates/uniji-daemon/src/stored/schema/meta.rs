@@ -7,6 +7,8 @@
     reason = "These types are read for their schema, and none is ever built."
 )]
 
+use std::path::PathBuf;
+
 use schemars::JsonSchema;
 
 /// The keys of Uniji's a stored `_meta` holds, beside an agent's own.
@@ -43,6 +45,7 @@ struct MessageMeta {
     delivery: Option<Delivery>,
     links: Option<Vec<FileLink>>,
     session_links: Option<Vec<SessionMention>>,
+    external_links: Option<Vec<ExternalLink>>,
     progress_update: Option<bool>,
 }
 
@@ -59,6 +62,8 @@ struct Sender {
 #[derive(JsonSchema)]
 struct Delivery {
     name: String,
+    /// Absent on a scheduled job's output, and on every delivery a build before it wrote.
+    hook: Option<bool>,
 }
 
 #[derive(JsonSchema)]
@@ -82,6 +87,16 @@ struct SessionMention {
 }
 
 #[derive(JsonSchema)]
+struct ExternalLink {
+    start: u32,
+    end: u32,
+    url: String,
+    label: String,
+    glyph: String,
+    rule: String,
+}
+
+#[derive(JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct ToolCallMeta {
     source: Option<CallSource>,
@@ -90,6 +105,28 @@ struct ToolCallMeta {
     query: Option<String>,
     url: Option<String>,
     last_line: Option<u64>,
+    description: Option<String>,
+    explanation: Option<Explanation>,
+}
+
+/// Where a model's account of a shell command stands.
+#[derive(JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Explanation {
+    Running {
+        scripts: Option<Vec<String>>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Done {
+        summary: String,
+        deletes: Option<Vec<String>>,
+        leaves_machine: Option<Vec<String>>,
+        changes_outside: Option<Vec<String>>,
+        could_not_tell: Option<Vec<String>>,
+        model: Option<String>,
+        scripts: Option<Vec<String>>,
+    },
+    Failed {},
 }
 
 /// Where a call comes from.
@@ -205,6 +242,7 @@ struct ChoiceMeta {
 struct MediaMeta {
     width: Option<u32>,
     height: Option<u32>,
+    path: Option<PathBuf>,
 }
 
 /// What `uniji/review` holds: on a tool call, the review it posted; on a user message, the

@@ -66,6 +66,41 @@ async fn a_lost_relayed_link_is_redialled_on_a_doubling_wait_up_to_its_ceiling()
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_relayed_link_whose_task_panics_is_lost_with_a_reason_and_dialled_again() {
+    let dialled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&dialled);
+    let connectors = Connectors::new().with(MEMORY, move |_: Declared| {
+        let first = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        async move {
+            assert!(!first, "no crypto provider");
+            let link: Box<dyn Link> = Box::new(server("beta", &["beta-1"], Received::default()));
+            Ok(link)
+        }
+    });
+    let declared = Declared {
+        id: BackendId::from("beta"),
+        backend: serde_json::from_value(json!({"kind": "memory", "address": "beta"})).unwrap(),
+        credential: Credential::default(),
+    };
+    let relays =
+        Relays::new(Arc::new(connectors), vec![declared]).redialling_after(Duration::from_secs(1));
+    let core = Box::new(server(CORE, &[], Received::default()));
+    let mut hub = Hubbed::redialling(core, relays, HashMap::new());
+
+    let asked = tokio::time::Instant::now();
+    let accepted = greet(&mut hub).await;
+    let waited = asked.elapsed();
+    let back = backend_changed(&mut hub).await;
+
+    let lost = &accepted.pointer(BACKENDS).unwrap()[1];
+    assert_eq!(lost["link"], "reconnecting", "{lost}");
+    let reason = lost["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("no crypto provider"), "{lost}");
+    assert!(waited < Duration::from_secs(1), "waited {waited:?}");
+    assert_eq!(back["link"], "live", "{back}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_relayed_server_that_refuses_the_link_is_down_and_not_redialled() {
     let dialled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = Arc::clone(&dialled);
@@ -331,4 +366,60 @@ async fn a_session_made_on_a_relayed_server_is_resumed_on_a_redialled_link() {
         resumes[0]["params"],
         json!({"sessionId": "beta-new", "mcpServers": []})
     );
+}
+
+/// A session active on a server dialled again that refused its resume as archived.
+async fn archived_while_down() -> Hubbed {
+    let mut hub = redialled(FILED, &["filed-1"], Duration::from_secs(1));
+    greet(&mut hub).await;
+    listed(&mut hub).await;
+    call(&mut hub, 1, method::RESUME, json!({"sessionId": "filed-1"})).await;
+    drop_and_redial(&mut hub, "filed-1").await;
+    assert_eq!(sent(&hub, FILED, method::RESUME).len(), 2);
+    hub
+}
+
+fn methods(hub: &Hubbed, server: &str) -> Vec<Value> {
+    let frames = hub.received[server].lock().unwrap();
+    frames.iter().map(|frame| frame["method"].clone()).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_archived_while_its_link_was_down_is_resumed_once_unarchived() {
+    let mut hub = archived_while_down().await;
+
+    let named = json!({"sessionId": "filed-1"});
+    call(&mut hub, 2, method::UNARCHIVE, named).await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let resumes = sent(&hub, FILED, method::RESUME);
+    assert_eq!(resumes.len(), 3, "{resumes:?}");
+    assert_eq!(resumes[2]["params"], json!({"sessionId": "filed-1"}));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_person_s_prompt_brings_back_a_session_archived_while_its_link_was_down() {
+    let mut hub = archived_while_down().await;
+
+    let prompt = json!({"sessionId": "filed-1", "prompt": [{"type": "text", "text": "go"}]});
+    call(&mut hub, 2, method::PROMPT, prompt).await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let sent = methods(&hub, FILED);
+    assert_eq!(
+        sent[sent.len() - 3..],
+        [method::UNARCHIVE, method::RESUME, method::PROMPT],
+        "{sent:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_session_s_prompt_leaves_a_session_archived_while_its_link_was_down() {
+    let mut hub = archived_while_down().await;
+
+    let prompt = json!({"sessionId": "filed-1", "prompt": [{"type": "text", "text": "go"}],
+        "_meta": {"sh.uniji/prompt": {"sender": {"sessionId": "own"}}}});
+    call(&mut hub, 2, method::PROMPT, prompt).await;
+
+    assert_eq!(sent(&hub, FILED, method::UNARCHIVE), [] as [Value; 0]);
 }

@@ -4,6 +4,7 @@
 use uniji_client::merge::SessionKey;
 
 use crate::composer::Said;
+use crate::secret::LEFT;
 use crate::shell::Shell;
 
 const NOT_MARKED_READ: &str = "Not marked read";
@@ -49,8 +50,12 @@ impl Shell {
         }
     }
 
-    /// What the list says under its header about a row's action or the pin.
+    /// What the list says under its header: that keys are held, or what a
+    /// row's action or the pin came to.
     pub fn list_said(&self) -> Option<&str> {
+        if self.held_with_no_session {
+            return Some(LEFT);
+        }
         self.list_said.as_deref()
     }
 

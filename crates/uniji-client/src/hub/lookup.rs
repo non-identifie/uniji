@@ -88,9 +88,11 @@ impl Lookups {
 }
 
 impl Hub {
-    /// The session a request names when its server has to be looked up first.
+    /// The session a request names, or the parent a relayed start does, when its server has to
+    /// be looked up first.
     pub(super) fn unplaced(&self, method: &str, params: Option<&Value>) -> Option<String> {
-        let session = routing::session_of(method, params)?;
+        let session =
+            routing::session_of(method, params).or_else(|| self.relayed_parent(method, params))?;
         let is_placed = self.reached().len() == 1
             || self.routes.contains_key(session)
             || self.lookups.unlisted.contains_key(session);

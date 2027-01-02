@@ -100,11 +100,7 @@ pub(crate) fn listing(projects: &[Project], directory: &Path, answer: &Value) ->
             })
         })
         .collect();
-    entries.sort_by(|a, b| {
-        b.browsable
-            .cmp(&a.browsable)
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    uniji_server::directory::sort(&mut entries);
     DirectoryListing {
         path: Some(directory.to_path_buf()),
         parent: directory

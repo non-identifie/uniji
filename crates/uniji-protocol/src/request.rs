@@ -1,6 +1,7 @@
 //! [`ClientRequest`]: a request a client sends, typed by its method. A method outside
 //! [`crate::method`], such as a linked extension's, is sent by name with [`Envelope::request`].
 
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::auth::{AgentAuthStatusRequest, AgentLoginRequest, AgentLogoutRequest};
@@ -15,16 +16,19 @@ use crate::prompt::{CancelTerminalRequest, CancelToolCallRequest, PromptRequest}
 use crate::push::PushRegisterRequest;
 use crate::sequence::SubscribeRequest;
 use crate::session::{
-    ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, DisarmArchiveRequest,
-    DismissAttentionRequest, ForkSessionRequest, GenerateTitleRequest, ListSessionsRequest,
-    MarkReadRequest, NewSessionRequest, OpenSessionRequest, PageRequest, ResumeSessionRequest,
-    RewindRequest, RewindSessionRequest, SetMarkRequest, SetParentRequest, SetSessionTitleRequest,
-    UnarchiveSessionRequest,
+    ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, DetachRequest,
+    DisarmArchiveRequest, DismissAttentionRequest, ExplainRequest, ForkSessionRequest,
+    GenerateTitleRequest, ListSessionsRequest, MarkReadRequest, NewSessionRequest,
+    OpenSessionRequest, PageRequest, ResumeSessionRequest, RewindRequest, RewindSessionRequest,
+    SessionDiffRequest, SessionReferencesRequest, SetMarkRequest, SetParentRequest,
+    SetSessionTitleRequest, UnarchiveSessionRequest,
 };
 use crate::session_options::{SessionOptionsRequest, SetSessionConfigOptionRequest};
 
 /// A request a client sends: the method it goes under and the params it carries.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+// Serializes as the params alone; `method` names the verb.
+#[serde(untagged)]
 // A server dispatches every request exhaustively, so a new method must break it.
 #[allow(clippy::exhaustive_enums)]
 pub enum ClientRequest {
@@ -73,10 +77,18 @@ pub enum ClientRequest {
     SetMark(SetMarkRequest),
     /// Moves a session under another one, or to the top level.
     SetParent(SetParentRequest),
+    /// Ends a side chat's tie to its parent.
+    Detach(DetachRequest),
     /// Puts aside what an agent asked of a person, on every client.
     DismissAttention(DismissAttentionRequest),
     /// Keeps a session armed to archive when its turn ends.
     DisarmArchive(DisarmArchiveRequest),
+    /// Reads what a session's worktree changed.
+    Diff(SessionDiffRequest),
+    /// Reads what a session's transcript names or holds.
+    References(SessionReferencesRequest),
+    /// Has a model explain one of a session's shell commands.
+    Explain(ExplainRequest),
     /// Binds a push endpoint for the events a client asks for.
     PushRegister(PushRegisterRequest),
     /// Sets a session's title, which then outranks any the agent offers.
@@ -132,8 +144,12 @@ impl ClientRequest {
             Self::MarkRead(_) => method::MARK_READ,
             Self::SetMark(_) => method::SET_MARK,
             Self::SetParent(_) => method::SET_PARENT,
+            Self::Detach(_) => method::DETACH,
             Self::DismissAttention(_) => method::DISMISS_ATTENTION,
             Self::DisarmArchive(_) => method::DISARM_ARCHIVE,
+            Self::Diff(_) => method::DIFF,
+            Self::References(_) => method::REFERENCES,
+            Self::Explain(_) => method::EXPLAIN,
             Self::PushRegister(_) => method::PUSH_REGISTER,
             Self::SetTitle(_) | Self::GenerateTitle(_) => method::SET_TITLE,
             Self::SetConfigOption(_) => method::SET_CONFIG_OPTION,
@@ -155,44 +171,7 @@ impl ClientRequest {
     ///
     /// When the params do not serialize.
     pub fn params(&self) -> Result<Value, serde_json::Error> {
-        match self {
-            Self::Initialize(params) => serde_json::to_value(params),
-            Self::NewSession(params) => serde_json::to_value(params),
-            Self::SessionOptions(params) => serde_json::to_value(params),
-            Self::OpenSession(params) => serde_json::to_value(params),
-            Self::Page(params) => serde_json::to_value(params),
-            Self::Prompt(params) => serde_json::to_value(params),
-            Self::UploadFile(params) => serde_json::to_value(params),
-            Self::FetchFile(params) => serde_json::to_value(params),
-            Self::CancelToolCall(params) => serde_json::to_value(params),
-            Self::CancelTerminal(params) => serde_json::to_value(params),
-            Self::Rewind(params) => serde_json::to_value(params),
-            Self::RewindSession(params) => serde_json::to_value(params),
-            Self::Fork(params) => serde_json::to_value(params),
-            Self::ListSessions(params) => serde_json::to_value(params),
-            Self::Close(params) => serde_json::to_value(params),
-            Self::Resume(params) => serde_json::to_value(params),
-            Self::Delete(params) => serde_json::to_value(params),
-            Self::Archive(params) => serde_json::to_value(params),
-            Self::Unarchive(params) => serde_json::to_value(params),
-            Self::MarkRead(params) => serde_json::to_value(params),
-            Self::SetMark(params) => serde_json::to_value(params),
-            Self::SetParent(params) => serde_json::to_value(params),
-            Self::DismissAttention(params) => serde_json::to_value(params),
-            Self::DisarmArchive(params) => serde_json::to_value(params),
-            Self::PushRegister(params) => serde_json::to_value(params),
-            Self::SetTitle(params) => serde_json::to_value(params),
-            Self::GenerateTitle(params) => serde_json::to_value(params),
-            Self::SetConfigOption(params) => serde_json::to_value(params),
-            Self::RespondPermission(params) => serde_json::to_value(params),
-            Self::RespondElicitation(params) => serde_json::to_value(params),
-            Self::Subscribe(params) => serde_json::to_value(params),
-            Self::ListDirectory(params) => serde_json::to_value(params),
-            Self::AuthStatus(params) => serde_json::to_value(params),
-            Self::AuthLogin(params) => serde_json::to_value(params),
-            Self::AuthLogout(params) => serde_json::to_value(params),
-            Self::ListAgents | Self::ListAccounts => Ok(Value::Null),
-        }
+        serde_json::to_value(self)
     }
 
     /// The request as one line's envelope, under `id`.
@@ -221,6 +200,13 @@ mod tests {
         SetSessionTitleResponse,
     };
     use serde_json::json;
+
+    #[test]
+    fn a_verb_with_no_params_sends_null() {
+        for request in [ClientRequest::ListAgents, ClientRequest::ListAccounts] {
+            assert_eq!(request.params().expect("serializes"), Value::Null);
+        }
+    }
 
     /// The permission id is the whole key — a session id on the answer would be
     /// a second source of truth whose only contribution is to disagree.

@@ -1,6 +1,7 @@
 //! `_sh.uniji/file/fetch` over what the daemon links: its own uploads, and the images and
 //! file links an agent puts in the transcript (the protocol's files page).
 
+use crate::calls::new_session;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,7 +23,6 @@ use uniji_protocol::{
     file::{FetchFileRequest, UploadFileRequest},
     prompt::{BlobResourceContents, ContentBlock, file_uri, media_uri, upload_uri},
     request::ClientRequest,
-    session::{NewSessionRequest, NewSessionResponse},
 };
 
 struct Daemon {
@@ -146,25 +146,12 @@ impl Daemon {
         .await
     }
 
-    async fn new_session(&self) -> String {
-        let created = handle_request(
-            ClientRequest::NewSession(NewSessionRequest::default()),
-            &self.state,
-        )
-        .await
-        .expect("the adapter starts");
-        serde_json::from_value::<NewSessionResponse>(created)
-            .expect("decodes")
-            .session_id
-            .to_string()
-    }
-
     async fn record_link(
         &self,
         uri: &str,
         body: impl FnOnce(uniji_protocol::entry::EntryId, v2::ContentBlock) -> EntryBody,
     ) -> String {
-        let session_id = self.new_session().await;
+        let session_id = new_session(&self.state).await;
         let transcript = Arc::clone(
             &self
                 .state
@@ -209,8 +196,8 @@ async fn an_upload_is_fetched_whole() {
 #[tokio::test]
 async fn an_upload_is_fetched_only_in_a_session_that_holds_it() {
     let daemon = Daemon::new();
-    let owner = daemon.new_session().await;
-    let stranger = daemon.new_session().await;
+    let owner = new_session(&daemon.state).await;
+    let stranger = new_session(&daemon.state).await;
     let uri = daemon.upload_to(&owner, b"2026-10-30 trace").await;
 
     for (session_id, why) in [
@@ -465,7 +452,7 @@ async fn a_path_linked_only_by_another_session_is_not_found() {
     std::fs::write(&shot, b"png bytes").expect("written");
     let uri = media_uri(&uniji_daemon::media::path_media_id(&shot));
     daemon.link_in_a_transcript(&uri).await;
-    let other = daemon.new_session().await;
+    let other = new_session(&daemon.state).await;
 
     let elsewhere = daemon
         .fetch_as(Some(&other), &uri)
@@ -675,7 +662,7 @@ async fn a_binary_file_in_a_root_answers_as_an_absent_one() {
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 #[tokio::test]
-async fn an_image_in_a_root_is_fetched_whole_with_the_type_its_bytes_name() {
+async fn an_image_or_a_pdf_in_a_root_is_fetched_whole_with_the_type_its_bytes_name() {
     let daemon = Daemon::rooted();
     for (name, bytes, mime_type) in [
         ("shot.png", PNG_SIGNATURE, "image/png"),
@@ -683,6 +670,11 @@ async fn an_image_in_a_root_is_fetched_whole_with_the_type_its_bytes_name() {
         ("loop.gif", b"GIF89a\x01\0\x01\0", "image/gif"),
         ("still.webp", b"RIFF\x04\0\0\0WEBPVP8 ", "image/webp"),
         ("unnamed", PNG_SIGNATURE, "image/png"),
+        (
+            "paper.pdf",
+            b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n",
+            "application/pdf",
+        ),
     ] {
         let path = daemon.root().join(name);
         std::fs::write(&path, bytes).expect("written");
@@ -706,17 +698,17 @@ async fn a_file_named_as_an_image_is_served_as_what_its_bytes_are() {
     let daemon = Daemon::rooted();
     let text = daemon.root().join("notes.png");
     std::fs::write(&text, b"plain words").expect("written");
-    let pdf = daemon.root().join("paper.png");
-    std::fs::write(&pdf, b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n").expect("written");
+    let zip = daemon.root().join("bundle.png");
+    std::fs::write(&zip, b"PK\x03\x04\x14\0\0\0").expect("written");
 
     let fetched = daemon
         .fetch(&file_uri(&canonical(&text)))
         .await
         .expect("fetched");
     let refused = daemon
-        .fetch(&file_uri(&canonical(&pdf)))
+        .fetch(&file_uri(&canonical(&zip)))
         .await
-        .expect_err("neither text nor an image");
+        .expect_err("no type a path serves");
 
     assert_eq!(
         fetched.mime_type.as_ref().map(|mime| &*mime.0),

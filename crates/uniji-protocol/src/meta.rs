@@ -61,6 +61,10 @@ pub mod key {
     /// In `capabilities.session._meta`: a row carries `pendingArchive`, and the server serves
     /// `_sh.uniji/session/disarm_archive`.
     pub const PENDING_ARCHIVE: &str = "sh.uniji/pendingArchive";
+    /// In `capabilities.session._meta`: the server serves `_sh.uniji/session/diff`.
+    pub const DIFF: &str = "sh.uniji/diff";
+    /// In `capabilities.session._meta`: the server serves `_sh.uniji/session/references`.
+    pub const REFERENCES: &str = "sh.uniji/references";
     /// On `session/options`, and in `capabilities.session._meta`: a preview
     /// takes an adapter and starting values.
     pub const SESSION_OPTIONS: &str = "sh.uniji/sessionOptions";
@@ -140,6 +144,8 @@ pub mod key {
         PARENT,
         ATTENTION,
         PENDING_ARCHIVE,
+        DIFF,
+        REFERENCES,
         SESSION_OPTIONS,
         SESSION,
         SESSION_NEW,

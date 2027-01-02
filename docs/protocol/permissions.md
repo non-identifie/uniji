@@ -271,6 +271,11 @@ The transcript is the server's, so the server does it:
 - A client folds that entry or patch like any other, and MUST NOT make an entry of its own.
   Describing a pending request, it SHOULD read what the subject leaves out off the call the
   subject names.
+- A call that carries a [`description`](./tool-calls.md#what-each-kind-carries) keeps it when
+  `toolCall` leaves it out, and the server then sends the subject with the call's
+  `_meta["sh.uniji/toolCall"]` whole but for its
+  [`explanation`](./tool-calls.md#explaining-a-command), so the request shows it as the call does. The subject's
+  `kind` may still be absent: it is the call's.
 - A `command` subject carries no `toolCall` and changes no call.
 - Where the agent names no call, the server mints the `toolCallId`, and names it after the
   request's `permissionId`. Nothing else reports on that call, so the server MUST give it a

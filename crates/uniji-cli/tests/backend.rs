@@ -8,12 +8,11 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use uniji_cli::ServerKind;
-use uniji_cli::backend::{
-    self, AddContext, AddRequest, Pairing, Selection, SshProbe, UreqPairing, pair_url,
-};
+use uniji_cli::backend::{self, AddContext, AddRequest, Pairing, SshProbe, UreqPairing, pair_url};
 use uniji_cli::pair::{Secret, pairing_link};
 use uniji_cli::server_kind::{Asking, ReadOut};
 use uniji_cli::tui::Translator;
+use uniji_client::backends::Declared;
 use uniji_config::{BackendKind, Credential, CredentialStore, SecretStore, UserConfig};
 use uniji_server::devices::{DEVICES_FILE, DeviceStore};
 
@@ -95,6 +94,7 @@ struct Machine {
     secrets: SecretStore,
     translator: Translator,
     relays_by_default: bool,
+    kinds: Vec<ServerKind>,
 }
 
 impl Machine {
@@ -115,6 +115,7 @@ impl Machine {
             secrets: SecretStore::at(dir_secrets),
             translator,
             relays_by_default: false,
+            kinds: kinds(),
         }
     }
 
@@ -138,22 +139,42 @@ impl Machine {
         UserConfig::load_from(&self.config).expect("loads")
     }
 
+    fn context(&self) -> AddContext<'_> {
+        AddContext {
+            config_path: &self.config,
+            credentials: &self.credentials,
+            secrets: &self.secrets,
+            pairing: &NoPairing,
+            translator: &self.translator,
+            ask: &no_prompt,
+            device_name: "laptop",
+            ssh: &no_ssh,
+            kinds: &self.kinds,
+            relays_by_default: self.relays_by_default,
+        }
+    }
+
+    fn held(&self, id: &str) -> Option<Credential> {
+        self.credentials.get(id).expect("reads")
+    }
+
+    fn relayed_token(&self, id: &str) -> Option<String> {
+        self.secrets.servers().expect("reads").remove(id)?.token
+    }
+
+    fn written(&self) -> String {
+        std::fs::read_to_string(&self.config).expect("reads")
+    }
+
     fn add_with(&self, request: AddRequest, pairing: &dyn Pairing, answer: &str) -> Result<String> {
         let ask = |_: &str| Ok(answer.to_string());
         let mut out = Vec::new();
         backend::add(
             request,
             &AddContext {
-                config_path: &self.config,
-                credentials: &self.credentials,
-                secrets: &self.secrets,
                 pairing,
-                translator: &self.translator,
                 ask: &ask,
-                device_name: "laptop",
-                ssh: &NoSsh,
-                kinds: &kinds(),
-                relays_by_default: self.relays_by_default,
+                ..self.context()
             },
             &mut out,
         )?;
@@ -177,16 +198,9 @@ impl Machine {
         backend::add(
             request,
             &AddContext {
-                config_path: &self.config,
-                credentials: &self.credentials,
-                secrets: &self.secrets,
-                pairing: &NoPairing,
-                translator: &self.translator,
                 ask: &ask,
-                device_name: "laptop",
-                ssh: &NoSsh,
                 kinds: &[ServerKind::ahp()],
-                relays_by_default: self.relays_by_default,
+                ..self.context()
             },
             &mut out,
         )?;
@@ -219,18 +233,10 @@ fn vs_code_is_declared_with_neither_an_address_nor_a_credential() {
     let machine = Machine::default_instance();
     let refuse_to_answer = |_: &str| -> Result<String> { bail!("nothing is asked") };
     let mut out = Vec::new();
-    let kinds = kinds();
     let context = AddContext {
-        config_path: &machine.config,
-        credentials: &machine.credentials,
-        secrets: &machine.secrets,
-        pairing: &NoPairing,
-        translator: &machine.translator,
         ask: &refuse_to_answer,
-        device_name: "laptop",
-        ssh: &NoSsh,
-        kinds: &kinds,
         relays_by_default: true,
+        ..machine.context()
     };
     backend::add(vscode(), &context, &mut out).expect("declares it");
     backend::add(vscode(), &context, &mut out).expect("keeps it");
@@ -241,7 +247,7 @@ fn vs_code_is_declared_with_neither_an_address_nor_a_credential() {
         "added vscode (vscode)\nrelayed by the daemon once it restarts\n\
          kept vscode (vscode)\nrelayed by the daemon once it restarts\n"
     );
-    let written = std::fs::read_to_string(&machine.config).expect("reads");
+    let written = machine.written();
     assert_eq!(written.trim(), "[servers.vscode]\nkind = \"vscode\"");
     assert!(!machine.secrets.path().exists());
     assert!(!machine.credentials.path().exists());
@@ -289,12 +295,8 @@ impl Pairing for NoPairing {
     }
 }
 
-struct NoSsh;
-
-impl SshProbe for NoSsh {
-    fn version(&self, address: &str, _: &str) -> Result<Option<String>> {
-        panic!("no ssh expected, got one to {address}")
-    }
+fn no_ssh(address: &str, _: &str) -> Result<Option<String>> {
+    panic!("no ssh expected, got one to {address}")
 }
 
 /// A host that answers with `version`, or has no such command when it is `None`,
@@ -304,41 +306,32 @@ struct Host {
     probes: std::sync::Mutex<Vec<String>>,
 }
 
-impl SshProbe for Host {
-    fn version(&self, address: &str, command: &str) -> Result<Option<String>> {
+impl Host {
+    fn version(&self, address: &str, command: &str) -> Option<String> {
         self.probes
             .lock()
             .expect("unpoisoned")
             .push(format!("{address} {command}"));
-        Ok(self.version.map(str::to_string))
+        self.version.map(str::to_string)
     }
 }
 
-struct Unreachable;
+fn no_prompt(what: &str) -> Result<String> {
+    panic!("nothing to ask, asked for {what}")
+}
 
-impl SshProbe for Unreachable {
-    fn version(&self, address: &str, _: &str) -> Result<Option<String>> {
-        anyhow::bail!("ssh could not log in to {address}")
-    }
+fn unreachable(address: &str, _: &str) -> Result<Option<String>> {
+    anyhow::bail!("ssh could not log in to {address}")
 }
 
 impl Machine {
-    fn add_over_ssh(&self, request: AddRequest, host: &dyn SshProbe) -> Result<String> {
-        let ask = |what: &str| -> Result<String> { panic!("nothing to ask, asked for {what}") };
+    fn add_over_ssh(&self, request: AddRequest, host: SshProbe<'_>) -> Result<String> {
         let mut out = Vec::new();
         backend::add(
             request,
             &AddContext {
-                config_path: &self.config,
-                credentials: &self.credentials,
-                secrets: &self.secrets,
-                pairing: &NoPairing,
-                translator: &self.translator,
-                ask: &ask,
-                device_name: "laptop",
                 ssh: host,
-                kinds: &kinds(),
-                relays_by_default: false,
+                ..self.context()
             },
             &mut out,
         )?;
@@ -355,7 +348,9 @@ fn an_ssh_address_is_declared_after_asking_the_host_for_its_uniji() {
     };
 
     let out = machine
-        .add_over_ssh(link("ssh://me@server.example:2222"), &host)
+        .add_over_ssh(link("ssh://me@server.example:2222"), &|address, command| {
+            Ok(host.version(address, command))
+        })
         .expect("adds");
 
     assert_eq!(
@@ -369,7 +364,7 @@ fn an_ssh_address_is_declared_after_asking_the_host_for_its_uniji() {
     let server = &machine.config().backends["server"];
     assert_eq!(server.kind, BackendKind::SSH);
     assert_eq!(server.ssh_command(), None);
-    assert_eq!(machine.credentials.get("server").expect("reads"), None);
+    assert_eq!(machine.held("server"), None);
 }
 
 #[test]
@@ -388,7 +383,7 @@ fn a_host_without_uniji_gets_the_install_line_and_no_copied_binary() {
                 command: Some("/opt/uniji/bin/uniji".to_string()),
                 ..AddRequest::default()
             },
-            &host,
+            &|address, command| Ok(host.version(address, command)),
         )
         .expect("adds");
 
@@ -412,7 +407,9 @@ fn adding_a_declared_ssh_backend_again_with_a_command_keeps_the_command() {
         probes: std::sync::Mutex::default(),
     };
     machine
-        .add_over_ssh(link("ssh://server"), &missing)
+        .add_over_ssh(link("ssh://server"), &|address, command| {
+            Ok(missing.version(address, command))
+        })
         .expect("adds");
     let found = Host {
         version: Some("uniji 0.9.0 (abc)"),
@@ -426,7 +423,7 @@ fn adding_a_declared_ssh_backend_again_with_a_command_keeps_the_command() {
                 command: Some("/opt/uniji/bin/uniji".to_string()),
                 ..AddRequest::default()
             },
-            &found,
+            &|address, command| Ok(found.version(address, command)),
         )
         .expect("adds again");
 
@@ -446,7 +443,7 @@ fn a_host_ssh_cannot_log_in_to_is_not_declared() {
     let machine = Machine::new();
 
     let refused = machine
-        .add_over_ssh(link("ssh://server"), &Unreachable)
+        .add_over_ssh(link("ssh://server"), &unreachable)
         .expect_err("refused");
 
     assert!(
@@ -527,13 +524,11 @@ async fn a_uniji_link_trades_its_code_and_keeps_only_the_token() {
     assert_eq!(declared.kind, BackendKind::UNIJI);
     assert_eq!(declared.address, address);
     assert_eq!(declared.name.as_deref(), Some("Home"));
-    let written = std::fs::read_to_string(&machine.config).expect("reads");
+    let written = machine.written();
     assert!(!written.contains(&code), "{written}");
 
     let token = machine
-        .credentials
-        .get("home")
-        .expect("reads")
+        .held("home")
         .and_then(|credential| credential.token)
         .expect("a token");
     assert!(devices.admit(&token).is_some());
@@ -575,13 +570,7 @@ async fn adding_a_backend_that_has_a_token_re_keys_its_device() {
         })
         .await
         .expect("adds");
-        tokens.push(
-            machine
-                .credentials
-                .get("home")
-                .expect("reads")
-                .and_then(|c| c.token),
-        );
+        tokens.push(machine.held("home").and_then(|c| c.token));
         if tokens.len() == 2 {
             assert!(said.starts_with("kept home"), "{said}");
             assert!(
@@ -625,7 +614,7 @@ fn a_translators_token_is_kept_without_a_trade() {
     let text = pairing_link("wss://work.example.ts.net", Secret::Token("abc123"), None);
     machine.add(link(&text), "").expect("adds");
     assert_eq!(
-        machine.credentials.get("work").expect("reads"),
+        machine.held("work"),
         Some(Credential {
             token: Some("abc123".into()),
             ..Credential::default()
@@ -664,13 +653,13 @@ fn a_kinds_login_asks_for_its_password_and_the_username_stays_in_the_file() {
     let declared = &machine.config().backends["dash"];
     assert_eq!(declared.username(), Some("operator"));
     assert_eq!(
-        machine.credentials.get("dash").expect("reads"),
+        machine.held("dash"),
         Some(Credential {
             password: Some("hunter2".into()),
             ..Credential::default()
         })
     );
-    let written = std::fs::read_to_string(&machine.config).expect("reads");
+    let written = machine.written();
     assert!(
         !written.contains("hunter2") && !written.contains("ignored"),
         "{written}"
@@ -712,13 +701,9 @@ fn a_kinds_address_reader_declares_the_address_it_reads_and_keeps_the_link_secre
         .expect("adds");
     let declared = &machine.config().backends["desk"];
     assert_eq!(declared.address, "relay://offer=abc");
-    let credential = machine
-        .credentials
-        .get("desk")
-        .expect("reads")
-        .expect("kept");
+    let credential = machine.held("desk").expect("kept");
     assert_eq!(credential.field("pairing-link"), Some(PAIRING));
-    let written = std::fs::read_to_string(&machine.config).expect("reads");
+    let written = machine.written();
     assert!(!written.contains("pair.example"), "{written}");
 }
 
@@ -736,12 +721,7 @@ fn a_kinds_login_asks_for_its_token() {
         )
         .expect("adds");
     assert_eq!(
-        machine
-            .credentials
-            .get("desk")
-            .expect("reads")
-            .and_then(|c| c.token)
-            .as_deref(),
+        machine.held("desk").and_then(|c| c.token).as_deref(),
         Some("a-token")
     );
 }
@@ -754,11 +734,8 @@ fn a_declared_backend_is_added_again_by_its_id_and_its_table_is_kept() {
     std::fs::write(&machine.config, source).expect("writes");
     let said = machine.add(link("dash"), "pw").expect("adds");
     assert!(said.starts_with("kept dash"), "{said}");
-    assert_eq!(
-        std::fs::read_to_string(&machine.config).expect("reads"),
-        source
-    );
-    assert!(machine.credentials.get("dash").expect("reads").is_some());
+    assert_eq!(machine.written(), source);
+    assert!(machine.held("dash").is_some());
 
     let err = machine.add(link("nowhere"), "pw").expect_err("refused");
     assert!(
@@ -803,7 +780,7 @@ fn list_prints_every_field_and_no_secret() {
         &machine.config,
         format!(
             "{}\n[servers.work]\nkind = \"uniji\"\naddress = \"wss://work\"\noff = true\n",
-            std::fs::read_to_string(&machine.config).expect("reads")
+            machine.written()
         ),
     )
     .expect("writes");
@@ -871,7 +848,7 @@ fn remove_deletes_the_table_and_credential_and_says_the_device_stays_paired() {
     assert!(said.contains("not revoked on the host"), "{said}");
     assert!(said.contains("uniji device revoke"), "{said}");
     assert!(machine.config().backends.is_empty());
-    assert_eq!(machine.credentials.get("work").expect("reads"), None);
+    assert_eq!(machine.held("work"), None);
 
     let err = backend::remove(
         "work",
@@ -885,17 +862,14 @@ fn remove_deletes_the_table_and_credential_and_says_the_device_stays_paired() {
     assert!(err.to_string().contains("no server work"), "{err}");
 }
 
-fn selecting(machine: &Machine, flag: Option<&str>) -> Result<Selection> {
+fn selecting(machine: &Machine, flag: Option<&str>) -> Result<Option<Declared>> {
     backend::select(&machine.config(), flag, &machine.credentials)
 }
 
 #[test]
 fn the_flag_wins_over_sessions_backend_and_neither_is_the_local_daemon() {
     let machine = Machine::new();
-    assert!(matches!(
-        selecting(&machine, None).expect("local"),
-        Selection::Local
-    ));
+    assert!(selecting(&machine, None).expect("local").is_none());
     machine
         .add(
             link(&pairing_link("wss://work", Secret::Token("t"), None)),
@@ -910,21 +884,18 @@ fn the_flag_wins_over_sessions_backend_and_neither_is_the_local_daemon() {
         .expect("adds");
     std::fs::write(
         &machine.config,
-        format!(
-            "[sessions]\nserver = \"work\"\n{}",
-            std::fs::read_to_string(&machine.config).expect("reads")
-        ),
+        format!("[sessions]\nserver = \"work\"\n{}", machine.written()),
     )
     .expect("writes");
 
-    let Selection::Remote(chosen) = selecting(&machine, None).expect("selects") else {
+    let Some(chosen) = selecting(&machine, None).expect("selects") else {
         panic!("sessions.server names work");
     };
-    assert_eq!(chosen.id, "work");
-    let Selection::Remote(chosen) = selecting(&machine, Some("desk")).expect("selects") else {
+    assert_eq!(chosen.id, "work".into());
+    let Some(chosen) = selecting(&machine, Some("desk")).expect("selects") else {
         panic!("--server names desk");
     };
-    assert_eq!(chosen.id, "desk");
+    assert_eq!(chosen.id, "desk".into());
     assert_eq!(chosen.credential.token.as_deref(), Some("m"));
 }
 
@@ -1030,12 +1001,7 @@ fn a_declared_backend_without_a_username_gets_the_one_given() {
         .expect("adds");
     assert_eq!(machine.config().backends["dash"].username(), Some("op"));
     assert_eq!(
-        machine
-            .credentials
-            .get("dash")
-            .expect("reads")
-            .and_then(|c| c.password)
-            .as_deref(),
+        machine.held("dash").and_then(|c| c.password).as_deref(),
         Some("pw")
     );
 }
@@ -1060,11 +1026,8 @@ fn a_username_other_than_the_declared_one_is_refused_before_any_credential_chang
         )
         .expect_err("refused");
     assert!(err.to_string().contains("logs in as op"), "{err}");
-    assert_eq!(machine.credentials.get("dash").expect("reads"), Some(kept));
-    assert_eq!(
-        std::fs::read_to_string(&machine.config).expect("reads"),
-        source
-    );
+    assert_eq!(machine.held("dash"), Some(kept));
+    assert_eq!(machine.written(), source);
 }
 
 #[test]
@@ -1076,17 +1039,9 @@ fn a_declared_username_is_carried_when_none_is_given() {
         .add(link("uniji://server/add?kind=dashboard&address=dash"), "pw")
         .expect("adds with the declared login");
     assert!(said.starts_with("kept dash"), "{said}");
+    assert_eq!(machine.written(), source);
     assert_eq!(
-        std::fs::read_to_string(&machine.config).expect("reads"),
-        source
-    );
-    assert_eq!(
-        machine
-            .credentials
-            .get("dash")
-            .expect("reads")
-            .and_then(|c| c.password)
-            .as_deref(),
+        machine.held("dash").and_then(|c| c.password).as_deref(),
         Some("pw")
     );
 }
@@ -1097,26 +1052,15 @@ fn an_edit_made_while_the_password_is_asked_survives() {
     let machine = Machine::new();
     declare(&machine, "# mine\n");
     let ask = |_: &str| {
-        let edited = format!(
-            "{}[files]\nroots = [\"/srv\"]\n",
-            std::fs::read_to_string(&machine.config).expect("reads")
-        );
+        let edited = format!("{}[files]\nroots = [\"/srv\"]\n", machine.written());
         std::fs::write(&machine.config, edited).expect("writes");
         Ok("pw".to_string())
     };
     backend::add(
         link("uniji://server/add?kind=dashboard&address=dash&username=op"),
         &AddContext {
-            config_path: &machine.config,
-            credentials: &machine.credentials,
-            secrets: &machine.secrets,
-            pairing: &NoPairing,
-            translator: &machine.translator,
             ask: &ask,
-            device_name: "laptop",
-            ssh: &NoSsh,
-            kinds: &kinds(),
-            relays_by_default: false,
+            ..machine.context()
         },
         &mut Vec::new(),
     )
@@ -1124,11 +1068,7 @@ fn an_edit_made_while_the_password_is_asked_survives() {
     let config = machine.config();
     assert_eq!(config.files.roots, [PathBuf::from("/srv")]);
     assert_eq!(config.backends["dash"].username(), Some("op"));
-    assert!(
-        std::fs::read_to_string(&machine.config)
-            .expect("reads")
-            .starts_with("# mine\n")
-    );
+    assert!(machine.written().starts_with("# mine\n"));
 }
 
 #[test]
@@ -1136,33 +1076,18 @@ fn an_id_beside_a_declared_backend_is_refused_before_any_prompt() {
     let machine = Machine::new();
     let source = "[servers.dash]\nkind = \"dashboard\"\naddress = \"dash\"\n\n[servers.dash.dashboard]\nusername = \"op\"\n";
     declare(&machine, source);
-    let ask = |_: &str| -> Result<String> { panic!("no prompt expected") };
     let err = backend::add(
         AddRequest {
             id: Some("other".into()),
             ..link("dash")
         },
-        &AddContext {
-            config_path: &machine.config,
-            credentials: &machine.credentials,
-            secrets: &machine.secrets,
-            pairing: &NoPairing,
-            translator: &machine.translator,
-            ask: &ask,
-            device_name: "laptop",
-            ssh: &NoSsh,
-            kinds: &kinds(),
-            relays_by_default: false,
-        },
+        &machine.context(),
         &mut Vec::new(),
     )
     .expect_err("refused");
     assert!(err.to_string().contains("--id"), "{err}");
-    assert_eq!(machine.credentials.get("dash").expect("reads"), None);
-    assert_eq!(
-        std::fs::read_to_string(&machine.config).expect("reads"),
-        source
-    );
+    assert_eq!(machine.held("dash"), None);
+    assert_eq!(machine.written(), source);
 }
 
 #[test]
@@ -1188,22 +1113,14 @@ fn an_address_edited_while_the_password_is_asked_leaves_the_credential_as_it_was
     let err = backend::add(
         link("dash"),
         &AddContext {
-            config_path: &machine.config,
-            credentials: &machine.credentials,
-            secrets: &machine.secrets,
-            pairing: &NoPairing,
-            translator: &machine.translator,
             ask: &ask,
-            device_name: "laptop",
-            ssh: &NoSsh,
-            kinds: &kinds(),
-            relays_by_default: false,
+            ..machine.context()
         },
         &mut Vec::new(),
     )
     .expect_err("the entry changed under the prompt");
     assert!(err.to_string().contains("already declares"), "{err}");
-    assert_eq!(machine.credentials.get("dash").expect("reads"), Some(kept));
+    assert_eq!(machine.held("dash"), Some(kept));
 }
 
 /// A pairing whose trade succeeds and then breaks the file it will be declared in.
@@ -1233,12 +1150,7 @@ fn a_config_failure_after_the_trade_keeps_the_token_and_says_how_to_finish() {
         "{message}"
     );
     assert_eq!(
-        machine
-            .credentials
-            .get("work")
-            .expect("reads")
-            .and_then(|c| c.token)
-            .as_deref(),
+        machine.held("work").and_then(|c| c.token).as_deref(),
         Some("rekeyed")
     );
 
@@ -1257,12 +1169,7 @@ fn a_config_failure_after_the_trade_keeps_the_token_and_says_how_to_finish() {
     assert!(said.starts_with("added work"), "{said}");
     assert!(machine.config().backends.contains_key("work"));
     assert_eq!(
-        machine
-            .credentials
-            .get("work")
-            .expect("reads")
-            .and_then(|c| c.token)
-            .as_deref(),
+        machine.held("work").and_then(|c| c.token).as_deref(),
         Some("rekeyed")
     );
 }
@@ -1316,33 +1223,24 @@ fn a_backend_declared_under_config_resolves_and_is_selected() {
         "{:?}",
         layered.changed()
     );
-    let Selection::Remote(chosen) =
+    let Some(chosen) =
         backend::select(&layered.config, None, &machine.credentials).expect("selects")
     else {
         panic!("--config sessions.server names work");
     };
-    assert_eq!(chosen.id, "work");
+    assert_eq!(chosen.id, "work".into());
     assert!(Setting::parse("servers.work.password=x").is_err());
 }
 
 #[test]
 fn the_public_build_refuses_a_kind_it_leaves_out_before_any_prompt() {
     let machine = Machine::new();
-    let ask = |_: &str| -> Result<String> { panic!("no prompt expected") };
     let add = |request| {
         backend::add(
             request,
             &AddContext {
-                config_path: &machine.config,
-                credentials: &machine.credentials,
-                secrets: &machine.secrets,
-                pairing: &NoPairing,
-                translator: &machine.translator,
-                ask: &ask,
-                device_name: "laptop",
-                ssh: &NoSsh,
                 kinds: &[ServerKind::uniji(), ServerKind::ssh()],
-                relays_by_default: false,
+                ..machine.context()
             },
             &mut Vec::new(),
         )
@@ -1367,7 +1265,7 @@ fn the_public_build_refuses_a_kind_it_leaves_out_before_any_prompt() {
         );
     }
     assert!(!machine.config.exists());
-    assert_eq!(machine.credentials.get("desk").expect("reads"), None);
+    assert_eq!(machine.held("desk"), None);
 }
 
 fn relaying(source: &str) -> AddRequest {
@@ -1389,12 +1287,7 @@ fn a_relayed_server_keeps_its_credential_in_the_daemons_secrets_alone() {
     assert!(said.contains("relayed by the daemon"), "{said}");
     assert!(!said.contains("a-token"), "{said}");
     assert!(machine.config().backends["desk"].relays());
-    assert_eq!(
-        machine.secrets.servers().expect("reads")["desk"]
-            .token
-            .as_deref(),
-        Some("a-token")
-    );
+    assert_eq!(machine.relayed_token("desk").as_deref(), Some("a-token"));
     assert!(!machine.credentials.path().exists());
     let row = machine.list(true);
     let row: serde_json::Value = serde_json::from_str(&row).expect("json");
@@ -1420,8 +1313,8 @@ fn relaying_a_declared_server_moves_its_credential_without_asking_again() {
         .expect("adds");
     assert!(said.starts_with("kept desk"), "{said}");
     assert_eq!(machine.secrets.servers().expect("reads")["desk"], held);
-    assert_eq!(machine.credentials.get("desk").expect("reads"), None);
-    let written = std::fs::read_to_string(&machine.config).expect("reads");
+    assert_eq!(machine.held("desk"), None);
+    let written = machine.written();
     assert!(written.starts_with("# mine\n"), "{written}");
     assert!(machine.config().backends["desk"].relays());
 }
@@ -1438,12 +1331,7 @@ fn a_secret_handed_over_wins_over_the_one_held_when_relaying() {
         },
         "new",
     );
-    assert_eq!(
-        machine.secrets.servers().expect("reads")["desk"]
-            .token
-            .as_deref(),
-        Some("new")
-    );
+    assert_eq!(machine.relayed_token("desk").as_deref(), Some("new"));
     assert!(machine.credentials.all().expect("reads").is_empty());
 }
 
@@ -1457,12 +1345,7 @@ fn a_relayed_server_added_again_stays_relayed_and_takes_the_new_credential() {
     );
     add(link("desk"), "new");
     assert!(machine.config().backends["desk"].relays());
-    assert_eq!(
-        machine.secrets.servers().expect("reads")["desk"]
-            .token
-            .as_deref(),
-        Some("new")
-    );
+    assert_eq!(machine.relayed_token("desk").as_deref(), Some("new"));
     assert!(!machine.credentials.path().exists());
 }
 
@@ -1475,12 +1358,7 @@ fn the_default_instance_relays_a_server_unasked_and_writes_no_relay_key() {
     assert!(said.contains("relayed by the daemon"), "{said}");
     assert_eq!(machine.config().backends["desk"].relay, None);
     assert!(machine.settled().backends["desk"].relays());
-    assert_eq!(
-        machine.secrets.servers().expect("reads")["desk"]
-            .token
-            .as_deref(),
-        Some("t")
-    );
+    assert_eq!(machine.relayed_token("desk").as_deref(), Some("t"));
     assert!(!machine.credentials.path().exists());
 }
 
@@ -1494,11 +1372,7 @@ fn no_relay_writes_relay_false_and_keeps_the_credential_for_clients() {
     machine.add(request, "t").expect("adds");
     assert_eq!(machine.config().backends["desk"].relay, Some(false));
     assert_eq!(
-        machine
-            .credentials
-            .get("desk")
-            .expect("reads")
-            .and_then(|held| held.token),
+        machine.held("desk").and_then(|held| held.token),
         Some("t".into())
     );
     assert!(!machine.secrets.path().exists());
@@ -1517,11 +1391,7 @@ fn no_relay_on_a_relayed_server_moves_its_credential_back_without_asking() {
     machine.add(request, "").expect("adds");
     assert_eq!(machine.config().backends["desk"].relay, Some(false));
     assert_eq!(
-        machine
-            .credentials
-            .get("desk")
-            .expect("reads")
-            .and_then(|held| held.token),
+        machine.held("desk").and_then(|held| held.token),
         Some("t".into())
     );
     assert!(machine.secrets.servers().expect("reads").is_empty());
@@ -1534,7 +1404,7 @@ fn another_instance_relays_only_a_server_marked_relay() {
         .add(link("uniji://server/add?kind=keyed&address=desk"), "t")
         .expect("adds");
     assert!(!machine.settled().backends["desk"].relays());
-    assert!(machine.credentials.get("desk").expect("reads").is_some());
+    assert!(machine.held("desk").is_some());
     machine
         .add(relaying("uniji://server/add?kind=keyed&address=attic"), "t")
         .expect("adds");
@@ -1567,7 +1437,7 @@ fn a_server_added_before_relaying_was_the_default_says_how_to_move_its_credentia
     );
     machine.add(link("desk"), "not asked for").expect("adds");
     assert_eq!(machine.secrets.servers().expect("reads")["desk"], held);
-    assert_eq!(machine.credentials.get("desk").expect("reads"), None);
+    assert_eq!(machine.held("desk"), None);
     assert!(!machine.list(false).contains("moves it"));
 }
 
@@ -1599,12 +1469,7 @@ fn a_daemon_relayed_from_its_pairing_code_keeps_its_device_token_in_the_daemons_
     assert_eq!(pairing.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(said.contains("relayed by the daemon"), "{said}");
     assert!(machine.config().backends["desk"].is_relayed());
-    assert_eq!(
-        machine.secrets.servers().expect("reads")["desk"]
-            .token
-            .as_deref(),
-        Some("minted")
-    );
+    assert_eq!(machine.relayed_token("desk").as_deref(), Some("minted"));
     assert!(!machine.credentials.path().exists());
 }
 
@@ -1658,12 +1523,9 @@ fn a_command_given_for_a_server_that_is_not_ssh_is_refused() {
     assert!(!machine.config.exists());
 
     machine.add(link(new), "t").expect("adds");
-    let written = std::fs::read_to_string(&machine.config).expect("reads");
+    let written = machine.written();
     machine.add(commanding("desk"), "t").expect_err("refused");
-    assert_eq!(
-        std::fs::read_to_string(&machine.config).expect("reads"),
-        written
-    );
+    assert_eq!(machine.written(), written);
 }
 
 #[test]
@@ -1685,14 +1547,10 @@ fn an_ahp_server_keeps_the_hosts_token_and_the_agents_sign_in_in_its_credential(
         )
         .expect("adds");
 
-    let kept = machine
-        .credentials
-        .get("desk")
-        .expect("reads")
-        .expect("kept");
+    let kept = machine.held("desk").expect("kept");
     assert_eq!(kept.token.as_deref(), Some("host-secret"));
     assert_eq!(kept.field("resource-token"), Some("ghp_agent"));
-    let written = std::fs::read_to_string(&machine.config).expect("reads");
+    let written = machine.written();
     assert!(!written.contains("ghp_agent"), "{written}");
 }
 
@@ -1725,11 +1583,7 @@ fn an_ahp_link_carries_no_agent_token() {
         )
         .expect("adds");
 
-    let kept = machine
-        .credentials
-        .get("desk")
-        .expect("reads")
-        .expect("kept");
+    let kept = machine.held("desk").expect("kept");
     assert_eq!(kept.token.as_deref(), Some("t"));
     assert_eq!(kept.field("resource-token"), None);
 }
@@ -1743,11 +1597,7 @@ fn an_ahp_server_declared_again_keeps_the_sign_in_it_holds() {
         .add_ahp(link("desk"), &[])
         .expect("kept without a prompt");
 
-    let kept = machine
-        .credentials
-        .get("desk")
-        .expect("reads")
-        .expect("kept");
+    let kept = machine.held("desk").expect("kept");
     assert_eq!(kept.token.as_deref(), Some("t"));
     assert_eq!(kept.field("resource-token"), Some("ghp_agent"));
 }
@@ -1766,11 +1616,7 @@ fn an_ahp_link_rotating_the_host_token_keeps_the_agent_token_the_server_holds() 
         )
         .expect("rotates the host's token");
 
-    let kept = machine
-        .credentials
-        .get("desk")
-        .expect("reads")
-        .expect("kept");
+    let kept = machine.held("desk").expect("kept");
     assert_eq!(kept.token.as_deref(), Some("t2"));
     assert_eq!(kept.field("resource-token"), Some("ghp_1"));
 }
@@ -1791,11 +1637,7 @@ fn an_ahp_host_that_prints_no_token_still_takes_a_sign_in() {
         )
         .expect("adds");
 
-    let kept = machine
-        .credentials
-        .get("desk")
-        .expect("reads")
-        .expect("kept");
+    let kept = machine.held("desk").expect("kept");
     assert_eq!(kept.token, None);
     assert_eq!(kept.field("resource-token"), Some("ghp_agent"));
 }
@@ -1814,11 +1656,7 @@ fn an_ahp_link_with_only_an_agent_token_changes_nothing_the_server_holds() {
         )
         .expect("kept without a prompt");
 
-    let kept = machine
-        .credentials
-        .get("desk")
-        .expect("reads")
-        .expect("kept");
+    let kept = machine.held("desk").expect("kept");
     assert_eq!(kept.token.as_deref(), Some("t1"));
     assert_eq!(kept.field("resource-token"), Some("ghp_1"));
 }

@@ -4,11 +4,11 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use uniji_protocol::initialize::InitializeRequestExt;
 
+use crate::calls::{acp_session_id, allow, bound, start};
 use agent_client_protocol::v1::schema::{
     CompactionStatus, CompactionUpdate, SessionUpdate, ToolCall, ToolCallStatus, ToolCallUpdate,
-    ToolCallUpdateFields,
+    ToolCallUpdateFields, ToolKind,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -20,24 +20,24 @@ use uniji_daemon::restore::restore;
 use uniji_daemon::sequence::SequencedEvent;
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{
-    CancelLog, Gate, PermissionLog, PromptLog, StubProposal, Wake, asking_stub_runner,
-    dies_once_runner, erroring_stub_runner, harness_pushing, waking_stub_runner,
+    CancelLog, Gate, PermissionLog, PromptLog, StubAsk, StubProposal, Wake, asking_stub_runner,
+    dies_once_runner, erroring_stub_runner, harness_pushing, sequenced_asking_stub_runner,
+    waking_stub_runner,
 };
 use uniji_protocol::daemon::DaemonRequest;
 use uniji_protocol::daemon::NeedsUserRequest;
-use uniji_protocol::entry::v2;
+use uniji_protocol::initialize::InitializeRequestExt as _;
 use uniji_protocol::{
     Envelope,
     event::Event,
     initialize::{Implementation, InitializeRequest},
     notification,
-    permission::RespondPermissionRequest,
     prompt::{PromptRequest, PromptRequestExt},
     push::{ClientPresenceNotification, PushEvent, PushKey, PushRegisterRequest},
     request::ClientRequest,
     session::{
-        DismissAttentionRequest, ListSessionsRequest, NewSessionRequest, NewSessionResponse,
-        ResumeSessionRequest, SessionId, SessionInfo, SessionMark, SetMarkRequest,
+        DismissAttentionRequest, ListSessionsRequest, NewSessionRequest, ResumeSessionRequest,
+        SessionId, SessionInfo, SessionMark, SetMarkRequest,
     },
 };
 use uniji_server::devices::{DEVICES_FILE, DeviceStore};
@@ -54,7 +54,7 @@ const QUICK: Timings = Timings {
 };
 
 #[derive(Clone, Default)]
-struct PushService {
+pub(crate) struct PushService {
     url: String,
     received: Arc<Mutex<Vec<(String, Value)>>>,
     answers: Arc<Mutex<VecDeque<u16>>>,
@@ -62,7 +62,7 @@ struct PushService {
 }
 
 impl PushService {
-    async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
         let service = Self {
             url: format!("http://{}", listener.local_addr().expect("bound")),
@@ -123,7 +123,7 @@ impl PushService {
         let _ = reader.get_mut().write_all(reply.as_bytes()).await;
     }
 
-    fn pushes(&self) -> Vec<Value> {
+    pub(crate) fn pushes(&self) -> Vec<Value> {
         self.received
             .lock()
             .expect("unpoisoned")
@@ -139,7 +139,7 @@ impl PushService {
             .collect()
     }
 
-    async fn until_pushed(&self, count: usize) {
+    pub(crate) async fn until_pushed(&self, count: usize) {
         tokio::time::timeout(SOON, async {
             while self.pushes().len() < count {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -185,7 +185,7 @@ async fn register_as(
 }
 
 async fn new_session_with(state: &Arc<SharedState>, notify: Option<bool>) -> SessionId {
-    new_session_from(
+    start(
         state,
         match notify {
             Some(notify) => NewSessionRequest::default().with_notify(notify),
@@ -193,16 +193,6 @@ async fn new_session_with(state: &Arc<SharedState>, notify: Option<bool>) -> Ses
         },
     )
     .await
-}
-
-async fn new_session_from(state: &Arc<SharedState>, request: NewSessionRequest) -> SessionId {
-    let result = handle_request(ClientRequest::NewSession(request), state)
-        .await
-        .expect("the adapter starts");
-    serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string()
 }
 
 async fn new_session(state: &Arc<SharedState>) -> SessionId {
@@ -287,20 +277,6 @@ async fn permission_asked(events: &mut broadcast::Receiver<SequencedEvent>) -> S
     })
     .await
     .expect("the agent asks")
-}
-
-async fn allow(state: &Arc<SharedState>, permission_id: String) {
-    handle_request(
-        ClientRequest::RespondPermission(RespondPermissionRequest {
-            permission_id,
-            outcome: v2::RequestPermissionOutcome::Selected(v2::SelectedPermissionOutcome::new(
-                "allow",
-            )),
-        }),
-        state,
-    )
-    .await
-    .expect("answered");
 }
 
 fn temp() -> tempfile::TempDir {
@@ -718,9 +694,7 @@ async fn a_set_aside_session_sends_only_needs_you() {
 const REASON: &str = "The draft is ready for a read";
 
 async fn needs_user(state: &Arc<SharedState>, session: &SessionId) {
-    let tokens = state.extensions.session_tokens();
-    let token = tokens.mint().expect("mints");
-    tokens.bind(&token, session.clone());
+    let token = bound(state, session);
     uniji_daemon::ipc::handle_daemon_request(
         DaemonRequest::NeedsUser(NeedsUserRequest {
             token,
@@ -751,6 +725,23 @@ async fn a_session_needing_a_user_sends_needs_you_and_no_finished() {
     service.until_pushed(1).await;
     tokio::time::sleep(NEVER).await;
     assert_eq!(service.events(), ["needsUser"]);
+}
+
+#[tokio::test]
+async fn a_session_whose_agent_asks_for_a_person_says_it_takes_a_prompt() {
+    let dir = temp();
+    let service = PushService::start().await;
+    let (state, _events, _wake) = plain(dir.path());
+    register_keyed(&state, &service).await;
+    let session = new_session(&state).await;
+
+    needs_user(&state, &session).await;
+
+    service.until_pushed(1).await;
+    let detail = detail_of(&service.pushes()[0]);
+    assert_eq!(detail["body"], REASON);
+    assert_eq!(detail["takesPrompt"], true);
+    assert!(detail.get("ask").is_none(), "{detail}");
 }
 
 #[tokio::test]
@@ -941,8 +932,7 @@ async fn an_unattended_session_never_finishes_and_keeps_it_across_a_restart() {
     let service = PushService::start().await;
     let (state, _events, _wake) = plain(dir.path());
     register(&state, &service, &ALL).await;
-    let unattended =
-        new_session_from(&state, NewSessionRequest::default().with_unattended(true)).await;
+    let unattended = start(&state, NewSessionRequest::default().with_unattended(true)).await;
     let attended = new_session(&state).await;
 
     prompt(&state, &unattended).await;
@@ -1264,4 +1254,284 @@ async fn register_refuses_a_key_that_cannot_seal() {
         .await
         .expect_err("refused");
     assert_eq!(refused.code, uniji_protocol::error_code::INVALID_PARAMS);
+}
+
+const WRITE_MAIN: StubAsk = StubAsk::Permission("Write src/main.rs");
+const WRITE_LIB: StubAsk = StubAsk::Permission("Write src/lib.rs");
+const WHICH_STORE: StubAsk = StubAsk::Question("Which store?");
+
+/// Long enough that a second ask is raised before the first's push is due.
+const BOTH_ASKED: Duration = Duration::from_secs(2);
+
+async fn asked(events: &mut broadcast::Receiver<SequencedEvent>) -> Event {
+    tokio::time::timeout(SOON, async {
+        loop {
+            let event = events
+                .recv()
+                .await
+                .expect("the daemon is still publishing")
+                .event;
+            if matches!(
+                event,
+                Event::PermissionRequested(_) | Event::ElicitationRequested(_)
+            ) {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("the agent asks")
+}
+
+/// A session whose agent raised the first of `asks`, and raises the rest once told to.
+struct Asking {
+    _dir: tempfile::TempDir,
+    service: PushService,
+    state: Arc<SharedState>,
+    events: broadcast::Receiver<SequencedEvent>,
+    next: Gate,
+    first: Event,
+}
+
+impl Asking {
+    async fn start(asks: &'static [StubAsk], hold: Duration) -> Self {
+        let dir = temp();
+        let service = PushService::start().await;
+        let next = Gate::closed();
+        let (state, mut events) = harness_pushing(
+            dir.path(),
+            vec![(
+                "stub".to_string(),
+                sequenced_asking_stub_runner("acp", asks, next.clone()),
+            )],
+            Timings { hold, ..QUICK },
+        );
+        register_keyed(&state, &service).await;
+        let session = new_session(&state).await;
+        tokio::spawn({
+            let state = state.clone();
+            async move { prompt(&state, &session).await }
+        });
+        let first = asked(&mut events).await;
+        Self {
+            _dir: dir,
+            service,
+            state,
+            events,
+            next,
+            first,
+        }
+    }
+
+    async fn raise_next(&mut self) -> Event {
+        self.next.open();
+        asked(&mut self.events).await
+    }
+}
+
+/// Registers a phone whose pushes [`body_of`] opens.
+pub(crate) async fn register_keyed(state: &Arc<SharedState>, service: &PushService) {
+    register_as(
+        state,
+        service,
+        &[PushEvent::NeedsUser],
+        "keyed",
+        Some(phone::key(&PHONE_PRIVATE, &PHONE_AUTH)),
+    )
+    .await
+    .expect("registered");
+}
+
+pub(crate) fn body_of(push: &Value) -> String {
+    detail_of(push)["body"]
+        .as_str()
+        .expect("a body")
+        .to_string()
+}
+
+fn detail_of(push: &Value) -> Value {
+    let ciphertext = push["ciphertext"].as_str().expect("a ciphertext");
+    let plaintext =
+        phone::decrypt(ciphertext, &PHONE_PRIVATE, &PHONE_AUTH).expect("sealed to the phone");
+    serde_json::from_slice(&plaintext).expect("JSON")
+}
+
+fn permission_id(asked: Event) -> String {
+    match asked {
+        Event::PermissionRequested(params) => params.permission_id,
+        other => panic!("a permission, got {other:?}"),
+    }
+}
+
+/// The `body` of the one push a session's `asks` send, all of them raised before it is due.
+async fn pushed_body(asks: &'static [StubAsk]) -> String {
+    body_of(&pushed(asks).await)
+}
+
+async fn pushed(asks: &'static [StubAsk]) -> Value {
+    let mut asking = Asking::start(asks, BOTH_ASKED).await;
+    for _ in 1..asks.len() {
+        asking.raise_next().await;
+    }
+    assert_eq!(
+        asking.service.events(),
+        Vec::<String>::new(),
+        "pushed too early"
+    );
+    asking.service.until_pushed(1).await;
+    asking.service.pushes().remove(0)
+}
+
+#[tokio::test]
+async fn a_question_pushes_its_message() {
+    assert_eq!(pushed_body(&[WHICH_STORE]).await, "Which store?");
+}
+
+#[tokio::test]
+async fn a_question_with_no_message_pushes_its_first_propertys_title() {
+    assert_eq!(pushed_body(&[StubAsk::Question("")]).await, "Store");
+}
+
+#[tokio::test]
+async fn a_question_raised_before_a_permission_pushes_the_questions_words() {
+    const ASKS: &[StubAsk] = &[WHICH_STORE, WRITE_MAIN];
+    assert_eq!(pushed_body(ASKS).await, "Which store?");
+}
+
+#[tokio::test]
+async fn a_permission_raised_before_a_question_pushes_the_permissions_words() {
+    const ASKS: &[StubAsk] = &[WRITE_MAIN, WHICH_STORE];
+    assert_eq!(pushed_body(ASKS).await, "Write src/main.rs");
+}
+
+#[tokio::test]
+async fn an_ask_raised_behind_one_pushes_only_once_it_is_the_oldest() {
+    let mut asking = Asking::start(&[WRITE_MAIN, WRITE_LIB], QUICK.hold).await;
+    asking.service.until_pushed(1).await;
+    asking.raise_next().await;
+    tokio::time::sleep(NEVER).await;
+    assert_eq!(asking.service.events(), ["needsUser"]);
+
+    allow(&asking.state, permission_id(asking.first)).await;
+    asking.service.until_pushed(2).await;
+    tokio::time::sleep(NEVER).await;
+
+    let bodies: Vec<String> = asking.service.pushes().iter().map(body_of).collect();
+    assert_eq!(bodies, ["Write src/main.rs", "Write src/lib.rs"]);
+}
+
+#[tokio::test]
+async fn two_permissions_answered_within_the_hold_send_nothing() {
+    let mut asking = Asking::start(&[WRITE_MAIN, WRITE_LIB], BOTH_ASKED).await;
+    let second = permission_id(asking.raise_next().await);
+    allow(&asking.state, permission_id(asking.first)).await;
+    allow(&asking.state, second).await;
+    tokio::time::sleep(BOTH_ASKED + NEVER).await;
+    assert_eq!(asking.service.events(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_idle_sessions_next_background_ask_pushes_once_it_is_the_oldest() {
+    let dir = temp();
+    let service = PushService::start().await;
+    let (state, mut events, wake) = plain(dir.path());
+    register_keyed(&state, &service).await;
+    let session = new_session(&state).await;
+    let acp = acp_session_id(&state, &session).await;
+
+    wake.ask_permission_titled(&acp, "first").expect("asks");
+    let first = permission_asked(&mut events).await;
+    service.until_pushed(1).await;
+    wake.ask_permission_titled(&acp, "second").expect("asks");
+    permission_asked(&mut events).await;
+    tokio::time::sleep(NEVER).await;
+    assert_eq!(service.events(), ["needsUser"]);
+
+    allow(&state, first).await;
+    service.until_pushed(2).await;
+    let bodies: Vec<String> = service.pushes().iter().map(body_of).collect();
+    assert_eq!(bodies, ["first", "second"]);
+    for push in service.pushes() {
+        let detail = detail_of(&push);
+        assert_eq!(detail["ask"], json!({}), "{detail}");
+        assert!(detail.get("takesPrompt").is_none(), "{detail}");
+    }
+}
+
+#[tokio::test]
+async fn a_command_permission_pushes_its_command_and_says_it_nowhere_else() {
+    const ASK: StubAsk = StubAsk::Call(
+        "Run command",
+        ToolKind::Execute,
+        r#"{"command": "git status", "description": "Show the tree"}"#,
+    );
+    let asking = Asking::start(&[ASK], QUICK.hold).await;
+    asking.service.until_pushed(1).await;
+
+    let push = &asking.service.pushes()[0];
+    assert!(!push.to_string().contains("git status"), "{push}");
+    let detail = detail_of(push);
+    assert_eq!(detail["body"], "git status");
+    assert_eq!(detail["ask"]["command"], "git status");
+    let Event::PermissionRequested(params) = &asking.first else {
+        panic!("a permission, got {:?}", asking.first);
+    };
+    assert_eq!(detail["ask"]["permissionId"], params.permission_id.as_str());
+    let wire = serde_json::to_string(params).expect("JSON");
+    assert!(!wire.contains("git status"), "{wire}");
+}
+
+/// The `ask` and `body` of the push a call's permission sends.
+async fn pushed_call(asks: &'static [StubAsk]) -> (Value, String) {
+    let push = pushed(asks).await;
+    (detail_of(&push)["ask"].clone(), body_of(&push))
+}
+
+#[tokio::test]
+async fn a_request_with_no_command_string_pushes_its_title_and_an_empty_ask() {
+    const MISSING: &[StubAsk] = &[StubAsk::Call("Run command", ToolKind::Execute, "{}")];
+    const ARRAY: &[StubAsk] = &[StubAsk::Call(
+        "Run command",
+        ToolKind::Execute,
+        r#"{"command": ["git", "status"]}"#,
+    )];
+    for asks in [MISSING, ARRAY] {
+        let titled = (json!({}), "Run command".to_string());
+        assert_eq!(pushed_call(asks).await, titled, "{asks:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_call_that_is_no_shells_pushes_an_empty_ask() {
+    const EDIT: &[StubAsk] = &[StubAsk::Call(
+        "Write a.rs",
+        ToolKind::Edit,
+        r#"{"command": "create", "path": "a.rs"}"#,
+    )];
+    assert_eq!(
+        pushed_call(EDIT).await,
+        (json!({}), "Write a.rs".to_string())
+    );
+}
+
+#[tokio::test]
+async fn a_request_for_more_than_its_command_pushes_an_empty_ask() {
+    const NETWORK: &[StubAsk] = &[StubAsk::Call(
+        "https network access to example.com",
+        ToolKind::Execute,
+        r#"{"command": "git status", "url": "https://example.com"}"#,
+    )];
+    const SOCKS: &[StubAsk] = &[StubAsk::Call(
+        "socks5Tcp network access to example.com",
+        ToolKind::Execute,
+        r#"{"command": "git status"}"#,
+    )];
+    const UNSANDBOXED: &[StubAsk] = &[StubAsk::Call(
+        "git status",
+        ToolKind::Execute,
+        r#"{"command": "git status", "dangerouslyDisableSandbox": true}"#,
+    )];
+    for asks in [NETWORK, SOCKS, UNSANDBOXED] {
+        assert_eq!(pushed_call(asks).await.0, json!({}), "{asks:?}");
+    }
 }

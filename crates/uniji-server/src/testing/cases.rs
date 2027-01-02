@@ -132,8 +132,10 @@ macro_rules! shared_cases {
         $crate::shared_cases! {
             @$($made)+:
             a_session_starts_on_each_advertised_agent_by_its_name,
+            a_session_on_an_agent_not_advertised_is_refused_as_unknown,
             options_of_an_open_session_are_its_own,
             options_of_an_unknown_session_are_refused_as_unknown,
+            options_of_an_agent_not_advertised_are_refused_as_unknown,
             a_permission_answer_resolves_ahead_of_its_reply,
             a_permission_option_not_offered_is_refused_and_stays_pending,
             a_permission_outcome_not_known_is_refused_and_stays_pending,
@@ -144,6 +146,7 @@ macro_rules! shared_cases {
             a_second_form_answer_is_refused_as_unknown,
             archiving_stops_the_running_turn,
             archiving_files_the_session_asleep,
+            resuming_an_archived_session_is_refused_and_leaves_it_archived,
             an_upload_to_an_unknown_session_is_refused,
             deleting_a_session_drops_its_uploads,
         }
@@ -246,6 +249,24 @@ pub async fn a_session_starts_on_each_advertised_agent_by_its_name<S: Subject>()
     Ok(Verdict::Kept)
 }
 
+/// `docs/protocol/session-setup.md` § `sh.uniji/sessionNew`
+pub async fn a_session_on_an_agent_not_advertised_is_refused_as_unknown<S: Subject>() -> Outcome {
+    let subject = S::at(Stage::Idle).await;
+    let mut client = client_of(&subject).await;
+    subject.before_start(NO_SUCH_AGENT);
+    let params = json!({
+        "cwd": subject.cwd(),
+        "_meta": {"sh.uniji/sessionNew": {"agent": NO_SUCH_AGENT}},
+    });
+    let response = client.call(method::NEW_SESSION, params).await;
+    refused(&response, error_code::INVALID_PARAMS, Some("unknownAgent"))?;
+    let started = subject.started_on();
+    rule(started.is_empty(), || format!("started on {started:?}"))?;
+    Ok(Verdict::Kept)
+}
+
+const NO_SUCH_AGENT: &str = "no-such-agent";
+
 /// `docs/protocol/session-config-options.md` § `session/options`
 pub async fn options_of_an_open_session_are_its_own<S: Subject>() -> Outcome {
     let subject = S::at(Stage::Idle).await;
@@ -297,6 +318,23 @@ pub async fn options_of_an_unknown_session_are_refused_as_unknown<S: Subject>() 
     let params = json!({"sessionId": "no-such-session"});
     let response = client.call(method::SESSION_OPTIONS, params).await;
     refused(&response, error_code::RESOURCE_NOT_FOUND, None)?;
+    Ok(Verdict::Kept)
+}
+
+/// `docs/protocol/session-config-options.md` § `session/options`
+pub async fn options_of_an_agent_not_advertised_are_refused_as_unknown<S: Subject>() -> Outcome {
+    let subject = S::at(Stage::Idle).await;
+    let mut client = client_of(&subject).await;
+    if !serves_options(&client) {
+        return Ok(Verdict::NotDeclared("session.options"));
+    }
+    subject.before_start(NO_SUCH_AGENT);
+    let params = json!({
+        "cwd": subject.cwd(),
+        "_meta": {"sh.uniji/sessionOptions": {"agent": NO_SUCH_AGENT}},
+    });
+    let response = client.call(method::SESSION_OPTIONS, params).await;
+    refused(&response, error_code::INVALID_PARAMS, Some("unknownAgent"))?;
     Ok(Verdict::Kept)
 }
 
@@ -626,6 +664,29 @@ pub async fn archiving_files_the_session_asleep<S: Subject>() -> Outcome {
         let heard = client.take_passed_over();
         format!("no row was pushed archived and asleep: {heard:?}")
     })?;
+    Ok(Verdict::Kept)
+}
+
+/// `docs/protocol/session-setup.md` § Resuming a session
+pub async fn resuming_an_archived_session_is_refused_and_leaves_it_archived<S: Subject>() -> Outcome
+{
+    let subject = S::at(Stage::Idle).await;
+    let mut client = client_of(&subject).await;
+    if !archives(&client) {
+        return Ok(Verdict::NotDeclared("session.archive"));
+    }
+    let session = subject.session();
+    let params = json!({"sessionId": session});
+    accepted(&client.call(method::ARCHIVE, params.clone()).await)?;
+
+    for asked in ["first", "second"] {
+        let refused = client.call(method::RESUME, params.clone()).await;
+        let reason = &refused["error"]["data"]["reason"];
+        rule(
+            reason == uniji_protocol::envelope::RpcError::SESSION_ARCHIVED,
+            || format!("the {asked} resume was not refused as archived: {refused}"),
+        )?;
+    }
     Ok(Verdict::Kept)
 }
 

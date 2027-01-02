@@ -22,9 +22,11 @@ use uniji_protocol::permission::PermissionRequestedNotification;
 use uniji_protocol::prompt::{ResourceLink, STOP_ERROR, StateUpdateNotification, media_uri};
 use uniji_protocol::sequence::Seq;
 use uniji_protocol::session::SessionId;
+use uniji_server::external_links;
 use uniji_server::file_links::Linked;
 use uniji_server::question_id;
 use uniji_server::source::claude_mcp_source;
+use uniji_server::sync::locked;
 
 use uniji_protocol::tool_call::{
     AskedOption, AskedQuestion, LoadedTool, ToolCallMeta, ToolCallRole, ToolCallSource,
@@ -485,7 +487,7 @@ impl Transcript {
             .map_or_else(|| minted_message_id(self.next_id()), str::to_string);
         let message = v2::UserMessage::new(message_id).content(content);
         let body = EntryBody::prompt(message, sender.map(|sender| sender.session_id));
-        out.push(self.push(body, at));
+        out.push(self.push(external_links::marked(body), at));
         out
     }
 
@@ -615,6 +617,9 @@ impl Transcript {
         } else {
             stop_reason
         };
+        for (id, marked) in external_links::open_turn_marks(&self.entries) {
+            out.extend(self.update(id, marked, at));
+        }
         out.extend(self.cancel_open_calls(at));
         let pushed = self.push(
             EntryBody::TurnEnd(TurnEndBody {
@@ -858,10 +863,7 @@ impl Transcript {
     }
 
     fn echo_of(&self, client_message_id: Option<&str>) -> Option<Echo> {
-        let echoes = self
-            .echoes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let echoes = locked(&self.echoes);
         echoes.get(client_message_id?).cloned()
     }
 

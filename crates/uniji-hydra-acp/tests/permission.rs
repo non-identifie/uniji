@@ -425,3 +425,28 @@ async fn a_requests_tool_call_creates_its_call_ahead_of_the_ask() {
         ]
     );
 }
+
+/// `docs/protocol/permissions.md` § The subject's call
+#[tokio::test]
+async fn an_ask_carries_the_description_claude_gave_its_command() {
+    let (hydra, hub) = connected().await;
+    open(&hub).await;
+    hydra.record(
+        SESSION,
+        json!({"sessionUpdate": "tool_call", "toolCallId": CALL, "title": "Terminal",
+            "kind": "execute", "rawInput": {}, "_meta": {"claudeCode": {"toolName": "Bash"}}}),
+    );
+    hydra.record(
+        SESSION,
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": CALL, "title": "ls",
+            "rawInput": {"command": "ls", "description": "List the files"}}),
+    );
+
+    let asked = asked(&hydra, &hub).await;
+
+    let subject = serde_json::to_value(&asked.subject).expect("encodes");
+    assert_eq!(
+        subject["toolCall"]["_meta"]["sh.uniji/toolCall"]["description"],
+        "List the files"
+    );
+}

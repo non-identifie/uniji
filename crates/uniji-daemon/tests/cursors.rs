@@ -1,28 +1,25 @@
 //! The session cursors the daemon announces before the prompts it can cut at.
 
+use crate::calls::{new_session_on, prompt, prompted, settled};
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::sync::broadcast::Receiver;
 use uniji_daemon::ipc::{cancel_session, handle_request};
 use uniji_daemon::sequence::SequencedEvent;
-use uniji_daemon::state::{SharedState, TurnControl};
+use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{ForkLog, cut_reader_packages, forking_stub_runner};
 use uniji_protocol::entry::EntryBody;
 use uniji_protocol::{
     RpcError, error_code,
     event::Event,
-    prompt::{CancelSessionNotification, PromptRequest, PromptRequestExt},
+    prompt::CancelSessionNotification,
     request::ClientRequest,
     session::{
-        CursorUpdate, NewSessionRequest, NewSessionResponse, OpenSessionRequest,
-        OpenSessionResponse, PageRequest, PageResponse, RewindMode, RewindSessionRequest,
-        SessionId, prompt_cursor,
+        CursorUpdate, OpenSessionRequest, OpenSessionResponse, PageRequest, PageResponse,
+        RewindMode, RewindSessionRequest, prompt_cursor,
     },
 };
-
-const SOON: Duration = Duration::from_secs(5);
 
 fn daemon(name: &str, log: ForkLog) -> (Arc<SharedState>, Receiver<SequencedEvent>) {
     uniji_daemon::testing::harness(vec![(
@@ -33,19 +30,6 @@ fn daemon(name: &str, log: ForkLog) -> (Arc<SharedState>, Receiver<SequencedEven
 
 fn cutting(log: ForkLog) -> (Arc<SharedState>, Receiver<SequencedEvent>) {
     daemon(&cut_reader_packages()[0], log)
-}
-
-async fn new_session(state: &Arc<SharedState>) -> SessionId {
-    let result = handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default().with_adapter("agent".to_string())),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string()
 }
 
 async fn opened(
@@ -67,50 +51,6 @@ async fn cursors(state: &Arc<SharedState>, session: &str) -> Vec<CursorUpdate> {
     opened(state, session, None).await.cursors
 }
 
-async fn send(state: &Arc<SharedState>, session: &str, text: &str) {
-    handle_request(
-        ClientRequest::Prompt(PromptRequest::text(session.to_string(), text.to_string())),
-        state,
-    )
-    .await
-    .expect("the prompt is accepted");
-}
-
-async fn settled(state: &Arc<SharedState>, session: &str) {
-    tokio::time::timeout(SOON, async {
-        loop {
-            let turn = state
-                .sessions
-                .lock()
-                .await
-                .get(session)
-                .and_then(|entry| entry.turn.clone());
-            if !turn.as_ref().is_some_and(TurnControl::is_running) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the turn ends");
-}
-
-async fn prompted(state: &Arc<SharedState>, session: &str, texts: &[&str]) -> Vec<String> {
-    for text in texts {
-        send(state, session, text).await;
-        settled(state, session).await;
-    }
-    opened(state, session, None)
-        .await
-        .transcript
-        .iter()
-        .filter_map(|entry| match &entry.body {
-            EntryBody::UserMessage(message) => Some(message.message_id.to_string()),
-            _ => None,
-        })
-        .collect()
-}
-
 async fn rewind_to(
     state: &Arc<SharedState>,
     session: &str,
@@ -127,7 +67,7 @@ fn cut_at(message_id: &str) -> CursorUpdate {
 #[tokio::test]
 async fn an_open_and_a_page_name_a_cursor_before_each_prompt_they_hold() {
     let (state, _events) = cutting(ForkLog::new());
-    let session = new_session(&state).await;
+    let session = new_session_on(&state, "agent").await;
     let ids = prompted(&state, &session, &["one", "two"]).await;
 
     assert_eq!(
@@ -152,7 +92,7 @@ async fn an_open_and_a_page_name_a_cursor_before_each_prompt_they_hold() {
 #[tokio::test]
 async fn a_session_that_cannot_fork_names_no_cursor() {
     let (state, _events) = daemon("some-other-acp", ForkLog::new());
-    let session = new_session(&state).await;
+    let session = new_session_on(&state, "agent").await;
     prompted(&state, &session, &["one", "two"]).await;
     assert_eq!(cursors(&state, &session).await, []);
 }
@@ -164,9 +104,9 @@ async fn a_prompt_after_a_turn_stopped_mid_tool_gets_a_cursor_only_from_the_agen
         (ForkLog::with_cursors(), Some(&[RewindMode::Conversation])),
     ] {
         let (state, _events) = cutting(log);
-        let session = new_session(&state).await;
+        let session = new_session_on(&state, "agent").await;
         prompted(&state, &session, &["one"]).await;
-        send(&state, &session, "hold in a tool").await;
+        prompt(&state, &session, "hold in a tool").await;
         cancel_session(CancelSessionNotification::new(session.clone()), &state)
             .await
             .expect("cancels");
@@ -185,7 +125,7 @@ async fn a_prompt_after_a_turn_stopped_mid_tool_gets_a_cursor_only_from_the_agen
 #[tokio::test]
 async fn a_new_prompts_cursor_is_pushed_after_its_entry() {
     let (state, mut events) = cutting(ForkLog::new());
-    let session = new_session(&state).await;
+    let session = new_session_on(&state, "agent").await;
     let ids = prompted(&state, &session, &["one"]).await;
 
     let mut heard = Vec::new();
@@ -210,7 +150,7 @@ async fn a_new_prompts_cursor_is_pushed_after_its_entry() {
 async fn a_rewind_says_where_it_cut_before_the_transcript_is_replaced() {
     for log in [ForkLog::new(), ForkLog::with_cursors()] {
         let (state, mut events) = cutting(log);
-        let session = new_session(&state).await;
+        let session = new_session_on(&state, "agent").await;
         prompted(&state, &session, &["one", "two"]).await;
         let target = cursors(&state, &session).await[1].clone();
         while events.try_recv().is_ok() {}
@@ -247,7 +187,7 @@ async fn a_rewind_says_where_it_cut_before_the_transcript_is_replaced() {
 #[tokio::test]
 async fn a_replay_names_the_cursors_before_it_completes() {
     let (state, _events) = cutting(ForkLog::new());
-    let session = new_session(&state).await;
+    let session = new_session_on(&state, "agent").await;
     let ids = prompted(&state, &session, &["one"]).await;
 
     let replayed = uniji_daemon::testing::replayed(&state, &session)
@@ -281,8 +221,8 @@ fn last_heard(events: &mut Receiver<SequencedEvent>, message_id: &str) -> Option
 #[tokio::test]
 async fn a_prompt_whose_agent_takes_its_cursor_back_is_cleared_for_clients() {
     let (state, mut events) = cutting(ForkLog::revoking());
-    let session = new_session(&state).await;
-    send(&state, &session, "hold in a tool").await;
+    let session = new_session_on(&state, "agent").await;
+    prompt(&state, &session, "hold in a tool").await;
     cancel_session(CancelSessionNotification::new(session.clone()), &state)
         .await
         .expect("cancels");
@@ -305,8 +245,8 @@ async fn a_prompt_whose_agent_takes_its_cursor_back_is_cleared_for_clients() {
 #[tokio::test]
 async fn a_rebind_clears_the_cursors_only_the_old_agent_session_served() {
     let (state, mut events) = cutting(ForkLog::with_cursors());
-    let session = new_session(&state).await;
-    send(&state, &session, "hold in a tool").await;
+    let session = new_session_on(&state, "agent").await;
+    prompt(&state, &session, "hold in a tool").await;
     cancel_session(CancelSessionNotification::new(session.clone()), &state)
         .await
         .expect("cancels");
@@ -335,8 +275,8 @@ async fn a_prompt_that_never_had_a_cursor_is_sent_none() {
         ("some-other-acp", ForkLog::with_cursors()),
     ] {
         let (state, mut events) = daemon(name, log);
-        let session = new_session(&state).await;
-        send(&state, &session, "hold in a tool").await;
+        let session = new_session_on(&state, "agent").await;
+        prompt(&state, &session, "hold in a tool").await;
         cancel_session(CancelSessionNotification::new(session.clone()), &state)
             .await
             .expect("cancels");

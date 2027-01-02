@@ -2,12 +2,12 @@
 
 use std::collections::HashSet;
 
-use crate::model_name::ModelName;
+use crate::model_name::{ModelName, capitalised};
 
 use uniji_protocol::session_options::{
     SessionConfigBoolean, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
     SessionConfigOptionValue, SessionConfigSelect, SessionConfigSelectOption,
-    SessionConfigSelectOptions,
+    SessionConfigSelectOptions, choices, choices_mut, select_by_category,
 };
 
 const SWITCH_OFF: &str = "off";
@@ -131,46 +131,6 @@ fn level_name(level: &SessionConfigSelect, id: &str) -> Option<String> {
         .map(|choice| choice.name.clone())
 }
 
-fn capitalised(id: &str) -> String {
-    let mut letters = id.chars();
-    letters.next().map_or_else(String::new, |first| {
-        first.to_uppercase().collect::<String>() + letters.as_str()
-    })
-}
-
-fn choices_mut(options: &mut SessionConfigSelectOptions) -> Vec<&mut SessionConfigSelectOption> {
-    match options {
-        SessionConfigSelectOptions::Ungrouped(choices) => choices.iter_mut().collect(),
-        SessionConfigSelectOptions::Grouped(groups) => groups
-            .iter_mut()
-            .flat_map(|group| &mut group.options)
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn choices(options: &SessionConfigSelectOptions) -> Vec<&SessionConfigSelectOption> {
-    match options {
-        SessionConfigSelectOptions::Ungrouped(choices) => choices.iter().collect(),
-        SessionConfigSelectOptions::Grouped(groups) => {
-            groups.iter().flat_map(|group| &group.options).collect()
-        }
-        _ => Vec::new(),
-    }
-}
-
-fn selector<'a>(
-    options: &'a [SessionConfigOption],
-    category: &SessionConfigOptionCategory,
-) -> Option<&'a SessionConfigSelect> {
-    options.iter().find_map(|option| match &option.kind {
-        SessionConfigKind::Select(select) if option.category.as_ref() == Some(category) => {
-            Some(select)
-        }
-        _ => None,
-    })
-}
-
 fn split_effort(id: &str) -> Option<(&str, &str)> {
     let (model, effort) = id.strip_suffix(']')?.rsplit_once('[')?;
     (!model.is_empty() && !effort.is_empty()).then_some((model, effort))
@@ -179,8 +139,8 @@ fn split_effort(id: &str) -> Option<(&str, &str)> {
 fn combined(
     options: &[SessionConfigOption],
 ) -> Option<(&SessionConfigSelect, &SessionConfigSelect)> {
-    let model = selector(options, &SessionConfigOptionCategory::Model)?;
-    let effort = selector(options, &SessionConfigOptionCategory::ThoughtLevel)?;
+    let (_, model) = select_by_category(options, &SessionConfigOptionCategory::Model)?;
+    let (_, effort) = select_by_category(options, &SessionConfigOptionCategory::ThoughtLevel)?;
     let levels = choices(&effort.options);
     let models = choices(&model.options);
     if models.is_empty()
@@ -238,7 +198,8 @@ pub fn present_with(
     listed: &[ListedModel],
 ) -> Vec<SessionConfigOption> {
     let combined = combined(raw);
-    let level = selector(raw, &SessionConfigOptionCategory::ThoughtLevel).cloned();
+    let level = select_by_category(raw, &SessionConfigOptionCategory::ThoughtLevel)
+        .map(|(_, level)| level.clone());
     let mut shown = labels(raw);
     for option in &mut shown {
         if let Some((pair, on)) = boolean_pair(option) {
@@ -286,7 +247,9 @@ pub fn present_with(
             }
             select.options = crate::models::tiered(unique);
         }
-        name_choices_by_id(&mut select.options);
+        choices_mut(&mut select.options)
+            .into_iter()
+            .for_each(name_by_id);
         write_default_efforts(select, level.as_ref(), listed);
         crate::model_ladder::arrange(select);
     }
@@ -348,33 +311,8 @@ fn shorten_provider_labels(options: &mut SessionConfigSelectOptions) {
             _ => choice.name.clone(),
         })
         .collect();
-    let mut names = names.into_iter();
-    let mut rename = |choice: &mut SessionConfigSelectOption| {
-        if let Some(name) = names.next() {
-            choice.name = name;
-        }
-    };
-    match options {
-        SessionConfigSelectOptions::Ungrouped(choices) => choices.iter_mut().for_each(rename),
-        SessionConfigSelectOptions::Grouped(groups) => {
-            for group in groups {
-                group.options.iter_mut().for_each(&mut rename);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn name_choices_by_id(options: &mut SessionConfigSelectOptions) {
-    match options {
-        SessionConfigSelectOptions::Ungrouped(choices) => {
-            choices.iter_mut().for_each(name_by_id);
-        }
-        SessionConfigSelectOptions::Grouped(groups) => groups
-            .iter_mut()
-            .flat_map(|group| &mut group.options)
-            .for_each(name_by_id),
-        _ => {}
+    for (choice, name) in choices_mut(options).into_iter().zip(names) {
+        choice.name = name;
     }
 }
 

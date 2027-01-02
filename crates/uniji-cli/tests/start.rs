@@ -4,23 +4,18 @@
 use crate::common;
 
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use anyhow::Result;
 use tokio::net::UnixListener;
 use tokio::sync::broadcast;
 
-use uniji_cli::print::Target;
+use uniji_cli::print::{self, Target};
 use uniji_cli::start::{self, StartRequest};
 use uniji_daemon::adapter::AdapterRunner;
 use uniji_daemon::ipc;
-use uniji_daemon::proxy::TraceLog;
 use uniji_daemon::sequence::SequencedEvent;
-use uniji_daemon::testing::{
-    CHUNKS, Gate, PermissionLog, StubProposal, asking_stub_runner, said, stub_runner,
-};
+use uniji_daemon::testing::{CHUNKS, Gate, PermissionLog, StubProposal, asking_stub_runner, said};
 use uniji_protocol::entry::v2;
 use uniji_protocol::event::Event;
 use uniji_protocol::permission::{PermissionId, RespondPermissionRequest};
@@ -31,12 +26,7 @@ use common::{TestDaemon, start_daemon, start_daemon_with};
 use uniji_client::daemon::Wanted;
 
 fn runner(gate: Option<Gate>) -> AdapterRunner {
-    stub_runner(
-        "stub-session",
-        gate,
-        TraceLog::new(),
-        Arc::new(AtomicUsize::new(0)),
-    )
+    common::stub("stub-session", gate)
 }
 
 fn request_on(prompt: &str, agent: Option<&str>, cwd: PathBuf) -> StartRequest {
@@ -67,7 +57,7 @@ async fn start_at(
     let mut sink = Vec::new();
     tokio::time::timeout(
         Duration::from_secs(10),
-        start::run(instance, wanted, request, &mut sink),
+        start::run(print::connect(instance, wanted), request, &mut sink),
     )
     .await
     .expect("`uniji run --detach` returns without waiting on the turn")?;

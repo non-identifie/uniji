@@ -76,12 +76,7 @@ impl Hooks {
                     return Err(RpcError::title_refused(&reason, Some(spelled)));
                 }
                 Err(failure) => {
-                    tracing::warn!(
-                        %event,
-                        hook = spelled,
-                        session = ask.envelope.session_id,
-                        "a hook {failure}"
-                    );
+                    step.warn(Some(&ask.envelope.session_id), &failure);
                     if hook.failure() == OnFailure::Deny {
                         return Err(RpcError::title_refused(&failure.to_string(), Some(spelled)));
                     }

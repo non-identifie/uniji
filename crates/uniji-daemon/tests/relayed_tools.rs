@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+use crate::calls::{bound, git, new_session_in, row, transcript};
 use uniji_config::UserConfig;
 use uniji_daemon::adapter::AdapterRunner;
 use uniji_daemon::ipc::{handle_daemon_request, handle_request};
@@ -16,7 +17,8 @@ use uniji_daemon::session_home;
 use uniji_daemon::state::{SharedState, TurnControl};
 use uniji_daemon::testing::{
     Altered, CancelLog, Gate, ToolCaller, cancellable_stub_runner, gated_erroring_stub_runner,
-    harness, harness_hooked, relay_daemons, relay_daemons_altered, relay_silent, said, stub_runner,
+    harness, harness_at, harness_hooked, relay_daemons, relay_daemons_altered, relay_silent, said,
+    stub_runner,
 };
 use uniji_protocol::daemon::{
     ArchiveSelfRequest, AttachSelfRequest, DaemonRequest, ListSelfRequest, SendSelfRequest,
@@ -29,7 +31,7 @@ use uniji_protocol::{
     request::ClientRequest,
     session::{
         ArchiveSessionRequest, ListSessionsRequest, ListSessionsResponse, NewSessionRequest,
-        NewSessionResponse, OpenSessionRequest, OpenSessionResponse, SessionId, SessionInfo,
+        NewSessionResponse, SessionId, SessionInfo,
     },
 };
 
@@ -94,7 +96,7 @@ fn relaying(
     caller: Option<ToolCaller>,
     agents: Vec<(String, AdapterRunner)>,
 ) -> Hub {
-    let (relayed, _events) = harness(agents);
+    let (relayed, _events) = harness_at(dir.path().join("relayed/sessions"), agents);
     let file = dir.path().join("relay-tokens.json");
     relay_daemons(&state, &[(id, caller, Arc::clone(&relayed))], &file);
     let tokens = std::fs::read(&file)
@@ -109,42 +111,11 @@ fn relaying(
     }
 }
 
-pub(crate) async fn new_session(state: &Arc<SharedState>, cwd: &std::path::Path) -> SessionId {
-    let created = handle_request(
-        ClientRequest::NewSession(NewSessionRequest {
-            cwd: Some(cwd.to_path_buf()),
-            ..NewSessionRequest::default()
-        }),
-        state,
-    )
-    .await
-    .expect("starts");
-    serde_json::from_value::<NewSessionResponse>(created)
-        .expect("decodes")
-        .session_id
-        .to_string()
-}
-
 pub(crate) async fn call(
     state: &Arc<SharedState>,
     request: DaemonRequest,
 ) -> Result<serde_json::Value, RpcError> {
     handle_daemon_request(request, state).await
-}
-
-async fn row(state: &Arc<SharedState>, session_id: &str) -> SessionInfo {
-    let listed = handle_request(
-        ClientRequest::ListSessions(ListSessionsRequest::default()),
-        state,
-    )
-    .await
-    .expect("lists");
-    serde_json::from_value::<ListSessionsResponse>(listed)
-        .expect("decodes")
-        .sessions
-        .into_iter()
-        .find(|row| row.id == session_id)
-        .unwrap_or_else(|| panic!("{session_id} is listed"))
 }
 
 async fn transcript_once_it_reads(
@@ -154,18 +125,7 @@ async fn transcript_once_it_reads(
 ) -> Vec<TranscriptEntry> {
     tokio::time::timeout(SOON, async {
         loop {
-            let opened = handle_request(
-                ClientRequest::OpenSession(OpenSessionRequest {
-                    session_id: session_id.to_string(),
-                    limit: None,
-                }),
-                state,
-            )
-            .await
-            .expect("opens");
-            let transcript = serde_json::from_value::<OpenSessionResponse>(opened)
-                .expect("decodes")
-                .transcript;
+            let transcript = transcript(state, session_id).await;
             if transcript
                 .iter()
                 .filter_map(said)
@@ -192,10 +152,8 @@ fn sender(transcript: &[TranscriptEntry]) -> Option<String> {
 #[tokio::test]
 async fn a_session_starts_and_prompts_a_session_on_a_relayed_agent() {
     let hub = hub("relayed", None);
-    let parent = new_session(&hub.state, hub.dir.path()).await;
-    let tokens = hub.state.extensions.session_tokens();
-    let token = tokens.mint().expect("mints");
-    tokens.bind(&token, parent.clone());
+    let parent = new_session_in(&hub.state, hub.dir.path()).await;
+    let token = bound(&hub.state, &parent);
 
     let started = call(
         &hub.state,
@@ -217,6 +175,10 @@ async fn a_session_starts_and_prompts_a_session_on_a_relayed_agent() {
     let started = row(&hub.relayed, &child).await;
     assert_eq!(started.uniji.adapter, "build");
     assert_eq!(started.title, "Relayed work");
+    assert_eq!(
+        started.uniji.parent, None,
+        "its server lists no such parent"
+    );
     assert_eq!(started.cwd.as_deref(), Some(hub.dir.path()));
     let transcript = transcript_once_it_reads(&hub.relayed, &child, "take this on").await;
     let prompt = transcript
@@ -234,7 +196,7 @@ async fn a_session_starts_and_prompts_a_session_on_a_relayed_agent() {
 async fn start_from_a_session(hub: &Hub) -> Result<serde_json::Value, RpcError> {
     let tokens = hub.state.extensions.session_tokens();
     let token = tokens.mint().expect("mints");
-    let parent = new_session(&hub.state, hub.dir.path()).await;
+    let parent = new_session_in(&hub.state, hub.dir.path()).await;
     tokens.bind(&token, parent);
     let request = StartSelfRequest {
         token,
@@ -242,6 +204,31 @@ async fn start_from_a_session(hub: &Hub) -> Result<serde_json::Value, RpcError> 
         ..StartSelfRequest::default()
     };
     call(&hub.state, DaemonRequest::StartSelf(request)).await
+}
+
+#[tokio::test]
+async fn a_relayed_start_in_a_worktree_names_no_source() {
+    let hub = hub("relayed", None);
+    let parent = new_session_in(&hub.state, hub.dir.path()).await;
+    let token = bound(&hub.state, &parent);
+    let repo = hub.dir.path().join("repo");
+    std::fs::create_dir(&repo).expect("makes the repository");
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    let request = StartSelfRequest {
+        token,
+        adapter: Some("relayed/build".to_string()),
+        cwd: Some(repo.to_string_lossy().into_owned()),
+        worktree: Some(true),
+        ..StartSelfRequest::default()
+    };
+
+    let started = call(&hub.state, DaemonRequest::StartSelf(request))
+        .await
+        .expect("starts");
+
+    assert!(started.get("sessionId").is_some(), "{started}");
+    assert_eq!(started.get("worktreeSource"), None);
 }
 
 async fn start_from_a_client(hub: &Hub, agent: Option<&str>) -> serde_json::Value {
@@ -321,7 +308,7 @@ async fn a_hook_after_calls_alone_lets_a_relayed_session_start() {
 #[tokio::test]
 async fn a_relayed_session_acts_through_its_own_token() {
     let hub = hub("named", Some(ToolCaller::Named(CALLER_KEY)));
-    let relayed = new_session(&hub.relayed, hub.dir.path()).await;
+    let relayed = new_session_in(&hub.relayed, hub.dir.path()).await;
     let token = hub
         .state
         .extensions
@@ -442,6 +429,38 @@ async fn a_server_naming_no_caller_starts_a_person_s_session_where_it_is_told() 
 }
 
 #[tokio::test]
+async fn a_start_naming_no_agent_from_outside_the_daemon_runs_its_default() {
+    let named = hub("named", Some(ToolCaller::Named(CALLER_KEY)));
+    let relayed = new_session_in(&named.relayed, named.dir.path()).await;
+    let tokens = named.state.extensions.session_tokens();
+    let from_relayed = tokens.mint_unkept(relayed).expect("mints");
+    let unnamed = hub("unnamed", Some(ToolCaller::Unnamed));
+    let from_unnamed = unnamed.tokens["unnamed"].clone();
+
+    for (hub, token) in [(&named, from_relayed), (&unnamed, from_unnamed)] {
+        let request = StartSelfRequest {
+            token: token.clone(),
+            cwd: Some(hub.dir.path().display().to_string()),
+            ..StartSelfRequest::default()
+        };
+        let started = call(&hub.state, DaemonRequest::StartSelf(request))
+            .await
+            .expect("starts");
+        let child = started["sessionId"].as_str().expect("an id").to_string();
+        assert_eq!(row(&hub.state, &child).await.uniji.adapter, "claude");
+
+        let request = ListSelfRequest {
+            token,
+            archived: None,
+        };
+        let listed = call(&hub.state, DaemonRequest::ListSelf(request))
+            .await
+            .expect("lists");
+        assert_eq!(listed.get("callerAgent"), None);
+    }
+}
+
+#[tokio::test]
 async fn a_server_that_names_its_caller_is_refused_a_call_made_as_itself() {
     let hub = hub("named", Some(ToolCaller::Named(CALLER_KEY)));
 
@@ -458,13 +477,6 @@ async fn a_server_that_names_its_caller_is_refused_a_call_made_as_itself() {
     assert!(refused.message.contains("names its caller"), "{refused:?}");
 }
 
-pub(crate) fn bound(state: &Arc<SharedState>, session_id: &str) -> String {
-    let tokens = state.extensions.session_tokens();
-    let token = tokens.mint().expect("mints");
-    tokens.bind(&token, session_id.to_string());
-    token
-}
-
 pub(crate) fn send(token: String, to: &str) -> DaemonRequest {
     DaemonRequest::SendSelf(SendSelfRequest {
         token,
@@ -476,8 +488,8 @@ pub(crate) fn send(token: String, to: &str) -> DaemonRequest {
 #[tokio::test]
 async fn a_message_to_an_idle_relayed_session_is_not_queued() {
     let hub = hub("relayed", None);
-    let caller = new_session(&hub.state, hub.dir.path()).await;
-    let recipient = new_session(&hub.relayed, hub.dir.path()).await;
+    let caller = new_session_in(&hub.state, hub.dir.path()).await;
+    let recipient = new_session_in(&hub.relayed, hub.dir.path()).await;
 
     let answer = call(&hub.state, send(bound(&hub.state, &caller), &recipient))
         .await
@@ -510,8 +522,8 @@ async fn a_message_to_a_busy_relayed_session_is_answered_queued_before_its_turn_
         None,
         gated_adapter("build", "b", Some(gate.clone())),
     );
-    let caller = new_session(&hub.state, hub.dir.path()).await;
-    let recipient = new_session(&hub.relayed, hub.dir.path()).await;
+    let caller = new_session_in(&hub.state, hub.dir.path()).await;
+    let recipient = new_session_in(&hub.relayed, hub.dir.path()).await;
     let turn = tokio::spawn({
         let relayed = Arc::clone(&hub.relayed);
         let request = PromptRequest::text(recipient.clone(), "work".to_string());
@@ -575,8 +587,8 @@ struct Pair {
 
 async fn pair() -> Pair {
     let hub = hub("relayed", Some(ToolCaller::Named(CALLER_KEY)));
-    let own = new_session(&hub.state, hub.dir.path()).await;
-    let relayed = new_session(&hub.relayed, hub.dir.path()).await;
+    let own = new_session_in(&hub.state, hub.dir.path()).await;
+    let relayed = new_session_in(&hub.relayed, hub.dir.path()).await;
     let (own_token, relayed_token) = (bound(&hub.state, &own), bound(&hub.state, &relayed));
     Pair {
         hub,
@@ -689,8 +701,8 @@ async fn a_message_a_relayed_server_refuses_leaves_the_count_as_it_was() {
     let servers = [("relayed", None, Arc::clone(&relayed))];
     let tokens = dir.path().join("relay-tokens.json");
     relay_daemons_altered(&state, &servers, &tokens, Altered::PromptsRefused);
-    let own = new_session(&state, dir.path()).await;
-    let recipient = new_session(&relayed, dir.path()).await;
+    let own = new_session_in(&state, dir.path()).await;
+    let recipient = new_session_in(&relayed, dir.path()).await;
     if let Some(entry) = state.sessions.lock().await.get_mut(&own) {
         entry.message_hops = MESSAGE_HOPS_MAX - 1;
     }
@@ -729,8 +741,8 @@ async fn archive_on_its_server(hub: &Hub, session_id: &SessionId) {
 #[tokio::test]
 async fn a_message_to_an_archived_relayed_session_is_refused_and_leaves_it_archived() {
     let hub = hub("relayed", None);
-    let caller = new_session(&hub.state, hub.dir.path()).await;
-    let recipient = new_session(&hub.relayed, hub.dir.path()).await;
+    let caller = new_session_in(&hub.state, hub.dir.path()).await;
+    let recipient = new_session_in(&hub.relayed, hub.dir.path()).await;
     archive_on_its_server(&hub, &recipient).await;
 
     let refused = call(&hub.state, send(bound(&hub.state, &caller), &recipient))
@@ -738,7 +750,10 @@ async fn a_message_to_an_archived_relayed_session_is_refused_and_leaves_it_archi
         .expect_err("an archived session takes no message");
 
     assert_eq!(refused.code, error_code::INVALID_PARAMS, "{refused:?}");
-    assert_eq!(refused.message, format!("session {recipient} is archived"));
+    assert_eq!(
+        refused.message,
+        format!("session {recipient} is archived; unarchive it first")
+    );
     let sessions = hub.relayed.sessions.lock().await;
     assert!(sessions[&recipient].archived_at.is_some());
 }
@@ -759,9 +774,9 @@ async fn listed_by(state: &Arc<SharedState>, token: &str, archived: bool) -> Vec
 #[tokio::test]
 async fn an_archived_relayed_session_is_listed_only_when_asked() {
     let hub = hub("relayed", None);
-    let caller = new_session(&hub.state, hub.dir.path()).await;
-    let kept = new_session(&hub.relayed, hub.dir.path()).await;
-    let archived = new_session(&hub.relayed, hub.dir.path()).await;
+    let caller = new_session_in(&hub.state, hub.dir.path()).await;
+    let kept = new_session_in(&hub.relayed, hub.dir.path()).await;
+    let archived = new_session_in(&hub.relayed, hub.dir.path()).await;
     archive_on_its_server(&hub, &archived).await;
     let token = bound(&hub.state, &caller);
     let has = |rows: &[SessionInfo], id: &SessionId| rows.iter().any(|row| row.id == *id);
@@ -776,8 +791,8 @@ async fn an_archived_relayed_session_is_listed_only_when_asked() {
 #[tokio::test]
 async fn a_session_starts_with_the_agent_a_relayed_row_names() {
     let hub = hub("relayed", None);
-    let caller = new_session(&hub.state, hub.dir.path()).await;
-    let relayed = new_session(&hub.relayed, hub.dir.path()).await;
+    let caller = new_session_in(&hub.state, hub.dir.path()).await;
+    let relayed = new_session_in(&hub.relayed, hub.dir.path()).await;
     session_home::row(&hub.state, &relayed)
         .await
         .expect("listed in time");
@@ -842,7 +857,7 @@ pub(crate) async fn working_on(
             }
         }
     };
-    let session = new_session(&hub.relayed, hub.dir.path()).await;
+    let session = new_session_in(&hub.relayed, hub.dir.path()).await;
     let prompt = PromptRequest::text(session.clone(), "work".to_string());
     handle_request(ClientRequest::Prompt(prompt), &hub.relayed)
         .await
@@ -1004,7 +1019,7 @@ async fn a_relayed_session_its_server_does_not_open_is_not_armed() {
 async fn a_message_during_the_turn_keeps_an_armed_relayed_session() {
     let working = working().await;
     working.arm().await;
-    let sender = new_session(&working.hub.state, working.hub.dir.path()).await;
+    let sender = new_session_in(&working.hub.state, working.hub.dir.path()).await;
     let message = send(bound(&working.hub.state, &sender), &working.session);
 
     call(&working.hub.state, message).await.expect("sent");
@@ -1016,7 +1031,7 @@ async fn a_message_during_the_turn_keeps_an_armed_relayed_session() {
 #[tokio::test]
 async fn a_relayed_session_is_refused_the_archive_of_another() {
     let working = working().await;
-    let other = new_session(&working.hub.relayed, working.hub.dir.path()).await;
+    let other = new_session_in(&working.hub.relayed, working.hub.dir.path()).await;
 
     let refused = working.archive(Some(&other)).await.expect_err("refused");
 
@@ -1059,7 +1074,7 @@ async fn an_archive_of_a_bots_chat_is_refused_at_the_call() {
 #[tokio::test(start_paused = true)]
 async fn an_archive_with_no_turn_listed_is_refused_and_archives_nothing() {
     let hub = hub("relayed", Some(ToolCaller::Named(CALLER_KEY)));
-    let idle = new_session(&hub.relayed, hub.dir.path()).await;
+    let idle = new_session_in(&hub.relayed, hub.dir.path()).await;
     let request = ArchiveSelfRequest::new(bound(&hub.state, &idle), None);
 
     let refused = call(&hub.state, DaemonRequest::ArchiveSelf(request))

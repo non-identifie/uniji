@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 
 use uniji_server::file_links::sniff::{SNIFF_BYTES, media_type};
 use uniji_server::file_links::{FileLookup, Found, absolute_path};
+use uniji_server::percent::encode;
 
 use crate::client::{Client, Read};
 use crate::directory::{self, Project};
-use crate::hub::encode;
 
 pub(crate) struct Lookup<'c> {
     client: &'c Client,

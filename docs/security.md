@@ -22,7 +22,7 @@ Each guard below names the source that implements it and the test that proves it
 
 **There is one level of operator.** A paired device or a socket peer can do anything a
 person at the machine can do through Uniji: start sessions in any directory, approve any
-permission, read the text files and images under the browsing roots, and start any command as an MCP
+permission, read the text files, images and PDFs under the browsing roots, and start any command as an MCP
 server of a new session (`mcpServers`, [session-setup](./protocol/session-setup.md)).
 A paired device is therefore a shell on the host. Device tokens have no scope and no expiry;
 revoking one is the only way to end it.
@@ -133,17 +133,17 @@ agent's own tools do is the agent's business, below.
 | Path | Who | Guard | Test |
 | --- | --- | --- | --- |
 | List a directory | Operator | Canonicalized, then inside a browsing root; every instance's data directory is hidden, symlinks included (`crates/uniji-daemon/src/browse.rs`) | `every_escape_is_refused_and_none_of_them_says_why`, `a_symlink_into_the_data_directory_is_refused` |
-| Fetch a file by `uniji://file/` | Operator | The same roots, a regular file, only text or a PNG, JPEG, GIF or WebP image, told by its bytes | `a_path_outside_every_root_is_not_read`, `a_symlink_in_a_root_pointing_out_is_not_read`, `an_image_outside_every_root_or_linked_out_of_one_is_not_read`, `a_file_named_as_an_image_is_served_as_what_its_bytes_are` |
+| Fetch a file by `uniji://file/` | Operator | The same roots, a regular file, only text, a PNG, JPEG, GIF or WebP image, or a PDF, told by its bytes | `a_path_outside_every_root_is_not_read`, `a_symlink_in_a_root_pointing_out_is_not_read`, `an_image_outside_every_root_or_linked_out_of_one_is_not_read`, `a_file_named_as_an_image_is_served_as_what_its_bytes_are` |
 | Fetch a file the agent linked, by `uniji://media/` | Operator | Only a path the agent linked as a resource in that session (`media.rs`) | `a_path_a_client_put_in_its_own_prompt_is_not_read`, `a_path_linked_only_by_another_session_is_not_found` |
 | Fetch an upload or a stored media blob by `uniji://upload/` or `uniji://media/` and its content hash | Operator | A hash name inside the data directory, so no other file is named; an upload only in the session that uploaded it or one whose prompt carried it | `an_unknown_upload_or_media_is_resource_not_found`, `an_upload_is_fetched_only_in_a_session_that_holds_it` |
 | Upload | Operator | A held session, a size and type check, and a quota whose check and write are serialized | `simultaneous_uploads_past_the_quota_admit_one`, `another_sessions_upload_is_refused_and_its_own_resolves` |
-| Attach a file to the transcript | The session's agent | Inside the roots, bounded in size | `a_file_outside_the_roots_is_refused_naming_them` |
-| Start a session in a directory | Operator, or an agent for a new session | An absolute path to a directory; **not** bounded by the roots | `a_relative_cwd_is_refused` |
+| Attach a file to the transcript | The session's agent | Inside the roots or the host's temporary folder, symlinks resolved and the data directory hidden, bounded in size; that folder is neither listed nor fetched from by path | `a_file_outside_the_roots_is_refused_naming_them`, `the_temporary_folder_is_neither_listed_nor_read_by_path`, `a_link_in_the_temporary_folder_to_a_file_elsewhere_is_refused`, `a_data_directory_in_the_temporary_folder_is_not_attachable` |
+| Start a session in a directory | Operator, or an agent for a new session | An absolute path to a directory; **not** bounded by the roots | `a_cwd_that_is_not_an_absolute_directory_is_refused` |
 | Create, rewind and remove a worktree | Operator | Branch names minted by the daemon; git run with its environment scrubbed; a worktree a person unlocked is never removed | `the_scrub_list_matches_git`, `a_tree_a_person_unlocked_is_not_removed` |
 | Name a session's file | An adapter's session id | Path separators escaped | `path_separators_from_an_adapter_supplied_id_are_escaped` |
 
 **The browsing roots default to the daemon's working directory**, which is the home
-directory under `uniji-service`. A paired device can then read any text file or image in it,
+directory under `uniji-service`. A paired device can then read any text file, image or PDF in it,
 SSH keys and cloud credentials included. Set `[files].roots` to narrow it.
 
 Git runs in the directories it lists and in each session's worktree, so a repository's own

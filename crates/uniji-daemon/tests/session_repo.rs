@@ -4,26 +4,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
+use crate::calls::git;
 use tempfile::TempDir;
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::proxy::TraceLog;
 use uniji_daemon::restore::restore;
 use uniji_daemon::session_file::{Record, SessionHeader, transcript_file_name};
-use uniji_daemon::testing::{fixture_git, harness_at, stub_runner};
+use uniji_daemon::testing::{harness_at, stub_runner};
 use uniji_protocol::{
     request::ClientRequest,
     session::{NewSessionRequest, NewSessionResponse},
 };
-
-fn git(dir: &Path, args: &[&str]) {
-    let status = fixture_git(dir)
-        .args(args)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .expect("git runs");
-    assert!(status.success(), "git {args:?} failed in {}", dir.display());
-}
 
 fn repo_with_worktree() -> (TempDir, PathBuf, PathBuf) {
     let tmp = TempDir::new().expect("a temp dir");

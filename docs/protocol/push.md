@@ -140,12 +140,19 @@ but the token. `https://push.example/base/` is posted to at
 | `title` | string | REQUIRED. The session's title |
 | `body` | string | REQUIRED. What to tell the person, or empty |
 | `agent` | string | OPTIONAL. The session's agent, as its row's `agent` names it |
+| `ask` | object | `needsUser` only. [The ask the session waits on](#what-needsuser-waits-on) |
+| `takesPrompt` | `true` | `needsUser` only. No ask waits, and a prompt reaches the agent |
 
 `body` is what the session waits on for `needsUser`, the row's `headline` for
 `finished`, and the error for `failed`, each empty where the server has no words
 for it, and empty for `lost`. A client shows its own words for an event whose
 `body` is empty, ignores a member it does not know, and shows the event alone
 when the detail does not open.
+
+What `needsUser` waits on is the oldest pending permission or question, and
+otherwise the row's `needsUser`. A permission's words are the command `ask`
+describes, and its title where there is none. A question's are its `message`, or,
+where that is blank, the title of the first property it asks.
 
 The object is encrypted as
 [RFC 8291](https://rfc-editor.org/rfc/rfc8291) has it, to the binding's
@@ -162,10 +169,53 @@ The object is encrypted as
 
 `ciphertext` is that record in base64url without padding. A server MUST keep it
 within 3400 characters, so an object of at most 2447 bytes, for a push service
-whose own payload is small. To fit it, a server shortens `title` and `body`, and
-SHOULD end what it cut with `…`. It MUST NOT cut `sessionId` or `agent`. An
+whose own payload is small. To fit it, a server sends `ask` as `{}`, and only then
+shortens `title` and `body`, and SHOULD end what it cut with `…`. It MUST NOT cut
+`sessionId` or `agent`, nor any member of `ask`. An
 object that cannot fit, or a key that fails to seal, sends the push without
 `ciphertext`.
+
+### What `needsUser` waits on
+
+A `needsUser` detail says whether a client can answer from the notification, and
+what it would answer. It MUST carry `ask` when a permission or a question waits,
+`takesPrompt: true` when none does, and never both. The detail of any other event
+carries neither. A client MUST NOT offer to send a prompt on a `needsUser` that
+carries neither, since the server does not say whether an ask waits: a prompt waits
+behind the turn an ask holds, so it would answer nothing.
+
+`ask` describes the oldest ask waiting, in one of these shapes:
+
+| `ask` | For |
+| --- | --- |
+| `{permissionId, command, options}` | A permission to run one shell command |
+| `{elicitationId, property, choices, textProperty?}` | A question of one single choice |
+| `{elicitationId, textProperty}` | A question of one text field |
+| `{}` | Any other ask, which is answered in the session alone |
+
+| Member | Type | |
+| --- | --- | --- |
+| `permissionId`, `elicitationId` | string | The id an answer names |
+| `command` | string | The command, whole |
+| `options` | array of `{optionId, kind}` | Every option the agent offers, in its order, with ACP's `kind` |
+| `property` | string | The property a pick answers |
+| `choices` | array of `{value, title}` | Every option, in the form's order: the `value` an answer holds and the `title` a person reads |
+| `textProperty` | string | The property typed text answers: a choice's ["type your own" field](./elicitation.md#pairing-a-typed-answer-with-options), or the question's only field |
+
+- **`command`** is a `command` subject's, or the `rawInput.command` of the
+  request's own call, where that call runs in a shell and the member is a string.
+  A server MUST NOT send a request's title in its place: some agents title every
+  request `Run command`.
+- **The notification says all that an answer grants.** A server sends `{}` for a
+  request that asks for more than running its command, such as access to the
+  network or a way out of a sandbox, and for a question whose words `body` does not
+  hold: a property's `description` that the `message` leaves out.
+- **A question is `{}`** too when it asks several things, takes several picks, a
+  number, a yes or no or a secret, opens a page, or has an option with a
+  [preview](./elicitation.md#an-options-preview).
+- **A server that does not know which ask waits** sends `{}`, as a
+  [hub](#a-hub) does for a relayed session.
+- A client reads an `ask` it does not understand as `{}`.
 
 ### The answer
 
@@ -243,4 +293,5 @@ of its own with `notify` true and not unattended, set aside as the relayed serve
 lists it, and leaves out a session it does not list itself. What a relayed session already
 waits on when the hub first reads that server's list is not news, and is not posted. What a
 relayed session's agent asks of a person through the hub's own tools is posted as the row's
-`needsUser` is, and under the same exception.
+`needsUser` is, and under the same exception. A hub reads no relayed ask: it sends `ask` as `{}`
+for a row that waits on one, and `takesPrompt` for an idle row that carries `attention`.

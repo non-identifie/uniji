@@ -685,6 +685,7 @@ mod tests {
             [Kind::Prompt {
                 text: "Review the fix".to_string(),
                 from: Some("Fix login".to_string()),
+                references: Vec::new(),
             }]
         );
         assert!(!shell.offers(Action::Fork));

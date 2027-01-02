@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::calls::{archive, close, start};
 use crate::support::command_hook;
 use serde_json::Value;
 use tokio::sync::broadcast;
@@ -16,8 +17,7 @@ use uniji_daemon::testing::{
 };
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{
-    ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, NewSessionRequest,
-    NewWorktree, UnarchiveSessionRequest,
+    DeleteSessionRequest, NewSessionRequest, NewWorktree, UnarchiveSessionRequest,
 };
 
 use crate::worktree_removal::{holding_a_file, sweep, undecided, until_removal_held};
@@ -94,10 +94,7 @@ impl Daemon {
             cwd: Some(self.root.clone()),
             ..request
         };
-        let created = handle_request(ClientRequest::NewSession(request), &self.state)
-            .await
-            .expect("starts");
-        created["sessionId"].as_str().expect("an id").to_owned()
+        start(&self.state, request).await
     }
 
     pub(crate) async fn worktree_session(&self) -> (String, PathBuf) {
@@ -109,12 +106,7 @@ impl Daemon {
     }
 
     pub(crate) async fn archive(&self, id: &str) {
-        handle_request(
-            ClientRequest::Archive(ArchiveSessionRequest::new(id.to_owned())),
-            &self.state,
-        )
-        .await
-        .expect("archives");
+        archive(&self.state, id).await;
     }
 
     /// A second session in `tree`, as a fork is, which keeps it until it archives.
@@ -123,10 +115,7 @@ impl Daemon {
             cwd: Some(tree.to_path_buf()),
             ..NewSessionRequest::default()
         };
-        let created = handle_request(ClientRequest::NewSession(request), &self.state)
-            .await
-            .expect("starts");
-        created["sessionId"].as_str().expect("an id").to_owned()
+        start(&self.state, request).await
     }
 
     async fn unarchive(&self, id: &str) {
@@ -348,12 +337,7 @@ async fn a_close_runs_nothing_and_an_archive_runs_once() {
     let id = daemon.session(NewSessionRequest::default()).await;
     let mut heard = daemon.state.lifecycle_tx.subscribe();
 
-    handle_request(
-        ClientRequest::Close(CloseSessionRequest::new(id.clone())),
-        &daemon.state,
-    )
-    .await
-    .expect("closes");
+    close(&daemon.state, &id).await;
     sweep(&daemon.state).await;
     assert_eq!(raised(&mut heard, &id), []);
 

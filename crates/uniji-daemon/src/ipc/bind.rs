@@ -14,13 +14,13 @@ use uniji_protocol::{
     },
 };
 
-use super::close::reopen;
 use super::dispatch::encode_result;
 use super::options::take_starting_values;
-use crate::adapter::adapter_sender;
+use super::prompt::archived;
+use crate::adapter::{adapter_sender, ask};
 use crate::client_setup::ClientSetup;
 use crate::session_file::Transcript;
-use crate::state::{DaemonCommand, PromptTx, SessionEntry, SharedState};
+use crate::state::{DaemonCommand, PromptTx, ResumeTarget, SessionEntry, SharedState};
 
 pub(crate) async fn resume(
     params: ResumeSessionRequest,
@@ -31,8 +31,8 @@ pub(crate) async fn resume(
         mcp_servers: params.mcp_servers,
         additional_directories: params.additional_directories,
     };
+    refuse_archived(&params.session_id, state).await?;
     refuse_unappliable_bind(&params.session_id, &replacement, state).await?;
-    reopen(&params.session_id, "resume", state).await?;
     keep_for_the_next_bind(&params.session_id, replacement, state).await?;
     take_starting_values(&params.session_id, &params.config_options, state).await;
     let (config_options, available_commands) = {
@@ -65,6 +65,10 @@ async fn keep_for_the_next_bind(
     let Some(entry) = sessions.get_mut(session_id) else {
         return Err(RpcError::unknown_session(session_id));
     };
+    // An archive can land while the bind was being checked.
+    if entry.archived_at.is_some() {
+        return Err(archived(session_id));
+    }
     if entry.live_prompt_tx().is_some() {
         return Ok(());
     }
@@ -97,6 +101,7 @@ pub(crate) async fn bind_held(
         &transcript,
         state,
         inherited_turn,
+        true,
         Replacement::default(),
     )
     .await
@@ -110,7 +115,15 @@ pub(super) async fn bind_session(
     transcript: &Arc<Transcript>,
     state: &Arc<SharedState>,
 ) -> Result<PromptTx, RpcError> {
-    bind_session_inheriting(session_id, transcript, state, None, Replacement::default()).await
+    bind_session_inheriting(
+        session_id,
+        transcript,
+        state,
+        None,
+        false,
+        Replacement::default(),
+    )
+    .await
 }
 
 async fn bind_session_inheriting(
@@ -118,6 +131,7 @@ async fn bind_session_inheriting(
     transcript: &Arc<Transcript>,
     state: &Arc<SharedState>,
     inherited_turn: Option<crate::state::InheritedTurn>,
+    taken_back: bool,
     replacement: Replacement,
 ) -> Result<PromptTx, RpcError> {
     let (adapter, binding, acp_session_id, cwd, worktree) = {
@@ -166,6 +180,11 @@ async fn bind_session_inheriting(
         keeps_bound_setup(&replacement, &held_setup, setup_offer)?;
         return Ok(prompt_tx);
     }
+    if state.is_toolless(session_id) {
+        return Err(RpcError::unreachable(
+            "the agent of a session without tools is gone, and another would have them",
+        ));
+    }
     if worktree.is_none() {
         crate::worktree::restore_shared(state, session_id)
             .await
@@ -181,30 +200,21 @@ async fn bind_session_inheriting(
         .await
         .map_err(|err| err.unavailable())?;
 
-    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-    if cmd_tx
-        .send(DaemonCommand::ResumeSession {
+    ask(&cmd_tx, "adapter", |reply| DaemonCommand::ResumeSession {
+        target: ResumeTarget {
             session_id: session_id.to_string(),
             acp_session_id,
             cwd,
             worktree,
             transcript: transcript.clone(),
             inherited_turn,
+            taken_back,
             system_prompt: replacement.system_prompt.or(held),
             setup: held_setup.replaced(replacement.mcp_servers, replacement.additional_directories),
-            reply: reply_tx,
-        })
-        .is_err()
-    {
-        return Err(RpcError::unreachable("adapter connection is not running"));
-    }
-    match reply_rx.await {
-        Ok(Ok(prompt_tx)) => Ok(prompt_tx),
-        Ok(Err(refused)) => Err(refused),
-        Err(_) => Err(RpcError::unreachable(
-            "adapter connection dropped the reply",
-        )),
-    }
+        },
+        reply,
+    })
+    .await?
 }
 
 /// `_meta` carries nothing a server may act on, so it tells no two prompts apart.
@@ -226,7 +236,16 @@ impl Replacement {
     }
 }
 
-/// Asked before `reopen`, so a refused resume leaves an archived session archived.
+/// `docs/protocol/session-setup.md` § Resuming a session
+async fn refuse_archived(session_id: &str, state: &Arc<SharedState>) -> Result<(), RpcError> {
+    let sessions = state.sessions.lock().await;
+    match sessions.get(session_id) {
+        None => Err(RpcError::unknown_session(session_id)),
+        Some(entry) if entry.archived_at.is_some() => Err(archived(session_id)),
+        Some(_) => Ok(()),
+    }
+}
+
 async fn refuse_unappliable_bind(
     session_id: &str,
     replacement: &Replacement,
@@ -258,16 +277,12 @@ async fn refuse_unappliable_bind(
     let cmd_tx = adapter_sender(state, Some(&adapter))
         .await
         .map_err(|err| err.unavailable())?;
-    let (reply, replied) = tokio::sync::oneshot::channel();
-    cmd_tx
-        .send(DaemonCommand::BindOffer {
+    let (offered, setup_offered, held_by_host) =
+        ask(&cmd_tx, "adapter", |reply| DaemonCommand::BindOffer {
             acp_session_id,
             reply,
         })
-        .map_err(|_| RpcError::unreachable("adapter connection is not running"))?;
-    let (offered, setup_offered, held_by_host) = replied
-        .await
-        .map_err(|_| RpcError::unreachable("adapter connection dropped the reply"))?;
+        .await?;
     if held_by_host {
         return Err(match prompt {
             Some(_) => crate::system_prompt::outlived_its_daemon(),

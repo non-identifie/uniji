@@ -14,12 +14,22 @@ use uniji_protocol::{
 use super::dispatch::encode_result;
 use super::options::take_starting_values;
 use super::title::checked_title;
-use crate::adapter::adapter_sender;
+use crate::adapter::{adapter_sender, ask};
 use crate::client_setup::ClientSetup;
 use crate::fork::Ancestry;
 use crate::hooks::Opened;
 use crate::preview::PreviewKey;
-use crate::state::{DaemonCommand, SharedState};
+use crate::state::{DaemonCommand, OpenAsk, OpenOrigin, SharedState};
+
+/// `cwd`, or the daemon's own directory when none is named.
+pub(crate) fn cwd_or_own(cwd: Option<PathBuf>) -> Result<PathBuf, RpcError> {
+    match cwd {
+        Some(cwd) => Ok(cwd),
+        None => std::env::current_dir().map_err(|error| {
+            RpcError::internal_error(format!("resolving the working directory: {error}"))
+        }),
+    }
+}
 
 /// Check a client's chosen working directory against the host.
 ///
@@ -91,12 +101,7 @@ pub(crate) async fn create_session(
     if uniji.worktree.is_none() {
         return start_session(params, &uniji, from, cwd, None, state, source).await;
     }
-    let checkout = match cwd.clone() {
-        Some(cwd) => cwd,
-        None => std::env::current_dir().map_err(|error| {
-            RpcError::internal_error(format!("resolving the working directory: {error}"))
-        })?,
-    };
+    let checkout = cwd_or_own(cwd.clone())?;
     let root = state.sessions_dir.with_file_name("worktrees");
     let agent = uniji
         .adapter
@@ -163,82 +168,74 @@ async fn start_session(
         .await
         .map_err(|err| err.named_refusal())?;
 
-    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-    if cmd_tx
-        .send(DaemonCommand::NewSession {
+    let opened = ask(&cmd_tx, "adapter", |reply| DaemonCommand::OpenSession {
+        ask: OpenAsk {
             cwd,
             worktree,
-            notify: uniji.notifies(),
-            scripted: uniji_protocol::daemon::asks_scripted(&params),
-            unattended: uniji.is_unattended(),
-            side_chat: false,
-            source,
-            from,
+            origin: OpenOrigin::New {
+                notify: uniji.notifies(),
+                scripted: uniji_protocol::daemon::asks_scripted(&params),
+                unattended: uniji.is_unattended(),
+                source,
+                from,
+                config: params.config_options.clone(),
+            },
             title: uniji_protocol::daemon::asked_title(&params).ok().flatten(),
-            config: params.config_options.clone(),
             system_prompt: params.system_prompt.clone(),
             setup: ClientSetup {
                 mcp_servers: params.mcp_servers.clone(),
                 additional_directories: params.additional_directories.clone(),
             },
-            reply: reply_tx,
-        })
-        .is_err()
-    {
-        return Err(RpcError::unreachable("adapter connection is not running"));
+            side_chat: false,
+            toolless: false,
+        },
+        reply,
+    })
+    .await??;
+    let session_id = opened.session_id.clone();
+    let started_with_config = state
+        .sessions
+        .lock()
+        .await
+        .get(&session_id)
+        .is_some_and(|entry| entry.started_with_config);
+    if !started_with_config {
+        take_starting_values(&session_id, &params.config_options, state).await;
     }
-    match reply_rx.await {
-        Ok(Ok(opened)) => {
-            let session_id = opened.session_id.clone();
-            let started_with_config = state
-                .sessions
-                .lock()
-                .await
-                .get(&session_id)
-                .is_some_and(|entry| entry.started_with_config);
-            if !started_with_config {
-                take_starting_values(&session_id, &params.config_options, state).await;
-            }
-            // Read back off the session list: `DaemonCommand::NewSession` answers with an id only,
-            // and the options are recorded beside it by then.
-            let (config_options, available_commands) = {
-                let sessions = state.sessions.lock().await;
-                let entry = sessions.get(&session_id);
-                if let (Some(entry), Ok(mut record)) = (entry, state.command_record.lock()) {
-                    record.record(
-                        &entry.adapter,
-                        entry.cwd.as_deref(),
-                        &entry.available_commands,
-                    );
-                }
-                entry
-                    .map(|entry| {
-                        (
-                            state.answered_options(&session_id, entry),
-                            entry.available_commands.clone(),
-                        )
-                    })
-                    .unwrap_or_default()
-            };
-            // A scripted session's cwd can carry settings of its own (a reviewer's
-            // plan-only sandbox), so its declaration never answers a person's draft.
-            if !config_options.is_empty()
-                && params.additional_directories.is_empty()
-                && !uniji_protocol::daemon::asks_scripted(&params)
-                && let Ok(mut previews) = state.config_previews.lock()
-            {
-                previews.record(key, config_options.clone());
-            }
-            encode_result(
-                &NewSessionResponse::new(session_id)
-                    .config_options(config_options)
-                    .available_commands(available_commands),
-            )
-            .map(|answer| (answer, opened))
+    // Read back off the session list: `DaemonCommand::OpenSession` answers with an id only,
+    // and the options are recorded beside it by then.
+    let (config_options, available_commands) = {
+        let sessions = state.sessions.lock().await;
+        let entry = sessions.get(&session_id);
+        if let (Some(entry), Ok(mut record)) = (entry, state.command_record.lock()) {
+            record.record(
+                &entry.adapter,
+                entry.cwd.as_deref(),
+                &entry.available_commands,
+            );
         }
-        Ok(Err(refusal)) => Err(refusal),
-        Err(_) => Err(RpcError::unreachable(
-            "adapter connection dropped the reply",
-        )),
+        entry
+            .map(|entry| {
+                (
+                    state.answered_options(&session_id, entry),
+                    entry.available_commands.clone(),
+                )
+            })
+            .unwrap_or_default()
+    };
+    // A scripted session's cwd can carry settings of its own (a reviewer's
+    // plan-only sandbox), so its declaration never answers a person's draft.
+    if !config_options.is_empty()
+        && params.additional_directories.is_empty()
+        && !uniji_protocol::daemon::asks_scripted(&params)
+        && let Ok(mut previews) = state.config_previews.lock()
+    {
+        previews.record(key, config_options.clone());
     }
+    encode_result(
+        &NewSessionResponse::new(session_id)
+            .config_options(config_options)
+            .available_commands(available_commands),
+    )
+    .map(|answer| (answer, opened))
 }

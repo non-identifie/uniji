@@ -15,6 +15,7 @@ use uniji_server::sender::Sender;
 
 use crate::ipc::{Origin, Revive, accept_uploaded_prompt};
 use crate::message_hops::MESSAGE_HOPS_MAX;
+use crate::recording::Recording;
 use crate::session_file::record_finish_notice;
 use crate::state::{SessionEntry, SharedState, TurnControl};
 use crate::turn_end::CLEAN_STOP;
@@ -50,6 +51,13 @@ impl FinishNotice {
              Read its reply with read_reply."
         )
     }
+}
+
+fn capitalized(how: &str) -> String {
+    let mut rest = how.chars();
+    rest.next()
+        .map(|first| first.to_uppercase().chain(rest).collect())
+        .unwrap_or_default()
 }
 
 fn ended(stop_reason: &str, waits_on_a_person: bool) -> String {
@@ -216,6 +224,7 @@ struct Delivery {
     parent: SessionId,
     child: SessionId,
     text: String,
+    recorded: String,
     hops: u32,
 }
 
@@ -242,6 +251,7 @@ async fn send(state: &Arc<SharedState>, child: &str) {
             parent,
             child: child.to_string(),
             text: notice.text(child, &how),
+            recorded: capitalized(&how),
             hops: notice.hops.saturating_add(1).min(MESSAGE_HOPS_MAX),
         }
     };
@@ -283,6 +293,7 @@ async fn take(state: &Arc<SharedState>, delivery: &Delivery) -> Result<(), RpcEr
         parent,
         child,
         text,
+        recorded,
         hops,
     } = delivery;
     let key = IdempotencyKey::new(format!("finish-notice:{child}"))
@@ -307,7 +318,7 @@ async fn take(state: &Arc<SharedState>, delivery: &Delivery) -> Result<(), RpcEr
             session_id: child.clone(),
             title: None,
         }),
-        serde_json::Map::new(),
+        Recording::default().reworded(text, recorded),
         Revive::No,
         Origin::Notice { hops: *hops },
         state,

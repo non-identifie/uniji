@@ -6,7 +6,7 @@ use rmcp::model::CallToolRequestParams;
 use uniji_daemon::state::SharedState;
 use uniji_protocol::request::ClientRequest;
 
-use super::tests::{bound_agent, daemon, other_session, text};
+use super::tests::{bound_agent, call, daemon, other_session, text};
 
 async fn senders(state: &Arc<SharedState>, session_id: &str) -> Vec<Option<String>> {
     let opened = uniji_daemon::ipc::handle_request(
@@ -33,11 +33,9 @@ async fn senders(state: &Arc<SharedState>, session_id: &str) -> Vec<Option<Strin
 }
 
 fn message_to(id: &str, message: &str) -> CallToolRequestParams {
-    CallToolRequestParams::new("send_message").with_arguments(
-        serde_json::json!({"id": id, "message": message})
-            .as_object()
-            .expect("an object")
-            .clone(),
+    call(
+        "send_message",
+        &serde_json::json!({"id": id, "message": message}),
     )
 }
 

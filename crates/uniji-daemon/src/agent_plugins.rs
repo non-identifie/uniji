@@ -13,6 +13,7 @@ use rustix::fs::OFlags;
 use semver::Version;
 use serde_json::{Map, Value};
 use uniji_config::HookEvent;
+use uniji_server::linkifiers::Linkifiers;
 
 mod approvals;
 mod launch;
@@ -316,6 +317,14 @@ impl Found {
     pub fn reaches(&self, event: HookEvent) -> bool {
         let mut plugins = self.plugins.iter();
         plugins.any(|plugin| plugin.handlers.iter().any(|one| one.event == event))
+    }
+
+    /// The built-in linkifier rules, then those of the plugins that load, in folder order.
+    #[must_use]
+    pub fn linkifiers(&self) -> Linkifiers {
+        let loaded = self.installed.iter().filter(|plugin| plugin.hold.is_none());
+        let parts = loaded.filter_map(|plugin| plugin.part.as_ref());
+        Linkifiers::built_in().followed_by(parts.flat_map(|part| part.linkifiers.clone()))
     }
 
     fn problem(&mut self, of: &str, detail: impl Into<String>) {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use uniji_protocol::event::Event;
 use uniji_protocol::session::{
-    Checkout, ForkCapability, ForkHistory, RewindCapability, RewindMode,
+    Checkout, ExplainCapability, ForkCapability, ForkHistory, RewindCapability, RewindMode,
     SessionChangedNotification, SessionId, SessionInfo, SessionInfoCapabilities, SessionInfoMeta,
     SessionMark, SessionState,
 };
@@ -80,7 +80,7 @@ pub(crate) async fn summary_of(
 ) -> SessionInfo {
     let headline = entry.transcript.headline().await;
     let status = status_of(state, id, entry);
-    let capabilities = if status.is_bound() {
+    let mut capabilities = if status.is_bound() {
         let mut capabilities = SessionInfoCapabilities::bound(entry.steer_handle.is_some());
         capabilities.fork = entry.forks.then(|| ForkCapability {
             history: vec![ForkHistory::Verbatim],
@@ -98,11 +98,15 @@ pub(crate) async fn summary_of(
             },
             during_turn: uniji_protocol::session::RewindDuringTurn::Stop,
         });
-        state.fixtures.advertise(&mut capabilities);
+        state
+            .fixtures
+            .advertise(&mut capabilities, entry.is_a_side_chat());
         capabilities
     } else {
         SessionInfoCapabilities::default()
     };
+    capabilities.explain =
+        crate::explain::serving_agent(state, entry).map(|_| ExplainCapability::default());
     let mut row = SessionInfo {
         id: id.clone(),
         title: entry.label.clone(),
@@ -146,6 +150,7 @@ pub(crate) async fn summary_of(
             parent: entry.parent.clone(),
             origin: entry.origin.clone().map(Box::new),
             subagent: false,
+            side_chat: entry.side_chat(),
         },
         extensions: serde_json::Map::new(),
     };
@@ -211,6 +216,7 @@ fn observe_for_push(state: &SharedState, summary: &SessionInfo, entry: &SessionE
     if state.shutdown.is_triggered() {
         return;
     }
+    let oldest = state.asks.oldest_for(&summary.id);
     state.push.observe(crate::push::Observation {
         session_id: summary.id.clone(),
         status: summary.status().clone(),
@@ -223,17 +229,12 @@ fn observe_for_push(state: &SharedState, summary: &SessionInfo, entry: &SessionE
         needs_user: summary.uniji.needs_user.clone(),
         silenced: entry.attention.is_silenced(),
         last_prompt_at: summary.uniji.last_prompt_at,
+        oldest_ask: oldest.as_ref().map(|(arrival, _)| *arrival),
         said: crate::push::Said {
             title: summary.title.clone(),
             headline: summary.uniji.headline.clone(),
             last_error: summary.uniji.last_error.clone(),
-            permission: state
-                .asks
-                .permissions
-                .pending_for(&summary.id)
-                .into_iter()
-                .next()
-                .map(|permission| permission.title),
+            ask: crate::push::waits_on(summary, oldest.as_ref().map(|(_, ask)| ask)),
         },
     });
 }

@@ -6,6 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::calls::{bound, new_session};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
@@ -25,11 +26,10 @@ use uniji_protocol::{
     prompt::{PromptRequest, PromptRequestExt},
     push::{PushEvent, PushRegisterRequest},
     request::ClientRequest,
-    session::{NewSessionRequest, NewSessionResponse, SessionId},
+    session::SessionId,
 };
 
 use crate::hub::Client;
-use crate::relayed_tools::bound;
 
 /// Generous, since only a failure waits it out and the gate runs under load.
 const SOON: Duration = Duration::from_secs(30);
@@ -90,16 +90,7 @@ impl Server {
     }
 
     async fn session(&self) -> SessionId {
-        let created = handle_request(
-            ClientRequest::NewSession(NewSessionRequest::default()),
-            &self.state,
-        )
-        .await
-        .expect("the adapter starts");
-        serde_json::from_value::<NewSessionResponse>(created)
-            .expect("decodes")
-            .session_id
-            .to_string()
+        new_session(&self.state).await
     }
 
     async fn starts_a_turn(&self, session: &SessionId) {

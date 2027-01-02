@@ -9,6 +9,7 @@ use uniji_adapter_host::attach::HostStatus;
 use uniji_adapter_host::hosted;
 
 use crate::document;
+use crate::terminal::table;
 
 pub(crate) enum Reading {
     Answered {
@@ -18,11 +19,6 @@ pub(crate) enum Reading {
     },
     Silent {
         socket: PathBuf,
-    },
-    /// A live host with no status socket: one started on another host wire version.
-    Older {
-        socket: PathBuf,
-        pid: u32,
     },
 }
 
@@ -87,17 +83,6 @@ pub(crate) fn render(readings: &[Reading], rss: &dyn Fn(u32) -> Option<u64>) -> 
                     ));
                 }
             }
-            Reading::Older { socket, pid } => {
-                let memory = rss(*pid).map_or_else(
-                    || "?".to_string(),
-                    |kib| format!("{} MB", (kib + 512) / 1024),
-                );
-                hints.push(format!(
-                    "{}  pid {pid}  {memory}  speaks another host wire version; \
-                     starting the daemon drains it",
-                    stem(socket)
-                ));
-            }
             Reading::Silent { socket } => {
                 let name = stem(socket);
                 hints.push(format!("{name}  not answering"));
@@ -107,22 +92,7 @@ pub(crate) fn render(readings: &[Reading], rss: &dyn Fn(u32) -> Option<u64>) -> 
             }
         }
     }
-    let mut widths = [0; 5];
-    for row in &rows {
-        for (width, cell) in widths.iter_mut().zip(row) {
-            *width = (*width).max(cell.chars().count());
-        }
-    }
-    let mut out = String::new();
-    for row in &rows {
-        let cells: Vec<String> = row
-            .iter()
-            .zip(widths)
-            .map(|(cell, width)| format!("{cell:width$}"))
-            .collect();
-        out.push_str(cells.join("  ").trim_end());
-        out.push('\n');
-    }
+    let mut out = table(&rows);
     for hint in hints {
         out.push_str(&hint);
         out.push('\n');
@@ -149,11 +119,6 @@ pub(crate) fn hosts_document(
                 agent_upgraded: *upgraded,
             },
             Reading::Silent { socket } => document::AdapterHost::Silent { name: stem(socket) },
-            Reading::Older { socket, pid } => document::AdapterHost::Older {
-                name: stem(socket),
-                pid: *pid,
-                memory_kib: rss(*pid),
-            },
         })
         .collect();
     document::AdapterHostList { hosts }
@@ -254,15 +219,7 @@ pub(crate) async fn read_hosts(hosts_dir: &Path) -> Result<Vec<Reading>> {
                     ),
                     host,
                 },
-                Err(hosted::Unreachable::NoListener) => match hosted::live_pid(&socket) {
-                    Some(pid) if !uniji_adapter_host::status_path(&socket).exists() => {
-                        Reading::Older { socket, pid }
-                    }
-                    _ => Reading::Silent { socket },
-                },
-                Err(hosted::Unreachable::NoAnswer(_) | hosted::Unreachable::CannotConnect(_)) => {
-                    Reading::Silent { socket }
-                }
+                Err(_) => Reading::Silent { socket },
             };
             (order, reading)
         });
@@ -439,21 +396,6 @@ b  "
         let out = render(&[silent], &rss_312_mb());
         assert!(out.contains("claude.7  not answering"), "{out}");
         assert!(out.contains("uniji agent-host stop claude.7"), "{out}");
-    }
-
-    #[test]
-    fn a_host_without_a_status_socket_reads_as_another_version() {
-        let older = Reading::Older {
-            socket: PathBuf::from("/h/claude-acp.244.sock"),
-            pid: 977,
-        };
-        let out = render(&[older], &rss_312_mb());
-        assert!(out.contains("claude-acp.244"), "{out}");
-        assert!(out.contains("pid 977"), "{out}");
-        assert!(out.contains("312 MB"), "{out}");
-        assert!(out.contains("another host wire version"), "{out}");
-        assert!(out.contains("starting the daemon drains it"), "{out}");
-        assert!(!out.contains("not answering"), "{out}");
     }
 
     #[test]

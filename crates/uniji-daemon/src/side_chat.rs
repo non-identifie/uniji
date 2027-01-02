@@ -8,24 +8,27 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use agent_client_protocol::schema::MaybeUndefined;
 use tokio::sync::oneshot;
 
 use uniji_config::{HookInput, SideChat, SideChatContext, SideChatMode};
 use uniji_protocol::RpcError;
-use uniji_protocol::entry::{EntryBody, TranscriptEntry};
+use uniji_protocol::entry::{EntryBody, TranscriptEntry, delivery, v2};
 use uniji_protocol::mode_risk::ModeRisk;
 use uniji_protocol::prompt::{ContentBlock, PromptRequest, PromptRequestExt};
 use uniji_protocol::request::ClientRequest;
-use uniji_protocol::session::{DeleteSessionRequest, ForkSessionRequest, SessionId};
+use uniji_protocol::session::{DeleteSessionRequest, ForkSessionRequest, SessionId, SystemPrompt};
 use uniji_protocol::session_options::{
-    SessionConfigId, SessionConfigKind, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelectOptions, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
+    SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigOptionValue, SessionConfigSelect, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, choices, select_by_category,
 };
+use uniji_server::features::REVIEW_KEY;
 
 use crate::adapter::adapter_sender;
 use crate::client_setup::ClientSetup;
 use crate::session_file::Transcript;
-use crate::state::{DaemonCommand, SharedState};
+use crate::state::{DaemonCommand, OpenAsk, OpenOrigin, SharedState};
 
 const TAIL_MESSAGES: usize = 40;
 const TAIL_CHARS: usize = 24_000;
@@ -89,15 +92,10 @@ impl Source {
         Ok(Self {
             session_id: Some(session_id.to_string()),
             adapter: entry.adapter.clone(),
-            model: entry.config.options().iter().find_map(|option| {
-                match (&option.category, &option.kind) {
-                    (
-                        Some(SessionConfigOptionCategory::Model),
-                        SessionConfigKind::Select(select),
-                    ) => Some((option.config_id.clone(), select.current_value.0.to_string())),
-                    _ => None,
-                }
-            }),
+            model: select_by_category(entry.config.options(), &SessionConfigOptionCategory::Model)
+                .map(|(option, select)| {
+                    (option.config_id.clone(), select.current_value.0.to_string())
+                }),
             cwd: entry.cwd.clone(),
             transcript: entry.transcript.lock().await.clone(),
             pending: None,
@@ -118,7 +116,7 @@ pub(crate) async fn reply(
 ) -> Result<String, Unanswered> {
     let (_caller, gone) = oneshot::channel::<()>();
     let (state, chat) = (Arc::clone(state), chat.clone());
-    tokio::spawn(async move { answer(&state, &chat, source, within, gone).await })
+    tokio::spawn(async move { Box::pin(answer(&state, &chat, source, within, gone)).await })
         .await
         .map_err(|error| Unanswered::Failed(error.to_string()))?
 }
@@ -138,12 +136,32 @@ async fn answer(
             _ = gone => {}
         }
     };
-    tokio::pin!(given_up);
     let source = Arc::new(source);
-    let mut starting = tokio::spawn({
+    let starting = {
         let (state, chat, source) = (Arc::clone(state), chat.clone(), Arc::clone(&source));
         async move { start(&state, &chat, &source).await }
-    });
+    };
+    let ask = |session_id, handed_tail| {
+        let source = Arc::clone(&source);
+        async move { ask(state, chat, &source, &session_id, handed_tail).await }
+    };
+    Box::pin(on_a_session(state, starting, given_up, ask)).await
+}
+
+/// What `ask` answers on the session `starting` opens, unless `given_up` comes first. The session
+/// is deleted whichever way this returns, a start that outlives it included.
+pub(crate) async fn on_a_session<T, Asked>(
+    state: &Arc<SharedState>,
+    starting: impl Future<Output = Result<(SessionId, T), String>> + Send + 'static,
+    given_up: impl Future<Output = ()>,
+    ask: impl FnOnce(SessionId, T) -> Asked,
+) -> Result<String, Unanswered>
+where
+    T: Send + 'static,
+    Asked: Future<Output = Result<String, String>>,
+{
+    tokio::pin!(given_up);
+    let mut starting = tokio::spawn(starting);
     let started = tokio::select! {
         biased;
         started = &mut starting => started,
@@ -157,12 +175,10 @@ async fn answer(
             return Err(Unanswered::TimedOut);
         }
     };
-    let (session_id, handed_tail) = started.map_err(|error| error.to_string())??;
+    let (session_id, opened) = started.map_err(|error| error.to_string())??;
     let asked = tokio::select! {
         biased;
-        asked = ask(state, chat, &source, &session_id, handed_tail) => {
-            asked.map_err(Unanswered::Failed)
-        }
+        asked = ask(session_id.clone(), opened) => asked.map_err(Unanswered::Failed),
         () = &mut given_up => Err(Unanswered::TimedOut),
     };
     // Deleting the session stops the turn still running on it.
@@ -194,33 +210,53 @@ async fn start(
         }
     }
     let agent = chat.agent.clone().unwrap_or_else(|| source.adapter.clone());
-    let session_id = fresh(state, &agent, source.cwd.clone()).await?;
+    let session_id = {
+        let start = Fresh {
+            cwd: source.cwd.clone(),
+            ..Fresh::default()
+        };
+        fresh(state, &agent, start).await?
+    };
     Ok((session_id, chat.context != SideChatContext::None))
 }
 
-async fn fresh(
+/// How a hidden session of no history starts.
+#[derive(Default)]
+pub(crate) struct Fresh {
+    pub(crate) cwd: Option<std::path::PathBuf>,
+    pub(crate) unattended: bool,
+    pub(crate) system_prompt: Option<Box<SystemPrompt>>,
+    pub(crate) toolless: bool,
+}
+
+pub(crate) async fn fresh(
     state: &Arc<SharedState>,
     agent: &str,
-    cwd: Option<std::path::PathBuf>,
+    start: Fresh,
 ) -> Result<SessionId, String> {
     let cmd_tx = adapter_sender(state, Some(agent))
         .await
         .map_err(|error| error.named_refusal().to_string())?;
     let (reply, replied) = tokio::sync::oneshot::channel();
     cmd_tx
-        .send(DaemonCommand::NewSession {
-            cwd,
-            worktree: None,
-            notify: false,
-            scripted: false,
-            unattended: false,
-            side_chat: true,
-            source: uniji_config::StartSource::New,
-            from: None,
-            title: None,
-            config: Vec::new(),
-            system_prompt: None,
-            setup: ClientSetup::default(),
+        .send(DaemonCommand::OpenSession {
+            ask: OpenAsk {
+                cwd: start.cwd,
+                worktree: None,
+                origin: OpenOrigin::New {
+                    notify: false,
+                    scripted: false,
+                    unattended: start.unattended,
+                    source: uniji_config::StartSource::New,
+                    from: None,
+                    config: Vec::new(),
+                },
+                title: None,
+                system_prompt: start.system_prompt,
+                setup: ClientSetup::default(),
+                side_chat: true,
+                toolless: start.toolless,
+            },
             reply,
         })
         .map_err(|_| format!("the {agent} agent's connection is not running"))?;
@@ -258,6 +294,15 @@ async fn ask(
         Some(pending) => format!("The prompt about to be sent:\n\n{pending}\n\n{text}"),
         None => text,
     };
+    prompted(state, session_id, text).await
+}
+
+/// What the agent says over the turn `text` opens, once it ends cleanly.
+pub(crate) async fn prompted(
+    state: &Arc<SharedState>,
+    session_id: &SessionId,
+    text: String,
+) -> Result<String, String> {
     let transcript = transcript_of(state, session_id).await?;
     let before = transcript.lock().await.len();
     crate::ipc::handle_request(
@@ -403,30 +448,15 @@ struct OfferedModes {
 async fn offered_modes(state: &SharedState, session_id: &str) -> Option<OfferedModes> {
     let sessions = state.sessions.lock().await;
     let options = sessions.get(session_id)?.config.options();
-    options
-        .iter()
-        .find_map(|option| match (&option.category, &option.kind) {
-            (Some(SessionConfigOptionCategory::Mode), SessionConfigKind::Select(select)) => {
-                let ids = match &select.options {
-                    SessionConfigSelectOptions::Ungrouped(choices) => choices
-                        .iter()
-                        .map(|choice| choice.value.0.to_string())
-                        .collect(),
-                    SessionConfigSelectOptions::Grouped(groups) => groups
-                        .iter()
-                        .flat_map(|group| &group.options)
-                        .map(|choice| choice.value.0.to_string())
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                Some(OfferedModes {
-                    config_id: option.config_id.clone(),
-                    current: select.current_value.0.to_string(),
-                    ids,
-                })
-            }
-            _ => None,
-        })
+    let (option, select) = select_by_category(options, &SessionConfigOptionCategory::Mode)?;
+    Some(OfferedModes {
+        config_id: option.config_id.clone(),
+        current: select.current_value.0.to_string(),
+        ids: choices(&select.options)
+            .iter()
+            .map(|choice| choice.value.0.to_string())
+            .collect(),
+    })
 }
 
 async fn set_mode(
@@ -438,27 +468,50 @@ async fn set_mode(
     if chosen == offered.current {
         return Ok(());
     }
+    set_and_check(state, session_id, &offered.config_id, "mode", chosen).await
+}
+
+/// Sets the select `config_id` to `value`, failing where the agent answers that it holds another.
+async fn set_and_check(
+    state: &Arc<SharedState>,
+    session_id: &SessionId,
+    config_id: &SessionConfigId,
+    named: &str,
+    value: &str,
+) -> Result<(), String> {
     let set = SetSessionConfigOptionRequest::new(
         session_id.clone(),
-        offered.config_id.clone(),
+        config_id.clone(),
         SessionConfigOptionValue::Id {
-            value: chosen.into(),
+            value: value.into(),
         },
     );
     let answered = crate::ipc::set_config_option(set, state)
         .await
-        .map_err(|refused: RpcError| format!("the mode {chosen} was not taken: {refused}"))?;
+        .map_err(|refused: RpcError| format!("the {named} {value} was not taken: {refused}"))?;
     let answered: SetSessionConfigOptionResponse =
         serde_json::from_value(answered).map_err(|error| error.to_string())?;
-    match answered
-        .config_options
-        .iter()
-        .find(|option| option.config_id == offered.config_id)
-        .map(|option| &option.kind)
+    // A `model[effort]` id is answered as its model alone; only the declared options hold it whole.
+    if holds(&answered.config_options, config_id, value)
+        || state
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .is_some_and(|entry| holds(entry.config.options(), config_id, value))
     {
-        Some(SessionConfigKind::Select(select)) if *select.current_value.0 == *chosen => Ok(()),
-        _ => Err(format!("the agent did not take the mode {chosen}")),
+        Ok(())
+    } else {
+        Err(format!("the agent did not take the {named} {value}"))
     }
+}
+
+fn holds(options: &[SessionConfigOption], config_id: &SessionConfigId, value: &str) -> bool {
+    options.iter().any(|option| {
+        option.config_id == *config_id
+            && matches!(&option.kind, SessionConfigKind::Select(select)
+                if *select.current_value.0 == *value)
+    })
 }
 
 fn mode_at(ids: &[String], mode: &SideChatMode) -> Option<String> {
@@ -482,32 +535,37 @@ async fn choose_model(
     session_id: &SessionId,
     model: &str,
 ) -> Result<(), String> {
-    let option = {
-        let sessions = state.sessions.lock().await;
-        sessions
-            .get(session_id)
-            .and_then(|entry| {
-                entry.config.options().iter().find(|option| {
-                    option.category == Some(SessionConfigOptionCategory::Model)
-                        && matches!(option.kind, SessionConfigKind::Select(_))
-                })
-            })
-            .map(|option| option.config_id.clone())
+    choose(state, session_id, SessionConfigOptionCategory::Model, model).await
+}
+
+/// Sets the `category` select the session's agent offers to `value`, as [`set_and_check`] does.
+pub(crate) async fn choose(
+    state: &Arc<SharedState>,
+    session_id: &SessionId,
+    category: SessionConfigOptionCategory,
+    value: &str,
+) -> Result<(), String> {
+    let named = match category {
+        SessionConfigOptionCategory::Model => "model",
+        SessionConfigOptionCategory::ThoughtLevel => "effort",
+        _ => "setting",
     };
-    let Some(config_id) = option else {
-        return Err(format!("the agent has no model to choose ({model})"));
+    let Some((config_id, _)) = offered_select(state, session_id, &category).await else {
+        return Err(format!("the agent has no {named} to choose ({value})"));
     };
-    let set = SetSessionConfigOptionRequest::new(
-        session_id.clone(),
-        config_id,
-        SessionConfigOptionValue::Id {
-            value: model.into(),
-        },
-    );
-    crate::ipc::set_config_option(set, state)
-        .await
-        .map(drop)
-        .map_err(|refused: RpcError| format!("the model {model} was not taken: {refused}"))
+    set_and_check(state, session_id, &config_id, named, value).await
+}
+
+/// The first select of `category` the session's agent offers, as it now stands.
+pub(crate) async fn offered_select(
+    state: &SharedState,
+    session_id: &str,
+    category: &SessionConfigOptionCategory,
+) -> Option<(SessionConfigId, SessionConfigSelect)> {
+    let sessions = state.sessions.lock().await;
+    let options = sessions.get(session_id)?.config.options();
+    select_by_category(options, category)
+        .map(|(option, select)| (option.config_id.clone(), select.clone()))
 }
 
 /// Whether the transcript holds a message a side chat could be handed.
@@ -529,14 +587,25 @@ pub(crate) fn unfinished_turn(entries: &[TranscriptEntry]) -> Option<String> {
     })
 }
 
+/// The user's own marks, though their message names a session.
+fn is_a_review(message: &v2::SessionMessage) -> bool {
+    matches!(&message.meta, MaybeUndefined::Value(meta) if meta.contains_key(REVIEW_KEY))
+}
+
 /// The last messages of `transcript` as plain text, cut to a size a prompt can carry.
 fn last_messages(transcript: &[TranscriptEntry]) -> Option<String> {
-    let said: Vec<(&str, String)> = transcript
+    let said: Vec<(String, String)> = transcript
         .iter()
         .filter_map(|entry| {
-            let who = match entry.body {
-                EntryBody::UserMessage(_) | EntryBody::SessionMessage(_) => "User",
-                EntryBody::AgentMessage(_) => "Agent",
+            let who = match &entry.body {
+                EntryBody::SessionMessage(message) if !is_a_review(message) => {
+                    "Another agent".to_string()
+                }
+                EntryBody::UserMessage(message) => {
+                    delivery(message).map_or_else(|| "User".to_string(), |sent| sent.name)
+                }
+                EntryBody::SessionMessage(_) => "User".to_string(),
+                EntryBody::AgentMessage(_) => "Agent".to_string(),
                 _ => return None,
             };
             let text = entry.body.text()?;
@@ -576,20 +645,53 @@ async fn forget(state: &Arc<SharedState>, session_id: &SessionId) {
 
 #[cfg(test)]
 mod tests {
-    use uniji_protocol::entry::TranscriptEntry;
-
+    use serde_json::json;
     use uniji_config::SideChatMode;
+    use uniji_protocol::session_options::SessionConfigOptionCategory;
 
-    use super::{TAIL_CHARS, TAIL_MESSAGES, mode_at, safest, tail_of, unfinished_turn};
-    use crate::testing::{agent_text, user_text};
+    use super::{
+        Fresh, TAIL_CHARS, TAIL_MESSAGES, choose, fresh, mode_at, safest, tail_of, unfinished_turn,
+    };
+    use crate::testing::{
+        ConfigOptionsStub, LADDER_MODELS, agent_text, harness, session_options_stub_runner,
+        stored_entry, user_text,
+    };
 
-    fn entry(id: u64, body: uniji_protocol::entry::EntryBody) -> TranscriptEntry {
-        TranscriptEntry {
-            id,
-            turn: 0,
-            recorded_at: 0,
-            updated_at: 0,
-            body,
+    async fn chosen(
+        stub: ConfigOptionsStub,
+        category: SessionConfigOptionCategory,
+        value: &str,
+    ) -> Result<(), String> {
+        let runner = session_options_stub_runner("acp", stub);
+        let (state, _events) = harness(vec![("claude".to_string(), runner)]);
+        let session_id = fresh(&state, "claude", Fresh::default()).await?;
+        choose(&state, &session_id, category, value).await
+    }
+
+    #[tokio::test]
+    async fn a_model_or_an_effort_the_agent_did_not_take_is_named() {
+        for (category, value, named) in [
+            (SessionConfigOptionCategory::Model, "large", "model"),
+            (SessionConfigOptionCategory::ThoughtLevel, "low", "effort"),
+        ] {
+            let ignoring = ConfigOptionsStub::new().ignoring_sets_to(value);
+            assert_eq!(
+                chosen(ignoring, category.clone(), value).await,
+                Err(format!("the agent did not take the {named} {value}"))
+            );
+            assert_eq!(
+                chosen(ConfigOptionsStub::new(), category, value).await,
+                Ok(())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_declared_per_effort_is_taken_by_either_of_its_ids() {
+        for value in ["claude-opus-5-5", "claude-opus-5-5[low]"] {
+            let stub = ConfigOptionsStub::declaring(&LADDER_MODELS);
+            let taken = chosen(stub, SessionConfigOptionCategory::Model, value).await;
+            assert_eq!(taken, Ok(()), "{value}");
         }
     }
 
@@ -597,8 +699,8 @@ mod tests {
     fn the_tail_holds_its_size_whatever_the_newest_message_carries() {
         let long = "é".repeat(TAIL_CHARS);
         let transcript = [
-            entry(1, user_text("earlier")(1)),
-            entry(2, agent_text(&long)(2)),
+            stored_entry(1, user_text("earlier")(1)),
+            stored_entry(2, agent_text(&long)(2)),
         ];
 
         let tail = tail_of(&transcript);
@@ -609,9 +711,39 @@ mod tests {
     }
 
     #[test]
+    fn the_tail_tells_what_nobody_typed_from_the_users_words() {
+        let sent = |id, text: &str, meta: serde_json::Value| {
+            let body = serde_json::from_value(json!({
+                "sessionUpdate": "session_message", "messageId": format!("m-{id}"),
+                "senderSessionId": "s-1", "content": [{"type": "text", "text": text}],
+                "_meta": meta,
+            }));
+            stored_entry(id, body.expect("decodes"))
+        };
+        let by_a_hook = serde_json::from_value(json!({
+            "sessionUpdate": "user_message", "messageId": "m-3",
+            "content": [{"type": "text", "text": "verify it"}],
+            "_meta": {"sh.uniji/message": {"delivery": {"name": "Stop hook", "hook": true}}},
+        }))
+        .expect("decodes");
+        let transcript = [
+            sent(1, "rebased", json!({})),
+            sent(2, "padding", json!({"sh.uniji/review": {"id": "rv_1"}})),
+            stored_entry(3, by_a_hook),
+        ];
+
+        let tail = tail_of(&transcript);
+
+        assert!(
+            tail.ends_with("Another agent: rebased\n\nUser: padding\n\nStop hook: verify it"),
+            "{tail}"
+        );
+    }
+
+    #[test]
     fn a_running_turn_is_told_as_a_hooks_tail_is_cut() {
-        let asked = entry(1, user_text("why a queue?")(1));
-        let said = [asked.clone(), entry(2, agent_text("Because")(2))];
+        let asked = stored_entry(1, user_text("why a queue?")(1));
+        let said = [asked.clone(), stored_entry(2, agent_text("Because")(2))];
         assert_eq!(
             unfinished_turn(&said).as_deref(),
             Some(
@@ -626,9 +758,9 @@ mod tests {
         chatty.extend(
             (2..)
                 .take(TAIL_MESSAGES)
-                .map(|id| entry(id, agent_text("on it")(id))),
+                .map(|id| stored_entry(id, agent_text("on it")(id))),
         );
-        for turn in [vec![asked, entry(2, long(2))], chatty] {
+        for turn in [vec![asked, stored_entry(2, long(2))], chatty] {
             let body = |text: &str| text.split_once("\n\n").expect("a heading").1.to_string();
             let told = body(&unfinished_turn(&turn).expect("told"));
             assert_eq!(told, body(&tail_of(&turn)));

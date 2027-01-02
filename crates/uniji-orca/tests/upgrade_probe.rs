@@ -5,26 +5,31 @@ use std::future::Future;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use uniji_orca::open_pipe;
 use uniji_probe::daemon::{Daemon, free_port};
-use uniji_probe::staged::{PipeWire, announce, player, required, settle, tape};
-use uniji_probe::{CASES, Expect, Reading, Wire, run};
+use uniji_probe::staged::{TAPE, announce, player, required, settle, tape, unreached};
+use uniji_probe::{CASES, Expect, Reading, Wire, cancel, run};
+use uniji_server::pipe::Pipe;
 
 /// orcad unpacks its Node runtime into the profile on a first start.
 const READY_WITHIN: Duration = Duration::from_secs(120);
 /// Orca has no agent of its own; Kilo's launch spec runs `kilo acp` and sets no minimum version.
 const AGENT: &str = "kilo";
 
-/// `kilo acp` plays the tape; anything else Orca asks Kilo, such as its model listing, gets
-/// nothing.
+/// `kilo acp` serves the tape; anything else Orca asks Kilo, such as its model listing, gets
+/// nothing. `acp-cassette serve` ends a cancelled turn as `cancelled`, where `play` runs it to
+/// its recorded end.
 fn shim(dir: &Path, player: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
+    let tapes = dir.join("tapes");
+    std::fs::create_dir_all(&tapes)?;
+    std::fs::copy(tape(), tapes.join(TAPE))?;
     let script = format!(
-        "#!/bin/sh\n[ \"$1\" = acp ] && exec '{player}' play '{}' --pace recorded --scale 0.2 --cap-ms 1000\nexit 0\n",
-        tape().display()
+        "#!/bin/sh\n[ \"$1\" = acp ] && exec '{player}' serve '{}' --pace recorded --scale 0.2 --cap-ms 1000\nexit 0\n",
+        tapes.display()
     );
     let path = dir.join(AGENT);
     std::fs::write(&path, script)?;
@@ -42,15 +47,15 @@ fn probe_shell(dir: &Path) -> std::io::Result<PathBuf> {
 
 /// Orca starts a chat in full access, where it answers the agent's permission requests itself, so
 /// each new session asks for `ask` through `session/new`'s starting values.
-struct AskingWire(PipeWire);
+struct AskingWire(Pipe);
 
 impl Wire for AskingWire {
     fn send(&mut self, frame: String) -> impl Future<Output = anyhow::Result<()>> {
-        self.0.send(asking(frame))
+        Wire::send(&mut self.0, asking(frame))
     }
 
     fn next(&mut self) -> impl Future<Output = Option<String>> {
-        self.0.next()
+        Wire::next(&mut self.0)
     }
 }
 
@@ -64,6 +69,56 @@ fn asking(frame: String) -> String {
     request["params"]["configOptions"] =
         json!([{"configId": "permissionMode", "type": "id", "value": "ask"}]);
     request.to_string()
+}
+
+/// A `session/cancel` is never answered, so what refused one is only in the server's log.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("the log").write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    /// Follows this thread, which a `#[tokio::test]` runs every task on.
+    fn follow(&self) -> tracing::subscriber::DefaultGuard {
+        let log = self.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || log.clone())
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    }
+
+    fn refused_cancels(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().expect("the log"))
+            .lines()
+            .filter(|line| line.contains("a session/cancel notification changed nothing"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+async fn cancel_case(
+    open: impl AsyncFnMut() -> anyhow::Result<AskingWire>,
+    expect: &Expect,
+) -> Reading {
+    let log = Log::default();
+    let _following = log.follow();
+    let mut reading = Box::pin(cancel(open, expect)).await;
+    let refused = log.refused_cancels();
+    if !reading.ok && !refused.is_empty() {
+        reading.detail = format!("{}; {refused}", reading.detail);
+    }
+    reading
 }
 
 struct Profile {
@@ -248,24 +303,20 @@ async fn upgrade_probe() {
                 unreplayed: Vec::new(),
                 session: None,
             };
-            Box::pin(run(
-                async || {
-                    open_pipe(&link)
-                        .await
-                        .map(|pipe| AskingWire(PipeWire(pipe)))
-                        .map_err(|error| anyhow::anyhow!("{error:?}"))
-                },
-                &expect,
-            ))
-            .await
+            let open = async || {
+                open_pipe(&link)
+                    .await
+                    .map(AskingWire)
+                    .map_err(|error| anyhow::anyhow!("{error:?}"))
+            };
+            let mut readings = Box::pin(run(open, &expect)).await;
+            readings.push(cancel_case(open, &expect).await);
+            readings
         }
-        Err(detail) => vec![Reading {
-            case: "initialize",
-            ok: false,
-            detail,
-        }],
+        Err(detail) => unreached(detail),
     };
     drop(daemon);
     profile.stop_terminal_hosts();
-    settle(&results, &readings, &CASES);
+    let cases: Vec<&str> = CASES.iter().copied().chain(["cancel"]).collect();
+    settle(&results, &readings, &cases);
 }

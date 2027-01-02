@@ -98,37 +98,6 @@
             "state",
             "name"
           ]
-        },
-        {
-          "description": "A live host started on another host wire version.",
-          "type": "object",
-          "properties": {
-            "state": {
-              "type": "string",
-              "const": "older"
-            },
-            "name": {
-              "type": "string"
-            },
-            "pid": {
-              "type": "integer",
-              "format": "uint32",
-              "minimum": 0
-            },
-            "memoryKib": {
-              "type": [
-                "integer",
-                "null"
-              ],
-              "format": "uint64",
-              "minimum": 0
-            }
-          },
-          "required": [
-            "state",
-            "name",
-            "pid"
-          ]
         }
       ]
     }

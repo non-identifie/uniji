@@ -15,13 +15,14 @@ use uniji_protocol::prompt::{STOP_ERROR, StateUpdateNotification};
 use uniji_protocol::session::{
     CancelCapability, Checkout, OpenSessionRequest, OpenSessionResponse,
     SessionChangedNotification, SessionId, SessionInfo, SessionInfoCapabilities, SessionInfoMeta,
-    SessionMark, SessionOrigin, SessionState,
+    SessionOrigin, SessionState,
 };
 use uniji_server::fold::{
     TurnState, amend_held_call, apply_call, handle_update, minted_message_id,
 };
 use uniji_server::rfc3339_from_millis;
 use uniji_server::snapshot::SnapshotHold;
+use uniji_server::sync::locked;
 
 use crate::acp::DaemonSink;
 use crate::air_subagents::SubagentEnd;
@@ -45,7 +46,7 @@ pub(crate) struct Child {
     created_at: u64,
     last_activity_at: Option<u64>,
     ended: bool,
-    transcript: Arc<Transcript>,
+    pub(crate) transcript: Arc<Transcript>,
     fold: Arc<tokio::sync::Mutex<TurnState>>,
     published: Option<SessionState>,
 }
@@ -88,9 +89,7 @@ impl std::fmt::Debug for Subagents {
 
 impl Subagents {
     fn held(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, Child>> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        locked(&self.0)
     }
 
     pub(crate) fn get(&self, id: &str) -> Option<Child> {
@@ -467,13 +466,8 @@ async fn summary_of(
             adapter: root.map(|root| root.adapter.clone()).unwrap_or_default(),
             created_at: child.created_at,
             state: Some(status),
-            last_error: None,
             headline: child.transcript.headline().await,
             capabilities,
-            prompt_capabilities: Box::default(),
-            archived_at: None,
-            usage: None,
-            account: None,
             settings: Some(settings_of(&child.config)),
             checkout: root.and_then(|root| {
                 Checkout::of(
@@ -483,20 +477,11 @@ async fn summary_of(
                     root.repo.clone(),
                 )
             }),
-            last_prompt_at: None,
-            turn_started_at: None,
             agent_session_id: Some(child.agent_id.clone()),
-            background: None,
-            background_paused: None,
-            unread_since: None,
-            mark: SessionMark::Unmarked,
-            needs_user: None,
-            attention: None,
-            pending_archive: None,
-            unattended: false,
             parent: Some(child.parent.clone()),
             origin: Some(Box::new(SessionOrigin::subagent(child.parent.clone()))),
             subagent: true,
+            ..SessionInfoMeta::default()
         },
         extensions: serde_json::Map::new(),
     }

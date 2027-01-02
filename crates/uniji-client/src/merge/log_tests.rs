@@ -34,13 +34,13 @@ fn a_config_option_that_does_not_decode_is_logged_by_its_ids_and_left_out() {
 async fn a_transcript_update_that_does_not_decode_is_logged_by_its_ids() {
     let captured = Captured::start();
     let shared: Shared = Arc::new(Mutex::new(vec![opened_backend()]));
-    let writer: Writer = Arc::default();
-    let notify = Arc::new(watch::channel(0).0);
-    let reader = OpenReader {
-        shared: &shared,
-        writer: &writer,
-        notify: &notify,
+    let reader = Reader {
+        id: "local".into(),
         at: 0,
+        writer: Writer::default(),
+        shared,
+        notify: Arc::new(watch::channel(0).0),
+        arrivals: Arc::default(),
     };
     let asked = Asked {
         sessions: RequestId::Number(1),

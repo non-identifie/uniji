@@ -1,6 +1,7 @@
 //! A client's `mcpServers` and `additionalDirectories`, read where they land:
 //! the agent's own `session/new`, `session/load` and the session's row.
 
+use crate::calls::{close, listed, prompt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,11 +14,10 @@ use uniji_daemon::testing::{
 };
 use uniji_protocol::{
     RpcError, error_code,
-    prompt::{PromptRequest, PromptRequestExt},
     request::ClientRequest,
     session::{
-        ArchiveSessionRequest, CloseSessionRequest, ListSessionsRequest, ListSessionsResponse,
-        NewSessionRequest, NewSessionResponse, ResumeSessionRequest, SessionId, SessionInfo,
+        ArchiveSessionRequest, ListSessionsResponse, NewSessionRequest, NewSessionResponse,
+        ResumeSessionRequest, SessionId,
     },
 };
 
@@ -65,39 +65,6 @@ async fn resume(state: &Arc<SharedState>, params: Value) -> Result<Value, RpcErr
     handle_request(ClientRequest::Resume(params), state).await
 }
 
-async fn prompt(state: &Arc<SharedState>, session_id: &str) {
-    handle_request(
-        ClientRequest::Prompt(PromptRequest::text(
-            session_id.to_string(),
-            "go".to_string(),
-        )),
-        state,
-    )
-    .await
-    .expect("prompted");
-}
-
-async fn close(state: &Arc<SharedState>, session_id: &str) {
-    handle_request(
-        ClientRequest::Close(CloseSessionRequest::new(session_id.to_string())),
-        state,
-    )
-    .await
-    .expect("closes");
-}
-
-async fn rows(state: &Arc<SharedState>) -> Vec<SessionInfo> {
-    let result = handle_request(
-        ClientRequest::ListSessions(ListSessionsRequest::default()),
-        state,
-    )
-    .await
-    .expect("lists");
-    serde_json::from_value::<ListSessionsResponse>(result)
-        .expect("decodes")
-        .sessions
-}
-
 fn refused_as(error: &RpcError, reason: &str) {
     assert_eq!(error.code, error_code::INVALID_PARAMS, "{error:?}");
     assert_eq!(error.reason(), Some(reason), "{error:?}");
@@ -120,7 +87,7 @@ async fn a_clients_servers_reach_its_agent_beside_the_daemons_and_again_at_each_
         .await
         .expect("resumed");
     assert_eq!(setups.sent().len(), 1, "a resume binds nothing");
-    prompt(&state, &session).await;
+    prompt(&state, &session, "go").await;
 
     let handed = names(&["uniji", "docs", "fs"]);
     assert_eq!(
@@ -165,7 +132,7 @@ async fn a_transport_or_a_name_the_session_cannot_take_makes_no_session() {
         refused_as(&refused, reason);
     }
 
-    assert_eq!(rows(&state).await.len(), 0);
+    assert_eq!(listed(&state).await.len(), 0);
     assert_eq!(setups.sent(), []);
 }
 
@@ -182,7 +149,7 @@ async fn a_sessions_roots_reach_its_agent_and_its_row() {
     resume(&state, json!({"sessionId": session}))
         .await
         .expect("resumed");
-    prompt(&state, &session).await;
+    prompt(&state, &session, "go").await;
 
     let own = names(&["uniji"]);
     assert_eq!(
@@ -192,9 +159,9 @@ async fn a_sessions_roots_reach_its_agent_and_its_row() {
             ("session/load", own, roots.clone()),
         ]
     );
-    assert_eq!(rows(&state).await[0].additional_directories, roots);
+    assert_eq!(listed(&state).await[0].additional_directories, roots);
     assert_eq!(
-        serde_json::to_value(&rows(&state).await[0]).expect("serializes")["additionalDirectories"],
+        serde_json::to_value(&listed(&state).await[0]).expect("serializes")["additionalDirectories"],
         json!(["/elsewhere", "/also"])
     );
 }
@@ -249,7 +216,7 @@ async fn a_resume_naming_a_list_replaces_an_unbound_sessions_own() {
     )
     .await
     .expect("resumed");
-    prompt(&state, &session).await;
+    prompt(&state, &session, "go").await;
 
     assert_eq!(
         setups.sent().last().map(|sent| sent.1.clone()),
@@ -276,7 +243,7 @@ async fn a_restart_forgets_the_list_until_a_resume_names_it_again() {
     resume(&state, json!({"sessionId": session}))
         .await
         .expect("resumed");
-    prompt(&state, &session).await;
+    prompt(&state, &session, "go").await;
     close(&state, &session).await;
     resume(
         &state,
@@ -284,7 +251,7 @@ async fn a_restart_forgets_the_list_until_a_resume_names_it_again() {
     )
     .await
     .expect("resumed");
-    prompt(&state, &session).await;
+    prompt(&state, &session, "go").await;
 
     let sent = setups.sent();
     assert_eq!(
@@ -319,7 +286,7 @@ async fn a_resume_naming_a_server_the_daemon_holds_leaves_an_archived_session_ar
     .await
     .expect_err("refused");
 
-    refused_as(&refused, "mcpServerNameTaken");
+    refused_as(&refused, "sessionArchived");
     let listed = handle_request(
         ClientRequest::ListSessions(
             serde_json::from_value(json!({"archived": "only"})).expect("decodes"),

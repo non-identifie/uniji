@@ -286,7 +286,7 @@ async fn a_permission_answered_elsewhere_or_withdrawn_exits_11_saying_so() {
 
     let (daemon, id) = asking(&PermissionLog::new()).await;
     let request = pending(&daemon, &id).await.remove(0);
-    session::cancel(&daemon.instance.socket(), &id)
+    session::cancel(&daemon.instance.socket(), &id, &mut Vec::new())
         .await
         .expect("cancelled");
     reached(&daemon, &id, Until::Idle).await.expect("ended");

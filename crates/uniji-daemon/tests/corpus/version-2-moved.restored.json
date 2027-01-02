@@ -20,6 +20,7 @@
       "sessionId": "stub:1:starter",
       "kind": "started"
     },
+    "sideChat": null,
     "scripted": null
   },
   "notify": true,

@@ -5,10 +5,10 @@ use std::path::{Component, Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
-use ratatui::layout::{Position, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::layout::Rect;
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use uniji_client::backends::{LeftOut, Why};
 use uniji_client::merge::{BackendId, Merge};
 use uniji_protocol::initialize::{
@@ -18,6 +18,8 @@ use uniji_protocol::session::{NewSessionRequest, NewWorktree};
 
 use crate::capabilities::Capabilities;
 use crate::composer::Chosen;
+use crate::draw::{dialog, put_cursor};
+use crate::palette::Outcome;
 use crate::text::{cells, fit};
 use crate::theme::Role;
 
@@ -150,12 +152,6 @@ pub struct Start {
     pub backend: BackendId,
     /// What is sent.
     pub request: NewSessionRequest,
-}
-
-pub(crate) enum Outcome {
-    Stay,
-    Close,
-    Chosen(Box<Chosen>),
 }
 
 impl NewSession {
@@ -320,7 +316,7 @@ impl NewSession {
         }
     }
 
-    pub(crate) fn press(&mut self, key: KeyEvent) -> Outcome {
+    pub(crate) fn press(&mut self, key: KeyEvent) -> Outcome<Box<Chosen>> {
         if key.code == KeyCode::Esc {
             return Outcome::Close;
         }
@@ -329,7 +325,7 @@ impl NewSession {
             (KeyCode::Enter, _) => {
                 return self
                     .choose()
-                    .map_or(Outcome::Stay, |chosen| Outcome::Chosen(Box::new(chosen)));
+                    .map_or(Outcome::Stay, |chosen| Outcome::Take(Box::new(chosen)));
             }
             (KeyCode::Up, _) => self.step_field(false),
             (KeyCode::Down | KeyCode::Tab, _) => self.step_field(true),
@@ -443,7 +439,7 @@ impl NewSession {
                 " No server to start a session on",
                 Role::Dim.style(colour),
             ));
-            return boxed(frame, body, width, lines, None);
+            return boxed(frame, body, lines, None);
         };
         let counted = |at: Option<usize>, of: usize| {
             at.filter(|_| of > 1)
@@ -489,9 +485,7 @@ impl NewSession {
 
         let typed = tail(&self.directory, value_room.saturating_sub(1));
         if keyboard && self.field == Field::Directory {
-            let row = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-            let column = u16::try_from(MARK + LABEL + cells(&typed)).unwrap_or(u16::MAX);
-            cursor = Some((column, row));
+            cursor = Some((MARK + LABEL + cells(&typed), lines.len()));
         }
         lines.push(self.line(Field::Directory, vec![Span::raw(typed)], capabilities));
 
@@ -529,7 +523,7 @@ impl NewSession {
             lines.push(Line::default());
             lines.push(said);
         }
-        boxed(frame, body, width, lines, cursor);
+        boxed(frame, body, lines, cursor);
     }
 
     fn line(
@@ -563,36 +557,12 @@ impl NewSession {
     }
 }
 
-fn boxed(
-    frame: &mut Frame,
-    body: Rect,
-    width: u16,
-    lines: Vec<Line<'static>>,
-    cursor: Option<(u16, u16)>,
-) {
-    let rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-    let height = rows.saturating_add(2).min(body.height);
-    let area = Rect {
-        x: body.x + (body.width - width) / 2,
-        y: body.y + (body.height - height) / 3,
-        width,
-        height,
-    };
-    let block = Block::bordered()
-        .title(" New session ")
-        .title_style(Style::new().add_modifier(Modifier::BOLD));
-    let inner = block.inner(area);
-    frame.render_widget(Clear, area);
-    frame.render_widget(block, area);
+fn boxed(frame: &mut Frame, body: Rect, lines: Vec<Line<'static>>, cursor: Option<(usize, usize)>) {
+    let title = Line::styled(" New session ", Modifier::BOLD);
+    let inner = dialog(frame, body, WIDTH, lines.len(), title);
     frame.render_widget(Paragraph::new(lines), inner);
     if let Some((column, row)) = cursor {
-        frame.set_cursor_position(Position::new(
-            inner
-                .x
-                .saturating_add(column)
-                .min(inner.right().saturating_sub(1)),
-            inner.y.saturating_add(row),
-        ));
+        put_cursor(frame, inner, column, row);
     }
 }
 

@@ -13,10 +13,10 @@ use tokio::net::UnixStream;
 use tokio::sync::watch;
 
 use uniji_client::backends::{Connectors, uniji};
+use uniji_client::merge::LinkState;
 use uniji_client::{Incoming, LineSink, LineSource, Link};
 use uniji_config::BackendKind;
 use uniji_protocol::daemon::method::SHUTDOWN;
-use uniji_tui::sessions::Down;
 use uniji_tui::{Backends, LOCAL, Shell};
 
 use crate::backends::{Declared, listed, reaching, remote, remote_session};
@@ -144,7 +144,7 @@ fn reconnecting(shell: &Shell) -> Vec<String> {
         .reading()
         .down
         .iter()
-        .filter(|down| down.reconnecting)
+        .filter(|down| down.link.is_redialled())
         .map(|down| down.backend.0.clone())
         .collect()
 }
@@ -230,16 +230,10 @@ async fn its_rows_stay_while_it_is_down() {
         ["desk"],
         "only the lost link's rows are what was last known"
     );
-    let [
-        Down {
-            reconnecting: redialled,
-            ..
-        },
-    ] = shell.reading().down.as_slice()
-    else {
+    let [down] = shell.reading().down.as_slice() else {
         panic!("one link is down: {:?}", shell.reading().down);
     };
-    assert!(redialled, "a lost link is dialled again");
+    assert!(down.link.is_redialled(), "a lost link is dialled again");
     let drawn = frame(shell, Size::new(80, 24));
     assert_eq!(drawn[1].trim_end(), " Reconnecting to desk…");
 
@@ -266,7 +260,10 @@ async fn a_restart_is_said() {
     desk.stop();
     settle(&mut client, |shell| !shell.reading().down.is_empty()).await;
     let shell = client.shell();
-    assert!(shell.reading().down[0].restarting);
+    assert!(matches!(
+        shell.reading().down[0].link,
+        LinkState::Restarting { .. }
+    ));
     assert_eq!(last_known(shell), ["desk"]);
     let drawn = frame(shell, Size::new(80, 24));
     assert_eq!(drawn[1].trim_end(), " Restarting desk…");

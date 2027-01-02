@@ -1,6 +1,8 @@
 //! How far a session's mode lets its agent act without asking, read from the ids agents report.
 
-use crate::session_options::{SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory};
+use crate::session_options::{
+    SessionConfigOption, SessionConfigOptionCategory, select_by_category,
+};
 
 const ACP_MODE_URI: &str = "https://agentclientprotocol.com/protocol/session-modes#";
 
@@ -65,13 +67,8 @@ impl ModeRisk {
 /// The id of the mode `options` hold, when they declare one.
 #[must_use]
 pub fn current_mode(options: &[SessionConfigOption]) -> Option<&str> {
-    options
-        .iter()
-        .filter(|option| option.category == Some(SessionConfigOptionCategory::Mode))
-        .find_map(|option| match &option.kind {
-            SessionConfigKind::Select(select) => Some(&*select.current_value.0),
-            _ => None,
-        })
+    select_by_category(options, &SessionConfigOptionCategory::Mode)
+        .map(|(_, select)| &*select.current_value.0)
 }
 
 #[cfg(test)]

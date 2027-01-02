@@ -2,16 +2,21 @@
 //! docked over the composer. Tab chooses one of its items and Enter picks it,
 //! so the draft keeps the keyboard throughout.
 
+use std::collections::HashMap;
+
 use ratatui::style::Modifier;
 use ratatui::text::Line;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use uniji_client::asks::Ask;
 use uniji_protocol::elicitation::{
-    self, ElicitationPropertySchema, ElicitationRequestedNotification, EnumOption, MultiSelectItems,
+    self, Choice, ElicitationPropertySchema, ElicitationRequestedNotification, Misfit, read_answer,
+    read_picks,
 };
 use uniji_protocol::entry::v2;
 use uniji_protocol::permission::PermissionRequestedNotification;
+use uniji_server::elicitation::is_secret;
 
+use crate::composer::Draft;
 use crate::keymap::{self, Action};
 use crate::text::{self, Ink, Run, cells, fit, marked, one_line};
 use crate::theme::Role;
@@ -43,9 +48,9 @@ impl Reply {
     /// The response `_sh.uniji/elicitation/respond` sends.
     pub fn response(&self) -> Value {
         match self {
-            Self::Accept(content) => serde_json::json!({"action": "accept", "content": content}),
-            Self::Decline => serde_json::json!({"action": "decline"}),
-            Self::Cancel => serde_json::json!({"action": "cancel"}),
+            Self::Accept(content) => json!({"action": "accept", "content": content}),
+            Self::Decline => json!({"action": "decline"}),
+            Self::Cancel => json!({"action": "cancel"}),
         }
     }
 }
@@ -55,6 +60,8 @@ impl Reply {
 pub(crate) struct Form {
     page: usize,
     answers: Map<String, Value>,
+    /// What is typed and not taken yet, by the page whose answer is a secret.
+    secrets: HashMap<String, Draft>,
 }
 
 /// Something the card offers to pick.
@@ -89,15 +96,17 @@ pub(crate) enum Picked {
 struct Page<'a> {
     key: &'a str,
     property: &'a ElicitationPropertySchema,
-    own: Option<&'a str>,
+    own: Option<(&'a str, &'a ElicitationPropertySchema)>,
+    /// Whether the answer typed for it is one.
+    secret: bool,
 }
 
+/// What a page offers to pick, each value with its label.
 enum Choices {
     One(Vec<(Value, String)>),
-    Many(Vec<(String, String)>),
-    Text,
-    Number,
-    Integer,
+    Many(Vec<(Value, String)>),
+    /// Nothing: its answer is typed.
+    Typed,
 }
 
 fn pages(question: &ElicitationRequestedNotification) -> Vec<Page<'_>> {
@@ -109,75 +118,52 @@ fn pages(question: &ElicitationRequestedNotification) -> Vec<Page<'_>> {
     elicitation::in_order(&question.requested_schema)
         .into_iter()
         .filter(|(key, _)| companion_of(key).is_none())
-        .map(|(key, property)| Page {
-            key,
-            property,
-            own: properties
-                .keys()
-                .find(|other| companion_of(other) == Some(key))
-                .map(String::as_str),
+        .map(|(key, property)| {
+            let own = properties
+                .iter()
+                .find(|(other, _)| companion_of(other) == Some(key))
+                .map(|(other, property)| (other.as_str(), property));
+            Page {
+                key,
+                property,
+                own,
+                secret: is_secret(&question.requested_schema, own.map_or(key, |(own, _)| own)),
+            }
         })
         .collect()
 }
 
 fn choices(property: &ElicitationPropertySchema) -> Choices {
-    match property {
-        ElicitationPropertySchema::String(string) => {
-            if let Some(titled) = &string.one_of {
-                return Choices::One(
-                    titled
-                        .iter()
-                        .map(|option| (Value::from(option.value.clone()), option.title.clone()))
-                        .collect(),
-                );
-            }
-            match &string.enum_values {
-                Some(values) => Choices::One(
-                    values
-                        .iter()
-                        .map(|value| (Value::from(value.clone()), value.clone()))
-                        .collect(),
-                ),
-                None => Choices::Text,
-            }
-        }
-        ElicitationPropertySchema::Boolean(_) => Choices::One(vec![
+    if matches!(property, ElicitationPropertySchema::Boolean(_)) {
+        return Choices::One(vec![
             (Value::Bool(true), "Yes".to_string()),
             (Value::Bool(false), "No".to_string()),
-        ]),
-        ElicitationPropertySchema::Number(_) => Choices::Number,
-        ElicitationPropertySchema::Integer(_) => Choices::Integer,
-        ElicitationPropertySchema::Array(multi) => Choices::Many(match &multi.items {
-            MultiSelectItems::Titled(titled) => titled
-                .options
-                .iter()
-                .map(|option| (option.value.clone(), option.title.clone()))
-                .collect(),
-            MultiSelectItems::String(plain) => plain
-                .values
-                .iter()
-                .map(|value| (value.clone(), value.clone()))
-                .collect(),
-            _ => Vec::new(),
-        }),
-        _ => Choices::Text,
+        ]);
+    }
+    let Some(offered) = elicitation::choices(property) else {
+        return Choices::Typed;
+    };
+    let offered = offered
+        .into_iter()
+        .map(|choice| (Value::from(choice.value), choice.title.to_string()))
+        .collect();
+    match property {
+        ElicitationPropertySchema::Array(_) => Choices::Many(offered),
+        _ => Choices::One(offered),
     }
 }
 
 fn named(property: &ElicitationPropertySchema) -> (Option<&str>, Option<&str>) {
-    let (title, description) = match property {
-        ElicitationPropertySchema::String(p) => (&p.title, &p.description),
-        ElicitationPropertySchema::Number(p) => (&p.title, &p.description),
-        ElicitationPropertySchema::Integer(p) => (&p.title, &p.description),
-        ElicitationPropertySchema::Boolean(p) => (&p.title, &p.description),
-        ElicitationPropertySchema::Array(p) => (&p.title, &p.description),
-        _ => return (None, None),
-    };
-    (kept(title.as_deref()), kept(description.as_deref()))
+    let (title, description) = elicitation::title_and_description(property);
+    (kept(title), kept(description))
 }
 
 fn kept(text: Option<&str>) -> Option<&str> {
     text.map(str::trim).filter(|text| !text.is_empty())
+}
+
+fn not_blank(text: Option<&str>) -> Option<&str> {
+    text.filter(|text| !text.trim().is_empty())
 }
 
 fn title_of<'a>(page: &Page<'a>) -> &'a str {
@@ -190,8 +176,30 @@ impl Form {
         self.page
     }
 
-    fn page<'a>(&self, pages: &'a [Page<'a>]) -> Option<&'a Page<'a>> {
+    fn page<'p, 'a>(&self, pages: &'p [Page<'a>]) -> Option<&'p Page<'a>> {
         pages.get(self.page.min(pages.len().saturating_sub(1)))
+    }
+
+    /// The page shown, by its property, where a typed answer to it is a secret.
+    pub(crate) fn secret_page(
+        &self,
+        question: &ElicitationRequestedNotification,
+    ) -> Option<String> {
+        let pages = pages(question);
+        let page = self.page(&pages).filter(|page| page.secret)?;
+        let typed = page.own.is_some() || matches!(choices(page.property), Choices::Typed);
+        typed.then(|| page.key.to_string())
+    }
+
+    /// What is typed for the secret `page`, and not taken yet.
+    pub(crate) fn secret(&self, page: &str) -> Draft {
+        let mut draft = self.secrets.get(page).cloned().unwrap_or_default();
+        draft.secret = true;
+        draft
+    }
+
+    pub(crate) fn secret_mut(&mut self, page: String) -> &mut Draft {
+        self.secrets.entry(page).or_default()
     }
 
     /// What the page shown offers, in the order the card draws it.
@@ -200,9 +208,10 @@ impl Form {
         let mut items = Vec::new();
         if let Some(page) = self.page(&pages) {
             let typed = match choices(page.property) {
-                Choices::One(offered) => (0..offered.len()).map(Item::Choice).collect(),
-                Choices::Many(offered) => (0..offered.len()).map(Item::Choice).collect(),
-                Choices::Text | Choices::Number | Choices::Integer => vec![Item::Draft],
+                Choices::One(offered) | Choices::Many(offered) => {
+                    (0..offered.len()).map(Item::Choice).collect()
+                }
+                Choices::Typed => vec![Item::Draft],
             };
             items.extend(typed);
             if page.own.is_some() {
@@ -243,12 +252,17 @@ impl Form {
                 match choices(page.property) {
                     Choices::One(offered) => {
                         if let Some((value, _)) = offered.get(at) {
+                            if let Some(typed) = value.as_str()
+                                && let Err(refused) = read_answer(page.property, typed)
+                            {
+                                return held(page, &refused);
+                            }
                             self.answers.insert(page.key.to_string(), value.clone());
                             self.page = (self.page + 1).min(last);
                         }
                     }
                     Choices::Many(offered) => self.toggle(page.key, &offered, at),
-                    _ => {}
+                    Choices::Typed => {}
                 }
                 Picked::Moved
             }
@@ -258,33 +272,42 @@ impl Form {
                 Picked::Moved
             }
             Item::Next => {
+                if let Some(refused) = self.miscounted(page) {
+                    return refused;
+                }
                 self.page = (self.page + 1).min(last);
                 Picked::Moved
             }
-            Item::Submit => match self.unanswered(question, &pages) {
-                Some(title) => Picked::Held(format!("Answer {title} first")),
-                None => Picked::Reply(Reply::Accept(self.answers.clone())),
-            },
+            Item::Submit => {
+                if let Some(title) = self.unanswered(question, &pages) {
+                    return Picked::Held(format!("Answer {title} first"));
+                }
+                pages
+                    .iter()
+                    .find_map(|page| self.miscounted(page))
+                    .unwrap_or_else(|| Picked::Reply(Reply::Accept(self.answers.clone())))
+            }
             Item::Dismiss => Picked::Reply(Reply::Cancel),
             Item::Option(_) => Picked::Moved,
         }
     }
 
     /// Picks or unpicks one of several choices, which stay in the form's order.
-    fn toggle(&mut self, key: &str, offered: &[(String, String)], at: usize) {
+    fn toggle(&mut self, key: &str, offered: &[(Value, String)], at: usize) {
         let Some((value, _)) = offered.get(at) else {
             return;
         };
-        let held = |candidate: &str| {
+        let held = |candidate: &Value| {
             self.answers
                 .get(key)
                 .and_then(Value::as_array)
-                .is_some_and(|picked| picked.iter().any(|picked| picked == candidate))
+                .is_some_and(|picked| picked.contains(candidate))
         };
         let picked: Vec<Value> = offered
             .iter()
-            .filter(|(candidate, _)| held(candidate) != (candidate == value))
-            .map(|(candidate, _)| Value::from(candidate.clone()))
+            .map(|(candidate, _)| candidate)
+            .filter(|candidate| held(candidate) != (*candidate == value))
+            .cloned()
             .collect();
         if picked.is_empty() {
             self.answers.remove(key);
@@ -293,44 +316,57 @@ impl Form {
         }
     }
 
+    /// The hold on a page with some choices picked, and too few or too many of them.
+    fn miscounted(&self, page: &Page<'_>) -> Option<Picked> {
+        let ElicitationPropertySchema::Array(multi) = page.property else {
+            return None;
+        };
+        let picked = self.answers.get(page.key)?.as_array()?;
+        let picked = picked.iter().filter_map(Value::as_str);
+        let refused = read_picks(multi, picked.map(str::to_string).collect()).err()?;
+        Some(held(page, &refused))
+    }
+
     fn take_draft(&mut self, page: &Page<'_>, draft: &str, last: usize) -> Picked {
         let typed = draft.trim();
         if typed.is_empty() {
             return Picked::Held("Write the answer in the draft first".to_string());
         }
-        let (key, value) = match (page.own, choices(page.property)) {
-            (Some(own), Choices::One(_) | Choices::Many(_)) => (own, Value::from(typed)),
-            (_, Choices::Number) => match typed.parse::<f64>() {
-                Ok(number) => (page.key, Value::from(number)),
-                Err(_) => return Picked::Held(format!("{} takes a number", title_of(page))),
-            },
-            (_, Choices::Integer) => match typed.parse::<i64>() {
-                Ok(number) => (page.key, Value::from(number)),
-                Err(_) => return Picked::Held(format!("{} takes a whole number", title_of(page))),
-            },
-            _ => (page.key, Value::from(typed)),
+        let (key, property) = match (page.own, choices(page.property)) {
+            (Some(own), Choices::One(_) | Choices::Many(_)) => own,
+            _ => (page.key, page.property),
         };
-        self.answers.insert(key.to_string(), value);
+        let as_typed = page.secret && matches!(property, ElicitationPropertySchema::String(_));
+        let answer = if as_typed {
+            draft.trim_end_matches('\n')
+        } else {
+            typed
+        };
+        match read_answer(property, answer) {
+            Ok(value) => self.answers.insert(key.to_string(), json!(value)),
+            Err(refused) => return held(page, &refused),
+        };
+        self.secrets.remove(page.key);
         self.page = (self.page + 1).min(last);
         Picked::TookDraft
     }
 
-    /// The first required question with no answer, its own typed one included.
+    /// The title of the first required question with no answer, its own typed one included.
     fn unanswered<'a>(
         &self,
         question: &ElicitationRequestedNotification,
         pages: &'a [Page<'a>],
     ) -> Option<&'a str> {
-        let required = question.requested_schema.required.as_deref().unwrap_or(&[]);
-        pages
-            .iter()
-            .filter(|page| required.iter().any(|key| key == page.key))
-            .find(|page| {
-                let answered = |key: &str| self.answers.contains_key(key);
-                !answered(page.key) && !page.own.is_some_and(answered)
-            })
-            .map(title_of)
+        elicitation::unanswered(&question.requested_schema, |key| {
+            self.answers.contains_key(key)
+        })
+        .find_map(|key| pages.iter().find(|page| page.key == key))
+        .map(title_of)
     }
+}
+
+fn held(page: &Page<'_>, refused: &Misfit) -> Picked {
+    Picked::Held(format!("{} {refused}", title_of(page)))
 }
 
 /// What a card draws beside its ask.
@@ -386,11 +422,12 @@ impl Card<'_> {
             .iter()
             .flat_map(|said| said_lines(said, "", inner))
             .collect();
-        let (description, preview) = self.focused_choice();
-        if let Some(description) = description {
+        let focused = self.focused_choice();
+        if let Some(description) = not_blank(focused.and_then(|choice| choice.description)) {
             about.extend(said_lines(&one_line(description), "", inner));
         }
         let unpreviewed = about.len();
+        let preview = not_blank(focused.and_then(|choice| choice.preview));
         for line in preview.map(str::lines).into_iter().flatten() {
             let width = inner.saturating_sub(cells(GUTTER));
             if line.trim().is_empty() {
@@ -594,41 +631,17 @@ impl Card<'_> {
         }
     }
 
-    /// The description and preview of the choice Tab is on, when it is one of a question's.
-    fn focused_choice(&self) -> (Option<&str>, Option<&str>) {
-        let option = match (
-            self.ask,
-            self.choosing.map(|at| self.items().get(at).copied()),
-        ) {
-            (Ask::Question(asked), Some(Some(Item::Choice(at)))) => self.choice_option(asked, at),
-            _ => None,
+    /// The choice Tab is on, when it is one of a question's.
+    fn focused_choice(&self) -> Option<Choice<'_>> {
+        let Ask::Question(asked) = self.ask else {
+            return None;
         };
-        option.map_or((None, None), |option| {
-            (
-                option
-                    .description
-                    .as_deref()
-                    .filter(|said| !said.trim().is_empty()),
-                elicitation::option_preview(option).filter(|said| !said.trim().is_empty()),
-            )
-        })
-    }
-
-    fn choice_option<'a>(
-        &self,
-        asked: &'a ElicitationRequestedNotification,
-        at: usize,
-    ) -> Option<&'a EnumOption> {
+        let Item::Choice(at) = *self.items().get(self.choosing?)? else {
+            return None;
+        };
         let pages = pages(asked);
-        let key = self.form().page(&pages)?.key;
-        match asked.requested_schema.properties.get(key)? {
-            ElicitationPropertySchema::String(string) => string.one_of.as_ref()?.get(at),
-            ElicitationPropertySchema::Array(multi) => match &multi.items {
-                MultiSelectItems::Titled(titled) => titled.options.get(at),
-                _ => None,
-            },
-            _ => None,
-        }
+        let property = self.form().page(&pages)?.property;
+        elicitation::choices(property)?.into_iter().nth(at)
     }
 
     fn question_about(&self, asked: &ElicitationRequestedNotification) -> Vec<String> {
@@ -653,11 +666,15 @@ impl Card<'_> {
             _ => None,
         };
         let held = match choices(page.property) {
-            Choices::Text | Choices::Number | Choices::Integer => typed(page.key),
-            Choices::One(_) | Choices::Many(_) => page.own.and_then(typed),
+            Choices::Typed => typed(page.key),
+            Choices::One(_) | Choices::Many(_) => page.own.and_then(|(own, _)| typed(own)),
         };
         if let Some(held) = held {
-            lines.push(format!("Answered: {}", one_line(&held)));
+            lines.push(if page.secret {
+                "Answered, and hidden".to_string()
+            } else {
+                format!("Answered: {}", one_line(&held))
+            });
         }
         lines
     }
@@ -676,10 +693,10 @@ impl Card<'_> {
                 let (value, title) = offered.get(at)?.clone();
                 let picked = held
                     .and_then(Value::as_array)
-                    .is_some_and(|picked| picked.iter().any(|picked| *picked == value));
+                    .is_some_and(|picked| picked.contains(&value));
                 (title, picked)
             }
-            _ => return None,
+            Choices::Typed => return None,
         };
         let mark = if picked { "[x]" } else { "[ ]" };
         Some(format!("{mark} {}", one_line(&title)))
@@ -841,7 +858,6 @@ pub(crate) fn option_id(asked: &PermissionRequestedNotification, item: Item) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn form() -> ElicitationRequestedNotification {
         let schema = json!({"type": "object", "properties": {
@@ -1158,6 +1174,106 @@ mod tests {
         );
         assert_eq!(card(Some(1), 20)[3], "   [ ] Postgres · [ ] SQLite");
         assert_eq!(card(None, 20)[3], "   [ ] Postgres · [ ] SQLite");
+    }
+
+    fn asking(property: &Value) -> ElicitationRequestedNotification {
+        serde_json::from_value(json!({
+            "sessionId": "s", "elicitationId": "q", "mode": "form", "message": "One question",
+            "requestedSchema": {"type": "object", "properties": {"a": property}},
+        }))
+        .expect("a question")
+    }
+
+    #[test]
+    fn a_typed_answer_the_form_does_not_take_is_held_with_the_reason() {
+        for (property, typed, reason) in [
+            (
+                json!({"type": "integer", "title": "Workers", "minimum": 2}),
+                "1",
+                "Workers takes at least 2",
+            ),
+            (
+                json!({"type": "integer", "title": "Workers", "maximum": 8}),
+                "9",
+                "Workers takes at most 8",
+            ),
+            (
+                json!({"type": "number", "title": "Ratio"}),
+                "nan",
+                "Ratio takes a number",
+            ),
+            (
+                json!({"type": "string", "title": "Name", "maxLength": 4}),
+                "abcde",
+                "Name takes at most 4 characters",
+            ),
+            (
+                json!({"type": "string", "title": "Mail", "format": "email"}),
+                "nobody",
+                "Mail takes an email address",
+            ),
+        ] {
+            let asked = asking(&property);
+            let mut form = Form::default();
+            assert_eq!(
+                form.pick(&asked, Item::Draft, typed),
+                Picked::Held(reason.to_string())
+            );
+            assert_eq!(
+                form.pick(&asked, Item::Submit, ""),
+                Picked::Reply(Reply::Accept(Map::new())),
+                "{typed} was not kept"
+            );
+        }
+    }
+
+    #[test]
+    fn a_choice_its_own_property_does_not_take_is_held() {
+        let asked = asking(&json!({
+            "type": "string", "title": "Tag", "maxLength": 3, "enum": ["old", "older"]
+        }));
+        let mut form = Form::default();
+        assert_eq!(
+            form.pick(&asked, Item::Choice(1), ""),
+            Picked::Held("Tag takes at most 3 characters".to_string())
+        );
+        assert_eq!(form.pick(&asked, Item::Choice(0), ""), Picked::Moved);
+    }
+
+    #[test]
+    fn a_companion_answer_is_read_by_its_own_property() {
+        let mut asked = form();
+        asked.requested_schema.properties["q0_custom"] = serde_json::from_value(json!({
+            "type": "string", "maxLength": 3, "_meta": {"sh.uniji/property": {"freeTextFor": "q0"}}
+        }))
+        .expect("a property");
+        assert_eq!(
+            Form::default().pick(&asked, Item::Draft, "DuckDB"),
+            Picked::Held("Store takes at most 3 characters".to_string())
+        );
+    }
+
+    #[test]
+    fn too_few_or_too_many_choices_hold_next_and_submit() {
+        let mut asked = form();
+        asked.requested_schema.required = None;
+        asked.requested_schema.properties["q1"] = serde_json::from_value(json!({
+            "type": "array", "title": "Cache", "minItems": 2, "maxItems": 2,
+            "items": {"type": "string", "enum": ["a", "b", "c"]},
+        }))
+        .expect("a property");
+        let held = |reason: &str| Picked::Held(format!("Cache takes {reason} choices"));
+        let mut form = Form::default();
+        form.pick(&asked, Item::Next, "");
+        form.pick(&asked, Item::Choice(0), "");
+        assert_eq!(form.pick(&asked, Item::Next, ""), held("at least 2"));
+        assert_eq!(form.pick(&asked, Item::Submit, ""), held("at least 2"));
+        form.pick(&asked, Item::Choice(1), "");
+        form.pick(&asked, Item::Choice(2), "");
+        assert_eq!(form.pick(&asked, Item::Next, ""), held("at most 2"));
+        form.pick(&asked, Item::Choice(2), "");
+        assert_eq!(form.pick(&asked, Item::Next, ""), Picked::Moved);
+        assert_eq!(form.shown(), 2);
     }
 
     #[test]

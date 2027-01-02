@@ -13,13 +13,17 @@ use uniji_protocol::entry::EntryId;
 use uniji_protocol::entry::{Delivery, EntryBody, mark_delivery, v2};
 use uniji_protocol::envelope::{RpcError, error_code};
 use uniji_protocol::tool_call::{AskedOption, AskedQuestion, ToolCallMeta, ToolCallRole};
+use uniji_server::external_links;
 use uniji_server::fold::{self, TurnState};
 use uniji_server::sink::TranscriptSink;
 use uniji_server::source::named_call_source;
 use uniji_server::transcript::{END_TURN, Sink, end_turn, fail_turn};
 
+use self::said::Said;
 use crate::gateway::GatewayEvent;
 use crate::media::Tags;
+
+mod said;
 
 pub(crate) const CANCELLED: &str = "cancelled";
 /// 128 + SIGINT: the shell's exit for a command interrupted mid-run.
@@ -45,7 +49,12 @@ pub(crate) enum Translated {
     TurnEnd {
         stop_reason: String,
     },
-    Failed(String),
+    /// A turn's failure: Hermes' `error`, else its `text`, which can open with the reply
+    /// already streamed.
+    Failed {
+        error: Option<String>,
+        text: Option<String>,
+    },
 }
 
 impl Translated {
@@ -58,11 +67,11 @@ impl Translated {
     }
 }
 
-/// A turn's fold state, whether its reply has streamed, and what of the message is held.
+/// A turn's fold state, the messages it has said, and what of the last one is held.
 #[derive(Default)]
 pub(crate) struct Turn {
     fold: TurnState,
-    replied: bool,
+    said: Said,
     tags: Tags,
 }
 
@@ -298,10 +307,10 @@ pub(crate) fn event(event: &GatewayEvent, session_id: &str) -> Vec<Translated> {
             Some("interrupted") => vec![Translated::TurnEnd {
                 stop_reason: CANCELLED.into(),
             }],
-            Some("error") => vec![Translated::Failed(
-                text(payload, "error")
-                    .unwrap_or_else(|| "Hermes ended the turn on an error".into()),
-            )],
+            Some("error") => vec![Translated::Failed {
+                error: text(payload, "error"),
+                text: text(payload, "text"),
+            }],
             _ => text(payload, "text")
                 .map(Translated::Reply)
                 .into_iter()
@@ -695,7 +704,9 @@ pub(crate) async fn user<X: Send>(
 ) -> EntryId {
     settle(sink, turn).await;
     let entry = sink
-        .record(move |id| EntryBody::UserMessage(user_message(id, text, images)))
+        .record(move |id| {
+            external_links::marked(EntryBody::UserMessage(user_message(id, text, images)))
+        })
         .await;
     turn.fold.interpose(entry);
     entry
@@ -733,7 +744,7 @@ fn ends_a_message(item: &Translated) -> bool {
         Translated::User { .. }
         | Translated::Reply(_)
         | Translated::TurnEnd { .. }
-        | Translated::Failed(_) => true,
+        | Translated::Failed { .. } => true,
     }
 }
 
@@ -747,11 +758,12 @@ pub(crate) async fn apply<X: Send>(
 ) -> Option<EntryId> {
     let item = match message_text(item) {
         Ok(text) => {
-            turn.replied = true;
+            turn.said.push(&text);
             let ready = turn.tags.push(&text);
             say(sink, turn, ready).await;
             if !live {
                 settle(sink, turn).await;
+                turn.said.end_message();
             }
             return None;
         }
@@ -759,6 +771,7 @@ pub(crate) async fn apply<X: Send>(
     };
     if ends_a_message(&item) {
         settle(sink, turn).await;
+        turn.said.end_message();
     }
     match item {
         Translated::Update(notification) => {
@@ -769,11 +782,11 @@ pub(crate) async fn apply<X: Send>(
             }
         }
         Translated::Reply(text) => {
-            if !turn.replied {
+            if turn.said.is_empty() {
+                turn.said.push(&text);
                 let ready = turn.tags.push(&text);
                 say(sink, turn, ready).await;
                 settle(sink, turn).await;
-                turn.replied = true;
             }
         }
         Translated::User {
@@ -783,10 +796,10 @@ pub(crate) async fn apply<X: Send>(
         } => {
             let entry = sink
                 .record(move |id| {
-                    EntryBody::UserMessage(mark_delivery(
+                    external_links::marked(EntryBody::UserMessage(mark_delivery(
                         user_message(id, text, Vec::new()),
-                        &Delivery { name },
-                    ))
+                        &Delivery { name, hook: false },
+                    )))
                 })
                 .await;
             turn.fold.interpose(entry);
@@ -794,26 +807,22 @@ pub(crate) async fn apply<X: Send>(
         }
         Translated::User { text, .. } => return Some(user(sink, turn, text, Vec::new()).await),
         Translated::Cancelled(tool_call_id) => {
-            let held = sink
-                .find_held(|entry| match &entry.body {
-                    EntryBody::ToolCallUpdate(call)
-                        if call.tool_call_id.to_string() == tool_call_id =>
-                    {
-                        Some((entry.id, call.clone()))
-                    }
-                    _ => None,
-                })
-                .await;
-            if let Some((entry, call)) = held {
-                let settled = call.status(v2::ToolCallStatus::Cancelled);
-                sink.update(entry, EntryBody::ToolCallUpdate(settled)).await;
-            }
+            fold::amend_held_call(sink, &tool_call_id, |call| {
+                call.status(v2::ToolCallStatus::Cancelled)
+            })
+            .await;
         }
         Translated::TurnEnd { stop_reason } => {
+            external_links::mark_open_turn(sink).await;
             end_turn(sink, stop_reason, live).await;
             *turn = Turn::default();
         }
-        Translated::Failed(message) => {
+        Translated::Failed { error, text } => {
+            let message = error
+                .or_else(|| text.map(|text| turn.said.beyond(&text).to_string()))
+                .filter(|message| !message.is_empty())
+                .unwrap_or_else(|| "Hermes ended the turn on an error".into());
+            external_links::mark_open_turn(sink).await;
             fail_turn(
                 sink,
                 RpcError::new(error_code::INTERNAL_ERROR, message),
@@ -882,15 +891,23 @@ mod tests {
             .clone()
     }
 
-    async fn folded(items: Vec<Translated>) -> Vec<TranscriptEntry> {
+    pub(super) async fn folded(items: Vec<Translated>) -> Vec<TranscriptEntry> {
         folded_history(items.into_iter().map(|item| (None, item)).collect()).await
     }
 
     async fn folded_history(items: Vec<(Option<u64>, Translated)>) -> Vec<TranscriptEntry> {
+        let live = items.into_iter().map(|(at, item)| (at, item, true));
+        folded_as(live.collect()).await
+    }
+
+    /// Each item with when it was recorded and whether it is live rather than stored.
+    pub(super) async fn folded_as(
+        items: Vec<(Option<u64>, Translated, bool)>,
+    ) -> Vec<TranscriptEntry> {
         let transcript = Mutex::new(Transcript::<()>::default());
         let (events, _) = broadcast::channel(4096);
         let mut turn = Turn::default();
-        for (recorded_at, item) in items {
+        for (recorded_at, item, live) in items {
             let sink = Sink {
                 session_id: "s1",
                 transcript: &transcript,
@@ -900,12 +917,12 @@ mod tests {
                     recorded_at,
                 },
             };
-            apply(&sink, &mut turn, item, true).await;
+            apply(&sink, &mut turn, item, live).await;
         }
         transcript.lock().await.entries().to_vec()
     }
 
-    fn translated(events: &[GatewayEvent]) -> Vec<Translated> {
+    pub(super) fn translated(events: &[GatewayEvent]) -> Vec<Translated> {
         events
             .iter()
             .flat_map(|event| super::event(event, "s1"))
@@ -925,13 +942,13 @@ mod tests {
         }
     }
 
-    fn body_text(entry: &TranscriptEntry) -> String {
+    pub(super) fn body_text(entry: &TranscriptEntry) -> String {
         let mut out = String::new();
         texts(&serde_json::to_value(&entry.body).expect("body"), &mut out);
         out
     }
 
-    fn event_of(kind: &str, payload: Value) -> GatewayEvent {
+    pub(super) fn event_of(kind: &str, payload: Value) -> GatewayEvent {
         GatewayEvent {
             kind: kind.into(),
             session_id: "s1".into(),
@@ -1688,6 +1705,8 @@ mod delivery_tests {
     }
 }
 
+#[cfg(test)]
+mod failures;
 #[cfg(test)]
 mod properties;
 

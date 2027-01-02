@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::calls::{acp_session_id, allow, archive, new_session, until};
 use agent_client_protocol::v1::schema::{
     ContentBlock, ContentChunk, SessionUpdate, TextContent, ToolCall, ToolKind,
 };
@@ -15,20 +16,22 @@ use tokio::task::JoinHandle;
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::sequence::SequencedEvent;
 use uniji_daemon::state::{SharedState, TurnControl};
-use uniji_daemon::testing::{CancelLog, Gate, PromptLog, Wake, waking_stub_runner};
-use uniji_protocol::entry::{TranscriptEntry, v2};
+use uniji_daemon::testing::{
+    CancelLog, ELICITATION_CALL_ID, Gate, PromptLog, Wake, waking_stub_runner,
+};
+use uniji_protocol::entry::TranscriptEntry;
 use uniji_protocol::{
     elicitation::{CreateElicitationResponse, ElicitationAction, RespondElicitationRequest},
     error_code,
     event::Event,
-    permission::RespondPermissionRequest,
     prompt::CancelSessionNotification,
     prompt::{PromptRequest, PromptRequestExt},
     request::ClientRequest,
     session::{
         ArchiveSessionRequest, DismissAttentionRequest, ListSessionsRequest, ListSessionsResponse,
-        NewSessionRequest, NewSessionResponse, OpenSessionRequest, OpenSessionResponse, SessionId,
-        SessionInfo, SessionMark, SessionState, SetMarkRequest, SetParentRequest,
+        OpenSessionRequest, OpenSessionResponse, SessionId, SessionInfo, SessionMark,
+        SessionReferencesRequest, SessionReferencesResponse, SessionState, SetMarkRequest,
+        SetParentRequest,
     },
     session_options::{SessionConfigOptionValue, SetSessionConfigOptionRequest},
 };
@@ -68,7 +71,8 @@ impl Root {
             dir.path().to_path_buf(),
             vec![("stub".to_string(), runner)],
         );
-        let (session_id, acp) = new_session(&state).await;
+        let session_id = new_session(&state).await;
+        let acp = acp_session_id(&state, &session_id).await;
         Self {
             state,
             events,
@@ -265,44 +269,6 @@ impl Root {
     }
 }
 
-async fn new_session(state: &Arc<SharedState>) -> (SessionId, String) {
-    let result = handle_request(
-        ClientRequest::NewSession(
-            NewSessionRequest {
-                cwd: None,
-                config_options: Vec::new(),
-                ..NewSessionRequest::default()
-            }
-            .with_adapter("stub".to_string()),
-        ),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    let session_id = serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string();
-    let acp = state
-        .sessions
-        .lock()
-        .await
-        .get(&session_id)
-        .and_then(|entry| entry.acp_session_id.clone())
-        .expect("a minted session is bound");
-    (session_id, acp)
-}
-
-async fn until(what: &str, mut ready: impl AsyncFnMut() -> bool) {
-    tokio::time::timeout(SOON, async {
-        while !ready().await {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
-}
-
 fn claude_code(meta: &Value) -> Map<String, Value> {
     json!({"claudeCode": meta})
         .as_object()
@@ -395,31 +361,20 @@ async fn a_sub_agent_runs_as_background_work_on_its_call() {
 }
 
 #[tokio::test]
-async fn a_cancelled_sub_agent_ends_its_call_cancelled() {
-    let root = Root::new().await;
-    let prompted = root.prompt().await;
-    root.raw(&spawned(CHILD, "Explore", "Map the parser"));
-    root.raw(&ended(CHILD, "cancelled"));
-    until("the call to end cancelled", async || {
-        root.call_status(CHILD_CALL).await.as_deref() == Some("cancelled")
-    })
-    .await;
-    root.end_turn(prompted).await;
-    assert_eq!(root.background().await, None);
-}
-
-#[tokio::test]
-async fn a_disconnected_sub_agent_ends_its_call_failed() {
-    let root = Root::new().await;
-    let prompted = root.prompt().await;
-    root.raw(&spawned(CHILD, "Explore", "Map the parser"));
-    root.raw(&ended(CHILD, "disconnected"));
-    until("the call to end failed", async || {
-        root.call_status(CHILD_CALL).await.as_deref() == Some("failed")
-    })
-    .await;
-    root.end_turn(prompted).await;
-    assert_eq!(root.background().await, None);
+async fn a_sub_agent_that_stops_early_ends_its_call_and_its_background_work() {
+    for (reported, status) in [("cancelled", "cancelled"), ("disconnected", "failed")] {
+        let root = Root::new().await;
+        let prompted = root.prompt().await;
+        root.raw(&spawned(CHILD, "Explore", "Map the parser"));
+        root.raw(&ended(CHILD, reported));
+        until(
+            &format!("the call of a {reported} child to end {status}"),
+            async || root.call_status(CHILD_CALL).await.as_deref() == Some(status),
+        )
+        .await;
+        root.end_turn(prompted).await;
+        assert_eq!(root.background().await, None, "{reported}");
+    }
 }
 
 #[tokio::test]
@@ -464,6 +419,30 @@ async fn a_childs_calls_are_steps_of_its_sub_agent_call() {
         root.call("c1").await.is_none(),
         "the child's call is not the root's"
     );
+    root.end_turn(prompted).await;
+}
+
+#[tokio::test]
+async fn a_childs_references_are_its_own_and_not_its_parents() {
+    let root = Root::new().await;
+    let prompted = root.prompt().await;
+    root.raw(&spawned(CHILD, "Explore", "Map the parser"));
+    root.say(CHILD, message("m1", "See https://a.example/x"));
+    root.say(CHILD, bash("c1", "git status"));
+    let child = root.child(CHILD);
+    let named = async |session: &str| {
+        let request = SessionReferencesRequest::new(session);
+        let answer = handle_request(ClientRequest::References(request), &root.state).await;
+        let answer: SessionReferencesResponse =
+            serde_json::from_value(answer.unwrap_or_default()).ok()?;
+        let labels = answer.references?.into_iter().map(|entry| entry.label);
+        Some(labels.collect::<Vec<_>>())
+    };
+    until("the child's address", async || {
+        named(&child).await == Some(vec!["a.example".to_string()])
+    })
+    .await;
+    assert_eq!(named(&root.session_id).await, Some(Vec::new()));
     root.end_turn(prompted).await;
 }
 
@@ -662,21 +641,46 @@ async fn a_childs_permission_request_asks_on_its_root() {
     root.needs_user_pushed(uniji_server::state::BACKGROUND_ASK)
         .await;
 
-    handle_request(
-        ClientRequest::RespondPermission(RespondPermissionRequest {
-            permission_id,
-            outcome: v2::RequestPermissionOutcome::Selected(v2::SelectedPermissionOutcome::new(
-                "allow",
-            )),
-        }),
-        &root.state,
-    )
-    .await
-    .expect("the answer is taken");
+    allow(&root.state, permission_id).await;
     until("the child has the answer", async || {
         root.wake.permission_answers() == vec!["allow".to_string()]
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_childs_ask_carries_the_description_its_own_call_holds() {
+    let root = Root::new().await;
+    let _prompted = root.prompt().await;
+    root.raw(&spawned(CHILD, "Explore", "Map the parser"));
+    for update in [
+        json!({"sessionUpdate": "tool_call", "toolCallId": ELICITATION_CALL_ID,
+            "title": "Terminal", "kind": "execute", "rawInput": {},
+            "_meta": {"claudeCode": {"toolName": "Bash"}}}),
+        json!({"sessionUpdate": "tool_call_update", "toolCallId": ELICITATION_CALL_ID,
+            "rawInput": {"command": "make", "description": "Build it"}}),
+    ] {
+        root.wake.raw(CHILD, &update).expect("the stub is up");
+    }
+
+    root.wake.ask_permission(CHILD).expect("the stub is up");
+
+    let mut asked = None;
+    until("the child's ask on the root", async || {
+        asked = root
+            .state
+            .asks
+            .permissions
+            .pending_for(&root.session_id)
+            .pop();
+        asked.is_some()
+    })
+    .await;
+    let subject = serde_json::to_value(asked.expect("asked").subject).expect("encodes");
+    assert_eq!(
+        subject["toolCall"]["_meta"]["sh.uniji/toolCall"],
+        json!({"source": {"type": "builtin"}, "description": "Build it"})
+    );
 }
 
 #[tokio::test]
@@ -1058,17 +1062,7 @@ async fn a_childs_permission_is_answerable_on_either_session() {
     assert_eq!(on_child[0].permission_id, on_root[0].permission_id);
     assert_eq!(on_child[0].session_id, child);
 
-    handle_request(
-        ClientRequest::RespondPermission(RespondPermissionRequest {
-            permission_id: on_child[0].permission_id.clone(),
-            outcome: v2::RequestPermissionOutcome::Selected(v2::SelectedPermissionOutcome::new(
-                "allow",
-            )),
-        }),
-        &root.state,
-    )
-    .await
-    .expect("the answer is taken");
+    allow(&root.state, on_child[0].permission_id.clone()).await;
     root.pushed(&child, SessionState::Running).await;
     assert_eq!(
         root.state
@@ -1159,17 +1153,7 @@ async fn a_nested_child_is_a_session_under_its_parent() {
     let asked = root.state.asks.permissions.pending_for(&child)[0]
         .permission_id
         .clone();
-    handle_request(
-        ClientRequest::RespondPermission(RespondPermissionRequest {
-            permission_id: asked,
-            outcome: v2::RequestPermissionOutcome::Selected(v2::SelectedPermissionOutcome::new(
-                "allow",
-            )),
-        }),
-        &root.state,
-    )
-    .await
-    .expect("the answer on the middle session is taken");
+    allow(&root.state, asked).await;
     root.pushed(&nested, SessionState::Running).await;
     assert_eq!(root.state.asks.permissions.pending_for(&child).len(), 0);
 
@@ -1217,12 +1201,7 @@ async fn a_child_its_root_abandons_ends_with_a_turn_end() {
     root.pushed(&child, SessionState::Running).await;
     root.end_turn(prompted).await;
 
-    handle_request(
-        ClientRequest::Archive(ArchiveSessionRequest::new(root.session_id.clone())),
-        &root.state,
-    )
-    .await
-    .expect("the root archives");
+    archive(&root.state, &root.session_id).await;
     root.pushed(&child, SessionState::Idle).await;
     let ended = root.open(&child).await.expect("the child still opens");
     assert_eq!(ended.state, SessionState::Idle);

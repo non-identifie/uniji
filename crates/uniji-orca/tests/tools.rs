@@ -71,6 +71,39 @@ async fn a_shell_call_shows_a_terminal_that_grows_then_exits() {
 }
 
 #[tokio::test]
+async fn only_a_shell_call_carries_the_description_in_its_input() {
+    let described = |said: Value| json!({"command": "make", "description": said});
+    let drawn = shown(vec![
+        call("c1", "Bash", &described(json!("Build it")), "completed", ""),
+        call("c2", "Bash", &described(json!(" ")), "completed", ""),
+        call("c3", "Agent", &described(json!("Map it")), "completed", ""),
+        call(
+            "c4",
+            "Bash",
+            &json!({"command": "make", "command_description": "Build it"}),
+            "completed",
+            "",
+        ),
+    ])
+    .await;
+
+    let told: Vec<&Value> = drawn
+        .iter()
+        .filter(|body| body["sessionUpdate"] == "tool_call_update")
+        .map(|body| &body["_meta"]["sh.uniji/toolCall"])
+        .collect();
+    assert_eq!(
+        told,
+        [
+            &json!({"description": "Build it"}),
+            &Value::Null,
+            &Value::Null,
+            &json!({"description": "Build it"}),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_completed_claude_edit_write_and_multiedit_each_carry_a_diff() {
     let edit = json!({"file_path": "/repo/a.txt", "old_string": "old", "new_string": "new"});
     let write = json!({"file_path": "/repo/b.txt", "content": "fresh\n"});
@@ -102,6 +135,125 @@ async fn a_completed_claude_edit_write_and_multiedit_each_carry_a_diff() {
     assert!(drawn.iter().all(|call| call["kind"] == "edit"));
     assert_eq!(drawn[0]["title"], "Edit /repo/a.txt");
     assert_eq!(drawn[1]["content"][0]["changes"][0]["operation"], "add");
+}
+
+/// An edit of `/repo/a.txt` whose result Orca resolved into `patch`.
+fn patched(id: &str, input: &Value, state: &str, patch: Value) -> Value {
+    let mut item = call(id, "Edit", input, state, "updated");
+    item["body"]["editPatch"] = patch;
+    item
+}
+
+fn two_hunks() -> Value {
+    json!({"filePath": "/repo/a.txt", "hunks": [
+        {"oldStart": 41, "oldLines": 3, "newStart": 41, "newLines": 3,
+            "lines": [" before", "-old", "+new", " after"]},
+        {"oldStart": 90, "oldLines": 0, "newStart": 90, "newLines": 0,
+            "lines": ["-old", "+new", "+more", "\\ No newline at end of file"]}]})
+}
+
+#[tokio::test]
+async fn an_edit_orca_resolved_is_drawn_from_its_hunks_at_the_files_lines() {
+    let edit = json!({"file_path": "/repo/a.txt", "old_string": "old", "new_string": "new"});
+    let multi = json!({"file_path": "/repo/a.txt", "edits": [
+        {"old_string": "a", "new_string": "b"}, {"old_string": "c", "new_string": "d"}]});
+    let mut pathless = two_hunks();
+    pathless.as_object_mut().unwrap().remove("filePath");
+
+    let drawn = shown(vec![
+        patched("e1", &edit, "completed", two_hunks()),
+        patched("m1", &multi, "completed", two_hunks()),
+        patched("e2", &edit, "completed", pathless),
+    ])
+    .await;
+
+    for call in &drawn {
+        assert_eq!(call["content"].as_array().unwrap().len(), 1, "{call}");
+        let diff = &call["content"][0];
+        assert_eq!(diff["changes"][0]["operation"], "modify");
+        assert_eq!(
+            diff["patch"]["text"],
+            "diff --git /repo/a.txt /repo/a.txt\n--- /repo/a.txt\n+++ /repo/a.txt\n\
+             @@ -41,3 +41,3 @@\n before\n-old\n+new\n after\n\
+             @@ -90,1 +90,2 @@\n-old\n+new\n+more\n\\ No newline at end of file\n"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_patch_that_is_not_the_whole_edit_leaves_the_diff_to_the_call() {
+    let edit = json!({"file_path": "/repo/a.txt", "old_string": "old", "new_string": "new"});
+    let mut cut = two_hunks();
+    cut["cut"] = json!({"added": 900, "removed": 2});
+    let emptied = json!({"hunks": [], "cut": {"added": 1, "removed": 1}});
+
+    let drawn = shown(vec![
+        call("e0", "Edit", &edit, "completed", "updated"),
+        patched("e1", &edit, "completed", cut),
+        patched("e2", &edit, "completed", emptied),
+        patched("e3", &edit, "completed", json!({"hunks": "unreadable"})),
+    ])
+    .await;
+
+    assert_eq!(drawn[0]["content"][0]["type"], "diff");
+    for call in &drawn[1..] {
+        assert_eq!(call["content"], drawn[0]["content"]);
+    }
+}
+
+#[tokio::test]
+async fn a_created_file_stays_an_add_whatever_patch_it_carries() {
+    let write = json!({"file_path": "/repo/a.txt", "content": "new\n"});
+    let created = "File created successfully at: /repo/a.txt";
+    let plain = call("w1", "Write", &write, "completed", created);
+    let mut resolved = call("w2", "Write", &write, "completed", created);
+    resolved["body"]["editPatch"] = json!({"hunks": [
+        {"oldStart": 0, "oldLines": 0, "newStart": 1, "newLines": 1, "lines": ["+new"]}]});
+
+    let drawn = shown(vec![plain, resolved]).await;
+
+    assert_eq!(drawn[1]["content"][0]["changes"][0]["operation"], "add");
+    assert_eq!(drawn[1]["content"], drawn[0]["content"]);
+}
+
+#[tokio::test]
+async fn a_resolved_edit_and_the_diff_item_repeating_it_are_drawn_once() {
+    let fake = FakeOrca::start().await;
+    let running = call("e1", "Edit", &json!({}), "running", "");
+    let mut repeated = diff("x");
+    repeated["itemId"] = companion_id("call-e1").into();
+    fake.journal(&session_id(), vec![running, repeated.clone()]);
+    let hub = connected(&fake).await;
+    assert_eq!(bodies(&opened(&hub).await).len(), 1);
+
+    let mut events = hub.greet().await;
+    let settled = patched("e1", &json!({}), "completed", two_hunks());
+    fake.write(&session_id(), vec![settled, repeated]);
+    heard(&mut events, |event| {
+        matches!(event, Event::TranscriptUpdate(_))
+    })
+    .await;
+
+    let drawn = bodies(&opened(&hub).await);
+    assert_eq!(drawn.len(), 1);
+    let content = drawn[0]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 1, "{content:?}");
+    assert!(
+        content[0]["patch"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("@@ -41,3")
+    );
+}
+
+#[tokio::test]
+async fn a_failed_edit_shows_its_error_whatever_patch_it_carries() {
+    let edit = json!({"file_path": "/repo/a.txt", "old_string": "old", "new_string": "new"});
+
+    let drawn = shown(vec![patched("e1", &edit, "failed", two_hunks())]).await;
+
+    assert_eq!(drawn[0]["content"].as_array().unwrap().len(), 1);
+    assert_eq!(drawn[0]["content"][0]["content"]["text"], "updated");
 }
 
 #[tokio::test]

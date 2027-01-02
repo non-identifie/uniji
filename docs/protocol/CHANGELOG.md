@@ -9,8 +9,35 @@ This is the source for the wire's changes. The `uniji-protocol` crate's
 changelog, `crates/uniji-protocol/CHANGELOG.md`, lists its Rust API under the
 same versions, since the crate's version is the wire's.
 
+## 0.1.3
+
+- `_sh.uniji/file/fetch` of a `uniji://file/` path serves a PDF, told by its bytes, where it
+  answered `-32002` ([files.md](./files.md#reading-a-file-in-a-browsable-root)). A client checks
+  `mimeType`, as it does for an image.
+- `_sh.uniji/session/references` answers what a session's transcript names or holds, one entry for
+  each thing, under `capabilities.session._meta["sh.uniji/references"]`
+  ([session-references.md](./session-references.md)). A server without it answers
+  `METHOD_NOT_FOUND`, and a client that does not ask is unaffected.
+- `_meta["sh.uniji/media"].path` says where an attached file was copied from
+  ([transcript.md](./transcript.md#media)).
+- A `user_message` and an `agent_message` carry `_meta["sh.uniji/message"].externalLinks`: the
+  spans that refer to another system, each with its address, a label and a mark's name
+  ([external-links.md](./external-links.md)). A client that reads none shows the text as before.
+- `session/resume` on an archived session is refused with `INVALID_PARAMS`, reason
+  `sessionArchived`, and leaves it archived
+  ([session-setup.md](./session-setup.md#resuming-a-session)). It unarchived the session before. A
+  0.1.2 client that brings a session back by a resume is refused: send `session/unarchive`, then
+  resume.
+
 ## 0.1.2
 
+- `_sh.uniji/session/explain` has a model say what a shell command does, kept on its call as
+  `_meta["sh.uniji/toolCall"].explanation`, under the row's `capabilities.explain`
+  ([tool-calls.md](./tool-calls.md#explaining-a-command)). It is refused with the new reason
+  `explainUnsupported`. A client that reads neither shows the call as before.
+- `_sh.uniji/session/diff` answers what a session's worktree changed, under
+  `capabilities.session._meta["sh.uniji/diff"]` ([session-diff.md](./session-diff.md)). A
+  server without it answers `METHOD_NOT_FOUND`, and a client that does not ask is unaffected.
 - The mark `parked` is renamed `set_aside`, on a session's row, in
   `_sh.uniji/session/set_mark` and in the marks `sh.uniji/mark` lists
   ([session-setup.md](./session-setup.md#pinning-or-setting-aside-a-session)). A 0.1.1 peer
@@ -119,6 +146,12 @@ same versions, since the crate's version is the wire's.
   gains the kind `side_chat`, with `messageId` and `selection`
   ([session-state.md](./session-state.md#origin)). A client that knows neither reads the side
   chat as a session with no origin.
+- A side chat's row carries `sideChat: {detachable}` while it is tied to its parent
+  ([session-state.md](./session-state.md#side-chat)): it is archived, restored and deleted with
+  it, and `_sh.uniji/session/set_parent` refuses it. `_sh.uniji/session/detach` ends the tie, and
+  is refused with the new reason `notDetachable`
+  ([session-setup.md](./session-setup.md#detaching-a-side-chat)). A client that reads neither
+  sees its side chats archived and deleted with their parent.
 
 ## 0.1.1
 

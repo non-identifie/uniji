@@ -48,6 +48,19 @@ pub(crate) fn paseo_listing_one_agent(request: &Value) -> Vec<Value> {
     vec![json!({"type": "reply", "payload": payload})]
 }
 
+/// One archived agent, `z9`, ahead of the unarchived `a1`.
+pub(crate) fn paseo_listing_an_archived_agent(request: &Value) -> Vec<Value> {
+    let mut reply = paseo_listing_one_agent(request);
+    if request["type"] == "fetch_agents_request" {
+        let entries = &mut reply[0]["payload"]["entries"];
+        let mut archived = entries[0].clone();
+        archived["agent"]["id"] = json!("z9");
+        archived["agent"]["archivedAt"] = json!("2026-10-11T12:00:00Z");
+        *entries = json!([archived, entries[0]]);
+    }
+    reply
+}
+
 pub(crate) fn initialize_params() -> Value {
     serde_json::to_value(InitializeRequest::uniji_client(Implementation::new(
         "uniji-test",

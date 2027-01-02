@@ -13,3 +13,4 @@ mod paseo_replay;
 mod paseo_upgrade_probe;
 mod scenario;
 mod scenarios;
+mod support;

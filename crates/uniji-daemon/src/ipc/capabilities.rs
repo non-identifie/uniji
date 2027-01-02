@@ -35,6 +35,8 @@ fn session_capabilities(
         .with(key::PARENT)
         .with(key::ATTENTION)
         .with(key::PENDING_ARCHIVE)
+        .with(key::DIFF)
+        .with(key::REFERENCES)
         .with_marks(&[
             uniji_protocol::initialize::MarkKind::Pinned,
             uniji_protocol::initialize::MarkKind::SetAside,

@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 use uniji_config::{
-    FileOperation, HookInput, McpInput, PromptInput, RaisedEnvelope, SessionStartInput,
-    StartSource, ToolCall, ToolCallEnded, ToolHookInput, ToolProfile, WebFetchInput,
-    WebSearchInput,
+    FileModifyInput, FileOperation, FileReadInput, HookInput, McpInput, PromptInput,
+    RaisedEnvelope, SessionStartInput, ShellInput, StartSource, ToolCall, ToolCallEnded,
+    ToolHookInput, ToolProfile, WebFetchInput, WebSearchInput,
 };
 use uniji_protocol::daemon::{HookAnswer, HookDecision};
 
@@ -169,7 +169,18 @@ impl Entries {
             return Ok(text.to_string());
         }
         self.remove(&mut file)?;
+        if file.is_empty() {
+            return Ok(String::new());
+        }
         print(&file, text)
+    }
+
+    /// How many handlers of ours the file holds.
+    pub(super) fn count(self, text: &str) -> Result<usize, String> {
+        let file = parse(text)?;
+        let groups = self.installed(&file).into_iter();
+        let handlers = groups.filter_map(|(_, group)| group["hooks"].as_array().cloned());
+        Ok(handlers.flatten().filter(|one| self.is_ours(one)).count())
     }
 
     /// Every group with a handler of ours, with the event it is on.
@@ -415,6 +426,30 @@ pub(super) fn patched(patch: &str, cwd: &str) -> Vec<FileOperation> {
         }
     }
     operations
+}
+
+pub(super) fn shell(input: &Value) -> Option<ToolProfile> {
+    Some(ToolProfile::Shell {
+        input: ShellInput {
+            command: text(input, "command")?,
+        },
+        result: None,
+    })
+}
+
+pub(super) fn file_read(path: String) -> ToolProfile {
+    ToolProfile::FileRead {
+        input: FileReadInput { path },
+        result: None,
+    }
+}
+
+/// `None` for a change that names no file.
+pub(super) fn file_modify(operations: Vec<FileOperation>) -> Option<ToolProfile> {
+    (!operations.is_empty()).then_some(ToolProfile::FileModify {
+        input: FileModifyInput { operations },
+        result: None,
+    })
 }
 
 pub(super) fn web_fetch(input: &Value) -> Option<ToolProfile> {

@@ -24,9 +24,7 @@ pub(super) async fn resume_session(
     bridge.refuse_listed_subagent(&session).await?;
     bridge.hold(editor, &session);
     bridge.questions.hold(&session);
-    let resumed = bridge
-        .request("session/resume", json!({"sessionId": session}))
-        .await?;
+    let resumed = bridge.resume(json!({"sessionId": session})).await?;
     if bridge.shows().subagents {
         subagents::announce_again(&mut bridge.sessions(), editor, &session);
         bridge.list_subagents(editor).await;

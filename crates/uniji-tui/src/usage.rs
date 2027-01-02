@@ -16,6 +16,7 @@ use uniji_protocol::account::{
 
 use crate::capabilities::Capabilities;
 use crate::draw::overlay;
+use crate::palette::Outcome;
 use crate::text::{cells, fit};
 use crate::theme::Role;
 use crate::theme::Scheme;
@@ -59,12 +60,6 @@ pub(crate) struct View {
     /// What the view last drew in, since drawing takes `&self` and the keys
     /// scroll a card by the room it had.
     drew_in: Cell<Size>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Outcome {
-    Stay,
-    Close,
 }
 
 impl View {

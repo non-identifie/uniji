@@ -1,6 +1,7 @@
 //! ACP's two cancel forms, read off a real connection: `session/cancel` sent as
 //! a notification, and `$/cancel_request` withdrawing a queued prompt.
 
+use crate::calls::{new_session, prompt, turn_ends, turn_handed, user_messages};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,24 +12,20 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::broadcast;
 
 use uniji_daemon::adapter::AdapterRunner;
-use uniji_daemon::ipc::{self, handle_request};
+use uniji_daemon::ipc::{self};
 use uniji_daemon::sequence::SequencedEvent;
-use uniji_daemon::state::{SharedState, TurnControl};
+use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{
     CancelLog, Gate, PromptLog, SteerAnswer, SteerLog, Wake, cancellable_stub_runner, harness,
-    said, steering_stub_runner, waking_stub_runner,
+    steering_stub_runner, waking_stub_runner,
 };
 use uniji_protocol::daemon::Profile;
 use uniji_protocol::{
     Envelope, RequestId, ResponsePayload, RpcError, error_code,
-    event::Event,
     initialize::Implementation,
     method,
     prompt::{CancelSessionNotification, PromptRequest, PromptRequestExt},
-    request::ClientRequest,
-    session::{
-        NewSessionRequest, NewSessionResponse, OpenSessionRequest, OpenSessionResponse, SessionId,
-    },
+    session::SessionId,
 };
 
 const SOON: Duration = Duration::from_secs(5);
@@ -161,75 +158,12 @@ impl Wire {
     }
 }
 
-async fn new_session(state: &Arc<SharedState>) -> SessionId {
-    let result = handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default()),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string()
-}
-
-async fn prompt(state: &Arc<SharedState>, session_id: &str) {
-    handle_request(
-        ClientRequest::Prompt(PromptRequest::text(
-            session_id.to_string(),
-            "take a while".to_string(),
-        )),
-        state,
-    )
-    .await
-    .expect("the prompt is accepted");
-}
-
-async fn turn_running(state: &Arc<SharedState>, session_id: &str) {
-    tokio::time::timeout(SOON, async {
-        loop {
-            {
-                let sessions = state.sessions.lock().await;
-                if sessions
-                    .get(session_id)
-                    .and_then(|entry| entry.turn.as_ref())
-                    .is_some_and(TurnControl::is_handed)
-                {
-                    return;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the prompt starts a turn");
-}
-
-async fn turn_ends(events: &mut broadcast::Receiver<SequencedEvent>, session_id: &str) -> String {
-    tokio::time::timeout(SOON, async {
-        loop {
-            if let Ok(SequencedEvent {
-                event: Event::StateUpdate(params),
-                ..
-            }) = events.recv().await
-                && params.session_id == session_id
-                && let Some(stop_reason) = params.stop_reason
-            {
-                return stop_reason;
-            }
-        }
-    })
-    .await
-    .expect("the turn ends")
-}
-
 #[tokio::test]
 async fn a_cancel_notification_cancels_the_daemons_turn_unanswered() {
     let mut daemon = held_daemon().await;
     let session_id = new_session(&daemon.state).await;
-    prompt(&daemon.state, &session_id).await;
-    turn_running(&daemon.state, &session_id).await;
+    prompt(&daemon.state, &session_id, "take a while").await;
+    turn_handed(&daemon.state, &session_id).await;
     let mut wire = Wire::initialized(&daemon, Profile::Client).await;
     wire.resume(&session_id).await;
 
@@ -269,7 +203,7 @@ async fn a_cancel_notification_ends_a_turn_the_agent_started_cancelled() {
         .and_then(|entry| entry.acp_session_id.clone())
         .expect("a minted session is bound");
     wake.start(&acp).expect("the stub is up");
-    turn_running(&daemon.state, &session_id).await;
+    turn_handed(&daemon.state, &session_id).await;
     let mut wire = Wire::initialized(&daemon, Profile::Client).await;
     wire.resume(&session_id).await;
 
@@ -312,8 +246,8 @@ async fn a_cancel_notification_on_an_idle_session_sends_nothing() {
 async fn a_trusted_cancel_notification_does_nothing() {
     let daemon = held_daemon().await;
     let session_id = new_session(&daemon.state).await;
-    prompt(&daemon.state, &session_id).await;
-    turn_running(&daemon.state, &session_id).await;
+    prompt(&daemon.state, &session_id, "take a while").await;
+    turn_handed(&daemon.state, &session_id).await;
     let mut wire = Wire::initialized(&daemon, Profile::Trusted).await;
 
     wire.notify(
@@ -330,8 +264,8 @@ async fn a_trusted_cancel_notification_does_nothing() {
 async fn a_cancel_sent_as_a_request_is_an_unknown_method() {
     let daemon = held_daemon().await;
     let session_id = new_session(&daemon.state).await;
-    prompt(&daemon.state, &session_id).await;
-    turn_running(&daemon.state, &session_id).await;
+    prompt(&daemon.state, &session_id, "take a while").await;
+    turn_handed(&daemon.state, &session_id).await;
     let mut wire = Wire::initialized(&daemon, Profile::Client).await;
     wire.resume(&session_id).await;
 
@@ -351,27 +285,6 @@ async fn a_cancel_sent_as_a_request_is_an_unknown_method() {
     assert_eq!(daemon.cancels.sessions(), Vec::<String>::new());
 }
 
-async fn user_messages(state: &Arc<SharedState>, session_id: &str) -> Vec<String> {
-    let result = handle_request(
-        ClientRequest::OpenSession(OpenSessionRequest {
-            session_id: session_id.to_string(),
-            limit: None,
-        }),
-        state,
-    )
-    .await
-    .expect("the session is in the session list");
-    serde_json::from_value::<OpenSessionResponse>(result)
-        .expect("decodes")
-        .transcript
-        .into_iter()
-        .filter_map(|entry| match said(&entry) {
-            Some(("user_message", text)) => Some(text),
-            _ => None,
-        })
-        .collect()
-}
-
 fn prompt_params(session_id: &str, text: &str) -> Value {
     json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": text }] })
 }
@@ -388,8 +301,8 @@ async fn cancel(state: &Arc<SharedState>, session_id: &str) -> Result<(), RpcErr
 async fn a_cancel_request_withdraws_a_daemon_queued_prompt() {
     let mut daemon = held_daemon().await;
     let session_id = new_session(&daemon.state).await;
-    prompt(&daemon.state, &session_id).await;
-    turn_running(&daemon.state, &session_id).await;
+    prompt(&daemon.state, &session_id, "take a while").await;
+    turn_handed(&daemon.state, &session_id).await;
     let mut wire = Wire::initialized(&daemon, Profile::Client).await;
     wire.resume(&session_id).await;
     let queued = wire
@@ -470,8 +383,8 @@ async fn a_cancel_request_withdraws_a_steer_waiting_for_the_next_turn() {
     let steers = SteerLog::answering(SteerAnswer::PromptRequired);
     let mut daemon = steering_daemon(steers.clone()).await;
     let session_id = new_session(&daemon.state).await;
-    prompt(&daemon.state, &session_id).await;
-    turn_running(&daemon.state, &session_id).await;
+    prompt(&daemon.state, &session_id, "take a while").await;
+    turn_handed(&daemon.state, &session_id).await;
     let mut wire = Wire::initialized(&daemon, Profile::Client).await;
     wire.resume(&session_id).await;
     let steer = wire
@@ -492,8 +405,8 @@ async fn a_cancel_request_holds_for_a_steer_the_agent_then_hands_back() {
     let steers = SteerLog::answering(SteerAnswer::PromptRequired).held_by(release.clone());
     let mut daemon = steering_daemon(steers.clone()).await;
     let session_id = new_session(&daemon.state).await;
-    prompt(&daemon.state, &session_id).await;
-    turn_running(&daemon.state, &session_id).await;
+    prompt(&daemon.state, &session_id, "take a while").await;
+    turn_handed(&daemon.state, &session_id).await;
     let mut wire = Wire::initialized(&daemon, Profile::Client).await;
     wire.resume(&session_id).await;
     let steer = wire
@@ -515,8 +428,8 @@ async fn a_cancel_request_for_a_steer_the_agent_took_changes_nothing() {
     let steers = SteerLog::answering(SteerAnswer::Injected).held_by(release.clone());
     let daemon = steering_daemon(steers.clone()).await;
     let session_id = new_session(&daemon.state).await;
-    prompt(&daemon.state, &session_id).await;
-    turn_running(&daemon.state, &session_id).await;
+    prompt(&daemon.state, &session_id, "take a while").await;
+    turn_handed(&daemon.state, &session_id).await;
     let mut wire = Wire::initialized(&daemon, Profile::Client).await;
     wire.resume(&session_id).await;
     let steer = wire
@@ -567,8 +480,8 @@ async fn a_cancel_request_for_a_handed_prompt_changes_nothing() {
 async fn a_cancel_request_naming_an_unknown_id_changes_nothing() {
     let daemon = held_daemon().await;
     let session_id = new_session(&daemon.state).await;
-    prompt(&daemon.state, &session_id).await;
-    turn_running(&daemon.state, &session_id).await;
+    prompt(&daemon.state, &session_id, "take a while").await;
+    turn_handed(&daemon.state, &session_id).await;
     let mut wire = Wire::initialized(&daemon, Profile::Client).await;
     wire.resume(&session_id).await;
     wire.request(method::PROMPT, prompt_params(&session_id, "behind it"))

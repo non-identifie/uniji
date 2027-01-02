@@ -13,7 +13,7 @@ use uniji_client::merge::BackendId;
 
 use crate::session_home::Holder;
 use crate::state::SharedState;
-use crate::worktree::{Hold, KeptTree, ManagedWorktree, git_lines};
+use crate::worktree::{Hold, KeptTree, ManagedWorktree, commit_at, git_line, git_lines};
 
 const ARCHIVE_NAMESPACE: &str = "refs/uniji/archive";
 
@@ -52,90 +52,53 @@ pub fn removal_ref(session_id: &str) -> String {
 }
 
 /// Why a removal left the tree on disk. Its text is what `checkout.kept` carries.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum Kept {
+    #[error("another open session runs in it")]
     OpenSession,
+    #[error("a session open on the relayed server {0} runs in it")]
     RelayedSession(BackendId),
+    #[error("the relayed server {0} has not listed all its sessions")]
     RelayedUnlisted(BackendId),
+    #[error("a process works in it{}", described(*.pid, .name.as_deref(), .agent.as_deref()))]
     Process {
         pid: u32,
         name: Option<String>,
         agent: Option<String>,
     },
+    #[error(
+        "a process sits in it{}, within the grace after the archive",
+        described(*.pid, .name.as_deref(), .agent.as_deref())
+    )]
     IdleProcess {
         pid: u32,
         name: Option<String>,
         agent: Option<String>,
     },
+    #[error("the processes working in it could not be read: {0}")]
     ProcessesUnreadable(String),
+    #[error("it holds a submodule at {0}")]
     Submodule(String),
+    #[error("it holds a repository at {0}")]
     EmbeddedRepository(String),
+    #[error("it holds a worktree at {0}")]
     NestedWorktree(String),
+    #[error("only this worktree holds the ref {0}")]
     PerWorktreeRef(String),
-    OverCap {
-        path: String,
-        bytes: u64,
-    },
+    #[error("{path} is {bytes} bytes, over the {CARRIED_FILE_CAP}-byte snapshot cap")]
+    OverCap { path: String, bytes: u64 },
+    #[error("the snapshot failed: {0}")]
     SnapshotFailed(String),
+    #[error("the session reopened while its work was saved")]
     Reopened,
+    #[error("it changed after its snapshot was taken")]
     ChangedAfterSnapshot,
+    #[error("rechecking it before removal took over {}s", RECHECK_TIMEOUT.as_secs())]
     RecheckTimedOut,
+    #[error("an earlier archive's snapshot {0} was never applied")]
     UnappliedSnapshot(String),
+    #[error("git could not remove it: {0}")]
     RemovalFailed(String),
-}
-
-impl std::fmt::Display for Kept {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::OpenSession => write!(f, "another open session runs in it"),
-            Self::RelayedSession(server) => {
-                write!(
-                    f,
-                    "a session open on the relayed server {server} runs in it"
-                )
-            }
-            Self::RelayedUnlisted(server) => {
-                write!(
-                    f,
-                    "the relayed server {server} has not listed all its sessions"
-                )
-            }
-            Self::Process { pid, name, agent } => {
-                write!(f, "a process works in it")?;
-                describe_process(f, *pid, name.as_deref(), agent.as_deref())
-            }
-            Self::IdleProcess { pid, name, agent } => {
-                write!(f, "a process sits in it")?;
-                describe_process(f, *pid, name.as_deref(), agent.as_deref())?;
-                write!(f, ", within the grace after the archive")
-            }
-            Self::ProcessesUnreadable(why) => {
-                write!(f, "the processes working in it could not be read: {why}")
-            }
-            Self::Submodule(path) => write!(f, "it holds a submodule at {path}"),
-            Self::EmbeddedRepository(path) => {
-                write!(f, "it holds a repository at {path}")
-            }
-            Self::NestedWorktree(path) => write!(f, "it holds a worktree at {path}"),
-            Self::PerWorktreeRef(name) => write!(f, "only this worktree holds the ref {name}"),
-            Self::OverCap { path, bytes } => write!(
-                f,
-                "{path} is {bytes} bytes, over the {CARRIED_FILE_CAP}-byte snapshot cap"
-            ),
-            Self::SnapshotFailed(why) => write!(f, "the snapshot failed: {why}"),
-            Self::Reopened => write!(f, "the session reopened while its work was saved"),
-            Self::ChangedAfterSnapshot => write!(f, "it changed after its snapshot was taken"),
-            Self::RecheckTimedOut => write!(
-                f,
-                "rechecking it before removal took over {}s",
-                RECHECK_TIMEOUT.as_secs()
-            ),
-            Self::UnappliedSnapshot(name) => {
-                write!(f, "an earlier archive's snapshot {name} was never applied")
-            }
-            Self::RemovalFailed(why) => write!(f, "git could not remove it: {why}"),
-        }
-    }
 }
 
 impl Kept {
@@ -163,20 +126,12 @@ impl Kept {
     }
 }
 
-fn describe_process(
-    f: &mut std::fmt::Formatter<'_>,
-    pid: u32,
-    name: Option<&str>,
-    agent: Option<&str>,
-) -> std::fmt::Result {
-    write!(f, " (pid {pid}")?;
-    if let Some(name) = name {
-        write!(f, ", {name}")?;
-    }
-    if let Some(agent) = agent {
-        write!(f, ", started under the {agent} agent")?;
-    }
-    write!(f, ")")
+fn described(pid: u32, name: Option<&str>, agent: Option<&str>) -> String {
+    let name = name.map(|name| format!(", {name}")).unwrap_or_default();
+    let agent = agent
+        .map(|agent| format!(", started under the {agent} agent"))
+        .unwrap_or_default();
+    format!(" (pid {pid}{name}{agent})")
 }
 
 static SWEEP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -256,7 +211,7 @@ async fn candidates(state: &SharedState) -> Vec<(String, ManagedWorktree)> {
     found
 }
 
-fn an_open_session_runs_in(
+pub(crate) fn an_open_session_runs_in(
     sessions: &std::collections::HashMap<
         uniji_protocol::session::SessionId,
         crate::state::SessionEntry,
@@ -364,16 +319,7 @@ async fn remove(
         let git_failed = if begun {
             None
         } else {
-            let removed = uniji_server::repo::detached_git()
-                .arg("-C")
-                .arg(&worktree.main_checkout)
-                // git removes a locked worktree only when forced twice.
-                .args(["worktree", "remove", "--force", "--force"])
-                .arg(&worktree.path)
-                .stdout(Stdio::null())
-                .output()
-                .await;
-            crate::worktree::failure_of("worktree remove", &worktree.path, removed)
+            crate::worktree::unregister(worktree).await
         };
         if let Err(why) = finish_removal(worktree, owner).await {
             return Err(Kept::RemovalFailed(
@@ -446,9 +392,7 @@ async fn still_as_snapshotted(
     if crate::worktree::hold(worktree, owner).await == Hold::Released {
         return Err(Halt::Released);
     }
-    let head = git_lines(&worktree.path, &["rev-parse", "--verify", "HEAD"])
-        .await
-        .and_then(|lines| lines.into_iter().next());
+    let head = git_line(&worktree.path, &["rev-parse", "--verify", "HEAD"]).await;
     if head.as_deref() != Some(taken.head.as_str()) {
         return Err(Kept::ChangedAfterSnapshot.into());
     }
@@ -474,22 +418,9 @@ async fn keep_snapshot_of_vanished_tree(worktree: &ManagedWorktree, owner: &str,
 /// Whether what stands of `session_id`'s tree is to be deleted: its removal began behind the
 /// snapshot it still holds, or its rebuild was never kept, with or without a snapshot.
 pub(crate) async fn removal_begun(checkout: &Path, session_id: &str) -> bool {
-    let resolve = |name: String| async move {
-        git_lines(
-            checkout,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("{name}^{{commit}}"),
-            ],
-        )
-        .await
-        .and_then(|lines| lines.into_iter().next())
-    };
     match (
-        resolve(removal_ref(session_id)).await,
-        resolve(archive_ref(session_id)).await,
+        commit_at(checkout, &removal_ref(session_id)).await,
+        commit_at(checkout, &archive_ref(session_id)).await,
     ) {
         (Some(removing), Some(snapshot)) => removing == snapshot,
         (removing, None) => removing.is_some(),
@@ -612,12 +543,11 @@ async fn landed(main_checkout: &Path, branch: &str) -> Result<bool, String> {
     if let Some(failure) = crate::worktree::failure_of("fetch", main_checkout, fetched) {
         return Err(failure);
     }
-    let default = git_lines(
+    let default = git_line(
         main_checkout,
         &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"],
     )
     .await
-    .and_then(|lines| lines.into_iter().next())
     .ok_or_else(|| "origin names no default branch".to_owned())?;
     let local = format!("refs/heads/{branch}");
     // `git cherry` skips merge commits, whose resolution may be work of its own.
@@ -650,9 +580,8 @@ async fn snapshot(
     carried: &[String],
 ) -> Result<Snapshot, String> {
     let tree = crate::checkpoint::tree_of(&worktree.path, scratch, carried).await?;
-    let head = git_lines(&worktree.path, &["rev-parse", "--verify", "HEAD"])
+    let head = git_line(&worktree.path, &["rev-parse", "--verify", "HEAD"])
         .await
-        .and_then(|lines| lines.into_iter().next())
         .ok_or_else(|| "the tree has no HEAD".to_owned())?;
     let commit =
         crate::checkpoint::commit(&worktree.path, &tree, Some(&head), "uniji archive").await?;
@@ -731,13 +660,8 @@ async fn update_refs(checkout: &Path, changes: &str) -> Result<(), String> {
 
 /// The snapshot commit and the `HEAD` it was taken on.
 pub(crate) async fn snapshot_of(checkout: &Path, session_id: &str) -> Option<(String, String)> {
-    let resolve = |rev: String| async move {
-        git_lines(checkout, &["rev-parse", "--verify", "--quiet", &rev])
-            .await
-            .and_then(|lines| lines.into_iter().next())
-    };
-    let snapshot = resolve(format!("{}^{{commit}}", archive_ref(session_id))).await?;
-    let base = resolve(format!("{snapshot}^")).await?;
+    let snapshot = commit_at(checkout, &archive_ref(session_id)).await?;
+    let base = commit_at(checkout, &format!("{snapshot}^")).await?;
     Some((snapshot, base))
 }
 
@@ -753,9 +677,8 @@ pub(crate) async fn apply_snapshot(
     scratch: &Path,
     (snapshot, base): (&str, &str),
 ) -> Result<(), String> {
-    let head = git_lines(tree, &["rev-parse", "--verify", "HEAD"])
+    let head = git_line(tree, &["rev-parse", "--verify", "HEAD"])
         .await
-        .and_then(|lines| lines.into_iter().next())
         .ok_or_else(|| "the rebuilt tree has no HEAD".to_owned())?;
     let target = if head == base {
         snapshot.to_owned()
@@ -768,12 +691,11 @@ pub(crate) async fn apply_snapshot(
         ));
     } else {
         let merge_base = format!("--merge-base={base}");
-        git_lines(
+        git_line(
             tree,
             &["merge-tree", "--write-tree", &merge_base, &head, snapshot],
         )
         .await
-        .and_then(|lines| lines.into_iter().next())
         .ok_or_else(|| format!("the snapshot {snapshot} conflicts with {head}"))?
     };
     crate::checkpoint::restore(tree, scratch, &target).await
@@ -819,7 +741,7 @@ pub async fn expire(state: &SharedState) {
         }
         let checkout = &worktree.main_checkout;
         let name = archive_ref(&owner);
-        let Some(written) = git_lines(
+        let Some(written) = git_line(
             checkout,
             &[
                 "log",
@@ -830,7 +752,6 @@ pub async fn expire(state: &SharedState) {
             ],
         )
         .await
-        .and_then(|lines| lines.into_iter().next())
         .and_then(|seconds| seconds.parse::<u64>().ok()) else {
             continue;
         };

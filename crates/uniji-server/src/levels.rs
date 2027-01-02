@@ -1,8 +1,9 @@
 //! How a thinking level is named, whichever backend declares it.
 
+use crate::model_name::capitalised;
 use uniji_protocol::session_options::{
     SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
-    SessionConfigSelectOptions,
+    choices_mut,
 };
 
 const NAMES: &[(&str, &str)] = &[
@@ -23,14 +24,6 @@ pub fn level_name(id: &str) -> Option<&'static str> {
         .find_map(|(known, name)| (*known == id).then_some(*name))
 }
 
-fn capitalised(id: &str) -> String {
-    let mut letters = id.chars();
-    letters
-        .next()
-        .map(|first| first.to_uppercase().chain(letters).collect())
-        .unwrap_or_default()
-}
-
 fn name_choice(choice: &mut SessionConfigSelectOption) {
     if choice.name == capitalised(&choice.value.0)
         && let Some(name) = level_name(&choice.value.0)
@@ -49,22 +42,18 @@ pub fn name_levels(options: &mut [SessionConfigOption]) {
         let SessionConfigKind::Select(select) = &mut option.kind else {
             continue;
         };
-        match &mut select.options {
-            SessionConfigSelectOptions::Ungrouped(choices) => {
-                choices.iter_mut().for_each(name_choice);
-            }
-            SessionConfigSelectOptions::Grouped(groups) => groups
-                .iter_mut()
-                .flat_map(|group| group.options.iter_mut())
-                .for_each(name_choice),
-            _ => {}
-        }
+        choices_mut(&mut select.options)
+            .into_iter()
+            .for_each(name_choice);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uniji_protocol::session_options::{
+        SessionConfigSelectGroup, SessionConfigSelectOptions, choices,
+    };
 
     fn level(id: &str, name: &str) -> SessionConfigSelectOption {
         SessionConfigSelectOption::new(id, name)
@@ -119,6 +108,24 @@ mod tests {
             named(choices, SessionConfigOptionCategory::ThoughtLevel),
             ["Deepest", "Ultracode", "Turbo", "high"]
         );
+    }
+
+    #[test]
+    fn a_grouped_level_is_named_too() {
+        let groups = vec![SessionConfigSelectGroup::new(
+            "older",
+            "Older",
+            vec![level("xhigh", "Xhigh")],
+        )];
+        let mut options = vec![
+            SessionConfigOption::select("effort", "Effort", "xhigh", groups)
+                .category(SessionConfigOptionCategory::ThoughtLevel),
+        ];
+        name_levels(&mut options);
+        let SessionConfigKind::Select(select) = &options[0].kind else {
+            panic!("a select")
+        };
+        assert_eq!(choices(&select.options)[0].name, "Extra high");
     }
 
     #[test]

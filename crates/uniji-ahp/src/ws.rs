@@ -1,6 +1,7 @@
 //! The host's WebSocket, as the SDK's transport.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use ahp::{Transport, TransportError, TransportMessage};
 use futures::{SinkExt, StreamExt};
@@ -9,7 +10,8 @@ use tokio::net::{TcpStream, UnixStream};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, client_async_with_config, connect_async_with_config,
+    Connector, MaybeTlsStream, WebSocketStream, client_async_with_config,
+    connect_async_tls_with_config,
 };
 use uniji_server::upload::MAX_UPLOAD;
 
@@ -19,7 +21,9 @@ pub(crate) struct WebSocket<S = MaybeTlsStream<TcpStream>>(WebSocketStream<S>);
 
 impl WebSocket {
     pub(crate) async fn dial(url: &str) -> Result<Self, Error> {
-        match connect_async_with_config(url, Some(config()), false).await {
+        let tls = uniji_server::tls::client_config().map_err(Error::Unreachable)?;
+        let tls = Connector::Rustls(Arc::new(tls));
+        match connect_async_tls_with_config(url, Some(config()), false, Some(tls)).await {
             Ok((stream, _)) => Ok(Self(stream)),
             Err(error) => Err(not_upgraded(error)),
         }
@@ -101,6 +105,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Transport for WebSocket
 #[cfg(test)]
 mod tests {
     use uniji_server::upload::MAX_UPLOAD;
+
+    #[tokio::test]
+    async fn a_wss_dial_opens_tls_and_fails_with_an_error_when_the_host_hangs_up() {
+        const TLS_HANDSHAKE_RECORD: u8 = 0x16;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a free port");
+        let url = format!("wss://{}", listener.local_addr().expect("bound"));
+        let opened = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("the client connects");
+            tokio::io::AsyncReadExt::read_u8(&mut stream).await
+        });
+
+        let dialled = super::WebSocket::dial(&url).await;
+
+        assert!(matches!(dialled, Err(super::Error::Unreachable(_))));
+        let first = opened.await.expect("the host ran").expect("a byte");
+        assert_eq!(first, TLS_HANDSHAKE_RECORD);
+    }
 
     #[test]
     fn a_frame_holds_an_upload_at_its_advertised_size_once_encoded() {

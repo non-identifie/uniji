@@ -5,6 +5,7 @@ use std::path::Path;
 
 use uniji_cli::tui;
 use uniji_client::backends::{LeftOut, Why};
+use uniji_client::merge::LinkState;
 use uniji_config::{BackendKind, Credential, CredentialStore, UserConfig};
 
 const DECLARED: &str = "\
@@ -179,17 +180,9 @@ fn a_named_server_ssh_could_not_take_is_refused() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_declared_translator_backend_fails_at_connect_naming_the_translator() {
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
-    use uniji_daemon::proxy::TraceLog;
-    use uniji_daemon::testing::stub_runner;
-
-    let spawns = Arc::new(AtomicUsize::new(0));
-    let daemon =
-        crate::common::start_daemon(stub_runner("stub-session", None, TraceLog::new(), spawns))
-            .await;
+    let daemon = crate::common::start_daemon(crate::common::stub("stub-session", None)).await;
     let declared = config("[servers.desk]\nkind = \"translated\"\naddress = \"desk.example\"\n");
     let credentials = daemon.instance.credentials();
     let secret = Credential {
@@ -219,6 +212,11 @@ async fn a_declared_translator_backend_fails_at_connect_naming_the_translator() 
         panic!("one link is down: {:?}", client.shell().reading().down);
     };
     assert_eq!(down.backend, "desk".into());
-    let reason = down.reason.as_deref().unwrap_or_default();
+    let reason = match &down.link {
+        LinkState::Down { reason } | LinkState::Reconnecting { reason } => {
+            reason.as_deref().unwrap_or_default()
+        }
+        _ => "",
+    };
     assert!(reason.contains("uniji-translator"), "{reason}");
 }

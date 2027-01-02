@@ -6,18 +6,20 @@ use serde_json::Value;
 use uniji_protocol::RpcError;
 use uniji_protocol::event::Event;
 use uniji_protocol::session::{
-    DeleteSessionRequest, DeleteSessionResponse, SessionDeletedNotification,
+    DeleteSessionRequest, DeleteSessionResponse, SessionDeletedNotification, SessionId,
 };
 
-use super::close::{Release, an_open_session_runs_in, release, send_if_running};
+use super::close::{Release, release, send_if_running};
 use super::dispatch::encode_result;
 use crate::state::{DaemonCommand, SharedState, TurnControl};
+use crate::worktree_removal::an_open_session_runs_in;
 
 pub(crate) async fn delete(
     params: DeleteSessionRequest,
     state: &Arc<SharedState>,
 ) -> Result<Value, RpcError> {
     let session_id = params.session_id.to_string();
+    delete_side_chats(&session_id, state).await?;
     let binding = state
         .sessions
         .lock()
@@ -73,7 +75,7 @@ pub(crate) async fn delete(
     state.extensions.deleted(&session_id).await;
     if let Some(worktree) = &entry.worktree {
         crate::checkpoint::forget(&worktree.main_checkout, &session_id).await;
-        let in_use = an_open_session_runs_in(&*state.sessions.lock().await, worktree);
+        let in_use = an_open_session_runs_in(&*state.sessions.lock().await, &worktree.path);
         if !in_use {
             crate::worktree::unlock(worktree, &session_id).await;
         }
@@ -91,6 +93,22 @@ pub(crate) async fn delete(
     }
     tracing::info!(session_id = %params.session_id, "deleted the session at a client's request");
     encode_result(&DeleteSessionResponse::new())
+}
+
+/// Before the parent, so that a side chat that cannot be deleted refuses the whole delete, and
+/// the parent finds nothing running in its worktree.
+async fn delete_side_chats(parent: &str, state: &Arc<SharedState>) -> Result<(), RpcError> {
+    // Read again for each, since a person can detach one while another is deleted.
+    while let Some(side_chat) = a_side_chat_of(parent, state).await {
+        Box::pin(delete(DeleteSessionRequest::new(side_chat), state)).await?;
+    }
+    Ok(())
+}
+
+async fn a_side_chat_of(parent: &str, state: &SharedState) -> Option<SessionId> {
+    let sessions = state.sessions.lock().await;
+    let mut tied = crate::side_chat_tie::tied_to(&sessions, parent);
+    tied.next().map(|(id, _)| id.clone())
 }
 
 fn ask_agent_to_delete(

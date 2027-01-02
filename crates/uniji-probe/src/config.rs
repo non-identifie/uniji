@@ -797,6 +797,12 @@ mod tests {
         let methods = state.lock().unwrap().methods.clone();
         (report, methods)
     }
+    fn has_reading(report: &Report, case: &str, ok: bool) -> bool {
+        report
+            .readings
+            .iter()
+            .any(|reading| reading.case == case && reading.ok == ok)
+    }
     #[tokio::test(start_paused = true)]
     async fn scenario_checks_changes_and_reopen_without_sending_prompts() {
         let (report, methods) = exercise(Fault::Healthy).await;
@@ -819,30 +825,15 @@ mod tests {
     async fn a_missing_update_fails_and_still_deletes_the_owned_session() {
         let (report, methods) = exercise(Fault::MissingUpdate).await;
         assert!(!report.passed());
-        assert!(
-            report
-                .readings
-                .iter()
-                .any(|reading| reading.case == "updates" && !reading.ok)
-        );
+        assert!(has_reading(&report, "updates", false));
         assert_eq!(methods.last().map(String::as_str), Some("session/delete"));
     }
     #[tokio::test(start_paused = true)]
     async fn malformed_open_and_refused_cleanup_are_both_reported() {
         let (report, methods) = exercise(Fault::InvalidOpenAndCleanup).await;
         assert!(!report.passed());
-        assert!(
-            report
-                .readings
-                .iter()
-                .any(|reading| reading.case == "open" && !reading.ok)
-        );
-        assert!(
-            report
-                .readings
-                .iter()
-                .any(|reading| reading.case == "cleanup" && !reading.ok)
-        );
+        assert!(has_reading(&report, "open", false));
+        assert!(has_reading(&report, "cleanup", false));
         assert!(
             !methods
                 .iter()
@@ -853,24 +844,14 @@ mod tests {
     async fn an_ignored_starting_model_is_detected() {
         let (report, methods) = exercise(Fault::IgnoredStarting).await;
         assert!(!report.passed());
-        assert!(
-            report
-                .readings
-                .iter()
-                .any(|reading| reading.case == "starting" && !reading.ok)
-        );
+        assert!(has_reading(&report, "starting", false));
         assert_eq!(methods.last().map(String::as_str), Some("session/delete"));
     }
     #[tokio::test(start_paused = true)]
     async fn an_effort_change_that_resets_the_model_fails() {
         let (report, _) = exercise(Fault::EffortResetsModel).await;
         assert!(!report.passed());
-        assert!(
-            report
-                .readings
-                .iter()
-                .any(|reading| reading.case == "effort" && !reading.ok)
-        );
+        assert!(has_reading(&report, "effort", false));
     }
     #[test]
     fn a_provider_prefix_kept_to_avoid_a_bare_label_collision_is_valid() {
@@ -884,12 +865,7 @@ mod tests {
         let (report, methods) = exercise(Fault::CancelAfterCreate).await;
         assert!(!report.passed());
         assert_eq!(methods.last().map(String::as_str), Some("session/delete"));
-        assert!(
-            report
-                .readings
-                .iter()
-                .any(|reading| reading.case == "cleanup" && reading.ok)
-        );
+        assert!(has_reading(&report, "cleanup", true));
         assert!(
             !methods
                 .iter()

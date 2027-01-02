@@ -4,7 +4,8 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use uniji_protocol::envelope::RpcError;
 use uniji_protocol::prompt::{PromptRequest, PromptResponse};
-use uniji_server::backend::{Reply, Withdrawal};
+use uniji_server::backend::{Reply, Withdrawal, encoded};
+use uniji_server::sync::locked;
 
 use super::{Asked, Awaiting, Hub, error_code, refusal, sender};
 use crate::upstream::Failure;
@@ -79,15 +80,13 @@ impl Hub {
                 "hydra took the steer and never recorded it here",
             ))
         })?;
-        serde_json::to_value(PromptResponse::new(message_id))
-            .map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&PromptResponse::new(message_id))
     }
 
     /// An amending steer is named by `prompt_queue/added` ahead of the steering reply, so one
     /// not found here has already started and cannot be withdrawn.
     fn withdraw_steer(&self, session_id: &str, steering: u64) {
-        let named = self
-            .lock_prompts()
+        let named = locked(&self.prompts)
             .named
             .iter()
             .find_map(|(message_id, asked)| {
@@ -102,7 +101,7 @@ impl Hub {
     /// steering reply (`Session.steer`); it is recorded when it starts, as a prompt is.
     pub(super) fn steer_born(&self, session_id: &str, params: &Value) -> Asked {
         let sent = params.get("prompt").cloned().unwrap_or(Value::Null);
-        let mut awaiting = self.lock_awaiting();
+        let mut awaiting = locked(&self.awaiting);
         let matched = awaiting
             .iter_mut()
             .find_map(|(request, awaiting)| match awaiting {

@@ -528,34 +528,18 @@ fn row_summary(row: &Value) -> Option<SessionInfo> {
                 .or(last_activity_at)
                 .unwrap_or_default(),
             state: Some(status(row)),
-            last_error: None,
-            headline: None,
             capabilities: uniji_protocol::session::SessionInfoCapabilities::bound(true),
             prompt_capabilities: Box::new(
                 uniji_protocol::prompt::PromptCapabilities::new()
                     .image(uniji_protocol::prompt::PromptImageCapabilities::new()),
             ),
-            archived_at: None,
-            usage: None,
-            account: None,
-            settings: None,
             checkout: row
                 .get("workspace")
                 .map(|workspace| Box::new(checkout(workspace))),
-            last_prompt_at: None,
-            turn_started_at: None,
             agent_session_id: text("upstreamSessionId").map(ToString::to_string),
-            background: None,
-            background_paused: None,
             unread_since: unread_since(row),
-            mark: uniji_protocol::session::SessionMark::Unmarked,
             needs_user: needs_user(None, flag(row, "awaitingInput") && !flag(row, "busy")),
-            attention: None,
-            pending_archive: None,
-            unattended: false,
-            parent: None,
-            origin: None,
-            subagent: false,
+            ..SessionInfoMeta::default()
         },
         extensions: serde_json::Map::new(),
     });
@@ -580,14 +564,11 @@ fn checkout(workspace: &Value) -> Checkout {
         is_git: workspace.get("provider").and_then(Value::as_str) == Some("git"),
         repo: repo(workspace),
         branch: vcs("branch"),
-        dirty: None,
         worktree: Some(WorktreeKind::Managed),
         // hydra's `repoRoot` is `--show-toplevel` of the source, which is a
         // linked worktree's own root when the source is one (`git-provider.ts`).
         main_checkout: None,
-        base: None,
-        upstream: None,
-        kept: None,
+        ..Checkout::default()
     }
 }
 

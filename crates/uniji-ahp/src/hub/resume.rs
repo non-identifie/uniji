@@ -10,8 +10,7 @@ use ahp_types::ROOT_RESOURCE_URI;
 use ahp_types::commands::ReconnectResult;
 use ahp_types::state::{SessionState, SnapshotState};
 use tokio::time::Instant;
-use uniji_protocol::entry::TranscriptReplacedNotification;
-use uniji_protocol::event::Event;
+use uniji_server::transcript::transcript_replaced;
 
 use super::{Hub, decoded_session, locked};
 use crate::connect;
@@ -93,6 +92,8 @@ impl Hub {
         self.forget_sign_ins();
         let last = self.last_seq.load(Ordering::Acquire);
         let (sessions, chats) = self.open.channels();
+        // Catching up leaves the terminals whose calls ended meanwhile.
+        let terminals = self.followed_terminals();
         let subscriptions = std::iter::once(ROOT_RESOURCE_URI.to_string())
             .chain(sessions.iter().cloned())
             .chain(chats.iter().cloned())
@@ -183,7 +184,7 @@ impl Hub {
         }
         self.sign_in(None).await;
         self.lose_waiting();
-        self.refollow_terminals().await;
+        self.refollow_terminals(terminals).await;
         self.relist().await;
         Caught::Up
     }
@@ -219,11 +220,13 @@ impl Hub {
         }
     }
 
-    /// An open session's config and context reading, from the host's state of it now.
+    /// An open session's config, context reading and chats, from the host's state of it now.
     async fn refreshed(&self, session_id: &str, state: SessionState) {
         let Some(live) = self.open.session(session_id) else {
             return;
         };
+        self.recatalogued(session_id, &live.chat, &state.chats)
+            .await;
         let beside = self.chats_sharing_config(session_id);
         for live in std::iter::once(live).chain(beside) {
             live.held().config.clone_from(&state.config);
@@ -238,12 +241,9 @@ impl Hub {
         self.unfollow_session(held).await;
         held.leave();
         self.drop_worker(&held.session_id);
-        let _ = self.events.send((
-            Event::TranscriptReplaced(TranscriptReplacedNotification {
-                session_id: held.session_id.clone(),
-            }),
-            None,
-        ));
+        let _ = self
+            .events
+            .send((transcript_replaced(&held.session_id), None));
     }
 
     /// The list read again: `reconnect` replays actions, not the root's added and removed rows.
@@ -273,6 +273,10 @@ impl Hub {
             let session = self.row(&summary);
             listed.put_read(order, &resource, summary);
             listed.send_changed(session);
+        }
+        drop(listed);
+        for live in self.open.sessions() {
+            self.announce_side_chats(&live.session_id);
         }
     }
 }

@@ -12,7 +12,7 @@ use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use uniji_protocol::entry::EntryBody;
 use uniji_protocol::initialize::InitializeRequest;
-use uniji_protocol::session::{SessionId, SessionInfo, SetupOffer};
+use uniji_protocol::session::{Reference, SessionId, SessionInfo, SetupOffer};
 use uniji_protocol::{Envelope, RpcError, event::Event, prompt::PromptRequest};
 use uniji_server::sender::Sender;
 
@@ -23,6 +23,7 @@ use crate::ipc::Insertion;
 use crate::lifecycle::Lifecycle;
 use crate::mcp_http::{HttpMount, Mount};
 use crate::peer_requests::PeerRequests;
+use crate::recording::Recording;
 use crate::session_token::SessionTokens;
 use crate::state::SharedState;
 use uniji_protocol::daemon::Profile;
@@ -143,6 +144,12 @@ pub trait DaemonExtension: Send + Sync + 'static {
     /// [`Host::republish`] sends the row again once a value moves.
     fn row_keys(&self, _session_id: &SessionId) -> Vec<(&'static str, Value)> {
         Vec::new()
+    }
+
+    /// What it adds to `_sh.uniji/session/references`, each of a kind of its own. No lock is held.
+    /// One whose `uri` is a web address stands for that address wherever a message names it.
+    fn references<'a>(&'a self, _session_id: &'a SessionId) -> BoxFuture<'a, Vec<Reference>> {
+        Box::pin(std::future::ready(Vec::new()))
     }
 
     /// `cut` is the first entry id the fork dropped.
@@ -396,6 +403,14 @@ impl Extensions {
         self.declared.get().is_some_and(DeclaredSetup::auto_title)
     }
 
+    /// The agent `explain.agent` names and the model `explain.model` does.
+    pub(crate) fn explainer(&self) -> (Option<&str>, Option<&str>) {
+        self.declared.get().map_or((None, None), |declared| {
+            let explain = declared.explain();
+            (explain.agent.as_deref(), explain.model.as_deref())
+        })
+    }
+
     /// Every declared server, those an agent cannot take included.
     pub(crate) fn declared_servers(&self) -> &[McpServer] {
         self.declared.get().map_or(&[], DeclaredSetup::servers)
@@ -491,6 +506,15 @@ impl Extensions {
 
     fn all(&self) -> &[Arc<dyn DaemonExtension>] {
         self.linked.0.get().map_or(&[], Vec::as_slice)
+    }
+
+    /// What every linked extension adds to a session's references.
+    pub(crate) async fn references(&self, session_id: &SessionId) -> Vec<Reference> {
+        let mut added = Vec::new();
+        for extension in self.all() {
+            added.extend(extension.references(session_id).await);
+        }
+        added
     }
 
     /// The linked extensions as the hooks' runner asks them, those linked later included.
@@ -825,8 +849,8 @@ impl Host {
         .map(|_shown| ())
     }
 
-    /// Queues behind a running turn rather than steering it. The recorded message carries
-    /// `extension_meta`'s keys beside `sh.uniji/message`; a client's prompt can set none of them.
+    /// Queues behind a running turn rather than steering it. `recording` says what the
+    /// message records, its marks included; a client's prompt can set none of them.
     ///
     /// # Errors
     ///
@@ -836,12 +860,12 @@ impl Host {
         &self,
         params: PromptRequest,
         sender: Sender,
-        extension_meta: serde_json::Map<String, serde_json::Value>,
+        recording: Recording,
     ) -> Result<Insertion, RpcError> {
         Box::pin(crate::ipc::accept_prompt(
             params,
             Some(sender),
-            extension_meta,
+            recording,
             &self.state,
         ))
         .await
@@ -857,7 +881,7 @@ impl Host {
         &self,
         params: PromptRequest,
         sender: Sender,
-        extension_meta: serde_json::Map<String, serde_json::Value>,
+        recording: Recording,
     ) -> Result<Option<Insertion>, RpcError> {
         let session_id = params.session_id.0.to_string();
         while self.state.drains.holds(&session_id) {
@@ -874,7 +898,7 @@ impl Host {
             params,
             &session_id,
             Some(sender),
-            extension_meta,
+            recording,
             crate::ipc::Revive::No,
             crate::ipc::Origin::Caller,
             &self.state,
@@ -895,6 +919,7 @@ impl Host {
 pub mod stub {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
+    use uniji_server::sync::locked;
 
     use agent_client_protocol::v1::schema::{McpServer, McpServerStdio};
     use futures::future::BoxFuture;
@@ -958,30 +983,20 @@ pub mod stub {
         }
 
         fn record(&self, call: String) {
-            self.calls
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(call);
+            locked(&self.calls).push(call);
         }
 
         /// Every hook the daemon has called, in order, as one line each.
         #[must_use]
         pub fn calls(&self) -> Vec<String> {
-            self.calls
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
+            locked(&self.calls).clone()
         }
 
         /// The session a server of the stub's was bound to, by the token the
         /// server carries.
         #[must_use]
         pub fn session_of(&self, token: &str) -> Option<SessionId> {
-            self.bound
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(token)
-                .cloned()
+            locked(&self.bound).get(token).cloned()
         }
     }
 
@@ -1047,10 +1062,7 @@ pub mod stub {
 
         fn session_servers(&self, reach: &Reach<'_>) -> Vec<SessionServer> {
             let token = {
-                let mut minted = self
-                    .minted
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut minted = locked(&self.minted);
                 *minted += 1;
                 format!("t{minted}")
             };
@@ -1060,10 +1072,7 @@ pub mod stub {
             vec![SessionServer {
                 server: McpServer::Stdio(server),
                 bind: Box::new(move |session_id: &SessionId| {
-                    bound
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(token, session_id.clone());
+                    locked(&bound).insert(token, session_id.clone());
                 }),
                 release: Box::new(|| {}),
             }]

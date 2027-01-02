@@ -226,6 +226,29 @@ withdraws its requests, then patches the entry.
   elicitation as `cancel`
   ([Uniji's sweep](./cancellation.md#pending-permissions-and-elicitations-leave-with-the-turn)).
 
+### A question the turn does not wait for
+
+An agent can ask a question and go on without the answer, which it takes later,
+in the running turn or as a turn of its own. When the agent says so of a form, a
+server holds it so:
+
+- It is background work's from the moment it is raised, even while a turn runs:
+  it does not make the session `requires_action`, and no turn's end, no
+  `session/cancel` and no later turn resolves it
+  ([cancellation.md](./cancellation.md#pending-permissions-and-elicitations-leave-with-the-turn)).
+- **A message a person types answers it.** When the server accepts one, as a
+  prompt, a queued prompt or a [steer](./steering.md), it MUST resolve the
+  session's forms so marked as `cancel`, and MUST hand the agent that `cancel`
+  before the message. A form left open could start a second turn on a question
+  the message already settled. A queued message does so when it is accepted, not
+  when it runs.
+- A message another session sent, and a prompt the server sends itself, resolve
+  nothing. Neither does a message the server refuses.
+- A sub-agent's form is its own: a message typed to the session it is raised on
+  leaves it pending, marked or not.
+- A form the agent's connection brings back after a server restart carries the
+  mark again, and is held the same way.
+
 ## `_sh.uniji/elicitation/requested`
 
 ```json
@@ -515,12 +538,14 @@ Nothing on the wire says which connection answered an elicitation:
 - **Resolved without an answer**, it is `cancel`: its foreground turn was
   [cancelled](./cancellation.md) or ended (background work's stay
   [pending](./cancellation.md#pending-permissions-and-elicitations-leave-with-the-turn)), its session was closed, its agent's
-  connection ended, or the agent withdrew the request.
+  connection ended, the agent withdrew the request, or a person typed a message
+  instead of answering [a question no turn waits for](#a-question-the-turn-does-not-wait-for).
 
 However it resolved:
 
 - `response` MUST leave out the answer to a property whose `_meta` the agent
-  marked secret: only the agent receives it. So does the
+  marked secret, and the [typed answer](#pairing-a-typed-answer-with-options) of
+  a choice it marked so: only the agent receives them. So does the
   [entry](#the-elicitation-entry), and the `data.response` a late answer is
   refused with.
 - The server MUST publish `_sh.uniji/elicitation/resolved` exactly once per

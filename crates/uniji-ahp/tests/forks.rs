@@ -97,7 +97,8 @@ async fn nested_chats(reversed: bool) {
     let rows = rows(&hub).await;
     assert_eq!(parent(&rows, SIDE), SESSION, "{rows:#?}");
     assert_eq!(parent(&rows, BRANCH), SIDE, "{rows:#?}");
-    assert_eq!(origin(&rows, SIDE), forked_from(SESSION), "{rows:#?}");
+    assert_eq!(origin(&rows, SIDE)["kind"], "side_chat", "{rows:#?}");
+    assert_eq!(origin(&rows, SIDE)["sessionId"], SESSION, "{rows:#?}");
     assert_eq!(origin(&rows, BRANCH), forked_from(SIDE), "{rows:#?}");
     assert_eq!(row(&rows, SIDE)["title"], "Aside");
     assert_ne!(
@@ -407,10 +408,10 @@ async fn the_grant_names_each_history_the_agent_advertises() {
 
     assert_eq!(
         grant,
-        Some(ForkCapability::carrying(vec![
-            ForkHistory::Verbatim,
-            ForkHistory::Context
-        ]))
+        Some(ForkCapability {
+            side_chat: true,
+            ..ForkCapability::carrying(vec![ForkHistory::Verbatim, ForkHistory::Context])
+        })
     );
     let rows = rows(&hub).await;
     assert!(

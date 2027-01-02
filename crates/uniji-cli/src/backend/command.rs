@@ -1,8 +1,14 @@
 //! `uniji server` as the command line gives it, handed to what this module does.
 
-use anyhow::Result;
+use std::io::{BufRead, IsTerminal as _};
 
+use anyhow::{Result, bail};
+
+use crate::exit::{ExitKind, Failure};
 use crate::server_kind::ServerKind;
+
+/// The source that reads the link from stdin, as `uniji run -` reads its prompt.
+const STDIN: &str = "-";
 
 #[derive(clap::Args)]
 pub(crate) struct BackendArgs {
@@ -21,7 +27,9 @@ pub(crate) enum BackendAction {
     /// machine's VS Code, which takes no `--address`: it is looked up.
     Add {
         /// A `uniji://server/add` link, an `ssh://` address, or the id of a
-        /// server already declared.
+        /// server already declared. `-` reads the link from the first line of
+        /// stdin: use it for a link that carries a token, which the process
+        /// list and shell history would show as an argument.
         #[arg(value_name = "LINK|ID", required_unless_present = "kind")]
         source: Option<String>,
         /// What answers at `--address`, for a server no link describes.
@@ -97,7 +105,24 @@ pub(crate) fn run(
             relay,
             no_relay,
         } => {
+            let link_on_stdin = source.as_deref() == Some(STDIN);
+            if link_on_stdin && password_stdin {
+                return Err(Failure::error(
+                    ExitKind::Usage,
+                    "`-` and --password-stdin both read stdin: pass one of them",
+                ));
+            }
+            let source = if link_on_stdin {
+                Some(link_line(&mut std::io::stdin().lock())?)
+            } else {
+                source
+            };
             let ask = |what: &str| {
+                if link_on_stdin && !std::io::stdin().is_terminal() {
+                    bail!(
+                        "no terminal to ask for the {what} on: pass the link as an argument with --password-stdin"
+                    );
+                }
                 if password_stdin {
                     crate::secret_prompt::read_line(&mut std::io::stdin().lock())
                 } else {
@@ -127,7 +152,7 @@ pub(crate) fn run(
             let home = crate::discover::home();
             let found = crate::discover::discover(
                 kinds,
-                &crate::discover::Lsof,
+                &crate::discover::lsof,
                 &config.backends,
                 home.as_deref(),
                 crate::discover::LOOK,
@@ -163,6 +188,19 @@ pub(crate) fn run(
     }
 }
 
+/// The `uniji://` link on the first line. Nothing else is taken, and no error repeats the line,
+/// which may be a credential.
+fn link_line(input: &mut impl BufRead) -> Result<String> {
+    let line = crate::secret_prompt::read_line(input)?;
+    if line.trim().is_empty() {
+        bail!("stdin is empty: give a uniji://server/add link on its first line");
+    }
+    if super::link::read(&line).is_none() {
+        bail!("the first line of stdin is no uniji://server/add link");
+    }
+    Ok(line)
+}
+
 /// Adds one server as `uniji server add` does, asking for its secret with `ask`.
 fn add(
     request: super::AddRequest,
@@ -185,7 +223,7 @@ fn add(
             },
             ask,
             device_name: &crate::secret_prompt::device_name(),
-            ssh: &super::OpenSsh,
+            ssh: &super::ssh_version,
             kinds,
             relays_by_default: instance.relays_by_default(),
         },

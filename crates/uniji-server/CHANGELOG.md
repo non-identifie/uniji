@@ -2,10 +2,44 @@
 
 ## Unreleased
 
+- `offered` finds the agent a request names among those a server offers, and refuses another name as
+  `unknownAgent`.
+- `linkifiers::Linkifiers` marks the references to other systems in a message's text by an ordered
+  set of rules, each a `Linkifier` read from data. `Linkifiers::built_in` knows GitHub's addresses.
+  `Linkifiers::followed_by` adds a host's own rules after them.
+- `external_links::marked` writes what the built-in rules find on a prompt as it is recorded, and
+  `external_links::mark_open_turn` on a turn's replies before its end is recorded.
+  `external_links::open_turn_marks` gives the latter to a host with a transcript of its own.
+- `http::RequestHead::header` is public, and the `testing` feature's `testing::read_body` reads
+  the body behind a request head, `testing::percent_decoded` a query value.
+- `transcript::Sink::now` is a sink for a change recorded now that no upstream frame carried,
+  `transcript::transcript_replaced` builds the event that says to read a transcript again, and
+  `Transcript::offer` holds the agent's declared options, publishing them when they differ.
+- `backend::encoded` encodes a verb's answer as the wire carries it.
+- `fetch::text` answers a text file with the links a `FileLookup` resolves in its Markdown.
+- `percent::encode` percent-encodes one path segment or query value of a URL.
+- `directory::sort` puts a listing's directories first, then its files, each by code point.
+- `transport::landed` wraps a stream to count what is read from it, and `transport::Landed` is
+  gone (**breaking**).
+- `transcript::Sink::at`, `elicitation::asked` and `elicitation::decided` are public, for a host
+  that records an ask's entry itself.
+- `sync::locked` takes a mutex's guard even after a holder panicked.
+- `serve::initialize` takes no `accounts`, and `accounts::subscriptions` is gone: `handshake`
+  declares both from the backend (**breaking**).
+- `serve::serve` is gone: a server binds its listener with `serve::bind` and serves it with
+  `serve::serve_on` (**breaking**).
+- `Delivery::topics` and `Delivery::is_acp` are gone (**breaking**).
+- `Backend::explain` serves `_sh.uniji/session/explain`, and by default answers it is not served.
+  `features` reads `turn.explain`. `fold::explanation`, `fold::explained` and `fold::unexplained`
+  read and write it on a call, and `fold::description` reads what the agent said of a command.
+- `model_ladder::cheapest` is the newest model of the cheapest ranked family a select offers.
+- `shell::commands` splits a shell line into the commands it runs, each with its words, what it
+  reads as input and the subshells it is in.
 - `pipe::OpenError::Away` is a backend that is looked up and is not there now (**breaking**: a match
   on `OpenError` names the variant).
 - `pipe::serve_until` closes a pipe once a future resolves, without telling the client it stops.
-- `elicitation::is_secret` says whether codex marked a form's field as holding a secret.
+- `elicitation::is_secret` says whether the answer to a form's field is a secret: codex marked the
+  field so, or the choice it is the typed answer of.
 - `option_changes` settles the options a person or an agent names, a choice by its value or its
   name, against what a session offers, and says what is offered when it is not.
 - `list_feed::ListFeed` holds a session list and its count, and sends each change before the next is
@@ -60,8 +94,7 @@
   `uniji/` ones (**breaking**).
 - `scripted::ScriptedSessions` is gone: the mark is the Uniji daemon's own, and a translator holds
   none (**breaking**).
-- `accounts::not_resumable` is gone, and `accounts::subscriptions` declares `topics` alone: a
-  subscription replays nothing (**breaking**).
+- `accounts::not_resumable` is gone: a subscription replays nothing (**breaking**).
 - `_sh.uniji/unsubscribe` is gone from `granted` and the loop, with `AccountsFeed::leave` and
   `Delivery::unsubscribe` (**breaking**).
 - The connection loop over WebSocket and byte streams, and the `Backend` trait a
@@ -90,3 +123,4 @@
   `sender::named_on_steer` are gone (**breaking**).
 - A `session/prompt`'s `idempotencyKey`: `Backend::submissions` holds a server's keyed
   prompts, each of which reaches `Backend::prompt` once (**breaking**).
+- `pipe::Pipe::sender` is a sender of its own, for a client that sends and reads from different tasks.

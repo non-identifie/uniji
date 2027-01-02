@@ -13,7 +13,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use uniji_hermes::testing::FakeHermes;
 use uniji_hermes::{Hub, Login};
-use uniji_probe::{Reading, within, write_jsonl};
+use uniji_probe::staged::{required, settle};
+use uniji_probe::{Reading, within};
 use uniji_protocol::initialize::InitializeRequestExt;
 use uniji_protocol::session::SessionInfo;
 
@@ -70,11 +71,6 @@ const STORED_ONLY: &str = "stored-only";
 const CASES: [&str; 5] = ["initialize", "list", "create", "prompt", "reopen"];
 
 const DEADLINE: Duration = Duration::from_secs(10);
-
-fn required(var: &str) -> String {
-    std::env::var(var)
-        .unwrap_or_else(|_| panic!("{var} is unset; run through `just backend-check`"))
-}
 
 struct Wire {
     client: Client,
@@ -337,7 +333,7 @@ fn joined(in_process: &[Reading], relayed: &[Reading]) -> Vec<Reading> {
 #[tokio::test]
 #[ignore = "writes a report's readings; run through just backend-check"]
 async fn hermes_upgrade_probe() {
-    let results = PathBuf::from(required("UNIJI_PROBE_RESULTS"));
+    let results = required("UNIJI_PROBE_RESULTS");
     let (mut in_process, mut relayed) = (Vec::new(), Vec::new());
     let local = Tape {
         text: TAPE,
@@ -350,21 +346,7 @@ async fn hermes_upgrade_probe() {
     let _ = scenario(&mut in_process, &local).await;
     let _ = scenario(&mut relayed, &relay).await;
     let readings = joined(&in_process, &relayed);
-    write_jsonl(&results, &readings).expect("results written");
-
-    let failed: Vec<&str> = CASES
-        .iter()
-        .copied()
-        .filter(|case| {
-            !readings
-                .iter()
-                .any(|reading| reading.case == *case && reading.ok)
-        })
-        .collect();
-    assert!(
-        failed.is_empty(),
-        "failed or absent: {failed:?}\n{readings:#?}"
-    );
+    settle(&results, &readings, &CASES);
 }
 
 /// Ordinary sessions the live step opens, newest first, beside every bot chat.

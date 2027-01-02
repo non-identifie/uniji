@@ -107,7 +107,7 @@ fn inventory(reading: &Reading, colour: Scheme) -> Vec<Line<'static>> {
             let down = backends_down().find(|down| &down.backend == id);
             let (state, role) = match down {
                 None => ("live", Role::Added),
-                Some(down) if down.reconnecting => ("reconnecting", Role::Dim),
+                Some(down) if down.link.is_redialled() => ("reconnecting", Role::Dim),
                 Some(_) => ("link down", Role::Failure),
             };
             let mut spans = vec![

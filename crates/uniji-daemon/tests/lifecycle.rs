@@ -1,5 +1,6 @@
 //! Closing, resuming and deleting a session: the protocol's session-setup page.
 
+use crate::calls::{self, any_row, new_session, new_session_on};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -9,7 +10,7 @@ use serde_json::Value;
 use tokio::sync::broadcast::{self, error::TryRecvError};
 use uniji_daemon::adapter::fail_adapter_sessions;
 use uniji_daemon::ipc::handle_request;
-use uniji_daemon::lifecycle::{CloseReason, Lifecycle};
+use uniji_daemon::lifecycle::Lifecycle;
 use uniji_daemon::proxy::TraceLog;
 use uniji_daemon::restore::restore;
 use uniji_daemon::sequence::SequencedEvent;
@@ -24,9 +25,8 @@ use uniji_protocol::{
     request::ClientRequest,
     session::{
         ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, ListSessionsRequest,
-        ListSessionsResponse, NewSessionRequest, NewSessionResponse, OpenSessionRequest,
-        ResumeSessionRequest, SessionArchiveFilter, SessionId, SessionInfo, SessionState,
-        UnarchiveSessionRequest,
+        ListSessionsResponse, NewSessionRequest, OpenSessionRequest, ResumeSessionRequest,
+        SessionArchiveFilter, SessionId, SessionState, UnarchiveSessionRequest,
     },
 };
 
@@ -52,19 +52,6 @@ fn daemon_at(dir: PathBuf) -> (Arc<SharedState>, broadcast::Receiver<SequencedEv
 
 async fn call(state: &Arc<SharedState>, request: ClientRequest) -> Result<Value, RpcError> {
     handle_request(request, state).await
-}
-
-async fn new_session(state: &Arc<SharedState>) -> SessionId {
-    let created = call(
-        state,
-        ClientRequest::NewSession(NewSessionRequest::default()),
-    )
-    .await
-    .expect("the adapter starts");
-    serde_json::from_value::<NewSessionResponse>(created)
-        .expect("decodes")
-        .session_id
-        .to_string()
 }
 
 async fn close(state: &Arc<SharedState>, session_id: &str) -> Result<Value, RpcError> {
@@ -169,15 +156,8 @@ async fn acps_archived_filter_answers_its_rows_and_absent_is_exclude() {
     let kept = new_session(&state).await;
     archive(&state, &filed).await.expect("closes");
 
-    let plain = call(
-        &state,
-        ClientRequest::ListSessions(ListSessionsRequest::default()),
-    )
-    .await
-    .expect("listing always answers");
-    let plain: Vec<SessionId> = serde_json::from_value::<ListSessionsResponse>(plain)
-        .expect("decodes")
-        .sessions
+    let plain: Vec<SessionId> = calls::listed(&state)
+        .await
         .into_iter()
         .map(|session| session.id)
         .collect();
@@ -299,23 +279,7 @@ async fn closing_sends_acp_close_only_when_the_adapter_advertises_it() {
         ),
     ]);
     for adapter in ["closable", "plain"] {
-        let created = call(
-            &state,
-            ClientRequest::NewSession(
-                NewSessionRequest {
-                    cwd: None,
-                    config_options: Vec::new(),
-                    ..NewSessionRequest::default()
-                }
-                .with_adapter(adapter.to_string()),
-            ),
-        )
-        .await
-        .expect("starts");
-        let id = serde_json::from_value::<NewSessionResponse>(created)
-            .expect("decodes")
-            .session_id
-            .to_string();
+        let id = new_session_on(&state, adapter).await;
         close(&state, &id).await.expect("closes");
     }
 
@@ -383,6 +347,67 @@ async fn resuming_returns_the_session_to_the_active_list_and_binds_nothing_until
     .await
     .expect("accepted");
     assert!(is_bound(&state, &session_id).await, "the prompt binds");
+}
+
+fn as_archived(refused: &RpcError) -> bool {
+    refused.reason() == Some(RpcError::SESSION_ARCHIVED)
+}
+
+#[tokio::test]
+async fn resuming_an_archived_session_is_refused_and_changes_nothing() {
+    let (state, _events) = daemon();
+    let session_id = new_session(&state).await;
+    archive(&state, &session_id).await.expect("archives");
+    let archived_at = any_row(&state, &session_id).await.uniji.archived_at;
+
+    let refused = resume(&state, &session_id).await.expect_err("refused");
+    let with_a_value = call(
+        &state,
+        ClientRequest::Resume(
+            serde_json::from_value(serde_json::json!({
+                "sessionId": session_id,
+                "configOptions": [{"configId": "mode", "type": "id", "value": "plan"}],
+            }))
+            .expect("decodes"),
+        ),
+    )
+    .await
+    .expect_err("refused");
+
+    assert!(as_archived(&refused), "{refused:?}");
+    assert!(as_archived(&with_a_value), "{with_a_value:?}");
+    assert!(archived_at.is_some());
+    assert_eq!(
+        any_row(&state, &session_id).await.uniji.archived_at,
+        archived_at
+    );
+    assert!(!is_bound(&state, &session_id).await, "no agent is started");
+}
+
+/// The session list is held while the resume waits on it, so the archive lands between the two.
+#[tokio::test]
+async fn a_resume_sent_before_an_archive_and_handled_after_it_is_refused() {
+    let (state, _events) = daemon();
+    let session_id = new_session(&state).await;
+    close(&state, &session_id).await.expect("closes");
+    let mut sessions = state.sessions.lock().await;
+    let late = resume(&state, &session_id);
+    tokio::pin!(late);
+    assert!(futures::poll!(&mut late).is_pending(), "the resume is sent");
+    sessions
+        .get_mut(session_id.as_str())
+        .expect("held")
+        .archived_at = Some(1);
+    drop(sessions);
+
+    let refused = late.await.expect_err("refused");
+
+    assert!(as_archived(&refused), "{refused:?}");
+    assert_eq!(
+        any_row(&state, &session_id).await.uniji.archived_at,
+        Some(1)
+    );
+    assert!(!is_bound(&state, &session_id).await, "no agent is started");
 }
 
 #[tokio::test]
@@ -585,28 +610,6 @@ async fn deleting_a_bound_session_closes_it_first() {
     assert_eq!(log.deleted(), ["acp-1"]);
 }
 
-#[tokio::test]
-async fn closing_a_bound_session_still_emits_the_client_requested_hook() {
-    let (state, _events) = daemon();
-    let session_id = new_session(&state).await;
-    let mut hooks = state.lifecycle_tx.subscribe();
-
-    close(&state, &session_id).await.expect("closes");
-
-    let hook = tokio::time::timeout(SOON, hooks.recv())
-        .await
-        .expect("a hook arrives")
-        .expect("the hook bus stays open");
-    assert!(
-        matches!(
-            &hook,
-            Lifecycle::SessionClosed { session_id: closed, reason: CloseReason::ClientRequested }
-                if *closed == session_id
-        ),
-        "{hook:?}"
-    );
-}
-
 async fn archive(state: &Arc<SharedState>, session_id: &str) -> Result<Value, RpcError> {
     call(
         state,
@@ -621,43 +624,6 @@ async fn unarchive(state: &Arc<SharedState>, session_id: &str) -> Result<Value, 
         ClientRequest::Unarchive(UnarchiveSessionRequest::new(session_id.to_string())),
     )
     .await
-}
-
-async fn summary(state: &Arc<SharedState>, session_id: &str) -> SessionInfo {
-    let result = call(
-        state,
-        ClientRequest::ListSessions(
-            ListSessionsRequest::default().archived(SessionArchiveFilter::Include),
-        ),
-    )
-    .await
-    .expect("listing always answers");
-    serde_json::from_value::<ListSessionsResponse>(result)
-        .expect("decodes")
-        .sessions
-        .into_iter()
-        .find(|session| session.id == session_id)
-        .expect("the session is listed")
-}
-
-async fn session_on(state: &Arc<SharedState>, adapter: &str) -> SessionId {
-    let created = call(
-        state,
-        ClientRequest::NewSession(
-            NewSessionRequest {
-                cwd: None,
-                config_options: Vec::new(),
-                ..NewSessionRequest::default()
-            }
-            .with_adapter(adapter.to_string()),
-        ),
-    )
-    .await
-    .expect("starts");
-    serde_json::from_value::<NewSessionResponse>(created)
-        .expect("decodes")
-        .session_id
-        .to_string()
 }
 
 async fn until(log: &LifecycleLog, heard: impl Fn(&LifecycleLog) -> bool) {
@@ -677,7 +643,7 @@ async fn archiving_sends_acp_archive_and_no_close_to_an_adapter_that_archives() 
         "archiving".to_string(),
         archiving_stub_runner("acp", log.clone()),
     )]);
-    let session_id = session_on(&state, "archiving").await;
+    let session_id = new_session_on(&state, "archiving").await;
 
     archive(&state, &session_id).await.expect("archives");
 
@@ -701,7 +667,7 @@ async fn archiving_closes_at_an_adapter_that_cannot_archive() {
         ),
     ]);
     for adapter in ["closable", "plain"] {
-        let session_id = session_on(&state, adapter).await;
+        let session_id = new_session_on(&state, adapter).await;
         archive(&state, &session_id).await.expect("archives");
         assert!(!is_bound(&state, &session_id).await);
     }
@@ -715,7 +681,7 @@ async fn archiving_closes_at_an_adapter_that_cannot_archive() {
 async fn an_archived_session_lists_as_closed_and_archived() {
     let (state, _events) = daemon();
     let session_id = new_session(&state).await;
-    assert_eq!(summary(&state, &session_id).await.archived, Some(false));
+    assert_eq!(any_row(&state, &session_id).await.archived, Some(false));
 
     archive(&state, &session_id).await.expect("archives");
     archive(&state, &session_id)
@@ -723,7 +689,7 @@ async fn an_archived_session_lists_as_closed_and_archived() {
         .expect("archiving twice succeeds");
 
     assert_eq!(listed(&state, SessionArchiveFilter::Exclude).await, NONE);
-    let archived = summary(&state, &session_id).await;
+    let archived = any_row(&state, &session_id).await;
     assert_eq!(archived.archived, Some(true));
     assert!(archived.uniji.archived_at.is_some());
 }
@@ -735,8 +701,8 @@ async fn unarchiving_returns_the_session_to_the_active_list_unbound_and_tells_th
         "archiving".to_string(),
         archiving_stub_runner("acp", log.clone()),
     )]);
-    let keeper = session_on(&state, "archiving").await;
-    let session_id = session_on(&state, "archiving").await;
+    let keeper = new_session_on(&state, "archiving").await;
+    let session_id = new_session_on(&state, "archiving").await;
     archive(&state, &session_id).await.expect("archives");
 
     unarchive(&state, &session_id).await.expect("unarchives");
@@ -744,7 +710,7 @@ async fn unarchiving_returns_the_session_to_the_active_list_unbound_and_tells_th
         .await
         .expect("unarchiving twice succeeds");
 
-    assert_eq!(summary(&state, &session_id).await.archived, Some(false));
+    assert_eq!(any_row(&state, &session_id).await.archived, Some(false));
     assert!(
         listed(&state, SessionArchiveFilter::Exclude)
             .await

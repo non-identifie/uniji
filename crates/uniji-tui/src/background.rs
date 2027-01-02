@@ -18,6 +18,7 @@ use crate::calls::{self, Around};
 use crate::capabilities::Capabilities;
 use crate::draw::overlay;
 use crate::marks::Marks;
+use crate::palette::Outcome;
 use crate::rows::{Level, duration, step_clock};
 use crate::text::fit;
 use crate::theme::Role;
@@ -257,12 +258,6 @@ pub(crate) struct View {
     /// How many lines the view last had no room for, since drawing takes
     /// `&self` and the keys scroll by what it drew.
     hidden: Cell<usize>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Outcome {
-    Stay,
-    Close,
 }
 
 impl View {

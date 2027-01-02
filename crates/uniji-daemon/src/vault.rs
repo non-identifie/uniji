@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use uniji_server::sync::locked;
+
 use crate::browse::Roots;
 
 const OBSIDIAN_DIR: &str = ".obsidian";
@@ -91,21 +93,14 @@ impl Vaults {
     #[cfg(any(test, feature = "testing"))]
     /// Reads Obsidian's list from `path` in place of the platform's.
     pub fn read_registry_at(&self, path: PathBuf) {
-        *self
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path);
+        *locked(&self.registry) = Some(path);
     }
 
     /// The vaults Obsidian has opened on this host that lie inside a root, by the
     /// name an `obsidian://` link gives them: their folder's. Empty when Obsidian
     /// is not installed or its list cannot be read.
     pub(crate) async fn registered(&self, roots: &Roots) -> HashMap<String, PathBuf> {
-        let registry = self
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let registry = locked(&self.registry).clone();
         let roots = roots.clone();
         tokio::task::spawn_blocking(move || {
             registry
@@ -131,19 +126,12 @@ impl Vaults {
             .await
             .unwrap_or_default();
         let built = Arc::new(built);
-        self.held
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(vault.to_path_buf(), Arc::clone(&built));
+        locked(&self.held).insert(vault.to_path_buf(), Arc::clone(&built));
         built
     }
 
     fn get(&self, vault: &Path) -> Option<Arc<Index>> {
-        self.held
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(vault)
-            .cloned()
+        locked(&self.held).get(vault).cloned()
     }
 }
 

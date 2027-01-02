@@ -13,22 +13,17 @@ async fn an_adapter_that_cannot_start_is_unavailable_not_invalid_params() {
         "broken".to_string(),
         named_failing_runner("npx is not on PATH"),
     )]);
-    let mut promoted = None;
-    initialize(&mut promoted, &state).await;
+    let mut wire = Wire::open(&state).await;
 
-    let response = handle_line(
-        &request(
-            2,
+    let error = wire
+        .call(
             method::NEW_SESSION,
             json!({"_meta": {"sh.uniji/sessionNew": {"agent": "broken"}}}),
-        ),
-        &mut promoted,
-        &state,
-    )
-    .await
-    .expect("answered");
+        )
+        .await
+        .expect_err("refused");
 
-    assert_eq!(error_of(&response).code, error_code::AGENT_UNAVAILABLE);
+    assert_eq!(error.code, error_code::AGENT_UNAVAILABLE);
 }
 
 /// SDK 5 marks its own termination errors with a private origin, so a
@@ -97,20 +92,18 @@ async fn a_connection_that_terminated_under_a_set_is_unavailable() {
 #[tokio::test]
 async fn a_fork_cursor_is_invalid_params() {
     let state = test_state();
-    let mut promoted = None;
-    initialize(&mut promoted, &state).await;
+    let mut wire = Wire::open(&state).await;
     for cursor in [json!("c"), json!(1), json!(true), json!("")] {
         let params = json!({"sessionId": "s", "cursorId": cursor});
-        let refused = dispatch(method::FORK, params, &mut promoted, &state)
-            .await
-            .expect_err("refused");
+        let refused = wire.call(method::FORK, params).await.expect_err("refused");
         assert_eq!(refused.code, error_code::INVALID_PARAMS, "{cursor}");
     }
     for params in [
         json!({"sessionId": "s"}),
         json!({"sessionId": "s", "cursorId": null}),
     ] {
-        let refused = dispatch(method::FORK, params, &mut promoted, &state)
+        let refused = wire
+            .call(method::FORK, params)
             .await
             .expect_err("no session s");
         assert_ne!(refused.code, error_code::INVALID_PARAMS, "decoded");
@@ -120,11 +113,11 @@ async fn a_fork_cursor_is_invalid_params() {
 #[tokio::test]
 async fn a_list_whose_archived_filter_is_not_one_of_acps_three_answers_invalid_params() {
     let state = test_state();
-    let mut promoted = None;
-    initialize(&mut promoted, &state).await;
+    let mut wire = Wire::open(&state).await;
     for filter in [json!(3), json!("all"), json!("_recent")] {
         let params = json!({"archived": filter});
-        let refused = dispatch(method::LIST_SESSIONS, params, &mut promoted, &state)
+        let refused = wire
+            .call(method::LIST_SESSIONS, params)
             .await
             .expect_err("refused");
         assert_eq!(refused.code, error_code::INVALID_PARAMS, "{filter}");

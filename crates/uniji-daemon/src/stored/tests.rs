@@ -6,12 +6,13 @@ use uniji_protocol::elicitation::{EnumOptionMeta, PropertyMeta};
 use uniji_protocol::entry::{
     BodyPatch, Delivery, DiffChangeMeta, EntryBody, MediaMeta, MessageMeta, v2,
 };
+use uniji_protocol::external_link::ExternalLink;
 use uniji_protocol::file_link::{FileLink, LocationMeta, ResourceMeta};
 use uniji_protocol::meta::key;
 use uniji_protocol::prompt::STOP_CANCELLED;
 use uniji_protocol::session_mention::SessionMention;
 use uniji_protocol::session_options::{ChoiceMeta, OptionMeta, SessionConfigOption};
-use uniji_protocol::tool_call::{ToolCallMeta, ToolCallRole, ToolCallSource};
+use uniji_protocol::tool_call::{ToolCallExplanation, ToolCallMeta, ToolCallRole, ToolCallSource};
 use uniji_server::features::REVIEW_KEY;
 
 use super::names::{META, Name, PATCHED};
@@ -73,12 +74,23 @@ fn every_meta_member_the_wire_defines_has_a_stored_spelling() {
     assert_key_names(
         key::MESSAGE,
         &MessageMeta {
-            delivery: Some(Delivery { name: "n".into() }),
+            delivery: Some(Delivery {
+                name: "n".into(),
+                hook: true,
+            }),
             links: links(),
             session_links: Some(vec![SessionMention {
                 start: 0,
                 end: 1,
                 session_id: "s".into(),
+            }]),
+            external_links: Some(vec![ExternalLink {
+                start: 0,
+                end: 1,
+                url: "u".into(),
+                label: "l".into(),
+                glyph: "g".into(),
+                rule: "r".into(),
             }]),
             progress_update: Some(true),
         },
@@ -92,6 +104,8 @@ fn every_meta_member_the_wire_defines_has_a_stored_spelling() {
             query: Some("q".into()),
             url: Some("u".into()),
             last_line: Some(1),
+            description: Some("d".into()),
+            explanation: Some(ToolCallExplanation::Failed {}),
         },
     );
     assert_key_names(key::RESOURCE, &ResourceMeta { links: links() });
@@ -139,6 +153,7 @@ fn every_meta_member_the_wire_defines_has_a_stored_spelling() {
         &MediaMeta {
             width: Some(1),
             height: Some(1),
+            path: Some("/a".into()),
         },
     );
 }
@@ -169,6 +184,8 @@ const NEVER_STORED: &[&str] = &[
     key::PAGE,
     key::ATTENTION,
     key::PENDING_ARCHIVE,
+    key::DIFF,
+    key::REFERENCES,
     key::MARK,
     key::SESSION_OPTIONS,
     key::SESSION,
@@ -409,13 +426,12 @@ fn a_stored_meta_patch_replaces_it_whole_in_a_file_of_any_version() {
     for version in 0..=FORMAT_VERSION {
         let mut body = body(json!({"sessionUpdate": "agent_message", "messageId": "m",
             "_meta": {"vendor": 1, "dropped": 2}}));
-        let wire = stored.clone().apply(&mut body, version).expect("applies");
+        stored.clone().apply(&mut body, version).expect("applies");
         assert_eq!(
             serde_json::to_value(&body).expect("serializes")["_meta"],
             json!({"vendor": 3}),
             "version {version}"
         );
-        assert_eq!(wire.0["_meta"], json!({"vendor": 3, "dropped": null}));
     }
 }
 

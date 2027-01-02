@@ -32,8 +32,6 @@ mod hub;
 mod journal;
 mod link;
 mod list;
-#[cfg(test)]
-mod live;
 mod marks;
 mod media;
 mod options;

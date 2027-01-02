@@ -13,7 +13,6 @@ use tokio::sync::{Mutex, oneshot};
 use uniji_client::{DaemonWriter, UnixLink};
 use uniji_protocol::daemon::{Profile, initialize_as};
 use uniji_protocol::envelope::{Envelope, RequestId, ResponsePayload, RpcError, error_code};
-use uniji_protocol::request::ClientRequest;
 
 /// The variable that carries the daemon socket's path to the server.
 pub const SOCKET_ENV: &str = "UNIJI_SOCKET";
@@ -158,18 +157,7 @@ impl Link {
         }
     }
 
-    /// Sends `request` and waits for its answer, as the daemon's result or its error message.
-    ///
-    /// # Errors
-    ///
-    /// The daemon's error message, or why it could not be reached.
-    pub async fn call(&self, request: ClientRequest) -> Result<serde_json::Value, String> {
-        self.call_outgoing(Outgoing::Request(Box::new(request)))
-            .await
-            .map_err(|refusal| refusal.message)
-    }
-
-    /// A linked extension's method, which no [`ClientRequest`] names.
+    /// Calls `method` and waits for its answer, as the daemon's result or its error message.
     ///
     /// # Errors
     ///
@@ -186,6 +174,9 @@ impl Link {
 
     /// As [`Self::call_method`], keeping the error's `data`.
     ///
+    /// A call already sent when the connection closes is not sent again: the
+    /// daemon may have acted on it, and a `post` must not land twice.
+    ///
     /// # Errors
     ///
     /// The daemon's error, or why it could not be reached, with no `data`.
@@ -194,12 +185,6 @@ impl Link {
         method: &'static str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, Refusal> {
-        self.call_outgoing(Outgoing::Method(method, params)).await
-    }
-
-    /// A call already sent when the connection closes is not sent again: the
-    /// daemon may have acted on it, and a `post` must not land twice.
-    async fn call_outgoing(&self, outgoing: Outgoing) -> Result<serde_json::Value, Refusal> {
         let connection = self.open_connection().await.map_err(Refusal::from)?;
         let (answered, answer) = oneshot::channel();
         {
@@ -208,10 +193,7 @@ impl Link {
                 return Err(Refusal::from(CLOSED.to_string()));
             }
             let mut writer = connection.writer.lock().await;
-            let sent = match outgoing {
-                Outgoing::Request(request) => writer.send(*request).await,
-                Outgoing::Method(method, params) => writer.send_method(method, params).await,
-            };
+            let sent = writer.send_method(method, params).await;
             let (id, _) = sent.map_err(|error| {
                 Refusal::from(format!("the Uniji daemon could not be reached: {error}"))
             })?;
@@ -246,11 +228,6 @@ impl From<String> for Refusal {
             data: None,
         }
     }
-}
-
-enum Outgoing {
-    Request(Box<ClientRequest>),
-    Method(&'static str, serde_json::Value),
 }
 
 /// A tool's result from what a call returned: its text, or its error as a tool error.

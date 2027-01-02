@@ -1,6 +1,8 @@
 //! The session list: each row's status, activity and title, and renaming.
 
 use super::*;
+use crate::testing::requests::{listed, prompted};
+use crate::testing::stored_entry;
 
 #[tokio::test]
 async fn set_title_on_an_archived_session_answers_the_trimmed_title_and_does_not_resume() {
@@ -248,13 +250,7 @@ async fn a_sessions_headline_follows_its_transcript_with_no_writer() {
         let transcript = transcript.clone();
         let body = agent_text(text)(0);
         async move {
-            transcript.lock().await.push(TranscriptEntry {
-                id: 0,
-                turn: 0,
-                recorded_at: 0,
-                updated_at: 0,
-                body,
-            });
+            transcript.lock().await.push(stored_entry(0, body));
         }
     };
 
@@ -639,33 +635,9 @@ async fn a_failing_session_keeps_its_status_and_reports_its_trouble() {
     );
 }
 
-/// Held until something works, not until something is tried: a session
-/// that keeps failing stays flagged.
-#[tokio::test]
-async fn a_successful_turn_clears_the_last_error() {
-    let state = test_state();
-    let session_id = mint(&state).await;
-
-    {
-        let mut sessions = state.sessions.lock().await;
-        let entry = sessions.get_mut(&session_id).expect("the session");
-        entry.last_error = Some("429 Too Many Requests".to_string());
-    }
-
-    clear_last_error(&state, &session_id).await;
-
-    let sessions = state.sessions.lock().await;
-    assert_eq!(
-        sessions.get(&session_id).expect("the session").last_error,
-        None,
-        "a turn that succeeded is what says the trouble is over"
-    );
-}
-
-/// The test above pins `clear_last_error` in isolation, called directly —
-/// nothing drove a real turn through `drive_turns`'s own outcome match, so
-/// swapping its two arms (`Ok(()) => clear_last_error` with
-/// `Err(_) => set_last_error`) would have been completely invisible. This
+/// Calling `clear_last_error` directly would leave `drive_turns`'s own
+/// outcome match undriven, so swapping its two arms (`Ok(()) => clear_last_error` with
+/// `Err(_) => set_last_error`) would be completely invisible. This
 /// drives an actual prompt to a real, successful end and checks the
 /// outcome that match produced, not merely that something published.
 ///
@@ -684,12 +656,7 @@ async fn a_real_successful_turn_clears_a_stale_last_error() {
         entry.last_error = Some("429 Too Many Requests".to_string());
     }
 
-    handle_request(
-        ClientRequest::Prompt(PromptRequest::text(session_id.clone(), "hello".to_string())),
-        &state,
-    )
-    .await
-    .expect("prompt is accepted");
+    prompted(&state, &session_id, "hello").await;
     wait_for_turn_to_finish(&state, &session_id).await;
 
     // The error is cleared once the turn has stopped counting as running.
@@ -864,15 +831,7 @@ async fn a_renamed_session_lists_under_its_new_label() {
     .expect("rename is accepted");
 
     // Asserted through `list_sessions`, since `SessionInfo.title` is what a client reads.
-    let listed = handle_request(
-        ClientRequest::ListSessions(ListSessionsRequest::default()),
-        &state,
-    )
-    .await
-    .expect("lists");
-    let sessions = serde_json::from_value::<uniji_protocol::session::ListSessionsResponse>(listed)
-        .expect("a session list")
-        .sessions;
+    let sessions = listed(&state).await;
     assert_eq!(
         sessions
             .iter()

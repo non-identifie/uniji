@@ -2,8 +2,9 @@
 //! wrong password, and list one agent — directly, or behind a relay that
 //! speaks Paseo's box handshake over plain `ws`.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
@@ -20,6 +21,7 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use uniji_server::backend::Backend;
+use uniji_server::sync::locked;
 
 use crate::relay::Channel;
 
@@ -43,6 +45,8 @@ pub struct FakePaseo {
     pub hellos: Arc<Mutex<Vec<Value>>>,
     /// The size of the last binary frame the daemon heard, decrypted.
     pub last_binary: Arc<Mutex<Option<usize>>>,
+    answers: Arc<Mutex<HashMap<String, Value>>>,
+    requests: Arc<Mutex<Vec<Value>>>,
     ignoring_pings: Arc<AtomicBool>,
     ready_after_ms: Arc<AtomicU64>,
     checking_direct_hellos: Arc<AtomicBool>,
@@ -63,8 +67,7 @@ pub async fn backend(paseo: &FakePaseo) -> anyhow::Result<Arc<impl Backend>> {
     };
     let (upstream, _pushes, mut info) =
         crate::upstream::Upstream::connect(&paseo.url, &hello, None).await?;
-    info.features.usage_sources = true;
-    info.features.fork_context = true;
+    info.usage_sources = true;
     crate::hub::Hub::start_hosted(
         upstream,
         info,
@@ -94,6 +97,8 @@ struct Daemon {
     connections: Arc<AtomicUsize>,
     hellos: Arc<Mutex<Vec<Value>>>,
     last_binary: Arc<Mutex<Option<usize>>>,
+    answers: Arc<Mutex<HashMap<String, Value>>>,
+    requests: Arc<Mutex<Vec<Value>>>,
     ignoring_pings: Arc<AtomicBool>,
     ready_after_ms: Arc<AtomicU64>,
     checking_direct_hellos: Arc<AtomicBool>,
@@ -121,6 +126,20 @@ impl FakePaseo {
     /// When no loopback port can be bound.
     pub async fn start_relay(password: Option<&str>) -> Self {
         Self::listen(password, true, None).await
+    }
+
+    /// Answers every request of type `kind` with `payload` from now on.
+    pub fn answer(&self, kind: &str, payload: Value) {
+        locked(&self.answers).insert(kind.to_owned(), payload);
+    }
+
+    /// Every request of type `kind` heard so far.
+    pub fn requests(&self, kind: &str) -> Vec<Value> {
+        locked(&self.requests)
+            .iter()
+            .filter(|request| request["type"] == kind)
+            .cloned()
+            .collect()
     }
 
     /// The daemon goes on hearing pings and stops answering them.
@@ -154,6 +173,8 @@ impl FakePaseo {
             connections: Arc::new(AtomicUsize::new(0)),
             hellos: Arc::default(),
             last_binary: Arc::default(),
+            answers: Arc::default(),
+            requests: Arc::default(),
             ignoring_pings: Arc::default(),
             ready_after_ms: Arc::default(),
             checking_direct_hellos: Arc::default(),
@@ -190,6 +211,8 @@ impl FakePaseo {
             offer_link,
             hellos: daemon.hellos,
             last_binary: daemon.last_binary,
+            answers: daemon.answers,
+            requests: daemon.requests,
             ignoring_pings: daemon.ignoring_pings,
             ready_after_ms: daemon.ready_after_ms,
             checking_direct_hellos: daemon.checking_direct_hellos,
@@ -229,19 +252,12 @@ enum Answer {
 impl Daemon {
     fn answer(&self, value: &Value, checks_hello_password: bool) -> Answer {
         if value["type"] == "hello" {
-            self.hellos
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(value.clone());
+            locked(&self.hellos).push(value.clone());
         }
         if let Some(tape) = &self.tape
             && value["type"] != "ping"
         {
-            return Answer::Replay(
-                tape.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .answer(value),
-            );
+            return Answer::Replay(locked(tape).answer(value));
         }
         match value["type"].as_str() {
             Some("hello") => {
@@ -264,9 +280,28 @@ impl Daemon {
             }
             Some("ping") if self.ignoring_pings.load(Ordering::SeqCst) => Answer::Silent,
             Some("ping") => Answer::Say(json!({"type": "pong"})),
-            Some("session") => Answer::Say(reply(&value["message"])),
+            Some("session") => Answer::Say(self.reply(&value["message"])),
             _ => Answer::Silent,
         }
+    }
+
+    fn reply(&self, request: &Value) -> Value {
+        locked(&self.requests).push(request.clone());
+        let kind = request["type"].as_str().unwrap_or_default();
+        let answers = locked(&self.answers);
+        let mut payload = answers.get(kind).cloned().unwrap_or_else(|| match kind {
+            "fetch_agents_request" => json!({
+                "entries": [{"agent": {
+                    "id": "a1", "provider": "claude", "cwd": "/tmp", "status": "idle",
+                    "createdAt": "2026-10-07T08:00:00Z", "updatedAt": "2026-10-07T08:00:00Z",
+                    "capabilities": {"supportsRewindConversation": true},
+                }}],
+                "pageInfo": {"hasMore": false},
+            }),
+            _ => json!({"entries": []}),
+        });
+        payload["requestId"] = request["requestId"].clone();
+        json!({"type": "session", "message": {"type": "reply", "payload": payload}})
     }
 }
 
@@ -364,10 +399,7 @@ async fn serve_relayed(stream: TcpStream, daemon: Daemon) {
                 .and_then(|bundle| channel.open(&bundle).ok()),
             Message::Binary(bytes) => match channel.open(&bytes) {
                 Ok(plain) => {
-                    *daemon
-                        .last_binary
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = Some(plain.len());
+                    *locked(&daemon.last_binary) = Some(plain.len());
                     continue;
                 }
                 Err(_) => None,
@@ -435,20 +467,4 @@ async fn handshake(
         .ok()?;
     socket.send(ready()).await.ok()?;
     Channel::new(&client, &DAEMON_SECRET).ok()
-}
-
-fn reply(request: &Value) -> Value {
-    let mut payload = match request["type"].as_str() {
-        Some("fetch_agents_request") => json!({
-            "entries": [{"agent": {
-                "id": "a1", "provider": "claude", "cwd": "/tmp", "status": "idle",
-                "createdAt": "2026-10-07T08:00:00Z", "updatedAt": "2026-10-07T08:00:00Z",
-                "capabilities": {"supportsRewindConversation": true},
-            }}],
-            "pageInfo": {"hasMore": false},
-        }),
-        _ => json!({"entries": []}),
-    };
-    payload["requestId"] = request["requestId"].clone();
-    json!({"type": "session", "message": {"type": "reply", "payload": payload}})
 }

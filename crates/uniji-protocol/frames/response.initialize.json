@@ -32,6 +32,8 @@
           "sh.uniji/parent": {},
           "sh.uniji/attention": {},
           "sh.uniji/pendingArchive": {},
+          "sh.uniji/diff": {},
+          "sh.uniji/references": {},
           "sh.uniji/mark": {
             "marks": [
               "pinned",
@@ -142,7 +144,7 @@
     },
     "_meta": {
       "sh.uniji/initialize": {
-        "version": "0.1.2"
+        "version": "0.1.3"
       }
     }
   }

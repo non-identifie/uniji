@@ -17,42 +17,36 @@ mod tests {
     use uniji_protocol::event::Event;
     use uniji_protocol::initialize::SessionCapabilitiesExt;
     use uniji_protocol::initialize::{
-        AccountsCapability, AdvertisedAgent, FetchCapability, InitializeResponse, protocol_version,
+        AccountsCapability, AgentCapabilities, FetchCapability, InitializeResponse,
+        protocol_version,
     };
     use uniji_protocol::method;
     use uniji_protocol::notification::SESSION_UPDATE;
     use uniji_server::backend::Numbered;
+    use uniji_server::features::Advertises;
     use uniji_server::serve::{EVENT_BACKLOG, connection, dispatch, websocket_config};
 
     use crate::backend;
     use crate::fixtures::{initialize_params, paseo_listing_one_agent, pumped, started};
     use crate::hub::Hub;
     use crate::snapshot;
-    use crate::upstream::{Features, ServerInfo, fake};
+    use crate::upstream::{ServerInfo, fake};
     use uniji_server::upload::MAX_UPLOAD;
 
-    fn initialize(
-        params: Value,
-        adapters: &[AdvertisedAgent],
-        accounts: bool,
-    ) -> Result<InitializeResponse, RpcError> {
+    fn initialize_bare() -> InitializeResponse {
         uniji_server::serve::initialize(
-            params,
+            initialize_params(),
             backend::implementation(),
             backend::capabilities(),
-            adapters,
-            accounts,
+            &[],
         )
+        .expect("initialize succeeds")
     }
 
-    fn initialize_bare() -> InitializeResponse {
-        initialize(initialize_params(), &[], false).expect("initialize succeeds")
-    }
-
-    async fn initialize_from(features: Features) -> (InitializeResponse, Vec<String>) {
+    async fn initialize_from(usage_sources: bool) -> (AgentCapabilities, Vec<String>) {
         let (upstream, requested) = fake(paseo_listing_one_agent);
         let info = ServerInfo {
-            features,
+            usage_sources,
             ..ServerInfo::default()
         };
         let hub = Hub::start(upstream, info).await.expect("started");
@@ -60,20 +54,16 @@ mod tests {
         let reading = tokio::spawn(Arc::clone(&hub).read_accounts());
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         reading.abort();
-        let result = initialize(
-            initialize_params(),
-            &hub.adapters().await,
-            hub.advertises_accounts(),
-        )
-        .expect("initialize succeeds");
+        let capabilities = Advertises::capabilities(hub.as_ref())
+            .await
+            .expect("initialize succeeds");
         let requested = requested.lock().expect("unpoisoned").clone();
-        (result, requested)
+        (capabilities, requested)
     }
 
     #[tokio::test]
     async fn a_paseo_without_usage_sources_gets_no_accounts_and_no_read() {
-        let (result, requested) = initialize_from(Features::default()).await;
-        let capabilities = result.capabilities;
+        let (capabilities, requested) = initialize_from(false).await;
         assert_eq!(capabilities.accounts(), None);
         assert!(
             !requested
@@ -82,12 +72,7 @@ mod tests {
             "{requested:?}"
         );
 
-        let (result, requested) = initialize_from(Features {
-            usage_sources: true,
-            ..Features::default()
-        })
-        .await;
-        let capabilities = result.capabilities;
+        let (capabilities, requested) = initialize_from(true).await;
         assert_eq!(capabilities.accounts(), Some(AccountsCapability::default()));
         assert!(
             requested
@@ -157,6 +142,7 @@ mod tests {
                 .with(uniji_protocol::meta::key::WORKTREE)
                 .with(uniji_protocol::meta::key::SESSION_OPTIONS)
                 .with(uniji_protocol::meta::key::PAGE)
+                .with(uniji_protocol::meta::key::DIFF)
         );
         let _snapshots = snapshot::settings().bind_to_scope();
         assert_json_snapshot!(capabilities.session);

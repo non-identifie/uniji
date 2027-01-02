@@ -70,24 +70,18 @@ pub struct StopReply {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum AsyncTaskUpdate {
-    Spawned {
-        id: String,
-        tool_call_id: Option<String>,
-        can_stop: bool,
-        output_file: Option<String>,
-    },
-    State {
-        id: String,
-        state: TaskState,
-        tool_call_id: Option<String>,
-        output_file: Option<String>,
-    },
-    Progress {
-        id: String,
-        tool_call_id: Option<String>,
-        output_file: Option<String>,
-    },
+pub(crate) struct AsyncTaskUpdate {
+    id: String,
+    change: TaskChange,
+    tool_call_id: Option<String>,
+    output_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskChange {
+    Spawned { can_stop: bool },
+    State(TaskState),
+    Progress,
 }
 
 #[derive(Deserialize)]
@@ -115,32 +109,19 @@ impl AsyncTaskUpdate {
             ],
         )?;
         Some(Wire::deserialize(update).and_then(|wire| {
-            let Wire {
-                async_task_id: id,
-                state,
-                tool_call_id,
-                can_stop,
-                output_file_path: output_file,
-            } = wire;
-            Ok(match (kind, state) {
-                (AirName::AsyncTaskSpawned, _) => Self::Spawned {
-                    id,
-                    tool_call_id,
-                    can_stop,
-                    output_file,
+            let change = match (kind, wire.state) {
+                (AirName::AsyncTaskSpawned, _) => TaskChange::Spawned {
+                    can_stop: wire.can_stop,
                 },
-                (AirName::AsyncTaskProgress, _) => Self::Progress {
-                    id,
-                    tool_call_id,
-                    output_file,
-                },
-                (_, Some(state)) => Self::State {
-                    id,
-                    state,
-                    tool_call_id,
-                    output_file,
-                },
+                (AirName::AsyncTaskProgress, _) => TaskChange::Progress,
+                (_, Some(state)) => TaskChange::State(state),
                 (_, None) => return Err(serde::de::Error::missing_field("state")),
+            };
+            Ok(Self {
+                id: wire.async_task_id,
+                change,
+                tool_call_id: wire.tool_call_id,
+                output_file: wire.output_file_path,
             })
         }))
     }
@@ -366,65 +347,44 @@ impl AsyncTasks {
     /// before this daemon bound the session.
     pub(crate) fn apply(&mut self, update: AsyncTaskUpdate) -> Applied {
         let before = (self.live(), self.paused());
-        let id = match &update {
-            AsyncTaskUpdate::Spawned { id, .. }
-            | AsyncTaskUpdate::Progress { id, .. }
-            | AsyncTaskUpdate::State { id, .. } => id.clone(),
-        };
-        let call = match update {
-            AsyncTaskUpdate::Spawned {
-                id,
-                tool_call_id,
+        let AsyncTaskUpdate {
+            id,
+            change,
+            tool_call_id,
+            output_file,
+        } = update;
+        if let TaskChange::Spawned { can_stop } = change {
+            let task = self.tasks.entry(id.clone()).or_insert(Task {
+                state: TaskState::Running,
+                tool_call_id: None,
                 can_stop,
-                output_file,
-            } => {
-                let task = self.tasks.entry(id).or_insert(Task {
-                    state: TaskState::Running,
-                    tool_call_id: None,
-                    can_stop,
-                    stop_asked: false,
-                    output_file: None,
-                    tail_end: None,
-                    subagent: None,
-                });
-                task.can_stop = can_stop;
-                task.bind(tool_call_id);
-                task.note_output(output_file);
-                task.reading()
-            }
-            AsyncTaskUpdate::Progress {
-                id,
-                tool_call_id,
-                output_file,
-            } => self.tasks.get_mut(&id).and_then(|task| {
-                let newly_bound = tool_call_id.is_some() && task.tool_call_id != tool_call_id;
-                task.bind(tool_call_id);
-                task.note_output(output_file);
-                if newly_bound { task.reading() } else { None }
-            }),
-            AsyncTaskUpdate::State {
-                id,
-                state,
-                tool_call_id,
-                output_file,
-            } => {
-                let Some(task) = self.tasks.get_mut(&id) else {
-                    return Applied::default();
-                };
-                task.bind(tool_call_id);
-                task.note_output(output_file);
-                let was_live = task.state.is_live();
-                if !was_live && state.is_live() {
-                    None
-                } else {
-                    task.state = state;
-                    let reading = task.reading();
-                    if was_live && !state.is_live() {
-                        task.end_tail();
-                        self.keep_ended(id);
-                    }
-                    reading
+                stop_asked: false,
+                output_file: None,
+                tail_end: None,
+                subagent: None,
+            });
+            task.can_stop = can_stop;
+        }
+        let Some(task) = self.tasks.get_mut(&id) else {
+            return Applied::default();
+        };
+        let newly_bound = tool_call_id.is_some() && task.tool_call_id != tool_call_id;
+        task.bind(tool_call_id);
+        task.note_output(output_file);
+        let was_live = task.state.is_live();
+        let call = match change {
+            TaskChange::Spawned { .. } => task.reading(),
+            TaskChange::Progress if newly_bound => task.reading(),
+            TaskChange::Progress => None,
+            TaskChange::State(state) if !was_live && state.is_live() => None,
+            TaskChange::State(state) => {
+                task.state = state;
+                let reading = task.reading();
+                if was_live && !state.is_live() {
+                    task.end_tail();
+                    self.keep_ended(id.clone());
                 }
+                reading
             }
         };
         Applied {
@@ -650,9 +610,9 @@ impl AsyncTasks {
                 TaskState::Stopped
             }
         };
-        self.apply(AsyncTaskUpdate::State {
+        self.apply(AsyncTaskUpdate {
             id: child.to_string(),
-            state,
+            change: TaskChange::State(state),
             tool_call_id: None,
             output_file: None,
         })

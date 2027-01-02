@@ -429,18 +429,18 @@ async fn a_notice_raised_while_a_replaying_resume_is_dispatched_follows_replay_c
     let session_id = "stub:1:s";
     let transcript = Arc::new(Transcript::held(Vec::new()));
     record_entry(&state, session_id, &transcript, user_text("one")).await;
-    let mut archived = entry_for(session_id, Arc::clone(&transcript));
-    archived.archived_at = Some(1);
+    let entry = entry_for(session_id, Arc::clone(&transcript));
     state
         .sessions
         .lock()
         .await
-        .insert(session_id.to_string(), archived);
+        .insert(session_id.to_string(), entry);
     let mut wire = Wire::open(&state).await;
 
     let stall = state.stalls.publish.arm(session_id);
     wire.send(json!({"jsonrpc": "2.0", "id": 2, "method": method::RESUME,
-        "params": {"sessionId": session_id, "replayFrom": {"type": "start"}}}))
+        "params": {"sessionId": session_id, "replayFrom": {"type": "start"},
+            "configOptions": [{"configId": "mode", "type": "id", "value": "plan"}]}}))
         .await;
     stall.reached().await;
     state.publish(Event::SessionNotice(

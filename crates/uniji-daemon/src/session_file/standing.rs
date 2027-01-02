@@ -31,6 +31,12 @@ pub(crate) async fn record_moved(state: &SharedState, session_id: &str, parent: 
     let _ = persist_record(state, session_id, Record::Moved { parent }).await;
 }
 
+/// Persists the end of a side chat's tie to its parent. The caller holds the session-list lock, for
+/// [`record_rename`](super::record_rename)'s reason.
+pub(crate) async fn record_detached(state: &SharedState, session_id: &str) {
+    let _ = persist_record(state, session_id, Record::Detached).await;
+}
+
 /// Persists what a person is awaited for, or what they put aside. Answers `false` when a session
 /// that keeps a file could not write it. The caller holds the session-list lock, for [`record_rename`](super::record_rename)'s reason.
 pub(crate) async fn record_needs_user(

@@ -80,8 +80,8 @@ fn options_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AttachArgs {
-    /// Absolute, ~/, or relative to this session's directory, in a directory the daemon
-    /// reads; at most 32 MiB.
+    /// Absolute, ~/ or relative to the session's directory, in a directory the daemon reads
+    /// or the temp folder; max 32 MiB.
     pub(super) path: String,
 }
 
@@ -96,11 +96,10 @@ pub(super) struct SendArgs {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StartArgs {
-    /// A name `list_sessions` shows; absent is the default.
+    /// From `list_sessions`; absent is this session's, or the default if relayed.
     pub(super) agent: Option<String>,
     /// Absolute; absent is this session's.
     pub(super) cwd: Option<String>,
-    /// Run in a new worktree of that repository.
     pub(super) worktree: Option<bool>,
     pub(super) title: Option<String>,
     /// Its first message; the turn is not awaited.
@@ -163,6 +162,6 @@ pub(super) struct ReadReplyArgs {
 pub(super) struct RequestAttentionArgs {
     /// One line, at most 200 characters, what to act on first.
     pub(super) reason: String,
-    /// Markdown: links, what to decide. At most 2,000 characters.
+    /// Omit what your closing message says. Markdown, at most 2,000 characters.
     pub(super) details: Option<String>,
 }

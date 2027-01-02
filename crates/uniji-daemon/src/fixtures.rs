@@ -18,7 +18,7 @@ mod armed {
 
     use crate::fork_fixture::ForkFixture;
     use crate::held_fixture::Held;
-    use crate::rewind_fixture::{FixtureRewind, RewindFixture};
+    use crate::rewind_fixture::RewindFixture;
     use crate::state::SharedState;
     use crate::turn_end_fixture::HeldTurnEnd;
     use crate::withheld_fixture::Withheld;
@@ -45,14 +45,6 @@ mod armed {
         pub removal_held: Held,
     }
 
-    /// A rewind a fixture answers in place of the daemon.
-    #[derive(Debug)]
-    pub(crate) struct ArmedRewind(FixtureRewind);
-
-    /// A fork a fixture answers in place of the daemon.
-    #[derive(Debug)]
-    pub(crate) struct ArmedFork;
-
     impl Fixtures {
         pub(crate) fn serves_worktree(&self) -> bool {
             !self.withheld.worktree()
@@ -62,21 +54,39 @@ mod armed {
             !self.withheld.upload()
         }
 
-        pub(crate) fn advertise(&self, capabilities: &mut SessionInfoCapabilities) {
+        pub(crate) fn advertise(
+            &self,
+            capabilities: &mut SessionInfoCapabilities,
+            is_a_side_chat: bool,
+        ) {
             if let Some(rewind) = self.rewind.capability() {
                 capabilities.rewind = Some(rewind);
             }
-            if let Some(fork) = self.fork.capability() {
+            if let Some(fork) = self.fork.capability(is_a_side_chat) {
                 capabilities.fork = Some(fork);
             }
         }
 
-        pub(crate) fn rewind(&self) -> Option<ArmedRewind> {
-            self.rewind.take().map(ArmedRewind)
+        pub(crate) async fn rewind(
+            &self,
+            params: &RewindRequest,
+            state: &Arc<SharedState>,
+        ) -> Option<Result<Value, RpcError>> {
+            let outcome = self.rewind.take()?;
+            Some(crate::rewind_fixture::serve(params.clone(), state, outcome).await)
         }
 
-        pub(crate) fn fork(&self) -> Option<ArmedFork> {
-            self.fork.is_serving().then_some(ArmedFork)
+        pub(crate) async fn fork(
+            &self,
+            params: &ForkSessionRequest,
+            title: Option<&str>,
+            state: &Arc<SharedState>,
+        ) -> Option<Result<Value, RpcError>> {
+            if !self.fork.is_serving() {
+                return None;
+            }
+            let title = title.map(str::to_owned);
+            Some(Box::pin(crate::fork_fixture::serve(params.clone(), title, state)).await)
         }
 
         pub(crate) async fn hold_turn_end(&self) {
@@ -99,27 +109,6 @@ mod armed {
             self.removal_cut_short.load(Ordering::SeqCst)
         }
     }
-
-    impl ArmedRewind {
-        pub(crate) async fn serve(
-            self,
-            params: RewindRequest,
-            state: &Arc<SharedState>,
-        ) -> Result<Value, RpcError> {
-            crate::rewind_fixture::serve(params, state, self.0).await
-        }
-    }
-
-    impl ArmedFork {
-        pub(crate) async fn serve(
-            self,
-            params: ForkSessionRequest,
-            title: Option<String>,
-            state: &Arc<SharedState>,
-        ) -> Result<Value, RpcError> {
-            Box::pin(crate::fork_fixture::serve(params, title, state)).await
-        }
-    }
 }
 
 #[cfg(not(any(test, feature = "testing")))]
@@ -136,17 +125,10 @@ mod unarmed {
     #[derive(Debug, Default)]
     pub struct Fixtures {}
 
-    /// Uninhabited: a shipped daemon answers every rewind itself.
-    #[derive(Debug)]
-    pub(crate) enum ArmedRewind {}
-
-    /// Uninhabited: a shipped daemon answers every fork itself.
-    #[derive(Debug)]
-    pub(crate) enum ArmedFork {}
-
     #[expect(
         clippy::unused_self,
         clippy::unused_async,
+        clippy::unused_async_trait_impl,
         reason = "the armed build reads its fixtures and awaits its holds"
     )]
     impl Fixtures {
@@ -158,13 +140,27 @@ mod unarmed {
             true
         }
 
-        pub(crate) fn advertise(&self, _capabilities: &mut SessionInfoCapabilities) {}
+        pub(crate) fn advertise(
+            &self,
+            _capabilities: &mut SessionInfoCapabilities,
+            _is_a_side_chat: bool,
+        ) {
+        }
 
-        pub(crate) fn rewind(&self) -> Option<ArmedRewind> {
+        pub(crate) async fn rewind(
+            &self,
+            _params: &RewindRequest,
+            _state: &Arc<SharedState>,
+        ) -> Option<Result<Value, RpcError>> {
             None
         }
 
-        pub(crate) fn fork(&self) -> Option<ArmedFork> {
+        pub(crate) async fn fork(
+            &self,
+            _params: &ForkSessionRequest,
+            _title: Option<&str>,
+            _state: &Arc<SharedState>,
+        ) -> Option<Result<Value, RpcError>> {
             None
         }
 
@@ -178,29 +174,6 @@ mod unarmed {
 
         pub(crate) fn removal_cut_short(&self) -> bool {
             false
-        }
-    }
-
-    #[expect(clippy::unused_async, reason = "the armed build awaits its fixture")]
-    impl ArmedRewind {
-        pub(crate) async fn serve(
-            self,
-            _params: RewindRequest,
-            _state: &Arc<SharedState>,
-        ) -> Result<Value, RpcError> {
-            match self {}
-        }
-    }
-
-    #[expect(clippy::unused_async, reason = "the armed build awaits its fixture")]
-    impl ArmedFork {
-        pub(crate) async fn serve(
-            self,
-            _params: ForkSessionRequest,
-            _title: Option<String>,
-            _state: &Arc<SharedState>,
-        ) -> Result<Value, RpcError> {
-            match self {}
         }
     }
 }

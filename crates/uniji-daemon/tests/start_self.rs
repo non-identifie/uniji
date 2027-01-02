@@ -3,20 +3,18 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
+use crate::calls::{self, bound, git, listed, row, transcript};
 use uniji_daemon::adapter::AdapterRunner;
 use uniji_daemon::ipc::{handle_daemon_request, handle_request};
 use uniji_daemon::lifecycle::Lifecycle;
 use uniji_daemon::proxy::TraceLog;
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{boot_restored, harness, harness_at, said, stub_runner};
-use uniji_protocol::daemon::{DaemonRequest, StartSelfRequest};
+use uniji_protocol::daemon::{DaemonRequest, StartSelfRequest, WorktreeSource};
 use uniji_protocol::{
     entry::EntryBody,
     request::ClientRequest,
-    session::{
-        ListSessionsRequest, ListSessionsResponse, NewSessionRequest, NewSessionResponse,
-        OpenSessionRequest, OpenSessionResponse, SessionId, SessionInfo,
-    },
+    session::{ListSessionsRequest, NewSessionRequest, NewSessionResponse, SessionId, Tracking},
 };
 
 fn adapters() -> Vec<(String, AdapterRunner)> {
@@ -28,25 +26,16 @@ fn adapters() -> Vec<(String, AdapterRunner)> {
 }
 
 async fn caller(state: &Arc<SharedState>, cwd: &std::path::Path) -> (SessionId, String) {
-    let created = handle_request(
-        ClientRequest::NewSession(
-            NewSessionRequest {
-                cwd: Some(cwd.to_path_buf()),
-                ..NewSessionRequest::default()
-            }
-            .with_adapter("claude".to_string()),
-        ),
+    let session_id = calls::start(
         state,
+        NewSessionRequest {
+            cwd: Some(cwd.to_path_buf()),
+            ..NewSessionRequest::default()
+        }
+        .with_adapter("claude".to_string()),
     )
-    .await
-    .expect("starts");
-    let session_id = serde_json::from_value::<NewSessionResponse>(created)
-        .expect("decodes")
-        .session_id
-        .to_string();
-    let tokens = state.extensions.session_tokens();
-    let token = tokens.mint().expect("mints");
-    tokens.bind(&token, session_id.clone());
+    .await;
+    let token = bound(state, &session_id);
     (session_id, token)
 }
 
@@ -58,26 +47,6 @@ async fn start(state: &Arc<SharedState>, request: StartSelfRequest) -> SessionId
         .expect("decodes")
         .session_id
         .to_string()
-}
-
-async fn listed(state: &Arc<SharedState>) -> Vec<SessionInfo> {
-    let listed = handle_request(
-        ClientRequest::ListSessions(ListSessionsRequest::default()),
-        state,
-    )
-    .await
-    .expect("lists");
-    serde_json::from_value::<ListSessionsResponse>(listed)
-        .expect("decodes")
-        .sessions
-}
-
-async fn row(state: &Arc<SharedState>, session_id: &str) -> SessionInfo {
-    listed(state)
-        .await
-        .into_iter()
-        .find(|row| row.id == session_id)
-        .expect("listed")
 }
 
 #[tokio::test]
@@ -108,18 +77,7 @@ async fn a_session_starts_another_agent_scripted_titled_and_prompted_as_its_pare
         Some(dir.path()),
         "the caller's directory"
     );
-    let opened = handle_request(
-        ClientRequest::OpenSession(OpenSessionRequest {
-            session_id: child.clone(),
-            limit: None,
-        }),
-        &state,
-    )
-    .await
-    .expect("opens");
-    let transcript = serde_json::from_value::<OpenSessionResponse>(opened)
-        .expect("decodes")
-        .transcript;
+    let transcript = transcript(&state, &child).await;
     assert!(
         transcript
             .iter()
@@ -142,6 +100,23 @@ async fn a_session_starts_another_agent_scripted_titled_and_prompted_as_its_pare
         "no person wrote it"
     );
     assert_eq!(row(&state, &parent).await.uniji.parent, None);
+}
+
+#[tokio::test]
+async fn a_start_naming_no_agent_runs_the_callers_and_a_named_one_wins() {
+    let (state, _events) = harness(adapters());
+    let parent = calls::new_session_on(&state, "codex").await;
+    let token = bound(&state, &parent);
+
+    for (named, expected) in [(None, "codex"), (Some("claude"), "claude")] {
+        let request = StartSelfRequest {
+            token: token.clone(),
+            adapter: named.map(str::to_string),
+            ..StartSelfRequest::default()
+        };
+        let child = start(&state, request).await;
+        assert_eq!(row(&state, &child).await.uniji.adapter, expected);
+    }
 }
 
 #[tokio::test]
@@ -298,4 +273,110 @@ async fn a_title_that_is_not_text_starts_nothing() {
 
     assert!(refused.is_err(), "{refused:?}");
     assert!(listed(&state).await.is_empty(), "nothing started");
+}
+
+/// A checkout of `main` with one commit, current with the `origin` it tracks.
+fn tracking_checkout(tmp: &std::path::Path) -> std::path::PathBuf {
+    let (origin, checkout) = (tmp.join("origin"), tmp.join("checkout"));
+    std::fs::create_dir(&origin).expect("makes the origin");
+    git(&origin, &["init", "-q", "-b", "main"]);
+    commit(&origin, "first");
+    git(tmp, &["clone", "-q", "origin", "checkout"]);
+    checkout
+}
+
+fn commit(checkout: &std::path::Path, message: &str) {
+    let args = ["commit", "-q", "--allow-empty", "-m", message];
+    git(checkout, &args);
+}
+
+/// What a start in a worktree of `cwd` says it was cut from.
+async fn cut_from(cwd: &std::path::Path) -> Option<WorktreeSource> {
+    let home = tempfile::tempdir().expect("tempdir");
+    let (state, _events) = harness_at(home.path().join("sessions"), adapters());
+    let (_, token) = caller(&state, cwd).await;
+    let request = StartSelfRequest {
+        token,
+        worktree: Some(true),
+        ..StartSelfRequest::default()
+    };
+    let started = handle_daemon_request(DaemonRequest::StartSelf(request), &state)
+        .await
+        .expect("starts");
+    let source = started.get("worktreeSource")?.clone();
+    Some(serde_json::from_value(source).expect("decodes"))
+}
+
+#[tokio::test]
+async fn a_start_in_a_worktree_names_the_branch_and_commit_it_was_cut_from() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let checkout = tracking_checkout(tmp.path());
+
+    assert_eq!(
+        cut_from(&checkout).await,
+        Some(WorktreeSource {
+            commit: git(&checkout, &["rev-parse", "--short", "HEAD"]),
+            branch: Some("main".to_string()),
+            dirty: false,
+            upstream: Some(Tracking {
+                reference: "origin/main".to_string(),
+                ahead: Some(0),
+                behind: Some(0),
+            }),
+        })
+    );
+
+    git(&checkout, &["checkout", "-q", "--detach"]);
+    let detached = cut_from(&checkout).await.expect("named");
+    assert_eq!((detached.branch, detached.upstream), (None, None));
+}
+
+#[tokio::test]
+async fn a_start_in_a_worktree_says_its_source_has_uncommitted_changes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let checkout = tracking_checkout(tmp.path());
+    git(&checkout, &["config", "status.showUntrackedFiles", "no"]);
+    let below = checkout.join("below");
+    std::fs::create_dir(&below).expect("makes a subdirectory");
+    std::fs::write(checkout.join("draft"), "x").expect("writes");
+
+    assert!(cut_from(&below).await.expect("named").dirty);
+}
+
+#[tokio::test]
+async fn a_start_in_a_worktree_says_its_source_is_behind_as_last_fetched_and_fetches_nothing() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let checkout = tracking_checkout(tmp.path());
+    git(&checkout, &["config", "status.aheadBehind", "false"]);
+    let behind = async || {
+        let source = cut_from(&checkout).await.expect("named");
+        source.upstream.expect("tracks").behind
+    };
+
+    commit(&tmp.path().join("origin"), "second");
+    assert_eq!(behind().await, Some(0));
+
+    git(&checkout, &["fetch", "-q"]);
+    assert_eq!(behind().await, Some(1));
+
+    git(&checkout, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    assert_eq!(behind().await, None, "a gone upstream counts nothing");
+}
+
+#[tokio::test]
+async fn a_start_in_a_directory_as_it_is_names_no_source() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let checkout = tracking_checkout(tmp.path());
+    let (state, _events) = harness(adapters());
+    let (_, token) = caller(&state, &checkout).await;
+    let request = StartSelfRequest {
+        token,
+        ..StartSelfRequest::default()
+    };
+
+    let started = handle_daemon_request(DaemonRequest::StartSelf(request), &state)
+        .await
+        .expect("starts");
+
+    assert_eq!(started.get("worktreeSource"), None);
 }

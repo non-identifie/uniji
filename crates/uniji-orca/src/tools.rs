@@ -6,9 +6,11 @@ use std::path::Path;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use percent_encoding::percent_decode_str;
+use serde::Deserialize;
 use serde_json::Value;
 use uniji_protocol::entry::v2;
-use uniji_server::diff::text_diff;
+use uniji_protocol::tool_call::ToolCallMeta;
+use uniji_server::diff::{git_diff, text_diff};
 
 use crate::media::path_link;
 
@@ -18,7 +20,7 @@ pub(crate) struct Call {
     pub(crate) id: String,
     pub(crate) terminal: Option<v2::TerminalUpdate>,
     pub(crate) update: v2::ToolCallUpdate,
-    /// The call's input gave a diff, so a `diff` item repeating it adds nothing.
+    /// The call gave a diff, so a `diff` item repeating it adds nothing.
     pub(crate) own_diff: bool,
     pub(crate) failed: bool,
 }
@@ -95,21 +97,24 @@ pub(crate) fn draw(id: &str, body: &Value) -> Drawn {
     let output = body["output"]["head"]
         .as_str()
         .filter(|head| !head.is_empty());
-    let command = (kind == v2::ToolKind::Execute)
-        .then(|| command(&input))
-        .flatten();
+    let runs_command = kind == v2::ToolKind::Execute;
+    let command = runs_command.then(|| command(&input)).flatten();
     let title = command
         .clone()
         .unwrap_or_else(|| title(&kind, name, &input));
     let mut content = Vec::new();
     let mut terminal = None;
     let mut own_diff = false;
-    if kind == v2::ToolKind::Execute {
+    if runs_command {
         terminal = Some(shell(call_id, command, &input, body));
         content.push(v2::Terminal::new(call_id.to_string()).into());
     } else {
         let diffs = if state == Some("completed") {
-            diffs(name, &input, output.unwrap_or_default())
+            let output = output.unwrap_or_default();
+            (kind == v2::ToolKind::Edit && !creates_file(&input, output))
+                .then(|| resolved_diff(&body["editPatch"], &input))
+                .flatten()
+                .map_or_else(|| diffs(name, &input, output), |diff| vec![diff])
         } else {
             Vec::new()
         };
@@ -138,6 +143,17 @@ pub(crate) fn draw(id: &str, body: &Value) -> Drawn {
         .title(title)
         .status(status)
         .raw_input(body["input"].clone());
+    if runs_command
+        && let Some(description) = field(&input, &["description", "command_description"])
+    {
+        let marks = ToolCallMeta {
+            description: Some(description.to_string()),
+            ..ToolCallMeta::default()
+        };
+        let mut meta = None;
+        uniji_protocol::meta::put(&mut meta, uniji_protocol::meta::key::TOOL_CALL, &marks);
+        update = update.meta(meta);
+    }
     if !content.is_empty() {
         update = update.content(content);
     }
@@ -162,7 +178,7 @@ fn parsed(input: &Value) -> Value {
 fn field<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter()
         .find_map(|key| input[key].as_str())
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.trim().is_empty())
 }
 
 fn command(input: &Value) -> Option<String> {
@@ -219,6 +235,59 @@ fn shell(
     terminal
 }
 
+/// `NativeChatEditPatch`
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EditPatch {
+    file_path: Option<String>,
+    hunks: Vec<EditHunk>,
+    cut: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EditHunk {
+    old_start: u64,
+    new_start: u64,
+    lines: Vec<String>,
+}
+
+impl EditHunk {
+    /// Counts its rows, since Orca sends 0 for a count the agent left out. `claude-edit-patch.ts`
+    fn unified(&self) -> String {
+        let without = |sign: char| {
+            self.lines
+                .iter()
+                .filter(|line| !line.starts_with([sign, '\\']))
+                .count()
+        };
+        let header = format!(
+            "@@ -{},{} +{},{} @@\n",
+            self.old_start,
+            without('+'),
+            self.new_start,
+            without('-')
+        );
+        self.lines
+            .iter()
+            .fold(header, |hunk, line| hunk + line + "\n")
+    }
+}
+
+/// The edit as Orca resolved it against the file, unless the patch leaves some of it out.
+fn resolved_diff(resolved: &Value, input: &Value) -> Option<v2::Diff> {
+    let edit = EditPatch::deserialize(resolved).ok()?;
+    if edit.cut.is_some() || edit.hunks.is_empty() {
+        return None;
+    }
+    let path = edit
+        .file_path
+        .as_deref()
+        .or_else(|| field(input, &["file_path", "path"]))?;
+    let hunks: String = edit.hunks.iter().map(EditHunk::unified).collect();
+    Some(git_diff(Path::new(path), false, &hunks))
+}
+
 /// The edits a completed Claude edit names in its input. `native-chat-edit-normalize.ts`
 fn diffs(name: &str, input: &Value, output: &str) -> Vec<v2::Diff> {
     if !matches!(
@@ -246,10 +315,13 @@ fn diffs(name: &str, input: &Value, output: &str) -> Vec<v2::Diff> {
     let Some(content) = field_or_empty(input, &["content", "file_text"]) else {
         return Vec::new();
     };
-    // A write is an add only where Orca says so; an overwrite otherwise reads as a change.
-    let created = input["command"] == "create"
-        || output.trim_start().starts_with("File created successfully");
+    let created = creates_file(input, output);
     vec![text_diff(path, (!created).then_some(""), content)]
+}
+
+/// A write is an add only where Orca says so; an overwrite otherwise reads as a change.
+fn creates_file(input: &Value, output: &str) -> bool {
+    input["command"] == "create" || output.trim_start().starts_with("File created successfully")
 }
 
 fn field_or_empty<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a str> {

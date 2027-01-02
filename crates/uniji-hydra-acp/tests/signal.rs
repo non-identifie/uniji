@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use uniji_hydra_acp::testing::FakeHydra;
 use uniji_hydra_acp::{Archived, Hub, Liveness};
 use uniji_protocol::session::{
-    ArchiveSessionRequest, ListSessionsRequest, ListSessionsResponse, ResumeSessionRequest,
-    SessionState,
+    ArchiveSessionRequest, ListSessionsRequest, ListSessionsResponse, SessionState,
+    UnarchiveSessionRequest,
 };
 
 const TOKEN: &str = "secret";
@@ -315,7 +315,7 @@ async fn a_session_unarchived_after_its_signal_stays_out_of_the_archive() {
         Some(ended)
     );
 
-    hub.resume(params::<ResumeSessionRequest>(SESSION))
+    hub.unarchive(params::<UnarchiveSessionRequest>(SESSION))
         .await
         .expect("resumes");
     poll(&hub).await;

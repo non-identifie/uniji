@@ -709,3 +709,48 @@ async fn a_control_the_client_cancels_is_withdrawn_from_its_plugin() {
     let error = client.answer(waiting).await.unwrap_err();
     assert_eq!(error.code, REQUEST_CANCELLED);
 }
+
+async fn references(client: &mut Wire, session_id: &str) -> Value {
+    let params = json!({"sessionId": session_id});
+    let answer = client.call(method::REFERENCES, params).await.unwrap();
+    answer["references"].clone()
+}
+
+#[tokio::test]
+async fn an_item_is_a_reference_without_its_state_until_its_plugin_leaves() {
+    let daemon = Daemon::start().await;
+    let session = daemon.session().await;
+    let transcript = Arc::clone(&daemon.state.sessions.lock().await[&session].transcript);
+    let named = uniji_daemon::testing::agent_text("See https://example.com/a#notes.");
+    let named =
+        uniji_daemon::session_file::record_entry(&daemon.state, &session, &transcript, named).await;
+    let mut client = daemon.client().await;
+    let mut plugin = daemon.plugin().await;
+    let items = json!([on(&session, &item("a")), on(&session, &item("b"))]);
+    plugin.publish("one", items).await.unwrap();
+
+    let listed = references(&mut client, &session).await;
+    let at = &listed[0]["at"];
+    assert!(at.is_u64(), "{listed}");
+    assert_eq!(
+        listed,
+        json!([
+            {"kind": "item", "label": "Task a", "uri": "https://example.com/a",
+             "entryId": named, "at": at,
+             "_meta": {"sh.uniji/item": {"plugin": "one", "id": "a"}}},
+            {"kind": "item", "label": "Task b", "uri": "https://example.com/b",
+             "_meta": {"sh.uniji/item": {"plugin": "one", "id": "b"}}},
+        ])
+    );
+
+    drop(plugin);
+    let deadline = Instant::now() + SOON;
+    while client.listed(&session).await.is_some() {
+        assert!(Instant::now() < deadline, "the items stayed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let left = references(&mut client, &session).await;
+    assert_eq!(left.as_array().map(Vec::len), Some(1), "{left}");
+    assert_eq!(left[0]["kind"], "external_link");
+    assert_eq!(left[0]["label"], "example.com");
+}

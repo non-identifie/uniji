@@ -9,23 +9,16 @@ use serde_json::json;
 use uniji_ahp::vscode::{HostKind, Registry};
 use uniji_ahp::{Login, open_pipe};
 use uniji_probe::daemon::{Daemon, free_port};
-use uniji_probe::staged::{PipeWire, announce, player, required, settle, tape};
+use uniji_probe::staged::{announce, player, required, settle, tape, unreached};
 use uniji_probe::{CASES, Expect, REACH_CASES, Reading, reach, run, within};
+use uniji_server::pipe::Pipe;
 
 const READY_WITHIN: Duration = Duration::from_secs(60);
 const ATTEMPT_WITHIN: Duration = Duration::from_secs(5);
 const TOKEN: &str = "uniji-probe";
 
-fn unreached(detail: String) -> Vec<Reading> {
-    vec![Reading {
-        case: "initialize",
-        ok: false,
-        detail,
-    }]
-}
-
-async fn open(login: &Login) -> anyhow::Result<PipeWire> {
-    Ok(PipeWire(open_pipe(login.clone()).await?))
+async fn open(login: &Login) -> anyhow::Result<Pipe> {
+    Ok(open_pipe(login.clone()).await?)
 }
 
 /// A host listens before its agents and token registry are read.

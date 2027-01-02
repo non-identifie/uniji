@@ -1,25 +1,8 @@
 //! The pull requests a shell call opened with `gh pr create`.
 
-use crate::pull_request::PullRequest;
-use crate::shell;
+use uniji_server::shell::{self, SimpleCommand};
 
-/// Words a command can follow.
-const KEYWORDS: [&str; 9] = [
-    "!", "{", "do", "elif", "else", "if", "then", "until", "while",
-];
-/// Programs that run the command after their own words: how many come ahead of it, and the options
-/// that take the next word.
-const WRAPPERS: [(&str, usize, &[&str]); 8] = [
-    ("command", 0, &[]),
-    ("env", 0, &["-u", "--unset", "-C", "--chdir"]),
-    ("exec", 0, &["-a"]),
-    ("gtimeout", 1, &["-k", "--kill-after", "-s", "--signal"]),
-    ("nohup", 0, &[]),
-    ("rtk", 0, &[]),
-    ("time", 0, &[]),
-    ("timeout", 1, &["-k", "--kill-after", "-s", "--signal"]),
-];
-const SHELLS: [&str; 3] = ["bash", "sh", "zsh"];
+use crate::pull_request::PullRequest;
 
 /// What `gh pr create` says ahead of the URL of the branch's older pull request.
 const EXISTS: &str = "already exists:";
@@ -74,70 +57,21 @@ fn creations(line: &str) -> usize {
 /// The arguments of each `gh` that `line` runs, inside `sh -c` too.
 pub(crate) fn gh_calls(line: &str) -> Vec<Vec<String>> {
     let mut calls = Vec::new();
-    for words in shell::commands(line) {
-        match script(&words) {
+    for command in shell::commands(line) {
+        match command.script() {
             Some(script) => {
-                let inner = shell::commands(script);
-                calls.extend(inner.iter().filter_map(|words| gh_arguments(words)));
+                let inner = shell::commands(&script.text);
+                calls.extend(inner.iter().filter_map(gh_arguments));
             }
-            None => calls.extend(gh_arguments(&words)),
+            None => calls.extend(gh_arguments(&command)),
         }
     }
     calls
 }
 
-fn gh_arguments(words: &[String]) -> Option<Vec<String>> {
-    let (gh, arguments) = program(words).split_first()?;
-    (name(gh) == "gh").then(|| arguments.to_vec())
-}
-
-/// The words from the program on, past the wrappers that run it.
-fn program(words: &[String]) -> &[String] {
-    let is_ahead = |word: &String| {
-        KEYWORDS.contains(&word.as_str())
-            || word.split_once('=').is_some_and(|(name, _)| {
-                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            })
-    };
-    let start = words.iter().position(|word| !is_ahead(word));
-    let words = &words[start.unwrap_or(words.len())..];
-    let wrapper = words
-        .first()
-        .and_then(|word| WRAPPERS.iter().find(|(wrapper, ..)| *wrapper == name(word)));
-    match wrapper {
-        Some((_, ahead, valued)) => {
-            let rest = past_options(&words[1..], valued);
-            program(rest.get(*ahead..).unwrap_or_default())
-        }
-        None => words,
-    }
-}
-
-fn past_options<'a>(mut words: &'a [String], valued: &[&str]) -> &'a [String] {
-    while let Some(option) = words.first().filter(|word| word.starts_with('-')) {
-        let taken = if valued.contains(&option.as_str()) {
-            2
-        } else {
-            1
-        };
-        words = words.get(taken..).unwrap_or_default();
-    }
-    words
-}
-
-fn name(word: &str) -> &str {
-    word.rsplit('/').next().unwrap_or(word)
-}
-
-/// What `sh -c` runs.
-fn script(words: &[String]) -> Option<&str> {
-    let words = program(words);
-    if !SHELLS.contains(&name(words.first()?)) {
-        return None;
-    }
-    let takes_script = |word: &String| word.starts_with('-') && word.ends_with('c');
-    let at = words.iter().position(takes_script)?;
-    words.get(at + 1).map(String::as_str)
+fn gh_arguments(command: &SimpleCommand) -> Option<Vec<String>> {
+    let (gh, arguments) = command.program().split_first()?;
+    (gh.name() == "gh").then(|| arguments.iter().map(|word| word.text.clone()).collect())
 }
 
 fn is_dry(arguments: &[String]) -> bool {

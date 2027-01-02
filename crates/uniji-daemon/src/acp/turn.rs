@@ -4,7 +4,6 @@ use std::path::PathBuf;
 
 use agent_client_protocol::v1::schema::{self as v1, StopReason};
 use anyhow::Result;
-use futures::future::BoxFuture;
 use tokio::sync::{mpsc, oneshot};
 
 use uniji_protocol::entry::EntryId;
@@ -19,52 +18,7 @@ use super::unknown_updates::fold_unknown;
 use crate::air_skill::SkillFile;
 use crate::channel::{SessionChannel, TurnUpdate};
 use crate::pending_steers::PendingSteers;
-use crate::state::{
-    Admitting, HandedPrompt, Handoff, PromptAnswer, QueuedReply, SharedState, TurnControl,
-};
-
-/// What a turn asks of the control over it: whether a cancel already stopped
-/// it, and when its agent went away.
-pub(crate) trait TurnGate {
-    fn hand_over_then(
-        &self,
-        send: &mut dyn FnMut() -> Result<(), agent_client_protocol::Error>,
-    ) -> Result<Handoff, agent_client_protocol::Error>;
-    fn gone(&self) -> BoxFuture<'_, ()>;
-    fn answered(&self);
-    fn hand_steer(&self, reply: &QueuedReply) -> Option<PromptAnswer>;
-    fn steer_settled(&self) -> bool;
-    fn steer_handed_back(&self, reply: &QueuedReply, answer: PromptAnswer) -> bool;
-}
-
-impl TurnGate for TurnControl {
-    fn hand_over_then(
-        &self,
-        send: &mut dyn FnMut() -> Result<(), agent_client_protocol::Error>,
-    ) -> Result<Handoff, agent_client_protocol::Error> {
-        TurnControl::hand_over_then(self, send)
-    }
-
-    fn gone(&self) -> BoxFuture<'_, ()> {
-        Box::pin(TurnControl::gone(self))
-    }
-
-    fn answered(&self) {
-        TurnControl::answered(self);
-    }
-
-    fn hand_steer(&self, reply: &QueuedReply) -> Option<PromptAnswer> {
-        TurnControl::hand_steer(self, reply)
-    }
-
-    fn steer_settled(&self) -> bool {
-        TurnControl::steer_settled(self)
-    }
-
-    fn steer_handed_back(&self, reply: &QueuedReply, answer: PromptAnswer) -> bool {
-        TurnControl::steer_handed_back(self, reply, answer)
-    }
-}
+use crate::state::{Admitting, HandedPrompt, Handoff, SharedState, TurnControl};
 
 /// The conductor relays the error its own closed connection failed the prompt with, so the
 /// SDK's `is_incoming_transport_closed` marker is lost and the reason is what is left to read.
@@ -131,7 +85,7 @@ pub(super) async fn run_turn(
     prompt: &[v2::ContentBlock],
     steers: &mut PendingSteers,
     own_turns: &mut OwnTurns,
-    gate: &impl TurnGate,
+    gate: &TurnControl,
     delivering: Admitting<'_>,
 ) -> Result<StopReason, agent_client_protocol::Error> {
     let DaemonSink {
@@ -142,7 +96,7 @@ pub(super) async fn run_turn(
     let prompt = lower_to_v1(&prompt).map_err(agent_client_protocol::Error::into_internal_error)?;
     #[cfg(test)]
     state.stalls.send.wait(session_id).await;
-    let handoff = gate.hand_over_then(&mut || session.send_prompt(prompt.clone()))?;
+    let handoff = gate.hand_over_then(|| session.send_prompt(prompt.clone()))?;
     drop(delivering);
     match handoff {
         Handoff::Sent => {}

@@ -1,15 +1,13 @@
 //! Every recipe `uniji docs` prints, run as written against a daemon of stub agents.
 
-use crate::common;
+use crate::common::{self, inside, repository, row_of};
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use uniji_cli::reference::{RECIPES, Step};
-use uniji_cli::session::{self, StartRequest, Which};
+use uniji_cli::session::{self, StartRequest};
 use uniji_cli::{SessionContext, run_session_argv};
-use uniji_daemon::testing::{config_options_stub_runner_declaring, fixture_git};
-use uniji_protocol::session::SessionInfo;
+use uniji_daemon::testing::config_options_stub_runner_declaring;
 
 const RECIPE_MODELS: [(&str, &str); 2] = [("sonnet", "Sonnet"), ("opus", "Opus")];
 
@@ -82,31 +80,6 @@ async fn run(
     printed
 }
 
-async fn row(socket: &Path, id: &str) -> SessionInfo {
-    let mut shown = Vec::new();
-    session::show(
-        socket,
-        &Which::Id(id.to_string()),
-        &|_| None,
-        true,
-        &mut shown,
-    )
-    .await
-    .expect("shown");
-    serde_json::from_slice(&shown).expect("a row")
-}
-
-fn repository(at: &Path) {
-    std::fs::create_dir(at).expect("repo dir");
-    for args in [
-        &["init", "-q", "-b", "main"][..],
-        &["commit", "-q", "--allow-empty", "-m", "first"][..],
-    ] {
-        let ran = fixture_git(at).args(args).output().expect("git runs");
-        assert!(ran.status.success(), "{ran:?}");
-    }
-}
-
 #[tokio::test]
 async fn every_recipe_runs_as_written() {
     let runner = config_options_stub_runner_declaring("stub", &RECIPE_MODELS);
@@ -133,15 +106,8 @@ async fn every_recipe_runs_as_written() {
     .expect("the calling session starts");
     let started: serde_json::Value = serde_json::from_slice(&started).expect("json");
     let calling_id = started["sessionId"].as_str().expect("an id").to_string();
-    let calling = row(&daemon.instance.socket(), &calling_id).await;
-    let adapter = calling.uniji.adapter.clone();
-    let agent = calling.uniji.agent_session_id.clone();
-    let inside = move |name: &str| match name {
-        "UNIJI_ADAPTER" => Some(adapter.clone()),
-        "UNIJI_GENERATION" => Some("1".to_string()),
-        "CLAUDE_CODE_SESSION_ID" => agent.clone(),
-        _ => None,
-    };
+    let calling = row_of(&daemon, &calling_id).await;
+    let inside = inside(&calling);
 
     let context = SessionContext {
         instance: &daemon.instance,
@@ -157,7 +123,7 @@ async fn every_recipe_runs_as_written() {
     }
 
     assert!(variables.contains_key("ID"), "a recipe captures the id");
-    let calling = row(&daemon.instance.socket(), &calling_id).await;
+    let calling = row_of(&daemon, &calling_id).await;
     assert_eq!(calling.title, "Parser fixed, ready for review");
     assert_eq!(calling.archived, Some(true));
 }

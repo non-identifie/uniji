@@ -9,6 +9,7 @@ use std::sync::Arc;
 use insta::assert_json_snapshot;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
+use uniji_hermes::Hub;
 use uniji_hermes::testing::FakeHermes;
 use uniji_protocol::elicitation::{ElicitationRequestedNotification, RespondElicitationRequest};
 use uniji_protocol::event::Event;
@@ -108,7 +109,7 @@ async fn the_taped_clarify_is_raised_and_answered_as_it_was_on_the_tape() {
     assert_eq!(asked.session_id, session());
     assert_eq!(
         uniji_server::question_id::minted(&session(), &asked.elicitation_id.0),
-        Some("hermes-elicitation-1"),
+        Some(format!("hermes-{id}").as_str()),
         "docs/protocol/permissions.md § A question's id"
     );
     let _snapshots = common::snapshots().bind_to_scope();
@@ -252,8 +253,17 @@ async fn a_clarify_still_open_on_resume_is_raised() {
     assert_json_snapshot!(fake.replies());
 }
 
+fn resumed_waiting_on_a_question() -> Value {
+    json!({
+        "session_id": runtime(),
+        "messages": [],
+        "running": true,
+        "open_requests": [{"id": "srq-1", "method": "clarify", "params": one_question()}],
+    })
+}
+
 #[tokio::test]
-async fn a_clarify_raised_again_after_a_drop_answers_only_under_its_new_id() {
+async fn a_clarify_raised_again_after_a_drop_is_answered_under_the_id_it_had() {
     let (fake, hub) = connected().await;
     let fake = Arc::new(fake);
     opened(&hub).await;
@@ -263,28 +273,47 @@ async fn a_clarify_raised_again_after_a_drop_answers_only_under_its_new_id() {
 
     fake.drop_connections();
     assert_eq!(resolved_action(&mut events).await, "cancel");
-    fake.answer_next(
-        "session.resume",
-        Ok(json!({
-            "session_id": runtime(),
-            "messages": [],
-            "running": true,
-            "open_requests": [{"id": "srq-1", "method": "clarify", "params": one_question()}],
-        })),
-    );
-    opened(&hub).await;
-    let again = requested(&mut events).await;
-    let stale = hub
+    let dropped = hub
         .respond_elicitation(respond(&first, json!({"action": "decline"})))
         .await
-        .expect_err("the first raise is settled");
+        .expect_err("the socket that asked is gone");
+    fake.answer_next("session.resume", Ok(resumed_waiting_on_a_question()));
+    opened(&hub).await;
+    let again = requested(&mut events).await;
+    hub.respond_elicitation(respond(&first, json!({"action": "decline"})))
+        .await
+        .expect("the same question");
 
-    assert_ne!(first.elicitation_id, again.elicitation_id);
+    assert_eq!(first.elicitation_id, again.elicitation_id);
     assert_eq!(
-        stale.code,
+        dropped.code,
         uniji_protocol::envelope::error_code::UNKNOWN_ELICITATION
     );
-    assert_eq!(opened(&hub).await.pending_elicitations, [again]);
+    common::until_reply(&fake, "srq-1").await;
+    assert_eq!(opened(&hub).await.pending_elicitations, []);
+}
+
+/// A kept answer is sent to whatever its id names, so the next run may not give it to another.
+#[tokio::test]
+async fn a_question_keeps_its_id_across_a_translator_restart() {
+    let mut ids = Vec::new();
+    let fake = FakeHermes::start(common::USERNAME, common::PASSWORD).await;
+    fake.play(TAPE);
+    for _ in 0..2 {
+        let hub = Hub::connect(common::login(fake.url(), common::PASSWORD))
+            .await
+            .expect("connects");
+        fake.answer_next("session.resume", Ok(resumed_waiting_on_a_question()));
+        let mut events = hub.events();
+        opened(&hub).await;
+        ids.push(requested(&mut events).await.elicitation_id);
+    }
+
+    assert_eq!(ids[0], ids[1]);
+    assert_eq!(
+        uniji_server::question_id::minted(&session(), &ids[0].0),
+        Some("hermes-srq-1")
+    );
 }
 
 #[tokio::test]

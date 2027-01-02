@@ -17,7 +17,7 @@ use self::redial::reconnect;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -29,10 +29,9 @@ use uniji_protocol::elicitation::{
     CreateElicitationResponse, ElicitationId, ElicitationRequestedNotification, RaisedMode,
     RespondElicitationRequest,
 };
+use uniji_protocol::entry::EntryId;
 use uniji_protocol::entry::{EntryBody, TranscriptEntry, v2};
-use uniji_protocol::entry::{EntryId, TranscriptReplacedNotification};
 use uniji_protocol::envelope::RpcError;
-use uniji_protocol::event::Event;
 use uniji_protocol::file::UploadFileRequest;
 use uniji_protocol::initialize::AdvertisedAgent;
 use uniji_protocol::permission::{PermissionRequestedNotification, RespondPermissionRequest};
@@ -55,19 +54,21 @@ use uniji_protocol::session_options::{
     InitialSessionConfigOption, SessionOptionsRequest, SessionOptionsResponse,
 };
 use uniji_server::asks::{AskScope, Asks, Raised, Request as _};
-use uniji_server::backend::{Emitted, Reply, Withdraw, Withdrawal};
+use uniji_server::backend::{Emitted, Reply, Withdraw, Withdrawal, encoded};
 use uniji_server::fold;
 use uniji_server::hand_over::{HandOver, HandOvers};
 use uniji_server::held::Uploads;
-use uniji_server::list_feed::{ListFeed, Rows};
+use uniji_server::list_feed::{ListFeed, Reading, Rows};
+use uniji_server::percent::encode;
 use uniji_server::pipe::{Refused, TooOld, Unreachable};
 use uniji_server::prompt_text::text_with_links;
 use uniji_server::questions::Pending;
 use uniji_server::sink::{SessionChange, TranscriptSink};
 use uniji_server::snapshot::SnapshotHold;
 use uniji_server::submissions::Submissions;
+use uniji_server::sync::locked;
 use uniji_server::transcript::{
-    Origin, Sink, Transcript, config_changed, end_turn, let_go_of_turn,
+    Origin, Sink, Transcript, end_turn, let_go_of_turn, transcript_replaced,
 };
 use uniji_server::upload::MAX_UPLOAD;
 use uniji_server::upstream_link::UpstreamLinkGauge;
@@ -108,28 +109,15 @@ const HEADLINE_ROWS: usize = 40;
 const LISTED: usize = 200;
 fn row_path(id: &str, profile: Option<&str>) -> String {
     match profile {
-        Some(profile) => format!("/api/sessions/{id}?profile={}", query_escaped(profile)),
+        Some(profile) => format!("/api/sessions/{id}?profile={}", encode(profile)),
         None => format!("/api/sessions/{id}"),
     }
 }
 
 fn profile_scope(profile: Option<&str>) -> String {
     profile.map_or_else(String::new, |profile| {
-        format!("&profile={}", query_escaped(profile))
+        format!("&profile={}", encode(profile))
     })
-}
-
-/// RFC 3986 § 2.3: every byte outside the unreserved set is percent-encoded.
-fn query_escaped(value: &str) -> String {
-    value
-        .bytes()
-        .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                char::from(byte).to_string()
-            }
-            _ => format!("%{byte:02X}"),
-        })
-        .collect()
 }
 
 /// `GET /api/sessions` refuses a `limit` above 100.
@@ -148,6 +136,12 @@ const RECONNECT_CAP: Duration = Duration::from_secs(30);
 const RESUME_PROBE: Duration = Duration::from_secs(3);
 /// Hermes' requests raised to clients; every other one is refused.
 const RAISED: &[&str] = &["approval", "clarify"];
+
+/// Hermes' own id for the prompt `request` asks, which its plugin hooks name it by too: the
+/// dashboard's relay prefixes it (`hermes_cli/web_server_session_relay_prompts.py`).
+fn prompt_id(request: &str) -> &str {
+    request.strip_prefix("relay-prompt-").unwrap_or(request)
+}
 
 fn connection_closed() -> RpcError {
     RpcError::unreachable(
@@ -560,9 +554,6 @@ pub struct Hub {
     unplaced: StdMutex<VecDeque<GatewayEvent>>,
     refreshing: AtomicBool,
     stale: AtomicBool,
-    /// Hermes raises a clarify again under its own request id on resume, so
-    /// each raise gets an id of its own and an answer to the old one is refused.
-    elicitations_raised: AtomicU64,
     events: broadcast::Sender<Emitted>,
     bot_idle: StdMutex<Duration>,
     /// Uploads, and the images prompts carried, which their `user_message` links.
@@ -623,7 +614,7 @@ impl Live {
         if *self.steers.borrow() > 0 {
             held.push("steer");
         }
-        if !locked_queue(&self.waiting).is_empty() {
+        if !locked(&self.waiting).is_empty() {
             held.push("waiting prompt");
         }
         if locked(&self.cut).is_some() {
@@ -703,7 +694,7 @@ fn reraise(gateway: &Arc<Gateway>, open_requests: &[Value], queue: &mpsc::Unboun
 
 /// The waiting prompt the gateway admitted as `admission`.
 fn admitted_prompt(live: &Live, admission: &str) -> Option<Waiting> {
-    let mut waiting = locked_queue(&live.waiting);
+    let mut waiting = locked(&live.waiting);
     let at = waiting
         .iter()
         .position(|queued| queued.admission.as_deref() == Some(admission))?;
@@ -717,14 +708,6 @@ fn take_queued(waiting: &mut VecDeque<Waiting>, queued: &[u64]) -> Vec<Waiting> 
         .partition(|prompt| queued.contains(&prompt.id));
     *waiting = kept;
     Vec::from(taken)
-}
-
-fn locked_queue(mutex: &StdMutex<VecDeque<Waiting>>) -> MutexGuard<'_, VecDeque<Waiting>> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn locked<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The running `terminal` call an approval asks about: Hermes names no call on the request,
@@ -1052,8 +1035,7 @@ async fn command_catalog(gateway: &Gateway, params: Value) -> Option<commands::C
 }
 
 fn accepted(entry: EntryId) -> Reply {
-    serde_json::to_value(PromptResponse::new(fold::minted_message_id(entry)))
-        .map_err(|error| RpcError::internal_error(error.to_string()))
+    encoded(&PromptResponse::new(fold::minted_message_id(entry)))
 }
 
 /// Outside the protocol's method set: installing a push
@@ -1281,7 +1263,6 @@ impl Hub {
             unplaced: StdMutex::new(VecDeque::new()),
             refreshing: AtomicBool::new(false),
             stale: AtomicBool::new(false),
-            elicitations_raised: AtomicU64::new(0),
             events,
             bot_idle: StdMutex::new(BOT_IDLE),
             uploads: Uploads::default(),
@@ -1473,8 +1454,7 @@ impl Hub {
         uniji_server::most_recent_first(&mut sessions);
         let left_out = left_out.or(unread).or(archive_unread);
         let result = ListSessionsResponse::new(sessions, seq).with_partial(left_out.is_some());
-        let result = serde_json::to_value(result)
-            .map_err(|error| RpcError::internal_error(error.to_string()))?;
+        let result = encoded(&result)?;
         Ok((result, left_out))
     }
 
@@ -1524,7 +1504,7 @@ impl Hub {
         opened.earlier = opened
             .earlier
             .or_else(|| older::marker(transcript.entries(), unread.as_ref()));
-        serde_json::to_value(opened).map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&opened)
     }
 
     /// The protocol specification's *Session setup* page, § Paging a transcript
@@ -1548,7 +1528,7 @@ impl Hub {
         paged.earlier = paged
             .earlier
             .or_else(|| older::marker(transcript.entries(), unread.as_ref()));
-        serde_json::to_value(paged).map_err(|error| RpcError::internal_error(error.to_string()))
+        encoded(&paged)
     }
 
     /// Submits a prompt to its session, which starts a turn.
@@ -1628,7 +1608,7 @@ impl Hub {
                     let (entry, started) = oneshot::channel();
                     {
                         // `wind_down` sets `gone` under this lock, so no waiter outlives the clear.
-                        let mut waiting = locked_queue(&live.waiting);
+                        let mut waiting = locked(&live.waiting);
                         if !live.gone.load(Ordering::Acquire) {
                             waiting.push_back(Waiting {
                                 id: self.queued.fetch_add(1, Ordering::Relaxed),
@@ -1993,7 +1973,7 @@ impl Hub {
     async fn interrupt(&self, id: &str, live: &Live) -> Result<(), RpcError> {
         let stop = live.fences.fenced(json!({"session_id": live.runtime}));
         let gateway = self.gateway().await?;
-        let queued: Vec<u64> = locked_queue(&live.waiting)
+        let queued: Vec<u64> = locked(&live.waiting)
             .iter()
             .map(|prompt| prompt.id)
             .collect();
@@ -2003,7 +1983,7 @@ impl Hub {
             .map_err(|error| refusal(id, error))?;
         if answered["status"] == "interrupted" {
             // Hermes purges its queue with the turn.
-            let mut waiting = locked_queue(&live.waiting);
+            let mut waiting = locked(&live.waiting);
             for prompt in take_queued(&mut waiting, &queued) {
                 let _ = prompt.entry.send(Err(RpcError::request_cancelled(
                     "Hermes dropped the queued prompt with the turn it waited behind",
@@ -2072,12 +2052,7 @@ impl Hub {
             self.submissions.forget_messages(id, &dropped);
             *locked(&live.cut) = Some(cut);
         }
-        let _ = self.events.send((
-            Event::TranscriptReplaced(TranscriptReplacedNotification {
-                session_id: id.to_string(),
-            }),
-            None,
-        ));
+        let _ = self.events.send((transcript_replaced(id), None));
         Ok(())
     }
 
@@ -2146,14 +2121,13 @@ impl Hub {
             }
         };
         let transcript = live.transcript.lock().await;
-        serde_json::to_value(
-            uniji_protocol::session::forked(id, ForkHistory::Verbatim)
+        encoded(
+            &uniji_protocol::session::forked(id, ForkHistory::Verbatim)
                 .config_options(uniji_server::model_config::present(
                     &transcript.config_options,
                 ))
                 .available_commands(transcript.commands.clone()),
         )
-        .map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
     /// `session.branch_stored`'s answer. The gateway's socket serves none, and branches a held
@@ -2281,6 +2255,7 @@ impl Hub {
     /// The request's refusal, as an [`RpcError`].
     pub async fn new_session(&self, params: NewSessionRequest) -> Reply {
         let uniji = params.uniji();
+        let title = uniji_server::title::asked(&params, TITLE_LIMIT)?;
         let profile = self.profile_for(uniji.adapter.as_deref()).await?;
         if uniji.worktree.is_some() {
             return Err(RpcError::no_worktrees(
@@ -2357,16 +2332,18 @@ impl Hub {
         live.subscribed(&created);
         self.take_starting_values(id, &live, &params.config_options)
             .await;
+        // `session.create` takes a title too, but Hermes applies that one only after the first
+        // turn, which it has titled itself by then.
+        uniji_server::title::give(id, title, async |request| self.rename(request).await).await;
         self.changed(id).await;
         let transcript = live.transcript.lock().await;
-        serde_json::to_value(
-            NewSessionResponse::new(id.to_string())
+        encoded(
+            &NewSessionResponse::new(id.to_string())
                 .config_options(uniji_server::model_config::present(
                     &transcript.config_options,
                 ))
                 .available_commands(transcript.commands.clone()),
         )
-        .map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
     ///
@@ -2391,12 +2368,11 @@ impl Hub {
                 settings.chose(&value.config_id.0, &value.value);
             }
         }
-        serde_json::to_value(
-            SessionOptionsResponse::new()
+        encoded(
+            &SessionOptionsResponse::new()
                 .config_options(uniji_server::model_config::present(&settings.options()))
                 .available_commands(commands.offered().to_vec()),
         )
-        .map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
     /// `session.title` names a runtime, so a session renamed here is resumed and held.
@@ -2503,9 +2479,9 @@ impl Hub {
         ))
     }
 
-    /// A resume holds the session as an open does, clearing its archive first: an archived row
-    /// is the one `session.list` leaves out. A bot's chat is never archived, so it lists nothing;
-    /// another cached row may have been archived from Hermes since the last relist.
+    /// A resume holds the session as an open does. An archived row is one `session.list` leaves
+    /// out, and is refused. A bot's chat is never archived, so it lists nothing; another cached
+    /// row may have been archived from Hermes since the last relist.
     ///
     /// # Errors
     ///
@@ -2516,23 +2492,21 @@ impl Hub {
         let held = self.sessions.lock().await.contains_key(id.as_str());
         if !bot && (!held || locked(&self.archived).contains_key(id.as_str())) {
             let _ = self.list_sessions(ListSessionsRequest::default()).await;
-            if !self.lists(&id) {
-                self.unarchive(UnarchiveSessionRequest::new(id.clone()))
-                    .await?;
+            if !self.lists(&id) && self.find_archived(&id).await.is_some() {
+                return Err(uniji_server::placement::archived(&id));
             }
         }
         let live = self.live(&id).await?;
         self.take_starting_values(&id, &live, &params.config_options)
             .await;
         let transcript = live.transcript.lock().await;
-        serde_json::to_value(
-            ResumeSessionResponse::new()
+        encoded(
+            &ResumeSessionResponse::new()
                 .config_options(uniji_server::model_config::present(
                     &transcript.config_options,
                 ))
                 .available_commands(transcript.commands.clone()),
         )
-        .map_err(|error| RpcError::internal_error(error.to_string()))
     }
 
     /// Hermes clears its archive flag by the stored id, which returns the row to
@@ -3207,10 +3181,7 @@ impl Hub {
             session_id: stored.to_string(),
             elicitation_id: ElicitationId::new(uniji_server::question_id::of(
                 stored,
-                &format!(
-                    "hermes-elicitation-{}",
-                    self.elicitations_raised.fetch_add(1, Ordering::AcqRel) + 1
-                ),
+                &format!("hermes-{}", prompt_id(&id)),
             )),
             tool_call_id: None,
             mode: RaisedMode::Form,
@@ -3416,24 +3387,24 @@ impl Hub {
         }
         if live.transcript.lock().await.running {
             match stop_reason {
-                Some(reason) => end_turn(&sink, reason.into(), true).await,
+                Some(reason) => {
+                    uniji_server::external_links::mark_open_turn(&sink).await;
+                    end_turn(&sink, reason.into(), true).await;
+                }
                 None => let_go_of_turn(&sink).await,
             }
         }
         *turn = translate::Turn::default();
         drop(turn);
         locked(&self.rows_let_go).insert(id.to_string(), locked(&live.prompt_rows).clone());
-        locked_queue(&live.waiting).clear();
+        locked(&live.waiting).clear();
     }
 
     /// Tells subscribers a listed session's row moved.
     async fn changed(&self, id: &str) {
+        let reading = self.list.read();
         let standing = self.standing(id).await;
-        let mut listed = self.list.lock();
-        let session = listed.get(id).and_then(|row| list::summary(row, standing));
-        if let Some(session) = session {
-            listed.send_changed(session);
-        }
+        send_standing(reading, id, standing);
     }
 
     /// Hermes' skills moved: every held session reads its commands again, and says so when
@@ -3588,7 +3559,7 @@ impl Hub {
             for item in translate::event(&event, id) {
                 if matches!(
                     item,
-                    translate::Translated::TurnEnd { .. } | translate::Translated::Failed(_)
+                    translate::Translated::TurnEnd { .. } | translate::Translated::Failed { .. }
                 ) {
                     translate::settle(&sink, &mut turn).await;
                     self.link_open_turn(&sink).await;
@@ -3670,7 +3641,7 @@ impl Hub {
             Stored::Prompt { text, .. } => {
                 // Callers resume from their answers in any order, so the queue is not submission order.
                 let stored = StoredPrompt(text);
-                let mut waiting = locked_queue(&live.waiting);
+                let mut waiting = locked(&live.waiting);
                 waiting
                     .iter()
                     .position(|queued| stored.is(&queued.text, &queued.staged))
@@ -3844,12 +3815,7 @@ impl Hub {
     ) {
         let (unheard, _) = broadcast::channel(1);
         self.fold_stored(id, live, turn, history, 0, &unheard).await;
-        let sink = Sink {
-            session_id: id,
-            transcript: &live.transcript,
-            events: &unheard,
-            origin: Origin::default(),
-        };
+        let sink = Sink::now(id, &live.transcript, &unheard);
         self.relink(&sink).await;
     }
 
@@ -3860,12 +3826,7 @@ impl Hub {
 
     /// Keeps the answered prompt keys: a reconnect changes no message a key names.
     fn announce_replaced(&self, id: &str) {
-        let _ = self.events.send((
-            Event::TranscriptReplaced(TranscriptReplacedNotification {
-                session_id: id.to_string(),
-            }),
-            None,
-        ));
+        let _ = self.events.send((transcript_replaced(id), None));
     }
 
     /// Hands back the lease on a bot's chat nothing has touched for the idle bound, so a delivery
@@ -3958,28 +3919,24 @@ impl Hub {
                 list::place(row, &stored);
                 row["source"] = stored["source"].clone();
             }
-            if let Some(headline) = self
-                .headline(&id, profiles::row_profile(row).map(ToString::to_string))
-                .await
-            {
-                row[list::HEADLINE_KEY] = json!(headline);
-            }
+            let held = self
+                .list
+                .lock()
+                .get(&id)
+                .and_then(|held| held.get(list::REPLIED_KEY).cloned());
+            let page = self
+                .latest_rows(&id, profiles::row_profile(row).map(ToString::to_string))
+                .await;
+            bots::place_latest(row, page.as_deref(), HEADLINE_ROWS, held);
         }
         Some(rows)
     }
 
-    /// Read off the chat's latest rows; `None` when they cannot be read, which leaves
-    /// `profiles.list`'s preview to read, and `Some(None)` when the chat shows nothing.
-    async fn headline(&self, id: &str, profile: Option<String>) -> Option<Option<String>> {
+    async fn latest_rows(&self, id: &str, profile: Option<String>) -> Option<Vec<Value>> {
         let scope = profile_scope(profile.as_deref());
         let path = format!("/api/sessions/{id}/messages?order=latest&limit={HEADLINE_ROWS}{scope}");
         let page = self.dashboard_get(&path).await?;
-        let rows = page["messages"].as_array()?;
-        match bots::headline(rows) {
-            Some(headline) => Some(Some(headline)),
-            None if rows.len() < HEADLINE_ROWS => Some(None),
-            None => None,
-        }
+        page["messages"].as_array().cloned()
     }
 
     /// Asks for the transcript as Hermes renders it, which only the gateway's own socket
@@ -4092,14 +4049,7 @@ impl Hub {
             .await
             .map_err(|error| gateway_failure(&error))?;
         let roster = self.roster();
-        profiles::resolve(&roster, agent).cloned().ok_or_else(|| {
-            let known: Vec<String> = roster.iter().map(Profile::agent_id).collect();
-            RpcError::unknown_agent(
-                agent,
-                format!("this server has no agent {agent}"),
-                Some(&known),
-            )
-        })
+        uniji_server::offered(&roster, agent, Profile::agent_id).cloned()
     }
 
     /// Every profile's rows `session.list` shows, a named profile's tagged with it. A named
@@ -4342,10 +4292,7 @@ impl Hub {
         body: Option<&Value>,
     ) -> Result<PluginAnswer, RpcError> {
         let path = match profile {
-            Some(profile) => format!(
-                "/api/plugins/uniji/{path}?profile={}",
-                query_escaped(profile)
-            ),
+            Some(profile) => format!("/api/plugins/uniji/{path}?profile={}", encode(profile)),
             None => format!("/api/plugins/uniji/{path}"),
         };
         let answer = self.signed_in(method, &path, body).await?;
@@ -4628,12 +4575,25 @@ async fn fold_queue(
     }
 }
 
+/// Sends the row of `id` with the `standing` that `reading` brought.
+fn send_standing(reading: Reading<'_, Value>, id: &str, standing: Option<Standing>) {
+    let Some(mut listed) = reading.finish_row(id) else {
+        return;
+    };
+    let session = listed.get(id).and_then(|row| list::summary(row, standing));
+    if let Some(session) = session {
+        listed.send_changed(session);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
     use super::*;
     use crate::testing::FakeHermes;
+    use uniji_protocol::event::Event;
+    use uniji_protocol::session::SessionState;
 
     #[test]
     fn a_stored_prompt_is_its_text_or_its_caption_and_the_images_staged_with_it() {
@@ -4740,6 +4700,53 @@ mod tests {
         .await
         .expect("the row reaches clients");
         assert_eq!(renamed, id);
+    }
+
+    #[tokio::test]
+    async fn a_standing_read_before_the_one_sent_last_is_not_sent_over_it() {
+        let fake = FakeHermes::start("operator", "secret").await;
+        fake.play(include_str!("../tests/fixtures/recorded.tape.jsonl"));
+        let hub = Hub::connect(Login {
+            url: fake.url(),
+            username: "operator".into(),
+            password: "secret".into(),
+        })
+        .await
+        .expect("connects");
+        let gateway = hub.gateway().await.expect("a gateway");
+        hub.list.lock().put("s1", json!({"id": "s1", "title": ""}));
+        let live = hub
+            .hold(
+                &gateway,
+                "s1",
+                "r1".into(),
+                History::EMPTY,
+                (Transcript::default(), None),
+                &[],
+            )
+            .await
+            .expect("held");
+        let mut events = hub.events();
+        live.transcript.lock().await.running = true;
+        let held_back = hub.list.read();
+        let running = hub.standing("s1").await;
+        hub.list
+            .lock()
+            .alter("s1", |row| row["title"] = json!("Renamed"));
+
+        live.transcript.lock().await.running = false;
+        hub.changed("s1").await;
+        send_standing(held_back, "s1", running);
+
+        let last = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|(event, _)| match event {
+                Event::SessionChanged(changed) => Some(changed.session),
+                _ => None,
+            })
+            .last()
+            .expect("a row was sent");
+        assert_eq!(*last.status(), SessionState::Idle);
+        assert_eq!(last.title, "Renamed");
     }
 
     #[tokio::test]

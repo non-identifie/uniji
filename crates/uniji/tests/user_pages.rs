@@ -3,7 +3,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::process::Command;
+use crate::support;
 
 const PAGES: [&str; 2] = ["docs/install.md", "docs/quickstart.md"];
 
@@ -32,17 +32,9 @@ fn commands_in_code_blocks(markdown: &str) -> Vec<(usize, String)> {
 
 fn help(path: &[&str]) -> Result<String, String> {
     let home = tempfile::tempdir().expect("a home");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_uniji"));
-    for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("UNIJI_") {
-            command.env_remove(name);
-        }
-    }
-    let output = command
+    let output = support::uniji(home.path())
         .args(path)
         .arg("--help")
-        .env("HOME", home.path())
-        .env("XDG_CONFIG_HOME", home.path().join(".config"))
         .output()
         .expect("the binary runs");
     let stdout = String::from_utf8(output.stdout).expect("utf-8 output");

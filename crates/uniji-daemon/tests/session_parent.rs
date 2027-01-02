@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
+use crate::calls::listed;
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::proxy::TraceLog;
 use uniji_daemon::state::SharedState;
@@ -13,8 +14,7 @@ use uniji_protocol::meta::{self, key};
 use uniji_protocol::prompt::IdempotencyKey;
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{
-    ListSessionsRequest, ListSessionsResponse, NewSessionRequest, NewSessionResponse, SessionInfo,
-    SessionNewMeta, SessionOrigin,
+    NewSessionRequest, NewSessionResponse, SessionNewMeta, SessionOrigin,
 };
 
 fn daemon() -> Arc<SharedState> {
@@ -45,18 +45,6 @@ async fn start(
         .to_string())
 }
 
-async fn rows(state: &Arc<SharedState>) -> Vec<SessionInfo> {
-    let result = handle_request(
-        ClientRequest::ListSessions(ListSessionsRequest::default()),
-        state,
-    )
-    .await
-    .expect("lists");
-    serde_json::from_value::<ListSessionsResponse>(result)
-        .expect("decodes")
-        .sessions
-}
-
 #[tokio::test]
 async fn a_start_naming_a_parent_lists_under_it() {
     let state = daemon();
@@ -65,7 +53,7 @@ async fn a_start_naming_a_parent_lists_under_it() {
         .expect("starts");
     let child = start(&state, under(&parent)).await.expect("starts");
 
-    let rows = rows(&state).await;
+    let rows = listed(&state).await;
     let place_of = |id: &str| {
         let row = rows.iter().find(|row| row.id == id).expect("listed");
         (row.uniji.parent.clone(), row.uniji.origin.clone())
@@ -90,7 +78,7 @@ async fn a_start_naming_an_unknown_parent_is_refused() {
 
     assert_eq!(refused.code, error_code::INVALID_PARAMS);
     assert!(refused.message.contains("nobody"), "{}", refused.message);
-    assert_eq!(rows(&state).await.len(), 0);
+    assert_eq!(listed(&state).await.len(), 0);
 }
 
 #[tokio::test]

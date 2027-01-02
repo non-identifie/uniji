@@ -1,5 +1,6 @@
-//! A person moving a session in the list. The protocol specification's *Session setup* page,
-//! § Moving a session, states the rules.
+//! A person moving a session in the list, or detaching a side chat from its parent. The protocol
+//! specification's *Session setup* page, § Moving a session and § Detaching a side chat, states
+//! the rules.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,29 @@ pub struct SetParentRequest {
 /// The answer to `_sh.uniji/session/set_parent`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SetParentResponse {}
+
+/// What a row says of a side chat still tied to its parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SideChat {
+    /// `_sh.uniji/session/detach` is served for it.
+    pub detachable: bool,
+}
+
+/// `_sh.uniji/session/detach`'s params: the side chat to make a session of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DetachRequest {
+    /// The side chat to detach.
+    pub session_id: SessionId,
+}
+
+/// The answer to `_sh.uniji/session/detach`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DetachResponse {
+    /// The session's id from now on, which may differ from the one asked.
+    pub session_id: SessionId,
+}
 
 #[cfg(test)]
 mod tests {

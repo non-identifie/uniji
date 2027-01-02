@@ -19,7 +19,7 @@ path = "src/lib.rs"
 
 [features]
 # Exposes `testing::FakeHydra`, a scripted hydra-acp daemon, to tests.
-testing = []
+testing = ["uniji-server/testing"]
 
 [[test]]
 name = "integration"

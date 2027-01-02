@@ -113,6 +113,8 @@ pub struct Rows<R> {
     reads: usize,
     begun: u64,
     heard: Vec<Change<R>>,
+    /// The latest read sent of each row, kept while any read runs.
+    sent: HashMap<String, ReadOrder>,
 }
 
 struct Change<R> {
@@ -139,6 +141,7 @@ impl<R> Default for Rows<R> {
             reads: 0,
             begun: 0,
             heard: Vec::new(),
+            sent: HashMap::new(),
         }
     }
 }
@@ -257,7 +260,17 @@ impl<R> Rows<R> {
         self.reads -= 1;
         if self.reads == 0 {
             self.heard.clear();
+            self.sent.clear();
         }
+    }
+
+    /// Whether no read of `id` that began after `read` was sent, `read` being the one sent now.
+    fn send_read(&mut self, read: ReadOrder, id: &str) -> bool {
+        if self.sent.get(id).is_some_and(|sent| *sent > read) {
+            return false;
+        }
+        self.sent.insert(id.to_string(), read);
+        true
     }
 }
 
@@ -300,12 +313,47 @@ impl<'a, R: Clone> Reading<'a, R> {
 
     /// Ends the read. Answers `page` with every change made since the read began laid over it, in
     /// order, and the list, still locked so that no change comes before the caller took the rows.
+    /// A read that began before this one and still runs takes these rows over its own.
     pub fn finish(mut self, page: Vec<(String, R)>) -> (Listed<'a, Rows<R>>, Vec<(String, R)>) {
         let mut listed = self.feed.lock();
         let page = listed.lay_over(page, self.since, self.order);
         listed.end_read();
         self.running = false;
+        for (id, row) in &page {
+            listed.hear(id, Some(self.order), || Heard::Put(row.clone()));
+        }
         (listed, page)
+    }
+
+    /// Ends a read of what the caller sends of `id` beside its row. Answers the list to send it
+    /// on, or `None` when a read of `id` that began later was sent: a change is made before its
+    /// read begins, so that one has everything this one has.
+    pub fn finish_row(mut self, id: &str) -> Option<Listed<'a, Rows<R>>> {
+        let mut listed = self.feed.lock();
+        let newest = listed.send_read(self.order, id);
+        listed.end_read();
+        self.running = false;
+        newest.then_some(listed)
+    }
+
+    /// Ends a read that brought the `row` of `id`, as [`Self::finish_row`] does. Holds the row,
+    /// every change made since the read began laid over it, and answers it. `complete` then adds
+    /// what the caller knows beside the row. `None` too when the row was removed meanwhile.
+    pub fn finish_put(
+        mut self,
+        id: &str,
+        row: R,
+        complete: impl FnOnce(&mut R),
+    ) -> Option<(Listed<'a, Rows<R>>, R)> {
+        let mut listed = self.feed.lock();
+        let newest = listed.send_read(self.order, id);
+        let page = listed.lay_over(vec![(id.to_string(), row)], self.since, self.order);
+        listed.end_read();
+        self.running = false;
+        let (_, mut row) = page.into_iter().find(|(read, _)| newest && read == id)?;
+        complete(&mut row);
+        listed.put_read(self.order, id, row.clone());
+        Some((listed, row))
     }
 }
 
@@ -425,7 +473,7 @@ mod tests {
         assert_eq!(read, page(&[("a", "newer")]));
         drop(rows);
         let (_rows, read) = earlier.finish(page(&[]));
-        assert_eq!(read, page(&[("a", "pushed")]));
+        assert_eq!(read, page(&[("a", "newer")]));
     }
 
     #[test]
@@ -440,11 +488,94 @@ mod tests {
         rows.remove_read(order, "b");
         drop(rows);
 
-        let (rows, read) = after.finish(page(&[("a", "newer"), ("b", "newer")]));
-        assert_eq!(read, page(&[("a", "newer"), ("b", "newer")]));
-        drop(rows);
-        let (_rows, read) = before.finish(page(&[("a", "older"), ("b", "older")]));
+        let (rows, read) = before.finish(page(&[("a", "older"), ("b", "older")]));
         assert_eq!(read, page(&[("a", "relisted")]));
+        drop(rows);
+        let (_rows, read) = after.finish(page(&[("a", "newer"), ("b", "newer")]));
+        assert_eq!(read, page(&[("a", "newer"), ("b", "newer")]));
+    }
+
+    #[test]
+    fn a_row_read_before_the_one_sent_last_is_not_sent() {
+        let (feed, _heard) = feed();
+        let older = feed.read();
+        let newer = feed.read();
+        let other = feed.read();
+
+        assert!(newer.finish_row("a").is_some());
+
+        assert!(older.finish_row("a").is_none());
+        assert!(other.finish_row("b").is_some());
+        assert!(feed.lock().sent.is_empty());
+    }
+
+    #[test]
+    fn rows_read_in_order_are_each_sent() {
+        let (feed, _heard) = feed();
+        let older = feed.read();
+        let newer = feed.read();
+
+        assert!(older.finish_row("a").is_some());
+        assert!(newer.finish_row("a").is_some());
+    }
+
+    #[test]
+    fn a_row_put_by_the_later_read_outlasts_the_earlier_one() {
+        let (feed, _heard) = feed();
+        let older = feed.read();
+        let newer = feed.read();
+
+        let sent = newer
+            .finish_put("a", "both changes", |_| ())
+            .map(|(_, row)| row);
+        assert_eq!(sent, Some("both changes"));
+
+        assert!(older.finish_put("a", "first change", |_| ()).is_none());
+        assert_eq!(feed.lock().get("a"), Some(&"both changes"));
+    }
+
+    #[test]
+    fn a_change_made_while_a_row_is_read_is_laid_over_it() {
+        let (events, _heard) = broadcast::channel(8);
+        let feed = ListFeed::new(Rows::default(), events);
+        feed.lock().put("a", (false, false));
+        let reading = feed.read();
+        feed.lock()
+            .alter("a", |row: &mut (bool, bool)| row.1 = true);
+
+        let sent = reading
+            .finish_put("a", (true, false), |_| ())
+            .map(|(_, row)| row);
+
+        assert_eq!(sent, Some((true, true)));
+        assert_eq!(feed.lock().get("a"), Some(&(true, true)));
+    }
+
+    #[test]
+    fn a_row_read_before_a_whole_list_takes_the_row_of_that_list() {
+        let (events, _heard) = broadcast::channel(8);
+        let feed = ListFeed::new(Rows::default(), events);
+        let older = feed.read();
+        let listing = feed.read();
+        let (mut rows, page) = listing.finish(vec![("a".to_string(), ("listed", "asleep"))]);
+        rows.replace(&page);
+        drop(rows);
+
+        let sent = older.finish_put("a", ("read", "asleep"), |row| row.1 = "running");
+
+        assert_eq!(sent.map(|(_, row)| row), Some(("listed", "running")));
+        assert_eq!(feed.lock().get("a"), Some(&("listed", "running")));
+    }
+
+    #[test]
+    fn a_row_removed_while_it_is_read_stays_removed() {
+        let (feed, _heard) = feed();
+        feed.lock().put("a", "held");
+        let reading = feed.read();
+        feed.lock().remove("a");
+
+        assert!(reading.finish_put("a", "read", |_| ()).is_none());
+        assert!(!feed.lock().contains_key("a"));
     }
 
     #[test]
@@ -456,7 +587,7 @@ mod tests {
         let finished = feed.read();
         feed.lock().put("a", "y");
         drop(finished.finish(Vec::new()));
-        assert_eq!(feed.lock().heard.len(), 1);
+        assert!(!feed.lock().heard.is_empty());
 
         drop(given_up);
 

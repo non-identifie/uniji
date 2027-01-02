@@ -10,11 +10,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+use crate::calls::{
+    close, is_running, listed, new_session_on, open_session, prompt, settled, turn_running,
+};
 use tokio::sync::broadcast;
 use uniji_daemon::ipc::handle_request;
 use uniji_daemon::proxy::TraceLog;
 use uniji_daemon::sequence::SequencedEvent;
-use uniji_daemon::state::{SharedState, TurnControl};
+use uniji_daemon::state::SharedState;
 use uniji_daemon::steer::PROMPT_REQUIRED;
 use uniji_daemon::testing::{
     Gate, PromptLog, SteerAnswer, SteerLog, exiting_runner, said, steering_stub_runner, stub_runner,
@@ -29,10 +32,6 @@ use uniji_protocol::{
         PromptResponse,
     },
     request::ClientRequest,
-    session::{
-        ListSessionsResponse, NewSessionRequest, NewSessionResponse, OpenSessionRequest,
-        OpenSessionResponse, SessionId,
-    },
 };
 
 /// How long a test waits for something that should happen.
@@ -114,38 +113,6 @@ fn serving(
     (state, events, steers)
 }
 
-async fn new_session_on(state: &Arc<SharedState>, adapter: &str) -> SessionId {
-    let result = handle_request(
-        ClientRequest::NewSession(
-            NewSessionRequest {
-                cwd: None,
-                config_options: Vec::new(),
-                ..NewSessionRequest::default()
-            }
-            .with_adapter(adapter.to_string()),
-        ),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string()
-}
-
-async fn prompt(state: &Arc<SharedState>, session_id: &str) {
-    handle_request(
-        ClientRequest::Prompt(uniji_protocol::prompt::PromptRequest::text(
-            session_id.to_string(),
-            "take a while".to_string(),
-        )),
-        state,
-    )
-    .await
-    .expect("the prompt is accepted");
-}
-
 async fn steer(state: &Arc<SharedState>, session_id: &str) -> Result<PromptResponse, RpcError> {
     steer_with(state, session_id, vec![ContentBlock::from(STEERED)]).await
 }
@@ -201,16 +168,6 @@ async fn until_said(state: &Arc<SharedState>, session_id: &str, expected: &[&str
     );
 }
 
-async fn until_settled(state: &Arc<SharedState>, session_id: &str) {
-    tokio::time::timeout(SOON, async {
-        while is_running(state, session_id).await {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("every accepted turn ends");
-}
-
 async fn until_received(steers: &SteerLog, count: usize) {
     tokio::time::timeout(SOON, async {
         while steers.received().len() < count {
@@ -232,45 +189,6 @@ async fn cancel(state: &Arc<SharedState>, session_id: &str) {
     )
     .await
     .expect("a running turn can be cancelled");
-}
-
-async fn open_session(state: &Arc<SharedState>, session_id: &str) -> OpenSessionResponse {
-    let result = handle_request(
-        ClientRequest::OpenSession(OpenSessionRequest {
-            session_id: session_id.to_string(),
-            limit: None,
-        }),
-        state,
-    )
-    .await
-    .expect("the session is in the session list");
-    serde_json::from_value(result).expect("decodes")
-}
-
-/// Waits until the session is actually running a turn — `prompt` acknowledges
-/// the send, and the turn is driven by a task the acknowledgement does not
-/// wait for.
-async fn turn_running(state: &Arc<SharedState>, session_id: &str) {
-    tokio::time::timeout(SOON, async {
-        loop {
-            if is_running(state, session_id).await {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the prompt must start a turn");
-}
-
-async fn is_running(state: &Arc<SharedState>, session_id: &str) -> bool {
-    let sessions = state.sessions.lock().await;
-    sessions
-        .get(session_id)
-        .expect("the session is in the session list")
-        .turn
-        .as_ref()
-        .is_some_and(TurnControl::is_running)
 }
 
 async fn user_entries(state: &Arc<SharedState>, session_id: &str) -> Vec<String> {
@@ -301,7 +219,7 @@ fn drain(events: &mut broadcast::Receiver<SequencedEvent>) -> Vec<Event> {
 async fn a_steer_the_agent_injected_is_recorded_and_the_turn_count_holds() {
     let (state, mut events, steers) = daemon(SteerAnswer::Injected);
     let session_id = new_session_on(&state, "claude").await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "take a while").await;
     turn_running(&state, &session_id).await;
     drain(&mut events);
 
@@ -386,7 +304,7 @@ async fn user_turns(state: &Arc<SharedState>, session_id: &str) -> Vec<(u64, Str
 async fn a_steer_answered_injected_joins_the_running_turn() {
     let (state, _events, _steers) = daemon(SteerAnswer::Injected);
     let session_id = new_session_on(&state, "claude").await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "take a while").await;
     turn_running(&state, &session_id).await;
 
     steer(&state, &session_id).await.expect("steered");
@@ -401,7 +319,7 @@ async fn a_steer_answered_injected_joins_the_running_turn() {
 async fn a_steer_whose_turn_ends_first_passes_the_queued_prompts() {
     let (state, _events, steers) = daemon(SteerAnswer::PromptRequiredAfterTurn);
     let session_id = new_session_on(&state, "claude").await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "take a while").await;
     turn_running(&state, &session_id).await;
     let after = sending(&state, queued(&session_id, "queued first")).await;
 
@@ -409,7 +327,7 @@ async fn a_steer_whose_turn_ends_first_passes_the_queued_prompts() {
 
     answer(answered).await.expect("the steer opens a turn");
     answer(after).await.expect("the queued prompt runs");
-    until_settled(&state, &session_id).await;
+    settled(&state, &session_id).await;
     assert_eq!(steers.received().len(), 1, "asked once, and never again");
     assert_eq!(
         user_turns(&state, &session_id).await,
@@ -425,7 +343,7 @@ async fn a_steer_whose_turn_ends_first_passes_the_queued_prompts() {
 async fn steers_whose_turn_ends_first_keep_their_order() {
     let (state, _events, _steers) = daemon(SteerAnswer::PromptRequiredAfterTurn);
     let session_id = new_session_on(&state, "claude").await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "take a while").await;
     turn_running(&state, &session_id).await;
     let after = sending(&state, queued(&session_id, "queued first")).await;
     let first = sending(&state, queued(&session_id, "one").steering()).await;
@@ -447,7 +365,7 @@ async fn a_steer_the_agent_hands_back_mid_turn_waits_for_that_turn() {
     let (state, _events, _steers) =
         daemon_gated(SteerLog::answering(SteerAnswer::PromptRequired), &gate);
     let session_id = new_session_on(&state, "claude").await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "take a while").await;
     turn_running(&state, &session_id).await;
 
     let answering = sending(&state, queued(&session_id, STEERED).steering()).await;
@@ -456,7 +374,7 @@ async fn a_steer_the_agent_hands_back_mid_turn_waits_for_that_turn() {
     gate.open();
 
     answer(answering).await.expect("it opens the next turn");
-    until_settled(&state, &session_id).await;
+    settled(&state, &session_id).await;
     assert_eq!(
         user_turns(&state, &session_id).await,
         [(0, "take a while".to_string()), (1, STEERED.to_string())]
@@ -469,7 +387,7 @@ async fn a_steer_the_agent_hands_back_mid_turn_waits_for_that_turn() {
 async fn a_detached_turn_the_agent_started_is_recorded_once() {
     let (state, _events, _steers) = daemon(SteerAnswer::StartedNewTurn);
     let session_id = new_session_on(&state, "claude").await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "take a while").await;
     turn_running(&state, &session_id).await;
 
     steer(&state, &session_id).await.expect("served");
@@ -505,14 +423,7 @@ async fn a_steer_with_no_turn_running_opens_one() {
 async fn a_steer_to_a_closed_session_binds_it_again() {
     let (state, _events, steers) = daemon(SteerAnswer::Injected);
     let session_id = new_session_on(&state, "claude").await;
-    handle_request(
-        ClientRequest::Close(uniji_protocol::session::CloseSessionRequest::new(
-            session_id.clone(),
-        )),
-        &state,
-    )
-    .await
-    .expect("closes");
+    close(&state, &session_id).await;
 
     steer(&state, &session_id).await.expect("runs as a prompt");
 
@@ -524,7 +435,7 @@ async fn a_steer_to_a_closed_session_binds_it_again() {
 async fn steering_a_running_turn_that_takes_no_message_is_invalid_params() {
     let (state, _events, _steers) = daemon(SteerAnswer::Injected);
     let session_id = new_session_on(&state, "plain").await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "take a while").await;
     turn_running(&state, &session_id).await;
 
     let refused = steer(&state, &session_id)
@@ -562,7 +473,7 @@ async fn a_pending_steer_runs_next_after_a_cancel() {
     let steers = SteerLog::answering(SteerAnswer::PromptRequired).held_by(released.clone());
     let (state, _events) = cancellable(steers.clone());
     let session_id = new_session_on(&state, "claude").await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "take a while").await;
     turn_running(&state, &session_id).await;
     let after = sending(&state, queued(&session_id, "queued first")).await;
     let answering = sending(&state, queued(&session_id, STEERED).steering()).await;
@@ -596,7 +507,7 @@ async fn a_steer_the_agent_never_answered_is_unanswered_and_not_resent() {
         exiting_runner(runner, stop.clone()),
     )]);
     let session_id = new_session_on(&state, "claude").await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "take a while").await;
     turn_running(&state, &session_id).await;
     let asked = sending(&state, queued(&session_id, "one").steering()).await;
     until_received(&steers, 1).await;
@@ -620,20 +531,13 @@ async fn a_close_discards_the_steers_no_turn_took() {
         &Gate::closed(),
     );
     let session_id = new_session_on(&state, "claude").await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "take a while").await;
     turn_running(&state, &session_id).await;
     let asked = sending(&state, queued(&session_id, "one").steering()).await;
     until_received(&steers, 1).await;
     let waiting = sending(&state, queued(&session_id, "two").steering()).await;
 
-    handle_request(
-        ClientRequest::Close(uniji_protocol::session::CloseSessionRequest::new(
-            session_id.clone(),
-        )),
-        &state,
-    )
-    .await
-    .expect("closes");
+    close(&state, &session_id).await;
 
     let waiting = answer(waiting).await.expect_err("never sent");
     assert_eq!(waiting.code, error_code::REQUEST_CANCELLED);
@@ -649,7 +553,7 @@ fn image() -> ContentBlock {
 async fn an_image_steer_reaches_an_adapter_that_takes_images() {
     let (state, _events, steers) = daemon(SteerAnswer::Injected);
     let session_id = new_session_on(&state, "claude").await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "take a while").await;
     turn_running(&state, &session_id).await;
 
     let prompt = vec![ContentBlock::from(STEERED), image()];
@@ -669,7 +573,7 @@ async fn an_image_steer_reaches_an_adapter_that_takes_images() {
 async fn an_image_steer_to_an_imageless_session_is_refused_and_never_sent() {
     let (state, _events, steers) = daemon_declaring(SteerAnswer::Injected, PromptLog::imageless());
     let session_id = new_session_on(&state, "claude").await;
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "take a while").await;
     turn_running(&state, &session_id).await;
 
     let refused = steer_with(
@@ -691,15 +595,7 @@ async fn the_session_list_says_which_sessions_can_be_steered() {
     let steerable = new_session_on(&state, "claude").await;
     let plain = new_session_on(&state, "plain").await;
 
-    let listed = handle_request(
-        ClientRequest::ListSessions(uniji_protocol::session::ListSessionsRequest::default()),
-        &state,
-    )
-    .await
-    .expect("listed");
-    let sessions = serde_json::from_value::<ListSessionsResponse>(listed)
-        .expect("decodes")
-        .sessions;
+    let sessions = listed(&state).await;
     let steering_of = |id: &str| {
         sessions
             .iter()
@@ -715,23 +611,8 @@ async fn the_session_list_says_which_sessions_can_be_steered() {
 
     // Released, the session has no adapter connection to steer through, whatever it
     // advertised; the next prompt rebinds and re-reads the answer.
-    handle_request(
-        ClientRequest::Close(uniji_protocol::session::CloseSessionRequest::new(
-            steerable.clone(),
-        )),
-        &state,
-    )
-    .await
-    .expect("the close is served");
-    let listed = handle_request(
-        ClientRequest::ListSessions(uniji_protocol::session::ListSessionsRequest::default()),
-        &state,
-    )
-    .await
-    .expect("listed");
-    let sessions = serde_json::from_value::<ListSessionsResponse>(listed)
-        .expect("decodes")
-        .sessions;
+    close(&state, &steerable).await;
+    let sessions = listed(&state).await;
     assert_eq!(
         sessions
             .iter()
@@ -739,6 +620,9 @@ async fn the_session_list_says_which_sessions_can_be_steered() {
             .expect("listed")
             .uniji
             .capabilities,
-        uniji_protocol::session::SessionInfoCapabilities::default(),
+        uniji_protocol::session::SessionInfoCapabilities {
+            explain: Some(uniji_protocol::session::ExplainCapability::default()),
+            ..Default::default()
+        },
     );
 }

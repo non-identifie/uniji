@@ -1,15 +1,13 @@
 //! Reading a session file back: the one parser of its records.
 //!
-//! Restore folds what this yields into entries, and a replay into events; the
-//! normalisation they share — which header counts, how an older shape is
-//! lifted, where a minted id starts — lives here, so the two cannot drift.
+//! Restore folds what this yields into entries. What a record needs before that — which
+//! header counts, how an older shape is lifted, where a minted id starts — is applied here.
 
 use std::path::PathBuf;
 
 use serde::Deserialize as _;
 use serde_json::Value;
 use uniji_protocol::entry::{EntryBody, EntryId, TranscriptEntry};
-use uniji_protocol::sequence::Seq;
 
 use super::{Record, SessionHeader, lift_entry};
 use crate::pre_acp;
@@ -49,7 +47,6 @@ impl<'a> Iterator for RecordLines<'a> {
 pub(crate) fn records(contents: &str) -> Records<'_> {
     Records {
         lines: RecordLines(contents.lines().enumerate()),
-        seq: 0,
         header: None,
         highest_id: 0,
     }
@@ -57,8 +54,6 @@ pub(crate) fn records(contents: &str) -> Records<'_> {
 
 /// One line of a session file, read.
 pub(crate) struct Read {
-    /// The line's ordinal among the file's records: the seq it was written under.
-    pub(crate) seq: Seq,
     /// The line's 1-based number in the file, for a warning to name.
     pub(crate) line: usize,
     /// The format version the file's header declares, zero before headers carried one.
@@ -110,7 +105,6 @@ pub(crate) enum Change {
 /// The iterator [`records`] returns.
 pub(crate) struct Records<'a> {
     lines: RecordLines<'a>,
-    seq: Seq,
     header: Option<(Option<PathBuf>, u32)>,
     highest_id: EntryId,
 }
@@ -120,7 +114,6 @@ impl Iterator for Records<'_> {
 
     fn next(&mut self) -> Option<Read> {
         let (line, text) = self.lines.next()?;
-        self.seq += 1;
         let (cwd, version) = self
             .header
             .as_ref()
@@ -178,7 +171,6 @@ impl Iterator for Records<'_> {
             Ok(record) => ReadRecord::Other(record),
         };
         Some(Read {
-            seq: self.seq,
             line,
             version,
             record,

@@ -7,17 +7,22 @@ use anyhow::{Context, Result};
 use tokio::io::AsyncWrite;
 
 use uniji_client::daemon::{Connection, LocalDaemon, Wanted};
+use uniji_config::SERVER_NAME_SEPARATOR;
+use uniji_daemon::message_hops::framed;
+use uniji_protocol::initialize::{AgentCapabilities, AgentCapabilitiesExt as _};
 use uniji_protocol::meta::{self, key};
 use uniji_protocol::prompt::{ContentBlock, IdempotencyKey, PromptRequest, name_sender};
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{
-    DeleteSessionRequest, NewSessionRequest, NewSessionResponse, NewWorktree, SessionNewMeta,
+    DeleteSessionRequest, NewSessionRequest, NewSessionResponse, NewWorktree, SessionInfo,
+    SessionNewMeta,
 };
 use uniji_protocol::session_options::{
     InitialSessionConfigOption, SessionConfigId, SessionConfigKind, SessionConfigOption,
     SessionConfigOptionCategory, SessionConfigOptionValue, SessionOptionsRequest,
     SessionOptionsResponse, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
 };
+use uniji_server::sender::Sender;
 
 use super::caller::{self, Env};
 use super::{answered, call, write};
@@ -50,7 +55,8 @@ pub struct StartRequest {
 
 /// Starts the session and prints its id, or with `json` `{"sessionId", "cwd"}`.
 /// Starts the daemon when none runs, as `uniji run` does. Run inside a session
-/// the daemon lists, that session is the new one's parent and its first prompt's sender.
+/// the daemon lists, that session is the new one's parent and its first prompt's sender, or on a
+/// relayed server, which holds no such session, is named in the prompt's text.
 ///
 /// # Errors
 ///
@@ -66,7 +72,7 @@ pub async fn start(
 ) -> Result<()> {
     let mut connection = connect(instance, wanted).await?;
     let rows = super::rows(&mut connection).await?;
-    let parent = caller::calling_if_any(&rows, env).map(|row| row.id.clone());
+    let caller = caller::calling_if_any(&rows, env);
     let previewed = starting_values(
         request.asked(),
         &mut Previewing {
@@ -76,7 +82,7 @@ pub async fn start(
     )
     .await?;
     let chosen = previewed.as_deref().unwrap_or_default();
-    let new = new_session(&request, chosen, parent.as_deref());
+    let new = new_session(&request, chosen, caller.map(|row| row.id.as_str()));
     let created: NewSessionResponse = serde_json::from_value(
         call(&mut connection, "start", ClientRequest::NewSession(new)).await?,
     )
@@ -107,14 +113,13 @@ pub async fn start(
             .await
         }
     };
+    let relayed = is_relayed(
+        request.agent.as_deref(),
+        &connection.initialized.capabilities,
+    );
     let settled = match (settled, request.prompt.clone()) {
-        (Ok(()), Some(prompt)) => match first_prompt(&session_id, prompt) {
-            Ok(mut prompt) => {
-                if let Some(parent) = parent {
-                    name_sender(&mut prompt.meta, parent);
-                }
-                send_first(&mut connection, instance, wanted, prompt).await
-            }
+        (Ok(()), Some(text)) => match first_prompt_from(caller, relayed, &session_id, text) {
+            Ok(prompt) => send_first(&mut connection, instance, wanted, prompt).await,
             Err(error) => Err(error),
         },
         (settled, _) => settled,
@@ -214,6 +219,42 @@ fn new_session(
         );
     }
     new
+}
+
+/// Whether a start naming `agent`, or none, goes to a server the daemon relays.
+fn is_relayed(agent: Option<&str>, capabilities: &AgentCapabilities) -> bool {
+    let is_prefixed = |name: &str| name.contains(SERVER_NAME_SEPARATOR);
+    agent.map_or_else(
+        || {
+            let agents = capabilities.adapters();
+            let default = agents.iter().find(|agent| agent.available);
+            default.is_some_and(|agent| is_prefixed(&agent.name))
+        },
+        is_prefixed,
+    )
+}
+
+/// [`first_prompt`] from `caller`, the session this runs inside. A relayed server refuses a
+/// sender it does not hold, so there the text names the caller.
+fn first_prompt_from(
+    caller: Option<&SessionInfo>,
+    relayed: bool,
+    session_id: &str,
+    text: String,
+) -> Result<PromptRequest> {
+    let Some(caller) = caller else {
+        return first_prompt(session_id, text);
+    };
+    if relayed {
+        let sender = Sender {
+            session_id: caller.id.clone(),
+            title: Some(caller.title.clone()).filter(|title| !title.is_empty()),
+        };
+        return first_prompt(session_id, framed(&sender, &text));
+    }
+    let mut prompt = first_prompt(session_id, text)?;
+    name_sender(&mut prompt.meta, caller.id.clone());
+    Ok(prompt)
 }
 
 /// A session's first prompt, under a key minted for it, so that sending it
@@ -430,6 +471,28 @@ fn choose(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_is_relayed_by_the_agent_it_names_or_else_by_the_default() {
+        let offering = |agents: serde_json::Value| -> AgentCapabilities {
+            serde_json::from_value(serde_json::json!({"_meta": {"sh.uniji/agents": agents}}))
+                .expect("decodes")
+        };
+        let agent = |name: &str, available: bool| serde_json::json!({"name": name, "command": name, "available": available});
+        let own = offering(serde_json::json!([
+            agent("claude", true),
+            agent("desk/claude", true)
+        ]));
+        let none_own = offering(serde_json::json!([
+            agent("claude", false),
+            agent("desk/claude", true)
+        ]));
+
+        assert!(is_relayed(Some("desk/claude"), &own));
+        assert!(!is_relayed(Some("claude"), &none_own));
+        assert!(!is_relayed(None, &own));
+        assert!(is_relayed(None, &none_own));
+    }
 
     #[test]
     fn a_failed_cleanup_keeps_the_start_failure_and_its_kind() {

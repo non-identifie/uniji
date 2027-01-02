@@ -12,15 +12,8 @@ use super::registry::BinaryTarget;
 #[error("{0}")]
 pub struct FetchError(pub String);
 
-/// Where bytes come from; the network sits behind it so tests run offline.
-pub trait Fetch {
-    /// The bytes at `url`.
-    ///
-    /// # Errors
-    ///
-    /// When they cannot be fetched whole.
-    fn get(&self, url: &str) -> Result<Vec<u8>, FetchError>;
-}
+/// The bytes at a URL, or why they cannot be fetched whole; tests pass their own and run offline.
+pub type Fetch<'a> = &'a dyn Fn(&str) -> Result<Vec<u8>, FetchError>;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum InstallError {
@@ -65,7 +58,7 @@ pub(crate) fn install_root(
 /// Download, verify, unpack beside `install_root`, then rename into place.
 /// Returns the absolute path of the adapter's executable.
 pub(crate) fn install_binary(
-    fetch: &dyn Fetch,
+    fetch: Fetch<'_>,
     target: &BinaryTarget,
     install_root: &Path,
 ) -> Result<PathBuf, InstallError> {
@@ -75,7 +68,7 @@ pub(crate) fn install_binary(
         });
     }
     let archive = Format::of(&target.archive)?;
-    let bytes = fetch.get(&target.archive)?;
+    let bytes = fetch(&target.archive)?;
     let actual = hex(&Sha256::digest(&bytes));
     if !actual.eq_ignore_ascii_case(&target.sha256) {
         return Err(InstallError::ChecksumMismatch {
@@ -263,20 +256,12 @@ mod tests {
 
     use super::*;
 
-    struct Fixed(Vec<u8>);
-
-    impl Fetch for Fixed {
-        fn get(&self, _: &str) -> Result<Vec<u8>, FetchError> {
-            Ok(self.0.clone())
-        }
+    fn fixed(bytes: Vec<u8>) -> impl Fn(&str) -> Result<Vec<u8>, FetchError> {
+        move |_| Ok(bytes.clone())
     }
 
-    struct Never;
-
-    impl Fetch for Never {
-        fn get(&self, url: &str) -> Result<Vec<u8>, FetchError> {
-            panic!("fetched {url}");
-        }
+    fn never(url: &str) -> Result<Vec<u8>, FetchError> {
+        panic!("fetched {url}");
     }
 
     fn sha(bytes: &[u8]) -> String {
@@ -346,7 +331,7 @@ mod tests {
         wrong.sha256 = "0".repeat(64);
         let root = root(&dir);
 
-        let err = install_binary(&Fixed(bytes), &wrong, &root).expect_err("refused");
+        let err = install_binary(&fixed(bytes), &wrong, &root).expect_err("refused");
 
         assert!(
             matches!(err, InstallError::ChecksumMismatch { .. }),
@@ -360,7 +345,7 @@ mod tests {
     fn an_http_archive_is_refused_before_any_fetch() {
         let dir = tempfile::tempdir().expect("dir");
         let plain = target("http://example.com/a.tar.gz", b"");
-        let err = install_binary(&Never, &plain, &root(&dir)).expect_err("refused");
+        let err = install_binary(&never, &plain, &root(&dir)).expect_err("refused");
         assert!(matches!(err, InstallError::NotHttps { .. }));
     }
 
@@ -376,7 +361,7 @@ mod tests {
             let dir = tempfile::tempdir().expect("dir");
             let root = root(&dir);
             let command =
-                install_binary(&Fixed(bytes.clone()), &target(url, &bytes), &root).expect(url);
+                install_binary(&fixed(bytes.clone()), &target(url, &bytes), &root).expect(url);
             assert_eq!(command, root.join("agent"), "{url}");
             let mode = std::fs::metadata(&command)
                 .expect("exists")
@@ -405,7 +390,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let root = root(&dir);
 
-        install_binary(&Fixed(bytes.clone()), &target(url, &bytes), &root).expect("installs");
+        install_binary(&fixed(bytes.clone()), &target(url, &bytes), &root).expect("installs");
 
         let mode = |name: &str| {
             std::fs::metadata(root.join(name))
@@ -445,7 +430,7 @@ mod tests {
             let dir = tempfile::tempdir().expect("dir");
             let root = root(&dir);
             let err =
-                install_binary(&Fixed(bytes.clone()), &target(url, &bytes), &root).expect_err(url);
+                install_binary(&fixed(bytes.clone()), &target(url, &bytes), &root).expect_err(url);
             assert!(matches!(err, InstallError::Unpack(_)), "{url}: {err}");
             assert!(!dir.path().join("adapters/x/escape").exists(), "{url}");
             assert!(!dir.path().join("adapters/escape").exists(), "{url}");
@@ -464,10 +449,10 @@ mod tests {
 
         let mut broken = target(url, &truncated);
         broken.sha256 = sha(&truncated);
-        install_binary(&Fixed(truncated), &broken, &root).expect_err("truncated");
+        install_binary(&fixed(truncated), &broken, &root).expect_err("truncated");
         assert!(is_empty_or_absent(root.parent().expect("parent")));
 
-        install_binary(&Fixed(good.clone()), &target(url, &good), &root).expect("retry");
+        install_binary(&fixed(good.clone()), &target(url, &good), &root).expect("retry");
         assert!(root.join("agent").exists());
     }
 
@@ -481,7 +466,7 @@ mod tests {
             let bytes = tar_gz(&[("agent", b"x")]);
             let mut bad = target("https://example.com/a.tar.gz", &bytes);
             bad.cmd = cmd.clone();
-            let err = install_binary(&Fixed(bytes), &bad, &root(&dir)).expect_err(&cmd);
+            let err = install_binary(&fixed(bytes), &bad, &root(&dir)).expect_err(&cmd);
             assert!(matches!(err, InstallError::Unpack(_)), "{cmd}: {err}");
         }
         let mode = std::fs::metadata(&victim)
@@ -512,7 +497,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
 
         let err = install_binary(
-            &Fixed(bytes.clone()),
+            &fixed(bytes.clone()),
             &target("https://example.com/a.tar.gz", &bytes),
             &root(&dir),
         )
@@ -537,7 +522,7 @@ mod tests {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).expect("locks");
         let bytes = tar_gz(&[("agent", b"new")]);
         let installed = install_binary(
-            &Fixed(bytes.clone()),
+            &fixed(bytes.clone()),
             &target("https://example.com/a.tar.gz", &bytes),
             &root,
         );
@@ -556,9 +541,9 @@ mod tests {
         let root = root(&dir);
         let url = "https://example.com/a.tar.gz";
         let first = tar_gz(&[("agent", b"one"), ("old", b"stale")]);
-        install_binary(&Fixed(first.clone()), &target(url, &first), &root).expect("first");
+        install_binary(&fixed(first.clone()), &target(url, &first), &root).expect("first");
         let second = tar_gz(&[("agent", b"two")]);
-        install_binary(&Fixed(second.clone()), &target(url, &second), &root).expect("second");
+        install_binary(&fixed(second.clone()), &target(url, &second), &root).expect("second");
 
         assert_eq!(std::fs::read(root.join("agent")).expect("reads"), b"two");
         assert!(!root.join("old").exists());

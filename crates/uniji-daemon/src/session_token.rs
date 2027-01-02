@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use data_encoding::HEXLOWER;
 use tokio_util::sync::CancellationToken;
 use uniji_protocol::session::SessionId;
+use uniji_server::sync::locked;
 
 struct Held {
     session: Option<SessionId>,
@@ -79,9 +80,7 @@ impl SessionTokens {
     }
 
     fn held(&self) -> std::sync::MutexGuard<'_, HashMap<String, Held>> {
-        self.tokens
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        locked(&self.tokens)
     }
 
     fn persist(&self, tokens: &HashMap<String, Held>) {

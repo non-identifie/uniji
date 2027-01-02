@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::{SinkExt as _, StreamExt as _};
@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use uniji_server::sync::locked;
 
 use crate::e2ee::{ClientHandshake, Direction, Framer, Ready, ReadyError, random32};
 use crate::pairing::Pairing;
@@ -142,10 +143,6 @@ impl std::fmt::Debug for Routes {
             .field("streams", &self.streams.len())
             .finish()
     }
-}
-
-fn locked(routes: &Mutex<Routes>) -> MutexGuard<'_, Routes> {
-    routes.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A request's place among the replies awaited, given up when the request ends or is dropped.

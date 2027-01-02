@@ -174,6 +174,13 @@ pub(crate) fn deadline_from_meta(meta: Option<&Meta>, now_ms: u64) -> Option<u64
     Some(now_ms.saturating_add(ms))
 }
 
+/// Whether no turn waits for the form: codex-acp's mark on a `request_user_input_async` question.
+pub(crate) fn is_async(meta: Option<&Meta>) -> bool {
+    codex_meta(meta)
+        .and_then(|codex| codex.get("delivery"))
+        .is_some_and(|delivery| delivery == "async")
+}
+
 /// `elicitation/create` with the order its form asks in, which ACP v1's schema
 /// type does not keep.
 #[derive(Debug, Clone)]

@@ -64,19 +64,6 @@ async fn the_server_version_and_host_are_advertised_as_upstream() {
 }
 
 #[tokio::test]
-async fn an_unpinned_hub_connects_to_any_version_and_advertises_it() {
-    let fake = FakeOpenCode::start(TOKEN).await;
-    fake.set_version("2.4.0");
-
-    let hub = Hub::connect_unpinned(login(&fake, TOKEN))
-        .await
-        .expect("connects");
-
-    let upstream = uniji_server::backend::Backend::upstream(hub.as_ref()).expect("advertised");
-    assert_eq!(upstream.version.as_deref(), Some("2.4.0"));
-}
-
-#[tokio::test]
 async fn an_open_outside_the_major_is_a_typed_refusal_naming_both_versions() {
     let fake = FakeOpenCode::start(TOKEN).await;
     fake.set_version("3.0.0");

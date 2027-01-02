@@ -18,26 +18,17 @@
 //! down with it; this one leaves the session bound and promptable, which is
 //! exactly why `last_error` exists.
 
+use crate::calls::{new_session, open_session, prompt, row};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::broadcast;
-use uniji_daemon::ipc::handle_request;
 use uniji_daemon::lifecycle::Lifecycle;
 use uniji_daemon::sequence::SequencedEvent;
 use uniji_daemon::state::SharedState;
 use uniji_daemon::testing::{erroring_stub_runner, harness, refusing_stub_runner};
 use uniji_protocol::entry::EntryBody;
-use uniji_protocol::{
-    error_code,
-    event::Event,
-    prompt::{PromptRequest, PromptRequestExt, STOP_ERROR},
-    request::ClientRequest,
-    session::{
-        ListSessionsResponse, NewSessionRequest, NewSessionResponse, OpenSessionRequest,
-        OpenSessionResponse, SessionId, SessionInfo, SessionState,
-    },
-};
+use uniji_protocol::{error_code, event::Event, prompt::STOP_ERROR, session::SessionState};
 
 /// How long a test waits for something that should happen.
 const SOON: Duration = Duration::from_secs(5);
@@ -52,43 +43,6 @@ fn daemon() -> (Arc<SharedState>, broadcast::Receiver<SequencedEvent>) {
         "claude".to_string(),
         erroring_stub_runner("acp", REFUSAL),
     )])
-}
-
-async fn new_session(state: &Arc<SharedState>) -> SessionId {
-    let result = handle_request(
-        ClientRequest::NewSession(NewSessionRequest::default()),
-        state,
-    )
-    .await
-    .expect("the adapter starts");
-    serde_json::from_value::<NewSessionResponse>(result)
-        .expect("decodes")
-        .session_id
-        .to_string()
-}
-
-async fn prompt(state: &Arc<SharedState>, session_id: &SessionId) {
-    handle_request(
-        ClientRequest::Prompt(PromptRequest::text(session_id.clone(), "hello".to_string())),
-        state,
-    )
-    .await
-    .expect("the prompt is accepted");
-}
-
-async fn row(state: &Arc<SharedState>, session_id: &SessionId) -> SessionInfo {
-    let result = handle_request(
-        ClientRequest::ListSessions(uniji_protocol::session::ListSessionsRequest::default()),
-        state,
-    )
-    .await
-    .expect("the list is served");
-    serde_json::from_value::<ListSessionsResponse>(result)
-        .expect("decodes")
-        .sessions
-        .into_iter()
-        .find(|session| &session.id == session_id)
-        .expect("the session is still listed")
 }
 
 /// Collects published events until the turn's end arrives, returning them in
@@ -110,42 +64,6 @@ async fn until_turn_end(events: &mut broadcast::Receiver<SequencedEvent>) -> Vec
     seen
 }
 
-/// The turn ends, and its `idle` says *why*: the agent's refusal travels in
-/// the `error` object, and no separate `agent_error` is published.
-#[tokio::test]
-async fn an_agent_error_ends_the_turn_and_says_why() {
-    let (state, mut events) = daemon();
-    let session_id = new_session(&state).await;
-
-    prompt(&state, &session_id).await;
-    let seen = until_turn_end(&mut events).await;
-
-    assert!(
-        seen.iter().all(|event| event.method() != "agent_error"),
-        "no agent_error is published, got {seen:?}"
-    );
-    let ended = seen
-        .last()
-        .and_then(Event::turn_end)
-        .expect("`until_turn_end` returns only once it has seen one");
-    assert_eq!(
-        ended.stop_reason.as_deref(),
-        Some(STOP_ERROR),
-        "a failed turn is distinguishable from a clean one"
-    );
-    let error = ended
-        .error
-        .as_ref()
-        .expect("a failed turn carries its error");
-    assert!(
-        error
-            .data
-            .as_ref()
-            .is_some_and(|data| data.to_string().contains(REFUSAL)),
-        "the agent's own words reach the client, got {error:?}"
-    );
-}
-
 /// The session is *not* taken down with the turn.
 ///
 /// This is the separation against an adapter death, which is the other failure
@@ -158,7 +76,7 @@ async fn a_failed_turn_leaves_the_session_bound_and_promptable() {
     let (state, mut events) = daemon();
     let session_id = new_session(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "hello").await;
     until_turn_end(&mut events).await;
 
     let row = row(&state, &session_id).await;
@@ -178,7 +96,7 @@ async fn a_failed_turn_leaves_the_session_bound_and_promptable() {
     );
 
     // The turn count really fell: the *next* turn is accepted, not merely displayed as possible.
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "hello").await;
     until_turn_end(&mut events).await;
 }
 
@@ -192,19 +110,10 @@ async fn a_failed_turn_records_its_boundary_in_the_transcript() {
     let (state, mut events) = daemon();
     let session_id = new_session(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "hello").await;
     until_turn_end(&mut events).await;
 
-    let result = handle_request(
-        ClientRequest::OpenSession(OpenSessionRequest {
-            session_id: session_id.clone(),
-            limit: None,
-        }),
-        &state,
-    )
-    .await
-    .expect("the session opens");
-    let opened: OpenSessionResponse = serde_json::from_value(result).expect("decodes");
+    let opened = open_session(&state, &session_id).await;
 
     // A turn left counted as running keeps a reconnecting client's composer locked.
     assert_eq!(
@@ -238,7 +147,7 @@ async fn a_failed_turn_reaches_the_hooks() {
     let mut hooks = state.lifecycle_tx.subscribe();
     let session_id = new_session(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "hello").await;
     until_turn_end(&mut events).await;
 
     let ended = tokio::time::timeout(SOON, async {
@@ -262,7 +171,7 @@ async fn a_failed_turn_ends_with_the_agents_error_object_and_reads_idle() {
     let (state, mut events) = daemon();
     let session_id = new_session(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "hello").await;
     let seen = until_turn_end(&mut events).await;
     let ended = seen
         .last()
@@ -287,18 +196,7 @@ async fn a_failed_turn_ends_with_the_agents_error_object_and_reads_idle() {
         "the agent's own detail, got {error:?}"
     );
 
-    let opened: OpenSessionResponse = serde_json::from_value(
-        handle_request(
-            ClientRequest::OpenSession(OpenSessionRequest {
-                session_id: session_id.clone(),
-                limit: None,
-            }),
-            &state,
-        )
-        .await
-        .expect("the session opens"),
-    )
-    .expect("decodes");
+    let opened = open_session(&state, &session_id).await;
     let codes: Vec<Option<&str>> = opened
         .transcript
         .iter()
@@ -326,7 +224,7 @@ async fn an_overloaded_turn_ends_with_acps_overloaded_code() {
     )]);
     let session_id = new_session(&state).await;
 
-    prompt(&state, &session_id).await;
+    prompt(&state, &session_id, "hello").await;
     let seen = until_turn_end(&mut events).await;
     let error = seen
         .last()
@@ -335,18 +233,7 @@ async fn an_overloaded_turn_ends_with_acps_overloaded_code() {
         .expect("a failed turn carries its error");
     assert_eq!(error.code, error_code::OVERLOADED);
 
-    let opened: OpenSessionResponse = serde_json::from_value(
-        handle_request(
-            ClientRequest::OpenSession(OpenSessionRequest {
-                session_id,
-                limit: None,
-            }),
-            &state,
-        )
-        .await
-        .expect("the session opens"),
-    )
-    .expect("decodes");
+    let opened = open_session(&state, &session_id).await;
     let codes: Vec<Option<&str>> = opened
         .transcript
         .iter()

@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use anyhow::{Context as _, Result};
 use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, value};
 
 use uniji_config::{UserConfig, UserConfigError};
@@ -154,6 +155,42 @@ fn fill(table: &mut dyn TableLike, adapter: &NewAdapter) {
     table.insert("command", value(adapter.command.as_str()));
 }
 
+pub(crate) fn document(source: &str, path: &Path) -> Result<DocumentMut> {
+    source
+        .parse()
+        .with_context(|| format!("{} is not valid TOML", path.display()))
+}
+
+pub(crate) fn checked(written: String, path: &Path) -> Result<String> {
+    UserConfig::parse(&written, path)
+        .context("the file would be refused after the change, so nothing was written")?;
+    Ok(written)
+}
+
+pub(crate) fn lock(path: &Path) -> Result<ConfigLock> {
+    lock_config(path).with_context(|| format!("locking {}", path.display()))
+}
+
+/// The file's text, empty when there is no file yet.
+pub(crate) fn read_source(path: &Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(source) => Ok(source),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+pub(crate) fn replace(path: &Path, text: &str) -> Result<()> {
+    write_config(path, text).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Reads the file under the lock and writes back what `edit` makes of it.
+pub(crate) fn rewrite(path: &Path, edit: impl FnOnce(&str) -> Result<String>) -> Result<()> {
+    let _lock = lock(path)?;
+    let written = edit(&read_source(path)?)?;
+    replace(path, &written)
+}
+
 /// Held while a CLI writer reads, edits and replaces the configuration file; released on drop.
 #[must_use = "the lock is released when the guard is dropped"]
 pub(crate) struct ConfigLock {
@@ -162,7 +199,7 @@ pub(crate) struct ConfigLock {
 
 /// Waits for every other CLI writer of `path` to finish, creating the directory if needed.
 /// The lock is on a file beside it, since `write_config` replaces the file itself.
-pub(crate) fn lock_config(path: &Path) -> std::io::Result<ConfigLock> {
+fn lock_config(path: &Path) -> std::io::Result<ConfigLock> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -179,7 +216,7 @@ pub(crate) fn lock_config(path: &Path) -> std::io::Result<ConfigLock> {
 
 /// Write beside the file and rename, creating the directory if needed. A file that
 /// exists keeps its permissions.
-pub(crate) fn write_config(path: &Path, contents: &str) -> std::io::Result<()> {
+fn write_config(path: &Path, contents: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }

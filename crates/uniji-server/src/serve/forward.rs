@@ -9,9 +9,10 @@ use super::{
     AccountsFeed, ActiveSessions, Arc, Backend, Cut, Delivery, Event, HashMap, Held, Holds,
     LiveEvents, Notice, Numbered, OUTBOUND_DEPTH, Outbound, Outbox, Pace, Question, ReplayRequest,
     Replayed, Replaying, RpcError, Seq, ServerStoppingNotification, StateFollower, Topic, Verdict,
-    broadcast, encode_message, is_reading, lock, mpsc, oneshot, questions, queue, reflected, send,
+    broadcast, encode_message, is_reading, mpsc, oneshot, questions, queue, reflected, send,
     send_all, watch,
 };
+use crate::sync::locked;
 
 /// What the forwarder reads to ask the connection the questions of the sessions active on it.
 pub(super) struct Questioning {
@@ -105,11 +106,11 @@ pub(super) async fn forward(
                 known_active = now;
                 let mut asking = Vec::new();
                 for session_id in lost {
-                    asking.extend(lock(&asked).deactivated(&session_id));
+                    asking.extend(locked(&asked).deactivated(&session_id));
                 }
                 for session_id in gained {
                     let pending = backend.pending_questions(&session_id).await;
-                    asking.extend(lock(&asked).activated(&pending));
+                    asking.extend(locked(&asked).activated(&pending));
                 }
                 send_all(&outbound, behind.after(asking, !held.is_empty()));
             }
@@ -130,7 +131,7 @@ pub(super) async fn forward(
                         .filter(|state| !replayed(&replayed_through, state, number))
                         .map(|state| (state, number));
                     let resolved = Question::resolved_by(&event);
-                    let asking = lock(&asked).follow(&event, &activity.borrow());
+                    let asking = locked(&asked).follow(&event, &activity.borrow());
                     if event.topic() == Some(Topic::Accounts) {
                         accounts.deliver(seq, || emit(&outbound, event, seq));
                     } else if !deliver(&delivering, &mut held, &replayed_through, &outbound, Some((event, seq, number, via))) {

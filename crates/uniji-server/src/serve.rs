@@ -9,12 +9,10 @@ use uniji_protocol::initialize::CapabilitiesExt;
 use uniji_protocol::initialize::ClientCapabilitiesExt as _;
 use uniji_protocol::initialize::InitializeRequestExt;
 use uniji_protocol::initialize::InitializeResponseExt;
-use uniji_protocol::initialize::UnijiVersion;
 
 use anyhow::{Context, Result, anyhow};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -23,14 +21,14 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_util::task::AbortOnDropHandle;
 use uniji_protocol::active::ActiveSessions;
 use uniji_protocol::envelope::{Envelope, RequestId, ResponsePayload, RpcError};
 use uniji_protocol::event::Event;
 use uniji_protocol::file::UploadFileRequest;
 use uniji_protocol::initialize::{
-    AccountsCapability, AdvertisedAgent, AgentCapabilities, AgentCapabilitiesExt, Implementation,
-    InitializeResponse, InitializeResponseMeta, SubscriptionsCapability, negotiate,
-    protocol_version, read_request,
+    AdvertisedAgent, AgentCapabilities, AgentCapabilitiesExt, Implementation, InitializeResponse,
+    InitializeResponseMeta, SubscriptionsCapability, negotiate, protocol_version, read_request,
 };
 use uniji_protocol::meta::key;
 use uniji_protocol::method;
@@ -45,8 +43,8 @@ use uniji_protocol::session::{
 use uniji_protocol::session_options::SessionOptionsRequest;
 
 use crate::accept::{Acceptor, accept_surviving};
-use crate::accounts::{self, AccountsFeed};
-use crate::backend::{Backend, LiveEvents, Notice, Numbered, Replayed, Reply, Withdrawal};
+use crate::accounts::AccountsFeed;
+use crate::backend::{Backend, LiveEvents, Notice, Numbered, Replayed, Reply, Withdrawal, encoded};
 use crate::delivery::{Delivery, Held, SetUpVerb, Verdict};
 use crate::devices::DeviceId;
 use crate::effect_order::{EffectOrder, Effected, Lane};
@@ -57,7 +55,8 @@ use crate::replay::{Replaying, is_reading, reflected};
 use crate::reply_order::{Pace, Question, ReplyOrder};
 use crate::snapshot::{Holds, SnapshotHold};
 use crate::state::StateFollower;
-use crate::transport::{Landed, LineSink, LineStream, MAX_MESSAGE, acked_halves, encode_message};
+use crate::sync::locked;
+use crate::transport::{LineSink, LineStream, MAX_MESSAGE, acked_halves, encode_message, landed};
 
 enum Outbound {
     Line(String),
@@ -158,22 +157,9 @@ pub async fn bind(listen: SocketAddr) -> Result<TcpListener> {
     Ok(listener)
 }
 
-/// Binds `listen` and serves every connection to it with `backend`, admitting only the
-/// peers `gate` admits.
-///
-/// # Errors
-///
-/// When `listen` cannot be bound; once bound, it serves until its task is dropped.
-pub async fn serve<B: Backend>(
-    listen: SocketAddr,
-    backend: Arc<B>,
-    gate: Option<ListenerToken>,
-) -> Result<()> {
-    serve_on(bind(listen).await?, backend, gate).await
-}
-
-/// [`serve`] on a listener already bound. `gate` is `None` only for a listener with
-/// nothing to drive, such as the fixtures.
+/// Serves every connection to `listener` with `backend`, admitting only the peers `gate`
+/// admits. `gate` is `None` only for a listener with nothing to drive, such as the
+/// fixtures.
 ///
 /// # Errors
 ///
@@ -310,7 +296,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     B: Backend,
 {
-    let (stream, landings) = Landed::new(stream);
+    let (stream, landings) = landed(stream);
     let Some(socket) = upgrade(stream, gate).await? else {
         return Ok(());
     };
@@ -381,7 +367,9 @@ pub async fn session_until<B: Backend>(
         cut: cutting,
         forwarding: Some(forwarding),
     };
-    let mut answering = Owned(tokio::spawn(answer_in_order(
+    // A task that goes with the session that spawned it, so a session dropped
+    // mid-request does not leave its backend held by the request.
+    let mut answering = AbortOnDropHandle::new(tokio::spawn(answer_in_order(
         Arc::clone(&backend),
         received_rx,
         outbound.clone(),
@@ -450,7 +438,7 @@ pub async fn session_until<B: Backend>(
             tokio::time::sleep(ANSWER_WITHIN).await;
         };
         tokio::select! {
-            _ = &mut answering.0 => {}
+            _ = &mut answering => {}
             () = outbound.overflowed() => {}
             _ = &mut written_off => {}
             () = &mut ended => {}
@@ -458,10 +446,10 @@ pub async fn session_until<B: Backend>(
         }
     }
     cut.send_replace(cut_as);
-    answering.0.abort();
+    answering.abort();
     let _ = tokio::time::timeout(LEAVE_WITHIN.saturating_sub(ANSWER_WITHIN), forwarded).await;
     outbound.push(Outbound::Close);
-    let _ = (&mut writer.0).await;
+    let _ = (&mut writer).await;
 }
 
 /// The writer, and what resolves once it has stopped, however it stopped.
@@ -470,9 +458,9 @@ fn spawn_writer(
     outbound_rx: mpsc::Receiver<Outbound>,
     overflow: Overflow,
     bound: watch::Receiver<Option<Duration>>,
-) -> (Owned, oneshot::Receiver<()>) {
+) -> (AbortOnDropHandle<()>, oneshot::Receiver<()>) {
     let (writing, written_off) = oneshot::channel();
-    let writer = Owned(tokio::spawn(async move {
+    let writer = AbortOnDropHandle::new(tokio::spawn(async move {
         let _writing = writing;
         write(sink, outbound_rx, overflow, bound).await;
     }));
@@ -534,16 +522,6 @@ impl Default for Opening {
             cut: watch::channel(Cut::Open).1,
             forwarding: None,
         }
-    }
-}
-
-/// A task that goes with the session that spawned it, so a session dropped
-/// mid-request does not leave its backend held by the request.
-struct Owned(tokio::task::JoinHandle<()>);
-
-impl Drop for Owned {
-    fn drop(&mut self) {
-        self.0.abort();
     }
 }
 
@@ -655,12 +633,16 @@ async fn answer_in_order<B: Backend>(
     }
 }
 
-/// Whether `method` waits on an agent or a person and on none of the connection's requests, so
-/// it holds none of them either.
+/// Whether `method` may take long, on an agent, a person, a repository or a transcript, and waits on none
+/// of the connection's requests, so it holds none of them either.
 fn served_beside(method: &str) -> bool {
     matches!(
         method,
-        method::AUTH_STATUS | method::AUTH_LOGIN | method::AUTH_LOGOUT
+        method::AUTH_STATUS
+            | method::AUTH_LOGIN
+            | method::AUTH_LOGOUT
+            | method::DIFF
+            | method::REFERENCES
     )
 }
 
@@ -1005,7 +987,7 @@ async fn answer_initialize<B: Backend>(
             .write_bound
             .send_replace(backend.write_within(&greeting.client));
         let answers = Answerable::of(&**backend, &greeting.client);
-        let mut asked = lock(&greeting.asked);
+        let mut asked = locked(&greeting.asked);
         asked.shows_forms(forms && answers.elicitations);
         asked.shows_urls(urls && answers.elicitations);
         asked.withhold_permissions(!answers.permissions);
@@ -1131,7 +1113,7 @@ async fn subscribe<B: Backend>(backend: &B, greeting: &Greeted<B::Client>, param
     if topic == Topic::Accounts && backend.advertises_accounts() {
         let seq = backend.accounts(&greeting.hold).await.seq;
         greeting.accounts.follow(seq);
-        return encode(&SubscribeResponse { topic, seq });
+        return encoded(&SubscribeResponse { topic, seq });
     }
     // Begun before the seq is read and released once the reply is queued, so no event above
     // the seq is judged by the old topics.
@@ -1144,7 +1126,7 @@ async fn subscribe<B: Backend>(backend: &B, greeting: &Greeted<B::Client>, param
     greeting
         .delivery
         .send_modify(|delivery| delivery.subscribe(topic.clone(), seq));
-    encode(&SubscribeResponse { topic, seq })
+    encoded(&SubscribeResponse { topic, seq })
 }
 
 /// ACP's protocol-level notification asking that a request be cancelled.
@@ -1304,6 +1286,7 @@ async fn notified<B: Backend>(
     if let Err(refused) = cancelled {
         tracing::debug!(
             code = refused.code,
+            reason = refused.message,
             "a session/cancel notification changed nothing"
         );
     }
@@ -1353,7 +1336,7 @@ impl<C> Greeted<C> {
         let Some(payload) = backend.take_response(&self.client, id, payload) else {
             return;
         };
-        let answer = lock(&self.asked).answered(id, payload);
+        let answer = locked(&self.asked).answered(id, payload);
         let backend = Arc::clone(backend);
         let served = async move {
             let reply = match answer? {
@@ -1567,11 +1550,6 @@ fn send_all(outbound: &Outbox, envelopes: impl IntoIterator<Item = Envelope>) {
     }
 }
 
-fn lock<T>(held: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    held.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 /// The backend's agents, each naming it.
 async fn advertised_agents(backend: &impl Backend) -> Vec<AdvertisedAgent> {
     let mut agents = backend.adapters().await;
@@ -1593,7 +1571,6 @@ pub(crate) async fn handshake(
         backend.implementation(),
         backend.capabilities_for(origin),
         &adapters,
-        backend.advertises_accounts(),
     )?;
     result
         .capabilities
@@ -1622,7 +1599,7 @@ pub(crate) async fn handshake(
     if let Some(push) = backend.push() {
         result.capabilities.declare(key::PUSH, json!(push));
     }
-    encode(&result)
+    encoded(&result)
 }
 
 /// The `initialize` result for `params`.
@@ -1636,39 +1613,20 @@ pub fn initialize(
     info: Implementation,
     own: AgentCapabilities,
     adapters: &[AdvertisedAgent],
-    accounts: bool,
 ) -> Result<InitializeResponse, RpcError> {
     let params = read_request(params)?;
-    promote(params.version_or_ours(), info, own, adapters, accounts)
-}
-
-fn promote(
-    caller: UnijiVersion,
-    info: Implementation,
-    own: AgentCapabilities,
-    adapters: &[AdvertisedAgent],
-    accounts: bool,
-) -> Result<InitializeResponse, RpcError> {
-    let agreed = negotiate(caller, protocol_version())
+    let agreed = negotiate(params.version_or_ours(), protocol_version())
         .map_err(|mismatch| RpcError::unsupported_protocol_version(mismatch.to_string()))?;
     let mut capabilities = AgentCapabilities::new();
     capabilities.extend(own);
     capabilities.declare(key::AGENTS, json!(adapters));
     capabilities.declare(key::AGENT_LIST, json!({}));
-    if accounts {
-        capabilities.declare(key::ACCOUNTS, json!(AccountsCapability::default()));
-        capabilities.declare(key::SUBSCRIPTIONS, json!(accounts::subscriptions()));
-    }
     let result = InitializeResponse::uniji_server(
         info,
         capabilities,
         &InitializeResponseMeta { version: agreed },
     );
     Ok(result)
-}
-
-fn encode(result: &impl Serialize) -> Result<Value, RpcError> {
-    serde_json::to_value(result).map_err(|error| RpcError::internal_error(error.to_string()))
 }
 
 fn decode<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
@@ -1696,6 +1654,22 @@ pub async fn dispatch<B: Backend>(
     params: Value,
 ) -> Reply {
     dispatch_serving(backend, client, name, params, &SnapshotHold::none()).await
+}
+
+async fn fork<B: Backend>(backend: &B, params: Value) -> Reply {
+    let params = uniji_protocol::session::decode_fork_session(params)
+        .map_err(|error| RpcError::invalid_params(error.to_string()))?;
+    let params = crate::fork::at_cursor(params)?;
+    crate::starting_values::check(&params.config_options)?;
+    offers_system_prompt(backend, params.system_prompt.as_deref())?;
+    offers_setup(
+        backend,
+        params.mcp_servers.as_deref().unwrap_or_default(),
+        params.additional_directories.as_deref().unwrap_or_default(),
+    )?;
+    let grant = backend.fork_capability(&params.session_id).await?;
+    crate::fork::admit(&params, grant.as_ref())?;
+    backend.fork(params).await
 }
 
 async fn dispatch_serving<B: Backend>(
@@ -1728,21 +1702,7 @@ async fn dispatch_serving<B: Backend>(
                 .map_err(|error| RpcError::invalid_params(error.to_string()))?;
             backend.rewind(crate::rewind::at_cursor(&params)?).await
         }
-        method::FORK => {
-            let params = uniji_protocol::session::decode_fork_session(params)
-                .map_err(|error| RpcError::invalid_params(error.to_string()))?;
-            let params = crate::fork::at_cursor(params)?;
-            crate::starting_values::check(&params.config_options)?;
-            offers_system_prompt(backend, params.system_prompt.as_deref())?;
-            offers_setup(
-                backend,
-                params.mcp_servers.as_deref().unwrap_or_default(),
-                params.additional_directories.as_deref().unwrap_or_default(),
-            )?;
-            let grant = backend.fork_capability(&params.session_id).await?;
-            crate::fork::admit(&params, grant.as_ref())?;
-            backend.fork(params).await
-        }
+        method::FORK => fork(backend, params).await,
         method::TOOL_CALL_CANCEL => backend.cancel_tool_call(decode(params)?).await,
         method::TERMINAL_CANCEL => backend.cancel_terminal(decode(params)?).await,
         method::SET_TITLE if GenerateTitleRequest::is_asked_by(&params) => {
@@ -1765,11 +1725,11 @@ async fn dispatch_serving<B: Backend>(
             backend.session_options(params).await
         }
         method::LIST_DIRECTORY => backend.list_directory(decode_optional(params)?).await,
-        method::LIST_AGENTS => encode(&AgentList {
+        method::LIST_AGENTS => encoded(&AgentList {
             agents: advertised_agents(backend).await,
         }),
         method::LIST_ACCOUNTS if backend.advertises_accounts() => {
-            encode(&backend.accounts(hold).await)
+            encoded(&backend.accounts(hold).await)
         }
         method::AUTH_STATUS => backend.auth_status(decode(params)?).await,
         method::AUTH_LOGOUT => backend.auth_logout(decode(params)?).await,
@@ -1797,8 +1757,12 @@ async fn dispatch_serving<B: Backend>(
         method::MARK_READ => backend.mark_read(decode(params)?).await,
         method::SET_MARK => backend.set_mark(decode(params)?).await,
         method::SET_PARENT => backend.set_parent(decode(params)?).await,
+        method::DETACH => backend.detach(decode(params)?).await,
         method::DISMISS_ATTENTION => backend.dismiss_attention(decode(params)?).await,
         method::DISARM_ARCHIVE => backend.disarm_archive(decode(params)?).await,
+        method::DIFF => backend.diff(decode(params)?).await,
+        method::REFERENCES => backend.references(decode(params)?).await,
+        method::EXPLAIN => backend.explain(decode(params)?).await,
         method::PUSH_REGISTER => backend.push_register(client, decode(params)?).await,
         other => backend.extension(client, other, params).await,
     }

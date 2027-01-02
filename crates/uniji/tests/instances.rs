@@ -3,38 +3,27 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::process::Stdio;
 
 use uniji_config::Instance;
 use uniji_daemon::session_file::{Record, SessionHeader, transcript_file_name};
 use uniji_protocol::envelope::Envelope;
-use uniji_protocol::initialize::Implementation;
 use uniji_protocol::request::ClientRequest;
 use uniji_protocol::session::{ListSessionsRequest, ListSessionsResponse};
 
-struct Daemon(Child);
+use crate::support::{self, Stopped, answering};
 
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        crate::support::stop(&mut self.0);
-    }
-}
-
-fn start(home: &Path, instance: &Instance) -> Daemon {
-    let child = Command::new(env!("CARGO_BIN_EXE_uniji"))
+fn start(home: &Path, instance: &Instance) -> Stopped {
+    let child = support::uniji(home)
         .args(["daemon", "--agent", "stub=/usr/bin/true", "--data-dir"])
         .arg(instance.data_dir())
         .current_dir(home)
-        .env("HOME", home)
-        .env("XDG_CONFIG_HOME", home.join("config"))
         .env("UNIJI_INSTANCE", "ignored-beside-a-data-dir")
-        .env_remove("RUST_LOG")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .spawn()
         .expect("spawns the daemon");
-    Daemon(child)
+    Stopped(child)
 }
 
 fn seed_session(instance: &Instance, session_id: &str) {
@@ -66,21 +55,7 @@ fn seed_session(instance: &Instance, session_id: &str) {
 }
 
 async fn listed(instance: &Instance) -> Vec<String> {
-    let mut connection = None;
-    for _ in 0..200 {
-        if let Ok(Some(found)) = uniji_client::daemon::connect_existing(
-            &instance.socket(),
-            &Implementation::new("test", "0"),
-        )
-        .await
-        {
-            connection = Some(found);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let mut connection = connection
-        .unwrap_or_else(|| panic!("no daemon came up at {}", instance.socket().display()));
+    let mut connection = answering(instance).await;
     let (id, _) = connection
         .writer
         .send(ClientRequest::ListSessions(ListSessionsRequest::default()))
